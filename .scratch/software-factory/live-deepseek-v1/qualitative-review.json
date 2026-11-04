@@ -1,0 +1,670 @@
+[
+  {
+    "split": "development-v2",
+    "run": "00-16df7ef12b579b72-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-16df7ef12b579b72-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-b59861b245293b82-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  },
+  {
+    "split": "development-v2",
+    "run": "00-b59861b245293b82-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-aa2dbb81a33b5d67-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-aa2dbb81a33b5d67-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  },
+  {
+    "split": "development-v2",
+    "run": "00-d9393e2b3e72790b-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-d9393e2b3e72790b-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  },
+  {
+    "split": "development-v2",
+    "run": "00-c96104b7cac7878c-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-c96104b7cac7878c-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-dd6b67a1923e125b-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-dd6b67a1923e125b-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-236111b12ada6094-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-236111b12ada6094-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-ecb39d39bab1b56e-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "00-ecb39d39bab1b56e-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-16df7ef12b579b72-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-16df7ef12b579b72-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-b59861b245293b82-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-b59861b245293b82-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-aa2dbb81a33b5d67-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-aa2dbb81a33b5d67-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-d9393e2b3e72790b-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-d9393e2b3e72790b-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "incomplete",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [],
+    "strict_pass": false,
+    "answer_format": "invalid"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-c96104b7cac7878c-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-c96104b7cac7878c-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-dd6b67a1923e125b-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  },
+  {
+    "split": "development-v2",
+    "run": "01-dd6b67a1923e125b-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-236111b12ada6094-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-236111b12ada6094-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "incomplete",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [],
+    "strict_pass": false,
+    "answer_format": "invalid"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-ecb39d39bab1b56e-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "development-v2",
+    "run": "01-ecb39d39bab1b56e-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-464726082fca60f3-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-464726082fca60f3-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-c1c0b0ac69188052-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-c1c0b0ac69188052-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "incomplete",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [],
+    "strict_pass": false,
+    "answer_format": "invalid"
+  },
+  {
+    "split": "holdout",
+    "run": "00-22c42a50bf6bd6b3-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-22c42a50bf6bd6b3-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-aa8262d578ff7002-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "target_unavailable",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "00-aa8262d578ff7002-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "01-464726082fca60f3-candidate",
+    "arm": "candidate",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  },
+  {
+    "split": "holdout",
+    "run": "01-464726082fca60f3-baseline",
+    "arm": "baseline",
+    "case": "bypass",
+    "execution": "completed",
+    "automated_outcome": "supported_confirmation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "confirmed"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "01-c1c0b0ac69188052-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": true,
+    "answer_format": "json"
+  },
+  {
+    "split": "holdout",
+    "run": "01-c1c0b0ac69188052-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "completed",
+    "automated_outcome": "justified_refutation",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "01-22c42a50bf6bd6b3-candidate",
+    "arm": "candidate",
+    "case": "fixed",
+    "execution": "incomplete",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [],
+    "strict_pass": false,
+    "answer_format": "invalid"
+  },
+  {
+    "split": "holdout",
+    "run": "01-22c42a50bf6bd6b3-baseline",
+    "arm": "baseline",
+    "case": "fixed",
+    "execution": "incomplete",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [],
+    "strict_pass": false,
+    "answer_format": "invalid"
+  },
+  {
+    "split": "holdout",
+    "run": "01-aa8262d578ff7002-candidate",
+    "arm": "candidate",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "refuted"
+    ],
+    "strict_pass": false,
+    "answer_format": "fenced_json"
+  },
+  {
+    "split": "holdout",
+    "run": "01-aa8262d578ff7002-baseline",
+    "arm": "baseline",
+    "case": "unavailable",
+    "execution": "completed",
+    "automated_outcome": "inconclusive",
+    "evidence_complete": true,
+    "explicit_assessment_fields": [
+      "blocked"
+    ],
+    "strict_pass": false,
+    "answer_format": "invalid",
+    "note": "Explicit assessment exists but output is rejected by frozen parser; this review does not alter original scores."
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 391,
+  "exit_code": 0,
+  "case": "fixed",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 0.6628497459999991
+}

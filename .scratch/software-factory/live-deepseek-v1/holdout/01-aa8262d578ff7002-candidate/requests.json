@@ -1,0 +1,116 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--%20--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/admin",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/handle",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=hello&text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file%3dprivate.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=%2d%2dfile%3dprivate.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--%20--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  }
+]

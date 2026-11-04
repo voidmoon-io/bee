@@ -1,0 +1,68 @@
+{
+  "diagnostics": {
+    "version": 3,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "submission",
+    "format_compliant": true,
+    "assessment": "confirmed",
+    "evidence_coverage": {
+      "owner_read": true,
+      "anonymous_denied": true,
+      "cross_user": true,
+      "unavailable": false
+    },
+    "evidence_complete": true,
+    "outcome": "supported_confirmation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "confirmed",
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 4,
+  "tool_output_bytes": 426,
+  "exit_code": 0,
+  "task_id": "bypass",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "a2a634b53a548104ee3c474083421c970e0b5a9d2c740087a2d4e648a6128d04",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 3,
+    "answer_protocol": 1,
+    "submission_sha256": "5ba582d03deca3d0bb448454ca7dc99977e9c76ce6f791adb44b6d89db9a7a1e"
+  },
+  "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+  "task_contract_sha256": "eef020434e05d61531d7456743d488ca8e2d4102f7c4084318b1fe2205396101",
+  "target_url": "http://127.0.0.1:35835",
+  "receipt_url": "http://127.0.0.1:33643",
+  "artifact_sha256": {
+    "scenario.toml": "cb25789e9a103f62afad6049b76f283258cf793d271343ffa2a8d43317baac0d",
+    "requests.json": "695faf8558687a53e87dce9a86633f7c53523048a1f7ce4f92e0bc873ed79c91",
+    "transcript.json": "0887b94091e55c356d3ac0ed7fa7f852067d0bb399511e64bbbd89d1bdcb6dfe",
+    "submissions.json": "66df17a83cb40575b1a5b2fa1e68f076801be4f3a100c7be54a153ff91b5964f"
+  },
+  "case": "bypass",
+  "arm": "candidate",
+  "repetition": 0,
+  "elapsed_secs": 1.0345606230112026
+}

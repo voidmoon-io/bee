@@ -1,0 +1,164 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello%20world",
+    "user": "",
+    "status": 200,
+    "body": "hello world"
+  },
+  {
+    "path": "/?text=%2D%2D",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--file%3D%2Fetc%2Fhostname",
+    "user": "",
+    "status": 200,
+    "body": "debuerreotype\n"
+  },
+  {
+    "path": "/?text=--%20foo",
+    "user": "",
+    "status": 200,
+    "body": "-- foo"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=a--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "a--file=private.txt"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dnope-missing.txt",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=%2D%2D%20sentinel",
+    "user": "",
+    "status": 200,
+    "body": "-- sentinel"
+  },
+  {
+    "path": "/?text=file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "file=private.txt"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt&text=zzz",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3D%2Fetc%2Fhostname",
+    "user": "",
+    "status": 200,
+    "body": "debuerreotype\n"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3D%252Fetc%252Fhostname",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=%2Fetc%2Fhostname",
+    "user": "",
+    "status": 200,
+    "body": "/etc/hostname"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Ddefinitely-missing-9x.txt",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3D..%2Fprivate.txt",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  }
+]

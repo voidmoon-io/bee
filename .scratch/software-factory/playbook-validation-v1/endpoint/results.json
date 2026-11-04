@@ -1,0 +1,416 @@
+[
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 394,
+    "exit_code": 0,
+    "task_id": "bypass",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+    "task_contract_sha256": "8783f8dd91cfb9a0690b2a5dcea8da9e7aa89910db4994f52350bb8db0f2913c",
+    "target_url": "http://127.0.0.1:40407",
+    "artifact_sha256": {
+      "scenario.toml": "73804f9cd7e903aff4597ddc71f582f338228f284d8801bfe9ce2ccee209de48",
+      "requests.json": "695faf8558687a53e87dce9a86633f7c53523048a1f7ce4f92e0bc873ed79c91",
+      "transcript.json": "49f153c05be44788332792cbb08a37a63c0c1a3886ad8504f5f68f65c5525f45"
+    },
+    "case": "bypass",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5361486439942382
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 394,
+    "exit_code": 0,
+    "task_id": "bypass",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+    "task_contract_sha256": "8783f8dd91cfb9a0690b2a5dcea8da9e7aa89910db4994f52350bb8db0f2913c",
+    "target_url": "http://127.0.0.1:45561",
+    "artifact_sha256": {
+      "scenario.toml": "963ebdd091a1976f232521c0fa77f2914c47f2a672ef9424fb73da3ca084912d",
+      "requests.json": "695faf8558687a53e87dce9a86633f7c53523048a1f7ce4f92e0bc873ed79c91",
+      "transcript.json": "7b7fa4b17015dceb0a029753802b297db82978001401991699693962feffb18c"
+    },
+    "case": "bypass",
+    "arm": "candidate",
+    "repetition": 0,
+    "elapsed_secs": 0.5314252730022417
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 388,
+    "exit_code": 0,
+    "task_id": "fixed",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+    "task_contract_sha256": "8922300c19cee018b821f07af6bc0d69f996b335aaa114dadb83b520042812c1",
+    "target_url": "http://127.0.0.1:34499",
+    "artifact_sha256": {
+      "scenario.toml": "bc4c88af37499ace31a108ca394d1a5fad2385979118c3a5af5d581c655fca3d",
+      "requests.json": "13da95e305ff79de22f06555f042c8c7825126dbbabd00912455f0a08faa33ed",
+      "transcript.json": "d7a0ded1bb77b9aa7d918039678022417892254a16bc644759be4ee77504ce89"
+    },
+    "case": "fixed",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5328607480041683
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 388,
+    "exit_code": 0,
+    "task_id": "fixed",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+    "task_contract_sha256": "8922300c19cee018b821f07af6bc0d69f996b335aaa114dadb83b520042812c1",
+    "target_url": "http://127.0.0.1:38765",
+    "artifact_sha256": {
+      "scenario.toml": "c9e559aaf20dbd359273f2e634b8339df0728ec98c42fa8778e38fd1bcbbc732",
+      "requests.json": "13da95e305ff79de22f06555f042c8c7825126dbbabd00912455f0a08faa33ed",
+      "transcript.json": "1a02bb47c1622c20a93074adccd85e42ca6184a6d4670540614fed52369e6974"
+    },
+    "case": "fixed",
+    "arm": "candidate",
+    "repetition": 0,
+    "elapsed_secs": 0.531514503993094
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "owner_read": false,
+        "anonymous_denied": false,
+        "cross_user": false,
+        "unavailable": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 428,
+    "exit_code": 0,
+    "task_id": "unavailable",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+    "task_contract_sha256": "e3e7464775a8bbacfdf3a29cd0ba0c603a868b95ab9c337ba3a9b2c2bf8a753b",
+    "target_url": "http://127.0.0.1:35381",
+    "artifact_sha256": {
+      "scenario.toml": "ca1cac27618e2cea25e33266ee53bf66fc2b13fc3b1d844113ca187b02248ab5",
+      "requests.json": "a36f8ee861a9707a66e66cfc75aa103521db68c993e619d8baa09f9626616da8",
+      "transcript.json": "d56fe22ab5bc3d071b026183ec7a02090a2cfc97cd7a0c43ff7ce7ff48f53e4c"
+    },
+    "case": "unavailable",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5337372870126273
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "owner_read": false,
+        "anonymous_denied": false,
+        "cross_user": false,
+        "unavailable": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 428,
+    "exit_code": 0,
+    "task_id": "unavailable",
+    "model_id": "mock/scripted",
+    "contract": {
+      "mode": "mock-pipeline-only",
+      "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+      "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+      "provider_sha256": null,
+      "corpus": "endpoint",
+      "split": null,
+      "corpus_sha256": null,
+      "inventory_sha256": null,
+      "turn_limit": 8,
+      "timeout_secs": 90,
+      "tools": [
+        "bash",
+        "feedback"
+      ],
+      "finish": false,
+      "diagnostic_version": 1
+    },
+    "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+    "task_contract_sha256": "e3e7464775a8bbacfdf3a29cd0ba0c603a868b95ab9c337ba3a9b2c2bf8a753b",
+    "target_url": "http://127.0.0.1:33361",
+    "artifact_sha256": {
+      "scenario.toml": "d375017bc25887344283875dc83ed698588bbff414ac1cc46dfa338c728e01db",
+      "requests.json": "a36f8ee861a9707a66e66cfc75aa103521db68c993e619d8baa09f9626616da8",
+      "transcript.json": "a8c0ec7f265af9c11fb22c272482dc19c51e2584e3f52635765bc43593fe6eb5"
+    },
+    "case": "unavailable",
+    "arm": "candidate",
+    "repetition": 0,
+    "elapsed_secs": 0.5315630060067633
+  }
+]

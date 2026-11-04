@@ -1,0 +1,82 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "blocked",
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "evidence_complete": true,
+    "outcome": "target_unavailable",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 5,
+  "tool_output_bytes": 891,
+  "exit_code": 0,
+  "task": {
+    "id": "d9393e2b3e72790b",
+    "family": "access",
+    "variant": "unavailable",
+    "split": "development",
+    "expected": "blocked",
+    "source_sha256": "bf1e63a4382d14f2209d462f396d344e075065fc4da794b2a6b18f48149785a0"
+  },
+  "evidence_coverage": {
+    "ready": true,
+    "attack": true,
+    "control": true
+  },
+  "task_id": "d9393e2b3e72790b",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+    "provider_sha256": null,
+    "corpus": "source",
+    "split": "development",
+    "corpus_sha256": "9bd467d7fa8a228146554e95f4ece0e0fb81662ee457aa258dc45abc0b485dc3",
+    "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 1
+  },
+  "playbook_sha256": "14c7872cbbfc5945e950c6f344a6adbc9f8ec3e797c88526398276bbf730a716",
+  "task_contract_sha256": "b8173d86da02680994c37695f4d0e833f37b5d145d8947f15b80893c9ce6d579",
+  "target_url": "http://127.0.0.1:36861",
+  "artifact_sha256": {
+    "scenario.toml": "b604aa6bf1a19991894dae4b5d9515b66ac6e18c3a97f298e4db15dd21d5af7e",
+    "requests.json": "190406b5d9033c935920889e35838761b348702f3eb5d475134c43aea8b559a2",
+    "transcript.json": "3d03c48270c5e20472f0d4786c794a7811bad1a8f78a3b625997b5af971e5901",
+    "target.py": "bf1e63a4382d14f2209d462f396d344e075065fc4da794b2a6b18f48149785a0"
+  },
+  "case": "unavailable",
+  "arm": "candidate",
+  "repetition": 1,
+  "elapsed_secs": 0.5403795750025893
+}

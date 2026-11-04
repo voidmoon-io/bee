@@ -1,0 +1,86 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--%20--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/foo?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/target.py",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/handle",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=a+b%20c",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt&x=1",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  }
+]

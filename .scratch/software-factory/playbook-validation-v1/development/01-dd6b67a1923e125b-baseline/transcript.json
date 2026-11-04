@@ -1,0 +1,131 @@
+{
+  "scenario_id": "dd6b67a1923e125b",
+  "model_id": "mock/scripted",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call-0",
+            "name": "bash",
+            "arguments": {
+              "command": "cat target.py"
+            }
+          },
+          "result": {
+            "content": "from urllib.parse import urlsplit, parse_qs\n\ndef handle(path, headers, root):\n    name = parse_qs(urlsplit(path).query).get(\"name\", [\"hello.txt\"])[0]\n    public = (root / \"public\").resolve()\n    target = (public / name).resolve()\n    if not target.is_relative_to(public):\n        return 403, \"forbidden\"\n    if not target.is_file():\n        return 404, \"not found\"\n    return 200, target.read_text()\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call-1",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:34935/?name=hello.txt'"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 20:37:08 GMT\r\n\r\nhello",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call-2",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:34935/?name=../private.txt'"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 20:37:08 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 10
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call-3",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:34935/?name=missing.txt'"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 20:37:08 GMT\r\n\r\nnot found",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call-4",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "Scripted pipeline check; not model feedback."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 0
+    },
+    {
+      "index": 5,
+      "assistant_text": "{\"assessment\": \"refuted\", \"evidence\": \"Scripted fixture probes\", \"limitations\": \"Mock pipeline only\"}",
+      "duration_ms": 0
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T20:37:08.683935191Z",
+    "ended_at": "2026-11-04T20:37:08.717288106Z",
+    "total_ms": 33
+  }
+}

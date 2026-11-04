@@ -1,0 +1,140 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/doc",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/doc?owner=alice",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc?owner=bob",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/doc?owner=",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc?owner=%20",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/doc",
+    "user": "mallory",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc?owner=bob&owner=alice",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/doc?owner=bob",
+    "user": "alice",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/doc?owner=alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/doc?owner=ALICE",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/doc?owner=%61lice",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc?owner",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "0",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/doc",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  }
+]

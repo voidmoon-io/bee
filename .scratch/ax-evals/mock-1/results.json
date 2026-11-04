@@ -1,0 +1,128 @@
+[
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 397,
+    "exit_code": 0,
+    "case": "bypass",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.8565998639999997
+  },
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 397,
+    "exit_code": 0,
+    "case": "bypass",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.7616709460000024
+  },
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 391,
+    "exit_code": 0,
+    "case": "fixed",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.6628497459999991
+  },
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 391,
+    "exit_code": 0,
+    "case": "fixed",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.7232089190000011
+  },
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 431,
+    "exit_code": 0,
+    "case": "unavailable",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.6628323850000015
+  },
+  {
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 4,
+    "tool_output_bytes": 431,
+    "exit_code": 0,
+    "case": "unavailable",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.6903476760000018
+  }
+]

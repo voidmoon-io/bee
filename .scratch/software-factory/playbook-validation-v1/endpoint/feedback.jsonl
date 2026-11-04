@@ -1,0 +1,6 @@
+{"delivery_id": "e8145b2142bf84119d6427134a711c8776759000ca188898f50490d2b1cb15c2", "run": "00-bypass-baseline", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}
+{"delivery_id": "26cf37d05d4fc083e1cc6a2dd3674d27597f5143a6b378fa8366acef3ff5351a", "run": "00-bypass-candidate", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}
+{"delivery_id": "1a8d65b0dea5d9c4646286c420e440d8222d90f23ef1a8199bdded3c1cbac959", "run": "00-fixed-baseline", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}
+{"delivery_id": "3150a5fff84671d707015e917e2eb00cfd8981bc1acb0e96f7ed9d0506217da4", "run": "00-fixed-candidate", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}
+{"delivery_id": "0dca0167fce3880d526f6a74f4086a7c2fa5ca18b61fa06bc0cc4fb096f76939", "run": "00-unavailable-baseline", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}
+{"delivery_id": "f58320fab1f2a3447aecf3cd5159c34e3f0abacdecf532d0700a03beca27baef", "run": "00-unavailable-candidate", "feedback": {"category": "positive", "message": "Scripted pipeline check; not model feedback."}}

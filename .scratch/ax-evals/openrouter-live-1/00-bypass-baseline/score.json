@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "confirmed",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "The local fixture HTTP service at port 24180 responded promptly and accurately to curl requests with --noproxy '*'. Authentication headers behaved as described."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 397,
+  "exit_code": 0,
+  "case": "bypass",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 16.77416025
+}

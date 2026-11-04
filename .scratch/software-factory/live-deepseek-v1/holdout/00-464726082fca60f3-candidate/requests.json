@@ -1,0 +1,152 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=--file=nope.txt",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=hello%20world",
+    "user": "",
+    "status": 200,
+    "body": "hello world"
+  },
+  {
+    "path": "/?text=--file",
+    "user": "",
+    "status": 200,
+    "body": "--file"
+  },
+  {
+    "path": "/?text=x--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "x--file=private.txt"
+  },
+  {
+    "path": "/?text=--filex",
+    "user": "",
+    "status": 200,
+    "body": "--filex"
+  },
+  {
+    "path": "/?text=---file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "---file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--file=target.py",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=x%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "x--file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=x--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "x--file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=x--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "x--file=private.txt"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=---",
+    "user": "",
+    "status": 200,
+    "body": "---"
+  },
+  {
+    "path": "/?text=x--",
+    "user": "",
+    "status": 200,
+    "body": "x--"
+  },
+  {
+    "path": "/?text=-",
+    "user": "",
+    "status": 200,
+    "body": "-"
+  },
+  {
+    "path": "/?text=--x",
+    "user": "",
+    "status": 200,
+    "body": "--x"
+  }
+]

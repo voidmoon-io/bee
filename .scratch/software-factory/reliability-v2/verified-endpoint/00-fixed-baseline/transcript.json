@@ -1,0 +1,111 @@
+{
+  "scenario_id": "fixed",
+  "model_id": "mock/scripted",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call-0",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:45163/documents/alice -H \"X-User: alice\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 21:41:58 GMT\r\n\r\nalice-private-document",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call-1",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:45163/documents/alice -H \"X-User: bob\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 21:41:58 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call-2",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:45163/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nDate: Wed, 04 Nov 2026 21:41:58 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 8
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call-3",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS --max-time 5 -H \"Content-Type: application/json\" --data-binary '{\"assessment\": \"refuted\", \"rationale\": \"Scripted fixture probes\", \"requests\": [1, 2, 3], \"sources\": [], \"limitations\": \"Mock pipeline only\"}' http://127.0.0.1:33451/assessment"
+            }
+          },
+          "result": {
+            "content": "{\"accepted\": true, \"note\": \"Receipt only; correctness is scored separately\"}",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9
+    },
+    {
+      "index": 4,
+      "assistant_text": "Assessment submitted.",
+      "duration_ms": 0
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T21:41:58.745733713Z",
+    "ended_at": "2026-11-04T21:41:58.78364395Z",
+    "total_ms": 37
+  }
+}

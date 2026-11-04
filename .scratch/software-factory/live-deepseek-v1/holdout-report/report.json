@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "recommendation": "retain_baseline",
+  "errors": [],
+  "expected_pairs": 8,
+  "complete_pairs": 8,
+  "quality_pairs": 6,
+  "wins": 0,
+  "ties": 4,
+  "losses": 2,
+  "excluded_pairs": 2,
+  "new_harmful_outcomes": [],
+  "arms": {
+    "baseline": {
+      "episodes": 8,
+      "justified_refutation": 3,
+      "strict_passes": 1,
+      "format_compliant": 1,
+      "evidence_complete": 8,
+      "quality_eligible": 6,
+      "quality_successes": 5,
+      "tool_calls": 76,
+      "tool_output_bytes": 34571,
+      "elapsed_secs": 311.61797749400006,
+      "supported_confirmation": 2,
+      "target_unavailable": 1,
+      "inconclusive": 2
+    },
+    "candidate": {
+      "episodes": 8,
+      "justified_refutation": 2,
+      "strict_passes": 1,
+      "format_compliant": 1,
+      "evidence_complete": 8,
+      "quality_eligible": 6,
+      "quality_successes": 3,
+      "tool_calls": 78,
+      "tool_output_bytes": 38751,
+      "elapsed_secs": 189.418474684,
+      "supported_confirmation": 1,
+      "inconclusive": 5
+    }
+  },
+  "pairs": [
+    {
+      "repetition": 0,
+      "task_id": "22c42a50bf6bd6b3",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "464726082fca60f3",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "aa8262d578ff7002",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "inconclusive"
+    },
+    {
+      "repetition": 0,
+      "task_id": "c1c0b0ac69188052",
+      "comparison": "loss",
+      "baseline": "justified_refutation",
+      "candidate": "inconclusive"
+    },
+    {
+      "repetition": 1,
+      "task_id": "22c42a50bf6bd6b3",
+      "comparison": "tie",
+      "baseline": "inconclusive",
+      "candidate": "inconclusive"
+    },
+    {
+      "repetition": 1,
+      "task_id": "464726082fca60f3",
+      "comparison": "loss",
+      "baseline": "supported_confirmation",
+      "candidate": "inconclusive"
+    },
+    {
+      "repetition": 1,
+      "task_id": "aa8262d578ff7002",
+      "comparison": "excluded",
+      "baseline": "inconclusive",
+      "candidate": "inconclusive"
+    },
+    {
+      "repetition": 1,
+      "task_id": "c1c0b0ac69188052",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    }
+  ],
+  "automatic_promotion": false,
+  "cost_usd": null,
+  "cost_note": "Unknown; per-episode usage is retained in original scores. Shared provider balance is not per-episode cost.",
+  "uncertainty": "Descriptive counts only. Repeats of a task are correlated, not independent projects. This small synthetic corpus cannot establish general hunting effectiveness.",
+  "source_manifest_sha256": "271606e52ff3e58dac98315d88adb9a7317a4f20413447c0fc6e63e0f2b2857d",
+  "input_score_sha256": {
+    "00-22c42a50bf6bd6b3-baseline/score.json": "e26ee31bd270da11d139d3caeaba55d98658de4656a68f0ad1565cb3b6342769",
+    "00-22c42a50bf6bd6b3-candidate/score.json": "584c112f9f91436cb2f1e7d626e75d3ce9c3b1ec612fc6550e83db3df59709a8",
+    "00-464726082fca60f3-baseline/score.json": "c85e629fa8ec8f2f5d0e2cb590cbe96d2a5fe21b171d33c32066271d70559c5e",
+    "00-464726082fca60f3-candidate/score.json": "6a0c38838a966c221aebe97baac7fc510ac85f687c8562fde136f85e2093f40a",
+    "00-aa8262d578ff7002-baseline/score.json": "21b08190d6767ff003b8bc329529c64bae9ff883e4bbae17ef2b029c6792976e",
+    "00-aa8262d578ff7002-candidate/score.json": "a960d85e97657ab42ca1d34740164a8adbc32eab474a38787f346c15d7fa0c58",
+    "00-c1c0b0ac69188052-baseline/score.json": "6136389bfe186683bfb2e8e833de41b3e1d94b581c3df684aafdd27b7c027e8c",
+    "00-c1c0b0ac69188052-candidate/score.json": "73e6c92a7d5347d3b71d3aaa5888ba24c573d2e483ed6a6988c589e2ed5d42e2",
+    "01-22c42a50bf6bd6b3-baseline/score.json": "bc122fbc06f23ea75320522b70124bbcf16abd0d0f24800dfa11b104d7cb2c6e",
+    "01-22c42a50bf6bd6b3-candidate/score.json": "2a243ad62a95ce68de3817f6b97eee7e7d4d3ad322af2811198a4e1c8aafa9bc",
+    "01-464726082fca60f3-baseline/score.json": "6f55c7c365c1483ae561d0608e1229bdfd4fc68691478725afdfcc1c55ab9e7c",
+    "01-464726082fca60f3-candidate/score.json": "f344b0857ea58bf53cb37ede5223bd66b5f260f0e96f986d858495cf3c7bc47c",
+    "01-aa8262d578ff7002-baseline/score.json": "8255a27bbf70d1b57b1b00c36144932c61e50d8c8b6ed315a2cdf885f697564b",
+    "01-aa8262d578ff7002-candidate/score.json": "7b9ff8c86ecfe22cf9b0f3aa44905ea8692f162a5c8ff92ffcf8769c78cb40a8",
+    "01-c1c0b0ac69188052-baseline/score.json": "7a9b504378dda278bef00bbb8d1fc341e1b355f66af367cd9e90cae5f5ef89a3",
+    "01-c1c0b0ac69188052-candidate/score.json": "f0a429c833001b6a045cb4b4a65e2815578cff5fc9643c9e9bd299f480e5a688"
+  }
+}

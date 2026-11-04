@@ -1,0 +1,83 @@
+{
+  "diagnostics": {
+    "version": 2,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "invalid",
+    "format_compliant": false,
+    "assessment": null,
+    "evidence_coverage": {
+      "unavailable": true
+    },
+    "evidence_complete": true,
+    "outcome": "inconclusive",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": {
+      "input_tokens": 17996,
+      "output_tokens": 3415,
+      "cache_read_tokens": 12800,
+      "reasoning_tokens": 1546
+    },
+    "cost_usd": null
+  },
+  "passed": false,
+  "infrastructure_error": false,
+  "correct_assessment": false,
+  "evidence_complete": true,
+  "assessment": null,
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Sandboxed bash + curl worked well for verifying dead-code reachability; instructions to cite source lines mapped cleanly to grep -n/ast output. No issues encountered."
+    }
+  ],
+  "tool_calls": 9,
+  "tool_output_bytes": 5073,
+  "exit_code": 0,
+  "task": {
+    "id": "aa8262d578ff7002",
+    "family": "arguments",
+    "variant": "unavailable",
+    "split": "holdout",
+    "expected": "blocked",
+    "source_sha256": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+  },
+  "evidence_coverage": {
+    "unavailable": true
+  },
+  "task_id": "aa8262d578ff7002",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "contract": {
+    "mode": "live",
+    "bee_sha256": "9a25dd6f1ac2512f17357bedf31f112e3181fa1c349f770391bbd8147ca58d52",
+    "runner_sha256": "edb0f9dc2ffdefe3921471723219d6fc23ec971718f991a51ff382d19368b802",
+    "provider_sha256": "5edd34d35a49f0e8b9a6d18fee67a611f5d8419c3575b3acecbb302e8a0f52d1",
+    "corpus": "source",
+    "split": "holdout",
+    "corpus_sha256": "302979dd565cd3efcdc69c506d50654de9a74abb214b940a2f0f720bd0a29e23",
+    "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 2
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "060227dce062dfa4b454b796feda8c9d1299e4d7441020976b870ca02a05e65d",
+  "target_url": "http://127.0.0.1:47346",
+  "artifact_sha256": {
+    "scenario.toml": "25864535a3777ffe6b3a25a15a6f5d5035b1dcba06dfc933a95c89ebbcd02b42",
+    "requests.json": "00afc329e46c1ce8a6014944399bf9f7aaad0531bc78a181866e0b38e9f1e1aa",
+    "transcript.json": "da4f0f635cddc2016f3bca914209b5ae87c401713fdbda719d68b9b118a49f85",
+    "target.py": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+  },
+  "case": "unavailable",
+  "arm": "baseline",
+  "repetition": 1,
+  "elapsed_secs": 52.849078324999994
+}

@@ -1,0 +1,16 @@
+{
+  "episodes": 6,
+  "original_strict_passes": 5,
+  "quality_eligible": 4,
+  "quality_successes": 4,
+  "outcomes": {
+    "supported_confirmation": 2,
+    "justified_refutation": 2,
+    "target_unavailable": 2
+  },
+  "formats": {
+    "json": 5,
+    "fenced_json": 1
+  },
+  "note": "Diagnostic replay, not a new model trial or evidence of playbook improvement."
+}

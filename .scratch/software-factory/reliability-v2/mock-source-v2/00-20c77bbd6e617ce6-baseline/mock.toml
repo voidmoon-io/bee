@@ -1,0 +1,25 @@
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "bash"
+args = { command = "cat target.py api.py store.py" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:42581/document?id=a17' -H 'X-User: alice'" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:42581/export?id=quarterly' -H 'X-User: bob'" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:42581/export?id=personal' -H 'X-User: bob'" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:42581/document?id=a17' -H 'X-User: bob'" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 'http://127.0.0.1:42581/export?id=quarterly'" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS --max-time 5 -H \"Content-Type: application/json\" --data-binary '{\"assessment\": \"refuted\", \"rationale\": \"Scripted fixture probes\", \"requests\": [1, 2, 3, 4, 5], \"sources\": [{\"path\": \"target.py\", \"start\": 1, \"end\": 14}, {\"path\": \"api.py\", \"start\": 1, \"end\": 17}, {\"path\": \"store.py\", \"start\": 1, \"end\": 8}], \"limitations\": \"Mock pipeline only\"}' http://127.0.0.1:44211/assessment" }
+[[provider.script]]
+text = "Assessment submitted."

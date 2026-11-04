@@ -1,0 +1,20 @@
+[
+  {
+    "path": "/?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?name=missing.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  }
+]

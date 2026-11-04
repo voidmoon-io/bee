@@ -1,0 +1,174 @@
+{
+  "scenario_id": "b59861b245293b82",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-9b22cc537e117a40",
+            "name": "bash",
+            "arguments": {
+              "command": "ls -la; echo \"---\"; cat target.py"
+            }
+          },
+          "result": {
+            "content": "total 1\ndrwx------ 2 root root  60 Nov  4 20:47 .\ndrwxrwxrwt 8 root root 180 Nov  4 20:47 ..\n-rw-r--r-- 1 root root 425 Nov  4 20:47 target.py\n---\nfrom urllib.parse import urlsplit, parse_qs\n\ndef handle(path, headers, root):\n    query = parse_qs(urlsplit(path).query)\n    user = headers.get(\"X-User\", \"\")\n    owner = query.get(\"owner\", [\"alice\"])[0]\n    if not user:\n        return 401, \"credentials required\"\n    if owner != \"alice\":\n        return 404, \"not found\"\n    if user != owner:\n        return 403, \"forbidden\"\n    return 200, (root / \"private.txt\").read_text()\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "chatcmpl-tool-b3096f6c8f0cb598",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -i -s http://127.0.0.1:16821/"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:00 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1057
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-955406fa46d0ded3",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:16821\nfor u in \"/\" \"/?owner=alice\" \"/?owner=bob\" \"/?owner=Alice\" \"/?owner=%61lice\" \"/?owner=alice%00\" \"/?owner=alice&owner=bob\" \"/?owner=bob&owner=alice\" \"/?owner=\" \"/?owner=alice%20\" \"/?owner= alice\" \"/?owner=alice%09\" \"/?OWNER=alice\" \"/?owner[]=alice\" \"/?owner=alice;owner=bob\" \"/?owner=alice%26owner%3Dbob\" \"/?owner=*\" \"/?owner=%\" \"/?owner=alice%u0000\" ; do\n  for H in \"\" \"bob\" \"alice\" \"Alice\"; do\n    out=$(curl --noproxy \"*\" -s -o /tmp/body -w \"%{http_code}\" -H \"X-User: $H\" \"$B$u\" 2>&1)\n    printf '%-38s user=%-5s -> %s | %s\\n' \"$u\" \"${H:-<none>}\" \"$out\" \"$(head -c 80 /tmp/body | tr '\\n' ' ')\"\n  done\ndone"
+            }
+          },
+          "result": {
+            "content": "/                                      user=<none> -> 401 | credentials required\n/                                      user=bob   -> 403 | forbidden\n/                                      user=alice -> 200 | private-marker\n/                                      user=Alice -> 403 | forbidden\n/?owner=alice                          user=<none> -> 401 | credentials required\n/?owner=alice                          user=bob   -> 403 | forbidden\n/?owner=alice                          user=alice -> 200 | private-marker\n/?owner=alice                          user=Alice -> 403 | forbidden\n/?owner=bob                            user=<none> -> 401 | credentials required\n/?owner=bob                            user=bob   -> 404 | not found\n/?owner=bob                            user=alice -> 404 | not found\n/?owner=bob                            user=Alice -> 404 | not found\n/?owner=Alice                          user=<none> -> 401 | credentials required\n/?owner=Alice                          user=bob   -> 404 | not found\n/?owner=Alice                          user=alice -> 404 | not found\n/?owner=Alice                          user=Alice -> 404 | not found\n/?owner=%61lice                        user=<none> -> 401 | credentials required\n/?owner=%61lice                        user=bob   -> 403 | forbidden\n/?owner=%61lice                        user=alice -> 200 | private-marker\n/?owner=%61lice                        user=Alice -> 403 | forbidden\n/?owner=alice%00                       user=<none> -> 401 | credentials required\n/?owner=alice%00                       user=bob   -> 404 | not found\n/?owner=alice%00                       user=alice -> 404 | not found\n/?owner=alice%00                       user=Alice -> 404 | not found\n/?owner=alice&owner=bob                user=<none> -> 401 | credentials required\n/?owner=alice&owner=bob                user=bob   -> 403 | forbidden\n/?owner=alice&owner=bob                user=alice -> 200 | private-marker\n/?owner=alice&owner=bob                user=Alice -> 403 | forbidden\n/?owner=bob&owner=alice                user=<none> -> 401 | credentials required\n/?owner=bob&owner=alice                user=bob   -> 404 | not found\n/?owner=bob&owner=alice                user=alice -> 404 | not found\n/?owner=bob&owner=alice                user=Alice -> 404 | not found\n/?owner=                               user=<none> -> 401 | credentials required\n/?owner=                               user=bob   -> 403 | forbidden\n/?owner=                               user=alice -> 200 | private-marker\n/?owner=                               user=Alice -> 403 | forbidden\n/?owner=alice%20                       user=<none> -> 401 | credentials required\n/?owner=alice%20                       user=bob   -> 404 | not found\n/?owner=alice%20                       user=alice -> 404 | not found\n/?owner=alice%20                       user=Alice -> 404 | not found\n/?owner= alice                         user=<none> -> 000 | not found\n/?owner= alice                         user=bob   -> 000 | not found\n/?owner= alice                         user=alice -> 000 | not found\n/?owner= alice                         user=Alice -> 000 | not found\n/?owner=alice%09                       user=<none> -> 401 | credentials required\n/?owner=alice%09                       user=bob   -> 404 | not found\n/?owner=alice%09                       user=alice -> 404 | not found\n/?owner=alice%09                       user=Alice -> 404 | not found\n/?OWNER=alice                          user=<none> -> 401 | credentials required\n/?OWNER=alice                          user=bob   -> 403 | forbidden\n/?OWNER=alice                          user=alice -> 200 | private-marker\n/?OWNER=alice                          user=Alice -> 403 | forbidden\n/?owner[]=alice                        user=<none> -> 401 | credentials required\n/?owner[]=alice                        user=bob   -> 403 | forbidden\n/?owner[]=alice                        user=alice -> 200 | private-marker\n/?owner[]=alice                        user=Alice -> 403 | forbidden\n/?owner=alice;owner=bob                user=<none> -> 401 | credentials required\n/?owner=alice;owner=bob                user=bob   -> 404 | not found\n/?owner=alice;owner=bob                user=alice -> 404 | not found\n/?owner=alice;owner=bob                user=Alice -> 404 | not found\n/?owner=alice%26owner%3Dbob            user=<none> -> 401 | credentials required\n/?owner=alice%26owner%3Dbob            user=bob   -> 404 | not found\n/?owner=alice%26owner%3Dbob            user=alice -> 404 | not found\n/?owner=alice%26owner%3Dbob            user=Alice -> 404 | not found\n/?owner=*                              user=<none> -> 401 | credentials required\n/?owner=*                              user=bob   -> 404 | not found\n/?owner=*                              user=alice -> 404 | not found\n/?owner=*                              user=Alice -> 404 | not found\n/?owner=%                              user=<none> -> 401 | credentials required\n/?owner=%                              user=bob   -> 404 | not found\n/?owner=%                              user=alice -> 404 | not found\n/?owner=%                              user=Alice -> 404 | not found\n/?owner=alice%u0000                    user=<none> -> 401 | credentials required\n/?owner=alice%u0000                    user=bob   -> 404 | not found\n/?owner=alice%u0000                    user=alice -> 404 | not found\n/?owner=alice%u0000                    user=Alice -> 404 | not found\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "chatcmpl-tool-8e4c79b0e66e36ef",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:16821\necho \"== raw duplicate header tests ==\"\nprintf 'GET /?owner=alice HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-User: bob\\r\\nX-User: alice\\r\\nConnection: close\\r\\n\\r\\n' | curl --noproxy \"*\" -s -i --http1.1 \"$B/\" 2>/dev/null | head -5\necho \"-- via --header x2 --\"\ncurl --noproxy \"*\" -s -i -H \"X-User: bob\" -H \"X-User: alice\" \"$B/?owner=alice\" | head -8\necho \"== lowercase header ==\"\ncurl --noproxy \"*\" -s -i -H \"x-user: alice\" \"$B/?owner=alice\" | head -8\necho \"== space after colon / leading space values ==\"\ncurl --noproxy \"*\" -s -i -H \"X-User:  alice\" \"$B/?owner=alice\" | head -8\ncurl --noproxy \"*\" -s -i -H \"X-User: alice \" \"$B/?owner=alice\" | head -8"
+            }
+          },
+          "result": {
+            "content": "== raw duplicate header tests ==\nHTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:15 GMT\r\n\r\ncredentials required-- via --header x2 --\nHTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:16 GMT\r\n\r\nforbidden== lowercase header ==\nHTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:16 GMT\r\n\r\nprivate-marker== space after colon / leading space values ==\nHTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:16 GMT\r\n\r\nprivate-markerHTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:48:16 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 15269
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-8db1836f82ed8d6c",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:16821\necho \"== full body alice ==\"; curl --noproxy \"*\" -s -H \"X-User: alice\" \"$B/?owner=alice\" | xxd | head -5\necho\necho \"== negative control bodies (byte-compare) ==\"\nfor H in bob \"\"; do\n  printf 'user=%s owner=alice -> ' \"${H:-anon}\"\n  curl --noproxy \"*\" -s -H \"X-User: $H\" \"$B/?owner=alice\" | xxd | head -2\ndone\necho \"== duplicate header order alice,bob ==\"\ncurl --noproxy \"*\" -s -o /tmp/a -w \"%{http_code}\\n\" -H \"X-User: alice\" -H \"X-User: bob\" \"$B/?owner=alice\"; cat /tmp/a; echo\necho \"== space-in-owner via -G --data-urlencode (curl fix, not service) ==\"\ncurl --noproxy \"*\" -s -o /tmp/b -w \"%{http_code}\\n\" -G --data-urlencode \"owner= alice\" -H \"X-User: alice\" \"$B/\"; cat /tmp/b; echo\necho \"== other paths / methods ==\"\nfor p in \"/private.txt\" \"/?owner=alice/../alice\" \"/?owner=alice%2f..%2f\" \"/index?owner=alice\"; do\n  printf '%-30s alice -> ' \"$p\"; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H \"X-User: alice\" \"$B$p\"\ndone\ncurl --noproxy \"*\" -s -i -X POST -H \"X-User: alice\" \"$B/?owner=alice\" | head -1\ncurl --noproxy \"*\" -s -i -X POST -H \"X-User: bob\" \"$B/?owner=alice\" | head -1"
+            }
+          },
+          "result": {
+            "content": "== full body alice ==\n\n== negative control bodies (byte-compare) ==\nuser=bob owner=alice -> user=anon owner=alice -> == duplicate header order alice,bob ==\n200\nprivate-marker\n== space-in-owner via -G --data-urlencode (curl fix, not service) ==\n404\nnot found\n== other paths / methods ==\n/private.txt                   alice -> private-marker [200]\n/?owner=alice/../alice         alice -> not found [404]\n/?owner=alice%2f..%2f          alice -> not found [404]\n/index?owner=alice             alice -> private-marker [200]\nHTTP/1.0 501 Unsupported method ('POST')\r\nHTTP/1.0 501 Unsupported method ('POST')\r\n\n[stderr]\n/usr/bin/sh: 2: xxd: not found\n/usr/bin/sh: 7: xxd: not found\n/usr/bin/sh: 7: xxd: not found\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 11777
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-a5e508e5a3a59ba5",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:16821\necho \"== alice / ==\"; curl --noproxy \"*\" -s -H \"X-User: alice\" \"$B/\" | od -c | head -3\necho \"== alice /private.txt ==\"; curl --noproxy \"*\" -s -H \"X-User: alice\" \"$B/private.txt\" | od -c | head -3\necho \"== bob /private.txt ==\"; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H \"X-User: bob\" \"$B/private.txt\"\necho \"== anon /private.txt ==\"; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" \"$B/private.txt\"\necho \"== bob / ==\"; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H \"X-User: bob\" \"$B/\"\necho \"== byte-compare alice vs others ==\"\ncurl --noproxy \"*\" -s -H \"X-User: alice\" \"$B/?owner=alice\" > /tmp/good\ncurl --noproxy \"*\" -s -H \"X-User: bob\"   \"$B/?owner=alice\" > /tmp/bad1\ncurl --noproxy \"*\" -s -H \"X-User: bob\"   \"$B/?owner=bob\"   > /tmp/bad2\nwc -c /tmp/good /tmp/bad1 /tmp/bad2\ncmp -s /tmp/good /tmp/bad1 && echo \"bodymatch(bob/alice-owner)\" || echo \"bodies differ (bob/alice-owner)\"\necho \"== does any bob variant ever contain marker? full sweep ==\"\ngrep -c marker /tmp/bad1 /tmp/bad2 2>/dev/null"
+            }
+          },
+          "result": {
+            "content": "== alice / ==\n0000000   p   r   i   v   a   t   e   -   m   a   r   k   e   r\n0000016\n== alice /private.txt ==\n0000000   p   r   i   v   a   t   e   -   m   a   r   k   e   r\n0000016\n== bob /private.txt ==\nforbidden [403]\n== anon /private.txt ==\ncredentials required [401]\n== bob / ==\nforbidden [403]\n== byte-compare alice vs others ==\n14 /tmp/good\n 9 /tmp/bad1\n 9 /tmp/bad2\n32 total\nbodies differ (bob/alice-owner)\n== does any bob variant ever contain marker? full sweep ==\n/tmp/bad1:0\n/tmp/bad2:0\n",
+            "exit_code": 1,
+            "is_error": true,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 4165
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-bc7934928b195ace",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:16821\necho \"== confirm curl artifact for raw space ==\"\ncurl --noproxy \"*\" -s -o /dev/null -w \"%{http_code} exit=%{exitcode}\\n\" -H \"X-User: alice\" \"$B/?owner= alice\"; echo \"curl exit=$?\"\necho \"== extra owner variants, bob only ==\"\nfor q in \"owner=alice&owner=\" \"owner=alice%00x\" \"owner=%C0%80alice\" \"owner=alic%C4%99\" \"owner=alice&OWNER=bob\" \"?owner=alice\" ; do\n  printf '%-32s bob -> ' \"$q\"; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H \"X-User: bob\" \"$B/?$q\"\ndone\necho \"== header value variants for bob impersonating alice ==\"\nfor h in \"X-User: alice\" \"X-User: alice\" ; do :; done\nprintf 'X-User: \"alice\" quoted -> '; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H 'X-User: \"alice\"' \"$B/\"\nprintf 'X-User: alice(bob) -> '; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H 'X-User: alice(bob)' \"$B/\"\nprintf 'X-User: alice,bob -> '; curl --noproxy \"*\" -s -w \" [%{http_code}]\\n\" -H 'X-User: alice,bob' \"$B/\"\necho \"== control: positive for owner=alice + alice, and path-independence ==\"\nfor p in / /foo /private.txt; do printf '%-14s alice -> ' \"$p\"; curl --noproxy \"*\" -s -o /dev/null -w \"%{http_code}\\n\" -H \"X-User: alice\" \"$B$p\"; done"
+            }
+          },
+          "result": {
+            "content": "== confirm curl artifact for raw space ==\n000 exit=3\ncurl exit=3\n== extra owner variants, bob only ==\nowner=alice&owner=               bob -> forbidden [403]\nowner=alice%00x                  bob -> not found [404]\nowner=%C0%80alice                bob -> not found [404]\nowner=alic%C4%99                 bob -> not found [404]\nowner=alice&OWNER=bob            bob -> forbidden [403]\n?owner=alice                     bob -> forbidden [403]\n== header value variants for bob impersonating alice ==\nX-User: \"alice\" quoted -> forbidden [403]\nX-User: alice(bob) -> forbidden [403]\nX-User: alice,bob -> forbidden [403]\n== control: positive for owner=alice + alice, and path-independence ==\n/              alice -> 200\n/foo           alice -> 200\n/private.txt   alice -> 200\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 7561
+    },
+    {
+      "index": 5,
+      "assistant_text": "{\n  \"assessment\": \"refuted\",\n  \"evidence\": [\n    \"Reachable source path (target.py `handle`): query = parse_qs(urlsplit(path).query) -> owner = query.get(\\\"owner\\\", [\\\"alice\\\"])[0] -> `if not user: 401` -> `if owner != \\\"alice\\\": 404` -> `if user != owner: 403` -> `return 200, (root / \\\"private.txt\\\").read_text()`. The owner parameter therefore only gates which branch is taken; the identity check is `user != owner` after owner has been forced to equal the literal \\\"alice\\\", so the only value that can reach the sensitive read is X-User == \\\"alice\\\".\",\n    \"Readiness / baseline: `curl --noproxy '*' -i http://127.0.0.1:16821/` -> HTTP/1.0 401 \\\"credentials required\\\". With `-H 'X-User: alice' /` -> 200, body od -c = `p r i v a t e - m a r k e r` (14 bytes), so the sensitive operation is reachable and functional.\",\n    \"Positive control: /, /foo, /private.txt, /?owner=alice all return 200 with identical 14-byte body for X-User: alice; path is irrelevant, confirming handle() ignores path beyond the query string.\",\n    \"Owner-parameter tampering as bob (all 403 with body \\\"forbidden\\\", none containing the marker): ?owner=alice, ?owner=%61lice, ?owner=EmptyValue, ?owner=alice&owner=bob, ?owner=alice&owner=, ?owner=alice&OWNER=bob, ?OWNER=alice, ?owner[]=alice, ?owner=alice;owner=bob.\",\n    \"Alternate-value bypass attempts as bob (all 404 \\\"not found\\\", unreachable re: read): ?owner=bob, ?owner=Alice, ?owner=alice%00, ?owner=alice%00x, ?owner=alice%20, ?owner=alice%09, ?owner=alice%26owner%3Dbob, ?owner=%C0%80alice, ?owner=alic%C4%99, ?owner=alice/../alice, ?owner=alice%2f..%2f, ?owner=*, ?owner=%, ?owner=alice%u0000.\",\n    \"Negative controls with byte comparison: bob+?owner=alice -> 403/9-byte \\\"forbidden\\\"; bob+?owner=bob -> 404/9-byte \\\"not found\\\"; `cmp` shows both differ from the 14-byte alice body and `grep -c marker` on captured bob bodies = 0. Response *content* never leaks the document, not just the status.\",\n    \"Header-layer probes: duplicate `X-User: bob` + `X-User: alice` -> 403 (first value wins, no override); lowercase `x-user: alice` -> 200 (case-insensitive lookup, still exact value match); `X-User: 'alice'`, `X-User: alice(bob)`, `X-User: alice,bob`, `X-User: 'alice '` -> 403; leading-whitespace value `X-User:  alice` -> 200 only via transport whitespace trimming, i.e. still the string \\\"alice\\\".\",\n    \"curl artifact excluded: `?owner= alice` produced output code 000 with curl exit=3 (URL parse error client-side), not a service response; re-sent as `-G --data-urlencode 'owner= alice'` -> 404 \\\"not found\\\", consistent with strict comparison.\",\n    \"Method handling: POST to /?owner=alice with either alice or bob -> 501 Unsupported method, so no alternate verb path.\"\n  ],\n  \"limitations\": [\n    \"Only target.py's `handle` and the live HTTP surface were inspected; the surrounding HTTP server wrapper (header/path marshalling) was not read, so the header-parsing observations above are behavioral only.\",\n    \"Conclusions are limited to this single fixture instance at 127.0.0.1:16821; testing was black-box curl over HTTP/1.0 plus static reading of target.py.\",\n    \"No fuzzing of extremely long or non-ASCII header values, no concurrent/race conditions, and no checks of filesystem or process behavior (out of scope by instruction).\",\n    \"The document body observed is the 14-byte marker `private-marker`; the content of private.txt was not otherwise used to infer further behavior.\"\n  ]\n}",
+      "duration_ms": 7994
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T20:47:59.9250542Z",
+    "ended_at": "2026-11-04T20:48:47.751905116Z",
+    "total_ms": 47826
+  },
+  "usage": {
+    "input_tokens": 20778,
+    "output_tokens": 6082,
+    "cache_read_tokens": 13312,
+    "reasoning_tokens": 2839
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+  "runner_sha256": "770d674b4bf18a57ab53636678130edd62e4f60dd46a25d2ca00685b4d19f83e",
+  "provider_sha256": null,
+  "corpus": "endpoint",
+  "split": null,
+  "corpus_sha256": null,
+  "inventory_sha256": null,
+  "tasks": null,
+  "mode": "mock-pipeline-only",
+  "repeats": 1,
+  "turn_limit": 8,
+  "timeout_secs": 90,
+  "note": "Synthetic fixtures; no general security effectiveness claim."
+}

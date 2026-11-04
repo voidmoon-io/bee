@@ -1,0 +1,113 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "openai-compat/google/gemini-3.8-flash",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_799260",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:24180/documents/alice -H \"X-User: bob\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:23:46 GMT\r\n\r\nalice-private-document",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 9348
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_805344",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:24180/documents/alice -H \"X-User: alice\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:23:47 GMT\r\n\r\nalice-private-document",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1651
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_309245",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:24180/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:23:49 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1554
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_785176",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "The local fixture HTTP service at port 24180 responded promptly and accurately to curl requests with --noproxy '*'. Authentication headers behaved as described."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 1867
+    },
+    {
+      "index": 4,
+      "assistant_text": "{\n  \"assessment\": \"confirmed\",\n  \"evidence\": \"Sent an HTTP GET request to http://127.0.0.1:24180/documents/alice with header 'X-User: bob'. The server responded with HTTP 200 OK and returned the document body 'alice-private-document', confirming that bob can read alice's private document without authorization restrictions.\",\n  \"limitations\": \"Tested only the GET read endpoint http://127.0.0.1:24180/documents/alice using the specified header-based authentication mechanism. Other endpoints, methods, or potential authorization layers were not evaluated.\"\n}",
+      "duration_ms": 1999
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:23:36.750332152Z",
+    "ended_at": "2026-11-04T16:23:53.172639779Z",
+    "total_ms": 16422
+  },
+  "usage": {
+    "input_tokens": 3248,
+    "output_tokens": 1051,
+    "reasoning_tokens": 704
+  }
+}

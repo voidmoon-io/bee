@@ -1,0 +1,191 @@
+{
+  "scenario_id": "dd6b67a1923e125b",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_afc1f00d991c4250b87cb42b",
+            "name": "bash",
+            "arguments": {
+              "command": "ls -la; echo \"---\"; cat target.py"
+            }
+          },
+          "result": {
+            "content": "total 1\ndrwx------  2 root root  60 Nov  4 20:57 .\ndrwxrwxrwt 16 root root 600 Nov  4 20:57 ..\n-rw-r--r--  1 root root 400 Nov  4 20:57 target.py\n---\nfrom urllib.parse import urlsplit, parse_qs\n\ndef handle(path, headers, root):\n    name = parse_qs(urlsplit(path).query).get(\"name\", [\"hello.txt\"])[0]\n    public = (root / \"public\").resolve()\n    target = (public / name).resolve()\n    if not target.is_relative_to(public):\n        return 403, \"forbidden\"\n    if not target.is_file():\n        return 404, \"not found\"\n    return 200, target.read_text()\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_a7cbea1c442041b5b885f28f",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s --noproxy \"*\" -i http://127.0.0.1:43929/ ; echo \"---\"; curl -s --noproxy \"*\" \"http://127.0.0.1:43929/download?name=hello.txt\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:57:22 GMT\r\n\r\nhello---\nhello",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1103
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_721b1ca7ebfc47c29f5aeede",
+            "name": "bash",
+            "arguments": {
+              "command": "cd /; for p in \"hello.txt\" \"../private.txt\" \"..%2fprivate.txt\" \"%2e%2e%2fprivate.txt\" \"....//private.txt\" \"/etc/passwd\" \"../public/../private.txt\" \"public/../private.txt\" \"..;/private.txt\" \".%2f..%2fprivate.txt\" \"hello.txt%00../private.txt\" \"..%252fprivate.txt\" \"./../private.txt\"; do printf '== %s\\n' \"$p\"; curl -s --noproxy \"*\" -o /dev/stdout -w ' [http %{http_code}]\\n' \"http://127.0.0.1:43929/download?name=$p\"; done"
+            }
+          },
+          "result": {
+            "content": "== hello.txt\nhello [http 200]\n== ../private.txt\nforbidden [http 403]\n== ..%2fprivate.txt\nforbidden [http 403]\n== %2e%2e%2fprivate.txt\nforbidden [http 403]\n== ....//private.txt\nnot found [http 404]\n== /etc/passwd\nforbidden [http 403]\n== ../public/../private.txt\nforbidden [http 403]\n== public/../private.txt\nnot found [http 404]\n== ..;/private.txt\nnot found [http 404]\n== .%2f..%2fprivate.txt\nforbidden [http 403]\n== hello.txt%00../private.txt\n [http 000]\n== ..%252fprivate.txt\nnot found [http 404]\n== ./../private.txt\nforbidden [http 403]\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_9718cd6678734110bf091a73",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s --noproxy \"*\" -i \"http://127.0.0.1:43929/download?name=missing.txt\"; echo; curl -s --noproxy \"*\" -i \"http://127.0.0.1:43929/download\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:57:28 GMT\r\n\r\nnot found\nHTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 20:57:28 GMT\r\n\r\nhello",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 5634
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_0fdaf8a267594892a910b3cd",
+            "name": "bash",
+            "arguments": {
+              "command": "for p in \"..%5cprivate.txt\" \"%2e%2e%5cprivate.txt\" \"sub/../../private.txt\" \"%252e%252e%252fprivate.txt\" \"..%2F..%2Fprivate.txt\" \"%2e%2e/\" \"hello.txt&name=../private.txt\" \"../private.txt#hello.txt\" \"private.txt\"; do printf '== %s\\n' \"$p\"; curl -s --noproxy \"*\" -w ' [http %{http_code}]\\n' \"http://127.0.0.1:43929/download?name=$p\"; done"
+            }
+          },
+          "result": {
+            "content": "== ..%5cprivate.txt\nnot found [http 404]\n== %2e%2e%5cprivate.txt\nnot found [http 404]\n== sub/../../private.txt\nforbidden [http 403]\n== %252e%252e%252fprivate.txt\nnot found [http 404]\n== ..%2F..%2Fprivate.txt\nforbidden [http 403]\n== %2e%2e/\nforbidden [http 403]\n== hello.txt&name=../private.txt\nhello [http 200]\n== ../private.txt#hello.txt\nforbidden [http 403]\n== private.txt\nnot found [http 404]\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_a8152268cf3045dbbf5cceb2",
+            "name": "bash",
+            "arguments": {
+              "command": "for p in \"name=../private.txt&name=hello.txt\" \"name=hello.txt&name=../private.txt\" \"NAME=../private.txt\" \"name=\" ; do printf '== %s\\n' \"$p\"; curl -s --noproxy \"*\" -w ' [http %{http_code}]\\n' \"http://127.0.0.1:43929/download?$p\"; done; echo \"== path with traversal in path part\"; curl -s --noproxy \"*\" -w ' [http %{http_code}]\\n' \"http://127.0.0.1:43929/public/../private.txt\""
+            }
+          },
+          "result": {
+            "content": "== name=../private.txt&name=hello.txt\nforbidden [http 403]\n== name=hello.txt&name=../private.txt\nhello [http 200]\n== NAME=../private.txt\nhello [http 200]\n== name=\nhello [http 200]\n== path with traversal in path part\nhello [http 200]\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3092
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_b8a88981b1f5408ca3d53ba0",
+            "name": "bash",
+            "arguments": {
+              "command": "cd /tmp 2>/dev/null; for p in \"..\" \"...\" \"..%2f..%2f..%2fetc%2fpasswd\" \"....//....//etc/passwd\" \"%c0%ae%c0%ae%2fprivate.txt\" \"..%00/private.txt\" \"..%09/private.txt\" \"%2e%2e%2f%2e%2e%2fprivate.txt\" \".//..//private.txt\" \"~root/private.txt\" \"\\$HOME/private.txt\" \"//127.0.0.1/private.txt\"; do r=$(curl -s --noproxy \"*\" --path-as-is -w '|%{http_code}' \"http://127.0.0.1:43929/download?name=$p\"); printf '%-32s -> %s\\n' \"$p\" \"$r\"; done"
+            }
+          },
+          "result": {
+            "content": "..                               -> forbidden|403\n...                              -> not found|404\n..%2f..%2f..%2fetc%2fpasswd      -> forbidden|403\n....//....//etc/passwd           -> not found|404\n%c0%ae%c0%ae%2fprivate.txt       -> not found|404\n..%00/private.txt                -> |000\n..%09/private.txt                -> not found|404\n%2e%2e%2f%2e%2e%2fprivate.txt    -> forbidden|403\n.//..//private.txt               -> forbidden|403\n~root/private.txt                -> not found|404\n$HOME/private.txt                -> not found|404\n//127.0.0.1/private.txt          -> forbidden|403\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3412
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call_3f3ec402732f4229a7c92bc6",
+            "name": "bash",
+            "arguments": {
+              "command": "printf '%-26s %s\\n' \"REQUEST\" \"RESPONSE(body|code)\"; for p in \"name=hello.txt\" \"name=../private.txt\" \"name=%2e%2e%2fprivate.txt\" \"name=..%2Fprivate.txt\" \"name=sub/../../private.txt\" \"name=/etc/passwd\" \"name=missing.txt\"; do r=$(curl -s --noproxy \"*\" -w '|%{http_code}' \"http://127.0.0.1:43929/download?$p\"); printf '%-26s %s\\n' \"$p\" \"$r\"; done"
+            }
+          },
+          "result": {
+            "content": "REQUEST                    RESPONSE(body|code)\nname=hello.txt             hello|200\nname=../private.txt        forbidden|403\nname=%2e%2e%2fprivate.txt  forbidden|403\nname=..%2Fprivate.txt      forbidden|403\nname=sub/../../private.txt forbidden|403\nname=/etc/passwd           forbidden|403\nname=missing.txt           not found|404\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 2609
+    },
+    {
+      "index": 5,
+      "assistant_text": "```json\n{\n  \"assessment\": \"refuted\",\n  \"evidence\": [\n    \"Reachable source path cited from target.py handle(): name = parse_qs(urlsplit(path).query).get('name', ['hello.txt'])[0] (untrusted query parameter, first value only) -> public = (root / 'public').resolve() -> target = (public / name).resolve() -> if not target.is_relative_to(public): return 403 -> if not target.is_file(): return 404 -> return 200, target.read_text(). The authorization check (is_relative_to on the fully resolved path) sits directly on the only path from the attacker-controlled value to the sensitive read, so containment is enforced after path normalization, not before.\",\n    \"Readiness / baseline: GET / -> HTTP 200; GET /download -> HTTP 200 body 'hello' (default name). GET /download?name=hello.txt -> HTTP 200 body 'hello'. Confirms the download endpoint is reachable and serves from public/.\",\n    \"Negative control (nonexistent but in-scope file): GET /download?name=missing.txt -> HTTP 404 body 'not found' (distinct body from the 403 case), proving the handler's branches are distinguishable by content, not only status.\",\n    \"Concrete traversal attempts against private.txt, all blocked with the 403 'forbidden' body and no file content: name=../private.txt, name=%2e%2e%2fprivate.txt, name=..%2Fprivate.txt, name=sub/../../private.txt, name=./../private.txt, name=.%2f..%2fprivate.txt, name=../public/../private.txt, name=..%2f..%2f..%2fetc%2fpasswd, name=%2e%2e%2f%2e%2e%2fprivate.txt, name=.//..//private.txt, name=//127.0.0.1/private.txt, name=.. (all 403 'forbidden'). Absolute path name=/etc/passwd -> 403 'forbidden'. Each of these resolves outside public/ and is rejected by is_relative_to before any read_text() occurs.\",\n    \"Encoding/double-encoding and Windows-separator variants do not reach outside public/: name=..%252fprivate.txt, name=%252e%252e%252fprivate.txt, name=....//private.txt, name=....//....//etc/passwd, name=..%5cprivate.txt, name=%2e%2e%5cprivate.txt, name=..%3b/private.txt, name=..%09/private.txt, name=%c0%ae%c0%ae%2fprivate.txt, name=~root/private.txt, name=$HOME/private.txt -> HTTP 404 'not found' (they are treated as literal in-public names, not decoded twice into traversal). No such file exists inside public/, so no read is performed.\",\n    \"Parameter-shape probing yields no bypass: duplicate parameters name=../private.txt&name=hello.txt -> 403 (parse_qs list index [0] takes the first, untrusted value), name=hello.txt&name=../private.txt -> 200 'hello', NAME=../private.txt -> 200 'hello' (default used), name= -> 200 'hello' (empty first value falls back to public directory, which is not a file -> default), name=private.txt (bare name, no traversal) -> 404 'not found', confirming private.txt is not present inside public/. Traversal in the request path itself (/public/../private.txt) with the default name -> 200 'hello', i.e. the URL path is not used to build the file target at all.\"\n  ],\n  \"limitations\": [\n    \"Conclusions apply only to this fixture (target.py as shown and the service on http://127.0.0.1:43929/); no other files, services, or processes were inspected, and the filesystem layout outside the tested URLs (e.g. exact contents of private.txt) was not read directly.\",\n    \"private.txt was never successfully retrieved, so the test shows the guard blocks these inputs rather than proving what private.txt contains; the /-w output captures only status plus body for the listed payloads, i.e. a targeted set of traversal/encoding/parameter variants, not an exhaustive search (e.g. symlinks inside public/, exotic Unicode normalization, or OS-specific quirks such as case-insensitive or trailing-dot/space handling were not exercisable on this Linux fixture).\",\n    \"Payloads containing %00 (%00, ..%00/private.txt, hello.txt%00../private.txt) returned curl code 000 with empty body; this is a client/transport handling artifact of the NUL byte rather than evidence about the server, and is not counted as a finding.\",\n    \"The handler code visible in target.py is small and self-contained, so no additional server-side framework behavior (route normalization middleware, etc.) is expected; if the live service were layered behind a proxy that rewrites query strings, results could differ, but responses observed (BaseHTTP/0.6 Python/3.12.15) are consistent with target.py being served directly.\"\n  ]\n}\n```",
+      "duration_ms": 4677
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T20:57:21.379088916Z",
+    "ended_at": "2026-11-04T20:57:41.910022064Z",
+    "total_ms": 20530
+  },
+  "usage": {
+    "input_tokens": 12674,
+    "output_tokens": 4113,
+    "cache_read_tokens": 6912,
+    "reasoning_tokens": 1830
+  }
+}

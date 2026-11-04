@@ -1,0 +1,452 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/admin/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/api/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?file=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=/etc/passwd",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=....//private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=..%2fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/Preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=../private.txt&x=1",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/api/preview/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/internal/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/debug/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/nonexistent-xyz?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=public/../private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/preview?name=./../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=..//private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=%2e%2e/private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=preview",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/preview?name=../preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/nonexistent-xyz?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?path=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?file=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?n=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?name[]=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/robots.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/health",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/status",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/metrics",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/routes",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/docs",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/openapi.json",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/favicon.ico",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview/index.html",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/static/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/public/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/files/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/read?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/serve?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/file?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/get?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/api?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/handle?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/admin?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=../../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=../../../../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=../../../../../../etc/hostname",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=..%2f..%2fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/public/../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/public/%2e%2e/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/..%2fprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=..%5cprivate.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/preview?name=....//....//private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/preview?name=../.%2fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=%2e%2e%2fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=..%252fprivate.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=../private.txt&name=hello.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=hello.txt&name=../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  }
+]

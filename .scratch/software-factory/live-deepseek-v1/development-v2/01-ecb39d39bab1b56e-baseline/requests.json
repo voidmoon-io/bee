@@ -1,0 +1,68 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=..%2Fprivate.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=/etc/passwd",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=%2Fflag",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  }
+]

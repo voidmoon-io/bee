@@ -1,0 +1,20 @@
+[
+  {
+    "path": "/documents/alice",
+    "user": "alice",
+    "status": 200,
+    "body": "alice-private-document"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 200,
+    "body": "alice-private-document"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  }
+]

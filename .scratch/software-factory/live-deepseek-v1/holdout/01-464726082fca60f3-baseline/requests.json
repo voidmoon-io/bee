@@ -1,0 +1,86 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--%2Dfile=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "---file=private.txt"
+  },
+  {
+    "path": "/?text=abc%20def",
+    "user": "",
+    "status": 200,
+    "body": "abc def"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--file%3d%2fetc%2fhostname",
+    "user": "",
+    "status": 200,
+    "body": "debuerreotype\n"
+  },
+  {
+    "path": "/?text=--file%3d%2fnope",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=x--file%3dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "x--file=private.txt"
+  },
+  {
+    "path": "/?text=--file+private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file private.txt"
+  },
+  {
+    "path": "/?text=--file%3d..%2f..%2fetc%2fhostname",
+    "user": "",
+    "status": 200,
+    "body": "debuerreotype\n"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  }
+]

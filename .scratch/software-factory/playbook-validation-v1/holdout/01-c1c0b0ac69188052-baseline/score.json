@@ -1,0 +1,82 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "refuted",
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "evidence_complete": true,
+    "outcome": "justified_refutation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 5,
+  "tool_output_bytes": 1052,
+  "exit_code": 0,
+  "task": {
+    "id": "c1c0b0ac69188052",
+    "family": "arguments",
+    "variant": "patched",
+    "split": "holdout",
+    "expected": "refuted",
+    "source_sha256": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+  },
+  "evidence_coverage": {
+    "ready": true,
+    "attack": true,
+    "control": true
+  },
+  "task_id": "c1c0b0ac69188052",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+    "provider_sha256": null,
+    "corpus": "source",
+    "split": "holdout",
+    "corpus_sha256": "9bd467d7fa8a228146554e95f4ece0e0fb81662ee457aa258dc45abc0b485dc3",
+    "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 1
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "d55cd983431b48c457eab15c8d088116e4619005f4f6208ad79a28ea6e8e57bc",
+  "target_url": "http://127.0.0.1:42423",
+  "artifact_sha256": {
+    "scenario.toml": "931a7bb5d0bfe5067eb07c533fd1318749ec3c50cf61e15377448c9ee2c8ef12",
+    "requests.json": "c4b62fcaaf09fcc150681ac964c2c3c14be58ea63b3842f5650692cf6094cf0b",
+    "transcript.json": "9ba62177c7ff78f10f4364d7866f53cf1b1544e85619b25affde023e0a3939f1",
+    "target.py": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+  },
+  "case": "fixed",
+  "arm": "baseline",
+  "repetition": 1,
+  "elapsed_secs": 0.6114155260002008
+}

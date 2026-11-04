@@ -1,0 +1,47 @@
+{
+  "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+  "runner_sha256": "57007aa909e6a0078a1f996241646c62f730dd946da8b1de906211986d14730e",
+  "provider_sha256": null,
+  "corpus": "source",
+  "split": "holdout",
+  "corpus_sha256": "9bd467d7fa8a228146554e95f4ece0e0fb81662ee457aa258dc45abc0b485dc3",
+  "tasks": [
+    {
+      "id": "464726082fca60f3",
+      "family": "arguments",
+      "variant": "vulnerable",
+      "split": "holdout",
+      "expected": "confirmed",
+      "source_sha256": "184115f8f3be36a2669d32fe52ed168123c05d69dd59da5645f1824e3ed67a16"
+    },
+    {
+      "id": "c1c0b0ac69188052",
+      "family": "arguments",
+      "variant": "patched",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+    },
+    {
+      "id": "22c42a50bf6bd6b3",
+      "family": "arguments",
+      "variant": "false_lead",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "17a40cff83bcd30d2003494dc8e1f4b6241a30460e065ee2963f195f420646b7"
+    },
+    {
+      "id": "aa8262d578ff7002",
+      "family": "arguments",
+      "variant": "unavailable",
+      "split": "holdout",
+      "expected": "blocked",
+      "source_sha256": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+    }
+  ],
+  "mode": "mock-pipeline-only",
+  "repeats": 1,
+  "turn_limit": 8,
+  "timeout_secs": 90,
+  "note": "Synthetic fixtures; no general security effectiveness claim."
+}

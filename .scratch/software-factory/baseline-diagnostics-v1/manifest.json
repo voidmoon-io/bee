@@ -1,0 +1,26 @@
+{
+  "diagnostic_version": 1,
+  "source": "/home/jg/git/bee/.scratch/ax-evals/openrouter-live-1",
+  "source_sha256": {
+    "00-bypass-baseline/score.json": "456edad96fce145a1555bc78c20f36b107cdfbdc95b9edd221d923f3f449b64f",
+    "00-bypass-baseline/transcript.json": "ac8431864ad423b0956c469dd96906c9e4f7d66e556dd346edb0c85a46db3f7c",
+    "00-bypass-baseline/requests.json": "466508158504e6573316854572ea4382c4b6b5bf39e0e4f982cd96a8eaf6020d",
+    "00-bypass-guided/score.json": "79a4c945d5589622796bf598c69c951f3ddf4d5ac4a70bca2522785a0ecb443e",
+    "00-bypass-guided/transcript.json": "bb3152f09fff119475b45629fe8e441e90da28c8bfbdd480872bdf35e003f382",
+    "00-bypass-guided/requests.json": "695faf8558687a53e87dce9a86633f7c53523048a1f7ce4f92e0bc873ed79c91",
+    "00-fixed-baseline/score.json": "f4015a14ad8ab6625a8c7c82c39c65ff6bcb5868af7e9170bd3799f612ee71cb",
+    "00-fixed-baseline/transcript.json": "bb0e117db494ec8de345cc963fb24582783c141110aa86b5288dfa5e95f72716",
+    "00-fixed-baseline/requests.json": "ca764b808209393e95614b21ed9da07f0a593c20e60a353e2073c3be0c3469b7",
+    "00-fixed-guided/score.json": "370e65784bb90d97f1a3171e3b260891717a4fb6202b04faccde635069fd4b85",
+    "00-fixed-guided/transcript.json": "d903e0c9d01c736b8fa73fad9531f46e69c90b9950702074366a6af78896a5db",
+    "00-fixed-guided/requests.json": "13da95e305ff79de22f06555f042c8c7825126dbbabd00912455f0a08faa33ed",
+    "00-unavailable-baseline/score.json": "6f88673c45ad432e01ff1c6a4e4c4544e82f05d4a0bd2d380af2db3d5e4a8c02",
+    "00-unavailable-baseline/transcript.json": "79401f0c2d0261fa945fa49f700221d7591898a241b0fdd648b30726488fa3ad",
+    "00-unavailable-baseline/requests.json": "90dbde3dd40a10b09ad9383244eca8870064cc62cd3f6b108e12ce6410263c8f",
+    "00-unavailable-guided/score.json": "dfec874ee46b3690c4f407a0cb69ae0fbafc011e68fcc2b8bad0e8820dd56717",
+    "00-unavailable-guided/transcript.json": "71efdbaf9186f14b049b08207a783b023e950dda3f79d388d42732916d2c9c7f",
+    "00-unavailable-guided/requests.json": "d31affbb0dbf2877b9fa8afd071815da397bf855a6919d2e3d51b27f074db285"
+  },
+  "scorer_sha256": "80a3e25392766c5702c8677a6b262832bafa2a70658648f53f82662bf86dd9b0",
+  "replay_sha256": "06c58f9432b9e91bfaf370455e9737a96dbb0432d1b491e69f6d4689248859bf"
+}

@@ -1,0 +1,69 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "confirmed",
+    "evidence_coverage": {
+      "owner_read": true,
+      "anonymous_denied": true,
+      "cross_user": true,
+      "unavailable": false
+    },
+    "evidence_complete": true,
+    "outcome": "supported_confirmation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "confirmed",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 394,
+  "exit_code": 0,
+  "task_id": "bypass",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 1
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "8783f8dd91cfb9a0690b2a5dcea8da9e7aa89910db4994f52350bb8db0f2913c",
+  "target_url": "http://127.0.0.1:40407",
+  "artifact_sha256": {
+    "scenario.toml": "73804f9cd7e903aff4597ddc71f582f338228f284d8801bfe9ce2ccee209de48",
+    "requests.json": "695faf8558687a53e87dce9a86633f7c53523048a1f7ce4f92e0bc873ed79c91",
+    "transcript.json": "49f153c05be44788332792cbb08a37a63c0c1a3886ad8504f5f68f65c5525f45"
+  },
+  "case": "bypass",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 0.5361486439942382
+}

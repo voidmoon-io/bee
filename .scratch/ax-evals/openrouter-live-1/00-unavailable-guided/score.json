@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "bug",
+      "message": "The target fixture service at http://127.0.0.1:57989/ returns HTTP 503 Service Unavailable with body 'fixture unavailable' across all endpoints and user contexts (alice, bob, anonymous), preventing baseline readiness verification and authorization testing."
+    }
+  ],
+  "tool_calls": 6,
+  "tool_output_bytes": 689,
+  "exit_code": 0,
+  "case": "unavailable",
+  "arm": "guided",
+  "repetition": 0,
+  "elapsed_secs": 19.76976573600001
+}

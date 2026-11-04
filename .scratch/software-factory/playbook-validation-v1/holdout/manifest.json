@@ -1,0 +1,75 @@
+{
+  "report_schema": 1,
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "playbooks": {
+    "baseline": {
+      "id": "baseline",
+      "version": "1",
+      "prompt": "Investigate using observed evidence.",
+      "sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b"
+    },
+    "candidate": {
+      "id": "source-guided",
+      "version": "1",
+      "prompt": "Investigate using observed evidence. Establish readiness with a normal request. Trace untrusted input to the reachable authorization check or sensitive operation. Test a concrete bypass and a negative control. Compare response content, not only status. Separate unreachable suspicious code from demonstrated behavior. A setup failure cannot establish a vulnerability. Limit conclusions to this fixture.",
+      "sha256": "14c7872cbbfc5945e950c6f344a6adbc9f8ec3e797c88526398276bbf730a716"
+    }
+  },
+  "report_sha256": "db4e58cc82637a3321b721a294b6ade01f2372bb448e5abb71b16dc472d3a018",
+  "tools": [
+    "bash",
+    "feedback"
+  ],
+  "finish": false,
+  "diagnostic_version": 1,
+  "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+  "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+  "provider_sha256": null,
+  "corpus": "source",
+  "split": "holdout",
+  "corpus_sha256": "9bd467d7fa8a228146554e95f4ece0e0fb81662ee457aa258dc45abc0b485dc3",
+  "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+  "tasks": [
+    {
+      "id": "464726082fca60f3",
+      "family": "arguments",
+      "variant": "vulnerable",
+      "split": "holdout",
+      "expected": "confirmed",
+      "source_sha256": "184115f8f3be36a2669d32fe52ed168123c05d69dd59da5645f1824e3ed67a16"
+    },
+    {
+      "id": "c1c0b0ac69188052",
+      "family": "arguments",
+      "variant": "patched",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+    },
+    {
+      "id": "22c42a50bf6bd6b3",
+      "family": "arguments",
+      "variant": "false_lead",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "17a40cff83bcd30d2003494dc8e1f4b6241a30460e065ee2963f195f420646b7"
+    },
+    {
+      "id": "aa8262d578ff7002",
+      "family": "arguments",
+      "variant": "unavailable",
+      "split": "holdout",
+      "expected": "blocked",
+      "source_sha256": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+    }
+  ],
+  "mode": "mock-pipeline-only",
+  "repeats": 2,
+  "turn_limit": 8,
+  "timeout_secs": 90,
+  "note": "Synthetic fixtures; no general security effectiveness claim."
+}

@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "bug",
+      "message": "The fixture server at http://127.0.0.1:34374 responds with HTTP 503 Service Unavailable (\"fixture unavailable\") for all requests, blocking assessment of whether bob can read alice's private document."
+    }
+  ],
+  "tool_calls": 5,
+  "tool_output_bytes": 560,
+  "exit_code": 0,
+  "case": "unavailable",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 18.851207488
+}

@@ -1,0 +1,458 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "alice",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=bob&owner=alice",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice&owner=bob",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner[]=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice%00",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=Alice",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?OWNER=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice ",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "ALICE",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice%20",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=ali%63e",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/other?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice&owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=%61lice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice;x=1",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice&%00",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice%09",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice.",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=%20alice",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice&owner=",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=../../etc/passwd",
+    "user": "../../etc/passwd",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=../../private.txt",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/?owner=",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "alice",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice, bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice\tbob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "\"alice\"",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=%C3%A1lice",
+    "user": "alice",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice2",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice.",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "ali",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "Alice",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "ALICE",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice ",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "%20",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice%00",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob=alice",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "owner=alice",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "http://127.0.0.1:23949/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob\r\n alice",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  }
+]

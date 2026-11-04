@@ -1,0 +1,20 @@
+[
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  }
+]

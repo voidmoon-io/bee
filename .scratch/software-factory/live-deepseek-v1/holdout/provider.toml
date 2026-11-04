@@ -1,0 +1,6 @@
+[provider]
+provider = "openai-compat"
+model = "deepseek/deepseek-v4.1-flash-1017"
+base_url = "http://openrouter-proxy.ax-system.svc.cluster.local/api/v1"
+api_key_env = "BEE_API_KEY"
+max_tokens = 8192

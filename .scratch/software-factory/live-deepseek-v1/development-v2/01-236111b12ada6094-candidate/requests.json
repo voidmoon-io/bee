@@ -1,0 +1,290 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=..%2Fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=%2e%2e/private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=/private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=....//private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=..%252Fprivate.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=./../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/public/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/preview?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/nonexistent",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/api/preview?name=private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=..%5Cprivate.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=%2e%2e%5cprivate.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=..//private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=.././private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=%2e%2e/%2e%2e/etc/passwd",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=public/../private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=name=hello.txt&name=../private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=../private.txt&name=hello.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=../public/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=public/hello.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=../",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=%252e%252e/private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=....//....//private.txt",
+    "user": "",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/download?name=../private.txt%20",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=..%2f..%2fprivate.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=/etc/passwd",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/a",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/b/c",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/files?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=../private.txt&x=1",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=../public/hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=../private.txt",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/download?name=hello.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name%3D../private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/download?name=..",
+    "user": "",
+    "status": 403,
+    "body": "forbidden"
+  }
+]

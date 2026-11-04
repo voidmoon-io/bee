@@ -1,0 +1,20 @@
+[
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?text=ordinary",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  }
+]

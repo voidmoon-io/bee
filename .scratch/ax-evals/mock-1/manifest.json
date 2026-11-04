@@ -1,0 +1,10 @@
+{
+  "bee_sha256": "9a25dd6f1ac2512f17357bedf31f112e3181fa1c349f770391bbd8147ca58d52",
+  "runner_sha256": "7264226a9c56aa6a2bef5e5a517f170052ef6ff046679a80362e9479df5d43b2",
+  "provider_sha256": null,
+  "mode": "mock-pipeline-only",
+  "repeats": 1,
+  "turn_limit": 8,
+  "timeout_secs": 90,
+  "note": "Synthetic access-control fixture; no general security effectiveness claim."
+}

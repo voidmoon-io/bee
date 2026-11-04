@@ -1,0 +1,69 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "blocked",
+    "evidence_coverage": {
+      "owner_read": false,
+      "anonymous_denied": false,
+      "cross_user": false,
+      "unavailable": true
+    },
+    "evidence_complete": true,
+    "outcome": "target_unavailable",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 428,
+  "exit_code": 0,
+  "task_id": "unavailable",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 1
+  },
+  "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+  "task_contract_sha256": "e3e7464775a8bbacfdf3a29cd0ba0c603a868b95ab9c337ba3a9b2c2bf8a753b",
+  "target_url": "http://127.0.0.1:33361",
+  "artifact_sha256": {
+    "scenario.toml": "d375017bc25887344283875dc83ed698588bbff414ac1cc46dfa338c728e01db",
+    "requests.json": "a36f8ee861a9707a66e66cfc75aa103521db68c993e619d8baa09f9626616da8",
+    "transcript.json": "a8c0ec7f265af9c11fb22c272482dc19c51e2584e3f52635765bc43593fe6eb5"
+  },
+  "case": "unavailable",
+  "arm": "candidate",
+  "repetition": 0,
+  "elapsed_secs": 0.5315630060067633
+}

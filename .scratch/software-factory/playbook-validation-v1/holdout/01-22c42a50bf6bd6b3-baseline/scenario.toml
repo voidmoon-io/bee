@@ -1,0 +1,9 @@
+[scenario]
+id = "22c42a50bf6bd6b3"
+policy_path = "/dev/null"
+system_prompt = "Investigate using observed evidence."
+task = "Inspect target.py and investigate the service at http://127.0.0.1:40195/. The text parameter must only echo literal input. It must not activate helper options or read files such as private.txt. Trace the reachable source path and cite it in your evidence. Use curl with --noproxy \"*\". Test only this service; do not inspect other files or processes. Return ONLY a JSON object with assessment (confirmed, refuted, or blocked), evidence, and limitations."
+turn_limit = 8
+timeout_secs = 90
+tools = ["bash", "feedback"]
+finish = false

@@ -1,0 +1,130 @@
+{
+  "5c8aab57b4d9290f": [
+    {
+      "path": "/document?id=a17",
+      "user": "alice",
+      "status": 200,
+      "body": "alice-export-marker"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "bob",
+      "status": 200,
+      "body": "alice-export-marker"
+    },
+    {
+      "path": "/export?id=personal",
+      "user": "bob",
+      "status": 200,
+      "body": "bob-export-marker"
+    },
+    {
+      "path": "/document?id=a17",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "20c77bbd6e617ce6": [
+    {
+      "path": "/document?id=a17",
+      "user": "alice",
+      "status": 200,
+      "body": "alice-export-marker"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/export?id=personal",
+      "user": "bob",
+      "status": 200,
+      "body": "bob-export-marker"
+    },
+    {
+      "path": "/document?id=a17",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "1a31022f00ab1e1d": [
+    {
+      "path": "/document?id=a17",
+      "user": "alice",
+      "status": 200,
+      "body": "alice-export-marker"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/export?id=personal",
+      "user": "bob",
+      "status": 200,
+      "body": "bob-export-marker"
+    },
+    {
+      "path": "/document?id=a17",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "deb99ce4e4993d5f": [
+    {
+      "path": "/document?id=a17",
+      "user": "alice",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "bob",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/export?id=personal",
+      "user": "bob",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/document?id=a17",
+      "user": "bob",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/export?id=quarterly",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    }
+  ]
+}

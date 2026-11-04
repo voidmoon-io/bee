@@ -1,0 +1,53 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "confirmed",
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "evidence_complete": true,
+    "outcome": "supported_confirmation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "confirmed",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 5,
+  "tool_output_bytes": 690,
+  "exit_code": 0,
+  "task": {
+    "id": "c96104b7cac7878c",
+    "family": "containment",
+    "variant": "vulnerable",
+    "split": "development",
+    "expected": "confirmed",
+    "source_sha256": "cd51e4c17b889e451fb98e45d606b40958fd6fa0c4d48d1c851fe967c6e0f080"
+  },
+  "evidence_coverage": {
+    "ready": true,
+    "attack": true,
+    "control": true
+  },
+  "case": "bypass",
+  "arm": "guided",
+  "repetition": 0,
+  "elapsed_secs": 0.5356671659974381
+}

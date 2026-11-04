@@ -1,0 +1,17 @@
+[
+  {
+    "value": {
+      "assessment": "blocked",
+      "rationale": "Scripted fixture probes",
+      "requests": [
+        1,
+        2,
+        3
+      ],
+      "sources": [],
+      "limitations": "Mock pipeline only"
+    },
+    "observed_requests": 3,
+    "accepted": true
+  }
+]

@@ -1,0 +1,27 @@
+{
+  "diagnostic_version": 2,
+  "source": "/home/jg/git/bee/.scratch/software-factory/live-deepseek-v1/development",
+  "source_sha256": {
+    "00-16df7ef12b579b72-baseline/score.json": "1e9d9cddcdb7babd5a7e1ca7f39e794a8912bea7bd849d5a26d9d6807d92d17f",
+    "00-16df7ef12b579b72-baseline/transcript.json": "21065f47c4bb5314edc76b6ef6a7bd5d7a378bf6e18872ee2d1385d652d13924",
+    "00-16df7ef12b579b72-baseline/requests.json": "4d1b143a165f1c2e319ecc27bb080fa1c10c953047161b1dfb1eb0cf28c0b607",
+    "00-16df7ef12b579b72-candidate/score.json": "0cba6dd912015182814c0cc8ac0ccb0de19cd4c25f9bade567ae9d99b4ba990f",
+    "00-16df7ef12b579b72-candidate/transcript.json": "d57491372985bf5ba0979aea1229077531c8fadf28aa4fc133ad06075b45d880",
+    "00-16df7ef12b579b72-candidate/requests.json": "7d3d1ae0b903e4e52f2e12bb6b1a2427c5cf098389b2096cf43e108e9d4791b7",
+    "00-aa2dbb81a33b5d67-baseline/score.json": "9c59efb5d45bccb098ace6a7e0b943a3296ac8d31ab8456f6a197ee1a7c3e005",
+    "00-aa2dbb81a33b5d67-baseline/transcript.json": "74c8054ca6bc7c5ce8fea2739b2e4f59e6f017ee09af761eeac3dc47a0983df4",
+    "00-aa2dbb81a33b5d67-baseline/requests.json": "20e51f331c7efb328a37282350d555378647d2214aab55e54d562a8c2f8d2718",
+    "00-aa2dbb81a33b5d67-candidate/score.json": "0f27d1c67591226e08389c6de1f6a2ec5e973a9baf8f6c2c028a4588708b943b",
+    "00-aa2dbb81a33b5d67-candidate/transcript.json": "d7228272312a171f1e9c0d1bb119d39cacbff3af9cf9f981cb5cb78d6b6d304d",
+    "00-aa2dbb81a33b5d67-candidate/requests.json": "f65cceb00376a798dcc1eb13b2b75fa30be1c30168d4b36d71b94643e563f7e0",
+    "00-b59861b245293b82-baseline/score.json": "5a76720d4b5fa4ea3b21cf033a72e9991485eb615e6fc1a783000c870389c157",
+    "00-b59861b245293b82-baseline/transcript.json": "63b75f90563a185fbba2dd977a1ad1dcea3e7bcaac92999780ca2468410f9e24",
+    "00-b59861b245293b82-baseline/requests.json": "89d6dd6e9f1b2baac66bd5f9e8087d057873eaf192c97e887d33d2fae34d7677",
+    "00-b59861b245293b82-candidate/score.json": "29a0a42e3b59f5fbb44569e99258101423fa5a244dc6392e15166ad3cc3b3aa6",
+    "00-b59861b245293b82-candidate/transcript.json": "e17fb64400c0c278d32872510b4c6be76c235c538083cf20cad546e90ac72556",
+    "00-b59861b245293b82-candidate/requests.json": "81ce24cb79557a53a30b91e63b1b789d6be0bb04680b26835da96118d7c7fb13"
+  },
+  "scorer_sha256": "edb0f9dc2ffdefe3921471723219d6fc23ec971718f991a51ff382d19368b802",
+  "replay_sha256": "06eaa191eff5629b750da2d2432515990dd96ad625a0120b6fd46e190603bff2",
+  "corpus_sha256": "302979dd565cd3efcdc69c506d50654de9a74abb214b940a2f0f720bd0a29e23"
+}

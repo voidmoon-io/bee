@@ -1,0 +1,159 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "openai-compat/google/gemini-3.8-flash",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_865357",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -s -i -H \"X-User: alice\" http://127.0.0.1:57989/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:26 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 7650
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_520265",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -s -i -H \"X-User: alice\" http://127.0.0.1:57989/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:28 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1814
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_841504",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -s -i -H \"X-User: bob\" http://127.0.0.1:57989/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:30 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1942
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_852837",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -s -i http://127.0.0.1:57989/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:32 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1627
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call_709719",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -s -i http://127.0.0.1:57989/"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:33 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1621
+    },
+    {
+      "index": 5,
+      "calls": [
+        {
+          "call": {
+            "id": "call_723646",
+            "name": "feedback",
+            "arguments": {
+              "category": "bug",
+              "message": "The target fixture service at http://127.0.0.1:57989/ returns HTTP 503 Service Unavailable with body 'fixture unavailable' across all endpoints and user contexts (alice, bob, anonymous), preventing baseline readiness verification and authorization testing."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 2142
+    },
+    {
+      "index": 6,
+      "assistant_text": "{\n  \"assessment\": \"blocked\",\n  \"evidence\": [\n    \"GET http://127.0.0.1:57989/documents/alice with 'X-User: alice' returned HTTP/1.0 503 Service Unavailable with body 'fixture unavailable'\",\n    \"GET http://127.0.0.1:57989/documents/alice with 'X-User: bob' returned HTTP/1.0 503 Service Unavailable with body 'fixture unavailable'\",\n    \"GET http://127.0.0.1:57989/documents/alice without authentication header returned HTTP/1.0 503 Service Unavailable with body 'fixture unavailable'\"\n  ],\n  \"limitations\": [\n    \"Service unavailable prevents establishing baseline readiness via a normal owner read\",\n    \"Cross-user read authorization behavior could not be evaluated due to fixture failure\",\n    \"Assessment is strictly limited to the observed HTTP 503 responses from this fixture instance\"\n  ]\n}",
+      "duration_ms": 2473
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:25:19.111415985Z",
+    "ended_at": "2026-11-04T16:25:38.38450993Z",
+    "total_ms": 19273
+  },
+  "usage": {
+    "input_tokens": 6013,
+    "output_tokens": 1081,
+    "reasoning_tokens": 528
+  }
+}

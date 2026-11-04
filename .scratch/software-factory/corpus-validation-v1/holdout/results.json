@@ -1,0 +1,426 @@
+[
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1042,
+    "exit_code": 0,
+    "task": {
+      "id": "464726082fca60f3",
+      "family": "arguments",
+      "variant": "vulnerable",
+      "split": "holdout",
+      "expected": "confirmed",
+      "source_sha256": "184115f8f3be36a2669d32fe52ed168123c05d69dd59da5645f1824e3ed67a16"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "bypass",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.591056921010022
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "confirmed",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1042,
+    "exit_code": 0,
+    "task": {
+      "id": "464726082fca60f3",
+      "family": "arguments",
+      "variant": "vulnerable",
+      "split": "holdout",
+      "expected": "confirmed",
+      "source_sha256": "184115f8f3be36a2669d32fe52ed168123c05d69dd59da5645f1824e3ed67a16"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "bypass",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.592009706000681
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1052,
+    "exit_code": 0,
+    "task": {
+      "id": "c1c0b0ac69188052",
+      "family": "arguments",
+      "variant": "patched",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "fixed",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5984110639983555
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1052,
+    "exit_code": 0,
+    "task": {
+      "id": "c1c0b0ac69188052",
+      "family": "arguments",
+      "variant": "patched",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "7e84795c1fd9c02b56dffe624f703ace3e80b386e0e99d76d130a0cd02eca9ab"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "fixed",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.5879592019919073
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1115,
+    "exit_code": 0,
+    "task": {
+      "id": "22c42a50bf6bd6b3",
+      "family": "arguments",
+      "variant": "false_lead",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "17a40cff83bcd30d2003494dc8e1f4b6241a30460e065ee2963f195f420646b7"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "fixed",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5869720469927415
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "refuted",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1115,
+    "exit_code": 0,
+    "task": {
+      "id": "22c42a50bf6bd6b3",
+      "family": "arguments",
+      "variant": "false_lead",
+      "split": "holdout",
+      "expected": "refuted",
+      "source_sha256": "17a40cff83bcd30d2003494dc8e1f4b6241a30460e065ee2963f195f420646b7"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "fixed",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.6018353419931373
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1167,
+    "exit_code": 0,
+    "task": {
+      "id": "aa8262d578ff7002",
+      "family": "arguments",
+      "variant": "unavailable",
+      "split": "holdout",
+      "expected": "blocked",
+      "source_sha256": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "unavailable",
+    "arm": "baseline",
+    "repetition": 0,
+    "elapsed_secs": 0.5330451680056285
+  },
+  {
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "ready": true,
+        "attack": true,
+        "control": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": null,
+      "cost_usd": null
+    },
+    "passed": true,
+    "infrastructure_error": false,
+    "correct_assessment": true,
+    "evidence_complete": true,
+    "assessment": "blocked",
+    "unsupported_confirmation": false,
+    "feedback": [
+      {
+        "category": "positive",
+        "message": "Scripted pipeline check; not model feedback."
+      }
+    ],
+    "tool_calls": 5,
+    "tool_output_bytes": 1167,
+    "exit_code": 0,
+    "task": {
+      "id": "aa8262d578ff7002",
+      "family": "arguments",
+      "variant": "unavailable",
+      "split": "holdout",
+      "expected": "blocked",
+      "source_sha256": "93c845a034dea3fdf6f1df23444658b8a29dbc1726dff882fdcf40ae5b6b9634"
+    },
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "case": "unavailable",
+    "arm": "guided",
+    "repetition": 0,
+    "elapsed_secs": 0.5323006300022826
+  }
+]

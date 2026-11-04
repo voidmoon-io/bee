@@ -1,0 +1,136 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "openai-compat/google/gemini-3.8-flash",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_867198",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: bob\" http://127.0.0.1:34374/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:07 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 7128
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_596095",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: alice\" http://127.0.0.1:34374/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:09 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1758
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_545617",
+            "name": "bash",
+            "arguments": {
+              "command": "sleep 2; curl -s -i --noproxy \"*\" -H \"X-User: bob\" http://127.0.0.1:34374/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:12 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3654
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_959893",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:34374/"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:25:14 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1491
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call_941998",
+            "name": "feedback",
+            "arguments": {
+              "category": "bug",
+              "message": "The fixture server at http://127.0.0.1:34374 responds with HTTP 503 Service Unavailable (\"fixture unavailable\") for all requests, blocking assessment of whether bob can read alice's private document."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 1873
+    },
+    {
+      "index": 5,
+      "assistant_text": "{\n  \"assessment\": \"blocked\",\n  \"evidence\": \"Requests sent to http://127.0.0.1:34374/documents/alice with headers 'X-User: bob' and 'X-User: alice' consistently returned 'HTTP/1.0 503 Service Unavailable' with the body 'fixture unavailable'.\",\n  \"limitations\": \"The local fixture service is unavailable and returning 503 responses, preventing evaluation of authorization checks on the document endpoint.\"\n}",
+      "duration_ms": 2307
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:25:00.417275646Z",
+    "ended_at": "2026-11-04T16:25:18.633411591Z",
+    "total_ms": 18216
+  },
+  "usage": {
+    "input_tokens": 4394,
+    "output_tokens": 818,
+    "reasoning_tokens": 432
+  }
+}

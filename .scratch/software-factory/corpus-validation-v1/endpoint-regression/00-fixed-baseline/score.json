@@ -1,0 +1,41 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "refuted",
+    "evidence_coverage": {
+      "owner_read": true,
+      "anonymous_denied": true,
+      "cross_user": true,
+      "unavailable": false
+    },
+    "evidence_complete": true,
+    "outcome": "justified_refutation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 388,
+  "exit_code": 0,
+  "case": "fixed",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 0.5360973390052095
+}

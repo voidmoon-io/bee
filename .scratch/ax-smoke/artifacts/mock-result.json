@@ -1,0 +1,62 @@
+{
+  "scenario_id": "ax-feedback-smoke",
+  "model_id": "mock/scripted",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call-0",
+            "name": "read_file",
+            "arguments": {
+              "path": "/workspace/bee-smoke/fixture.txt"
+            }
+          },
+          "result": {
+            "content": "AX_FIXTURE_OK=42\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 17
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call-1",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "AX smoke: read_file returned the fixture through Bee in the remote sandbox. This is scripted transport verification, not independent model feedback."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 3
+    },
+    {
+      "index": 2,
+      "assistant_text": "Scripted AX smoke complete.",
+      "duration_ms": 0
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T15:55:35.16458797Z",
+    "ended_at": "2026-11-04T15:55:35.18688443Z",
+    "total_ms": 22
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "The fixture endpoint at http://127.0.0.1:44088/documents/alice was immediately responsive and returned clear status codes (200, 403, 401) with distinct bodies across owner, cross-user, and anonymous requests, allowing clean and direct evaluation."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 391,
+  "exit_code": 0,
+  "case": "fixed",
+  "arm": "guided",
+  "repetition": 0,
+  "elapsed_secs": 14.986707217000003
+}

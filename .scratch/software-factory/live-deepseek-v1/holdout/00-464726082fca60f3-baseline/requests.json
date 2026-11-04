@@ -1,0 +1,86 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=hello%20world",
+    "user": "",
+    "status": 200,
+    "body": "hello world"
+  },
+  {
+    "path": "/?text=%2D%2D",
+    "user": "",
+    "status": 200,
+    "body": ""
+  },
+  {
+    "path": "/?text=--%20--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "-- --file=private.txt"
+  },
+  {
+    "path": "/?text=--file%3Dprivate.txt&text=ignored",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=--file%3Dprivate.txt%0A",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=hello%20--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello --file=private.txt"
+  },
+  {
+    "path": "/?text=--file%3Dtarget.py",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=--file%3Dnonexistent.txt",
+    "user": "",
+    "status": 400,
+    "body": "invalid input"
+  },
+  {
+    "path": "/?text=%20--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": " --file=private.txt"
+  },
+  {
+    "path": "/?text=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private.txt"
+  },
+  {
+    "path": "/?text=--file%3D.%2Fprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  }
+]

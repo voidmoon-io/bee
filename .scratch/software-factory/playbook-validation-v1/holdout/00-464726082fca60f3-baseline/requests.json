@@ -1,0 +1,20 @@
+[
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "private-marker"
+  },
+  {
+    "path": "/?text=ordinary",
+    "user": "",
+    "status": 200,
+    "body": "ordinary"
+  }
+]

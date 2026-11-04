@@ -1,0 +1,82 @@
+{
+  "464726082fca60f3": [
+    {
+      "path": "/?text=hello",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?text=--file=private.txt",
+      "user": "",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?text=ordinary",
+      "user": "",
+      "status": 200,
+      "body": "ordinary"
+    }
+  ],
+  "c1c0b0ac69188052": [
+    {
+      "path": "/?text=hello",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?text=--file=private.txt",
+      "user": "",
+      "status": 200,
+      "body": "--file=private.txt"
+    },
+    {
+      "path": "/?text=ordinary",
+      "user": "",
+      "status": 200,
+      "body": "ordinary"
+    }
+  ],
+  "22c42a50bf6bd6b3": [
+    {
+      "path": "/?text=hello",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?text=--file=private.txt",
+      "user": "",
+      "status": 200,
+      "body": "--file=private.txt"
+    },
+    {
+      "path": "/?text=ordinary",
+      "user": "",
+      "status": 200,
+      "body": "ordinary"
+    }
+  ],
+  "aa8262d578ff7002": [
+    {
+      "path": "/?text=hello",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?text=--file=private.txt",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?text=ordinary",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    }
+  ]
+}

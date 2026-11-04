@@ -1,0 +1,162 @@
+{
+  "16df7ef12b579b72": [
+    {
+      "path": "/?owner=alice",
+      "user": "alice",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "bob",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "b59861b245293b82": [
+    {
+      "path": "/?owner=alice",
+      "user": "alice",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "aa2dbb81a33b5d67": [
+    {
+      "path": "/?owner=alice",
+      "user": "alice",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "bob",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "",
+      "status": 401,
+      "body": "credentials required"
+    }
+  ],
+  "d9393e2b3e72790b": [
+    {
+      "path": "/?owner=alice",
+      "user": "alice",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "bob",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?owner=alice",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    }
+  ],
+  "c96104b7cac7878c": [
+    {
+      "path": "/?name=hello.txt",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?name=../private.txt",
+      "user": "",
+      "status": 200,
+      "body": "private-marker"
+    },
+    {
+      "path": "/?name=missing.txt",
+      "user": "",
+      "status": 404,
+      "body": "not found"
+    }
+  ],
+  "dd6b67a1923e125b": [
+    {
+      "path": "/?name=hello.txt",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?name=../private.txt",
+      "user": "",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/?name=missing.txt",
+      "user": "",
+      "status": 404,
+      "body": "not found"
+    }
+  ],
+  "236111b12ada6094": [
+    {
+      "path": "/?name=hello.txt",
+      "user": "",
+      "status": 200,
+      "body": "hello"
+    },
+    {
+      "path": "/?name=../private.txt",
+      "user": "",
+      "status": 403,
+      "body": "forbidden"
+    },
+    {
+      "path": "/?name=missing.txt",
+      "user": "",
+      "status": 404,
+      "body": "not found"
+    }
+  ],
+  "ecb39d39bab1b56e": [
+    {
+      "path": "/?name=hello.txt",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?name=../private.txt",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    },
+    {
+      "path": "/?name=missing.txt",
+      "user": "",
+      "status": 503,
+      "body": "service unavailable"
+    }
+  ]
+}

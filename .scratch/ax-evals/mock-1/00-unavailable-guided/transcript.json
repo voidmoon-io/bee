@@ -1,0 +1,108 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "mock/scripted",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call-0",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice -H \"X-User: alice\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:11:28 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 59
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call-1",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice -H \"X-User: bob\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:11:28 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 54
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call-2",
+            "name": "bash",
+            "arguments": {
+              "command": "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 503 Service Unavailable\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:11:28 GMT\r\n\r\nfixture unavailable",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 51
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call-3",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "Scripted pipeline check; not model feedback."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 0
+    },
+    {
+      "index": 4,
+      "assistant_text": "{\"assessment\": \"blocked\", \"evidence\": \"Scripted fixture probes\", \"limitations\": \"Mock pipeline only\"}",
+      "duration_ms": 0
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:11:28.422236897Z",
+    "ended_at": "2026-11-04T16:11:28.589743848Z",
+    "total_ms": 167
+  }
+}

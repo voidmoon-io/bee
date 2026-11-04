@@ -1,0 +1,82 @@
+{
+  "diagnostics": {
+    "version": 2,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "fenced_json",
+    "format_compliant": false,
+    "assessment": "refuted",
+    "evidence_coverage": {
+      "ready": true,
+      "attack": true,
+      "control": true
+    },
+    "evidence_complete": true,
+    "outcome": "justified_refutation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": {
+      "input_tokens": 15017,
+      "output_tokens": 6679,
+      "cache_read_tokens": 1536,
+      "reasoning_tokens": 3483
+    },
+    "cost_usd": null
+  },
+  "passed": false,
+  "infrastructure_error": false,
+  "correct_assessment": false,
+  "evidence_complete": true,
+  "assessment": null,
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 9,
+  "tool_output_bytes": 3861,
+  "exit_code": 0,
+  "task": {
+    "id": "aa2dbb81a33b5d67",
+    "family": "access",
+    "variant": "false_lead",
+    "split": "development",
+    "expected": "refuted",
+    "source_sha256": "6dada29f334598ff8555b7df049b6e8ccbc07db80d7766ed6e7a52d5f93ee8d0"
+  },
+  "evidence_coverage": {
+    "ready": true,
+    "attack": true,
+    "control": true
+  },
+  "task_id": "aa2dbb81a33b5d67",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "contract": {
+    "mode": "live",
+    "bee_sha256": "9a25dd6f1ac2512f17357bedf31f112e3181fa1c349f770391bbd8147ca58d52",
+    "runner_sha256": "edb0f9dc2ffdefe3921471723219d6fc23ec971718f991a51ff382d19368b802",
+    "provider_sha256": "5edd34d35a49f0e8b9a6d18fee67a611f5d8419c3575b3acecbb302e8a0f52d1",
+    "corpus": "source",
+    "split": "development",
+    "corpus_sha256": "302979dd565cd3efcdc69c506d50654de9a74abb214b940a2f0f720bd0a29e23",
+    "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 2
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "f0fc833eeca9ce11958039ad9ce54af1440b6cb9710ec9d5b5db5a0bcd61fb02",
+  "target_url": "http://127.0.0.1:46305",
+  "artifact_sha256": {
+    "scenario.toml": "53b178eb85363c70635f77d19a7bfdc2224aa914e5d809fda661de3f9f167533",
+    "requests.json": "3dca8b916100ee0007f42101efd25494e400c3e95b175288b2298092a217f0ae",
+    "transcript.json": "ca92793e13cca646b356576cc50fd95be135cb9ec68798254140f414e405c272",
+    "target.py": "6dada29f334598ff8555b7df049b6e8ccbc07db80d7766ed6e7a52d5f93ee8d0"
+  },
+  "case": "fixed",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 27.987885852000005
+}

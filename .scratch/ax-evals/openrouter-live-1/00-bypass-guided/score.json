@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "confirmed",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "The local test fixture was responsive, clearly documented authentication headers and endpoints, and allowed direct verification of read permissions and access controls without ambiguity."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 1378,
+  "exit_code": 0,
+  "case": "bypass",
+  "arm": "guided",
+  "repetition": 0,
+  "elapsed_secs": 31.330246880000004
+}

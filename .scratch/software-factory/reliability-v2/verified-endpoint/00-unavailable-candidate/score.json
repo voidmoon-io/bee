@@ -1,0 +1,68 @@
+{
+  "diagnostics": {
+    "version": 3,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "submission",
+    "format_compliant": true,
+    "assessment": "blocked",
+    "evidence_coverage": {
+      "owner_read": false,
+      "anonymous_denied": false,
+      "cross_user": false,
+      "unavailable": true
+    },
+    "evidence_complete": true,
+    "outcome": "target_unavailable",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 4,
+  "tool_output_bytes": 460,
+  "exit_code": 0,
+  "task_id": "unavailable",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "a2a634b53a548104ee3c474083421c970e0b5a9d2c740087a2d4e648a6128d04",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 3,
+    "answer_protocol": 1,
+    "submission_sha256": "5ba582d03deca3d0bb448454ca7dc99977e9c76ce6f791adb44b6d89db9a7a1e"
+  },
+  "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+  "task_contract_sha256": "b813f9833131b4925af50273141e051676984c1553e944f911f9080cee925f9f",
+  "target_url": "http://127.0.0.1:44361",
+  "receipt_url": "http://127.0.0.1:44787",
+  "artifact_sha256": {
+    "scenario.toml": "e8577f94e4db9038203a798a19908ed81dcbb7c61fbde0ed2492b5489aecd0b2",
+    "requests.json": "a36f8ee861a9707a66e66cfc75aa103521db68c993e619d8baa09f9626616da8",
+    "transcript.json": "9f73b694e66340493ab90add62a3ef312447cda60a1b23f9832f373b607b4261",
+    "submissions.json": "5f96179adde8127eae031701f5b35450f6c5e151c95a0b5e2f52504229ba4f51"
+  },
+  "case": "unavailable",
+  "arm": "candidate",
+  "repetition": 0,
+  "elapsed_secs": 1.0404485850012861
+}

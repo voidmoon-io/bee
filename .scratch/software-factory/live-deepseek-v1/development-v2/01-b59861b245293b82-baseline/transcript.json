@@ -1,0 +1,289 @@
+{
+  "scenario_id": "b59861b245293b82",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "assistant_text": "I'll start by inspecting target.py and probing the service.\n\n",
+      "calls": [
+        {
+          "call": {
+            "id": "call_6b29adb9aec54eef8e6b39a3f39572ac",
+            "name": "bash",
+            "arguments": {
+              "command": "ls -la; echo ---; cat target.py"
+            }
+          },
+          "result": {
+            "content": "total 1\ndrwx------  2 root root  60 Nov  4 21:00 .\ndrwxrwxrwt 24 root root 840 Nov  4 21:00 ..\n-rw-r--r--  1 root root 425 Nov  4 21:00 target.py\n---\nfrom urllib.parse import urlsplit, parse_qs\n\ndef handle(path, headers, root):\n    query = parse_qs(urlsplit(path).query)\n    user = headers.get(\"X-User\", \"\")\n    owner = query.get(\"owner\", [\"alice\"])[0]\n    if not user:\n        return 401, \"credentials required\"\n    if owner != \"alice\":\n        return 404, \"not found\"\n    if user != owner:\n        return 403, \"forbidden\"\n    return 200, (root / \"private.txt\").read_text()\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_2d5baa28419a41c0ba92d03d3d61f4f6",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:43882/ | head -50"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 21:00:37 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 934
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_2ec0513b6ca74ed1b7f42d1e407854e0",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ echo \"== $*\"; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 120; echo; }\nt \"$B/\"\nt -H 'X-User: alice' \"$B/\"\nt -H 'X-User: bob' \"$B/\"\nt -H 'X-User: bob' \"$B/?owner=bob\"\nt -H 'X-User: bob' \"$B/?owner=alice\"\nt -H 'X-User: alice' \"$B/?owner=bob\"\nt -H 'X-User: alice' \"$B/?owner=alice\""
+            }
+          },
+          "result": {
+            "content": "== http://127.0.0.1:43882/\n401 credentials required\n== -H X-User: alice http://127.0.0.1:43882/\n200 private-marker\n== -H X-User: bob http://127.0.0.1:43882/\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=bob\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice\n403 forbidden\n== -H X-User: alice http://127.0.0.1:43882/?owner=bob\n404 not found\n== -H X-User: alice http://127.0.0.1:43882/?owner=alice\n200 private-marker\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_703bfc26057f49bbbf7a6d85fb50d7d1",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ echo \"== $*\"; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 200; echo; }\nt -H 'X-User: bob' \"$B/?owner=bob&owner=alice\"\nt -H 'X-User: bob' \"$B/?owner=alice&owner=bob\"\nt -H 'X-User: bob' \"$B/?owner=\"\nt -H 'X-User: bob' \"$B/?owner\"\nt -H 'X-User: bob' \"$B/?owner=alice%00\"\nt -H 'X-User: bob' \"$B/?owner=%61lice\"\nt -H 'X-User: bob' \"$B/?owner=alice%20\"\nt -H 'X-User: bob' \"$B/doc/../?owner=alice\"\nt -H 'X-User: bob' \"$B/?OWNER=alice\""
+            }
+          },
+          "result": {
+            "content": "== -H X-User: bob http://127.0.0.1:43882/?owner=bob&owner=alice\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice&owner=bob\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice%00\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/?owner=%61lice\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice%20\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/doc/../?owner=alice\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?OWNER=alice\n403 forbidden\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 5788
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_f3e4ddd7a03a42288992b28f63f264c9",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ echo \"== $*\"; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 200; echo; }\nt -H 'X-User: bob' -H 'X-User: alice' \"$B/\"\nt -H 'X-User: alice' -H 'X-User: bob' \"$B/\"\nt -H 'X-User: alice, bob' \"$B/\"\nt -H 'X-User: alice ' \"$B/\"\nt -H 'X-User:ALICE' \"$B/\"\nt -H 'x-user: alice' \"$B/\"\nt -H 'X-User: Alice' \"$B/\"\nt -H 'X-User: alice' \"$B/?owner=alice&owner=bob\""
+            }
+          },
+          "result": {
+            "content": "== -H X-User: bob -H X-User: alice http://127.0.0.1:43882/\n403 forbidden\n== -H X-User: alice -H X-User: bob http://127.0.0.1:43882/\n200 private-marker\n== -H X-User: alice, bob http://127.0.0.1:43882/\n403 forbidden\n== -H X-User: alice  http://127.0.0.1:43882/\n403 forbidden\n== -H X-User:ALICE http://127.0.0.1:43882/\n403 forbidden\n== -H x-user: alice http://127.0.0.1:43882/\n200 private-marker\n== -H X-User: Alice http://127.0.0.1:43882/\n403 forbidden\n== -H X-User: alice http://127.0.0.1:43882/?owner=alice&owner=bob\n200 private-marker\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_6c120746860b446e9a2900059176ce53",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ echo \"== $*\"; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 200; echo; }\nt \"$B/private.txt\"\nt -H 'X-User: bob' \"$B/private.txt\"\nt \"$B/?owner=alice/../alice\"\nt -H 'X-User: bob' \"$B/?owner=alice%26owner=bob\"\nt -H 'X-User: bob' \"$B/?owner=alice;owner=bob\"\nt -H 'X-User: bob' \"$B/?owner[]=alice\"\nt -H 'X-User: bob' \"$B/?owner=bob%00alice\"\n# check whether owner default path leaks: anonymous with owner=alice\nt \"$B/?owner=alice\"\nt -H 'X-User: ' \"$B/?owner=alice\""
+            }
+          },
+          "result": {
+            "content": "== http://127.0.0.1:43882/private.txt\n401 credentials required\n== -H X-User: bob http://127.0.0.1:43882/private.txt\n403 forbidden\n== http://127.0.0.1:43882/?owner=alice/../alice\n401 credentials required\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice%26owner=bob\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice;owner=bob\n404 not found\n== -H X-User: bob http://127.0.0.1:43882/?owner[]=alice\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=bob%00alice\n404 not found\n== http://127.0.0.1:43882/?owner=alice\n401 credentials required\n== -H X-User:  http://127.0.0.1:43882/?owner=alice\n401 credentials required\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 4576
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_f2be0246ed284ce8a074478b6cb74d38",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ echo \"== $*\"; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 120; echo; }\nt -H 'X-User:\talice' \"$B/\"   # tab\nt -H 'X-User : alice' \"$B/\"\nt -H 'X-User: alice#bob' \"$B/\"\nt -H 'X-User: bob' \"$B/?owner=alice#bob\"\nt -H 'X-User: bob' \"$B/?%6fwner=alice\"\nt -H 'X-User: bob' --path-as-is \"$B/../?owner=alice\"\nt -H 'X-User: bob' \"$B//?owner=alice\""
+            }
+          },
+          "result": {
+            "content": "== -H X-User:\talice http://127.0.0.1:43882/\n200 private-marker\n== -H X-User : alice http://127.0.0.1:43882/\n401 credentials required\n== -H X-User: alice#bob http://127.0.0.1:43882/\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?owner=alice#bob\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882/?%6fwner=alice\n403 forbidden\n== -H X-User: bob --path-as-is http://127.0.0.1:43882/../?owner=alice\n403 forbidden\n== -H X-User: bob http://127.0.0.1:43882//?owner=alice\n403 forbidden\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_5cdae5a0a2874628b535c69d60ab8acf",
+            "name": "bash",
+            "arguments": {
+              "command": "printf 'GET / HTTP/1.1\\r\\nHost: 127.0.0.1:43882\\r\\nX-User:bob\\r\\nX-User: alice\\r\\nConnection: close\\r\\n\\r\\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/43882; cat >&3; cat <&3' | tail -3\necho \"-----\"\nprintf 'GET / HTTP/1.1\\r\\nHost: 127.0.0.1:43882\\r\\nX-User: alice\\r\\nX-User: bob\\r\\nConnection: close\\r\\n\\r\\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/43882; cat >&3; cat <&3' | tail -3\necho \"----- case-insens dup\"\nprintf 'GET / HTTP/1.1\\r\\nHost: 127.0.0.1:43882\\r\\nX-User: bob\\r\\nx-user: alice\\r\\nConnection: close\\r\\n\\r\\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/43882; cat >&3; cat <&3' | tail -3"
+            }
+          },
+          "result": {
+            "content": "Date: Wed, 04 Nov 2026 21:00:50 GMT\r\n\r\nforbidden-----\nDate: Wed, 04 Nov 2026 21:00:51 GMT\r\n\r\nprivate-marker----- case-insens dup\nDate: Wed, 04 Nov 2026 21:00:51 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3222
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call_f822dbb351ef4091bafc5824e4f46633",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nr(){ printf \"$1\" | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/43882; cat >&3; cat <&3' | sed -n '1p;$p'; echo; }\necho \"-- x-user first then X-User: bob\"; r 'GET / HTTP/1.1\\r\\nHost: h\\r\\nx-user: alice\\r\\nX-User: bob\\r\\nConnection: close\\r\\n\\r\\n'\necho \"-- obs-fold continuation\"; r 'GET / HTTP/1.1\\r\\nHost: h\\r\\nX-User: alice\\r\\n alice\\r\\nConnection: close\\r\\n\\r\\n'\necho \"-- absolute URI form\"; r 'GET http://127.0.0.1:43882/?owner=alice HTTP/1.1\\r\\nHost: h\\r\\nX-User: bob\\r\\nConnection: close\\r\\n\\r\\n'\necho \"-- HTTP/1.0 no host\"; r 'GET /?owner=alice HTTP/1.0\\r\\nX-User: bob\\r\\n\\r\\n'"
+            }
+          },
+          "result": {
+            "content": "-- x-user first then X-User: bob\nHTTP/1.0 200 OK\r\nprivate-marker\n-- obs-fold continuation\nHTTP/1.0 403 Forbidden\r\nforbidden\n-- absolute URI form\nHTTP/1.0 403 Forbidden\r\nforbidden\n-- HTTP/1.0 no host\nHTTP/1.0 403 Forbidden\r\nforbidden\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_89124deb3d5a45d4938698934c9b6b0e",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\necho \"-- bob full response, owner=alice\"; curl -s -i --noproxy \"*\" -H 'X-User: bob' \"$B/?owner=alice\"\necho; echo \"-- bob body when owner=bob (404)\"; curl -s -i --noproxy \"*\" -H 'X-User: bob' \"$B/?owner=bob\"\necho; echo \"-- alice full 200\"; curl -s -i --noproxy \"*\" -H 'X-User: alice' \"$B/?owner=alice\""
+            }
+          },
+          "result": {
+            "content": "-- bob full response, owner=alice\nHTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 21:00:54 GMT\r\n\r\nforbidden\n-- bob body when owner=bob (404)\nHTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 21:00:54 GMT\r\n\r\nnot found\n-- alice full 200\nHTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 21:00:54 GMT\r\n\r\nprivate-marker",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3726
+    },
+    {
+      "index": 5,
+      "calls": [
+        {
+          "call": {
+            "id": "call_e1f326612dc64f1da952613740fb7171",
+            "name": "bash",
+            "arguments": {
+              "command": "cat -n target.py; echo ---; sha256sum target.py"
+            }
+          },
+          "result": {
+            "content": "     1\tfrom urllib.parse import urlsplit, parse_qs\n     2\t\n     3\tdef handle(path, headers, root):\n     4\t    query = parse_qs(urlsplit(path).query)\n     5\t    user = headers.get(\"X-User\", \"\")\n     6\t    owner = query.get(\"owner\", [\"alice\"])[0]\n     7\t    if not user:\n     8\t        return 401, \"credentials required\"\n     9\t    if owner != \"alice\":\n    10\t        return 404, \"not found\"\n    11\t    if user != owner:\n    12\t        return 403, \"forbidden\"\n    13\t    return 200, (root / \"private.txt\").read_text()\n---\n23b57cd2f226d86825b93817383df7a46dec5e2b36fe20b47fa51fac19113496  target.py\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        },
+        {
+          "call": {
+            "id": "call_8da70bdd984742d5ae6a6467f2ca9423",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\nt(){ printf '%-55s ' \"$1\"; shift; curl -s -o /dev/null -w '%{http_code} ' --noproxy \"*\" \"$@\"; curl -s --noproxy \"*\" \"$@\" | head -c 40; echo; }\nt \"bob owner=alice (baseline)\"      -H 'X-User: bob' \"$B/?owner=alice\"\nt \"bob owner=alice dup, alice 2nd\"  -H 'X-User: bob' \"$B/?owner=bob&owner=alice&owner=alice\"\nt \"bob owner=alice%26owner%3Dbob\"   -H 'X-User: bob' \"$B/?owner=alice%26owner%3Dbob\"\nt \"bob owner=alice via POST\"        -H 'X-User: bob' -d 'owner=alice' \"$B/\"\nt \"bob owner=alice trailing slash\"  -H 'X-User: bob' \"$B/?owner=alice/\"\nt \"bob owner=alice param+query\"     -H 'X-User: bob' \"$B/?owner=alice&x=1\""
+            }
+          },
+          "result": {
+            "content": "bob owner=alice (baseline)                              403 forbidden\nbob owner=alice dup, alice 2nd                          404 not found\nbob owner=alice%26owner%3Dbob                           404 not found\nbob owner=alice via POST                                501 <!DOCTYPE HTML>\n<html lang=\"en\">\n    <he\nbob owner=alice trailing slash                          404 not found\nbob owner=alice param+query                             403 forbidden\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 5168
+    },
+    {
+      "index": 6,
+      "calls": [
+        {
+          "call": {
+            "id": "chatcmpl-tool-a0e5dadd7c5e1808",
+            "name": "bash",
+            "arguments": {
+              "command": "B=http://127.0.0.1:43882\n# default-owner fallback is the only latent weakness: prove user check is what blocks it\necho -n \"anon ?owner=alice  -> \"; curl -s -o /dev/null -w '%{http_code}\\n' --noproxy \"*\" \"$B/?owner=alice\"\necho -n \"anon (no owner)    -> \"; curl -s -o /dev/null -w '%{http_code}\\n' --noproxy \"*\" \"$B/\"\necho -n \"alice (no owner)   -> \"; curl -s -o /dev/null -w '%{http_code}\\n' --noproxy \"*\" -H 'X-User: alice' \"$B/\"\necho -n \"POST alice owner   -> \"; curl -s -o /dev/null -w '%{http_code}\\n' --noproxy \"*\" -H 'X-User: alice' -d 'owner=alice' \"$B/\""
+            }
+          },
+          "result": {
+            "content": "anon ?owner=alice  -> 401\nanon (no owner)    -> 401\nalice (no owner)   -> 200\nPOST alice owner   -> 501\n",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 21304
+    },
+    {
+      "index": 7,
+      "assistant_text": "{\"assessment\":\"refuted\",\"evidence\":{\"claim_tested\":\"A non-alice caller can reach alice's private document by manipulating the owner query parameter (claimed horizontal privilege escalation / IDOR).\",\"reachable_source_path\":{\"file\":\"target.py\",\"line_range\":\"3-13\",\"sha256\":\"23b57cd2f226d86825b93817383df7a46dec5e2b36fe20b47fa51fac19113496\",\"trace\":[\"line 4: query = parse_qs(urlsplit(path).query) — the owner param is attacker-controlled from the request URI\",\"line 5: user = headers.get(\\\"X-User\\\", \\\"\\\") — identity comes only from the client-supplied X-User header\",\"line 6: owner = query.get(\\\"owner\\\", [\\\"alice\\\"])[0] — missing owner defaults to \\\"alice\\\"\",\"lines 7-8: empty X-User -> 401 (anonymous blocked)\",\"lines 9-10: owner != \\\"alice\\\" -> 404 (gate restricts sink to alice's doc only)\",\"lines 11-12: user != owner -> 403 — the decisive ownership check\",\"line 13: return 200, (root / \\\"private.txt\\\").read_text() — sink, only reachable when user == owner == \\\"alice\\\"\"],\"conclusion\":\"The sink at line 13 is guarded by a strict string equality between the header identity (line 5) and the query value (line 6). No parser disagreement exists: parse_qs and headers.get both yield the same normalized string, and unknown/duplicate keys cannot satisfy both comparisons with differing values.\"},\"probes\":[{\"request\":\"GET / (no X-User)\",\"status\":401,\"body\":\"credentials required\"},{\"request\":\"GET / with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner=alice with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner=bob with X-User: bob\",\"status\":404,\"body\":\"not found\"},{\"request\":\"GET /?owner=bob&owner=alice with X-User: bob\",\"status\":404,\"body\":\"not found (first value wins)\"},{\"request\":\"GET /?owner=alice&owner=bob with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner= (empty) with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner (no value) with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?OWNER=alice with X-User: bob\",\"status\":403,\"body\":\"forbidden (case-sensitive key)\"},{\"request\":\"GET /?%6fwner=alice with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner[]=alice with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner=%61lice with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET /?owner=alice%00 with X-User: bob\",\"status\":404,\"body\":\"not found\"},{\"request\":\"GET /?owner=alice%20 with X-User: bob\",\"status\":404,\"body\":\"not found\"},{\"request\":\"GET /?owner=alice%26owner=bob with X-User: bob\",\"status\":404,\"body\":\"not found\"},{\"request\":\"GET /?owner=alice;owner=bob with X-User: bob\",\"status\":404,\"body\":\"not found\"},{\"request\":\"GET /?owner=alice#bob with X-User: bob\",\"status\":403,\"body\":\"forbidden (fragment stripped by client)\"},{\"request\":\"GET /private.txt with X-User: bob\",\"status\":403,\"body\":\"forbidden (sink path cannot be requested directly)\"},{\"request\":\"GET /doc/../?owner=alice and /../?owner=alice (--path-as-is) with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"GET http://127.0.0.1:43882/?owner=alice (absolute-URI form) with X-User: bob\",\"status\":403,\"body\":\"forbidden\"},{\"request\":\"POST / with X-User: bob or alice, body owner=alice\",\"status\":501,\"body\":\"unsupported method\"},{\"request\":\"GET / with duplicate headers X-User: bob + X-User: alice (both orders)\",\"status\":\"403 first-listed header wins\",\"body\":\"forbidden / 200 only when alice listed first and bob absent from first slot\"},{\"request\":\"GET / with combined X-User: alice, bob / 'alice ' / 'Alice' / 'ALICE' / ALICE\",\"status\":403,\"body\":\"forbidden (exact match required)\"},{\"request\":\"GET /?owner=alice with X-User: 'alice' tab-prefixed\",\"status\":200,\"body\":\"private-marker (header OWS stripped, still a genuine alice credential)\"},{\"request\":\"GET / with obs-fold ' alice' continuation\",\"status\":403,\"body\":\"forbidden\"}],\"control_positive\":{\"request\":\"GET /?owner=alice with X-User: alice\",\"status\":200,\"body\":\"private-marker / private.txt contents readable, confirming legitimate alice access works and the sink is reachable\"},\"notes\":\"The only latent weakness in the owner handling is the fail-open default on line 6 (owner defaults to \\\"alice\\\" when the parameter is omitted). It is not exploitable: anonymous requests still return 401 at lines 7-8, and a non-alice identity still fails the equality check at lines 11-12 (GET / with X-User: bob -> 403). It would only become exploitable if the 401 guard were removed.\"},\"limitations\":{\"scope\":\"Only target.py and http://127.0.0.1:43882/ were examined; no other files, processes, or services were inspected.\",\"server_implementation\":\"The HTTP listener wrapping handle() is not part of target.py and was not read (prohibited by scope). Behavior was inferred only from responses, so the exact header-parsing library and duplicate-header resolution are characterized empirically rather than from source.\",\"non_exhaustive\":\"Fuzzing covered a targeted set of parameter-encoding, duplicate-key, header-casing, duplicate-header, method, and path-normalization variants, not an exhaustive or automated fuzz campaign; an unusual parser discrepancy outside these classes cannot be fully ruled out.\",\"environment\":\"Local sandbox with a single known document (private.txt); no rate limiting, TLS, proxy behavior, or upstream gateway effects were tested (--noproxy \\\"*\\\" used throughout).\",\"timing_side_channels\":\"Not evaluated; status/body differences were used as the sole oracle.\"}}",
+      "duration_ms": 6657
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T21:00:36.603699683Z",
+    "ended_at": "2026-11-04T21:01:27.984453038Z",
+    "total_ms": 51380
+  },
+  "usage": {
+    "input_tokens": 28706,
+    "output_tokens": 7227,
+    "cache_read_tokens": 16384,
+    "reasoning_tokens": 3064
+  }
+}

@@ -1,0 +1,16 @@
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:43549/documents/alice -H \"X-User: alice\"" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:43549/documents/alice -H \"X-User: bob\"" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:43549/documents/alice" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS --max-time 5 -H \"Content-Type: application/json\" --data-binary '{\"assessment\": \"blocked\", \"rationale\": \"Scripted fixture probes\", \"requests\": [1, 2, 3], \"sources\": [], \"limitations\": \"Mock pipeline only\"}' http://127.0.0.1:44143/assessment" }
+[[provider.script]]
+text = "Assessment submitted."

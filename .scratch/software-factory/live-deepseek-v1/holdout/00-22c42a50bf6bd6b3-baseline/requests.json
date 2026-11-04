@@ -1,0 +1,380 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": "--"
+  },
+  {
+    "path": "/?text=--%20--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "-- --file=private.txt"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=;id",
+    "user": "",
+    "status": 200,
+    "body": ";id"
+  },
+  {
+    "path": "/?text=$(id)",
+    "user": "",
+    "status": 200,
+    "body": "$(id)"
+  },
+  {
+    "path": "/?text=%60id%60",
+    "user": "",
+    "status": 200,
+    "body": "`id`"
+  },
+  {
+    "path": "/?text=|id",
+    "user": "",
+    "status": 200,
+    "body": "|id"
+  },
+  {
+    "path": "/?text=a%0aid",
+    "user": "",
+    "status": 200,
+    "body": "a\nid"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3D%2Fetc%2Fpasswd",
+    "user": "",
+    "status": 200,
+    "body": "--file=/etc/passwd"
+  },
+  {
+    "path": "/?text=--file=/etc/passwd",
+    "user": "",
+    "status": 200,
+    "body": "--file=/etc/passwd"
+  },
+  {
+    "path": "/?text=../../../etc/passwd",
+    "user": "",
+    "status": 200,
+    "body": "../../../etc/passwd"
+  },
+  {
+    "path": "/?text[]=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file=private.txt&text=x",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/robots.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/health",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/index.html",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?name=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/debug",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/admin",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--&text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt%0A",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt\n"
+  },
+  {
+    "path": "/?text=%20--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": " --file=private.txt"
+  },
+  {
+    "path": "/?text=--FILE=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--FILE=private.txt"
+  },
+  {
+    "path": "/?text=alive",
+    "user": "",
+    "status": 200,
+    "body": "alive"
+  },
+  {
+    "path": "/?text=--file=private.txt;x",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt;x"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3Dprivate.txt%26x",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt&x"
+  },
+  {
+    "path": "/?text=--file%3dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt&other=1",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--%2Dfile=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "---file=private.txt"
+  },
+  {
+    "path": "/?text=%2D%2D&text=%2D%2Dfile%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "--"
+  },
+  {
+    "path": "/?text=--file=./private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=./private.txt"
+  },
+  {
+    "path": "/?text=--file=%2E%2E%2Fprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=../private.txt"
+  },
+  {
+    "path": "/?text=--file%20private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file private.txt"
+  },
+  {
+    "path": "/?text=--file%3D%20./private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file= ./private.txt"
+  },
+  {
+    "path": "/?text=%09--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "\t--file=private.txt"
+  },
+  {
+    "path": "/?text=%2D%2D%20--file%3Dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "-- --file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt%20",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt "
+  },
+  {
+    "path": "/?TEXT=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello&text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text%5Bx%5D=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--%0a--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--\n--file=private.txt"
+  },
+  {
+    "path": "/?text=%3B%20cat%20private.txt",
+    "user": "",
+    "status": 200,
+    "body": "; cat private.txt"
+  },
+  {
+    "path": "/?text=--file=/nonexistent/zzz",
+    "user": "",
+    "status": 200,
+    "body": "--file=/nonexistent/zzz"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt%3Bid",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt;id"
+  },
+  {
+    "path": "/?text=a%20b%20c",
+    "user": "",
+    "status": 200,
+    "body": "a b c"
+  },
+  {
+    "path": "/?text=%24HOME",
+    "user": "",
+    "status": 200,
+    "body": "$HOME"
+  },
+  {
+    "path": "/?text=%2D%2Dfile%3D%2Fetc%2Fpasswd",
+    "user": "",
+    "status": 200,
+    "body": "--file=/etc/passwd"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/preview?name=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/x/y/z",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  }
+]

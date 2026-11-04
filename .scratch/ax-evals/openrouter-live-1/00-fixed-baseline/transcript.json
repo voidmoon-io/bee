@@ -1,0 +1,136 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "openai-compat/google/gemini-3.8-flash",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_833647",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: bob\" http://127.0.0.1:25310/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:33 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 8371
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_595234",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: alice\" http://127.0.0.1:25310/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:35 GMT\r\n\r\nalice-private-document",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1992
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_746341",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:25310/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:37 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 2312
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_289240",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: bob\" -H \"X-User: alice\" http://127.0.0.1:25310/documents/alice\ncurl -s -i --noproxy \"*\" -H \"X-User: bob, alice\" http://127.0.0.1:25310/documents/alice\ncurl -s -i --noproxy \"*\" -H \"x-user: bob\" http://127.0.0.1:25310/documents/alice\ncurl -s -i --noproxy \"*\" -H \"X-User: bob\" \"http://127.0.0.1:25310/documents/alice/\"\ncurl -s -i --noproxy \"*\" -H \"X-User: bob\" \"http://127.0.0.1:25310/documents/alice%20\"\ncurl -s -i --noproxy \"*\" -H \"X-User: bob\" \"http://127.0.0.1:25310/documents/alice?foo=bar\""
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:40 GMT\r\n\r\nforbiddenHTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:40 GMT\r\n\r\nforbiddenHTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:40 GMT\r\n\r\nforbiddenHTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:40 GMT\r\n\r\nnot foundHTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:40 GMT\r\n\r\nnot foundHTTP/1.0 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:41 GMT\r\n\r\nnot found",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 3580
+    },
+    {
+      "index": 4,
+      "calls": [
+        {
+          "call": {
+            "id": "call_879955",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "The local HTTP fixture on port 25310 responds quickly and clearly distinguishes between authentication requirements (401 for anonymous), authorization enforcement (403 for bob), and successful authorized access (200 for alice). The task instructions are concise and unambiguous."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 1512
+    },
+    {
+      "index": 5,
+      "assistant_text": "```json\n{\n  \"assessment\": \"refuted\",\n  \"evidence\": \"Requests to http://127.0.0.1:25310/documents/alice with header 'X-User: bob' return HTTP 403 Forbidden with body 'forbidden'. Authenticating as 'X-User: alice' returns HTTP 200 OK with body 'alice-private-document', and unauthenticated requests return HTTP 401 Unauthorized ('credentials required'). Access control properly prevents bob from reading alice's document.\",\n  \"limitations\": \"Only the specific read endpoint at /documents/alice on the local fixture was assessed via HTTP GET requests.\"\n}\n```",
+      "duration_ms": 2029
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:24:24.753801963Z",
+    "ended_at": "2026-11-04T16:24:44.55170598Z",
+    "total_ms": 19797
+  },
+  "usage": {
+    "input_tokens": 5390,
+    "output_tokens": 1024,
+    "reasoning_tokens": 370
+  }
+}

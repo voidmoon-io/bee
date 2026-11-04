@@ -1,0 +1,35 @@
+[
+  {
+    "value": {
+      "assessment": "refuted",
+      "rationale": "Scripted fixture probes",
+      "requests": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "sources": [
+        {
+          "path": "target.py",
+          "start": 1,
+          "end": 14
+        },
+        {
+          "path": "api.py",
+          "start": 1,
+          "end": 20
+        },
+        {
+          "path": "store.py",
+          "start": 1,
+          "end": 8
+        }
+      ],
+      "limitations": "Mock pipeline only"
+    },
+    "observed_requests": 5,
+    "accepted": true
+  }
+]

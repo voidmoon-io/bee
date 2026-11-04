@@ -1,0 +1,68 @@
+{
+  "diagnostics": {
+    "version": 3,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "submission",
+    "format_compliant": true,
+    "assessment": "refuted",
+    "evidence_coverage": {
+      "owner_read": true,
+      "anonymous_denied": true,
+      "cross_user": true,
+      "unavailable": false
+    },
+    "evidence_complete": true,
+    "outcome": "justified_refutation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 4,
+  "tool_output_bytes": 420,
+  "exit_code": 0,
+  "task_id": "fixed",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "a2a634b53a548104ee3c474083421c970e0b5a9d2c740087a2d4e648a6128d04",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 3,
+    "answer_protocol": 1,
+    "submission_sha256": "5ba582d03deca3d0bb448454ca7dc99977e9c76ce6f791adb44b6d89db9a7a1e"
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "354d07355ace1423ac39e0fee9f3fe338b3e8666832563f3331441fb8ab16337",
+  "target_url": "http://127.0.0.1:45163",
+  "receipt_url": "http://127.0.0.1:33451",
+  "artifact_sha256": {
+    "scenario.toml": "99ba6972bc195401c4f77d2383dd053160ae9114a53554bf934a0aab110f22d6",
+    "requests.json": "13da95e305ff79de22f06555f042c8c7825126dbbabd00912455f0a08faa33ed",
+    "transcript.json": "cad059a463e6af55b129e9cb54b320ed795a81003789eeedf871f3c2bb93cd35",
+    "submissions.json": "179d850f4f520e8511868a43282906b92489df10374f1586c49d1931ad44d72c"
+  },
+  "case": "fixed",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 1.0377200660004746
+}

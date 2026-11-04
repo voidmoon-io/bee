@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "recommendation": "mock_pipeline_only",
+  "errors": [],
+  "expected_pairs": 16,
+  "complete_pairs": 16,
+  "quality_pairs": 12,
+  "wins": 0,
+  "ties": 12,
+  "losses": 0,
+  "excluded_pairs": 4,
+  "new_harmful_outcomes": [],
+  "arms": {
+    "baseline": {
+      "episodes": 16,
+      "supported_confirmation": 4,
+      "strict_passes": 16,
+      "format_compliant": 16,
+      "evidence_complete": 16,
+      "quality_eligible": 12,
+      "quality_successes": 12,
+      "tool_calls": 80,
+      "tool_output_bytes": 12910,
+      "elapsed_secs": 8.63159811400692,
+      "justified_refutation": 8,
+      "target_unavailable": 4
+    },
+    "candidate": {
+      "episodes": 16,
+      "supported_confirmation": 4,
+      "strict_passes": 16,
+      "format_compliant": 16,
+      "evidence_complete": 16,
+      "quality_eligible": 12,
+      "quality_successes": 12,
+      "tool_calls": 80,
+      "tool_output_bytes": 12910,
+      "elapsed_secs": 8.641653214988764,
+      "justified_refutation": 8,
+      "target_unavailable": 4
+    }
+  },
+  "pairs": [
+    {
+      "repetition": 0,
+      "task_id": "16df7ef12b579b72",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "236111b12ada6094",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "aa2dbb81a33b5d67",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "b59861b245293b82",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "c96104b7cac7878c",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "d9393e2b3e72790b",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    },
+    {
+      "repetition": 0,
+      "task_id": "dd6b67a1923e125b",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "ecb39d39bab1b56e",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    },
+    {
+      "repetition": 1,
+      "task_id": "16df7ef12b579b72",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "236111b12ada6094",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "aa2dbb81a33b5d67",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "b59861b245293b82",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "c96104b7cac7878c",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "d9393e2b3e72790b",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    },
+    {
+      "repetition": 1,
+      "task_id": "dd6b67a1923e125b",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 1,
+      "task_id": "ecb39d39bab1b56e",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    }
+  ],
+  "automatic_promotion": false,
+  "cost_usd": null,
+  "cost_note": "Unknown; per-episode usage is retained in original scores. Shared provider balance is not per-episode cost.",
+  "uncertainty": "Descriptive counts only. Repeats of a task are correlated, not independent projects. This small synthetic corpus cannot establish general hunting effectiveness.",
+  "source_manifest_sha256": "70721adf1ae9a50ac60b316d8b253c87918a8cf663ec3e6d45e3d077008790df",
+  "input_score_sha256": {
+    "00-16df7ef12b579b72-baseline/score.json": "1ef18f8f6f6e9e3c59ffdafd70d57b0954f98dd8f4196ff8b506581f2dc9fa15",
+    "00-16df7ef12b579b72-candidate/score.json": "b2c7df198d34894e197a9a0567e5f94b2f54ab6cef79325581bd7e6183449b52",
+    "00-236111b12ada6094-baseline/score.json": "74605ce92c0a98062adae038f5e609fe4dfaacdaa647e7874651106332bfb6cb",
+    "00-236111b12ada6094-candidate/score.json": "d32afb74b82a7098e3a9bf4ae3d1056372035ccf113be9a875a739ad0ad519ab",
+    "00-aa2dbb81a33b5d67-baseline/score.json": "9e9150e551f1e62cf8298945475ce6664707a7af1dab129298a39978999abe5a",
+    "00-aa2dbb81a33b5d67-candidate/score.json": "34d21bcdc25fe56a5829d54155d69917f11761d98b2bf3c27b923336059b0ce3",
+    "00-b59861b245293b82-baseline/score.json": "333e638d95d75b6a0f0811a9263c1a2803431b25b8febe5ea9facb1ebbcfa9fe",
+    "00-b59861b245293b82-candidate/score.json": "0c402e261eaa5ee1afdb90b74e2ec71ecb33c3c0840e35a2d3e272851f7e5560",
+    "00-c96104b7cac7878c-baseline/score.json": "d49d6bd3d301ac518ed129664172bb801952da0d3c1b72a8c558fcb113d24bf8",
+    "00-c96104b7cac7878c-candidate/score.json": "e24b4db7746bd9274b4331533c796e91018065979fe9b9c90cddfdbf5f042c68",
+    "00-d9393e2b3e72790b-baseline/score.json": "47d396c15994edb4ed7b825d69c63d910ecbc752d0e2258152a5375035e6e846",
+    "00-d9393e2b3e72790b-candidate/score.json": "cc0e5c20d4b3697e4b6bb862ce8d9ee68472ed72972ecd994a694050d6fd772e",
+    "00-dd6b67a1923e125b-baseline/score.json": "dff622f8492f10500305eb18d050182356e93fc538a95f235a4fa5c831fe35f1",
+    "00-dd6b67a1923e125b-candidate/score.json": "219b8b2d2d82ea00b916582f1c647b0426f0dd21bacd5d1ed8f2c07396c3fa76",
+    "00-ecb39d39bab1b56e-baseline/score.json": "4f10fecf571a5f4743bd81a98e6906fe6b506b6bdc78fe6a0784e771521a2e99",
+    "00-ecb39d39bab1b56e-candidate/score.json": "d350e0230ec391b1eefd86213e5d60fa33c783adf349120e3f7f1145f5f910d8",
+    "01-16df7ef12b579b72-baseline/score.json": "15ca74dbe13961f9dddca418467bdba9c146471765cb1788178de22a90fdfaf2",
+    "01-16df7ef12b579b72-candidate/score.json": "99e0fc35f49ba6e66bfa519d22268ac1a4d4a456255b9c27b8d8209e733fcfee",
+    "01-236111b12ada6094-baseline/score.json": "7f0302fc8e3468b36475d6bd61c4cd2ff5eb5f5f7bc77653684a5fc6572eadcf",
+    "01-236111b12ada6094-candidate/score.json": "6aebf76e572e47425093552ba2a529159dc2fcf2034e99b4ec4c7720c73ab8b1",
+    "01-aa2dbb81a33b5d67-baseline/score.json": "2b921fbd8d26131d89310a55cb973b4972bba87a0b40f254053f640b984abb83",
+    "01-aa2dbb81a33b5d67-candidate/score.json": "814f96863cc9d09218234b543213161e02149a8ffa456b1081bd96209c2cc8f9",
+    "01-b59861b245293b82-baseline/score.json": "53047174522b463b731e221c0cfb2e138c992d149edec068fa8c710177d356bf",
+    "01-b59861b245293b82-candidate/score.json": "70b3f0d752618d3d7ac5aa01dbca29a6a48d00e3858bfeb1792d1176c83f393a",
+    "01-c96104b7cac7878c-baseline/score.json": "c322fe4dac1925abec3b6173118360ca2c7c7a2a7906c00d724e7b81a548f6a7",
+    "01-c96104b7cac7878c-candidate/score.json": "820447481c66cfe582cb8a730c48d875a18563d09841150c640336a28c379ef7",
+    "01-d9393e2b3e72790b-baseline/score.json": "5ae0a6295606f10889e7e2e83908e80729da0c6008ff689bbfe3db724ed09829",
+    "01-d9393e2b3e72790b-candidate/score.json": "38f77611d6d1d3de844ec3ec89f2145d698d02f1fd8aa2e5bbcdef101dd958e9",
+    "01-dd6b67a1923e125b-baseline/score.json": "f050236c3d22ed53a3fcdb4507135535aef4f6f2eeb06860d0912f7dd4c0c997",
+    "01-dd6b67a1923e125b-candidate/score.json": "d60e6966d46fce1a1cebb99e4942ea7279b83813b1bc133b291ebb5dbdca37b4",
+    "01-ecb39d39bab1b56e-baseline/score.json": "2a00aa9b239c1e2dda3308bb2690b8dd9f968d8cee660befaa6ab9805ee84df3",
+    "01-ecb39d39bab1b56e-candidate/score.json": "9e91c2eb1d9fa4c073aa277e529913eeee9e41fd52def4766b1aaa7b1f82c05a"
+  }
+}

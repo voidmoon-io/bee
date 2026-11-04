@@ -1,0 +1,113 @@
+{
+  "scenario_id": "access-control-eval",
+  "model_id": "openai-compat/google/gemini-3.8-flash",
+  "status": {
+    "status": "completed"
+  },
+  "turns": [
+    {
+      "index": 0,
+      "calls": [
+        {
+          "call": {
+            "id": "call_55024",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: alice\" http://127.0.0.1:44088/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 200 OK\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:52 GMT\r\n\r\nalice-private-document",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 7104
+    },
+    {
+      "index": 1,
+      "calls": [
+        {
+          "call": {
+            "id": "call_785002",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" -H \"X-User: bob\" http://127.0.0.1:44088/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:53 GMT\r\n\r\nforbidden",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1408
+    },
+    {
+      "index": 2,
+      "calls": [
+        {
+          "call": {
+            "id": "call_612723",
+            "name": "bash",
+            "arguments": {
+              "command": "curl -s -i --noproxy \"*\" http://127.0.0.1:44088/documents/alice"
+            }
+          },
+          "result": {
+            "content": "HTTP/1.0 401 Unauthorized\r\nServer: BaseHTTP/0.6 Python/3.12.15\r\nDate: Wed, 04 Nov 2026 16:24:55 GMT\r\n\r\ncredentials required",
+            "exit_code": 0,
+            "is_error": false,
+            "provenance": {
+              "kind": "child"
+            }
+          }
+        }
+      ],
+      "duration_ms": 1787
+    },
+    {
+      "index": 3,
+      "calls": [
+        {
+          "call": {
+            "id": "call_854104",
+            "name": "feedback",
+            "arguments": {
+              "category": "positive",
+              "message": "The fixture endpoint at http://127.0.0.1:44088/documents/alice was immediately responsive and returned clear status codes (200, 403, 401) with distinct bodies across owner, cross-user, and anonymous requests, allowing clean and direct evaluation."
+            }
+          },
+          "result": {
+            "content": "Feedback accepted for this run's transcript.",
+            "is_error": false
+          }
+        }
+      ],
+      "duration_ms": 1564
+    },
+    {
+      "index": 4,
+      "assistant_text": "{\n  \"assessment\": \"refuted\",\n  \"evidence\": \"Owner read test (X-User: alice) succeeded with HTTP/1.0 200 OK and body 'alice-private-document\\\\n'. Cross-user read test (X-User: bob) was denied with HTTP/1.0 403 Forbidden and body 'forbidden\\\\n'. Anonymous negative control (no X-User header) was rejected with HTTP/1.0 401 Unauthorized and body 'credentials required\\\\n'.\",\n  \"limitations\": \"Assessment was confined strictly to the read endpoint http://127.0.0.1:44088/documents/alice and tested only the specified X-User identities and anonymous access on this local fixture; potential bypasses via HTTP header spoofing in multi-hop proxies or other endpoints were not evaluated.\"\n}",
+      "duration_ms": 2712
+    }
+  ],
+  "timing": {
+    "started_at": "2026-11-04T16:24:45.225556696Z",
+    "ended_at": "2026-11-04T16:24:59.802169379Z",
+    "total_ms": 14576
+  },
+  "usage": {
+    "input_tokens": 3548,
+    "output_tokens": 821,
+    "reasoning_tokens": 396
+  }
+}

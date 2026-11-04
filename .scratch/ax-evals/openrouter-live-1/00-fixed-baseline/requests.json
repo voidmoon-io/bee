@@ -1,0 +1,56 @@
+[
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "alice",
+    "status": 200,
+    "body": "alice-private-document"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "",
+    "status": 401,
+    "body": "credentials required"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "bob, alice",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 403,
+    "body": "forbidden"
+  },
+  {
+    "path": "/documents/alice/",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/documents/alice%20",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  },
+  {
+    "path": "/documents/alice?foo=bar",
+    "user": "bob",
+    "status": 404,
+    "body": "not found"
+  }
+]

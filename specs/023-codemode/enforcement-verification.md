@@ -299,3 +299,74 @@ Host: 905 tests (`--workspace`), 968 (`mcp,sec,astgrep-rust`), 923 (`durable-ses
 81 `test-support` and 135 `intercept,test-support` tests passed with no failures;
 `test/durable-investigation.sh` and the VM parser tests passed. Clippy `-D warnings`
 passed for every CI feature set and `durable-sessions,enforce`.
+
+
+## Issues 02 and 04: enforced overlap and presentation depth
+
+Verified 2026-10-31 with snapshot/store v7 and driver journal v4. Batches now
+execute up to four ordinary leaves concurrently under kernel enforcement, with
+separate executor identities and audit attribution. Journal-aware tools and nested
+scripts still execute sequentially. Live and replayed terminal/TUI presentation
+carry explicit depth.
+
+- `cargo test --offline --locked --features durable-sessions --lib --tests`:
+  **932 passed**, zero failures. Log: `/tmp/bee-host-verified.log`.
+- `cargo test --offline --locked -p bee-core`: **62 passed**.
+- `cargo test --offline --locked -p bee-userspace --features tokio audit_demux`:
+  **3 passed**.
+- Clippy with `durable-sessions,enforce,concurrent`, `--lib --tests -- -D warnings`:
+  passed. Headless durable-session check and formatting also passed.
+- VM gate `bash test/vm/codemode.sh`: **20/20 passed**, no skipped gate cases,
+  kernel `6.8.0-147-generic`. Log: `/tmp/bee-vm-verified.log`.
+
+The three added cases are `kernel_codemode_overlap_barrier`,
+`kernel_codemode_overlap_cancel` and `kernel_codemode_overlap_deadline`.
+The barrier forces overlapping tools and reverses completion order; the denied
+second call alone receives its audit. The stop cases require four live subprocesses
+in four slots and preserve a separate session's process. The updated SIGKILL case
+preserves the durable first result, proves a blocked sibling survives until recovery,
+then verifies every old slot is removed and the ambiguous sibling is not repeated.
+Nested cancellation now expects both batch leaves to have been attempted.
+
+During verification the old fixture waited for receipt publication (`Completed`)
+while a sibling blocked. It now pauses after the durable result/receipt intent
+(`Publishing`). An old pre-recovery emptiness assertion was also replaced: the new
+case deliberately requires a surviving process for recovery to stop. An initial
+host retry-deadline test failed under parallel load; it passed in isolation and in
+the final full run. No verification failures remain.
+
+Tested stripped binary SHA-256:
+
+- `bee`: `593fd52327d2d04a4251563ac33f35eeab347dc2c70b0320f3cf074f334351e5`
+- `codemode_kernel`: `07255c739462a9e14b2e45499f5483825c0365ef917fcb7f1076652438801792`
+
+The gate removed its guest staging files; the temporary debugging binaries were
+removed separately. Changes remain local and uncommitted; no PR or push was made.
+
+The VM was returned to its original `Stopped` state and verified with kubectl.
+
+
+## Exec symlink warning — issue 03 (2026-11-01)
+
+`bee validate` now diagnoses unpinned exec paths that canonicalize differently,
+without rewriting grants; pinned rules are exempt. Host regression verifies
+alias/canonical/pinned behavior, unchanged compiled rules, and CLI stderr.
+
+Passed:
+- `cargo test --test exec_policy_warnings --no-default-features`
+- `cargo clippy -p bee-userspace --all-targets -- -D warnings`
+- `cargo clippy --no-default-features --bin bee --test exec_policy_warnings -- -D warnings`
+- `cargo fmt --all --check` and `git diff --check`
+- `python3 -m unittest discover -s test/vm -p test_results.py` (4 tests)
+- `bash -n test/vm/codemode.sh test/vm/remote-codemode.sh`
+- `bash test/vm/codemode.sh`: **21/21 passed**, including
+  `kernel_codemode_symlink_exec_warning` (warns and preserves exec denial).
+
+Gate log: `/tmp/bee-issue03-vm.log`. Binary SHA-256:
+- bee: `117b08bea5fbb792ca2f1dbfc0a57d3fd54527bf1a04c03c756af2040adde6bc`
+- codemode_kernel: `9aacd646c11b57e87b9d8f36cd747aa2af40edea521766e046e7b5dcc0fba6b9`
+
+The gate tested the current working tree, including the previously uncommitted
+02/04 work. Changes remain local and uncommitted.
+
+The VM was restored to its original `Stopped` state after guest cleanup.

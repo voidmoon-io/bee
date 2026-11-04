@@ -1,0 +1,194 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "bob",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=bob&owner=alice",
+    "user": "bob",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/private.txt",
+    "user": "",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=%61lice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice%00",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=ALICE",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice%20",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/private.txt",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/doc",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/index.html",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/private.txt",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=bob",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice&owner=bob",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner[]=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?OWNER=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/??owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  },
+  {
+    "path": "/?owner=alice",
+    "user": "alice",
+    "status": 503,
+    "body": "service unavailable"
+  }
+]

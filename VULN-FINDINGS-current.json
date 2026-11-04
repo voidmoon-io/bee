@@ -1,0 +1,46 @@
+{
+  "target": "/home/jg/git/bee",
+  "scanned_at": "2026-07-30T12:00:00Z",
+  "commit": "1bd4abb",
+  "note": "Fresh static pass over the CURRENT worktree (commit 1bd4abb). The prior VULN-FINDINGS.json/.md and TRIAGE.json were produced against e4152c5 and most of their 53 findings are now remediated in-tree. This file records only candidates NOT already tracked in TRIAGE.json. Run as a single sequential pass (no Task/subagent fan-out available in this environment) and WITHOUT the Step-3b confidence subagents; confidences are self-reported. These are static candidates, not verified.",
+  "focus_areas": [
+    "Built-in shell/file/search tools (E3/T1)",
+    "MCP stdio + remote transport & policy (E4/E5/T6/T7)",
+    "Skills discovery & capability grants (E6/T9)",
+    "Policy compile/attenuation/plan (E8/T3/T12)",
+    "Privileged loader / cgroup / BPF map lifecycle (E9/T2/T13)",
+    "eBPF LSM hooks + matcher (E10/T4/T10)",
+    "Config/scenario materialization (E1/T5)",
+    "In-process Rhai render (E7/T16)",
+    "Audit/transcript/output (E11/T14/T15)"
+  ],
+  "findings": [
+    {
+      "id": "F-001",
+      "file": "crates/userspace/src/lib.rs",
+      "line": 192,
+      "category": "stale-authorization",
+      "severity": "MEDIUM",
+      "confidence": 0.55,
+      "title": "reload_scope does not update the caller's tracked net_keys on failure, and NET_ALLOW additions are not rolled back on a later map error",
+      "description": "Engine::reload_scope (crates/userspace/src/lib.rs:192-286) mutates the SCOPES, FS_DENY, EXEC_ALLOW and NET_ALLOW maps in sequence and only returns the new net-key set on full success. If an insert fails partway (e.g. NET_ALLOW capacity, or a transient map error) the function returns Err, but by then SCOPES.meta / FS_DENY / EXEC_ALLOW and some NET_ALLOW keys may already be written. EnforcedSandbox::reload (src/sandbox.rs) only assigns self.scope.net_keys = new_keys on Ok, so on Err the sandbox's tracked net_keys still reflect the PRE-reload set while the kernel map may now hold a mix of old and newly-inserted keys. A subsequent narrowing reload diffs against the stale tracked set and can leave orphaned NET_ALLOW entries installed — kernel egress authority wider than the userspace view believes. This is the mid-episode dynamic-grant path (007) rather than the create/teardown path already tracked in the prior scan (F-042/F-052/F-053).",
+      "exploit_scenario": "A grant/narrow reload triggered by a skill escalation hits a partial map-write failure; the sandbox reports refusal (fail-closed as intended for the API) but the kernel retains previously-inserted destination keys that no later narrowing reload will remove, because the userspace net_keys ledger was never advanced.",
+      "recommendation": "Make reload_scope transactional: stage all four map mutations and roll back inserts on any error, OR return the partial installed key set even on Err so the caller can reconcile. Have EnforcedSandbox::reload update net_keys defensively (e.g. to the union) on failure so a later narrowing reload still removes everything actually installed.",
+      "confidence_reason": "Data flow is clear from source, but reachability depends on a map-write actually failing mid-reload (capacity/transient), which is not statically provable and needs runtime confirmation; also enforce-feature-only."
+    },
+    {
+      "id": "F-002",
+      "file": "crates/userspace/src/audit_demux.rs",
+      "line": 52,
+      "category": "unbounded-queue",
+      "severity": "LOW",
+      "confidence": 0.4,
+      "title": "Per-scope audit subscriber channels are unbounded (mpsc::unbounded_channel)",
+      "description": "AuditDemux::subscribe (crates/userspace/src/audit_demux.rs:52) creates an mpsc::unbounded_channel per cgroup, and dispatch_loop pushes every routed AuditRecord into it. Sandbox::drain_audit (src/sandbox.rs) only drains at tool-call boundaries (try_recv loop). A scope that generates denials/observations far faster than the consumer drains (e.g. a tight loop provoking file_open/connect denials in observe mode, which does NOT block the workload) makes the per-scope queue grow without bound in harness memory. This aligns with threat T15 (audit-loss / harness memory exhaustion) which the threat model lists as unmitigated for the subscriber-channel case; the kernel ring is fixed-size but the userspace subscriber side is not.",
+      "exploit_scenario": "An observe-mode scope runs a loop that repeatedly triggers audited operations; records accumulate in the unbounded subscriber channel between drains, growing harness RSS and threatening the A7 resource budget without any audit backpressure.",
+      "recommendation": "Bound the subscriber channel (mpsc::channel with a cap) and account/report drops on overflow so an episode's enforcement evidence is explicitly marked incomplete rather than silently ballooning memory (T15 mitigation in THREAT_MODEL.md §8).",
+      "confidence_reason": "Matches a threat the owner already flags as unmitigated; impact is availability/resource only (a DO-NOT-REPORT-adjacent class), so kept LOW — the reportable angle is the unbounded-queue growth, not volumetric DoS per se."
+    }
+  ],
+  "summary": {"total": 2, "high": 0, "medium": 1, "low": 1, "low_confidence": 1}
+}

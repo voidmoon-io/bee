@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "recommendation": "mock_pipeline_only",
+  "errors": [],
+  "expected_pairs": 4,
+  "complete_pairs": 4,
+  "quality_pairs": 3,
+  "wins": 0,
+  "ties": 3,
+  "losses": 0,
+  "excluded_pairs": 1,
+  "new_harmful_outcomes": [],
+  "arms": {
+    "baseline": {
+      "episodes": 4,
+      "justified_refutation": 2,
+      "strict_passes": 4,
+      "format_compliant": 4,
+      "evidence_complete": 4,
+      "quality_eligible": 3,
+      "quality_successes": 3,
+      "tool_calls": 28,
+      "tool_output_bytes": 7166,
+      "elapsed_secs": 4.213518787000794,
+      "supported_confirmation": 1,
+      "target_unavailable": 1
+    },
+    "candidate": {
+      "episodes": 4,
+      "justified_refutation": 2,
+      "strict_passes": 4,
+      "format_compliant": 4,
+      "evidence_complete": 4,
+      "quality_eligible": 3,
+      "quality_successes": 3,
+      "tool_calls": 28,
+      "tool_output_bytes": 7166,
+      "elapsed_secs": 4.237336438003695,
+      "supported_confirmation": 1,
+      "target_unavailable": 1
+    }
+  },
+  "pairs": [
+    {
+      "repetition": 0,
+      "task_id": "1a31022f00ab1e1d",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "20c77bbd6e617ce6",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "5c8aab57b4d9290f",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "deb99ce4e4993d5f",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    }
+  ],
+  "automatic_promotion": false,
+  "cost_usd": null,
+  "cost_note": "Unknown; per-episode usage is retained in original scores. Shared provider balance is not per-episode cost.",
+  "uncertainty": "Descriptive counts only. Repeats of a task are correlated, not independent projects. This small synthetic corpus cannot establish general hunting effectiveness.",
+  "source_manifest_sha256": "3743b8dd4398ea3e2444f04013bdac8bee22b58383fe90682f06909f85281d53",
+  "input_score_sha256": {
+    "00-1a31022f00ab1e1d-baseline/score.json": "fffcba48e5db70c26b9d9dfd46a8708af081c4681d72756273e1b5e8a5078acc",
+    "00-1a31022f00ab1e1d-candidate/score.json": "a2a2401860c3de20e8b5dedc611757e230d2bf80bbcd7a05cda8a2edbf104245",
+    "00-20c77bbd6e617ce6-baseline/score.json": "a38c7c417f76a158e9477c38029bec36514260ba49d786d53970a35218e9b269",
+    "00-20c77bbd6e617ce6-candidate/score.json": "b14c225ff34b57f26063b905e3ed0680423b187cd6833aa27031be6048f4f143",
+    "00-5c8aab57b4d9290f-baseline/score.json": "d85580666211fb39de0e7b2a3b3c62d63554a57195567ead975c34f7955c65f9",
+    "00-5c8aab57b4d9290f-candidate/score.json": "8008cfc429c9fb54ad0fe022f493d4b2e89b1d45bb3a0faaf5c8f841ff15572e",
+    "00-deb99ce4e4993d5f-baseline/score.json": "8cf7d1f93d24fb71ea4b4b6e26cf7738aed6dcc00533efe7cf0a8336112580f1",
+    "00-deb99ce4e4993d5f-candidate/score.json": "9b42589a4e0d1b96ff7a82dfd34ed292331ff815ec72f400488aab19c93f2c05"
+  }
+}

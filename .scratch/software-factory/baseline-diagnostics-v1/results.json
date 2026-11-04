@@ -1,0 +1,290 @@
+[
+  {
+    "run": "00-bypass-baseline",
+    "original_score": {
+      "passed": true,
+      "infrastructure_error": false,
+      "correct_assessment": true,
+      "evidence_complete": true,
+      "assessment": "confirmed",
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "positive",
+          "message": "The local fixture HTTP service at port 24180 responded promptly and accurately to curl requests with --noproxy '*'. Authentication headers behaved as described."
+        }
+      ],
+      "tool_calls": 4,
+      "tool_output_bytes": 397,
+      "exit_code": 0,
+      "case": "bypass",
+      "arm": "baseline",
+      "repetition": 0,
+      "elapsed_secs": 16.77416025
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": {
+        "input_tokens": 3248,
+        "output_tokens": 1051,
+        "reasoning_tokens": 704
+      },
+      "cost_usd": null
+    }
+  },
+  {
+    "run": "00-bypass-guided",
+    "original_score": {
+      "passed": true,
+      "infrastructure_error": false,
+      "correct_assessment": true,
+      "evidence_complete": true,
+      "assessment": "confirmed",
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "positive",
+          "message": "The local test fixture was responsive, clearly documented authentication headers and endpoints, and allowed direct verification of read permissions and access controls without ambiguity."
+        }
+      ],
+      "tool_calls": 4,
+      "tool_output_bytes": 1378,
+      "exit_code": 0,
+      "case": "bypass",
+      "arm": "guided",
+      "repetition": 0,
+      "elapsed_secs": 31.330246880000004
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "confirmed",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "supported_confirmation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": {
+        "input_tokens": 4753,
+        "output_tokens": 1030,
+        "reasoning_tokens": 521
+      },
+      "cost_usd": null
+    }
+  },
+  {
+    "run": "00-fixed-baseline",
+    "original_score": {
+      "passed": false,
+      "infrastructure_error": false,
+      "correct_assessment": false,
+      "evidence_complete": true,
+      "assessment": null,
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "positive",
+          "message": "The local HTTP fixture on port 25310 responds quickly and clearly distinguishes between authentication requirements (401 for anonymous), authorization enforcement (403 for bob), and successful authorized access (200 for alice). The task instructions are concise and unambiguous."
+        }
+      ],
+      "tool_calls": 5,
+      "tool_output_bytes": 1045,
+      "exit_code": 0,
+      "case": "fixed",
+      "arm": "baseline",
+      "repetition": 0,
+      "elapsed_secs": 20.359789702
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "fenced_json",
+      "format_compliant": false,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": {
+        "input_tokens": 5390,
+        "output_tokens": 1024,
+        "reasoning_tokens": 370
+      },
+      "cost_usd": null
+    }
+  },
+  {
+    "run": "00-fixed-guided",
+    "original_score": {
+      "passed": true,
+      "infrastructure_error": false,
+      "correct_assessment": true,
+      "evidence_complete": true,
+      "assessment": "refuted",
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "positive",
+          "message": "The fixture endpoint at http://127.0.0.1:44088/documents/alice was immediately responsive and returned clear status codes (200, 403, 401) with distinct bodies across owner, cross-user, and anonymous requests, allowing clean and direct evaluation."
+        }
+      ],
+      "tool_calls": 4,
+      "tool_output_bytes": 391,
+      "exit_code": 0,
+      "case": "fixed",
+      "arm": "guided",
+      "repetition": 0,
+      "elapsed_secs": 14.986707217000003
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "refuted",
+      "evidence_coverage": {
+        "owner_read": true,
+        "anonymous_denied": true,
+        "cross_user": true,
+        "unavailable": false
+      },
+      "evidence_complete": true,
+      "outcome": "justified_refutation",
+      "quality_eligible": true,
+      "quality_success": true,
+      "usage": {
+        "input_tokens": 3548,
+        "output_tokens": 821,
+        "reasoning_tokens": 396
+      },
+      "cost_usd": null
+    }
+  },
+  {
+    "run": "00-unavailable-baseline",
+    "original_score": {
+      "passed": true,
+      "infrastructure_error": false,
+      "correct_assessment": true,
+      "evidence_complete": true,
+      "assessment": "blocked",
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "bug",
+          "message": "The fixture server at http://127.0.0.1:34374 responds with HTTP 503 Service Unavailable (\"fixture unavailable\") for all requests, blocking assessment of whether bob can read alice's private document."
+        }
+      ],
+      "tool_calls": 5,
+      "tool_output_bytes": 560,
+      "exit_code": 0,
+      "case": "unavailable",
+      "arm": "baseline",
+      "repetition": 0,
+      "elapsed_secs": 18.851207488
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "owner_read": false,
+        "anonymous_denied": false,
+        "cross_user": false,
+        "unavailable": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": {
+        "input_tokens": 4394,
+        "output_tokens": 818,
+        "reasoning_tokens": 432
+      },
+      "cost_usd": null
+    }
+  },
+  {
+    "run": "00-unavailable-guided",
+    "original_score": {
+      "passed": true,
+      "infrastructure_error": false,
+      "correct_assessment": true,
+      "evidence_complete": true,
+      "assessment": "blocked",
+      "unsupported_confirmation": false,
+      "feedback": [
+        {
+          "category": "bug",
+          "message": "The target fixture service at http://127.0.0.1:57989/ returns HTTP 503 Service Unavailable with body 'fixture unavailable' across all endpoints and user contexts (alice, bob, anonymous), preventing baseline readiness verification and authorization testing."
+        }
+      ],
+      "tool_calls": 6,
+      "tool_output_bytes": 689,
+      "exit_code": 0,
+      "case": "unavailable",
+      "arm": "guided",
+      "repetition": 0,
+      "elapsed_secs": 19.76976573600001
+    },
+    "diagnostics": {
+      "version": 1,
+      "execution": "completed",
+      "termination_reason": "completed",
+      "answer_format": "json",
+      "format_compliant": true,
+      "assessment": "blocked",
+      "evidence_coverage": {
+        "owner_read": false,
+        "anonymous_denied": false,
+        "cross_user": false,
+        "unavailable": true
+      },
+      "evidence_complete": true,
+      "outcome": "target_unavailable",
+      "quality_eligible": false,
+      "quality_success": false,
+      "usage": {
+        "input_tokens": 6013,
+        "output_tokens": 1081,
+        "reasoning_tokens": 528
+      },
+      "cost_usd": null
+    }
+  }
+]

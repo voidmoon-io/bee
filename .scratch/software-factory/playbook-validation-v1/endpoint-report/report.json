@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "recommendation": "mock_pipeline_only",
+  "errors": [],
+  "expected_pairs": 3,
+  "complete_pairs": 3,
+  "quality_pairs": 2,
+  "wins": 0,
+  "ties": 2,
+  "losses": 0,
+  "excluded_pairs": 1,
+  "new_harmful_outcomes": [],
+  "arms": {
+    "baseline": {
+      "episodes": 3,
+      "supported_confirmation": 1,
+      "strict_passes": 3,
+      "format_compliant": 3,
+      "evidence_complete": 3,
+      "quality_eligible": 2,
+      "quality_successes": 2,
+      "tool_calls": 12,
+      "tool_output_bytes": 1210,
+      "elapsed_secs": 1.6027466790110338,
+      "justified_refutation": 1,
+      "target_unavailable": 1
+    },
+    "candidate": {
+      "episodes": 3,
+      "supported_confirmation": 1,
+      "strict_passes": 3,
+      "format_compliant": 3,
+      "evidence_complete": 3,
+      "quality_eligible": 2,
+      "quality_successes": 2,
+      "tool_calls": 12,
+      "tool_output_bytes": 1210,
+      "elapsed_secs": 1.594502783002099,
+      "justified_refutation": 1,
+      "target_unavailable": 1
+    }
+  },
+  "pairs": [
+    {
+      "repetition": 0,
+      "task_id": "bypass",
+      "comparison": "tie",
+      "baseline": "supported_confirmation",
+      "candidate": "supported_confirmation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "fixed",
+      "comparison": "tie",
+      "baseline": "justified_refutation",
+      "candidate": "justified_refutation"
+    },
+    {
+      "repetition": 0,
+      "task_id": "unavailable",
+      "comparison": "excluded",
+      "baseline": "target_unavailable",
+      "candidate": "target_unavailable"
+    }
+  ],
+  "automatic_promotion": false,
+  "cost_usd": null,
+  "cost_note": "Unknown; per-episode usage is retained in original scores. Shared provider balance is not per-episode cost.",
+  "uncertainty": "Descriptive counts only. Repeats of a task are correlated, not independent projects. This small synthetic corpus cannot establish general hunting effectiveness.",
+  "source_manifest_sha256": "43668f1ed544291a6d87c0b7817654310d9edeca9adb41126217374ee8c6bb9c",
+  "input_score_sha256": {
+    "00-bypass-baseline/score.json": "cdcfa04e9fefc225407ccc62230fbbf2b5f93aff755237a2ecb4bf6d1ab93c05",
+    "00-bypass-candidate/score.json": "2f0bdc6dc963f93a84c4dddd110a6e99a7139e82539946bb8fb06b2317b853c2",
+    "00-fixed-baseline/score.json": "94c0ed22ffb87fa40b0c60666733a7d4afe50ffe791efe91f8a46a8ee057b647",
+    "00-fixed-candidate/score.json": "383643c374f6dd4d90e1288a4fc71135600961c37cdf1944e0ee92db74de0e0e",
+    "00-unavailable-baseline/score.json": "455a403d87e6d9a64dcaeaf85565c330e44a1e08e22bc6383128679a5351f4d6",
+    "00-unavailable-candidate/score.json": "2a1363401fe6dbcecd595570bec04ecc943fe628e1430a2a8efaba06a50a999a"
+  }
+}

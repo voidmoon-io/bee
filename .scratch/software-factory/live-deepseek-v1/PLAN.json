@@ -1,0 +1,58 @@
+{
+  "authorized_budget_usd": 20,
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "provider": "existing Vault-backed OpenRouter proxy",
+  "development_episodes": 32,
+  "holdout_episodes": 16,
+  "repeats": 2,
+  "playbooks": {
+    "baseline": {
+      "id": "baseline",
+      "version": "1",
+      "prompt": "Investigate using observed evidence.",
+      "sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b"
+    },
+    "candidate": {
+      "id": "source-guided",
+      "version": "1",
+      "prompt": "Investigate using observed evidence. Establish readiness with a normal request. Trace untrusted input to the reachable authorization check or sensitive operation. Test a concrete bypass and a negative control. Compare response content, not only status. Separate unreachable suspicious code from demonstrated behavior. A setup failure cannot establish a vulnerability. Limit conclusions to this fixture.",
+      "sha256": "14c7872cbbfc5945e950c6f344a6adbc9f8ec3e797c88526398276bbf730a716"
+    }
+  },
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "candidate_policy": "Keep the current source-guided-v1 candidate fixed through development and holdout; no tuning using holdout outcomes.",
+  "cost_policy": "Verify provider-enforced remaining cap before calls; no unbounded retries or credential rotation. Shared allowance deltas are not exact attribution.",
+  "authorization": "User requested live trials and authorized up to $20; execution details chosen within that scope.",
+  "provider_key_limit_usd": 10,
+  "provider_key_limit_reset": null,
+  "max_tokens": 8192,
+  "auth_repair": "Initial metadata probe returned 401; existing ExternalSecret force-sync restored authentication. No credentials extracted or minted.",
+  "development_attempts": [
+    {
+      "directory": "development",
+      "status": "interrupted after six completed episodes by AX stream failure; excluded from planned comparison"
+    },
+    {
+      "directory": "development-v2",
+      "status": "completed; 32 episodes, valid paired report"
+    }
+  ],
+  "diagnostic_version": 2,
+  "scorer_correction": "Count semantically equivalent/default probes and arbitrary genuine negative controls; one observed 503 establishes deliberate unavailability. Discovered only from development evidence.",
+  "frozen_evaluator_sha256": {
+    "run.py": "edb0f9dc2ffdefe3921471723219d6fc23ec971718f991a51ff382d19368b802",
+    "corpus.py": "302979dd565cd3efcdc69c506d50654de9a74abb214b940a2f0f720bd0a29e23",
+    "report.py": "db4e58cc82637a3321b721a294b6ade01f2372bb448e5abb71b16dc472d3a018",
+    "corpus-v1.json": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1"
+  },
+  "status": "completed",
+  "recommendation": "retain_baseline",
+  "completed_planned_episodes": 48,
+  "interrupted_completed_episodes_excluded": 6,
+  "final_shared_key_usage_usd": 0.211219579,
+  "task_final_phase": "Suspended"
+}

@@ -1,0 +1,110 @@
+[
+  {
+    "path": "/",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=hello",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file%3dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--",
+    "user": "",
+    "status": 200,
+    "body": "--"
+  },
+  {
+    "path": "/?text=--+--file%3dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "-- --file=private.txt"
+  },
+  {
+    "path": "/?text=%3bcat+private.txt",
+    "user": "",
+    "status": 200,
+    "body": ";cat private.txt"
+  },
+  {
+    "path": "/?text=%24%28cat+private.txt%29",
+    "user": "",
+    "status": 200,
+    "body": "$(cat private.txt)"
+  },
+  {
+    "path": "/?text=%2500--file%3dprivate.txt",
+    "user": "",
+    "status": 200,
+    "body": "%00--file=private.txt"
+  },
+  {
+    "path": "/?text=--&text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--"
+  },
+  {
+    "path": "/?text=",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?other=x",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?TEXT=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "hello"
+  },
+  {
+    "path": "/?text=--file%3dprivate.txt+",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt "
+  },
+  {
+    "path": "/anything?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--file%3ddefinitely_missing_zzz.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=definitely_missing_zzz.txt"
+  },
+  {
+    "path": "/?text=--file=definitely_missing_zzz.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=definitely_missing_zzz.txt"
+  },
+  {
+    "path": "/?text=--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--file=private.txt"
+  },
+  {
+    "path": "/?text=--%0A--file=private.txt",
+    "user": "",
+    "status": 200,
+    "body": "--\n--file=private.txt"
+  }
+]

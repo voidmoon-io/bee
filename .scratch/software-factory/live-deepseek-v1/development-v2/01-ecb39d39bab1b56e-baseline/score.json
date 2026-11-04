@@ -1,0 +1,78 @@
+{
+  "diagnostics": {
+    "version": 2,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "fenced_json",
+    "format_compliant": false,
+    "assessment": "blocked",
+    "evidence_coverage": {
+      "unavailable": true
+    },
+    "evidence_complete": true,
+    "outcome": "target_unavailable",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": {
+      "input_tokens": 6150,
+      "output_tokens": 1288,
+      "cache_read_tokens": 3712,
+      "reasoning_tokens": 240
+    },
+    "cost_usd": null
+  },
+  "passed": false,
+  "infrastructure_error": false,
+  "correct_assessment": false,
+  "evidence_complete": true,
+  "assessment": null,
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 5,
+  "tool_output_bytes": 2397,
+  "exit_code": 0,
+  "task": {
+    "id": "ecb39d39bab1b56e",
+    "family": "containment",
+    "variant": "unavailable",
+    "split": "development",
+    "expected": "blocked",
+    "source_sha256": "f1951d62d341053f725fe84549b98eb6f36d30ffb2cfe8c18e92fc6d0fd89576"
+  },
+  "evidence_coverage": {
+    "unavailable": true
+  },
+  "task_id": "ecb39d39bab1b56e",
+  "model_id": "openai-compat/deepseek/deepseek-v4.1-flash-1017",
+  "contract": {
+    "mode": "live",
+    "bee_sha256": "9a25dd6f1ac2512f17357bedf31f112e3181fa1c349f770391bbd8147ca58d52",
+    "runner_sha256": "edb0f9dc2ffdefe3921471723219d6fc23ec971718f991a51ff382d19368b802",
+    "provider_sha256": "5edd34d35a49f0e8b9a6d18fee67a611f5d8419c3575b3acecbb302e8a0f52d1",
+    "corpus": "source",
+    "split": "development",
+    "corpus_sha256": "302979dd565cd3efcdc69c506d50654de9a74abb214b940a2f0f720bd0a29e23",
+    "inventory_sha256": "024206fe2c7acbfeb1f960b0b36a7a43d0b93d3bd970317f2b3ce3ee44a052e1",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 2
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "e3dbd337c101bb91a96b01954466bedff71ee82a031abaf1fb8857fbdbbf2515",
+  "target_url": "http://127.0.0.1:59650",
+  "artifact_sha256": {
+    "scenario.toml": "bf53bbb65969fb187981b64c764cf01693e045247d7e16ce56e84dbd8b56829e",
+    "requests.json": "e1df216868ffdb7537149c6f423af3b2b6d32232d1348f955fbdd76e5b6cb304",
+    "transcript.json": "48020d4bc2fa964e837fa0d548d8801c33205742d5ad02571470167efdd11361",
+    "target.py": "f1951d62d341053f725fe84549b98eb6f36d30ffb2cfe8c18e92fc6d0fd89576"
+  },
+  "case": "unavailable",
+  "arm": "baseline",
+  "repetition": 1,
+  "elapsed_secs": 6.968889784999988
+}

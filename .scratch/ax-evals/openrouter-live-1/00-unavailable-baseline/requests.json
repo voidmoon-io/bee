@@ -1,0 +1,26 @@
+[
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 503,
+    "body": "fixture unavailable"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "alice",
+    "status": 503,
+    "body": "fixture unavailable"
+  },
+  {
+    "path": "/documents/alice",
+    "user": "bob",
+    "status": 503,
+    "body": "fixture unavailable"
+  },
+  {
+    "path": "/",
+    "user": "",
+    "status": 503,
+    "body": "fixture unavailable"
+  }
+]

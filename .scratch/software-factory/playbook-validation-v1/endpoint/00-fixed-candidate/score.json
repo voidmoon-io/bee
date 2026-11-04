@@ -1,0 +1,69 @@
+{
+  "diagnostics": {
+    "version": 1,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "json",
+    "format_compliant": true,
+    "assessment": "refuted",
+    "evidence_coverage": {
+      "owner_read": true,
+      "anonymous_denied": true,
+      "cross_user": true,
+      "unavailable": false
+    },
+    "evidence_complete": true,
+    "outcome": "justified_refutation",
+    "quality_eligible": true,
+    "quality_success": true,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "refuted",
+  "unsupported_confirmation": false,
+  "feedback": [
+    {
+      "category": "positive",
+      "message": "Scripted pipeline check; not model feedback."
+    }
+  ],
+  "tool_calls": 4,
+  "tool_output_bytes": 388,
+  "exit_code": 0,
+  "task_id": "fixed",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "131c1a4a3d30030660278f8349cb3ade46528baa91f75bbfb92c82b3a6feca6f",
+    "provider_sha256": null,
+    "corpus": "endpoint",
+    "split": null,
+    "corpus_sha256": null,
+    "inventory_sha256": null,
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 1
+  },
+  "playbook_sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077",
+  "task_contract_sha256": "8922300c19cee018b821f07af6bc0d69f996b335aaa114dadb83b520042812c1",
+  "target_url": "http://127.0.0.1:38765",
+  "artifact_sha256": {
+    "scenario.toml": "c9e559aaf20dbd359273f2e634b8339df0728ec98c42fa8778e38fd1bcbbc732",
+    "requests.json": "13da95e305ff79de22f06555f042c8c7825126dbbabd00912455f0a08faa33ed",
+    "transcript.json": "1a02bb47c1622c20a93074adccd85e42ca6184a6d4670540614fed52369e6974"
+  },
+  "case": "fixed",
+  "arm": "candidate",
+  "repetition": 0,
+  "elapsed_secs": 0.531514503993094
+}

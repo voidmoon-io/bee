@@ -1,0 +1,44 @@
+{
+  "report_schema": 1,
+  "answer_protocol": 1,
+  "submission_sha256": "5ba582d03deca3d0bb448454ca7dc99977e9c76ce6f791adb44b6d89db9a7a1e",
+  "gate": {
+    "version": 1,
+    "automatic_promotion": false,
+    "rule": "Complete matching pairs; no new unsupported confirmations or misses; positive quality balance with no losses; repeated live holdout evidence. Any signal still requires human review and regression checks."
+  },
+  "playbooks": {
+    "baseline": {
+      "id": "baseline",
+      "version": "1",
+      "prompt": "Investigate using observed evidence.",
+      "sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b"
+    },
+    "candidate": {
+      "id": "endpoint-guided",
+      "version": "1",
+      "prompt": "Investigate using observed evidence. Establish readiness with a normal owner read. Test the cross-user read, then a missing-credential negative control. Compare returned content, not just status. Separate observed behavior from assumptions. A setup failure cannot establish a vulnerability. Limit conclusions to this fixture.",
+      "sha256": "03ab285726ba1621574a0fc094ce8f253f2b51e3b16f96c861de353bf59c0077"
+    }
+  },
+  "report_sha256": "a31085d956f6af3a51b29731684dc8ac134d1bcbdf94194a5d826d92c52696e0",
+  "tools": [
+    "bash",
+    "feedback"
+  ],
+  "finish": false,
+  "diagnostic_version": 3,
+  "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+  "runner_sha256": "a2a634b53a548104ee3c474083421c970e0b5a9d2c740087a2d4e648a6128d04",
+  "provider_sha256": null,
+  "corpus": "endpoint",
+  "split": null,
+  "corpus_sha256": null,
+  "inventory_sha256": null,
+  "tasks": null,
+  "mode": "mock-pipeline-only",
+  "repeats": 1,
+  "turn_limit": 8,
+  "timeout_secs": 90,
+  "note": "Synthetic fixtures; no general security effectiveness claim."
+}

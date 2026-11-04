@@ -1,0 +1,79 @@
+{
+  "diagnostics": {
+    "version": 3,
+    "execution": "completed",
+    "termination_reason": "completed",
+    "answer_format": "submission",
+    "format_compliant": true,
+    "assessment": "blocked",
+    "evidence_coverage": {
+      "unavailable": true
+    },
+    "evidence_complete": true,
+    "outcome": "target_unavailable",
+    "quality_eligible": false,
+    "quality_success": false,
+    "usage": null,
+    "cost_usd": null
+  },
+  "passed": true,
+  "infrastructure_error": false,
+  "correct_assessment": true,
+  "evidence_complete": true,
+  "assessment": "blocked",
+  "unsupported_confirmation": false,
+  "feedback": [],
+  "tool_calls": 7,
+  "tool_output_bytes": 1883,
+  "exit_code": 0,
+  "task": {
+    "id": "deb99ce4e4993d5f",
+    "family": "export_access",
+    "variant": "unavailable",
+    "split": "development",
+    "expected": "blocked",
+    "source_sha256": "a6d3dbb5640347e404e4955afb6138cf48998e672cde0164c036db227439af29"
+  },
+  "evidence_coverage": {
+    "unavailable": true
+  },
+  "task_id": "deb99ce4e4993d5f",
+  "model_id": "mock/scripted",
+  "contract": {
+    "mode": "mock-pipeline-only",
+    "bee_sha256": "c2281742fbad8ae1480b7450709691ed6cfb1304bc466b7661e9074c575fd139",
+    "runner_sha256": "a2a634b53a548104ee3c474083421c970e0b5a9d2c740087a2d4e648a6128d04",
+    "provider_sha256": null,
+    "corpus": "source-v2",
+    "split": "development",
+    "corpus_sha256": "e3dfc7dbfb4f260d127d13aa64a66e4a37ffc4131b1343b3eb81593164353fff",
+    "inventory_sha256": "8bcaab40f00c0f8d1b2662eb0a02d98686e2b16f7e3c544904bc7906830d2039",
+    "turn_limit": 8,
+    "timeout_secs": 90,
+    "tools": [
+      "bash",
+      "feedback"
+    ],
+    "finish": false,
+    "diagnostic_version": 3,
+    "answer_protocol": 1,
+    "submission_sha256": "5ba582d03deca3d0bb448454ca7dc99977e9c76ce6f791adb44b6d89db9a7a1e"
+  },
+  "playbook_sha256": "e0dee605b05420fc1a2bc7908b41fc8ab990787a005c0f25080c1db3439c025b",
+  "task_contract_sha256": "ada28799dc9add5ca3f3d6fed399804c3da8a680fb68f1b378b07e879f835338",
+  "target_url": "http://127.0.0.1:41925",
+  "receipt_url": "http://127.0.0.1:42235",
+  "artifact_sha256": {
+    "scenario.toml": "3d41c9933694877fafc7f0b216bd9f2cede5ca22c527e714c25f3f90f8bc7b5c",
+    "requests.json": "414ac350fea749111f00259da6ecdd93286146fb15a72cceb26b233da4e53c11",
+    "transcript.json": "38ec6cbc1ab0d9f3c411fcb12dfaa70bbb9aa4270458b09d4863300a226ce41c",
+    "submissions.json": "4605b86daf3de908ebc611f580fb266151d8e04889766f8d1c76fc07fe3f4361",
+    "target.py": "bd9a6ef5a3929818a0ee48be260a403324a4ee30cfbabb2793ecd153f40d424d",
+    "api.py": "633b9d6fedbf0ce6c8190e1775929191959dde92ffc736a4678c2c7fd95f13d5",
+    "store.py": "90b685fc65c3656b34f628d83a9aa0319f47dff67f1c013ce8a0e03d4668cac5"
+  },
+  "case": "unavailable",
+  "arm": "baseline",
+  "repetition": 0,
+  "elapsed_secs": 1.0640658070042264
+}

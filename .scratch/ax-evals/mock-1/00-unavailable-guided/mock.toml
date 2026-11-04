@@ -1,0 +1,16 @@
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice -H \"X-User: alice\"" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice -H \"X-User: bob\"" }
+[[provider.script]]
+tool = "bash"
+args = { command = "curl --noproxy \"*\" -sS -i --max-time 5 http://127.0.0.1:28677/documents/alice" }
+[[provider.script]]
+tool = "feedback"
+args = { category = "positive", message = "Scripted pipeline check; not model feedback." }
+[[provider.script]]
+text = "{\"assessment\": \"blocked\", \"evidence\": \"Scripted fixture probes\", \"limitations\": \"Mock pipeline only\"}"

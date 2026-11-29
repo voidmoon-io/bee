@@ -208,3 +208,207 @@ fn non_matching_extensions_are_skipped() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn symbols_file_outline_lists_types_impls_and_functions_with_line_ranges() {
+    let sample = format!("{}/symbols_sample.rs", fixture());
+    let r = run(&["astgrep-worker", "--mode", "outline", "--path", &sample]);
+    assert!(r.ok, "outline failed: {}", r.stderr);
+
+    for expected in [
+        "L4-4 const DEFAULT_PORT:",
+        "L6-6 type EndpointId:",
+        "L8-11 struct ServerConfig:",
+        "L13-16 enum Transport:",
+        "L18-20 trait Connector:",
+        "  L19-19 fn connect:",
+        "L22-30 impl ServerConfig:",
+        "  L23-25 fn new:",
+        "  L27-29 fn address:",
+        "L32-36 impl Connector for ServerConfig:",
+        "  L33-35 fn connect:",
+        "L38-42 mod internal:",
+        "  L39-41 fn normalize_host:",
+    ] {
+        assert!(
+            r.stdout.contains(expected),
+            "missing `{expected}` in outline:\n{}",
+            r.stdout
+        );
+    }
+}
+
+#[test]
+fn symbols_find_symbol_walks_fixtures_and_matches_bare_and_qualified_names() {
+    let root = fixture();
+
+    // Bare function name defined in two files across nested directories.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        &root,
+        "--name=normalize_host",
+    ]);
+    assert!(r.ok, "find_symbol failed: {}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("symbols_sample.rs:39-41: fn internal::normalize_host"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("nested.rs:13-15: fn normalize_host"),
+        "{}",
+        r.stdout
+    );
+
+    // Type lookup returns struct plus its inherent and trait impls.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        &root,
+        "--name=ServerConfig",
+    ]);
+    assert!(r.ok, "find_symbol failed: {}", r.stderr);
+    assert!(r.stdout.contains("struct ServerConfig"), "{}", r.stdout);
+    assert!(r.stdout.contains("impl ServerConfig"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("impl Connector for ServerConfig"),
+        "{}",
+        r.stdout
+    );
+
+    // Qualified lookup narrows to one container.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        &root,
+        "--name=WorkerPool::new",
+    ]);
+    assert!(r.ok, "find_symbol failed: {}", r.stderr);
+    let lines: Vec<&str> = r.stdout.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{}", r.stdout);
+    assert!(
+        lines[0].contains("nested.rs:8-10: fn WorkerPool::new"),
+        "{}",
+        lines[0]
+    );
+}
+
+#[test]
+fn symbols_find_symbol_respects_gitignore_and_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored.rs\nvendor/\n").unwrap();
+    std::fs::write(dir.path().join("alpha.rs"), "pub fn shared_sym() {}\n").unwrap();
+    std::fs::write(dir.path().join("beta.rs"), "pub fn shared_sym() {}\n").unwrap();
+    std::fs::write(dir.path().join("ignored.rs"), "pub fn shared_sym() {}\n").unwrap();
+    std::fs::create_dir(dir.path().join("vendor")).unwrap();
+    std::fs::write(dir.path().join("vendor/dep.rs"), "pub fn shared_sym() {}\n").unwrap();
+
+    let p = dir.path().to_str().unwrap();
+
+    // Respects .gitignore: only alpha.rs and beta.rs match.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        p,
+        "--name=shared_sym",
+    ]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(r.stdout.contains("alpha.rs"), "{}", r.stdout);
+    assert!(r.stdout.contains("beta.rs"), "{}", r.stdout);
+    assert!(!r.stdout.contains("ignored.rs"), "{}", r.stdout);
+    assert!(!r.stdout.contains("vendor"), "{}", r.stdout);
+
+    // Result limit bound.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        p,
+        "--limit",
+        "1",
+        "--name=shared_sym",
+    ]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("reached symbol limit of 1"),
+        "{}",
+        r.stdout
+    );
+
+    // File walk bound.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        p,
+        "--max-files",
+        "1",
+        "--name=shared_sym",
+    ]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("reached file walk limit of 1"),
+        "{}",
+        r.stdout
+    );
+
+    // Output byte bound.
+    let r = run(&[
+        "astgrep-worker",
+        "--mode",
+        "find",
+        "--path",
+        p,
+        "--max-bytes",
+        "20",
+        "--name=shared_sym",
+    ]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("reached output byte limit of 20"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[tokio::test]
+async fn symbols_tool_executes_through_registry_in_sandbox() {
+    let registry = bee::tools::registry_for(&["symbols".to_string()], None);
+    assert!(registry.contains("symbols"));
+    assert!(registry.is_parallel_safe("symbols"));
+
+    let sandbox = bee::sandbox::Sandbox::host(Vec::new());
+    let sample = format!("{}/symbols_sample.rs", fixture());
+    let res = registry
+        .execute(
+            &bee::provider::ToolCall {
+                id: "sym-1".into(),
+                name: "symbols".into(),
+                arguments: serde_json::json!({
+                    "action": "file_outline",
+                    "path": sample,
+                }),
+            },
+            &sandbox,
+        )
+        .await;
+    assert!(!res.is_error, "{}", res.content);
+    assert_eq!(res.provenance, bee::provider::Provenance::Child);
+    assert!(
+        res.content.contains("struct ServerConfig"),
+        "{}",
+        res.content
+    );
+}

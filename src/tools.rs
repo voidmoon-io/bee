@@ -99,6 +99,7 @@ pub const TASK_TOOLS: &[&str] = &["task"];
 /// are honest answers, and neither is "it ran and found nothing".
 pub const SEC_TOOLS: &[&str] = &[
     "ast_grep",
+    "symbols",
     "cvss",
     "record_finding",
     "list_findings",
@@ -158,7 +159,7 @@ pub fn is_known_tool(name: &str) -> bool {
 pub fn sec_tool_family(name: &str) -> Option<&'static str> {
     match name {
         "decision_evaluate" => Some("decisions"),
-        "ast_grep" => Some("astgrep"),
+        "ast_grep" | "symbols" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
         "record_finding" | "list_findings" | "receipt_get" => Some("findings"),
@@ -841,6 +842,8 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         // must announce its absence, never answer as though it ran (Constitution I).
         #[cfg(feature = "astgrep")]
         "ast_grep" => Box::new(astgrep::AstGrepTool),
+        #[cfg(feature = "astgrep")]
+        "symbols" => Box::new(astgrep::SymbolsTool),
         #[cfg(feature = "gitlog")]
         "git_log" => Box::new(gitlog::GitLogTool),
         // The scoring tool writes `Scored` events, so it needs the same ledger the recorder uses —

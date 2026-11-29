@@ -1173,7 +1173,7 @@ pub fn render(report: &CreditsReport) -> String {
                 .name
                 .as_deref()
                 .map(safe_line)
-                .unwrap_or_else(|| "grant".to_string());
+                .unwrap_or_else(|| "grant".into());
             let mut tags = Vec::new();
             if g.anchored {
                 tags.push("anchored");

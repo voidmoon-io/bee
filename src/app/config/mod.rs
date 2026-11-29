@@ -478,12 +478,12 @@ pub fn resolve_from_layers(
         })?;
 
     let mut providers = std::collections::BTreeMap::new();
-    for (alias, (path, _)) in m.providers {
-        let cfg = ProviderConfig::from_path(&path).map_err(|e| ResolveError::Provider {
-            path: path.clone(),
+    for (alias, (path, _)) in &m.providers {
+        let cfg = ProviderConfig::from_path(path).map_err(|e| ResolveError::Provider {
+            path: path.to_path_buf(),
             detail: e.to_string(),
         })?;
-        providers.insert(alias, cfg);
+        providers.insert(alias.clone(), cfg);
     }
 
     let ceiling = load_policy(m.ceiling.as_ref())?;

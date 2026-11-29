@@ -183,7 +183,11 @@ fn checkpoint_snapshot(progress: &RunProgress) -> Result<Result<Vec<u8>, String>
         Ok(snapshot) if snapshot.len() > MAX_CHECKPOINT => {
             Err("Python checkpoint exceeds byte limit".into())
         }
-        Ok(snapshot) => Ok(Ok(snapshot)),
+        // A snapshot that serializes may still not deserialize (023 follow-up 08). Prove it resumes
+        // now, before the proposed call runs, rather than after its effect has happened.
+        Ok(snapshot) => Ok(postcard::from_bytes::<RunProgress>(&snapshot)
+            .map(|_| snapshot)
+            .map_err(|err| format_checkpoint_error(&err))),
         Err(err) => Ok(Err(format_checkpoint_error(&err))),
     }
 }
@@ -268,7 +272,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
                 return Err("Python checkpoint exceeds byte limit".into());
             }
             let RunProgress::FunctionCall(mut call) =
-                postcard::from_bytes(&snapshot).map_err(|e| e.to_string())?
+                postcard::from_bytes(&snapshot).map_err(|e| format_checkpoint_error(&e))?
             else {
                 return Err("expected suspended Python call".into());
             };

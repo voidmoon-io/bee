@@ -379,13 +379,13 @@ async fn mcp_resource_tools_paginate_cap_filter_and_mark_parallel_safe() {
     // serving 2 paginated pages of resources plus a text resource, a binary resource, and an
     // oversized resource (> DEFAULT_OUTPUT_CAP).
     let script = r#"
-big=$(dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\0' 'A')
+big=$(dd if=/dev/zero bs=1024 count=120 2>/dev/null | tr '\0' 'A')
 while IFS= read -r line; do
   case "$line" in
     *'"id":'*)
       rest=${line#*'"id":'}
       rest=${rest#' '}
-      id=${rest%%[,}]*}
+      id=${rest%%[!0-9]*}
       ;;
     *) continue ;;
   esac
@@ -544,7 +544,7 @@ done
         .await;
     assert!(!read_big.is_error);
     assert!(read_big.truncated);
-    assert_eq!(read_big.original_len, Some(80 * 1024));
+    assert_eq!(read_big.original_len, Some(120 * 1024));
     assert_eq!(
         read_big.provenance,
         Provenance::Remote {
@@ -595,7 +595,7 @@ while IFS= read -r line; do
     *'"id":'*)
       rest=${line#*'"id":'}
       rest=${rest#' '}
-      id=${rest%%[,}]*}
+      id=${rest%%[!0-9]*}
       ;;
     *) continue ;;
   esac

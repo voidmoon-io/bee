@@ -344,7 +344,7 @@ while IFS= read -r line; do
     *'"id":'*)
       rest=${line#*'"id":'}
       rest=${rest#' '}
-      id=${rest%%[,}]*}
+      id=${rest%%[!0-9]*}
       ;;
     *) continue ;;
   esac

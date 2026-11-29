@@ -1686,7 +1686,7 @@ mod tests {
 
         let cfg = provider_cfg(ProviderType::OpenAi, None, None, Some(0.4), "gpt-4o");
         let m = RigModel::from_config(&cfg, "sk-test").expect("build openai gpt-4o");
-        assert_eq!(m.temperature, Some(0.4));
+        assert_eq!(m.temperature, Some(f64::from(0.4_f32)));
 
         // Gemini builds offline and preserves temperature alongside `generation_config`.
         let cfg = provider_cfg(
@@ -1698,7 +1698,7 @@ mod tests {
         );
         let m = RigModel::from_config(&cfg, "gem-test").expect("build gemini");
         assert_eq!(m.id(), "gemini/gemini-2.5-pro");
-        assert_eq!(m.temperature, Some(0.2));
+        assert_eq!(m.temperature, Some(f64::from(0.2_f32)));
         assert_eq!(
             m.additional_params.unwrap()["generation_config"]["thinkingConfig"]["thinkingBudget"],
             1024

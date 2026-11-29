@@ -65,6 +65,7 @@ pub mod proxy_scope;
 pub use bee_core::proxy_event;
 #[cfg(feature = "acp")]
 pub mod acp;
+pub mod render;
 pub mod render_api;
 pub mod render_spec;
 pub mod repl;

@@ -91,6 +91,23 @@ struct Frontmatter {
     /// What runs an agent (026): absent ⇒ bee's own loop; `acp:` ⇒ an external harness.
     #[serde(default)]
     runtime: Option<serde_yaml_ng::Value>,
+    /// Named operator provider profile (`[providers.<alias>]`) for a loop agent.
+    #[serde(default)]
+    model: Option<String>,
+    /// Workspace isolation (`inherit` or `worktree`) for an agent.
+    #[serde(default)]
+    isolation: Option<serde_yaml_ng::Value>,
+}
+
+/// Workspace isolation for a subagent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIsolation {
+    /// Run in the delegating session's working directory.
+    #[default]
+    Inherit,
+    /// Run in an isolated detached `git worktree` at `HEAD`.
+    Worktree,
 }
 
 /// What runs a subagent (026 data-model.md, "Agent runtime").
@@ -206,6 +223,11 @@ pub struct Agent {
     pub source: SkillSource,
     /// What runs it (026). A harness has no `tools` and no turn limit of bee's.
     pub runtime: AgentRuntime,
+    /// Operator-configured provider profile alias (`[providers.<alias>]`) for a loop subagent;
+    /// `None` uses the delegating session's model.
+    pub model: Option<String>,
+    /// Workspace isolation (`inherit` by default, or `worktree`).
+    pub isolation: AgentIsolation,
 }
 
 impl Agent {
@@ -562,6 +584,39 @@ fn load_as_agent(
         (None, false) => return Err("an agent needs `turn-limit`".into()),
         (Some(n), false) => n,
     };
+    let model =
+        match (fm.model, harness) {
+            (Some(_), true) => return Err(
+                "a harness agent (runtime.acp) takes no `model`: an external harness owns its own \
+                 model"
+                    .into(),
+            ),
+            (None, _) => None,
+            (Some(alias), false) => {
+                reject_controls("model", &alias)?;
+                if alias.trim().is_empty() {
+                    return Err("frontmatter `model` is empty".into());
+                }
+                if alias != alias.trim()
+                    || alias.contains('/')
+                    || alias.contains(':')
+                    || alias.contains('\\')
+                    || alias.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                    "frontmatter `model` '{alias}' must be a `[providers.<alias>]` profile alias, \
+                     never a URL or path"
+                ));
+                }
+                Some(alias)
+            }
+        };
+    let isolation = match fm.isolation {
+        Some(v) => serde_yaml_ng::from_value::<AgentIsolation>(v).map_err(|e| {
+            format!("frontmatter: isolation: {e} (expected `inherit` or `worktree`)")
+        })?,
+        None => AgentIsolation::Inherit,
+    };
     let requires: Option<AgentRequires> = fm
         .requires
         .map(serde_yaml_ng::from_value)
@@ -609,6 +664,8 @@ fn load_as_agent(
         skill_md: skill_md.to_path_buf(),
         source,
         runtime,
+        model,
+        isolation,
     })
 }
 
@@ -1063,6 +1120,80 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected repo skill '{name}'"));
             assert!(s.model_invocable, "{name} should be model-invocable");
             assert!(!s.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn agent_model_profile_and_isolation_parse_and_validate() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        write_skill(
+            &dir,
+            "fast-coder",
+            "---\nname: fast-coder\nkind: agent\ndescription: quick edits\ntools: [edit_file]\n\
+             turn-limit: 4\nmodel: fast-haiku\nisolation: worktree\n---\nFix it.\n",
+        );
+        write_skill(
+            &dir,
+            "default-agent",
+            "---\nname: default-agent\nkind: agent\ndescription: defaults\ntools: []\n\
+             turn-limit: 2\n---\nRead.\n",
+        );
+        let reg = SkillRegistry::discover(std::slice::from_ref(&dir));
+        assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
+
+        let fast = reg.agent("fast-coder").expect("fast-coder loaded");
+        assert_eq!(fast.model.as_deref(), Some("fast-haiku"));
+        assert_eq!(fast.isolation, AgentIsolation::Worktree);
+
+        let def = reg.agent("default-agent").expect("default-agent loaded");
+        assert_eq!(def.model, None);
+        assert_eq!(def.isolation, AgentIsolation::Inherit);
+
+        for (front, why) in [
+            (
+                "model: fast\nruntime:\n  acp:\n    command: /opt/h",
+                "takes no `model`",
+            ),
+            ("tools: []\nturn-limit: 2\nmodel: \"\"", "`model` is empty"),
+            (
+                "tools: []\nturn-limit: 2\nmodel: \"   \"",
+                "`model` is empty",
+            ),
+            (
+                "tools: []\nturn-limit: 2\nmodel: \"https://evil.example/v1\"",
+                "profile alias",
+            ),
+            (
+                "tools: []\nturn-limit: 2\nmodel: \"openai:gpt-4\"",
+                "profile alias",
+            ),
+            (
+                "tools: []\nturn-limit: 2\nmodel: \"../secret.toml\"",
+                "profile alias",
+            ),
+            (
+                "tools: []\nturn-limit: 2\nmodel: \"fast\\e[2K\"",
+                "terminal control characters",
+            ),
+            (
+                "tools: []\nturn-limit: 2\nisolation: container",
+                "expected `inherit` or `worktree`",
+            ),
+        ] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            write_skill(
+                bad_dir.path(),
+                "bad",
+                &format!("---\nname: bad\nkind: agent\ndescription: d\n{front}\n---\nb\n"),
+            );
+            let bad_reg = SkillRegistry::discover(&[bad_dir.path().into()]);
+            assert!(bad_reg.agent("bad").is_none(), "accepted: {front}");
+            assert!(
+                bad_reg.warnings().iter().any(|w| w.reason.contains(why)),
+                "{front}: {:?}",
+                bad_reg.warnings()
+            );
         }
     }
 }

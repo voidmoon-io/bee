@@ -130,6 +130,8 @@ pub async fn run_episode(
     options: &crate::episode::LoopOptions,
     binding: &RunBinding,
 ) -> EpisodeTranscript {
+    let finish_offered =
+        scenario.mode == crate::scenario::ScoringMode::Standard && registry.contains("finish");
     let limits = Limits {
         turns: scenario.turn_limit,
         tool_calls: binding.tool_call_limit,
@@ -162,7 +164,7 @@ pub async fn run_episode(
             .await
     };
     match result {
-        Ok((report, _)) => transcript(report, &scenario.id, model.id(), sandbox),
+        Ok((report, _)) => transcript(report, &scenario.id, model.id(), sandbox, finish_offered),
         Err(error) => {
             // Committed, validated results that preceded the failure stay in the transcript.
             if let Ok(Some(mut report)) = binding
@@ -178,7 +180,7 @@ pub async fn run_episode(
                         detail: error.to_string(),
                     },
                 };
-                return transcript(report, &scenario.id, model.id(), sandbox);
+                return transcript(report, &scenario.id, model.id(), sandbox, finish_offered);
             }
             let budget = binding
                 .session
@@ -189,7 +191,7 @@ pub async fn run_episode(
             EpisodeTranscript {
                 consents: vec![],
                 mcp_audit: Default::default(),
-                finish_offered: false,
+                finish_offered,
                 compactions: vec![],
                 summary_usage: None,
                 http_scope: None,
@@ -227,7 +229,13 @@ fn timestamp(ms: u64) -> String {
         })
         .unwrap_or_default()
 }
-fn transcript(report: Report, id: &str, model: &str, sandbox: &Sandbox) -> EpisodeTranscript {
+fn transcript(
+    report: Report,
+    id: &str,
+    model: &str,
+    sandbox: &Sandbox,
+    finish_offered: bool,
+) -> EpisodeTranscript {
     let audit = report
         .turns
         .iter()
@@ -236,7 +244,7 @@ fn transcript(report: Report, id: &str, model: &str, sandbox: &Sandbox) -> Episo
     EpisodeTranscript {
         consents: vec![],
         mcp_audit: Default::default(),
-        finish_offered: false,
+        finish_offered,
         compactions: vec![],
         summary_usage: None,
         http_scope: None,
@@ -340,15 +348,24 @@ pub async fn exchange(
     match result {
         Ok((report, restored)) => {
             *conversation = restored;
-            let tool_calls = report.turns.iter().map(|t| t.calls.len() as u32).sum();
+            let tool_calls = report
+                .turns
+                .iter()
+                .map(|t| t.calls.iter().filter(|c| !c.not_run).count() as u32)
+                .sum();
             let audit: Vec<_> = report
                 .turns
                 .iter()
                 .flat_map(|t| t.calls.iter().flat_map(|c| c.audit.clone()))
                 .collect();
-            let outcome = match report.status {
-                EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => ExchangeOutcome::Responded,
+            let outcome = match &report.status {
+                EpisodeStatus::Completed
+                | EpisodeStatus::NoToolCalls
+                | EpisodeStatus::Finished { .. } => ExchangeOutcome::Responded,
                 EpisodeStatus::Timeout => ExchangeOutcome::BudgetExhausted,
+                EpisodeStatus::EndedWithoutFinish => {
+                    ExchangeOutcome::Terminated("ended without finish".into())
+                }
                 other => ExchangeOutcome::Terminated(format!("{other:?}")),
             };
             ExchangeResult {
@@ -401,5 +418,233 @@ pub async fn exchange(
                 reasoning_chars: 0,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    use crate::episode::LoopOptions;
+    use crate::provider::mock_model::MockModel;
+    use crate::provider::{ToolCall, ToolSchema};
+    use crate::tools::finish::{Finish, FinishOutcome};
+    use crate::tools::Tool;
+    use crate::transcript::NoteKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WorkTool(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl Tool for WorkTool {
+        fn name(&self) -> &'static str {
+            "work"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "work".into(),
+                description: "fixture".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+
+        async fn call(&self, _: serde_json::Value, _: &Sandbox) -> ToolResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolResult::ok("worked")
+        }
+    }
+
+    fn scenario() -> crate::Scenario {
+        crate::Scenario {
+            id: "durable-finish".into(),
+            policy_path: "/dev/null".into(),
+            system_prompt: "system".into(),
+            task: "solve".into(),
+            turn_limit: 6,
+            timeout_secs: 30,
+            tools: vec!["work".into(), "finish".into()],
+            mode: crate::scenario::ScoringMode::Standard,
+            finish: true,
+            workdir: Default::default(),
+            mcp: Default::default(),
+            skills: Vec::new(),
+            ceiling_policy_path: None,
+            security: Default::default(),
+            context: Default::default(),
+            stuck: Default::default(),
+            lease_turns: None,
+        }
+    }
+
+    fn make_registry(session: &Session, counter: Arc<AtomicUsize>) -> ToolRegistry {
+        let mut r = ToolRegistry::new()
+            .with(Box::new(WorkTool(counter)))
+            .with(Box::new(Finish));
+        r.enable_evidence(session.evidence());
+        r
+    }
+
+    #[tokio::test]
+    async fn durable_finish_completes_skips_trailing_calls_and_replays_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(
+            dir.path().join("session"),
+            SessionId("finish-ok".into()),
+            "compat".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut reg = make_registry(&session, counter.clone());
+        let model = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "c0".into(),
+                name: "work".into(),
+                arguments: json!({}),
+            }]),
+            Turn::calls(vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "finish".into(),
+                    arguments: json!({"outcome": "completed", "summary": "shipped it"}),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "work".into(),
+                    arguments: json!({}),
+                },
+            ]),
+        ]);
+        let binding = RunBinding {
+            session: session.clone(),
+            request_id: "req-1".into(),
+            resume: false,
+            tool_call_limit: 32,
+        };
+        let t = run_episode(
+            &model,
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &binding,
+        )
+        .await;
+        assert!(t.finish_offered);
+        assert_eq!(
+            t.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Completed,
+                summary: "shipped it".into(),
+                turn: 1,
+            }
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "trailing call after finish skipped"
+        );
+        assert_eq!(t.turns[1].calls.len(), 2);
+        assert!(!t.turns[1].calls[0].not_run);
+        assert!(t.turns[1].calls[1].not_run);
+
+        let replay = run_episode(
+            &model,
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &RunBinding {
+                resume: true,
+                ..binding
+            },
+        )
+        .await;
+        assert_eq!(replay.status, t.status);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_finish_reminds_once_on_prose_and_ends_without_finish_on_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(
+            dir.path().join("session"),
+            SessionId("finish-remind".into()),
+            "compat".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut reg = make_registry(&session, counter.clone());
+
+        // Submission 1: prose -> reminder -> invalid finish -> valid finish(blocked).
+        let model_one = MockModel::scripted(vec![
+            Turn::text("I think we are done."),
+            Turn::calls(vec![ToolCall {
+                id: "bad".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "nope", "summary": "x"}),
+            }]),
+            Turn::calls(vec![ToolCall {
+                id: "ok".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "blocked", "summary": "missing credentials"}),
+            }]),
+        ]);
+        let t1 = run_episode(
+            &model_one,
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &RunBinding {
+                session: session.clone(),
+                request_id: "r1".into(),
+                resume: false,
+                tool_call_limit: 32,
+            },
+        )
+        .await;
+        assert_eq!(
+            t1.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Blocked,
+                summary: "missing credentials".into(),
+                turn: 2,
+            }
+        );
+        assert_eq!(t1.turns[1].notes.len(), 1);
+        assert_eq!(t1.turns[1].notes[0].kind, NoteKind::FinishRequired);
+        assert_eq!(t1.turns[1].notes[0].text, crate::episode::FINISH_REMINDER);
+
+        // Submission 2: prose -> reminder -> tool call -> second prose -> EndedWithoutFinish.
+        let model_two = MockModel::scripted(vec![
+            Turn::text("done?"),
+            Turn::calls(vec![ToolCall {
+                id: "w1".into(),
+                name: "work".into(),
+                arguments: json!({}),
+            }]),
+            Turn::text("done without calling finish."),
+        ]);
+        let t2 = run_episode(
+            &model_two,
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &RunBinding {
+                session,
+                request_id: "r2".into(),
+                resume: false,
+                tool_call_limit: 32,
+            },
+        )
+        .await;
+        assert_eq!(t2.status, EpisodeStatus::EndedWithoutFinish);
+        assert_eq!(t2.turns.len(), 3);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 }

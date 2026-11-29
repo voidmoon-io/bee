@@ -173,6 +173,37 @@ fn to_json(value: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
     ))
 }
 
+const MODULE_CHECKPOINT_ERROR: &str = "codemode cannot suspend across `call_tool` while an \
+    imported Python module (e.g. `import re` / `import json`) is held in scope; move `import ...` \
+    inside a helper function called after `call_tool`, or drop `del <module>` before calling a \
+    tool";
+
+fn checkpoint_snapshot(progress: &RunProgress) -> Result<Result<Vec<u8>, String>, String> {
+    match postcard::to_allocvec(progress) {
+        Ok(snapshot) if snapshot.len() > MAX_CHECKPOINT => {
+            Err("Python checkpoint exceeds byte limit".into())
+        }
+        Ok(snapshot) => Ok(Ok(snapshot)),
+        Err(err) => Ok(Err(format_checkpoint_error(&err))),
+    }
+}
+
+fn format_checkpoint_error(err: &postcard::Error) -> String {
+    let detail = err.to_string();
+    let lower = detail.to_ascii_lowercase();
+    if matches!(
+        err,
+        postcard::Error::WontImplement | postcard::Error::NotYetImplemented
+    ) || lower.contains("never implement")
+        || lower.contains("unimplemented")
+        || lower.contains("module")
+    {
+        MODULE_CHECKPOINT_ERROR.to_string()
+    } else {
+        format!("cannot serialize Python checkpoint across tool call: {detail}")
+    }
+}
+
 fn evaluate(request: Request) -> Result<Response, String> {
     let progress = match request {
         Request::Start {
@@ -270,10 +301,10 @@ fn evaluate(request: Request) -> Result<Response, String> {
             {
                 return Err("each call requires a bounded name and dict arguments".into());
             }
-            let snapshot = postcard::to_allocvec(&progress).map_err(|e| e.to_string())?;
-            if snapshot.len() > MAX_CHECKPOINT {
-                return Err("Python checkpoint exceeds byte limit".into());
-            }
+            let snapshot = match checkpoint_snapshot(&progress)? {
+                Ok(snapshot) => snapshot,
+                Err(message) => return Ok(Response::Error { message }),
+            };
             Ok(Response::Batch { calls, snapshot })
         }
         RunProgress::FunctionCall(ref call) if call.function_name == "call_tool" => {
@@ -290,10 +321,10 @@ fn evaluate(request: Request) -> Result<Response, String> {
             if !arguments.is_object() {
                 return Err("tool arguments must be a dict".into());
             }
-            let snapshot = postcard::to_allocvec(&progress).map_err(|e| e.to_string())?;
-            if snapshot.len() > MAX_CHECKPOINT {
-                return Err("Python checkpoint exceeds byte limit".into());
-            }
+            let snapshot = match checkpoint_snapshot(&progress)? {
+                Ok(snapshot) => snapshot,
+                Err(message) => return Ok(Response::Error { message }),
+            };
             Ok(Response::Call {
                 name,
                 arguments,
@@ -340,5 +371,95 @@ pub fn worker_main(parent: u32) -> std::process::ExitCode {
             }
         }
         _ => std::process::ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn imported_module_across_suspension_returns_actionable_error() {
+        for source in [
+            "import re\ndef parse(s):\n    return re.findall(r'\\d+', s)\n\
+             call_tool('read_file', {'path': 'a.txt'})\n",
+            "import json\ncall_tools([{'name': 'read_file', 'arguments': {'path': 'a.txt'}}])\n",
+        ] {
+            let resp = evaluate(Request::Start {
+                source: source.into(),
+                inputs: json!({}),
+                visual: false,
+            })
+            .expect("returns Response::Error rather than Err");
+            let Response::Error { message } = resp else {
+                panic!("expected Response::Error, got {resp:?}");
+            };
+            assert_eq!(message, MODULE_CHECKPOINT_ERROR);
+            assert!(!message.contains("PostCard"), "{message}");
+        }
+    }
+
+    #[test]
+    fn import_after_call_tool_and_second_step_checkpoint_failure_behave_cleanly() {
+        // Recommended pattern: `import re` inside a helper invoked only after `call_tool`.
+        let ok_source = "def parse(s):\n    import re\n    return re.findall(r'\\d+', s)\n\
+                         res = call_tool('read_file', {'path': 'a.txt'})\n\
+                         parse(res['content'])\n";
+        let first = evaluate(Request::Start {
+            source: ok_source.into(),
+            inputs: json!({}),
+            visual: false,
+        })
+        .unwrap();
+        let Response::Call {
+            name,
+            arguments,
+            snapshot,
+        } = first
+        else {
+            panic!("expected Call, got {first:?}");
+        };
+        assert_eq!(name, "read_file");
+        assert_eq!(arguments, json!({"path": "a.txt"}));
+        let done = evaluate(Request::Resume {
+            snapshot,
+            result: json!({"content": "counts 12 and 34", "is_error": false}),
+        })
+        .unwrap();
+        let Response::Complete { value } = done else {
+            panic!("expected Complete, got {done:?}");
+        };
+        assert_eq!(value, json!(["12", "34"]));
+
+        // Step 1 succeeds without imports; step 2 imports `re` before a second `call_tool` and
+        // returns the actionable diagnostic without panicking.
+        let two_step = "first = call_tool('read_file', {'path': 'a.txt'})\n\
+                        import re\n\
+                        second = call_tool('read_file', {'path': 'b.txt'})\n\
+                        [first, second]\n";
+        let Response::Call { snapshot, .. } = evaluate(Request::Start {
+            source: two_step.into(),
+            inputs: json!({}),
+            visual: false,
+        })
+        .unwrap() else {
+            panic!("step 1 should suspend cleanly");
+        };
+        let second = evaluate(Request::Resume {
+            snapshot,
+            result: json!({"content": "alpha", "is_error": false}),
+        })
+        .unwrap();
+        let Response::Error { message } = second else {
+            panic!("expected Error on step 2, got {second:?}");
+        };
+        assert_eq!(message, MODULE_CHECKPOINT_ERROR);
+
+        let other = format_checkpoint_error(&postcard::Error::SerializeBufferFull);
+        assert!(
+            other.starts_with("cannot serialize Python checkpoint across tool call:"),
+            "{other}"
+        );
     }
 }

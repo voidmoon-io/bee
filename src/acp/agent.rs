@@ -10,28 +10,35 @@
 //! dropping the exchange kills the tool processes it started (`tools/exec.rs`, `ChildOwner`) and any
 //! subagent scope it opened, and the conversation is put back as it was before the prompt.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, EmbeddedResourceResource, Implementation,
-    InitializeRequest, InitializeResponse, McpCapabilities, McpServer, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, StopReason, TextContent,
-    ToolCallContent, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionUpdate, StopReason, TextContent,
+    ToolCall as AcpToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client, Error as AcpError};
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use super::output::{agent_text, AcpOutput, ConnectionSink, UpdateSink};
+use super::output::{agent_text, kind_of, AcpOutput, ConnectionSink, UpdateSink};
 use super::{ClientMcpServer, OpenSession, OpenedSession, SessionFactory};
 use crate::operator::{ChannelConsent, ConsentReceiver, Decision, NullOutput, Operator};
-use crate::provider::Conversation;
+use crate::provider::{Conversation, Message};
 use crate::repl::{ExchangeOutcome, SteeringQueue};
+use crate::safe_text::safe_line;
+use crate::session::history::{
+    check_compatibility, generate_session_id, sanitize_for_model, validate_session_id,
+    workdir_matches, HistoryError, SessionContext, SessionRecord, SessionStore,
+};
 
 /// A response, sent whenever the work behind it ends.
 type Reply<T> = Box<dyn FnOnce(Result<T, AcpError>) + Send>;
@@ -40,8 +47,16 @@ enum Msg {
     New(NewSessionRequest, Reply<NewSessionResponse>),
     Opened {
         id: String,
+        cwd: PathBuf,
         opened: Result<Box<OpenedSession>, String>,
         reply: Reply<NewSessionResponse>,
+    },
+    Load(LoadSessionRequest, Reply<LoadSessionResponse>),
+    Loaded {
+        id: String,
+        record: Box<SessionRecord>,
+        opened: Result<Box<OpenedSession>, String>,
+        reply: Reply<LoadSessionResponse>,
     },
     Prompt(PromptRequest, Reply<PromptResponse>),
     Cancel(CancelNotification),
@@ -54,6 +69,8 @@ struct Live {
     steering: SteeringQueue,
     /// The conversation's length when the running prompt began, so a cancel can put it back.
     turn_start: usize,
+    /// Backing continuity record persisted after each completed prompt (conversation history only).
+    record: Option<SessionRecord>,
 }
 
 struct Slot {
@@ -73,8 +90,32 @@ where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
+    serve_with_store(
+        input,
+        output,
+        factory,
+        max_sessions,
+        SessionStore::default_location(),
+    )
+    .await
+}
+
+/// Like [`serve`], using an explicit [`SessionStore`] for session continuity records (`None`
+/// disables persistence).
+pub async fn serve_with_store<R, W>(
+    input: R,
+    output: W,
+    factory: Arc<dyn SessionFactory>,
+    max_sessions: usize,
+    store: Option<SessionStore>,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel::<Msg>();
-    let (t_new, t_prompt, t_cancel, t_loop) = (tx.clone(), tx.clone(), tx.clone(), tx);
+    let (t_new, t_load, t_prompt, t_cancel, t_loop) =
+        (tx.clone(), tx.clone(), tx.clone(), tx.clone(), tx);
     let transport = ByteStreams::new(output.compat_write(), input.compat());
     Agent
         .v1()
@@ -91,6 +132,16 @@ where
                     let _ = responder.respond_with_result(r);
                 });
                 let _ = t_new.send(Msg::New(req, reply));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: LoadSessionRequest, responder, _cx| {
+                let reply: Reply<LoadSessionResponse> = Box::new(move |r| {
+                    let _ = responder.respond_with_result(r);
+                });
+                let _ = t_load.send(Msg::Load(req, reply));
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -113,7 +164,7 @@ where
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Client>| {
-            Ok(run(cx, rx, t_loop, factory, max_sessions).await)
+            Ok(run(cx, rx, t_loop, factory, max_sessions, store).await)
         })
         .await
         .map_err(|e| format!("acp connection: {e}"))?
@@ -125,7 +176,7 @@ pub fn initialize_response(_req: &InitializeRequest) -> InitializeResponse {
     InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
         .agent_capabilities(
             AgentCapabilities::new()
-                .load_session(false)
+                .load_session(true)
                 .prompt_capabilities(
                     PromptCapabilities::new()
                         .image(false)
@@ -143,10 +194,10 @@ async fn run(
     tx: mpsc::UnboundedSender<Msg>,
     factory: Arc<dyn SessionFactory>,
     max_sessions: usize,
+    store: Option<SessionStore>,
 ) -> Result<(), String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut sessions: HashMap<String, Arc<Slot>> = HashMap::new();
-    let mut opening = 0usize;
+    let mut opening: HashSet<String> = HashSet::new();
     loop {
         let msg = tokio::select! {
             m = rx.recv() => match m { Some(m) => m, None => break },
@@ -154,7 +205,7 @@ async fn run(
         };
         match msg {
             Msg::New(req, reply) => {
-                if sessions.len() + opening >= max_sessions {
+                if sessions.len() + opening.len() >= max_sessions {
                     reply(Err(AcpError::internal_error().data(format!(
                         "this bee serves at most {max_sessions} sessions at once ([acp] max_sessions)"
                     ))));
@@ -165,41 +216,62 @@ async fn run(
                     continue;
                 }
                 let (client_mcp, mut notices) = client_mcp(&req.mcp_servers);
-                let id = format!(
-                    "acp-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                );
+                let id = generate_session_id("acp");
+                let cwd = req.cwd.clone();
                 let (consent, consent_rx) = ChannelConsent::new();
                 tokio::spawn(answer_consent(cx.clone(), id.clone(), consent_rx));
                 let operator = Operator::interactive(consent, Arc::new(NullOutput));
                 let request = OpenSession {
                     id: id.clone(),
-                    cwd: req.cwd.clone(),
+                    cwd: cwd.clone(),
                     operator,
                     client_mcp,
                 };
-                opening += 1;
+                opening.insert(id.clone());
                 let (factory, tx) = (factory.clone(), tx.clone());
                 tokio::spawn(async move {
                     let opened = factory.open(request).await.map(|mut o| {
                         o.notices.append(&mut notices);
                         Box::new(o)
                     });
-                    let _ = tx.send(Msg::Opened { id, opened, reply });
+                    let _ = tx.send(Msg::Opened {
+                        id,
+                        cwd,
+                        opened,
+                        reply,
+                    });
                 });
             }
-            Msg::Opened { id, opened, reply } => {
-                opening -= 1;
+            Msg::Opened {
+                id,
+                cwd,
+                opened,
+                reply,
+            } => {
+                opening.remove(&id);
                 match opened {
                     Err(why) => reply(Err(AcpError::internal_error().data(why))),
                     Ok(mut opened) => {
                         let notices = std::mem::take(&mut opened.notices);
+                        let system = crate::repl::effective_system_prompt(
+                            &opened.config.system_prompt,
+                            &opened.session.registry,
+                        );
+                        let ctx = SessionContext::new(
+                            opened.model.id(),
+                            &system,
+                            opened
+                                .session
+                                .registry
+                                .schemas()
+                                .into_iter()
+                                .map(|s| s.name),
+                        );
+                        let record = store
+                            .as_ref()
+                            .map(|_| SessionRecord::new(id.clone(), &cwd, &ctx));
                         let conversation = Conversation {
-                            system: crate::repl::effective_system_prompt(
-                                &opened.config.system_prompt,
-                                &opened.session.registry,
-                            ),
+                            system,
                             messages: Vec::new(),
                         };
                         let live = Live {
@@ -207,6 +279,7 @@ async fn run(
                             conversation,
                             steering: Default::default(),
                             turn_start: 0,
+                            record,
                         };
                         sessions.insert(
                             id.clone(),
@@ -220,6 +293,148 @@ async fn run(
                             cx: cx.clone(),
                             session_id: id,
                         };
+                        for n in notices {
+                            sink.send(agent_text(&format!("bee: {n}\n")));
+                        }
+                    }
+                }
+            }
+            Msg::Load(req, reply) => {
+                if sessions.len() + opening.len() >= max_sessions {
+                    reply(Err(AcpError::internal_error().data(format!(
+                        "this bee serves at most {max_sessions} sessions at once ([acp] max_sessions)"
+                    ))));
+                    continue;
+                }
+                if let Err(why) = check_cwd(&req.cwd) {
+                    reply(Err(AcpError::invalid_params().data(why)));
+                    continue;
+                }
+                let id = req.session_id.to_string();
+                if let Err(e) = validate_session_id(&id) {
+                    reply(Err(AcpError::invalid_params().data(e.to_string())));
+                    continue;
+                }
+                if sessions.contains_key(&id) || opening.contains(&id) {
+                    reply(Err(
+                        AcpError::invalid_params().data(format!("session {id} is already open"))
+                    ));
+                    continue;
+                }
+                let Some(store) = store.as_ref() else {
+                    reply(Err(
+                        AcpError::internal_error().data("session storage is unavailable")
+                    ));
+                    continue;
+                };
+                let record = match store.load(&id) {
+                    Ok(rec) => rec,
+                    Err(HistoryError::NotFound { .. }) => {
+                        reply(Err(
+                            AcpError::invalid_params().data(format!("unknown session {id}"))
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        reply(Err(AcpError::invalid_params()
+                            .data(format!("cannot load session {id}: {e}"))));
+                        continue;
+                    }
+                };
+                if !workdir_matches(&record.workdir, &req.cwd) {
+                    reply(Err(AcpError::invalid_params().data(format!(
+                        "session {id} belongs to {}, not {}",
+                        record.workdir,
+                        req.cwd.display()
+                    ))));
+                    continue;
+                }
+                let (client_mcp, mut notices) = client_mcp(&req.mcp_servers);
+                let (consent, consent_rx) = ChannelConsent::new();
+                tokio::spawn(answer_consent(cx.clone(), id.clone(), consent_rx));
+                let operator = Operator::interactive(consent, Arc::new(NullOutput));
+                let request = OpenSession {
+                    id: id.clone(),
+                    cwd: req.cwd.clone(),
+                    operator,
+                    client_mcp,
+                };
+                opening.insert(id.clone());
+                let (factory, tx) = (factory.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let opened = factory.open(request).await.map(|mut o| {
+                        o.notices.append(&mut notices);
+                        Box::new(o)
+                    });
+                    let _ = tx.send(Msg::Loaded {
+                        id,
+                        record: Box::new(record),
+                        opened,
+                        reply,
+                    });
+                });
+            }
+            Msg::Loaded {
+                id,
+                mut record,
+                opened,
+                reply,
+            } => {
+                opening.remove(&id);
+                match opened {
+                    Err(why) => reply(Err(AcpError::internal_error().data(why))),
+                    Ok(mut opened) => {
+                        let mut notices = std::mem::take(&mut opened.notices);
+                        let system = crate::repl::effective_system_prompt(
+                            &opened.config.system_prompt,
+                            &opened.session.registry,
+                        );
+                        let ctx = SessionContext::new(
+                            opened.model.id(),
+                            &system,
+                            opened
+                                .session
+                                .registry
+                                .schemas()
+                                .into_iter()
+                                .map(|s| s.name),
+                        );
+                        let compat = check_compatibility(&record, &ctx);
+                        notices.extend(compat.notices());
+                        let mut messages = record.messages.clone();
+                        let stripped =
+                            sanitize_for_model(&mut messages, &record.model_id, opened.model.id());
+                        if stripped > 0 {
+                            notices.push(format!(
+                                "session notice: stripped {stripped} foreign-provider reasoning block(s) for replay"
+                            ));
+                        }
+                        record.messages = messages.clone();
+
+                        // Replay the restored conversation history as `session/update` notifications
+                        // BEFORE responding to `session/load`, as required by ACP v1.
+                        let sink = ConnectionSink {
+                            cx: cx.clone(),
+                            session_id: id.clone(),
+                        };
+                        replay_history(&messages, &sink);
+
+                        let conversation = Conversation { system, messages };
+                        let live = Live {
+                            opened: *opened,
+                            conversation,
+                            steering: Default::default(),
+                            turn_start: 0,
+                            record: Some(*record),
+                        };
+                        sessions.insert(
+                            id.clone(),
+                            Arc::new(Slot {
+                                live: Arc::new(tokio::sync::Mutex::new(live)),
+                                running: Mutex::new(None),
+                            }),
+                        );
+                        reply(Ok(LoadSessionResponse::new()));
                         for n in notices {
                             sink.send(agent_text(&format!("bee: {n}\n")));
                         }
@@ -241,7 +456,7 @@ async fn run(
                         continue;
                     }
                 };
-                prompt(&slot, cx.clone(), id, text, reply);
+                prompt(&slot, cx.clone(), id, text, store.clone(), reply);
             }
             Msg::Cancel(n) => {
                 if let Some(slot) = sessions.get(&n.session_id.to_string()) {
@@ -261,6 +476,7 @@ fn prompt(
     cx: ConnectionTo<Client>,
     id: String,
     text: String,
+    store: Option<SessionStore>,
     reply: Reply<PromptResponse>,
 ) {
     let mut running = slot.running.lock().expect("running");
@@ -278,16 +494,20 @@ fn prompt(
             conversation,
             steering,
             turn_start,
+            record,
         } = &mut *guard;
         *turn_start = conversation.messages.len();
-        let output = AcpOutput::new(ConnectionSink { cx, session_id: id });
+        let output = AcpOutput::new(ConnectionSink {
+            cx: cx.clone(),
+            session_id: id.clone(),
+        });
         let OpenedSession {
             session,
             model,
             config,
             ..
         } = opened;
-        crate::repl::run_exchange(
+        let result = crate::repl::run_exchange(
             &text,
             model.as_ref(),
             conversation,
@@ -298,7 +518,20 @@ fn prompt(
             steering,
             None,
         )
-        .await
+        .await;
+        if let (Some(store), Some(rec)) = (store.as_ref(), record.as_mut()) {
+            let ctx = SessionContext::new(
+                model.id(),
+                &conversation.system,
+                session.registry.schemas().into_iter().map(|s| s.name),
+            );
+            rec.update(conversation.messages.clone(), &ctx);
+            if let Err(e) = store.save(rec) {
+                let sink = ConnectionSink { cx, session_id: id };
+                sink.send(agent_text(&format!("bee: session record: {e}\n")));
+            }
+        }
+        result
     });
     *running = Some(exchange.abort_handle());
     drop(running);
@@ -321,6 +554,96 @@ fn prompt(
             )),
         }
     });
+}
+
+/// Replay a stored conversation to an ACP client as `session/update` notifications (used by
+/// `session/load` before answering the request).
+pub fn replay_history(messages: &[Message], sink: &dyn UpdateSink) {
+    for msg in messages {
+        match msg {
+            Message::User { text } => {
+                sink.send(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text.clone())),
+                )));
+            }
+            Message::Assistant {
+                text,
+                tool_calls,
+                reasoning,
+            } => {
+                for block in reasoning {
+                    if let Some(t) = &block.text {
+                        if !t.is_empty() {
+                            sink.send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(t.clone())),
+                            )));
+                        }
+                    }
+                }
+                if let Some(t) = text {
+                    if !t.is_empty() {
+                        sink.send(agent_text(t));
+                    }
+                }
+                for tc in tool_calls {
+                    sink.send(SessionUpdate::ToolCall(
+                        AcpToolCall::new(tc.id.clone(), replay_tool_title(&tc.name, &tc.arguments))
+                            .kind(kind_of(&tc.name))
+                            .status(ToolCallStatus::InProgress)
+                            .raw_input(tc.arguments.clone()),
+                    ));
+                }
+            }
+            Message::ToolResult {
+                call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                let text: String = content
+                    .lines()
+                    .map(safe_line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let status = if *is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                };
+                let content_blocks: Vec<ToolCallContent> =
+                    vec![ContentBlock::Text(TextContent::new(text)).into()];
+                sink.send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    call_id.clone(),
+                    ToolCallUpdateFields::new()
+                        .status(status)
+                        .content(content_blocks),
+                )));
+            }
+        }
+    }
+}
+
+/// Single-line title for a replayed tool call, sanitized against control characters.
+fn replay_tool_title(name: &str, arguments: &serde_json::Value) -> String {
+    const MAX: usize = 80;
+    let args = match arguments {
+        serde_json::Value::Object(m) if m.is_empty() => String::new(),
+        serde_json::Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| match v {
+                serde_json::Value::String(s) => format!("{k}={s}"),
+                other => format!("{k}={other}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let mut t = safe_line(&format!("{name} {args}")).trim().to_string();
+    if t.chars().count() > MAX {
+        t = t.chars().take(MAX - 1).collect::<String>() + "…";
+    }
+    t
 }
 
 /// How an exchange ended, as a stop reason (contracts/acp-agent.md). Errors end the turn normally:

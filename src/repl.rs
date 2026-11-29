@@ -111,6 +111,9 @@ pub struct ReplConfig {
     /// lock for the reason [`ReplEscalation`] is: [`run_exchange`] takes `&ReplConfig`. Never held
     /// across an `.await`.
     pub state: Mutex<ReplState>,
+    /// Ordinary session continuity record store (`--resume`, `--fork`, `/undo`). `None` disables
+    /// on-disk session history persistence (e.g. unit tests and durable sessions).
+    pub history: Option<crate::session::history::SessionHistoryHandle>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -230,6 +233,7 @@ impl Default for ReplConfig {
             context: crate::context::ContextInputs::default(),
             stuck: crate::stuck::ResolvedStuck::default(),
             state: Mutex::new(ReplState::default()),
+            history: None,
         }
     }
 }
@@ -510,6 +514,9 @@ pub enum MetaCommand {
     History,
     /// `/retry` — re-send the last user message.
     Retry,
+    /// `/undo` — drop the last exchange from the conversation and session record (does not undo
+    /// file changes).
+    Undo,
     /// `/help` — list available commands.
     Help,
     /// `/http filter …` — filter the HTTP history pane with a combq query.
@@ -547,6 +554,7 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "/system" => MetaCommand::System(arg),
         "/history" => MetaCommand::History,
         "/retry" => MetaCommand::Retry,
+        "/undo" => MetaCommand::Undo,
         "/help" => MetaCommand::Help,
         other => MetaCommand::Unknown(other.to_string()),
     })
@@ -562,6 +570,7 @@ const HELP_TEXT: &str = "commands:\n  \
     /history        show recent messages this session\n  \
     /http filter q  filter the HTTP history pane with a combq query (no q: clear)\n  \
     /retry          re-send your last message\n  \
+    /undo           drop the last exchange from conversation history (does not undo file changes)\n  \
     /save [path]    write the session transcript to a JSON file (default: bee-repl-session.json)\n  \
     /audit          summarize the audit events seen so far\n  \
     /clear          clear the conversation history (keeps the system prompt)\n  \
@@ -1740,12 +1749,81 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
     prompt
 }
 
+/// Build the active session context fingerprint for session-record persistence.
+fn session_context(
+    model: &dyn Model,
+    system: &str,
+    registry: &ToolRegistry,
+) -> crate::session::history::SessionContext {
+    crate::session::history::SessionContext::new(
+        model.id(),
+        system,
+        registry.schemas().into_iter().map(|s| s.name),
+    )
+}
+
+/// Drop the last exchange from `conversation`, synchronize `message_log`/`last_user_message`,
+/// reset transient per-conversation state, and persist the updated session record. Returns the
+/// operator-facing status line and whether it is an error.
+#[allow(clippy::too_many_arguments)]
+fn apply_undo(
+    conversation: &mut Conversation,
+    exchange_starts: &mut Vec<usize>,
+    message_log: &mut Vec<String>,
+    last_user_message: &mut Option<String>,
+    model: &dyn Model,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+) -> (String, bool) {
+    #[cfg(feature = "durable-sessions")]
+    if config.durable.is_some() {
+        return (
+            "durable history is retained; /undo is only available in ordinary sessions".to_string(),
+            true,
+        );
+    }
+    let recorded_start = loop {
+        match exchange_starts.pop() {
+            Some(idx) if idx < conversation.messages.len() => break Some(idx),
+            Some(_) => continue,
+            None => break None,
+        }
+    };
+    match crate::session::history::undo_last_exchange(&mut conversation.messages, recorded_start) {
+        Some(dropped) => {
+            lock_state(config).reset();
+            *message_log = conversation
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            *last_user_message = message_log.last().cloned();
+            let mut msg = format!(
+                "undid last exchange (dropped {}). note: /undo only rewinds conversation history \
+                 and does not undo file changes or other tool side effects.",
+                plural(dropped as u32, "message")
+            );
+            if let Some(hist) = &config.history {
+                let ctx = session_context(model, &conversation.system, registry);
+                if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+                    msg.push_str(&format!(" (warning: could not update session record: {e})"));
+                }
+            }
+            (msg, false)
+        }
+        None => ("nothing to undo.".to_string(), true),
+    }
+}
+
 /// Drive an interactive REPL session over a ready sandbox: read a user message, run the agent turn
 /// loop (streaming every assistant message, tool call, tool result, and audit denial), then return
 /// to the prompt. While the agent works, whatever the user types is queued as a steering message and
 /// injected on the agent's next turn. Meta-commands (`/help`, `/tools`, `/policy`, `/system`,
-/// `/history`, `/retry`, `/save`, `/audit`, `/clear`, `/quit`) are handled inline. Returns the
-/// [`ReplSession`] record when the user quits or EOF is reached.
+/// `/history`, `/retry`, `/undo`, `/save`, `/audit`, `/clear`, `/quit`) are handled inline. Returns
+/// the [`ReplSession`] record when the user quits or EOF is reached.
 pub async fn run_repl(
     terminal: Result<ReplTerminal, String>,
     model: &dyn Model,
@@ -1756,10 +1834,24 @@ pub async fn run_repl(
     let started_at = OffsetDateTime::now_utc();
     let start = Instant::now();
 
+    let initial_messages = config
+        .history
+        .as_ref()
+        .map(|h| h.initial_messages.clone())
+        .unwrap_or_default();
+    let mut message_log: Vec<String> = initial_messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut last_user_message: Option<String> = message_log.last().cloned();
     let mut conversation = Conversation {
         system: effective_system_prompt(&config.system_prompt, registry),
-        messages: Vec::new(),
+        messages: initial_messages,
     };
+    let mut exchange_starts: Vec<usize> = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut audit_trail: Vec<AuditEvent> = Vec::new();
     let mut compactions: Vec<crate::transcript::CompactionEvent> = Vec::new();
@@ -1767,8 +1859,6 @@ pub async fn run_repl(
     let mut exchanges = 0u32;
     let mut total_tool_calls = 0u32;
     let mut total_denials = 0u32;
-    let mut message_log: Vec<String> = Vec::new();
-    let mut last_user_message: Option<String> = None;
     #[cfg(feature = "durable-sessions")]
     let mut durable_budget: Option<crate::session::driver::Budget> = None;
 
@@ -1844,6 +1934,12 @@ pub async fn run_repl(
         "interactive session — {} — type /help for commands",
         model.id()
     ));
+    if let Some(hist) = &config.history {
+        output.info(&format!("session id: {}", hist.id()));
+        for notice in &hist.startup_notices {
+            output.info(notice);
+        }
+    }
 
     // One metrics recorder for the whole session (None if no metrics path is resolvable).
     let recorder = crate::metrics::Recorder::new("repl", format!("repl:{}", std::process::id()));
@@ -1952,6 +2048,12 @@ pub async fn run_repl(
                             continue;
                         }
                         conversation.system = text;
+                        if let Some(hist) = &config.history {
+                            let ctx = session_context(model, &conversation.system, registry);
+                            if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+                                output.error(&format!("session record: {e}"));
+                            }
+                        }
                         output.info("system prompt updated.");
                     }
                     MetaCommand::History => output.info(&history_summary(&message_log)),
@@ -1967,6 +2069,22 @@ pub async fn run_repl(
                         Some(m) => to_run = Some(m.clone()),
                         None => output.error("nothing to retry yet."),
                     },
+                    MetaCommand::Undo => {
+                        let (msg, is_err) = apply_undo(
+                            &mut conversation,
+                            &mut exchange_starts,
+                            &mut message_log,
+                            &mut last_user_message,
+                            model,
+                            registry,
+                            config,
+                        );
+                        if is_err {
+                            output.error(&msg);
+                        } else {
+                            output.info(&msg);
+                        }
+                    }
                     MetaCommand::Clear => {
                         #[cfg(feature = "durable-sessions")]
                         if config.durable.is_some() {
@@ -1975,7 +2093,16 @@ pub async fn run_repl(
                             continue;
                         }
                         conversation.messages.clear();
+                        exchange_starts.clear();
+                        message_log.clear();
+                        last_user_message = None;
                         lock_state(config).reset();
+                        if let Some(hist) = &config.history {
+                            let ctx = session_context(model, &conversation.system, registry);
+                            if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+                                output.error(&format!("session record: {e}"));
+                            }
+                        }
                         // Before the info line, so a front-end that wipes its transcript still shows the
                         // acknowledgement afterwards rather than clearing it away again (010).
                         output.clear_history();
@@ -2115,6 +2242,7 @@ pub async fn run_repl(
                 }
             }
         };
+        let completed = finished.is_some();
         let result = match finished {
             Some(result) => result,
             None => {
@@ -2125,6 +2253,17 @@ pub async fn run_repl(
                 ExchangeResult::cancelled()
             }
         };
+        if completed {
+            if conversation.messages.len() > before {
+                exchange_starts.push(before);
+            }
+            if let Some(hist) = &config.history {
+                let ctx = session_context(model, &conversation.system, registry);
+                if let Err(e) = hist.save_messages(&conversation.messages, &ctx) {
+                    output.error(&format!("session record: {e}"));
+                }
+            }
+        }
 
         exchanges += 1;
         total_tool_calls += result.tool_calls;
@@ -2505,6 +2644,7 @@ mod tests {
         );
         assert_eq!(parse_meta_command("/history"), Some(MetaCommand::History));
         assert_eq!(parse_meta_command("/retry"), Some(MetaCommand::Retry));
+        assert_eq!(parse_meta_command("/undo"), Some(MetaCommand::Undo));
         assert_eq!(
             parse_meta_command("/system"),
             Some(MetaCommand::System(None))
@@ -2927,6 +3067,139 @@ mod tests {
         assert_eq!(plural(1, "denial"), "1 denial");
         assert_eq!(plural(0, "denial"), "0 denials");
         assert_eq!(plural(2, "exchange"), "2 exchanges");
+    }
+
+    #[tokio::test]
+    async fn undo_drops_last_exchange_from_conversation_and_session_record() {
+        use crate::session::history::{SessionContext, SessionHistoryHandle, SessionStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let created = dir.path().join("touched.txt");
+        let cmd = format!("printf kept > {}", created.display());
+        let model = MockModel::scripted(vec![
+            Turn::text("first reply"),
+            Turn::calls(vec![bash_call("c1", &cmd)]),
+            Turn::text("second reply after bash"),
+        ]);
+        let mut registry = registry_for(&["bash".to_string()], None);
+        let mut sb = host_sandbox();
+        let sys = "system prompt";
+        let ctx = SessionContext::new(model.id(), sys, vec!["bash".to_string()]);
+        let handle =
+            SessionHistoryHandle::fresh(store.clone(), "repl-undo-1".into(), dir.path(), &ctx);
+        let config = ReplConfig {
+            system_prompt: sys.into(),
+            history: Some(handle),
+            ..ReplConfig::default()
+        };
+        let mut convo = Conversation {
+            system: sys.into(),
+            messages: Vec::new(),
+        };
+        let out = Collector::default();
+        let steering = empty_steering();
+        let mut exchange_starts = Vec::new();
+        let mut message_log = Vec::new();
+
+        // Exchange 1
+        let start1 = convo.messages.len();
+        message_log.push("first".into());
+        let mut last_user = Some("first".into());
+        run_exchange(
+            "first",
+            &model,
+            &mut convo,
+            &mut registry,
+            &mut sb,
+            &config,
+            &out,
+            &steering,
+            None,
+        )
+        .await;
+        exchange_starts.push(start1);
+        config
+            .history
+            .as_ref()
+            .unwrap()
+            .save_messages(&convo.messages, &ctx)
+            .unwrap();
+        assert_eq!(convo.messages.len(), 2);
+        assert_eq!(last_user.as_deref(), Some("first"));
+
+        // Exchange 2 (with tool call creating a file)
+        let start2 = convo.messages.len();
+        message_log.push("second".into());
+        last_user = Some("second".into());
+        run_exchange(
+            "second",
+            &model,
+            &mut convo,
+            &mut registry,
+            &mut sb,
+            &config,
+            &out,
+            &steering,
+            None,
+        )
+        .await;
+        exchange_starts.push(start2);
+        config
+            .history
+            .as_ref()
+            .unwrap()
+            .save_messages(&convo.messages, &ctx)
+            .unwrap();
+        assert_eq!(convo.messages.len(), 6);
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "kept");
+
+        // Undo exchange 2
+        let (msg, is_err) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            &model,
+            &registry,
+            &config,
+        );
+        assert!(!is_err, "{msg}");
+        assert!(msg.contains("does not undo file changes"), "{msg}");
+        assert_eq!(convo.messages.len(), 2);
+        assert_eq!(last_user.as_deref(), Some("first"));
+        // File created by tool call is NOT undone.
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "kept");
+        // Disk record matches the rewound conversation.
+        let reloaded = store.load("repl-undo-1").unwrap();
+        assert_eq!(reloaded.messages.len(), 2);
+
+        // Undo exchange 1
+        let (msg2, is_err2) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            &model,
+            &registry,
+            &config,
+        );
+        assert!(!is_err2, "{msg2}");
+        assert!(convo.messages.is_empty());
+        assert_eq!(store.load("repl-undo-1").unwrap().messages.len(), 0);
+
+        // Undo on empty returns error
+        let (msg3, is_err3) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            &model,
+            &registry,
+            &config,
+        );
+        assert!(is_err3);
+        assert!(msg3.contains("nothing to undo"), "{msg3}");
     }
 }
 

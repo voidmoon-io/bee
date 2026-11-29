@@ -570,6 +570,57 @@ mod kernel {
         sandbox.teardown().unwrap();
     }
 
+    /// A stdio MCP server lives in its own scope, so the tool scope stays empty between calls and
+    /// a grant can still widen and narrow it while the server runs.
+    #[tokio::test]
+    #[ignore = "requires root and a BPF-LSM kernel; run serially in the VM"]
+    async fn live_mcp_child_scope_does_not_block_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let mut base = policy();
+        base.filesystem.insert(path.clone(), Access::Read);
+        let mut wide = base.clone();
+        wide.filesystem.insert(path.clone(), Access::Write);
+        let mut sandbox = sandbox(&base);
+        let child = sandbox
+            .mcp_child_sandbox("svc")
+            .unwrap()
+            .expect("an enforced sandbox gives the server its own scope");
+        let mut service = child
+            .tool_command("sleep", &["30".into()])
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", service.id())).unwrap();
+        assert!(cgroup.contains("-mcp-svc-"), "{cgroup}");
+
+        let write = |name: &str| vec!["-c".into(), format!("printf data > '{path}/{name}'")];
+        sandbox.reload(&wide).expect("widen beside a live server");
+        bee::tools::exec::run_child(&sandbox, "sh", &write("tool"), None, 4096).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tool")).unwrap(),
+            "data"
+        );
+        // The server's scope follows the session's policy in both directions.
+        bee::tools::exec::run_child(&child, "sh", &write("server"), None, 4096).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("server")).unwrap(),
+            "data"
+        );
+        sandbox.reload(&base).expect("narrow beside a live server");
+        bee::tools::exec::run_child(&sandbox, "sh", &write("tool-late"), None, 4096).await;
+        bee::tools::exec::run_child(&child, "sh", &write("server-late"), None, 4096).await;
+        for late in ["tool-late", "server-late"] {
+            let written = std::fs::read_to_string(dir.path().join(late)).unwrap_or_default();
+            assert_ne!(written, "data", "{late}");
+        }
+
+        assert!(service.try_wait().unwrap().is_none());
+        drop(child);
+        assert!(!service.wait().unwrap().success(), "teardown kills it");
+        sandbox.teardown().unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires root and a BPF-LSM kernel; run serially in the VM"]
     async fn finite_policy_lease_narrows_in_kernel() {

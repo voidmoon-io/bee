@@ -25,6 +25,6 @@ pub use compiler::{
 pub use error::{AttenuationError, CompileError, PolicyError};
 pub use pattern::HostPattern;
 pub use policy::{
-    Access, EffectiveDefaults, ExecPolicy, ExfilPolicy, HostPort, HttpLimits, HttpPolicy, Mode,
-    NetPolicy, Policy,
+    Access, CpuMax, EffectiveDefaults, ExecPolicy, ExfilPolicy, HostPort, HttpLimits, HttpPolicy,
+    Mode, NetPolicy, Policy, ResourceLimits,
 };

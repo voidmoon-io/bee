@@ -77,6 +77,7 @@ impl Access {
 
 /// Executable allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecPolicy {
     /// Names (resolved via PATH) or absolute paths. A leading `!` pins the binary inode (TOCTOU-hard).
     #[serde(default)]
@@ -85,6 +86,7 @@ pub struct ExecPolicy {
 
 /// Network egress allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetPolicy {
     /// `host:port` entries; host is a domain, IP, or CIDR. Deny-all is implicit when non-empty.
     #[serde(default)]
@@ -93,6 +95,7 @@ pub struct NetPolicy {
 
 /// Exfiltration-detection config (parsed now; enforcement deferred to P3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExfilPolicy {
     #[serde(default)]
     pub enabled: bool,
@@ -103,13 +106,206 @@ pub struct ExfilPolicy {
 /// Restrictions carried across derivation independently of explicit grants.
 /// Serialized as well as cloned so a policy round-trip cannot lose inherited restrictions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectiveDefaults {
     #[serde(default)]
     pub deny_unmatched_writes: bool,
 }
 
+/// Linux cgroup v2 `cpu.max` bandwidth limit (`<quota_us> <period_us>`).
+///
+/// Parses from either `"<quota_us> <period_us>"` (e.g. `"50000 100000"`) or a percentage
+/// `"<N>%"` (e.g. `"50%"` → `50_000 / 100_000`, `"200%"` → `200_000 / 100_000`), and displays
+/// in the exact kernel `cpu.max` format `"{quota_us} {period_us}"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CpuMax {
+    pub quota_us: u64,
+    pub period_us: u64,
+}
+
+impl TryFrom<String> for CpuMax {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        let t = s.trim();
+        let (quota_us, period_us) = if let Some(pct_str) = t.strip_suffix('%') {
+            let pct_str = pct_str.trim();
+            if pct_str.is_empty() || !pct_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "'{s}': expected '<N>%' or '<quota_us> <period_us>'"
+                ));
+            }
+            let pct: u64 = pct_str
+                .parse()
+                .map_err(|_| format!("'{s}': invalid cpu percentage"))?;
+            let quota = pct
+                .checked_mul(1_000)
+                .ok_or_else(|| format!("'{s}': cpu percentage overflows"))?;
+            (quota, 100_000)
+        } else {
+            let mut parts = t.split_ascii_whitespace();
+            let q_str = parts
+                .next()
+                .ok_or_else(|| format!("'{s}': expected '<quota_us> <period_us>' or '<N>%'"))?;
+            let p_str = parts
+                .next()
+                .ok_or_else(|| format!("'{s}': expected '<quota_us> <period_us>' or '<N>%'"))?;
+            if parts.next().is_some() {
+                return Err(format!(
+                    "'{s}': expected exactly two values '<quota_us> <period_us>'"
+                ));
+            }
+            let quota: u64 = q_str
+                .parse()
+                .map_err(|_| format!("'{s}': invalid cpu_max quota_us"))?;
+            let period: u64 = p_str
+                .parse()
+                .map_err(|_| format!("'{s}': invalid cpu_max period_us"))?;
+            (quota, period)
+        };
+        if quota_us < 1000 || period_us < 1000 {
+            return Err(format!(
+                "'{s}': cpu_max quota_us ({quota_us}) and period_us ({period_us}) must each be >= 1000"
+            ));
+        }
+        Ok(CpuMax {
+            quota_us,
+            period_us,
+        })
+    }
+}
+
+impl From<CpuMax> for String {
+    fn from(c: CpuMax) -> String {
+        c.to_string()
+    }
+}
+
+impl std::fmt::Display for CpuMax {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.quota_us, self.period_us)
+    }
+}
+
+/// Cgroup v2 resource limits for a scope (`[policy.limits]`).
+///
+/// Every limit attenuates downward (child ≤ parent), and omitted child limits inherit the parent's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    /// Maximum number of processes/threads in the scope (`pids.max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    /// Maximum memory in bytes (`memory.max`). Accepts integer bytes or human strings like
+    /// `"512M"`, `"512MiB"`, `"1G"`, `"1GiB"`, `"256K"`, `"256KiB"`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_memory_max"
+    )]
+    pub memory_max: Option<u64>,
+    /// CPU bandwidth cap (`cpu.max`), as `"<quota_us> <period_us>"` or `"<N>%"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_max: Option<CpuMax>,
+}
+
+impl ResourceLimits {
+    /// True when no resource limits are configured.
+    pub fn is_empty(&self) -> bool {
+        self.pids_max.is_none() && self.memory_max.is_none() && self.cpu_max.is_none()
+    }
+}
+
+fn parse_memory_bytes(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("memory_max must not be empty".into());
+    }
+    let split = t
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(t.len());
+    let (num_str, unit) = t.split_at(split);
+    if num_str.is_empty() {
+        return Err(format!("'{s}': invalid memory_max size"));
+    }
+    let value: u64 = num_str
+        .parse()
+        .map_err(|_| format!("'{s}': invalid memory_max number"))?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "ki" | "kib" => 1024,
+        "m" | "mi" | "mib" => 1024 * 1024,
+        "g" | "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "ti" | "tib" => 1024u64 * 1024 * 1024 * 1024,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        other => return Err(format!("'{s}': unknown memory_max unit '{other}'")),
+    };
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("'{s}': memory_max overflows u64"))
+}
+
+fn deserialize_memory_max<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MemoryMaxVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MemoryMaxVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-negative byte count or human size string like \"512M\" or \"1GiB\"")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom("memory_max must not be negative"));
+            }
+            Ok(Some(v as u64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            parse_memory_bytes(v).map(Some).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(MemoryMaxVisitor)
+}
+
 /// A declarative sandbox policy for one scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub name: String,
     #[serde(default)]
@@ -132,6 +328,9 @@ pub struct Policy {
     /// hosts (contracts/policy-http.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpPolicy>,
+    /// Cgroup v2 resource limits (`pids.max`, `memory.max`, `cpu.max`).
+    #[serde(default)]
+    pub limits: ResourceLimits,
 }
 
 pub use crate::pattern::HostPattern;
@@ -241,6 +440,7 @@ impl Default for HttpLimits {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Doc {
     policy: Policy,
 }
@@ -277,6 +477,23 @@ impl Policy {
                 return Err(PolicyError::Invalid(format!(
                     "network rule '{entry}' must be host:port"
                 )));
+            }
+        }
+        if self.limits.pids_max == Some(0) {
+            return Err(PolicyError::Invalid(
+                "policy.limits.pids_max must be greater than zero".into(),
+            ));
+        }
+        if self.limits.memory_max == Some(0) {
+            return Err(PolicyError::Invalid(
+                "policy.limits.memory_max must be greater than zero".into(),
+            ));
+        }
+        if let Some(cpu) = self.limits.cpu_max {
+            if cpu.quota_us < 1000 || cpu.period_us < 1000 {
+                return Err(PolicyError::Invalid(
+                    "policy.limits.cpu_max quota_us and period_us must each be >= 1000".into(),
+                ));
             }
         }
         Ok(())

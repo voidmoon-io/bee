@@ -17,6 +17,9 @@ impl ScopeMaps for Maps {
         self.meta = m;
         Ok(())
     }
+    fn remove_meta(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
     fn fs(&self, _: u64) -> Result<Option<DenyList>, String> {
         Ok(self.fs)
     }

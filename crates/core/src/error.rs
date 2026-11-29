@@ -47,6 +47,13 @@ pub enum CompileError {
     HostRoleConflict(String),
     #[error("[policy.http.limits] {0} must be greater than zero")]
     ZeroLimit(String),
+    #[error("[policy.limits] invalid {0}: {1}")]
+    InvalidLimit(String, String),
+    #[error(
+        "relative or traversal filesystem path '{0}' is not allowed \
+         (must be absolute or start with ':project_root' or '~' without '..' components)"
+    )]
+    RelativePath(String),
 }
 
 /// A specific reason a derived policy exceeded its parent (FR-005 / SC-002).

@@ -29,6 +29,7 @@ use crate::EnforcementPlan;
 pub trait ScopeMaps {
     fn meta(&self, cgroup_id: u64) -> Result<Option<ScopeMeta>, String>;
     fn set_meta(&mut self, cgroup_id: u64, meta: ScopeMeta) -> Result<(), String>;
+    fn remove_meta(&mut self, cgroup_id: u64) -> Result<(), String>;
 
     fn fs(&self, cgroup_id: u64) -> Result<Option<DenyList>, String>;
     fn set_fs(&mut self, cgroup_id: u64, rules: DenyList) -> Result<(), String>;
@@ -173,6 +174,50 @@ fn roll_back<M: ScopeMaps>(maps: &mut M, cgroup_id: u64, undo: Vec<Undo>) -> Res
     first_err.map_or(Ok(()), Err)
 }
 
+/// Remove every BPF map entry belonging to `cgroup_id` across `NET_ALLOW`, `FS_DENY`,
+/// `EXEC_ALLOW`, and `SCOPES` (f045).
+///
+/// Already-absent entries are treated as no-ops. Errors are collected without aborting so a
+/// failure on one map never leaves the remaining maps orphaned; the first error (if any) is
+/// returned. `SCOPES` is deleted last so an incomplete cleanup stays fail-closed.
+pub fn cleanup<M: ScopeMaps>(maps: &mut M, cgroup_id: u64) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    let mut record = |res: Result<(), String>| {
+        if let Err(e) = res {
+            first_err.get_or_insert(e);
+        }
+    };
+
+    match maps.net_keys(cgroup_id) {
+        Ok(keys) => {
+            for key in &keys {
+                record(maps.remove_net(key));
+            }
+        }
+        Err(e) => record(Err(e)),
+    }
+
+    match maps.fs(cgroup_id) {
+        Ok(Some(_)) => record(maps.remove_fs(cgroup_id)),
+        Ok(None) => {}
+        Err(e) => record(Err(e)),
+    }
+
+    match maps.exec(cgroup_id) {
+        Ok(Some(_)) => record(maps.remove_exec(cgroup_id)),
+        Ok(None) => {}
+        Err(e) => record(Err(e)),
+    }
+
+    match maps.meta(cgroup_id) {
+        Ok(Some(_)) => record(maps.remove_meta(cgroup_id)),
+        Ok(None) => {}
+        Err(e) => record(Err(e)),
+    }
+
+    first_err.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +264,7 @@ mod tests {
             exec_rules: exec.unwrap_or(DenyList::EMPTY),
             has_exec_rules: exec.is_some(),
             net_rules: ports.iter().map(|p| net(0, *p)).collect(),
+            limits: bee_core::ResourceLimits::default(),
         }
     }
 
@@ -265,6 +311,10 @@ mod tests {
             self.tick()?;
             self.meta.insert(c, m);
             Ok(())
+        }
+        fn remove_meta(&mut self, c: u64) -> Result<(), String> {
+            self.tick()?;
+            self.meta.remove(&c).map(|_| ()).ok_or_else(absent)
         }
         fn fs(&self, c: u64) -> Result<Option<DenyList>, String> {
             Ok(self.fs.get(&c).copied())
@@ -446,5 +496,56 @@ mod tests {
         };
         let err = apply(&mut f, CG, &target()).unwrap_err();
         assert!(matches!(err, ReloadError::Inconsistent(_)), "{err}");
+    }
+
+    #[test]
+    fn cleanup_wipes_all_four_maps_and_leaves_other_scopes_untouched() {
+        let mut f = live();
+        f.fs.insert(OTHER, deny(4));
+        f.exec.insert(OTHER, deny(5));
+
+        cleanup(&mut f, CG).unwrap();
+
+        assert!(!f.meta.contains_key(&CG));
+        assert!(!f.fs.contains_key(&CG));
+        assert!(!f.exec.contains_key(&CG));
+        assert!(!f.net.iter().any(|(cg, _)| *cg == CG));
+
+        // OTHER is completely untouched across all four maps.
+        assert_eq!(f.meta.get(&OTHER), Some(&meta(1)));
+        assert_eq!(f.fs.get(&OTHER), Some(&deny(4)));
+        assert_eq!(f.exec.get(&OTHER), Some(&deny(5)));
+        assert!(f.net.contains(&(OTHER, 1)));
+        assert!(f.net.contains(&(OTHER, 3)));
+    }
+
+    #[test]
+    fn cleanup_handles_scope_without_optional_maps() {
+        let mut f = Fake::default();
+        f.meta.insert(CG, meta(0));
+        f.meta.insert(OTHER, meta(1));
+
+        cleanup(&mut f, CG).unwrap();
+        assert!(!f.meta.contains_key(&CG));
+        assert_eq!(f.meta.get(&OTHER), Some(&meta(1)));
+
+        // Calling cleanup again on an already-cleaned scope is a clean no-op.
+        cleanup(&mut f, CG).unwrap();
+    }
+
+    #[test]
+    fn cleanup_continues_past_error_so_other_maps_are_not_orphaned() {
+        let mut f = Fake {
+            fail_at: Some(0), // fail the very first delete (first NET_ALLOW key)
+            ..live()
+        };
+        let err = cleanup(&mut f, CG).unwrap_err();
+        assert!(err.contains("write 0"), "{err}");
+        // Even though the first net key failed, the remaining net key, fs, exec, and meta were cleaned.
+        assert!(!f.fs.contains_key(&CG));
+        assert!(!f.exec.contains_key(&CG));
+        assert!(!f.meta.contains_key(&CG));
+        assert_eq!(f.net.iter().filter(|(cg, _)| *cg == CG).count(), 1);
+        assert_eq!(f.meta.get(&OTHER), Some(&meta(1)));
     }
 }

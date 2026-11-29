@@ -25,6 +25,8 @@ pub struct EnforcementPlan {
     pub(crate) has_exec_rules: bool,
     /// Map-ready templates. Scope installation fills in the runtime cgroup id.
     pub(crate) net_rules: Vec<NetKey>,
+    /// Cgroup v2 resource limits applied to the scope cgroup.
+    pub(crate) limits: bee_core::ResourceLimits,
 }
 
 impl EnforcementPlan {
@@ -69,6 +71,7 @@ impl EnforcementPlan {
             has_exec_rules: exec_rules.count > 0,
             exec_rules,
             net_rules,
+            limits: compiled.limits,
         })
     }
 
@@ -94,6 +97,11 @@ impl EnforcementPlan {
     /// Number of network destinations that will be installed.
     pub fn network_rule_count(&self) -> usize {
         self.net_rules.len()
+    }
+
+    /// Cgroup v2 resource limits carried by this plan.
+    pub fn limits(&self) -> bee_core::ResourceLimits {
+        self.limits
     }
 }
 
@@ -679,5 +687,23 @@ mod tests {
                 max: NET_MAX_ENTRIES,
             }
         );
+    }
+
+    #[test]
+    fn plan_propagates_resource_limits() {
+        let limits = bee_core::ResourceLimits {
+            pids_max: Some(32),
+            memory_max: Some(256 * 1024 * 1024),
+            cpu_max: Some(bee_core::CpuMax {
+                quota_us: 50_000,
+                period_us: 100_000,
+            }),
+        };
+        let compiled = CompiledPolicy {
+            limits,
+            ..CompiledPolicy::default()
+        };
+        let plan = EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap();
+        assert_eq!(plan.limits(), limits);
     }
 }

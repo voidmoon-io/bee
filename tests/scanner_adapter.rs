@@ -84,6 +84,7 @@ fn policy_granting(path: &Path) -> bee_core::Policy {
         defaults: Default::default(),
         exfiltration: Default::default(),
         http: None,
+        limits: Default::default(),
     }
 }
 

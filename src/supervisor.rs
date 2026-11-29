@@ -180,8 +180,17 @@ mod enforce {
                     // The cgroup may exist even though registering it failed.
                     let path = PathBuf::from(cgroup::DEFAULT_PARENT).join(id);
                     if path.exists() {
+                        let cg = cgroup::cgroup_id(&path).ok();
                         let _ = cgroup::kill_scope_cgroup(&path);
                         let _ = cgroup::teardown_scope_cgroup(&path);
+                        if let Some(cg) = cg {
+                            let _ = self
+                                .inner
+                                .engine
+                                .lock()
+                                .expect("supervisor engine")
+                                .remove_scope_maps(cg);
+                        }
                     }
                     return Err(format!("create scope: {e}"));
                 }
@@ -311,6 +320,15 @@ mod enforce {
                             .expect("supervisor audit")
                             .pending
                             .remove(&cg);
+                        if let Err(e) = self
+                            .inner
+                            .engine
+                            .lock()
+                            .expect("supervisor engine")
+                            .remove_scope_maps(cg)
+                        {
+                            errors.push(format!("{victim} map cleanup: {e}"));
+                        }
                     }
                     Err(e) => errors.push(format!("{victim}: {e}")),
                 }

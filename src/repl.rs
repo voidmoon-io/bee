@@ -1058,14 +1058,24 @@ pub async fn run_exchange(
             let delegator = config.delegation.as_ref().map(|config| {
                 crate::delegate::Delegator::new(config, model).with_escalation(parent_escalation)
             });
+            let tool_timeout = if tc.name == "ask_user" || tc.name == "consult" {
+                let extra = if tc.name == "consult" { 305 } else { 5 };
+                registry
+                    .deps()
+                    .operator
+                    .as_ref()
+                    .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
+                        op.timeout().saturating_add(Duration::from_secs(extra))
+                    })
+            } else {
+                Duration::from_secs(config.tool_timeout_secs)
+            };
             let outcome = crate::call::run_call_with(
                 crate::call::CallInput {
                     call: tc,
                     turn: model_turn,
                     origin: crate::sandbox::CallOrigin::Tool,
-                    timeout: crate::call::TimeoutPolicy::PerCall(Duration::from_secs(
-                        config.tool_timeout_secs,
-                    )),
+                    timeout: crate::call::TimeoutPolicy::PerCall(tool_timeout),
                 },
                 sandbox,
                 registry,
@@ -1552,6 +1562,7 @@ pub struct ReplTerminal {
     hist_path: Option<PathBuf>,
     output: Arc<TerminalOutput>,
     consent_rx: Option<crate::operator::ConsentReceiver>,
+    question_rx: Option<crate::operator::QuestionReceiver>,
 }
 
 impl ReplTerminal {
@@ -1590,12 +1601,19 @@ impl ReplTerminal {
             hist_path,
             output: Arc::new(TerminalOutput::new(printer)),
             consent_rx: None,
+            question_rx: None,
         })
     }
 
     /// Answer consent from `rx`: the operator's questions come here, start-up and in-loop alike.
     pub fn with_consent(mut self, rx: crate::operator::ConsentReceiver) -> Self {
         self.consent_rx = Some(rx);
+        self
+    }
+
+    /// Answer `ask_user` questions from `rx` on the same single terminal reader.
+    pub fn with_questions(mut self, rx: crate::operator::QuestionReceiver) -> Self {
+        self.question_rx = Some(rx);
         self
     }
 
@@ -1661,6 +1679,16 @@ impl ReplTerminal {
 async fn next_ask(
     rx: &mut Option<crate::operator::ConsentReceiver>,
 ) -> Option<crate::operator::ConsentAsk> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next `ask_user` question, or never when there is no channel.
+async fn next_question(
+    rx: &mut Option<crate::operator::QuestionReceiver>,
+) -> Option<crate::operator::QuestionAsk> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1802,8 +1830,10 @@ pub async fn run_repl(
         hist_path,
         output: output_arc,
         consent_rx,
+        question_rx,
     } = terminal;
     let mut consent_rx = consent_rx;
+    let mut question_rx = question_rx;
     let output: &TerminalOutput = &output_arc;
     // The operator's own lines (each consent decision) go to this terminal too.
     let operator = config.escalation.as_ref().map(|e| &e.config.operator);
@@ -2046,30 +2076,33 @@ pub async fn run_repl(
                 recorder.as_ref(),
             );
             tokio::pin!(fut);
-            // A consent question from the operator, waiting on this terminal's one reader.
-            let mut asking: Option<consent_input::Pending> = None;
+            // Consent and `ask_user` prompts serialized on this terminal's one reader.
+            let mut prompts = consent_input::PromptQueue::new();
             loop {
                 tokio::select! {
                     r = &mut fut => break Some(r),
                     Some(ask) = next_ask(&mut consent_rx) => {
-                        let question = consent_input::Pending::new(ask);
-                        question.show(output);
-                        asking = Some(question);
+                        prompts.push_consent(ask, output);
+                    }
+                    Some(q) = next_question(&mut question_rx) => {
+                        prompts.push_question(q, output);
                     }
                     joined = &mut pending, if !quit_after => {
                         let (mut editor, line_res) = joined.expect("readline task panicked");
                         // `/cancel` or Ctrl-C: cancel the turn. Never sent to the model.
                         let mut cancel = false;
                         match line_res {
-                            Ok(l) if l.trim() == "/cancel" => cancel = true,
+                            Ok(l) if l.trim() == "/cancel" => {
+                                prompts.dismiss_all();
+                                cancel = true;
+                            }
                             Ok(l) => {
                                 let l = l.trim().to_string();
-                                match consent_input::route(&mut asking, &l) {
-                                    consent_input::Routed::Answered => {}
-                                    consent_input::Routed::TooLate => {
-                                        output.info(consent_input::TOO_LATE);
-                                    }
-                                    consent_input::Routed::Steering => {
+                                match prompts.route(&l, output) {
+                                    consent_input::QueueRouted::Answered
+                                    | consent_input::QueueRouted::TooLate
+                                    | consent_input::QueueRouted::Reprompt => {}
+                                    consent_input::QueueRouted::Steering => {
                                         if !l.is_empty() {
                                             remember(&mut editor, &hist_path, &l);
                                             output.steering(&format!("↳ queued: {l}"));
@@ -2081,17 +2114,19 @@ pub async fn run_repl(
                                             }
                                             steering.lock().expect("steering queue").push_back(l);
                                         }
-                                        if let Some(q) = &asking {
-                                            q.show(output);
-                                        }
+                                        prompts.reshow(output);
                                     }
                                 }
                             }
                             // Ctrl-D mid-exchange: quit once this exchange finishes.
-                            Err(ReadlineError::Eof) => quit_after = true,
+                            Err(ReadlineError::Eof) => {
+                                prompts.dismiss_all();
+                                quit_after = true;
+                            }
                             // Ctrl-C mid-exchange cancels the turn; a second one close behind it
                             // also quits.
                             Err(ReadlineError::Interrupted) => {
+                                prompts.dismiss_all();
                                 quit_after |= second_interrupt(&mut last_interrupt);
                                 cancel = true;
                             }

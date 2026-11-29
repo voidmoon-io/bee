@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod message;
 pub mod overlay;
 pub mod panels;
+pub mod question;
 pub mod term;
 pub mod theme_bridge;
 pub mod view;
@@ -32,7 +33,7 @@ use crossterm::event::EventStream;
 use futures_util::StreamExt;
 
 use crate::metrics::Recorder;
-use crate::operator::{ConsentAsk, ConsentReceiver, Decision};
+use crate::operator::{ConsentAsk, ConsentReceiver, Decision, QuestionReceiver};
 use crate::provider::{Conversation, Model};
 use crate::repl::{effective_system_prompt, run_exchange, ReplConfig, SteeringQueue};
 use crate::sandbox::Sandbox;
@@ -63,6 +64,7 @@ pub async fn run(
     sandbox: &mut Sandbox,
     config: &ReplConfig,
     mut consent: Option<ConsentReceiver>,
+    mut questions: Option<QuestionReceiver>,
 ) -> io::Result<()> {
     // Shared conversation core, identical to the inline REPL's setup (session/mod.rs).
     let mut conversation = Conversation {
@@ -120,6 +122,7 @@ pub async fn run(
             &mut queued,
             recorder.as_ref(),
             &mut consent,
+            &mut questions,
         )
         .await?;
     }
@@ -161,6 +164,7 @@ pub async fn run(
                 &mut queued,
                 recorder.as_ref(),
                 &mut consent,
+                &mut questions,
             )
             .await?;
             continue;
@@ -262,6 +266,7 @@ async fn run_turn(
     queued: &mut VecDeque<String>,
     recorder: Option<&Recorder>,
     consent: &mut Option<ConsentReceiver>,
+    questions: &mut Option<QuestionReceiver>,
 ) -> io::Result<()> {
     update(app, Message::ExchangeStarted);
     let started = std::time::Instant::now();
@@ -275,6 +280,7 @@ async fn run_turn(
     }
     // The reply to the question on screen, if one is.
     let mut asking: Option<oneshot::Sender<Decision>> = None;
+    let mut question_queue = question::QuestionQueue::new();
     let cancelled = {
         let exchange = run_exchange(
             text,
@@ -298,6 +304,7 @@ async fn run_turn(
 
         loop {
             settle_consent(app, &mut asking);
+            question_queue.settle(app);
             let now = std::time::Instant::now();
             app.panels.prune(now);
             app.advance_overlay(now);
@@ -340,6 +347,9 @@ async fn run_turn(
                 Some(ask) = next_ask(consent) => {
                     app.ask_consent(ask.request.render_lines());
                     asking = Some(ask.reply);
+                }
+                Some(ask) = question::next_question(questions) => {
+                    question_queue.push(app, ask);
                 }
                 maybe = events.next() => match maybe {
                     Some(Ok(ev)) => {

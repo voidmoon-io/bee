@@ -485,6 +485,7 @@ pub async fn run_loop(
             convo.push(Message::Assistant {
                 text: assistant_text,
                 tool_calls: Vec::new(),
+                reasoning: turn.reasoning,
             });
             // With `finish` offered, prose does not end the run: the first time, the model is told
             // how a run ends; the second time, the run ends without finishing (FR-035).
@@ -508,6 +509,7 @@ pub async fn run_loop(
         convo.push(Message::Assistant {
             text: assistant_text.clone(),
             tool_calls: turn.tool_calls.clone(),
+            reasoning: turn.reasoning.clone(),
         });
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
@@ -1224,6 +1226,7 @@ pub(crate) fn spec_from_scenario(
         security: scenario.security.clone(),
         workdir: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         system_prompt: scenario.system_prompt.clone(),
+        project_guidance: false,
         strip_env,
         http_scope_advisory: eopts.http_scope_advisory,
         lease_turns: scenario.lease_turns,
@@ -1303,6 +1306,7 @@ mod mcp_cgroup_spike {
             bee_core::Policy::from_path(&scenario.policy_path).expect("parse spike policy");
         let scope_id = format!("bee-episode-{}-{}", scenario.id, std::process::id());
         let (sandbox, _http) = crate::session::parts::kernel_sandbox(
+            &tmp,
             &policy,
             &scope_id,
             sandbox::key_vars(None),

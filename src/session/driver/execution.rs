@@ -15,14 +15,16 @@ impl Driver {
         hooks: Option<&crate::grants::escalate::LoopEscalation>,
     ) -> Result<(Report, Conversation), DriverError> {
         if !sandbox.durable_compatible()
-            || registry.schemas().iter().any(|s| {
-                s.name == "finish"
-                    || s.name.starts_with("http_")
-                    || registry.mcp_server(&s.name).is_some()
-            })
+            || registry
+                .schemas()
+                .iter()
+                .any(|s| s.name.starts_with("http_") || registry.mcp_server(&s.name).is_some())
             || hooks.is_some_and(|h| h.base.http.is_some())
         {
-            return Err(DriverError::Refused("durable sessions do not support HTTP interception, persistent MCP transports, or finish".into()));
+            return Err(DriverError::Refused(
+                "durable sessions do not support HTTP interception or persistent MCP transports"
+                    .into(),
+            ));
         }
         let enforced = !matches!(sandbox, Sandbox::Host(_));
         let policy = if enforced {
@@ -179,6 +181,9 @@ impl Driver {
             }
             let mut parents = std::collections::BTreeSet::new();
             for call in &turn.calls {
+                if call.not_run {
+                    continue;
+                }
                 if call.parent_call_id.is_none() && call.call.name != "codemode" {
                     output.tool_call(&call.call.name, &call.call.arguments);
                     presentation::tool(output, &call.result, &call.audit);
@@ -420,13 +425,40 @@ impl Driver {
                             output.assistant_end();
                         }
                     }
+                    let reminded = registry.contains("finish")
+                        && !self.active().turns.is_empty()
+                        && !self.active().finish_reminded()
+                        && self
+                            .journal()
+                            .conversation
+                            .conversation()
+                            .messages
+                            .iter()
+                            .rev()
+                            .take_while(|m| !matches!(m, Message::Assistant { .. }))
+                            .any(|m| {
+                                matches!(
+                                    m,
+                                    Message::User { text }
+                                        if text == crate::episode::FINISH_REMINDER
+                                )
+                            });
+                    let notes = if reminded {
+                        vec![crate::transcript::HarnessNote::new(
+                            crate::transcript::NoteKind::FinishRequired,
+                            crate::episode::FINISH_REMINDER,
+                        )]
+                    } else {
+                        vec![]
+                    };
                     self.journal_mut().conversation.push(Message::Assistant {
                         text: turn.text.clone(),
                         tool_calls: turn.tool_calls.clone(),
+                        reasoning: turn.reasoning.clone(),
                     });
                     let index = self.active().turns.len() as u32;
                     self.active_mut().turns.push(TranscriptTurn {
-                        notes: vec![],
+                        notes,
                         index,
                         assistant_text: turn.text.clone(),
                         calls: vec![],
@@ -446,15 +478,6 @@ impl Driver {
                     next,
                     ..
                 } => {
-                    if self
-                        .active()
-                        .turns
-                        .last()
-                        .and_then(|t| t.calls.last())
-                        .is_some_and(|c| c.result.terminal && c.parent_call_id.is_none())
-                    {
-                        return Ok(EpisodeStatus::Completed);
-                    }
                     let Phase::Completed { result, .. } = &self
                         .state
                         .committed()
@@ -465,9 +488,28 @@ impl Driver {
                         return Err(core::Error::InvalidSnapshot.into());
                     };
                     let turn: Turn = serde_json::from_value(result.output.clone())?;
+                    if let Some(status) = self.active().terminal_status() {
+                        self.record_skipped_after_terminal(&turn.tool_calls[next..]);
+                        return Ok(status);
+                    }
                     if next == turn.tool_calls.len() {
                         let any_steering = self.inbox.iter().any(|s| s.sequence > self.active().consumed_inputs && matches!(serde_json::from_value::<Input>(s.input.clone()), Ok(Input::Steering { parent, .. }) if parent == self.active().request_id));
                         if turn.tool_calls.is_empty() && !any_steering && self.controls.is_empty() {
+                            if registry.contains("finish") {
+                                if self.active().finish_reminded() {
+                                    return Ok(EpisodeStatus::EndedWithoutFinish);
+                                }
+                                output.info(crate::episode::FINISH_REMINDER);
+                                self.journal_mut().conversation.push(Message::User {
+                                    text: crate::episode::FINISH_REMINDER.into(),
+                                });
+                                self.active_mut().step = Step::Model {
+                                    operation: None,
+                                    chunks: vec![],
+                                };
+                                self.save().await?;
+                                continue;
+                            }
                             let tools = self.active().turns.iter().any(|t| !t.calls.is_empty());
                             return Ok(if tools {
                                 EpisodeStatus::Completed
@@ -738,9 +780,50 @@ impl Driver {
                         outcome.map_err(DriverError::Refused)?;
                     }
                     if terminal {
-                        return Ok(EpisodeStatus::Completed);
+                        self.record_skipped_after_terminal(&turn.tool_calls[next + 1..]);
+                        return Ok(self
+                            .active()
+                            .terminal_status()
+                            .unwrap_or(EpisodeStatus::Completed));
                     }
                 }
+            }
+        }
+    }
+    fn record_skipped_after_terminal(&mut self, skipped: &[crate::provider::ToolCall]) {
+        for call in skipped {
+            if self
+                .active()
+                .turns
+                .last()
+                .is_some_and(|t| t.calls.iter().any(|c| c.call.id == call.id))
+            {
+                continue;
+            }
+            let result = ToolResult::error("not run: the run had already finished");
+            self.journal_mut().conversation.push(Message::ToolResult {
+                provenance: result.provenance.clone(),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: result.content.clone(),
+                is_error: true,
+            });
+            if let Some(turn) = self.active_mut().turns.last_mut() {
+                turn.calls.push(RecordedCall {
+                    parent_call_id: None,
+                    proxy_events: vec![],
+                    denied_attempt_audit: vec![],
+                    denied_attempt_proxy_events: vec![],
+                    escalations: vec![],
+                    retried: false,
+                    timed_out: false,
+                    not_run: true,
+                    refused_by_hook: None,
+                    child: None,
+                    call: call.clone(),
+                    result,
+                    audit: vec![],
+                });
             }
         }
     }

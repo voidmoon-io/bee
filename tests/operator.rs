@@ -236,6 +236,7 @@ async fn a_start_up_grant_carries_the_whole_request() {
         security: Default::default(),
         workdir: std::env::temp_dir(),
         system_prompt: "test".into(),
+        project_guidance: false,
         strip_env: Vec::new(),
         http_scope_advisory: false,
         lease_turns: None,

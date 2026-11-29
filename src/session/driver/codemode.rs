@@ -55,6 +55,7 @@ mod catalog_tests {
                 "bash".into(),
                 "read_file".into(),
                 "edit_file".into(),
+                "finish".into(),
                 "give_up".into(),
             ],
             None,
@@ -62,6 +63,7 @@ mod catalog_tests {
         let mut names: Vec<_> = catalog(&registry).into_iter().map(|s| s.name).collect();
         names.sort();
         assert_eq!(names, ["bash", "edit_file", "read_file"]);
+        assert!(registry.contains("finish"));
         assert!(registry.contains("give_up"));
     }
 }

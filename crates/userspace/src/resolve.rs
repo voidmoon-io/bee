@@ -62,6 +62,50 @@ impl SystemResolver {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
         SystemResolver { root, home }
     }
+
+    /// Capture `$HOME` and `PATH` from the host environment while resolving `:project_root`
+    /// against `project_root` rather than the process working directory.
+    pub fn with_root(project_root: impl Into<PathBuf>) -> Result<Self, CompileError> {
+        use std::path::Component;
+
+        let raw = project_root.into();
+        if raw.as_os_str().is_empty() {
+            return Err(CompileError::UnsupportedGlob(
+                String::new(),
+                "project root must not be empty".into(),
+            ));
+        }
+        let resolved = match raw.canonicalize() {
+            Ok(canon) => canon,
+            Err(_)
+                if raw.is_absolute()
+                    && !raw
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::CurDir)) =>
+            {
+                raw
+            }
+            Err(e) => {
+                return Err(CompileError::UnsupportedGlob(
+                    raw.display().to_string(),
+                    format!("cannot resolve project root: {e}"),
+                ));
+            }
+        };
+        let root_str = resolved.to_str().ok_or_else(|| {
+            CompileError::UnsupportedGlob(
+                resolved.display().to_string(),
+                "project root is not valid UTF-8".into(),
+            )
+        })?;
+        let root = if root_str.len() > 1 {
+            root_str.trim_end_matches('/').to_string()
+        } else {
+            root_str.to_string()
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        Ok(SystemResolver { root, home })
+    }
 }
 
 impl Resolver for SystemResolver {
@@ -134,5 +178,34 @@ mod tests {
         let r = SystemResolver::current();
         let ips = r.resolve_host("127.0.0.1").expect("ip literal resolves");
         assert_eq!(ips, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn with_root_overrides_project_root_and_preserves_host_env() {
+        let cur = SystemResolver::current();
+        let dir = std::env::temp_dir().join(format!("bee-resolve-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon = dir.canonicalize().unwrap();
+
+        let r = SystemResolver::with_root(&dir).expect("existing root resolves");
+        assert_eq!(r.project_root(), canon.to_str().unwrap());
+        assert_eq!(r.home(), cur.home());
+        assert_eq!(
+            r.resolve_exec("sh").unwrap(),
+            cur.resolve_exec("sh").unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_root_accepts_clean_absolute_and_rejects_bad_paths() {
+        let r = SystemResolver::with_root("/synthetic/acp/workdir/").unwrap();
+        assert_eq!(r.project_root(), "/synthetic/acp/workdir");
+        assert_eq!(SystemResolver::with_root("/").unwrap().project_root(), "/");
+
+        assert!(SystemResolver::with_root("").is_err());
+        assert!(SystemResolver::with_root("definitely-missing-relative-root-xyz").is_err());
+        assert!(SystemResolver::with_root("/definitely-missing-xyz/../escape").is_err());
     }
 }

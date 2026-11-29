@@ -45,11 +45,40 @@ impl ConfigError {
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderType {
     Anthropic,
+    /// Native OpenAI Responses API (`/v1/responses`), with optional `base_url` override.
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// Google Gemini Generative Language API, with optional `base_url` override.
+    Gemini,
     #[serde(rename = "openai-compat")]
     OpenAiCompat,
     /// A deterministic scripted backend (no network / no key) — drives the offline demo and the VM
     /// enforcement case. Steps come from `provider.script`.
     Mock,
+}
+
+impl ProviderType {
+    /// Canonical provider tag (`"anthropic"`, `"openai"`, `"gemini"`, `"openai-compat"`, `"mock"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
+            Self::OpenAiCompat => "openai-compat",
+            Self::Mock => "mock",
+        }
+    }
+
+    /// Default environment variable holding the API key when `api_key_env` is omitted in TOML.
+    /// `OpenAiCompat` (which may point at keyless local Ollama/vLLM) and `Mock` have no forced default.
+    pub const fn default_api_key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::Gemini => Some("GEMINI_API_KEY"),
+            Self::OpenAiCompat | Self::Mock => None,
+        }
+    }
 }
 
 /// One scripted model turn for the `mock` provider: either a tool call or a final text turn.
@@ -78,21 +107,22 @@ pub struct MockCall {
     pub args: Option<serde_json::Value>,
 }
 
-/// Anthropic **extended thinking** mode (008 / provider config). Maps to the `thinking` request
-/// field. On current models (Opus 4.8/4.7, Sonnet 5, Fable 5) thinking is **off** unless set here —
-/// omitting the field runs without reasoning. Anthropic-only; ignored for other providers.
+/// Extended thinking / reasoning mode (008 / provider config).
+///
+/// Maps to Anthropic `thinking`, OpenAI Responses `reasoning`, and Gemini `thinkingConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingMode {
-    /// `thinking = {type: "adaptive"}` — the model decides when and how much to reason (the only
-    /// on-mode on current models).
+    /// Dynamic / adaptive reasoning (`thinking = {type: "adaptive"}` on Anthropic,
+    /// `reasoning = {summary: "auto", ...}` on OpenAI, `includeThoughts = true` on Gemini).
     Adaptive,
-    /// `thinking = {type: "disabled"}` — explicit off (accepted on Opus 4.8/4.7; rejected on Fable 5).
+    /// Explicit off (`thinking = {type: "disabled"}` on Anthropic, `reasoning.effort = "none"` on
+    /// OpenAI, `thinkingBudget = 0` on Gemini).
     Disabled,
 }
 
-/// Anthropic reasoning **effort** (008 / provider config). Sent as `output_config = {effort: …}`;
-/// controls thinking depth and overall token spend. Anthropic-only.
+/// Reasoning **effort** (008 / provider config). Maps to Anthropic `output_config.effort`, OpenAI
+/// Responses `reasoning.effort` / Chat Completions `reasoning_effort`, and Gemini `thinkingBudget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effort {
@@ -107,13 +137,16 @@ pub enum Effort {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub provider: ProviderType,
-    /// Required for `openai-compat` (Ollama/OpenRouter/vLLM/OpenAI); ignored for Anthropic.
+    /// Required for `openai-compat` (Ollama/OpenRouter/vLLM); optional override for `openai` and
+    /// `gemini`; ignored for `anthropic` and `mock`.
     #[serde(default)]
     pub base_url: Option<String>,
     /// Passed verbatim to Rig's `completion_model()` — use CURRENT ids (H8). Optional for `mock`.
     #[serde(default)]
     pub model: String,
-    /// The **name** of the env var holding the key (never the key itself). Optional for `mock`.
+    /// The **name** of the env var holding the key (never the key itself). Defaults to the
+    /// provider's standard variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) when
+    /// omitted on hosted providers; optional for `openai-compat` and `mock`.
     #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
@@ -124,13 +157,11 @@ pub struct ProviderConfig {
     pub context_window: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
-    /// Anthropic **extended thinking** (opt-in). `thinking = "adaptive"` lets the model decide when
-    /// and how much to reason; omit to leave it off. Anthropic-only. Note: on Opus 4.8/4.7 (and
-    /// Sonnet 5 / Fable 5) reasoning is **off** unless this is set. See [`ThinkingMode`].
+    /// Extended thinking / reasoning mode (opt-in). See [`ThinkingMode`].
     #[serde(default)]
     pub thinking: Option<ThinkingMode>,
-    /// Anthropic reasoning **effort** (`low`|`medium`|`high`|`xhigh`|`max`). Sent as
-    /// `output_config = {effort: …}`; omit for the provider default. Anthropic-only. See [`Effort`].
+    /// Reasoning **effort** (`low`|`medium`|`high`|`xhigh`|`max`). Omit for the provider default.
+    /// See [`Effort`].
     #[serde(default)]
     pub effort: Option<Effort>,
     /// Enable Anthropic prompt caching — caches the system prompt, tool schemas, and the growing
@@ -182,7 +213,13 @@ impl ProviderConfig {
     /// error here — that becomes a `BatchError`, since we can't even name the model.
     pub fn parse_unchecked(path: &Path) -> Result<ProviderConfig, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::read(path, e))?;
-        let file: ProviderFile = toml::from_str(&text).map_err(|e| ConfigError::parse(path, e))?;
+        let mut file: ProviderFile =
+            toml::from_str(&text).map_err(|e| ConfigError::parse(path, e))?;
+        if file.provider.api_key_env.trim().is_empty() {
+            if let Some(default_env) = file.provider.provider.default_api_key_env() {
+                file.provider.api_key_env = default_env.to_string();
+            }
+        }
         Ok(file.provider)
     }
 
@@ -199,29 +236,37 @@ impl ProviderConfig {
                     "provider = \"mock\" requires a non-empty provider.script".into(),
                 ));
             }
+            if self.thinking.is_some() || self.effort.is_some() {
+                return Err(ConfigError::Invalid(
+                    "provider.thinking / provider.effort do not apply to the mock provider".into(),
+                ));
+            }
             return Ok(());
         }
         if self.model.trim().is_empty() {
             return Err(ConfigError::Invalid("provider.model is required".into()));
         }
-        if self.api_key_env.trim().is_empty() {
-            return Err(ConfigError::Invalid(
-                "provider.api_key_env is required".into(),
-            ));
-        }
-        // A provider file names *which* secret to read and *where* to send it. Batch mode reaches
-        // this from `--providers <dir>`, which globs a directory the operator pointed at but did not
-        // necessarily read file-by-file — so an added TOML could pair
-        // `api_key_env = "AWS_SECRET_ACCESS_KEY"` with an attacker `base_url` and walk any ambient
-        // host secret straight off the machine. Constrain the name to the provider-key namespace so
-        // the choice of secret is bounded even when the file is not trusted.
-        if !is_provider_key_var(&self.api_key_env) {
-            return Err(ConfigError::Invalid(format!(
-                "provider.api_key_env must name a provider key variable (a `*_API_KEY` name, or one \
-                 of {}); got `{}`. A provider file may not select an arbitrary host secret.",
-                KNOWN_PROVIDER_KEY_VARS.join(", "),
-                self.api_key_env.trim(),
-            )));
+        let key_env = self.api_key_env.trim();
+        if key_env.is_empty() {
+            if self.provider != ProviderType::OpenAiCompat {
+                return Err(ConfigError::Invalid(
+                    "provider.api_key_env is required".into(),
+                ));
+            }
+        } else {
+            // A provider file names *which* secret to read and *where* to send it. Batch mode reaches
+            // this from `--providers <dir>`, which globs a directory the operator pointed at but did not
+            // necessarily read file-by-file — so an added TOML could pair
+            // `api_key_env = "AWS_SECRET_ACCESS_KEY"` with an attacker `base_url` and walk any ambient
+            // host secret straight off the machine. Constrain the name to the provider-key namespace so
+            // the choice of secret is bounded even when the file is not trusted.
+            if !is_provider_key_var(key_env) {
+                return Err(ConfigError::Invalid(format!(
+                    "provider.api_key_env must name a provider key variable (a `*_API_KEY` name, or one \
+                     of {}); got `{key_env}`. A provider file may not select an arbitrary host secret.",
+                    KNOWN_PROVIDER_KEY_VARS.join(", "),
+                )));
+            }
         }
         if self.provider == ProviderType::OpenAiCompat
             && self.base_url.as_deref().unwrap_or("").trim().is_empty()
@@ -230,25 +275,12 @@ impl ProviderConfig {
                 "provider.base_url is required for openai-compat".into(),
             ));
         }
-        // `thinking` / `effort` are Anthropic request fields; reject them on other providers rather
-        // than silently ignoring the setting.
-        if self.provider != ProviderType::Anthropic
-            && (self.thinking.is_some() || self.effort.is_some())
-        {
-            return Err(ConfigError::Invalid(
-                "provider.thinking / provider.effort apply only to the anthropic provider".into(),
-            ));
-        }
         Ok(())
     }
 
     /// The stable `"<provider>/<model>"` id recorded in the transcript.
     pub fn model_id(&self) -> String {
-        let p = match self.provider {
-            ProviderType::Anthropic => "anthropic",
-            ProviderType::OpenAiCompat => "openai-compat",
-            ProviderType::Mock => "mock",
-        };
+        let p = self.provider.as_str();
         let model = if self.model.is_empty() {
             "scripted"
         } else {
@@ -405,18 +437,85 @@ effort      = "xhigh"
     }
 
     #[test]
-    fn thinking_rejected_on_non_anthropic() {
-        let tmp = std::env::temp_dir().join(format!("bee-cfg-think-oai-{}", std::process::id()));
+    fn openai_and_gemini_parse_with_default_key_and_optional_base_url() {
+        let tmp = std::env::temp_dir().join(format!("bee-cfg-oai-gem-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let p = write(
+            &tmp,
+            r#"
+[provider]
+provider = "openai"
+model    = "gpt-5"
+thinking = "adaptive"
+effort   = "high"
+"#,
+        );
+        let cfg = ProviderConfig::from_path(&p).unwrap();
+        assert_eq!(cfg.provider, ProviderType::OpenAi);
+        assert_eq!(cfg.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(cfg.base_url, None);
+        assert_eq!(cfg.model_id(), "openai/gpt-5");
+        assert_eq!(cfg.thinking, Some(ThinkingMode::Adaptive));
+        assert_eq!(cfg.effort, Some(Effort::High));
+
+        let p = write(
+            &tmp,
+            r#"
+[provider]
+provider = "gemini"
+model    = "gemini-2.5-pro"
+base_url = "https://generativelanguage.googleapis.com"
+thinking = "adaptive"
+effort   = "medium"
+"#,
+        );
+        let cfg = ProviderConfig::from_path(&p).unwrap();
+        assert_eq!(cfg.provider, ProviderType::Gemini);
+        assert_eq!(cfg.api_key_env, "GEMINI_API_KEY");
+        assert_eq!(
+            cfg.base_url.as_deref(),
+            Some("https://generativelanguage.googleapis.com")
+        );
+        assert_eq!(cfg.model_id(), "gemini/gemini-2.5-pro");
+        assert_eq!(cfg.thinking, Some(ThinkingMode::Adaptive));
+        assert_eq!(cfg.effort, Some(Effort::Medium));
+    }
+
+    #[test]
+    fn openai_compat_accepts_effort_and_optional_key_for_local_endpoints() {
+        let tmp = std::env::temp_dir().join(format!("bee-cfg-compat-eff-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let p = write(
             &tmp,
             r#"
 [provider]
-provider    = "openai-compat"
-model       = "qwen2.5-coder"
-api_key_env = "OPENAI_API_KEY"
-base_url    = "http://localhost:11434/v1"
-thinking    = "adaptive"
+provider = "openai-compat"
+model    = "qwen2.5-coder"
+base_url = "http://localhost:11434/v1"
+thinking = "adaptive"
+effort   = "high"
+"#,
+        );
+        let cfg = ProviderConfig::from_path(&p).unwrap();
+        assert_eq!(cfg.provider, ProviderType::OpenAiCompat);
+        assert!(cfg.api_key_env.is_empty());
+        assert_eq!(cfg.effort, Some(Effort::High));
+    }
+
+    #[test]
+    fn thinking_rejected_on_mock() {
+        let tmp = std::env::temp_dir().join(format!("bee-cfg-think-mock-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = write(
+            &tmp,
+            r#"
+[provider]
+provider = "mock"
+thinking = "adaptive"
+
+[[provider.script]]
+text = "done"
 "#,
         );
         let err = ProviderConfig::from_path(&p).unwrap_err();

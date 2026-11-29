@@ -65,18 +65,59 @@ impl Conversation {
     }
 }
 
+/// One reasoning / extended-thinking block returned by a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Opaque redacted or encrypted reasoning payload (`redacted_thinking` / `encrypted_content`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<String>,
+    /// Originating provider tag (`"anthropic"`, `"openai"`, `"gemini"`) so cross-provider replay
+    /// never forwards foreign opaque signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// Supported binary media formats for multimodal user prompts and tool results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    ImagePng,
+    ImageJpeg,
+    ImageGif,
+    ImageWebp,
+    Pdf,
+}
+
+/// A base64-encoded image or PDF attachment carried alongside text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub kind: MediaKind,
+    pub data_base64: String,
+    pub byte_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// One entry in a [`Conversation`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
     /// The initial task and any plain user text.
     User { text: String },
-    /// A model turn as recorded (prose and/or tool calls).
+    /// A model turn as recorded (reasoning, prose, and/or tool calls).
     Assistant {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<ReasoningBlock>,
     },
     /// A tool result fed back to the model.
     ToolResult {
@@ -100,6 +141,9 @@ pub struct Turn {
     /// Requested tool calls; empty ⇒ a candidate `no_tool_calls` terminal state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// Preserved reasoning / thinking blocks (including cryptographic signatures) for multi-turn replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningBlock>,
     /// Why the model stopped.
     pub stop: StopReason,
     /// Token usage when the provider reports it.
@@ -113,6 +157,7 @@ impl Turn {
         Turn {
             text: Some(msg.into()),
             tool_calls: Vec::new(),
+            reasoning: Vec::new(),
             stop: StopReason::EndTurn,
             usage: None,
         }
@@ -123,9 +168,16 @@ impl Turn {
         Turn {
             text: None,
             tool_calls: calls,
+            reasoning: Vec::new(),
             stop: StopReason::ToolUse,
             usage: None,
         }
+    }
+
+    /// Attach preserved reasoning blocks to a scripted or assembled [`Turn`].
+    pub fn with_reasoning(mut self, reasoning: Vec<ReasoningBlock>) -> Self {
+        self.reasoning = reasoning;
+        self
     }
 }
 
@@ -150,10 +202,13 @@ pub enum StopReason {
     Other(String),
 }
 
-/// Token usage as reported by the provider. Beyond the plain input/output counts, this captures the
-/// tokens that dominate cost on cache-aware providers: `cache_read_tokens` bill at ~0.1× input,
-/// `cache_write_tokens` at 1.25×–2× input, and `reasoning_tokens` (extended thinking) bill as output.
-/// The extra fields default to 0 for providers (or older transcripts) that don't report them.
+/// Normalized token usage for one model turn.
+///
+/// Every backend normalizes onto disjoint buckets so nothing is double-counted downstream:
+/// `input_tokens` is always the **uncached** input remainder (`cache_read_tokens` and
+/// `cache_write_tokens` are additive), and `output_tokens` is always the **non-reasoning** output
+/// remainder (`reasoning_tokens` is additive and billed at output rates). The extra fields default
+/// to 0 for providers (or older transcripts) that don't report them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u32,
@@ -164,7 +219,7 @@ pub struct Usage {
     /// Input tokens written to the provider's prompt cache (billed at a premium).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u32,
-    /// Reasoning / extended-thinking tokens (billed as output).
+    /// Reasoning / extended-thinking tokens (billed as output, disjoint from `output_tokens`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reasoning_tokens: u32,
 }
@@ -199,9 +254,9 @@ pub enum StreamEvent {
     TextDelta(String),
     /// A fully-formed tool call the model requested.
     ToolCall(ToolCall),
-    /// A chunk of the model's reasoning (thinking) text. Display-only: it is never part of the
-    /// [`Turn`] and never sent back to the provider. A front-end uses it to show the model was
-    /// working even when it ends up producing no prose.
+    /// An incremental chunk of the model's reasoning (thinking) text for live UI display; the
+    /// structured [`ReasoningBlock`]s (including cryptographic signatures and redacted payloads)
+    /// are carried on [`Turn::reasoning`] in [`StreamEvent::Done`] for multi-turn replay.
     Reasoning(String),
     /// The turn finished; carries the complete [`Turn`] (text, tool calls, stop reason, usage).
     Done(Turn),
@@ -256,7 +311,10 @@ pub fn model_from_config(
     cfg.validate_for_use()
         .map_err(|e| ModelError::Request(e.to_string()))?;
     match cfg.provider {
-        ProviderType::Anthropic | ProviderType::OpenAiCompat => {
+        ProviderType::Anthropic
+        | ProviderType::OpenAi
+        | ProviderType::Gemini
+        | ProviderType::OpenAiCompat => {
             Ok(Box::new(rig_model::RigModel::from_config(cfg, api_key)?))
         }
         ProviderType::Mock => {
@@ -318,6 +376,13 @@ pub trait Model: Send + Sync {
     ) -> Result<EventStream, ModelError> {
         let turn = self.complete(convo, tools).await?;
         let mut events: Vec<Result<StreamEvent, ModelError>> = Vec::new();
+        for block in &turn.reasoning {
+            if let Some(t) = &block.text {
+                if !t.is_empty() {
+                    events.push(Ok(StreamEvent::Reasoning(t.clone())));
+                }
+            }
+        }
         if let Some(text) = &turn.text {
             if !text.is_empty() {
                 events.push(Ok(StreamEvent::TextDelta(text.clone())));

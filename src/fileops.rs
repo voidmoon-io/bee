@@ -1,5 +1,5 @@
-//! The in-scope file worker behind `read_file`, `edit_file`, `ensure_line`, `write_file` and
-//! `list_directory`.
+//! The in-scope file worker behind `read_file`, `edit_file`, `ensure_line`, `write_file`,
+//! `list_directory` and `glob`.
 //!
 //! Same seam as [`crate::search`]: the harness never opens a file itself (contracts/tool-contracts.md).
 //! The tools in [`crate::tools::files`] exec `bee file-worker` through
@@ -14,7 +14,8 @@
 //! its first block is refused as binary.
 //!
 //! **Write** truncates (or creates) the file and writes the content. **List** prints a directory's
-//! entries one per line, sorted, with `/` after subdirectories.
+//! entries one per line, sorted, with `/` after subdirectories. **Glob** walks a root directory
+//! honoring `.gitignore` (and always skipping `.git/`), matching paths inside the scope.
 //!
 //! **Edits converge.** A request describes the state the file should be in, so repeating it is a
 //! no-op reported as `unchanged`, never a second change — the property Ansible's `lineinfile` has.
@@ -24,7 +25,9 @@
 //! **Edit** is [`apply`], a pure function, so its rules are unit-tested without a process:
 //! `old_string` must be non-empty, differ from `new_string`, and — unless `replace_all` — match
 //! **exactly once**. Zero or several matches is refused with a message saying which, so the model can
-//! widen its context and retry instead of silently editing the wrong place.
+//! widen its context and retry instead of silently editing the wrong place. When `structured_output`
+//! is set on an edit or write request, exit 0 emits [`WorkerOutput`] JSON carrying a bounded unified
+//! diff for display alongside the unchanged model-facing `content`.
 //!
 //! Worker exit codes: 0 done, 1 refused by a rule (the message says which), 2 bad request or I/O
 //! (including a kernel denial, which surfaces as `EACCES` from the open).
@@ -43,6 +46,29 @@ pub enum FileRequest {
     Write(WriteRequest),
     List(ListRequest),
     EnsureLine(EnsureLineRequest),
+    Glob(GlobRequest),
+}
+
+/// Structured exit-0 payload emitted when `structured_output` is set on [`EditRequest`] or
+/// [`WriteRequest`]: `content` is byte-for-byte what plain mode writes to stdout, and `diff` is the
+/// presentation-only unified diff (never sent to the model).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerOutput {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// A `glob` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobRequest {
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 /// Whether [`EnsureLineRequest::line`] (or what its pattern matches) should be in the file.
@@ -80,11 +106,14 @@ pub struct EnsureLineRequest {
 }
 
 /// A `write_file` request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WriteRequest {
     pub path: String,
     #[serde(default)]
     pub content: String,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// A `list_directory` request.
@@ -108,13 +137,16 @@ pub struct ReadRequest {
 }
 
 /// An `edit_file` request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EditRequest {
     pub path: String,
     pub old_string: String,
     pub new_string: String,
     #[serde(default)]
     pub replace_all: bool,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// Why an edit was refused. Each variant renders as one actionable sentence for the model.
@@ -253,6 +285,7 @@ pub fn run(input: &mut impl Read, out: &mut impl Write, err: &mut impl Write) ->
         Ok(FileRequest::Write(req)) => run_write(&req, out, err),
         Ok(FileRequest::List(req)) => run_list(&req, out, err),
         Ok(FileRequest::EnsureLine(req)) => run_ensure_line(&req, out, err),
+        Ok(FileRequest::Glob(req)) => run_glob(&req, out, err),
         Err(e) => {
             let _ = writeln!(err, "file-worker: invalid request: {e}");
             2
@@ -660,22 +693,318 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
     0
 }
 
-/// Truncate (or create) the file and write the content, as `tee` did.
-fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&req.path)
-        .and_then(|mut f| {
-            f.write_all(req.content.as_bytes())?;
-            f.flush()
-        });
-    if let Err(e) = written {
-        let _ = writeln!(err, "write_file: {}: {e}", req.path);
-        return 2;
+/// Default and upper match limits for [`glob`].
+pub const DEFAULT_GLOB_LIMIT: usize = 500;
+pub const MAX_GLOB_LIMIT: usize = 2000;
+
+/// Default context and line caps for worker-produced unified diffs.
+pub const DIFF_CONTEXT_LINES: usize = 3;
+pub const DIFF_MAX_LINES: usize = 40;
+/// Largest existing file (`256 KiB`) read in-worker to compute an overwrite diff on `write_file`.
+const MAX_WRITE_DIFF_BYTES: u64 = 256 * 1024;
+/// Source-line threshold above which diffing skips anchor/LCS search and emits one prefix/suffix hunk.
+const MAX_DIFF_SOURCE_LINES: usize = 4000;
+/// Maximum DP grid cells (`len_a * len_b`) for exact LCS within an unanchored gap.
+const MAX_DP_CELLS: usize = 250_000;
+/// Maximum characters shown on any single rendered diff line, keeping worker stdout well under cap.
+const MAX_DIFF_LINE_CHARS: usize = 512;
+
+/// Why a [`glob`] call failed: an invalid pattern (exit 1) or root directory I/O (exit 2).
+#[derive(Debug)]
+pub enum GlobError {
+    BadPattern(String),
+    Io { root: String, source: io::Error },
+}
+
+/// Sorted [`glob`] results bounded to the effective limit, plus the uncapped match count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobOutcome {
+    pub matches: Vec<String>,
+    pub total: usize,
+}
+
+/// Walk `req.path` (default `.`), honoring `.gitignore` and skipping `.git/`, and return sorted
+/// matches up to `req.limit` (default 500, clamped to `1..=2000`).
+pub fn glob(req: &GlobRequest) -> Result<GlobOutcome, GlobError> {
+    if req.pattern.is_empty() {
+        return Err(GlobError::BadPattern("pattern must not be empty".into()));
     }
-    let _ = writeln!(out, "wrote {} bytes to {}", req.content.len(), req.path);
+    let dir_only = req.pattern.ends_with('/');
+    let raw_pattern = if dir_only {
+        let trimmed = req.pattern.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(GlobError::BadPattern(
+                "pattern `/` matches no relative entries; use `*` or `**/*`".into(),
+            ));
+        }
+        trimmed
+    } else {
+        req.pattern.as_str()
+    };
+    let matcher = globset::GlobBuilder::new(raw_pattern)
+        .literal_separator(false)
+        .build()
+        .map_err(|e| GlobError::BadPattern(e.to_string()))?
+        .compile_matcher();
+    let match_basename = !raw_pattern.contains('/');
+
+    let root = req.path.as_deref().filter(|p| !p.is_empty()).unwrap_or(".");
+    if let Err(source) = std::fs::read_dir(root) {
+        return Err(GlobError::Io {
+            root: root.to_string(),
+            source,
+        });
+    }
+
+    let root_path = std::path::Path::new(root);
+    let mut builder = ignore::WalkBuilder::new(root_path);
+    builder
+        .hidden(!req.include_hidden)
+        .require_git(false)
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
+
+    let mut all_matches = Vec::new();
+    for result in builder.build() {
+        let Ok(entry) = result else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if dir_only && !is_dir {
+            continue;
+        }
+        let rel_path = entry.path().strip_prefix(root_path).unwrap_or(entry.path());
+        let rel = normalize_slashes(rel_path);
+        if rel.is_empty() {
+            continue;
+        }
+        let basename = entry.file_name().to_string_lossy();
+        let matched = matcher.is_match(rel.as_str())
+            || (match_basename && matcher.is_match(basename.as_ref()));
+        if !matched {
+            continue;
+        }
+        let mut display = format_walk_path(entry.path());
+        if is_dir && !display.ends_with('/') {
+            display.push('/');
+        }
+        all_matches.push(display);
+    }
+    all_matches.sort();
+    let total = all_matches.len();
+    let limit = req
+        .limit
+        .unwrap_or(DEFAULT_GLOB_LIMIT)
+        .clamp(1, MAX_GLOB_LIMIT);
+    all_matches.truncate(limit);
+    Ok(GlobOutcome {
+        matches: all_matches,
+        total,
+    })
+}
+
+fn normalize_slashes(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = if std::path::MAIN_SEPARATOR != '/' {
+        std::borrow::Cow::Owned(s.replace(std::path::MAIN_SEPARATOR, "/"))
+    } else {
+        s
+    };
+    let mut out = s.as_ref();
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest;
+    }
+    out.trim_matches('/').to_string()
+}
+
+fn format_walk_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = if std::path::MAIN_SEPARATOR != '/' {
+        std::borrow::Cow::Owned(s.replace(std::path::MAIN_SEPARATOR, "/"))
+    } else {
+        s
+    };
+    let mut out = s.as_ref();
+    while let Some(rest) = out.strip_prefix("./") {
+        out = rest;
+    }
+    out.to_string()
+}
+
+fn run_glob(req: &GlobRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match glob(req) {
+        Ok(outcome) => {
+            if outcome.total == 0 {
+                let _ = writeln!(out, "no files matched");
+            } else {
+                let shown = outcome.matches.len();
+                for m in &outcome.matches {
+                    let _ = writeln!(out, "{m}");
+                }
+                if outcome.total > shown {
+                    let _ = writeln!(
+                        out,
+                        "[showing {shown} of {} matches; narrow pattern or path]",
+                        outcome.total
+                    );
+                }
+            }
+            0
+        }
+        Err(GlobError::BadPattern(why)) => {
+            let _ = writeln!(err, "glob: invalid pattern: {why}");
+            1
+        }
+        Err(GlobError::Io { root, source }) => {
+            let _ = writeln!(err, "glob: {root}: {source}");
+            2
+        }
+    }
+}
+
+fn emit_worker_output(
+    structured: bool,
+    content: String,
+    diff: Option<String>,
+    out: &mut impl Write,
+) {
+    if structured {
+        let payload = WorkerOutput { content, diff };
+        let _ = serde_json::to_writer(&mut *out, &payload);
+        let _ = writeln!(out);
+    } else {
+        let _ = write!(out, "{content}");
+    }
+}
+
+fn is_readable_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o444 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Truncate (or create) the file and write the content, as `tee` did. When `structured_output` is
+/// set, reads up to 256 KiB of an existing text file over the same write-enabled descriptor so an
+/// overwrite diff can be returned without an extra `file_open` event.
+fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    if !req.structured_output {
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&req.path)
+            .and_then(|mut f| {
+                f.write_all(req.content.as_bytes())?;
+                f.flush()
+            });
+        if let Err(e) = written {
+            let _ = writeln!(err, "write_file: {}: {e}", req.path);
+            return 2;
+        }
+        let _ = writeln!(out, "wrote {} bytes to {}", req.content.len(), req.path);
+        return 0;
+    }
+
+    let meta = std::fs::metadata(&req.path).ok();
+    let existed = meta.is_some();
+    let can_read_prior = meta
+        .as_ref()
+        .is_some_and(|m| m.len() <= MAX_WRITE_DIFF_BYTES && is_readable_file(m));
+
+    let mut prior_text: Option<String> = None;
+    let mut wrote_via_rdwr = false;
+
+    if can_read_prior {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&req.path)
+        {
+            Ok(mut f) => {
+                let mut buf = Vec::new();
+                if (&mut f)
+                    .take(MAX_WRITE_DIFF_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && (buf.len() as u64) <= MAX_WRITE_DIFF_BYTES
+                    && !buf.contains(&0)
+                {
+                    prior_text = String::from_utf8(buf).ok();
+                }
+                let res = f.set_len(0).and_then(|()| {
+                    use std::io::Seek;
+                    f.seek(io::SeekFrom::Start(0))?;
+                    f.write_all(req.content.as_bytes())?;
+                    f.flush()
+                });
+                if let Err(e) = res {
+                    let _ = writeln!(err, "write_file: {}: {e}", req.path);
+                    return 2;
+                }
+                wrote_via_rdwr = true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = writeln!(err, "write_file: {}: {e}", req.path);
+                return 2;
+            }
+        }
+    }
+
+    if !wrote_via_rdwr {
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&req.path)
+            .and_then(|mut f| {
+                f.write_all(req.content.as_bytes())?;
+                f.flush()
+            });
+        if let Err(e) = written {
+            let _ = writeln!(err, "write_file: {}: {e}", req.path);
+            return 2;
+        }
+    }
+
+    let new_eligible =
+        (req.content.len() as u64) <= MAX_WRITE_DIFF_BYTES && !req.content.as_bytes().contains(&0);
+    let diff = if !new_eligible {
+        None
+    } else if let Some(old_text) = prior_text.as_deref() {
+        compute_unified_diff(
+            &req.path,
+            old_text,
+            &req.content,
+            DIFF_CONTEXT_LINES,
+            DIFF_MAX_LINES,
+        )
+        .map(|(_, _, text)| text)
+    } else if !existed && !req.content.is_empty() {
+        let clean = clean_diff_path(&req.path);
+        compute_unified_diff_inner(
+            "/dev/null",
+            &format!("b/{clean}"),
+            "",
+            &req.content,
+            DIFF_CONTEXT_LINES,
+            DIFF_MAX_LINES,
+        )
+        .map(|(_, _, text)| text)
+    } else {
+        None
+    };
+
+    let content = format!("wrote {} bytes to {}\n", req.content.len(), req.path);
+    emit_worker_output(true, content, diff, out);
     0
 }
 
@@ -734,11 +1063,11 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
         }
     };
     if applied.replaced == 0 {
-        let _ = writeln!(
-            out,
-            "unchanged {}: already applied (old_string is gone, new_string is in place)",
+        let msg = format!(
+            "unchanged {}: already applied (old_string is gone, new_string is in place)\n",
             req.path
         );
+        emit_worker_output(req.structured_output, msg, None, out);
         return 0;
     }
     if let Err(e) = write_in_place(&req.path, applied.content.as_bytes()) {
@@ -751,7 +1080,20 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
     } else {
         "replacements"
     };
-    let _ = writeln!(out, "edited {}: {n} {noun}", req.path);
+    let diff = if req.structured_output {
+        compute_unified_diff(
+            &req.path,
+            &content,
+            &applied.content,
+            DIFF_CONTEXT_LINES,
+            DIFF_MAX_LINES,
+        )
+        .map(|(_, _, text)| text)
+    } else {
+        None
+    };
+    let msg = format!("edited {}: {n} {noun}\n", req.path);
+    emit_worker_output(req.structured_output, msg, diff, out);
     0
 }
 
@@ -766,6 +1108,375 @@ fn write_in_place(path: &str, bytes: &[u8]) -> io::Result<()> {
     f.flush()
 }
 
+/// Compute a bounded unified diff between `old_text` and `new_text` for `path`, returning
+/// `(added_lines, removed_lines, diff_text)` with `@@ -a,b +c,d @@` hunks, or `None` when the two
+/// texts are identical.
+pub fn compute_unified_diff(
+    path: &str,
+    old_text: &str,
+    new_text: &str,
+    context_lines: usize,
+    max_lines: usize,
+) -> Option<(usize, usize, String)> {
+    let clean = clean_diff_path(path);
+    compute_unified_diff_inner(
+        &format!("a/{clean}"),
+        &format!("b/{clean}"),
+        old_text,
+        new_text,
+        context_lines,
+        max_lines,
+    )
+}
+
+fn clean_diff_path(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    if stripped.is_empty() {
+        "file"
+    } else {
+        stripped
+    }
+}
+
+fn clip_diff_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let clean = line.trim_end_matches(['\r', '\n']);
+    if clean.chars().count() <= MAX_DIFF_LINE_CHARS {
+        std::borrow::Cow::Borrowed(clean)
+    } else {
+        let mut s: String = clean.chars().take(MAX_DIFF_LINE_CHARS - 1).collect();
+        s.push('…');
+        std::borrow::Cow::Owned(s)
+    }
+}
+
+fn compute_unified_diff_inner(
+    old_header: &str,
+    new_header: &str,
+    old_text: &str,
+    new_text: &str,
+    context_lines: usize,
+    max_lines: usize,
+) -> Option<(usize, usize, String)> {
+    if old_text == new_text {
+        return None;
+    }
+    let mut old_lines: Vec<&str> = old_text.lines().collect();
+    let mut new_lines: Vec<&str> = new_text.lines().collect();
+    if old_lines == new_lines {
+        old_lines = old_text.split_inclusive('\n').collect();
+        new_lines = new_text.split_inclusive('\n').collect();
+    }
+    let ops = diff_lines(&old_lines, &new_lines);
+    let mut added_lines = 0usize;
+    let mut removed_lines = 0usize;
+    let mut change_indices = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            DiffOp::Equal(_) => {}
+            DiffOp::Delete(_) => {
+                removed_lines += 1;
+                change_indices.push(idx);
+            }
+            DiffOp::Insert(_) => {
+                added_lines += 1;
+                change_indices.push(idx);
+            }
+        }
+    }
+    if change_indices.is_empty() {
+        return None;
+    }
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut group_first = change_indices[0];
+    let mut group_last = change_indices[0];
+    for &idx in &change_indices[1..] {
+        if idx - group_last - 1 <= context_lines.saturating_mul(2) {
+            group_last = idx;
+        } else {
+            let start = group_first.saturating_sub(context_lines);
+            let end = (group_last + 1 + context_lines).min(ops.len());
+            hunks.push((start, end));
+            group_first = idx;
+            group_last = idx;
+        }
+    }
+    let start = group_first.saturating_sub(context_lines);
+    let end = (group_last + 1 + context_lines).min(ops.len());
+    hunks.push((start, end));
+
+    let mut cursor = 0usize;
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut body_lines: Vec<String> = Vec::new();
+    for (h_start, h_end) in hunks {
+        while cursor < h_start {
+            match ops[cursor] {
+                DiffOp::Equal(_) => {
+                    old_pos += 1;
+                    new_pos += 1;
+                }
+                DiffOp::Delete(_) => old_pos += 1,
+                DiffOp::Insert(_) => new_pos += 1,
+            }
+            cursor += 1;
+        }
+        let mut old_len = 0usize;
+        let mut new_len = 0usize;
+        for op in &ops[h_start..h_end] {
+            match op {
+                DiffOp::Equal(_) => {
+                    old_len += 1;
+                    new_len += 1;
+                }
+                DiffOp::Delete(_) => old_len += 1,
+                DiffOp::Insert(_) => new_len += 1,
+            }
+        }
+        let old_start = if old_len == 0 { old_pos } else { old_pos + 1 };
+        let new_start = if new_len == 0 { new_pos } else { new_pos + 1 };
+        body_lines.push(format!(
+            "@@ -{old_start},{old_len} +{new_start},{new_len} @@"
+        ));
+        for op in &ops[h_start..h_end] {
+            match op {
+                DiffOp::Equal(s) => body_lines.push(format!(" {}", clip_diff_line(s))),
+                DiffOp::Delete(s) => body_lines.push(format!("-{}", clip_diff_line(s))),
+                DiffOp::Insert(s) => body_lines.push(format!("+{}", clip_diff_line(s))),
+            }
+        }
+        old_pos += old_len;
+        new_pos += new_len;
+        cursor = h_end;
+    }
+
+    let cap = max_lines.max(1);
+    let shown = body_lines.len().min(cap);
+    let mut out = format!("--- {old_header}\n+++ {new_header}");
+    for line in &body_lines[..shown] {
+        out.push('\n');
+        out.push_str(line);
+    }
+    if body_lines.len() > shown {
+        let omitted = body_lines.len() - shown;
+        out.push_str(&format!(
+            "\n[... {omitted} more diff lines; +{added_lines} -{removed_lines} total]"
+        ));
+    }
+    Some((added_lines, removed_lines, out))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let prefix = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let rem_old = &old[prefix..];
+    let rem_new = &new[prefix..];
+    let suffix = rem_old
+        .iter()
+        .rev()
+        .zip(rem_new.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mid_old = &rem_old[..rem_old.len() - suffix];
+    let mid_new = &rem_new[..rem_new.len() - suffix];
+
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    for &line in &old[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+    if mid_old.len() > MAX_DIFF_SOURCE_LINES || mid_new.len() > MAX_DIFF_SOURCE_LINES {
+        for &line in mid_old {
+            ops.push(DiffOp::Delete(line));
+        }
+        for &line in mid_new {
+            ops.push(DiffOp::Insert(line));
+        }
+    } else {
+        diff_anchored(mid_old, mid_new, &mut ops);
+    }
+    for &line in &rem_old[rem_old.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+    ops
+}
+
+fn diff_anchored<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>) {
+    if a.is_empty() {
+        for &line in b {
+            out.push(DiffOp::Insert(line));
+        }
+        return;
+    }
+    if b.is_empty() {
+        for &line in a {
+            out.push(DiffOp::Delete(line));
+        }
+        return;
+    }
+    if a.len().saturating_mul(b.len()) <= MAX_DP_CELLS {
+        dp_lcs(a, b, out);
+        return;
+    }
+    let anchors = unique_anchors(a, b);
+    if anchors.is_empty() {
+        for &line in a {
+            out.push(DiffOp::Delete(line));
+        }
+        for &line in b {
+            out.push(DiffOp::Insert(line));
+        }
+        return;
+    }
+    let (mut prev_i, mut prev_j) = (0usize, 0usize);
+    for (ai, bj) in anchors {
+        diff_unanchored(&a[prev_i..ai], &b[prev_j..bj], out);
+        out.push(DiffOp::Equal(a[ai]));
+        prev_i = ai + 1;
+        prev_j = bj + 1;
+    }
+    diff_unanchored(&a[prev_i..], &b[prev_j..], out);
+}
+
+fn diff_unanchored<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>) {
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let rem_a = &a[prefix..];
+    let rem_b = &b[prefix..];
+    let suffix = rem_a
+        .iter()
+        .rev()
+        .zip(rem_b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mid_a = &rem_a[..rem_a.len() - suffix];
+    let mid_b = &rem_b[..rem_b.len() - suffix];
+
+    for &line in &a[..prefix] {
+        out.push(DiffOp::Equal(line));
+    }
+    if mid_a.is_empty() {
+        for &line in mid_b {
+            out.push(DiffOp::Insert(line));
+        }
+    } else if mid_b.is_empty() {
+        for &line in mid_a {
+            out.push(DiffOp::Delete(line));
+        }
+    } else if mid_a.len().saturating_mul(mid_b.len()) <= MAX_DP_CELLS {
+        dp_lcs(mid_a, mid_b, out);
+    } else {
+        for &line in mid_a {
+            out.push(DiffOp::Delete(line));
+        }
+        for &line in mid_b {
+            out.push(DiffOp::Insert(line));
+        }
+    }
+    for &line in &rem_a[rem_a.len() - suffix..] {
+        out.push(DiffOp::Equal(line));
+    }
+}
+
+fn dp_lcs<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>) {
+    let (n, m) = (a.len(), b.len());
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if a[i] == b[j] {
+                dp[(i + 1) * cols + j + 1] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(DiffOp::Equal(a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+            out.push(DiffOp::Delete(a[i]));
+            i += 1;
+        } else {
+            out.push(DiffOp::Insert(b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(DiffOp::Delete(a[i]));
+        i += 1;
+    }
+    while j < m {
+        out.push(DiffOp::Insert(b[j]));
+        j += 1;
+    }
+}
+
+fn unique_anchors<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+
+    let mut in_a: HashMap<&'a str, Option<usize>> = HashMap::with_capacity(a.len());
+    for (i, &line) in a.iter().enumerate() {
+        in_a.entry(line)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(i));
+    }
+    let mut in_b: HashMap<&'a str, Option<usize>> = HashMap::with_capacity(b.len());
+    for (j, &line) in b.iter().enumerate() {
+        if in_a.get(line).is_some_and(Option::is_some) {
+            in_b.entry(line)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(j));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, &line) in a.iter().enumerate() {
+        if in_a.get(line).copied().flatten() == Some(i) {
+            if let Some(j) = in_b.get(line).copied().flatten() {
+                pairs.push((i, j));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (k, &(_, j)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&tk| pairs[tk].1 < j);
+        if pos > 0 {
+            prev[k] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(k);
+        } else {
+            tails[pos] = k;
+        }
+    }
+    let mut result = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(k) = cur {
+        result.push(pairs[k]);
+        cur = prev[k];
+    }
+    result.reverse();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +1487,7 @@ mod tests {
             old_string: old.into(),
             new_string: new.into(),
             replace_all: all,
+            structured_output: false,
         }
     }
 
@@ -1097,5 +1809,259 @@ mod tests {
             apply("    indented", &req("  indented\n", "x", false)),
             Err(EditError::NotFound { crlf: false })
         );
+    }
+
+    #[test]
+    fn unified_diff_single_and_two_hunk_edits() {
+        assert_eq!(
+            compute_unified_diff("src/a.rs", "x\ny\n", "x\ny\n", 3, 40),
+            None
+        );
+
+        let (added, removed, text) = compute_unified_diff(
+            "src/a.rs",
+            "alpha\nbeta\ngamma\n",
+            "alpha\nBETA\ngamma\n",
+            3,
+            40,
+        )
+        .unwrap();
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(
+            text,
+            "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma"
+        );
+
+        let old: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        let new = old
+            .replace("line 2\n", "LINE 2\n")
+            .replace("line 18\n", "LINE 18\nextra\n");
+        let (added, removed, two_hunks) =
+            compute_unified_diff("src/two.rs", &old, &new, 3, 40).unwrap();
+        assert_eq!((added, removed), (3, 2));
+        let headers: Vec<_> = two_hunks.lines().filter(|l| l.starts_with("@@ ")).collect();
+        assert_eq!(
+            headers,
+            ["@@ -1,5 +1,5 @@", "@@ -15,6 +15,7 @@"],
+            "{two_hunks}"
+        );
+    }
+
+    #[test]
+    fn unified_diff_caps_lines_and_handles_large_files() {
+        let old: String = (1..=30).map(|i| format!("old {i}\n")).collect();
+        let new: String = (1..=25).map(|i| format!("new {i}\n")).collect();
+        let (added, removed, capped) =
+            compute_unified_diff("./big.txt", &old, &new, 3, 10).unwrap();
+        assert_eq!((added, removed), (25, 30));
+        assert!(
+            capped.ends_with("[... 46 more diff lines; +25 -30 total]"),
+            "{capped}"
+        );
+
+        // Anchored path (> 500x500 cells) keeps distant hunks distinct.
+        let anchored_old: String = (1..=1000)
+            .map(|i| format!("fn item_{i}() {{}}\n"))
+            .collect();
+        let anchored_new = anchored_old
+            .replace("fn item_5() {}\n", "fn item_5() { 1 }\n")
+            .replace("fn item_995() {}\n", "fn item_995() { 2 }\n");
+        let (added, removed, anchored) =
+            compute_unified_diff("src/lib.rs", &anchored_old, &anchored_new, 2, 40).unwrap();
+        assert_eq!((added, removed), (2, 2));
+        assert_eq!(
+            anchored.lines().filter(|l| l.starts_with("@@ ")).count(),
+            2,
+            "{anchored}"
+        );
+
+        // Huge file (> 4000 lines across changed span) skips full LCS and emits one prefix/suffix hunk.
+        let huge_old: String = (1..=4500).map(|i| format!("row {i}\n")).collect();
+        let huge_single = huge_old.replace("row 2000\n", "ROW 2000\n");
+        let (added, removed, huge) =
+            compute_unified_diff("huge.txt", &huge_old, &huge_single, 1, 40).unwrap();
+        assert_eq!((added, removed), (1, 1));
+        assert!(huge.contains("@@ -1999,3 +1999,3 @@"), "{huge}");
+
+        let huge_span = huge_old
+            .replace("row 2\n", "ROW 2\n")
+            .replace("row 4499\n", "ROW 4499\n");
+        let (added, removed, span_diff) =
+            compute_unified_diff("huge.txt", &huge_old, &huge_span, 1, 10).unwrap();
+        assert_eq!((added, removed), (4498, 4498));
+        assert!(span_diff.ends_with("; +4498 -4498 total]"), "{span_diff}");
+    }
+
+    fn run_json(req: serde_json::Value) -> (u8, String, String) {
+        let raw = req.to_string();
+        let mut input = io::Cursor::new(raw.as_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&mut input, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn glob_walks_with_gitignore_hidden_toggle_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored.rs\nbuild/\n").unwrap();
+        std::fs::write(root.join("top.rs"), "").unwrap();
+        std::fs::write(root.join("ignored.rs"), "").unwrap();
+        std::fs::write(root.join(".secret.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join("sub/nested")).unwrap();
+        std::fs::write(root.join("sub/mod.rs"), "").unwrap();
+        std::fs::write(root.join("sub/nested/leaf.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/gen.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join(".git/objects/fake.rs"), "").unwrap();
+
+        // Basename pattern (`*.rs`) matches nested `.rs` files, skips gitignored and hidden ones.
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "*.rs",
+            "path": root,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].ends_with("/sub/mod.rs"), "{lines:?}");
+        assert!(lines[1].ends_with("/sub/nested/leaf.rs"), "{lines:?}");
+        assert!(lines[2].ends_with("/top.rs"), "{lines:?}");
+
+        // `include_hidden: true` surfaces `.secret.rs` and `.gitignore` while still skipping `.git/`.
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "*",
+            "path": root,
+            "include_hidden": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(".secret.rs"), "{out}");
+        assert!(out.contains(".gitignore"), "{out}");
+        assert!(
+            !out.contains("/.git/") && !out.contains("fake.rs") && !out.contains("HEAD"),
+            ".git/ must always be skipped: {out}"
+        );
+        assert!(
+            out.lines().any(|l| l.ends_with("/sub/")),
+            "matched directories carry trailing '/': {out}"
+        );
+
+        // `limit` caps output and appends the narrowing note.
+        let (code, out, _) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "*.rs",
+            "path": root,
+            "limit": 2,
+        }));
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("[showing 2 of 3 matches; narrow pattern or path]"),
+            "{out}"
+        );
+
+        // Zero matches exits 0 with `no files matched`.
+        let (code, out, _) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "*.nomatch",
+            "path": root,
+        }));
+        assert_eq!(code, 0);
+        assert_eq!(out, "no files matched\n");
+
+        // Invalid glob syntax exits 1; missing root exits 2.
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "[unclosed",
+            "path": root,
+        }));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid pattern"), "{err}");
+
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "glob",
+            "pattern": "*.rs",
+            "path": root.join("does-not-exist"),
+        }));
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn structured_output_preserves_content_and_emits_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("edit.rs");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "old_string": "two",
+            "new_string": "TWO",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed.content,
+            format!("edited {}: 1 replacement\n", file.display())
+        );
+        let diff = parsed.diff.unwrap();
+        assert!(diff.contains("-two\n+TWO"), "{diff}");
+
+        // Convergent repeat emits `diff: None` and the exact unchanged line.
+        let (code, out, _) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "old_string": "two",
+            "new_string": "TWO",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0);
+        let repeat: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert!(repeat.content.starts_with("unchanged "));
+        assert_eq!(repeat.diff, None);
+
+        // `write` on a new file vs overwrite.
+        let created = dir.path().join("new.txt");
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "write",
+            "path": created,
+            "content": "hello\nworld\n",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let wrote_new: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            wrote_new.content,
+            format!("wrote 12 bytes to {}\n", created.display())
+        );
+        let new_diff = wrote_new.diff.unwrap();
+        assert!(new_diff.starts_with("--- /dev/null\n+++ b/"), "{new_diff}");
+        assert!(new_diff.contains("+hello\n+world"), "{new_diff}");
+
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "write",
+            "path": created,
+            "content": "hello\nrust\n",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let overwrote: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            overwrote.content,
+            format!("wrote 11 bytes to {}\n", created.display())
+        );
+        let ow_diff = overwrote.diff.unwrap();
+        assert!(ow_diff.contains("-world\n+rust"), "{ow_diff}");
     }
 }

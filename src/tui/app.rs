@@ -137,9 +137,9 @@ pub struct App {
     pub mascot_mood: Mood,
     mascot_had_error: bool,
     mascot_pending_tools: usize,
-    /// The call whose result comes next (calls run one at a time), so the result line can be
-    /// summarized from its name and arguments.
-    last_tool_call: Option<(String, serde_json::Value)>,
+    /// FIFO of calls whose results come next, so each result line summarizes against its own call
+    /// even when multiple calls are in flight.
+    pending_tool_calls: std::collections::VecDeque<(String, serde_json::Value)>,
     /// A consent question on screen (024 T059). It swallows input until answered.
     pub consent: Option<ConsentModal>,
     /// The operator's answer to [`App::consent`], for the event loop to send (drained via
@@ -195,7 +195,7 @@ impl App {
             mascot_mood: Mood::Idle,
             mascot_had_error: false,
             mascot_pending_tools: 0,
-            last_tool_call: None,
+            pending_tool_calls: std::collections::VecDeque::new(),
             consent: None,
             consent_answer: None,
         }
@@ -795,7 +795,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 Role::Tool,
                 format!("{} {}{what}", glyph::ARROW, safe_line(&name)),
             );
-            app.last_tool_call = Some((name, arguments));
+            app.pending_tool_calls.push_back((name, arguments));
         }
         SessionEvent::ToolResult { result, audit } => {
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
@@ -813,7 +813,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             } else {
                 glyph::CHECK
             };
-            let call = app.last_tool_call.take();
+            let call = app.pending_tool_calls.pop_front();
             let outcome = call
                 .as_ref()
                 .and_then(|(name, args)| crate::repl::summary::outcome(name, args, &result));

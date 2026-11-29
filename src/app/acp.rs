@@ -162,6 +162,12 @@ impl SessionFactory for Factory {
         add_client_mcp(&mut mcp, req.client_mcp, cfg.acp.client_mcp(), &mut notices);
         let mut strip_env = session::strip_vars(model.key_env.as_deref());
         strip_env.extend(mcp.token_env_names());
+        strip_env.extend(
+            cfg.providers
+                .values()
+                .filter(|p| !p.api_key_env.is_empty())
+                .map(|p| p.api_key_env.clone()),
+        );
 
         let system_prompt = cfg
             .system
@@ -183,6 +189,7 @@ impl SessionFactory for Factory {
             security: cfg.security.clone(),
             workdir: req.cwd.clone(),
             system_prompt: system_prompt.clone(),
+            project_guidance: cfg.project_guidance.unwrap_or(true),
             strip_env,
             http_scope_advisory: self.args.http_scope_advisory,
             lease_turns: None,
@@ -220,7 +227,7 @@ impl SessionFactory for Factory {
             .transpose()
             .map_err(|e| format!("invalid escalation configuration: {e}"))?;
         let config = ReplConfig {
-            system_prompt,
+            system_prompt: built.system_prompt.clone(),
             agent_turn_budget: cfg.budget,
             policy_label: policy_label(cfg.policy_path.as_deref(), self.args.host),
             mascot: false,

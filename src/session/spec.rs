@@ -61,6 +61,8 @@ pub struct SessionSpec {
     pub workdir: PathBuf,
     /// The base system prompt. The builder adds the notes for the tools the session holds.
     pub system_prompt: String,
+    /// Whether to discover operator/repository `AGENTS.md` (`CLAUDE.md` fallback) into the Preamble.
+    pub project_guidance: bool,
     /// Environment variables tool children must not inherit.
     pub strip_env: Vec<String>,
     /// `--http-scope-advisory`: accept interception the kernel does not back.

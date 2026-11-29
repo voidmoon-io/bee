@@ -84,11 +84,22 @@ pub fn estimate_bytes(convo: &Conversation, tools: &[ToolSchema]) -> usize {
 pub fn message_bytes(m: &Message) -> usize {
     match m {
         Message::User { text } => text.len(),
-        Message::Assistant { text, tool_calls } => {
+        Message::Assistant {
+            text,
+            tool_calls,
+            reasoning,
+        } => {
             text.as_ref().map_or(0, String::len)
                 + tool_calls
                     .iter()
                     .map(|c| c.id.len() + c.name.len() + c.arguments.to_string().len())
+                    .sum::<usize>()
+                + reasoning
+                    .iter()
+                    .map(|r| {
+                        r.text.as_ref().map_or(0, String::len)
+                            + r.redacted.as_ref().map_or(0, String::len)
+                    })
                     .sum::<usize>()
         }
         Message::ToolResult {

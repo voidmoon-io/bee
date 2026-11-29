@@ -1,9 +1,12 @@
-//! `bee metrics` — report on the LLM usage, cost, and latency log the harness records
-//! (consolidation issue 06).
+//! `bee metrics` — report on the LLM usage, cost, cache health, and latency log the harness
+//! records (consolidation issue 06, credit-pacing issues 01 & 05).
 //!
-//! Reads the append-only JSONL log, optionally filters it, and prints a summary: total spend,
-//! tokens, cost and tokens by model / project / day, and latency and time-to-first-token
-//! percentiles. Records carry no prompt content — only counts, model, and timing.
+//! Reads the append-only JSONL log, optionally filters it, dynamically re-prices historical calls
+//! whose `cost_usd` was `None` without mutating the file on disk, and prints a summary: total
+//! spend, prompt-cache health (per-model hit/write rates, estimated USD saved, low-hit sessions,
+//! and `>5m` idle cache re-writes), cost and tokens by model / project / day, and latency /
+//! time-to-first-token percentiles. Records carry no prompt content — only counts, model, and
+//! timing.
 //!
 //! The default path stays `$XDG_STATE_HOME/bee/metrics/events.jsonl`. That is *state*, not
 //! configuration, and issue 02 deliberately left it where it is.
@@ -58,6 +61,11 @@ pub fn main(args: MetricsArgs) -> ExitCode {
     });
 
     if args.json {
+        for r in &mut records {
+            if r.cost_usd.is_none() {
+                r.cost_usd = r.effective_cost();
+            }
+        }
         match serde_json::to_string_pretty(&records) {
             Ok(s) => println!("{s}"),
             Err(e) => {

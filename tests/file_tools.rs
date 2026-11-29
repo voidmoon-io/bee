@@ -1,5 +1,5 @@
 //! End-to-end for the file tools (`read_file`, `edit_file`, `ensure_line`, `write_file`,
-//! `list_directory`): the hidden `bee file-worker` subcommand run directly,
+//! `list_directory`, `glob`): the hidden `bee file-worker` subcommand run directly,
 //! so the stdin-JSON contract, exit codes and the in-place write are exercised exactly as the tools
 //! invoke them; then the tools themselves through a host sandbox and through codemode.
 
@@ -225,6 +225,27 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
         )
         .await;
     assert!(!edit.is_error, "{}", edit.content);
+    assert_eq!(
+        edit.content,
+        format!("edited {}: 1 replacement\n", p.display())
+    );
+    assert_eq!(edit.provenance, bee::provider::Provenance::Child);
+    let edit_diff = edit.diff.as_deref().expect("edit_file populates diff");
+    assert!(edit_diff.contains("-beta\n+BETA"), "{edit_diff}");
+
+    let repeat = registry
+        .execute(
+            &bee::provider::ToolCall {
+                id: "e2".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({"path": p, "old_string": "beta", "new_string": "BETA"}),
+            },
+            &sb,
+        )
+        .await;
+    assert!(!repeat.is_error && repeat.content.starts_with("unchanged "));
+    assert_eq!(repeat.diff, None);
+
     let read = registry
         .execute(
             &bee::provider::ToolCall {
@@ -269,21 +290,45 @@ async fn write_and_list_run_the_worker_too() {
         name: name.into(),
         arguments,
     };
+    let n_path = dir.join("n.txt");
     let wrote = registry
         .execute(
             &call(
                 "write_file",
-                serde_json::json!({"path": dir.join("n.txt"), "content": "hi"}),
+                serde_json::json!({"path": &n_path, "content": "hi"}),
             ),
             &sb,
         )
         .await;
     assert!(!wrote.is_error, "{}", wrote.content);
-    assert!(
-        wrote.content.starts_with("wrote 2 bytes to "),
-        "{}",
-        wrote.content
+    assert_eq!(
+        wrote.content,
+        format!("wrote 2 bytes to {}\n", n_path.display())
     );
+    assert_eq!(wrote.provenance, bee::provider::Provenance::Child);
+    assert!(
+        wrote.diff.as_deref().is_some_and(|d| d.contains("+hi")),
+        "{:?}",
+        wrote.diff
+    );
+
+    let overwrote = registry
+        .execute(
+            &call(
+                "write_file",
+                serde_json::json!({"path": &n_path, "content": "hello\n"}),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!overwrote.is_error, "{}", overwrote.content);
+    assert_eq!(
+        overwrote.content,
+        format!("wrote 6 bytes to {}\n", n_path.display())
+    );
+    let ow_diff = overwrote.diff.as_deref().expect("overwrite populates diff");
+    assert!(ow_diff.contains("-hi\n+hello"), "{ow_diff}");
+
     let listed = registry
         .execute(
             &call("list_directory", serde_json::json!({"path": dir})),
@@ -298,18 +343,120 @@ async fn write_and_list_run_the_worker_too() {
     );
 }
 
+#[tokio::test]
+async fn glob_runs_the_worker_through_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::write(root.join("lib.rs"), "").unwrap();
+    std::fs::write(root.join("ignored.rs"), "").unwrap();
+    std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::create_dir_all(root.join("src/tools")).unwrap();
+    std::fs::write(root.join("src/tools/files.rs"), "").unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "").unwrap();
+
+    let registry = bee::tools::registry_for(&["glob".into()], None);
+    let sb = host();
+    let call = |arguments: serde_json::Value| bee::provider::ToolCall {
+        id: "g".into(),
+        name: "glob".into(),
+        arguments,
+    };
+
+    let rs = registry
+        .execute(
+            &call(serde_json::json!({"pattern": "*.rs", "path": root})),
+            &sb,
+        )
+        .await;
+    assert!(!rs.is_error, "{}", rs.content);
+    let matched: Vec<_> = rs.content.lines().collect();
+    assert_eq!(matched.len(), 2, "{}", rs.content);
+    assert!(matched[0].ends_with("/lib.rs"), "{matched:?}");
+    assert!(matched[1].ends_with("/src/tools/files.rs"), "{matched:?}");
+
+    let hidden = registry
+        .execute(
+            &call(serde_json::json!({"pattern": "*", "path": root, "include_hidden": true})),
+            &sb,
+        )
+        .await;
+    assert!(!hidden.is_error, "{}", hidden.content);
+    assert!(hidden.content.contains(".env"), "{}", hidden.content);
+    assert!(hidden.content.contains(".gitignore"), "{}", hidden.content);
+    assert!(
+        !hidden.content.contains("/.git/") && !hidden.content.contains(".git/config"),
+        "{}",
+        hidden.content
+    );
+    assert!(
+        hidden.content.lines().any(|l| l.ends_with("/src/")),
+        "{}",
+        hidden.content
+    );
+
+    let none = registry
+        .execute(
+            &call(serde_json::json!({"pattern": "*.toml", "path": root})),
+            &sb,
+        )
+        .await;
+    assert!(!none.is_error && none.content == "no files matched\n");
+
+    let bad_glob = registry
+        .execute(
+            &call(serde_json::json!({"pattern": "[unclosed", "path": root})),
+            &sb,
+        )
+        .await;
+    assert!(
+        bad_glob.is_error && bad_glob.exit_code == Some(1),
+        "{bad_glob:?}"
+    );
+
+    let missing_root = registry
+        .execute(
+            &call(serde_json::json!({"pattern": "*.rs", "path": root.join("missing")})),
+            &sb,
+        )
+        .await;
+    assert!(
+        missing_root.is_error && missing_root.exit_code == Some(2),
+        "{missing_root:?}"
+    );
+}
+
 #[test]
 fn the_file_tools_are_default_and_registered() {
+    let all: Vec<String> = bee::tools::DEFAULT_TOOLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let registry = bee::tools::registry_for(&all, None);
     for name in [
         "read_file",
         "edit_file",
         "ensure_line",
         "write_file",
         "list_directory",
+        "glob",
     ] {
         assert!(bee::tools::DEFAULT_TOOLS.contains(&name));
         assert!(bee::tools::is_known_tool(name));
-        assert!(bee::tools::registry_for(&[name.to_string()], None).contains(name));
+        assert!(registry.contains(name));
+    }
+    for ro in ["read_file", "list_directory", "glob", "search"] {
+        assert!(
+            registry.is_parallel_safe(ro),
+            "{ro} should be parallel-safe"
+        );
+    }
+    for rw in ["edit_file", "write_file", "ensure_line", "bash", "unknown"] {
+        assert!(
+            !registry.is_parallel_safe(rw),
+            "{rw} must not be parallel-safe"
+        );
     }
 }
 

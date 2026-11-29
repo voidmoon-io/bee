@@ -157,6 +157,9 @@ pub struct DelegationRecord {
     /// The child's kernel events, when it has no transcript of its own to hold them (a harness).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audit: Vec<AuditEvent>,
+    /// Isolated git worktree kept after teardown because the subagent left uncommitted changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// An external harness's run, as bee saw it over ACP (026 data-model.md, research R13).
@@ -742,6 +745,8 @@ pub fn tool_result_from_output(
         inline_effect: None,
         provenance: crate::provider::Provenance::Harness,
         delegate: None,
+        attachments: Vec::new(),
+        diff: None,
     }
 }
 
@@ -775,5 +780,27 @@ mod tests {
         assert!(cut);
         // The kept prefix is valid UTF-8 (would panic on a bad slice).
         assert!(out.starts_with('€'));
+    }
+
+    #[test]
+    fn delegation_record_omits_none_worktree_and_roundtrips_some() {
+        let legacy = serde_json::json!({
+            "agent": "reader",
+            "scope_id": "bee-sub-0",
+            "enforced": false,
+            "depth": 1,
+            "outcome": {"kind": "completed"},
+            "turns_used": 2
+        });
+        let parsed: DelegationRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.worktree, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+        let dirty = DelegationRecord {
+            worktree: Some("/tmp/bee-wt-1-0".into()),
+            ..parsed
+        };
+        let dirty_val = serde_json::to_value(&dirty).unwrap();
+        assert_eq!(dirty_val["worktree"], "/tmp/bee-wt-1-0");
     }
 }

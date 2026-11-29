@@ -10,6 +10,7 @@
 #[cfg(feature = "acp")]
 pub mod acp;
 pub mod config;
+pub mod credits;
 pub mod durable;
 // `bee findings` — the operator's half of the finding ledger (016-native-tools US2). Gated with the
 // ledger itself.

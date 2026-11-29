@@ -309,6 +309,7 @@ async fn build_from(
             .then(|| skills.clone()),
         // 018: `task` is offered only when there is an agent to delegate to.
         agents: skills.agents().next().is_some().then(|| skills.clone()),
+        operator: Some(spec.operator.clone()),
         ..ToolDeps::default()
     }
     .with_security(&spec.security, Some(&grants.policy), &run_id);
@@ -406,8 +407,21 @@ async fn build_from(
     #[cfg(not(feature = "mcp"))]
     let tool_refresh = None;
 
-    // 10. The system prompt, with the notes for the tools the session actually holds.
-    let system_prompt = crate::repl::effective_system_prompt(&spec.system_prompt, &registry);
+    // 10. The Preamble's system prompt: optional operator and in-scope repository guidance (with a
+    //     single session-fixed nonce so prompt caching holds across turns and `/clear`), then the
+    //     notes for the tools the session actually holds.
+    let base_prompt = if spec.project_guidance {
+        let guidance = crate::guidance::load_guidance(&spec.workdir, &sandbox).await;
+        #[cfg(feature = "enforce")]
+        if !matches!(sandbox, Sandbox::Host(_)) {
+            sandbox.settle().await;
+            let _ = sandbox.drain_audit(None);
+        }
+        format!("{}{guidance}", spec.system_prompt)
+    } else {
+        spec.system_prompt.clone()
+    };
+    let system_prompt = crate::repl::effective_system_prompt(&base_prompt, &registry);
 
     Ok(Session {
         sandbox,

@@ -46,6 +46,7 @@ fn turns_of(calls: &[(&str, Value)]) -> Turn {
                 arguments: args.clone(),
             })
             .collect(),
+        reasoning: Vec::new(),
         stop: StopReason::ToolUse,
         usage: None,
     }

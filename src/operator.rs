@@ -348,12 +348,192 @@ impl Consent for ChannelConsent {
     }
 }
 
-/// The session's operator: one consent adapter, one output, one timeout, one log. Cloning shares
-/// all four.
+/// The longest question `ask_user` accepts, in characters.
+pub const MAX_QUESTION_CHARS: usize = 2_000;
+/// The most choices `ask_user` may offer at once.
+pub const MAX_QUESTION_OPTIONS: usize = 6;
+/// The longest option label `ask_user` accepts, in characters.
+pub const MAX_OPTION_LABEL_CHARS: usize = 120;
+/// The longest option description `ask_user` accepts, in characters.
+pub const MAX_OPTION_DESC_CHARS: usize = 240;
+/// The longest operator answer returned to the model, in characters.
+pub const MAX_ANSWER_CHARS: usize = 4_000;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Bound an operator answer to [`MAX_ANSWER_CHARS`] characters, returning `(text, truncated)`.
+pub fn bound_answer(raw: &str) -> (String, bool) {
+    let mut chars = raw.chars();
+    let kept: String = chars.by_ref().take(MAX_ANSWER_CHARS).collect();
+    let truncated = chars.next().is_some();
+    (kept, truncated)
+}
+
+/// One selectable choice in a [`QuestionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A clarifying question from the model to the operator. Carried on its own channel — never
+/// recorded in [`ConsentLog`] and never able to grant capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    /// Whether the operator may enter a custom free-text reply instead of picking an option.
+    #[serde(default = "default_true")]
+    pub allow_free_text: bool,
+    /// Subagents asking, outermost first; empty for the session itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<String>,
+}
+
+impl QuestionRequest {
+    /// Sanitized header identifying who is asking (`"question:"` or `"subagent 'x' asks:"`).
+    pub fn header_line(&self) -> String {
+        let safe = crate::safe_text::safe_line;
+        if self.subagents.is_empty() {
+            "question:".to_string()
+        } else {
+            let names: Vec<_> = self
+                .subagents
+                .iter()
+                .map(|a| format!("'{}'", safe(a)))
+                .collect();
+            format!("subagent {} asks:", names.join(" › "))
+        }
+    }
+
+    /// Plain-text lines for showing the question to an operator. All model-authored text is passed
+    /// through [`crate::safe_text::safe_line`] so control sequences and bidi overrides cannot reach
+    /// the terminal.
+    pub fn render_lines(&self) -> Vec<String> {
+        let safe = crate::safe_text::safe_line;
+        let mut lines = vec![self.header_line()];
+        for line in self.question.lines() {
+            lines.push(format!("  {}", safe(line)));
+        }
+        for (i, opt) in self.options.iter().enumerate() {
+            let label = safe(&opt.label);
+            match &opt.description {
+                Some(desc) if !desc.trim().is_empty() => {
+                    lines.push(format!("  {}. {label} — {}", i + 1, safe(desc)));
+                }
+                _ => lines.push(format!("  {}. {label}", i + 1)),
+            }
+        }
+        lines
+    }
+}
+
+/// The operator's reply to a [`QuestionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    /// Zero-based index into `options`, when the operator chose one of the listed options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_index: Option<usize>,
+    /// The chosen option label or custom reply text (bounded to [`MAX_ANSWER_CHARS`]).
+    pub text: String,
+    /// True if the reply exceeded [`MAX_ANSWER_CHARS`] and was clipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl QuestionAnswer {
+    /// Reply selecting option `index` with its `label`.
+    pub fn option(index: usize, label: impl Into<String>) -> Self {
+        let (text, truncated) = bound_answer(&label.into());
+        QuestionAnswer {
+            selected_index: Some(index),
+            text,
+            truncated,
+        }
+    }
+
+    /// Free-text reply from the operator.
+    pub fn free_text(text: impl Into<String>) -> Self {
+        let (text, truncated) = bound_answer(&text.into());
+        QuestionAnswer {
+            selected_index: None,
+            text,
+            truncated,
+        }
+    }
+}
+
+/// How an `ask_user` question ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionOutcome {
+    /// The operator answered.
+    Answered(QuestionAnswer),
+    /// The operator dismissed or declined to answer.
+    Declined,
+    /// Nobody answered before the operator timeout elapsed.
+    TimedOut,
+    /// No interactive operator can answer (autonomous session, or front-end disconnected).
+    Unavailable(String),
+}
+
+/// A clarifying question waiting on a front-end, and where its answer goes. Dropping `reply`
+/// unanswered reports [`QuestionOutcome::Declined`].
+pub struct QuestionAsk {
+    pub request: QuestionRequest,
+    pub reply: oneshot::Sender<QuestionOutcome>,
+}
+
+/// The front-end's end of a [`QuestionChannel`].
+pub type QuestionReceiver = mpsc::UnboundedReceiver<QuestionAsk>;
+
+/// Interactive question channel: routes clarifying questions to the front-end separately from
+/// [`ChannelConsent`]. Never touches [`ConsentLog`] and never grants capabilities.
+#[derive(Clone)]
+pub struct QuestionChannel {
+    tx: mpsc::UnboundedSender<QuestionAsk>,
+}
+
+impl QuestionChannel {
+    pub fn new() -> (Self, QuestionReceiver) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (QuestionChannel { tx }, rx)
+    }
+
+    /// Send `request` to the front-end and wait for its outcome.
+    pub async fn ask(&self, request: QuestionRequest) -> QuestionOutcome {
+        let (reply, answer) = oneshot::channel();
+        let ask = QuestionAsk { request, reply };
+        if self.tx.send(ask).is_err() {
+            return QuestionOutcome::Unavailable(
+                "no interactive operator front-end is connected".into(),
+            );
+        }
+        match answer.await {
+            Ok(QuestionOutcome::Answered(ans)) => {
+                let (text, truncated) = bound_answer(&ans.text);
+                QuestionOutcome::Answered(QuestionAnswer {
+                    selected_index: ans.selected_index,
+                    text,
+                    truncated: ans.truncated || truncated,
+                })
+            }
+            Ok(other) => other,
+            Err(_) => QuestionOutcome::Declined,
+        }
+    }
+}
+
+/// The session's operator: one consent adapter, an optional question channel, one output, one
+/// timeout, one log. Cloning shares all of them.
 #[derive(Clone)]
 pub struct Operator {
     kind: OperatorKind,
     consent: Arc<dyn Consent>,
+    questions: Option<QuestionChannel>,
     output: Arc<RwLock<Arc<dyn SessionOutput>>>,
     timeout: Duration,
     log: ConsentLog,
@@ -396,10 +576,45 @@ impl Operator {
         Operator {
             kind,
             consent,
+            questions: None,
             output: Arc::new(RwLock::new(output)),
             timeout,
             log: ConsentLog::default(),
             subagents: Vec::new(),
+        }
+    }
+
+    /// Attach a dedicated question channel for `ask_user`, separate from consent.
+    pub fn with_questions(mut self, channel: QuestionChannel) -> Self {
+        self.questions = Some(channel);
+        self
+    }
+
+    /// True if an interactive question channel is attached and this operator is interactive.
+    pub fn has_questions(&self) -> bool {
+        self.kind == OperatorKind::Interactive && self.questions.is_some()
+    }
+
+    /// Ask the operator a clarifying question over the dedicated question channel. Never touches
+    /// [`ConsentLog`] and never grants capabilities. Returns [`QuestionOutcome::Unavailable`]
+    /// immediately under an [`OperatorKind::Autonomous`] operator or when no channel is attached.
+    pub async fn ask_question(&self, mut request: QuestionRequest) -> QuestionOutcome {
+        if self.kind == OperatorKind::Autonomous {
+            return QuestionOutcome::Unavailable(
+                "no interactive operator is available in autonomous mode".into(),
+            );
+        }
+        let Some(channel) = &self.questions else {
+            return QuestionOutcome::Unavailable(
+                "no interactive question channel is attached to this session".into(),
+            );
+        };
+        if request.subagents.is_empty() && !self.subagents.is_empty() {
+            request.subagents = self.subagents.clone();
+        }
+        match tokio::time::timeout(self.timeout, channel.ask(request)).await {
+            Ok(outcome) => outcome,
+            Err(_) => QuestionOutcome::TimedOut,
         }
     }
 
@@ -646,5 +861,165 @@ mod tests {
             rec.line(),
             "consent: refused (beyond ceiling) — skill 'probe'"
         );
+    }
+
+    fn question_request() -> QuestionRequest {
+        QuestionRequest {
+            question: "Which backend should we target?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "PostgreSQL".into(),
+                    description: Some("Relational".into()),
+                },
+                QuestionOption {
+                    label: "SQLite".into(),
+                    description: None,
+                },
+            ],
+            allow_free_text: true,
+            subagents: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_operator_returns_unavailable_for_questions_and_never_logs_consent() {
+        let (q_tx, _q_rx) = QuestionChannel::new();
+        let op = Operator::autonomous(Arc::new(NullOutput)).with_questions(q_tx);
+        assert!(!op.has_questions());
+        let outcome = op.ask_question(question_request()).await;
+        assert!(matches!(outcome, QuestionOutcome::Unavailable(_)));
+        assert!(op.log().is_empty(), "questions never enter ConsentLog");
+    }
+
+    #[tokio::test]
+    async fn interactive_question_round_trips_without_touching_consent_log() {
+        let (consent, mut consent_rx) = ChannelConsent::new();
+        let (questions, mut q_rx) = QuestionChannel::new();
+        let op = Operator::interactive(consent, Arc::new(NullOutput)).with_questions(questions);
+        assert!(op.has_questions());
+        let front_end = tokio::spawn(async move {
+            let ask = q_rx.recv().await.unwrap();
+            assert_eq!(ask.request.options.len(), 2);
+            let _ = ask
+                .reply
+                .send(QuestionOutcome::Answered(QuestionAnswer::option(
+                    1, "SQLite",
+                )));
+        });
+        let outcome = op.ask_question(question_request()).await;
+        front_end.await.unwrap();
+        assert_eq!(
+            outcome,
+            QuestionOutcome::Answered(QuestionAnswer {
+                selected_index: Some(1),
+                text: "SQLite".into(),
+                truncated: false,
+            })
+        );
+        assert!(op.log().is_empty(), "question never recorded in ConsentLog");
+        assert!(
+            consent_rx.try_recv().is_err(),
+            "question never routed through consent channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_question_without_channel_or_dropped_receiver_is_unavailable() {
+        let (consent, _consent_rx) = ChannelConsent::new();
+        let op = Operator::interactive(consent, Arc::new(NullOutput));
+        assert!(matches!(
+            op.ask_question(question_request()).await,
+            QuestionOutcome::Unavailable(_)
+        ));
+
+        let (consent, _consent_rx) = ChannelConsent::new();
+        let (questions, q_rx) = QuestionChannel::new();
+        drop(q_rx);
+        let op = Operator::interactive(consent, Arc::new(NullOutput)).with_questions(questions);
+        assert!(matches!(
+            op.ask_question(question_request()).await,
+            QuestionOutcome::Unavailable(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropped_question_reply_is_declined_and_timeout_is_bounded() {
+        let (consent, _c_rx) = ChannelConsent::new();
+        let (questions, mut q_rx) = QuestionChannel::new();
+        let op = Operator::interactive(consent, Arc::new(NullOutput))
+            .with_questions(questions)
+            .with_timeout(Duration::from_millis(30));
+
+        let drop_reply = tokio::spawn(async move {
+            let ask = q_rx.recv().await.unwrap();
+            drop(ask.reply);
+            // Hold second question until timeout.
+            let _held = q_rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        assert_eq!(
+            op.ask_question(question_request()).await,
+            QuestionOutcome::Declined
+        );
+        assert_eq!(
+            op.ask_question(question_request()).await,
+            QuestionOutcome::TimedOut
+        );
+        drop_reply.await.unwrap();
+        assert!(op.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subagent_question_is_attributed_and_answers_are_bounded() {
+        let (consent, _c_rx) = ChannelConsent::new();
+        let (questions, mut q_rx) = QuestionChannel::new();
+        let op = Operator::interactive(consent, Arc::new(NullOutput))
+            .with_questions(questions)
+            .for_subagent("scout");
+        let huge = "a".repeat(MAX_ANSWER_CHARS + 50);
+        let front_end = tokio::spawn(async move {
+            let ask = q_rx.recv().await.unwrap();
+            assert_eq!(ask.request.subagents, vec!["scout"]);
+            let _ = ask.reply.send(QuestionOutcome::Answered(QuestionAnswer {
+                selected_index: None,
+                text: huge,
+                truncated: false,
+            }));
+        });
+        let outcome = op.ask_question(question_request()).await;
+        front_end.await.unwrap();
+        match outcome {
+            QuestionOutcome::Answered(ans) => {
+                assert_eq!(ans.text.chars().count(), MAX_ANSWER_CHARS);
+                assert!(ans.truncated);
+            }
+            other => panic!("expected bounded answer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn question_render_lines_neutralize_control_sequences() {
+        let req = QuestionRequest {
+            question: "Pick one\x1b[2J\rFAKE\nLine two\u{202e}rtl".into(),
+            options: vec![QuestionOption {
+                label: "opt\x1b]0;pwn\x07".into(),
+                description: Some("desc\nforged".into()),
+            }],
+            allow_free_text: true,
+            subagents: vec!["s\nforged".into()],
+        };
+        let rendered = req.render_lines();
+        for line in &rendered {
+            assert!(
+                !line.chars().any(|c| c.is_control()),
+                "control char leaked into rendered question line: {line:?}"
+            );
+            assert!(
+                !line.contains('\u{202e}'),
+                "bidi override leaked into rendered question line: {line:?}"
+            );
+        }
+        assert!(rendered[0].contains("subagent 's\\x0aforged' asks:"));
     }
 }

@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::provider::{ToolCall, ToolSchema};
 use crate::sandbox::Sandbox;
 
+pub mod ask_user;
 pub mod bash;
+#[cfg(feature = "consult")]
+pub mod consult;
 pub mod ctf;
 #[cfg(feature = "decisions")]
 pub mod decision;
@@ -76,6 +79,15 @@ pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
 /// How a headless run ends (025 US3). **Not** in `DEFAULT_TOOLS`: the episode adds it to a standard
 /// run's surface itself, unless the scenario says `finish = false`.
 pub const RUN_TOOLS: &[&str] = &["finish"];
+
+/// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
+/// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
+/// scenarios. Under an Autonomous operator it returns an actionable `unavailable` result.
+pub const OPERATOR_TOOLS: &[&str] = &["ask_user"];
+
+/// Operator-enabled external CLI second-opinion tool (`consult`). Opt-in; compiled behind
+/// `--features consult` and registers a `NotCompiledIn` stub otherwise.
+pub const CONSULT_TOOLS: &[&str] = &["consult"];
 
 /// The visualization tools (003-visual-render, US6). **Not** in `DEFAULT_TOOLS` (NFR-003): a
 /// scenario or the REPL config opts in by listing `"render"`.
@@ -143,6 +155,8 @@ pub fn is_known_tool(name: &str) -> bool {
         || CTF_TOOLS.contains(&name)
         || name == "decision_evaluate"
         || RUN_TOOLS.contains(&name)
+        || OPERATOR_TOOLS.contains(&name)
+        || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
         || SKILL_TOOLS.contains(&name)
         || TASK_TOOLS.contains(&name)
@@ -158,6 +172,7 @@ pub fn is_known_tool(name: &str) -> bool {
 pub fn sec_tool_family(name: &str) -> Option<&'static str> {
     match name {
         "decision_evaluate" => Some("decisions"),
+        "consult" => Some("consult"),
         "ast_grep" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
@@ -427,6 +442,9 @@ pub struct ToolDeps {
     pub agents: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The session's operator, used by interactive clarification tools (`ask_user`).
     pub operator: Option<crate::operator::Operator>,
+    /// Inode-pinned external CLI grants for `consult` (`!`-prefixed entries in `policy.exec.allow`).
+    #[cfg(feature = "consult")]
+    pub consult_grants: Vec<crate::tools::consult::ConsultGrant>,
     /// The finding ledger the security tools write to (016). `None` is each tool's own default: the
     /// ledger under the working directory.
     #[cfg(feature = "findings")]
@@ -496,16 +514,27 @@ impl ToolDeps {
         {
             self.reproductions = security.reproductions.clone();
         }
+        #[cfg(feature = "consult")]
+        {
+            self.consult_grants = crate::tools::consult::grants_from_policy(policy);
+        }
         self
     }
 
     /// These dependencies after the active policy became `policy`: scanner grants are recomputed, so a
     /// scanner a grant just allowed is usable by `scan` (024 US4). Nothing else depends on the policy.
-    #[cfg_attr(not(feature = "scanners"), allow(unused_variables, unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "scanners", feature = "consult")),
+        allow(unused_variables, unused_mut)
+    )]
     pub fn with_policy(mut self, policy: &bee_core::Policy) -> ToolDeps {
         #[cfg(feature = "scanners")]
         {
             self.scanner_grants = crate::scanners::grants_from_policy(Some(policy), &self.security);
+        }
+        #[cfg(feature = "consult")]
+        {
+            self.consult_grants = crate::tools::consult::grants_from_policy(Some(policy));
         }
         self
     }
@@ -823,6 +852,12 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         },
         "give_up" => Box::new(ctf::GiveUp),
         "finish" => Box::new(finish::Finish),
+        "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
+        #[cfg(feature = "consult")]
+        "consult" => Box::new(consult::ConsultTool::new(
+            deps.consult_grants.clone(),
+            deps.operator.clone(),
+        )),
         "feedback" => Box::new(feedback::Feedback),
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),

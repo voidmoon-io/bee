@@ -65,10 +65,8 @@ impl DurableArgs {
                     .into(),
             );
         }
-        if cfg.policy.as_ref().is_some_and(|p| p.http.is_some())
-            || tools.iter().any(|t| t == "finish")
-        {
-            return Err("durable sessions do not yet support HTTP interception or finish".into());
+        if cfg.policy.as_ref().is_some_and(|p| p.http.is_some()) {
+            return Err("durable sessions do not yet support HTTP interception".into());
         }
         let compatibility = bee::session::driver::fingerprint(&serde_json::json!({
             "provider": cfg.provider, "tools": tools, "security": security,

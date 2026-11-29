@@ -144,6 +144,16 @@ pub(crate) fn sanitize(s: &str) -> String {
         .collect()
 }
 
+#[cfg(any(feature = "intercept", feature = "enforce", test))]
+fn resolver_for(workdir: &std::path::Path) -> Result<bee_userspace::SystemResolver, String> {
+    if workdir.as_os_str().is_empty() {
+        Ok(bee_userspace::SystemResolver::current())
+    } else {
+        bee_userspace::SystemResolver::with_root(workdir)
+            .map_err(|e| format!("policy compile: {e}"))
+    }
+}
+
 /// Build the sandbox the session's tools run in: a kernel scope compiled from `policy`, or a host
 /// sandbox. With `[policy.http]` active the proxy listener is bound first, the proxy port becomes the
 /// tool scope's only network rule, and (under enforcement) the proxy scope is attached; the caller
@@ -164,13 +174,19 @@ pub(super) fn build_sandbox(
             let supervisor = system.supervisor.clone();
             #[cfg(not(feature = "enforce"))]
             let supervisor = None;
-            kernel_sandbox(policy, scope_id, spec.strip_env.clone(), supervisor)
+            kernel_sandbox(
+                &spec.workdir,
+                policy,
+                scope_id,
+                spec.strip_env.clone(),
+                supervisor,
+            )
         }
         Enforcement::Host => {
             #[cfg(feature = "intercept")]
             let prepared = if policy.http.as_ref().is_some_and(|h| h.is_active()) {
                 let resolver = crate::intercept::session::WithHosts {
-                    system: bee_userspace::SystemResolver::current(),
+                    system: resolver_for(&spec.workdir)?,
                     hosts: &system.hosts,
                 };
                 match &system.worker_exe {
@@ -191,14 +207,15 @@ pub(super) fn build_sandbox(
 
 #[cfg(feature = "enforce")]
 pub(crate) fn kernel_sandbox(
+    workdir: &std::path::Path,
     policy: &Policy,
     scope_id: &str,
     strip_env: Vec<String>,
     supervisor: Option<crate::supervisor::Supervisor>,
 ) -> Result<(Sandbox, HttpPrepared), String> {
-    use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
+    use bee_userspace::{EnforcementPlan, ScopeMode};
 
-    let resolver = SystemResolver::current();
+    let resolver = resolver_for(workdir)?;
     // 019: bind the proxy listener and compile the proxy scope *before* the tool policy, whose only
     // network rule becomes the proxy port.
     #[cfg(feature = "intercept")]
@@ -251,10 +268,41 @@ pub(crate) fn kernel_sandbox(
 /// `Enforcement::Kernel` before this point.
 #[cfg(not(feature = "enforce"))]
 fn kernel_sandbox(
+    _workdir: &std::path::Path,
     _policy: &Policy,
     _scope_id: &str,
     _strip_env: Vec<String>,
     _supervisor: Option<std::convert::Infallible>,
 ) -> Result<(Sandbox, HttpPrepared), String> {
     Err("kernel enforcement is not compiled into this bee".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bee_core::Resolver;
+
+    #[test]
+    fn resolver_for_uses_workdir_when_set_and_falls_back_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = dir.path().canonicalize().unwrap();
+
+        let with_dir = resolver_for(dir.path()).unwrap();
+        assert_eq!(with_dir.project_root(), canon.to_str().unwrap());
+
+        let mut p = empty_policy();
+        p.filesystem.insert(":project_root".into(), Access::Write);
+        let compiled = p.compile(&with_dir).unwrap();
+        let expected_git = format!("{}/.git", canon.display()).into_bytes();
+        assert!(compiled.fs.iter().any(|rule| matches!(
+            rule,
+            bee_core::FsPrimitive::Prefix { path, .. } if path == &expected_git
+        )));
+
+        let fallback = resolver_for(std::path::Path::new("")).unwrap();
+        assert_eq!(
+            fallback.project_root(),
+            bee_userspace::SystemResolver::current().project_root()
+        );
+    }
 }

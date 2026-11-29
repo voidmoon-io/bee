@@ -19,9 +19,11 @@
 //! A session with no kernel scope still validates the derivation (FR-033) and then runs the child as
 //! a host process, saying in the report and the record that nothing enforced its limits (FR-032).
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,7 +33,7 @@ use crate::hooks::{LoopHook, StepEventKind};
 use crate::provider::{Model, Provenance};
 use crate::sandbox::Sandbox;
 use crate::scenario::{Scenario, ScoringMode};
-use crate::skills::SkillRegistry;
+use crate::skills::{AgentIsolation, SkillRegistry};
 use crate::tools::finish::FinishOutcome;
 use crate::tools::{DelegationRequest, ToolRegistry, ToolResult};
 use crate::transcript::{
@@ -151,6 +153,8 @@ pub struct Delegation {
     /// Credential variables the operator passes to every harness subagent from bee's own
     /// environment (`[acp] harness_env_passthrough`, 026). Never from an agent definition.
     pub harness_env: Vec<String>,
+    /// Named secondary models from operator `[providers.<alias>]`, selectable by `Agent::model`.
+    pub models: BTreeMap<String, Arc<dyn Model>>,
 }
 
 impl Delegation {
@@ -165,12 +169,19 @@ impl Delegation {
             budget: None,
             progress,
             harness_env: Vec::new(),
+            models: BTreeMap::new(),
         }
     }
 
     /// These settings passing `keys` to every harness subagent, valued from bee's environment.
     pub fn with_harness_env(mut self, keys: Vec<String>) -> Self {
         self.harness_env = keys;
+        self
+    }
+
+    /// These settings offering named `[providers.<alias>]` models to subagents that request one.
+    pub fn with_models(mut self, models: BTreeMap<String, Arc<dyn Model>>) -> Self {
+        self.models = models;
         self
     }
 
@@ -193,8 +204,8 @@ impl Delegation {
     }
 }
 
-/// What a loop lends the call lifecycle so it can fulfil a `task` call: the settings, and the model
-/// the child will use (the session's — per-agent models are out of scope).
+/// What a loop lends the call lifecycle so it can fulfil a `task` call: the settings, and the
+/// default model a child uses when its agent definition names no `[providers.<alias>]` profile.
 pub struct Delegator<'a> {
     pub config: &'a Delegation,
     pub model: &'a dyn Model,
@@ -338,6 +349,21 @@ async fn run_inner(
     if let crate::skills::AgentRuntime::Acp { .. } = &agent.runtime {
         return harness(d, req, parent, agent, parent_policy, depth).await;
     }
+    let child_model: &dyn Model = match &agent.model {
+        Some(alias) => match cfg.models.get(alias) {
+            Some(m) => m.as_ref(),
+            None => {
+                return refuse(RefusalReason::Unavailable {
+                    detail: format!(
+                        "agent '{}' requests model profile '{alias}', which is not configured in \
+                         [providers]",
+                        agent.name
+                    ),
+                })
+            }
+        },
+        None => d.model,
+    };
     // FR-012: every tool the agent names must be one the session holds — checked before anything
     // is built, by name.
     let child_may_delegate = depth < cfg.max_depth;
@@ -370,12 +396,25 @@ async fn run_inner(
             )
         }
     };
+    let worktree = match agent.isolation {
+        AgentIsolation::Inherit => None,
+        AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
+            Ok(wt) => Some(wt),
+            Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+        },
+    };
+    let child_policy = match &worktree {
+        Some(wt) => worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path),
+        None => derived.clone(),
+    };
 
     // The child's tools, built from the session's dependencies, recomputed for its policy. Never
     // the parent's proxy: a child that intercepts gets its own below, and until then (or without
     // one) its HTTP tools refuse rather than record as the parent (026 T058).
     #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
-    let mut deps = (**parent.registry.deps()).clone().with_policy(&derived);
+    let mut deps = (**parent.registry.deps())
+        .clone()
+        .with_policy(&child_policy);
     #[cfg(feature = "intercept")]
     let (proxies, parent_session) = (
         deps.child_proxies.clone(),
@@ -393,6 +432,9 @@ async fn run_inner(
             continue;
         }
         if registry.register(tool).is_err() || !registry.contains(tool) {
+            if let Some(wt) = worktree {
+                wt.remove();
+            }
             return refuse(RefusalReason::ToolNotHeld { tool: tool.clone() });
         }
         tools.push(tool.clone());
@@ -405,12 +447,18 @@ async fn run_inner(
     let (mut sandbox, scope_id, enforced, prepared) = match child_sandbox(
         parent.sandbox,
         &req.agent,
-        &derived,
+        &child_policy,
         proxies.as_deref(),
         false,
+        worktree.as_ref().map(|wt| wt.wt_path.as_path()),
     ) {
         Ok(v) => v,
-        Err(detail) => return failed(&req.agent, depth, String::new(), false, detail),
+        Err(detail) => {
+            if let Some(wt) = worktree {
+                wt.remove();
+            }
+            return failed(&req.agent, depth, String::new(), false, detail);
+        }
     };
     cfg.emit(&format!(
         "delegate '{}' → scope {} ({}, depth {depth})",
@@ -426,7 +474,7 @@ async fn run_inner(
     let child_http = match (prepared, proxies.as_deref()) {
         (None, _) => None,
         (Some(p), Some(proxies)) => {
-            static NEXT_PROXY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static NEXT_PROXY: AtomicU64 = AtomicU64::new(0);
             let session_id = format!(
                 "{parent_session}-sub-{}-{}",
                 crate::session::parts::sanitize(&req.agent),
@@ -456,6 +504,9 @@ async fn run_inner(
                 }
                 Err(detail) => {
                     let _ = sandbox.teardown();
+                    if let Some(wt) = worktree {
+                        wt.remove();
+                    }
                     return failed(
                         &req.agent,
                         depth,
@@ -508,12 +559,16 @@ async fn run_inner(
         }),
         budget: cfg.budget.clone(),
         delegation: child_may_delegate.then_some(child_cfg),
-        escalation: d
-            .escalation
-            .map(|parent| child_escalation(parent, &req.agent, parent_policy, &derived)),
+        escalation: d.escalation.map(|parent| {
+            if worktree.is_some() {
+                child_escalation_isolated(parent, &req.agent, &child_policy)
+            } else {
+                child_escalation(parent, &req.agent, parent_policy, &derived)
+            }
+        }),
         ..LoopOptions::default()
     };
-    let transcript = run_loop(d.model, &scenario, &mut registry, &mut sandbox, &opts).await;
+    let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
 
     // The worker stops before its proxy scope goes, as a session's does.
     #[cfg(feature = "intercept")]
@@ -521,6 +576,11 @@ async fn run_inner(
         h.shutdown().await;
     }
     let teardown = sandbox.teardown();
+    let kept_worktree = match (&teardown, worktree) {
+        (Ok(()), Some(wt)) => wt.finish_after_teardown(),
+        (Err(_), Some(wt)) => Some(wt.wt_path.display().to_string()),
+        (_, None) => None,
+    };
     let turns_used = transcript.turns.len() as u32;
     let tokens_used = transcript
         .usage
@@ -551,6 +611,7 @@ async fn run_inner(
     }
     content.push('\n');
     content.push_str(&body);
+    append_worktree_note(&mut content, kept_worktree.as_deref());
     let is_error = !matches!(outcome, DelegationOutcome::Completed);
     // FR-026: the same per-result cap as every other tool result, with the cut visible.
     let (content, truncated, original_len) =
@@ -578,6 +639,7 @@ async fn run_inner(
             turns_used: Some(turns_used),
             harness: None,
             audit: Vec::new(),
+            worktree: kept_worktree,
         },
     }
 }
@@ -609,6 +671,206 @@ fn child_escalation(
         hooks,
         operator: parent.operator.for_subagent(agent),
         default_ttl: parent.default_ttl,
+    }
+}
+
+/// Escalation state for a worktree-isolated child: carries its derived worktree policy without
+/// widening into the parent's working tree.
+fn child_escalation_isolated(
+    parent: &LoopEscalation,
+    agent: &str,
+    child_policy: &bee_core::Policy,
+) -> LoopEscalation {
+    LoopEscalation {
+        base: child_policy.clone(),
+        ceiling: child_policy.clone(),
+        hooks: vec![Box::new(DenialEscalationHook { enabled: false })],
+        operator: parent.operator.for_subagent(agent),
+        default_ttl: parent.default_ttl,
+    }
+}
+
+struct PreparedWorktree {
+    parent_workdir: PathBuf,
+    wt_path: PathBuf,
+    strip_env: Vec<String>,
+}
+
+fn clean_git_command(strip_env: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    let inherited: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let name = k.into_string().ok()?;
+            let allowed = crate::sandbox::INHERITED_ENV_VARS.contains(&name.as_str())
+                || name.starts_with("LC_");
+            let stripped = crate::sandbox::DEFAULT_KEY_VARS.contains(&name.as_str())
+                || strip_env.iter().any(|s| s == &name);
+            (allowed && !stripped).then_some((name, v))
+        })
+        .collect();
+    cmd.env_clear();
+    for (k, v) in inherited {
+        cmd.env(k, v);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
+impl PreparedWorktree {
+    fn create(parent: &Sandbox) -> Result<Self, String> {
+        static NEXT_WORKTREE: AtomicU64 = AtomicU64::new(0);
+
+        let raw_parent = parent
+            .cwd()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| {
+                "could not determine parent working directory for worktree isolation".to_string()
+            })?;
+        let parent_workdir = raw_parent.canonicalize().unwrap_or(raw_parent);
+        let parent_str = parent_workdir.to_str().ok_or_else(|| {
+            format!(
+                "parent working directory '{}' is not valid UTF-8",
+                parent_workdir.display()
+            )
+        })?;
+        let seq = NEXT_WORKTREE.fetch_add(1, Ordering::Relaxed);
+        let raw_wt = std::env::temp_dir().join(format!("bee-wt-{}-{seq}", std::process::id()));
+        let raw_wt_str = raw_wt
+            .to_str()
+            .ok_or_else(|| format!("worktree path '{}' is not valid UTF-8", raw_wt.display()))?;
+        let strip_env = parent.strip_env();
+        let output = clean_git_command(&strip_env)
+            .args([
+                "-C", parent_str, "worktree", "add", "--detach", raw_wt_str, "HEAD",
+            ])
+            .output()
+            .map_err(|e| format!("could not run git worktree add: {e}"))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&raw_wt);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(format!(
+                "could not create isolated git worktree from '{}': {}",
+                parent_workdir.display(),
+                if detail.is_empty() {
+                    format!("git exited with {}", output.status)
+                } else {
+                    detail.to_string()
+                }
+            ));
+        }
+        let wt_path = raw_wt.canonicalize().unwrap_or(raw_wt);
+        Ok(PreparedWorktree {
+            parent_workdir,
+            wt_path,
+            strip_env,
+        })
+    }
+
+    fn remove(&self) {
+        if let (Some(parent_str), Some(wt_str)) =
+            (self.parent_workdir.to_str(), self.wt_path.to_str())
+        {
+            let _ = clean_git_command(&self.strip_env)
+                .args(["-C", parent_str, "worktree", "remove", "--force", wt_str])
+                .output();
+            if self.wt_path.exists() {
+                let _ = std::fs::remove_dir_all(&self.wt_path);
+                let _ = clean_git_command(&self.strip_env)
+                    .args(["-C", parent_str, "worktree", "prune"])
+                    .output();
+            }
+        }
+    }
+
+    fn finish_after_teardown(self) -> Option<String> {
+        let Some(wt_str) = self.wt_path.to_str() else {
+            return Some(self.wt_path.display().to_string());
+        };
+        let status = clean_git_command(&self.strip_env)
+            .args(["-C", wt_str, "status", "--porcelain"])
+            .output();
+        let is_clean = matches!(
+            &status,
+            Ok(out) if out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace)
+        );
+        if is_clean {
+            self.remove();
+            None
+        } else {
+            Some(self.wt_path.display().to_string())
+        }
+    }
+}
+
+fn common_git_dir_from_worktree(wt_path: &Path) -> Option<PathBuf> {
+    let dot_git = std::fs::read_to_string(wt_path.join(".git")).ok()?;
+    let gitdir_raw = dot_git.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir_path = Path::new(gitdir_raw);
+    let resolved_gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        wt_path.join(gitdir_path)
+    };
+    let canon_gitdir = resolved_gitdir.canonicalize().unwrap_or(resolved_gitdir);
+    if let Ok(rel) = std::fs::read_to_string(canon_gitdir.join("commondir")) {
+        let common = canon_gitdir.join(rel.trim());
+        return Some(common.canonicalize().unwrap_or(common));
+    }
+    canon_gitdir.parent()?.parent().map(Path::to_path_buf)
+}
+
+fn worktree_policy(
+    derived: &bee_core::Policy,
+    parent_workdir: &Path,
+    wt_path: &Path,
+) -> bee_core::Policy {
+    let mut policy = derived.clone();
+    if let Some(root) = parent_workdir.to_str() {
+        let root = if root.len() > 1 {
+            root.trim_end_matches('/')
+        } else {
+            root
+        };
+        let git_key = format!("{root}/.git");
+        let git_denied = policy.filesystem.get(":project_root/.git")
+            == Some(&bee_core::Access::Deny)
+            || policy.filesystem.get(&git_key) == Some(&bee_core::Access::Deny)
+            || policy.filesystem.get(root) == Some(&bee_core::Access::Deny);
+        if !git_denied {
+            policy.filesystem.insert(git_key, bee_core::Access::Read);
+            if let Some(common) = common_git_dir_from_worktree(wt_path) {
+                if let Some(common_str) = common.to_str() {
+                    let common_key = if common_str.len() > 1 {
+                        common_str.trim_end_matches('/')
+                    } else {
+                        common_str
+                    };
+                    if policy.filesystem.get(common_key) != Some(&bee_core::Access::Deny) {
+                        policy
+                            .filesystem
+                            .insert(common_key.to_string(), bee_core::Access::Read);
+                    }
+                }
+            }
+        }
+        policy
+            .filesystem
+            .insert(format!("{root}/.bee"), bee_core::Access::Deny);
+    }
+    policy
+}
+
+fn append_worktree_note(content: &mut String, kept_worktree: Option<&str>) {
+    if let Some(wt) = kept_worktree {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&format!(
+            "\n[bee: subagent left changes in isolated worktree {wt}]\n"
+        ));
     }
 }
 
@@ -678,6 +940,17 @@ async fn harness(
                     })
                 }
             };
+        let worktree = match agent.isolation {
+            AgentIsolation::Inherit => None,
+            AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
+                Ok(wt) => Some(wt),
+                Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+            },
+        };
+        let child_policy = match &worktree {
+            Some(wt) => worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path),
+            None => derived,
+        };
         let deps = parent.registry.deps();
         let parent_session = deps
             .interceptor
@@ -690,12 +963,17 @@ async fn harness(
                 let root = parent
                     .sandbox
                     .cwd()
-                    .map(std::path::PathBuf::from)
+                    .map(PathBuf::from)
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
                 match crate::intercept::session::ChildProxies::for_harness(root) {
                     Ok(p) => Arc::new(p),
-                    Err(detail) => return failed(&req.agent, depth, String::new(), false, detail),
+                    Err(detail) => {
+                        if let Some(wt) = worktree {
+                            wt.remove();
+                        }
+                        return failed(&req.agent, depth, String::new(), false, detail);
+                    }
                 }
             }
         };
@@ -709,11 +987,22 @@ async fn harness(
             }
         }
 
-        let (mut sandbox, scope_id, _, prepared) =
-            match child_sandbox(parent.sandbox, &req.agent, &derived, Some(&proxies), true) {
-                Ok(v) => v,
-                Err(detail) => return failed(&req.agent, depth, String::new(), false, detail),
-            };
+        let (mut sandbox, scope_id, _, prepared) = match child_sandbox(
+            parent.sandbox,
+            &req.agent,
+            &child_policy,
+            Some(&proxies),
+            true,
+            worktree.as_ref().map(|wt| wt.wt_path.as_path()),
+        ) {
+            Ok(v) => v,
+            Err(detail) => {
+                if let Some(wt) = worktree {
+                    wt.remove();
+                }
+                return failed(&req.agent, depth, String::new(), false, detail);
+            }
+        };
         cfg.emit(&format!(
             "delegate '{}' → scope {scope_id} (harness {}, enforced, depth {depth})",
             req.agent,
@@ -721,6 +1010,9 @@ async fn harness(
         ));
         let Some(prepared) = prepared else {
             let _ = sandbox.teardown();
+            if let Some(wt) = worktree {
+                wt.remove();
+            }
             return failed(
                 &req.agent,
                 depth,
@@ -729,7 +1021,7 @@ async fn harness(
                 "no proxy was prepared".into(),
             );
         };
-        static NEXT_PROXY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NEXT_PROXY: AtomicU64 = AtomicU64::new(0);
         let session_id = format!(
             "{}-sub-{}-{}",
             if parent_session.is_empty() {
@@ -753,6 +1045,9 @@ async fn harness(
             Ok(h) => h,
             Err(detail) => {
                 let _ = sandbox.teardown();
+                if let Some(wt) = worktree {
+                    wt.remove();
+                }
                 return failed(
                     &req.agent,
                     depth,
@@ -790,6 +1085,11 @@ async fn harness(
         audit.extend(sandbox.drain_sidecar_audit());
         let teardown = sandbox.teardown();
         drop(http);
+        let kept_worktree = match (&teardown, worktree) {
+            (Ok(()), Some(wt)) => wt.finish_after_teardown(),
+            (Err(_), Some(wt)) => Some(wt.wt_path.display().to_string()),
+            (_, None) => None,
+        };
 
         use crate::acp::harness::HarnessEnd;
         let stderr_hint = run
@@ -859,10 +1159,11 @@ async fn harness(
             t if t.is_empty() => "(the harness said nothing in its final turn)".to_string(),
             t => t,
         };
-        let content = format!(
+        let mut content = format!(
             "subagent '{}' — {header}\n\n{body}\n\n{HARNESS_NOTE}\n",
             req.agent
         );
+        append_worktree_note(&mut content, kept_worktree.as_deref());
         let is_error = !matches!(outcome, DelegationOutcome::Completed);
         let (content, truncated, original_len) =
             crate::transcript::truncate(content, crate::transcript::DEFAULT_OUTPUT_CAP);
@@ -887,6 +1188,7 @@ async fn harness(
                 turns_used: None,
                 harness: Some(Box::new(run.record)),
                 audit,
+                worktree: kept_worktree,
             },
         }
     }
@@ -914,7 +1216,11 @@ fn child_sandbox(
     policy: &bee_core::Policy,
     proxies: ChildProxyRef<'_>,
     harness: bool,
+    workdir_override: Option<&Path>,
 ) -> Result<(Sandbox, String, bool, ChildPrepared), String> {
+    let child_cwd: Option<PathBuf> = workdir_override
+        .map(Path::to_path_buf)
+        .or_else(|| parent.cwd().map(Into::into));
     let intercepts = harness || policy.http.as_ref().is_some_and(|h| h.is_active());
     #[cfg(feature = "intercept")]
     let prepared = match (intercepts, proxies) {
@@ -948,11 +1254,15 @@ fn child_sandbox(
     #[cfg(feature = "enforce")]
     if let Some(parent_scope) = parent.scope_handle() {
         use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
-        use std::sync::atomic::AtomicU64;
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let resolver = match &child_cwd {
+            Some(dir) if !dir.as_os_str().is_empty() => SystemResolver::with_root(dir)
+                .map_err(|e| format!("subagent policy compile: {e}"))?,
+            _ => SystemResolver::current(),
+        };
         #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
         let mut compiled = policy
-            .compile(&SystemResolver::current())
+            .compile(&resolver)
             .map_err(|e| format!("subagent policy compile: {e}"))?;
         #[cfg(feature = "intercept")]
         if let Some(p) = &prepared {
@@ -996,11 +1306,11 @@ fn child_sandbox(
                 e.to_string()
             })?;
         }
-        sandbox.set_cwd(parent.cwd().map(Into::into));
+        sandbox.set_cwd(child_cwd);
         return Ok((sandbox, id, true, prepared));
     }
     let mut sandbox = Sandbox::host(parent.strip_env());
-    sandbox.set_cwd(parent.cwd().map(Into::into));
+    sandbox.set_cwd(child_cwd);
     Ok((sandbox, String::new(), false, prepared))
 }
 
@@ -1113,6 +1423,7 @@ fn refused(agent: &str, depth: u32, reason: RefusalReason) -> Delegated {
             turns_used: Some(0),
             harness: None,
             audit: Vec::new(),
+            worktree: None,
         },
     }
 }
@@ -1131,6 +1442,7 @@ fn failed(agent: &str, depth: u32, scope_id: String, enforced: bool, detail: Str
             turns_used: Some(0),
             harness: None,
             audit: Vec::new(),
+            worktree: None,
         },
     }
 }
@@ -1321,5 +1633,368 @@ mod tests {
         let out = ask(&child, &mut active, write("/data/out")).await;
         assert!(matches!(out, EscalateOutcome::Refused(_)), "{out:?}");
         assert!(!spy.0.load(Ordering::SeqCst));
+    }
+
+    fn write_agent_def(skills_root: &Path, name: &str, front: &str) {
+        let dir = skills_root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\nkind: agent\ndescription: test {name}\n{front}---\n\
+                 Follow instructions.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(dir.join("tracked.txt"), "original\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-m", "initial"]);
+    }
+
+    #[tokio::test]
+    async fn per_agent_model_profile_selects_configured_model_and_shares_budget() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "scout",
+            "tools: []\nturn-limit: 3\nmodel: fast\n",
+        );
+        let agents = Arc::new(SkillRegistry::discover(&[temp.path().to_path_buf()]));
+        let budget = Budget::new(5, Instant::now() + std::time::Duration::from_secs(30));
+
+        let fast_model: Arc<dyn Model> = Arc::new(
+            MockModel::scripted(vec![Turn::calls(vec![ToolCall {
+                id: "f1".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "ran on fast profile"}),
+            }])])
+            .with_id("fast-profile-model"),
+        );
+        let parent_model = MockModel::from_fn(|_| panic!("parent model should not run child"));
+
+        let cfg = Delegation::new(agents, None)
+            .with_budget(budget.clone())
+            .with_models(BTreeMap::from([("fast".to_string(), fast_model)]));
+        let delegator = Delegator::new(&cfg, &parent_model);
+        let registry = ToolRegistry::new();
+        let sb = Sandbox::host(Vec::new());
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+
+        let done = run(
+            &delegator,
+            &DelegationRequest {
+                agent: "scout".into(),
+                prompt: "check".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: budget.deadline,
+                call_id: "t1",
+            },
+        )
+        .await;
+
+        assert!(!done.result.is_error, "{}", done.result.content);
+        assert!(done.result.content.contains("ran on fast profile"));
+        assert_eq!(done.record.outcome, DelegationOutcome::Completed);
+        assert_eq!(
+            done.record.transcript.as_ref().unwrap().model_id,
+            "fast-profile-model"
+        );
+        assert_eq!(
+            budget.turns_left(),
+            4,
+            "child drew one turn from shared budget"
+        );
+
+        // Missing profile refuses fail-closed without spending any turn from the shared budget.
+        let unconfigured_cfg =
+            Delegation::new(cfg.agents.clone(), None).with_budget(budget.clone());
+        let unconfigured = Delegator::new(&unconfigured_cfg, &parent_model);
+        let refused_done = run(
+            &unconfigured,
+            &DelegationRequest {
+                agent: "scout".into(),
+                prompt: "check".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: budget.deadline,
+                call_id: "t2",
+            },
+        )
+        .await;
+        assert!(refused_done.result.is_error);
+        assert_eq!(
+            refused_done.record.outcome,
+            DelegationOutcome::Refused {
+                reason: RefusalReason::Unavailable {
+                    detail: "agent 'scout' requests model profile 'fast', which is not configured \
+                             in [providers]"
+                        .into(),
+                },
+            }
+        );
+        assert_eq!(budget.turns_left(), 4);
+    }
+
+    #[test]
+    fn worktree_policy_grants_writes_only_to_worktree_and_protects_parent() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let mut sb = Sandbox::host(Vec::new());
+        sb.set_cwd(Some(repo.path().to_path_buf()));
+
+        let wt = PreparedWorktree::create(&sb).expect("creates git worktree");
+        let base = policy(&[(":project_root", Access::Write)]);
+        let derived = worktree_policy(&base, &wt.parent_workdir, &wt.wt_path);
+
+        let resolver = bee_userspace::SystemResolver::with_root(&wt.wt_path).unwrap();
+        let compiled = derived.compile(&resolver).expect("compiles");
+        bee_userspace::EnforcementPlan::prepare(&compiled, bee_userspace::ScopeMode::Enforce)
+            .expect("stays within kernel rule budget");
+
+        let default_deny = derived.denies_unmatched_writes();
+        let writable = |p: PathBuf| {
+            bee_userspace::filesystem_allows_write(
+                &compiled.fs,
+                default_deny,
+                p.as_os_str().as_bytes(),
+            )
+            .unwrap()
+        };
+
+        assert!(writable(wt.wt_path.join("tracked.txt")));
+        assert!(!writable(wt.wt_path.join(".git/HEAD")));
+        assert!(!writable(wt.wt_path.join(".bee/config.toml")));
+        assert!(!writable(wt.parent_workdir.join("tracked.txt")));
+        assert!(!writable(wt.parent_workdir.join(".git/objects/pack")));
+        assert!(!writable(
+            wt.parent_workdir.join(".bee/findings/ledger.jsonl")
+        ));
+        assert_eq!(
+            derived
+                .filesystem
+                .get(&format!("{}/.git", wt.parent_workdir.display())),
+            Some(&Access::Read)
+        );
+        assert_eq!(
+            derived
+                .filesystem
+                .get(&format!("{}/.bee", wt.parent_workdir.display())),
+            Some(&Access::Deny)
+        );
+
+        // If `.git` is already Deny in derived, `worktree_policy` preserves Deny.
+        let denied_git = policy(&[
+            (":project_root", Access::Write),
+            (":project_root/.git", Access::Deny),
+        ]);
+        let preserved = worktree_policy(&denied_git, &wt.parent_workdir, &wt.wt_path);
+        assert!(!preserved
+            .filesystem
+            .contains_key(&format!("{}/.git", wt.parent_workdir.display())));
+
+        wt.remove();
+        assert!(!wt.wt_path.exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_cleans_up_when_clean_and_preserves_when_dirty() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn};
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let skills_dir = root.path().join("skills");
+        write_agent_def(
+            &skills_dir,
+            "worker",
+            "tools: [bash]\nturn-limit: 4\nisolation: worktree\n",
+        );
+        let agents = Arc::new(SkillRegistry::discover(&[skills_dir]));
+        let mut registry = ToolRegistry::new();
+        registry.register("bash").unwrap();
+        let mut sb = Sandbox::host(Vec::new());
+        sb.set_cwd(Some(repo.clone()));
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+        let cfg = Delegation::new(agents, None);
+
+        // 1. Clean subagent: reads tracked.txt and runs git status, makes no edits -> removed.
+        let clean_model = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "b1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "git status --porcelain && cat tracked.txt"}),
+            }]),
+            Turn::calls(vec![ToolCall {
+                id: "f1".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "inspected cleanly"}),
+            }]),
+        ]);
+        let clean_del = Delegator::new(&cfg, &clean_model);
+        let clean_done = run(
+            &clean_del,
+            &DelegationRequest {
+                agent: "worker".into(),
+                prompt: "inspect".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                call_id: "clean-call",
+            },
+        )
+        .await;
+        assert!(!clean_done.result.is_error, "{}", clean_done.result.content);
+        assert_eq!(clean_done.record.worktree, None);
+        assert!(!clean_done
+            .result
+            .content
+            .contains("left changes in isolated worktree"));
+        let wt_list = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list"])
+            .output()
+            .unwrap();
+        let wt_list_str = String::from_utf8_lossy(&wt_list.stdout);
+        assert_eq!(
+            wt_list_str.lines().count(),
+            1,
+            "clean worktree removed: {wt_list_str}"
+        );
+
+        // 2. Dirty subagent: edits tracked.txt and writes added.txt -> preserved, parent untouched.
+        let dirty_model = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "b2".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "printf 'patched\\n' > tracked.txt && printf 'new\\n' > added.txt"}),
+            }]),
+            Turn::calls(vec![ToolCall {
+                id: "f2".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "wrote fix"}),
+            }]),
+        ]);
+        let dirty_del = Delegator::new(&cfg, &dirty_model);
+        let dirty_done = run(
+            &dirty_del,
+            &DelegationRequest {
+                agent: "worker".into(),
+                prompt: "patch".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                call_id: "dirty-call",
+            },
+        )
+        .await;
+        assert!(!dirty_done.result.is_error, "{}", dirty_done.result.content);
+        let wt_str = dirty_done
+            .record
+            .worktree
+            .clone()
+            .expect("dirty worktree recorded");
+        let wt_path = PathBuf::from(&wt_str);
+        assert!(wt_path.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("tracked.txt")).unwrap(),
+            "patched\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join("added.txt")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(!repo.join("added.txt").exists());
+        assert!(
+            dirty_done.result.content.contains(&format!(
+                "[bee: subagent left changes in isolated worktree {wt_str}]"
+            )),
+            "{}",
+            dirty_done.result.content
+        );
+
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", &wt_str])
+            .output();
+
+        // 3. Non-git directory refuses cleanly before running child.
+        let non_git = root.path().join("not-a-repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let mut non_git_sb = Sandbox::host(Vec::new());
+        non_git_sb.set_cwd(Some(non_git));
+        let never_model = MockModel::from_fn(|_| panic!("child must not run outside git repo"));
+        let non_git_del = Delegator::new(&cfg, &never_model);
+        let refused_done = run(
+            &non_git_del,
+            &DelegationRequest {
+                agent: "worker".into(),
+                prompt: "try".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &non_git_sb,
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                call_id: "non-git-call",
+            },
+        )
+        .await;
+        assert!(refused_done.result.is_error);
+        assert!(matches!(
+            refused_done.record.outcome,
+            DelegationOutcome::Refused {
+                reason: RefusalReason::Unavailable { .. }
+            }
+        ));
     }
 }

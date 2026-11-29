@@ -85,6 +85,40 @@ pub(super) struct Active {
     #[serde(default)]
     pub batch_executors: BTreeMap<OperationId, Executor>,
 }
+
+impl Active {
+    /// Whether this submission has already reminded the model to call `finish` after a
+    /// prose-only turn (persisted in `turns` with `#[serde(default)]` `notes`).
+    pub(super) fn finish_reminded(&self) -> bool {
+        self.turns.iter().any(|t| {
+            t.notes
+                .iter()
+                .any(|n| n.kind == crate::transcript::NoteKind::FinishRequired)
+        })
+    }
+
+    /// Terminal episode status from a top-level terminal tool call in the latest turn, mapping
+    /// accepted `finish` calls to [`EpisodeStatus::Finished`].
+    pub(super) fn terminal_status(&self) -> Option<EpisodeStatus> {
+        let turn = self.turns.last()?;
+        let call = turn
+            .calls
+            .iter()
+            .find(|c| c.result.terminal && c.parent_call_id.is_none())?;
+        Some(if call.call.name == "finish" {
+            match crate::tools::finish::parse(&call.call.arguments) {
+                Some((outcome, summary)) => EpisodeStatus::Finished {
+                    outcome,
+                    summary,
+                    turn: turn.index,
+                },
+                None => EpisodeStatus::EndedWithoutFinish,
+            }
+        } else {
+            EpisodeStatus::Completed
+        })
+    }
+}
 /// Version 4 persists every admitted batch executor; older journals have none.
 pub(super) const JOURNAL_VERSION: u32 = 4;
 

@@ -18,6 +18,8 @@ pub mod ctf;
 pub mod decision;
 pub mod exec;
 pub mod feedback;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod files;
 pub mod finish;
 #[cfg(feature = "source")]
@@ -99,6 +101,7 @@ pub const TASK_TOOLS: &[&str] = &["task"];
 /// are honest answers, and neither is "it ran and found nothing".
 pub const SEC_TOOLS: &[&str] = &[
     "ast_grep",
+    "symbols",
     "cvss",
     "record_finding",
     "list_findings",
@@ -142,6 +145,7 @@ pub fn is_known_tool(name: &str) -> bool {
     DEFAULT_TOOLS.contains(&name)
         || CTF_TOOLS.contains(&name)
         || name == "decision_evaluate"
+        || name == "web_fetch"
         || RUN_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
         || SKILL_TOOLS.contains(&name)
@@ -158,7 +162,8 @@ pub fn is_known_tool(name: &str) -> bool {
 pub fn sec_tool_family(name: &str) -> Option<&'static str> {
     match name {
         "decision_evaluate" => Some("decisions"),
-        "ast_grep" => Some("astgrep"),
+        "web_fetch" => Some("fetch"),
+        "ast_grep" | "symbols" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
         "record_finding" | "list_findings" | "receipt_get" => Some("findings"),
@@ -448,6 +453,10 @@ pub struct ToolDeps {
     /// [`interceptor`](Self::interceptor), and inherited by every child's dependencies.
     #[cfg(feature = "intercept")]
     pub child_proxies: Option<std::sync::Arc<crate::intercept::session::ChildProxies>>,
+    /// Policy-named `host:port` targets that `web_fetch` may reach even when they resolve to
+    /// non-public addresses (recomputed on policy widening via [`ToolDeps::with_policy`]).
+    #[cfg(feature = "fetch")]
+    pub fetch_allowed_non_public: Vec<crate::fetch::AllowedTarget>,
 }
 
 impl ToolDeps {
@@ -496,16 +505,30 @@ impl ToolDeps {
         {
             self.reproductions = security.reproductions.clone();
         }
+        #[cfg(feature = "fetch")]
+        {
+            self.fetch_allowed_non_public = policy
+                .map(crate::fetch::allowed_targets_from_policy)
+                .unwrap_or_default();
+        }
         self
     }
 
-    /// These dependencies after the active policy became `policy`: scanner grants are recomputed, so a
-    /// scanner a grant just allowed is usable by `scan` (024 US4). Nothing else depends on the policy.
-    #[cfg_attr(not(feature = "scanners"), allow(unused_variables, unused_mut))]
+    /// These dependencies after the active policy became `policy`: scanner grants and `web_fetch`
+    /// non-public allow exceptions are recomputed, so a widened grant reaches built-in tools
+    /// (024 US4).
+    #[cfg_attr(
+        not(any(feature = "scanners", feature = "fetch")),
+        allow(unused_variables, unused_mut)
+    )]
     pub fn with_policy(mut self, policy: &bee_core::Policy) -> ToolDeps {
         #[cfg(feature = "scanners")]
         {
             self.scanner_grants = crate::scanners::grants_from_policy(Some(policy), &self.security);
+        }
+        #[cfg(feature = "fetch")]
+        {
+            self.fetch_allowed_non_public = crate::fetch::allowed_targets_from_policy(policy);
         }
         self
     }
@@ -810,6 +833,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
     let tool: Box<dyn Tool> = match name {
         #[cfg(feature = "decisions")]
         "decision_evaluate" => Box::new(decision::DecisionTool::from_env()),
+        #[cfg(feature = "fetch")]
+        "web_fetch" => Box::new(fetch::WebFetchTool::new(
+            deps.fetch_allowed_non_public.clone(),
+        )),
         "bash" => Box::new(bash::Bash),
         "read_file" => Box::new(files::ReadFile),
         "write_file" => Box::new(files::WriteFile),
@@ -841,6 +868,8 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         // must announce its absence, never answer as though it ran (Constitution I).
         #[cfg(feature = "astgrep")]
         "ast_grep" => Box::new(astgrep::AstGrepTool),
+        #[cfg(feature = "astgrep")]
+        "symbols" => Box::new(astgrep::SymbolsTool),
         #[cfg(feature = "gitlog")]
         "git_log" => Box::new(gitlog::GitLogTool),
         // The scoring tool writes `Scored` events, so it needs the same ledger the recorder uses —

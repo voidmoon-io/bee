@@ -107,6 +107,11 @@ enum Cmd {
     /// seam as `search-worker`: every open is mediated by the LSM, never done by the harness.
     #[command(hide = true)]
     FileWorker,
+    /// Internal: serve one `web_fetch` request (JSON on stdin) inside the scope so the kernel
+    /// network policy mediates every socket opened by the fetch.
+    #[cfg(feature = "fetch")]
+    #[command(hide = true)]
+    FetchWorker,
     /// Internal: run a structural (tree-sitter) search and print `path:line:text`. Same seam as
     /// `search-worker` and for the same reason — the `ast_grep` tool execs this through the sandbox
     /// so the parse runs *inside the scope*, with every file it opens mediated by the LSM.
@@ -185,6 +190,12 @@ fn main() -> ExitCode {
         ),
         Cmd::SearchWorker(args) => cmd_search_worker(&args),
         Cmd::FileWorker => ExitCode::from(bee::fileops::run(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )),
+        #[cfg(feature = "fetch")]
+        Cmd::FetchWorker => ExitCode::from(bee::fetch::run_worker(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),

@@ -951,6 +951,7 @@ mod tests {
             system: "sys".into(),
             messages: vec![crate::provider::Message::User {
                 text: "prior".into(),
+                attachments: Vec::new(),
             }],
         };
         let mut ledger = SessionLedger::new();

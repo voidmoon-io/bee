@@ -201,7 +201,7 @@ struct ChildEnv {
     /// The directory every child starts in (026: an ACP session's `cwd`). `None`: bee's own.
     cwd: Option<std::sync::Arc<std::path::Path>>,
     call: Option<CallContext>,
-    provider: Option<EnvProvider>,
+    provider: Option<std::sync::Arc<EnvProvider>>,
     hooks: Option<std::sync::Arc<dyn CallHooks>>,
     http_scope: Option<std::sync::Arc<dyn HttpScopeHook>>,
     /// Which tool-scope processes are MCP servers, and what they did (024 FR-027). Not part of the
@@ -361,6 +361,15 @@ pub struct SidecarUnsupported {
     pub reason: &'static str,
 }
 
+/// Metadata for a dedicated flat sibling cgroup scope hosting one stdio MCP server.
+#[cfg(feature = "enforce")]
+#[derive(Clone)]
+struct McpScopeRef {
+    server: String,
+    scope_id: String,
+    cgroup_id: u64,
+}
+
 /// A tool child confined to a live bee scope. The scope's [`Supervisor`](crate::supervisor::Supervisor)
 /// owns the engine and the audit ring; the sandbox holds a handle, so one session's tool scope, a
 /// concurrent batch's episodes and (018) subagents are all this same variant.
@@ -370,6 +379,8 @@ pub struct EnforcedSandbox {
     env: ChildEnv,
     /// The optional second scope (019 P4), drained separately by [`Sandbox::drain_sidecar_audit`].
     sidecar: Option<SidecarScope>,
+    /// Dedicated flat sibling scopes created for stdio MCP servers (`{id}-mcp-{name}-{seq}`).
+    mcp_scopes: std::sync::Mutex<Vec<McpScopeRef>>,
     /// The session proxy's loopback port, when `[policy.http]` is active (019). Every recompile of
     /// the tool scope — a grant's reload included — re-applies it as the scope's only network rule;
     /// without it the plan refuses to install (`ProxyLoopbackMissing`).
@@ -425,15 +436,54 @@ impl Sandbox {
 
 #[cfg(feature = "enforce")]
 impl EnforcedSandbox {
-    /// `scope`'s events since its last drain, counted into this sandbox's audit health and bounded
-    /// by its retention limit.
-    fn drain_handle(&self, scope: &crate::supervisor::ScopeHandle) -> Vec<AuditEvent> {
-        let mut drained = scope.drain();
+    /// Drain `cgroup_id` on this scope's supervisor, counting into this sandbox's audit health and
+    /// bounding by its retention limit.
+    fn drain_cgroup(&self, cgroup_id: u64) -> Vec<AuditEvent> {
+        let mut drained = self.scope.supervisor().drain_cgroup(cgroup_id);
         let mut state = self.env.audit_state.lock().expect("audit state");
         state.health.drain_limited |= drained.limited;
         state.health.queue_dropped = state.health.queue_dropped.saturating_add(drained.dropped);
         state.retain(&mut drained.events);
         drained.events
+    }
+
+    /// `scope`'s events since its last drain, counted into this sandbox's audit health and bounded
+    /// by its retention limit.
+    fn drain_handle(&self, scope: &crate::supervisor::ScopeHandle) -> Vec<AuditEvent> {
+        self.drain_cgroup(scope.cgroup_id)
+    }
+
+    /// Drain pending events from each registered MCP child scope, either returning those belonging
+    /// to `call_server` or filing idle events into `self.env.mcp.audit`.
+    fn drain_mcp_scopes(&mut self, call_server: Option<&str>) -> Vec<AuditEvent> {
+        let mcp_list = self
+            .mcp_scopes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if mcp_list.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        for m in &mcp_list {
+            let events = self.drain_cgroup(m.cgroup_id);
+            if Some(m.server.as_str()) == call_server {
+                matched.extend(events);
+            } else if !events.is_empty() {
+                self.env
+                    .mcp
+                    .audit
+                    .entry(m.server.clone())
+                    .or_default()
+                    .extend(events);
+            }
+        }
+        let sup = self.scope.supervisor();
+        self.mcp_scopes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|m| sup.is_live(&m.scope_id));
+        matched
     }
 
     /// Why this sandbox's rules are unknown — its own scope's, or its proxy scope's — if a reload
@@ -457,9 +507,9 @@ impl EnforcedSandbox {
             .ok_or_else(|| "no proxy scope to reload".to_string())
     }
 
-    /// Compile `policy` and hand the fresh plan to `Engine::reload_scope`. On a refused reload the
-    /// prior enforced maps are left in place; on one that could not be rolled back the sandbox is
-    /// poisoned and refuses every further tool child.
+    /// Compile `policy` and hand the fresh plan to `Engine::reload_scope` (and any live per-server
+    /// MCP child scopes). On a refused reload the prior enforced maps are left in place; on one
+    /// that could not be rolled back the sandbox is poisoned and refuses every further tool child.
     fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
         use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
         let resolver = SystemResolver::current();
@@ -478,15 +528,58 @@ impl EnforcedSandbox {
         if let Some(why) = self.poisoned() {
             return Err(format!("reload scope: already in an unknown state: {why}"));
         }
+        let prev_plan = self.scope.plan();
         match self.scope.reload(&plan) {
-            Ok(()) => Ok(()),
-            Err(e @ bee_userspace::ReloadError::Refused(_)) => Err(format!("reload scope: {e}")),
+            Ok(()) => {}
+            Err(e @ bee_userspace::ReloadError::Refused(_)) => {
+                return Err(format!("reload scope: {e}"));
+            }
             Err(e @ bee_userspace::ReloadError::Inconsistent(_)) => {
                 let msg = e.to_string();
                 self.poisoned = Some(msg.clone());
-                Err(format!("reload scope: {msg}"))
+                return Err(format!("reload scope: {msg}"));
             }
         }
+
+        let mcp_list = self
+            .mcp_scopes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let sup = self.scope.supervisor();
+        let mut reloaded_mcp: Vec<(String, u64)> = Vec::new();
+        for m in &mcp_list {
+            if !sup.is_live(&m.scope_id) {
+                continue;
+            }
+            match sup.reload_by_id(&m.scope_id, m.cgroup_id, &plan) {
+                Ok(()) => reloaded_mcp.push((m.scope_id.clone(), m.cgroup_id)),
+                Err(e @ bee_userspace::ReloadError::Refused(_)) => {
+                    if let Some(prev) = &prev_plan {
+                        if let Err(rb) = self.scope.reload(prev) {
+                            self.poisoned = Some(format!("rollback scope: {rb}"));
+                        }
+                        for (id, cgid) in &reloaded_mcp {
+                            if let Err(rb) = sup.reload_by_id(id, *cgid, prev) {
+                                self.poisoned = Some(format!("rollback mcp scope {id}: {rb}"));
+                            }
+                        }
+                    } else {
+                        self.poisoned = Some(format!(
+                            "mcp scope '{}' refused reload with no rollback plan: {e}",
+                            m.server
+                        ));
+                    }
+                    return Err(format!("reload mcp scope '{}': {e}", m.server));
+                }
+                Err(e @ bee_userspace::ReloadError::Inconsistent(_)) => {
+                    let msg = format!("mcp scope '{}': {e}", m.server);
+                    self.poisoned = Some(msg.clone());
+                    return Err(format!("reload scope: {msg}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -549,10 +642,28 @@ impl Sandbox {
     #[cfg(feature = "durable-sessions")]
     pub(crate) fn durable_compatible(&self) -> bool {
         let env = self.child_env();
+        let no_mcp_scopes = {
+            #[cfg(feature = "enforce")]
+            {
+                match self {
+                    Sandbox::Enforced(e) => e
+                        .mcp_scopes
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .is_empty(),
+                    _ => true,
+                }
+            }
+            #[cfg(not(feature = "enforce"))]
+            {
+                true
+            }
+        };
         env.hooks.is_none()
             && env.provider.is_none()
             && env.http_scope.is_none()
             && env.mcp.servers.is_empty()
+            && no_mcp_scopes
     }
 
     /// The tool call currently executing, if any.
@@ -638,7 +749,7 @@ impl Sandbox {
     /// Install the per-call environment overlay (harness only — e.g. the interception proxy's
     /// `HTTP_PROXY` credential). Applied to every child spawned while a call context is set.
     pub fn set_env_provider(&mut self, provider: EnvProvider) {
-        self.child_env_mut().provider = Some(provider);
+        self.child_env_mut().provider = Some(std::sync::Arc::new(provider));
     }
 
     /// A sandbox confined to `scope` (`--features enforce`). The scope's supervisor keeps the
@@ -649,10 +760,75 @@ impl Sandbox {
             scope,
             env: ChildEnv::new(strip_env),
             sidecar: None,
+            mcp_scopes: std::sync::Mutex::new(Vec::new()),
             proxy_port: None,
             ca_bundle: None,
             poisoned: None,
         }))
+    }
+
+    /// Create a dedicated flat sibling kernel scope for a long-lived stdio MCP server (`enforce`
+    /// only). Returns `Ok(None)` on `Host` or `Batch` sandboxes so callers fall back to spawning in
+    /// `self` with `tgid` attribution.
+    ///
+    /// Giving each stdio MCP server its own sibling cgroup (`{parent}-mcp-{name}-{seq}`):
+    /// 1. keeps the session's `tool_scope` at `populated 0` between tool calls so `Sandbox::reload`
+    ///    (reactive escalation and lease narrowing) works while stdio MCP servers are running;
+    /// 2. attributes every grandchild process spawned by the MCP server to `mcp:{server_name}` and
+    ///    reaps the entire cgroup tree (`cgroup.kill`) on teardown.
+    #[cfg_attr(not(feature = "enforce"), allow(unused_variables))]
+    pub fn mcp_child_sandbox(&self, server_name: &str) -> Result<Option<Sandbox>, String> {
+        self.check_cleanup()?;
+        #[cfg(feature = "enforce")]
+        if let Sandbox::Enforced(e) = self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_MCP_SCOPE: AtomicU64 = AtomicU64::new(0);
+            let plan = e.scope.plan().ok_or_else(|| {
+                "enforced scope has no active plan (already torn down)".to_string()
+            })?;
+            let safe_name: String = server_name
+                .chars()
+                .take(48)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let seq = NEXT_MCP_SCOPE.fetch_add(1, Ordering::Relaxed);
+            let scope_id = format!("{}-mcp-{safe_name}-{seq}", e.scope.id);
+            let label = format!("mcp:{server_name}");
+            let child_scope =
+                e.scope
+                    .supervisor()
+                    .create_scope(&scope_id, &label, Some(&e.scope), &plan)?;
+            let cgroup_id = child_scope.cgroup_id;
+            e.mcp_scopes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(McpScopeRef {
+                    server: server_name.to_string(),
+                    scope_id,
+                    cgroup_id,
+                });
+            let mut env = ChildEnv::new(e.env.strip_env.to_vec());
+            env.cleanup_error = e.env.cleanup_error.clone();
+            env.cwd = e.env.cwd.clone();
+            env.provider = e.env.provider.clone();
+            let child = Sandbox::Enforced(Box::new(EnforcedSandbox {
+                scope: child_scope,
+                env,
+                sidecar: None,
+                mcp_scopes: std::sync::Mutex::new(Vec::new()),
+                proxy_port: e.proxy_port,
+                ca_bundle: e.ca_bundle.clone(),
+                poisoned: None,
+            }));
+            return Ok(Some(child));
+        }
+        Ok(None)
     }
 
     /// The supervisor that owns this sandbox's scope, when it has one — what a scope beside it
@@ -1065,7 +1241,13 @@ impl Sandbox {
     /// they are recorded under that server (see [`Sandbox::set_mcp_servers`], 024 FR-027).
     pub fn drain_audit(&mut self, call_server: Option<&str>) -> Vec<AuditEvent> {
         let events = self.drain_scope_audit();
-        self.child_env_mut().mcp.route(events, call_server)
+        #[cfg_attr(not(feature = "enforce"), allow(unused_mut))]
+        let mut out = self.child_env_mut().mcp.route(events, call_server);
+        #[cfg(feature = "enforce")]
+        if let Sandbox::Enforced(e) = self {
+            out.extend(e.drain_mcp_scopes(call_server));
+        }
+        out
     }
 
     /// The MCP servers running in the tool scope, as `(name, tgid)`. From now on, drained events of
@@ -1087,8 +1269,13 @@ impl Sandbox {
         v
     }
 
-    /// The kernel events each MCP server's own process produced since the last take, by server.
+    /// The kernel events each MCP server's own scope (or process, in host mode) produced since the
+    /// last take, by server.
     pub fn take_mcp_audit(&mut self) -> std::collections::BTreeMap<String, Vec<AuditEvent>> {
+        #[cfg(feature = "enforce")]
+        if let Sandbox::Enforced(e) = self {
+            let _ = e.drain_mcp_scopes(None);
+        }
         std::mem::take(&mut self.child_env_mut().mcp.audit)
     }
 

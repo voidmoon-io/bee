@@ -333,3 +333,112 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         "the builder registers what the bridge reports"
     );
 }
+
+/// Offline POSIX `/bin/sh` stdio MCP server advertising `resources`: verifies resource listing,
+/// resource reading, `Provenance::Remote` untrusted framing, and `server_tgids` without Node.
+#[tokio::test]
+async fn stdio_server_with_resources_lists_and_reads_resources() {
+    let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":'*)
+      rest=${line#*'"id":'}
+      rest=${rest#' '}
+      id=${rest%%[,}]*}
+      ;;
+    *) continue ;;
+  esac
+  case "$line" in
+    *'"method":"initialize"'*|*'"method": "initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"sh-mcp","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*|*'"method": "tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_ok","description":"ok","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id"
+      ;;
+    *'"method":"resources/list"'*|*'"method": "resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"memo://hello","name":"Hello Memo","description":"Greeting","mimeType":"text/plain"}]}}\n' "$id"
+      ;;
+    *'"method":"resources/read"'*|*'"method": "resources/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"memo://hello","mimeType":"text/plain","text":"resource payload from stdio"}]}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let cfg = McpServerConfig {
+        name: "docs".into(),
+        transport: McpTransport::Stdio,
+        command: Some("sh".into()),
+        args: vec!["-c".into(), script.into()],
+        env: Default::default(),
+        url: None,
+        token_env: None,
+        allowed_tools: None,
+        denied_tools: None,
+    };
+    let mut sandbox = Sandbox::host(vec![]);
+    let bridge = McpBridge::connect(policy(cfg), &sandbox).await;
+    let tgids = bridge.server_tgids();
+    assert_eq!(tgids.len(), 1);
+    assert_eq!(tgids[0].0, "docs");
+    sandbox.set_mcp_servers(tgids.clone());
+    assert_eq!(sandbox.mcp_servers(), tgids);
+
+    let mut reg = ToolRegistry::new();
+    bridge.register_into(&mut reg);
+    let names: Vec<String> = reg.schemas().into_iter().map(|s| s.name).collect();
+    assert!(
+        names.contains(&"mcp__docs__echo_ok".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"mcp__docs__list_resources".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"mcp__docs__read_resource".to_string()),
+        "{names:?}"
+    );
+
+    let list_res = reg
+        .execute(
+            &bee::ToolCall {
+                id: "r1".into(),
+                name: "mcp__docs__list_resources".into(),
+                arguments: serde_json::json!({}),
+            },
+            &sandbox,
+        )
+        .await;
+    assert!(!list_res.is_error, "{}", list_res.content);
+    assert!(list_res.content.contains("memo://hello"));
+    assert_eq!(
+        list_res.provenance,
+        bee::tools::Provenance::Remote {
+            source: "mcp:docs".into()
+        }
+    );
+
+    let read_res = reg
+        .execute(
+            &bee::ToolCall {
+                id: "r2".into(),
+                name: "mcp__docs__read_resource".into(),
+                arguments: serde_json::json!({ "uri": "memo://hello" }),
+            },
+            &sandbox,
+        )
+        .await;
+    assert!(!read_res.is_error, "{}", read_res.content);
+    assert_eq!(read_res.content, "resource payload from stdio");
+    assert_eq!(
+        read_res.provenance,
+        bee::tools::Provenance::Remote {
+            source: "mcp:docs".into()
+        }
+    );
+
+    bridge.teardown();
+}

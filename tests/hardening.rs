@@ -621,6 +621,73 @@ mod kernel {
         sandbox.teardown().unwrap();
     }
 
+    /// Read-only calls run together in per-call cgroups, and a kernel denial is filed under the
+    /// call that caused it rather than a sibling. Run in place, beside the `bee` it was built
+    /// with: the file worker is that binary.
+    #[tokio::test]
+    #[ignore = "requires root and a BPF-LSM kernel; run serially in the VM"]
+    async fn parallel_calls_keep_their_own_kernel_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open.txt");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&open, "open-data").unwrap();
+        std::fs::write(&secret, "secret-data").unwrap();
+        let mut base = policy();
+        base.filesystem
+            .insert(dir.path().to_str().unwrap().into(), Access::Read);
+        base.filesystem
+            .insert(secret.to_str().unwrap().into(), Access::Deny);
+        let mut sandbox = sandbox(&base);
+        let mut registry = registry_for(&["read_file".into()], None);
+        let read = |id: &str, path: &std::path::Path| ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({ "path": path }),
+        };
+        let calls = [
+            read("a", &open),
+            read("b", &secret),
+            read("c", &open),
+            read("d", &open),
+        ];
+        assert!(calls
+            .iter()
+            .all(|c| bee::call::can_parallelize(&registry, c)));
+        let outcomes = bee::call::run_parallel_batch(
+            bee::call::BatchInput {
+                calls: &calls,
+                turn: 0,
+                origin: bee::sandbox::CallOrigin::Tool,
+                timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(20)),
+            },
+            &mut sandbox,
+            &mut registry,
+            None,
+        )
+        .await;
+        assert_eq!(outcomes.len(), 4);
+        for (i, outcome) in outcomes.iter().enumerate() {
+            let content = &outcome.result.content;
+            if i == 1 {
+                assert!(!content.contains("secret-data"), "{content}");
+                assert!(outcome.tool_denials() >= 1, "{:?}", outcome.audit);
+                assert!(
+                    outcome
+                        .audit
+                        .iter()
+                        .any(|e| format!("{e:?}").contains("secret.txt")),
+                    "{:?}",
+                    outcome.audit
+                );
+            } else {
+                assert!(content.contains("open-data"), "call {i}: {content}");
+                assert_eq!(outcome.tool_denials(), 0, "call {i}: {:?}", outcome.audit);
+            }
+        }
+        assert!(sandbox.check_cleanup().is_ok());
+        sandbox.teardown().unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires root and a BPF-LSM kernel; run serially in the VM"]
     async fn finite_policy_lease_narrows_in_kernel() {

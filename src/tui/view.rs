@@ -85,6 +85,9 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     if app.help_open {
         render_help(frame, area);
     }
+    if let Some(modal) = &app.question {
+        super::question::render(frame, area, modal);
+    }
     if let Some(modal) = &app.consent {
         render_consent(frame, area, modal);
     }

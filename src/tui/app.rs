@@ -145,6 +145,10 @@ pub struct App {
     /// The operator's answer to [`App::consent`], for the event loop to send (drained via
     /// [`App::take_consent_answer`]) — data, so the reducer stays pure.
     pub consent_answer: Option<crate::operator::Decision>,
+    /// An `ask_user` clarifying question modal on screen. Separate from consent.
+    pub question: Option<super::question::QuestionModal>,
+    /// The operator's answer to [`App::question`], drained by the event loop.
+    pub question_answer: Option<crate::operator::QuestionOutcome>,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -198,12 +202,15 @@ impl App {
             pending_tool_calls: std::collections::VecDeque::new(),
             consent: None,
             consent_answer: None,
+            question: None,
+            question_answer: None,
         }
     }
 
     pub(crate) fn mascot_motion_allowed(&self) -> bool {
         self.visual.animations
             && self.consent.is_none()
+            && self.question.is_none()
             && self.layout_mode != LayoutMode::TooSmall
             && !self.help_open
             && !self.overlay_open()
@@ -265,6 +272,22 @@ impl App {
     /// Take the question off screen unanswered — the operator stopped waiting.
     pub fn close_consent(&mut self) {
         self.consent = None;
+    }
+
+    /// Put an `ask_user` modal on screen.
+    pub fn ask_question(&mut self, modal: super::question::QuestionModal) {
+        self.question = Some(modal);
+        self.question_answer = None;
+    }
+
+    /// Take the operator's answer to [`App::question`].
+    pub fn take_question_answer(&mut self) -> Option<crate::operator::QuestionOutcome> {
+        self.question_answer.take()
+    }
+
+    /// Close an unanswered `ask_user` modal when the operator stopped waiting.
+    pub fn close_question(&mut self) {
+        self.question = None;
     }
 
     /// A line from bee itself in the chat.
@@ -463,7 +486,13 @@ pub fn update(app: &mut App, msg: Message) {
             app.layout_mode = LayoutMode::from_size(cols, rows);
             app.invalidate_effects();
         }
-        Message::Paste(s) => app.input.insert_str(&s),
+        Message::Paste(s) => {
+            if let Some(modal) = &mut app.question {
+                modal.insert_str(&s);
+            } else {
+                app.input.insert_str(&s);
+            }
+        }
         // Scrolling is focus-independent (010): the wheel and PgUp/PgDn move the chat flow whether
         // the operator is typing or reading, because neither is a text-editing gesture.
         Message::ScrollUp(n) => app.scroll_up(n as usize),
@@ -490,6 +519,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         if let Some(a) = answer {
             app.consent = None;
             app.consent_answer = Some(a);
+        }
+        return;
+    }
+    if let Some(modal) = &mut app.question {
+        if let Some(outcome) = modal.handle_key(key) {
+            app.question = None;
+            app.question_answer = Some(outcome);
         }
         return;
     }

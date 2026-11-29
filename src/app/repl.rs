@@ -248,15 +248,19 @@ async fn repl(args: ReplArgs) -> ExitCode {
     // while the session is built and those asked while it runs share its one line reader.
     let use_tui = choose_frontend(&args);
     let (consent, consent_rx) = bee::operator::ChannelConsent::new();
-    let (operator, mut terminal, mut tui_consent) = if use_tui {
+    let (questions, question_rx) = bee::operator::QuestionChannel::new();
+    #[cfg_attr(not(feature = "tui"), allow(unused_mut, unused_variables))]
+    let (operator, mut terminal, mut tui_consent, mut tui_questions) = if use_tui {
         // The TUI asks in a modal; the operator reports into each turn's chat once it runs.
         (
             bee::operator::Operator::interactive(
                 consent,
                 std::sync::Arc::new(bee::operator::NullOutput),
-            ),
+            )
+            .with_questions(questions),
             None,
             Some(consent_rx),
+            Some(question_rx),
         )
     } else {
         // Off a terminal there is nobody to ask: the channel's far end is dropped, so every request
@@ -269,14 +273,15 @@ async fn repl(args: ReplArgs) -> ExitCode {
         };
         #[cfg(not(feature = "durable-sessions"))]
         let terminal = ReplTerminal::open();
-        let terminal = terminal.map(|t| t.with_consent(consent_rx));
+        let terminal = terminal.map(|t| t.with_consent(consent_rx).with_questions(question_rx));
         let output: std::sync::Arc<dyn bee::operator::SessionOutput> = match &terminal {
             Ok(t) => t.output(),
             Err(_) => std::sync::Arc::new(bee::operator::NullOutput),
         };
         (
-            bee::operator::Operator::interactive(consent, output),
+            bee::operator::Operator::interactive(consent, output).with_questions(questions),
             Some(terminal),
+            None,
             None,
         )
     };
@@ -405,6 +410,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
                     &mut built.sandbox,
                     &config,
                     tui_consent.take(),
+                    tui_questions.take(),
                 )
                 .await
                 {

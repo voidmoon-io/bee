@@ -90,6 +90,10 @@ pub struct FileConfig {
     /// `bee acp` (026). **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub acp: Option<AcpSection>,
+    /// Credit grants and organization cost API credentials. **Operator-only** — see
+    /// [`FileConfig::user_only_sections`].
+    #[serde(default)]
+    pub credits: Option<CreditsSection>,
 }
 
 /// The `[acp]` table (026 data-model): what an ACP client may bring into a session, how many sessions
@@ -150,6 +154,11 @@ pub use bee::stuck::StuckConfig as StuckSection;
 /// holds that access. A repository that could set either would be configuring a capability the
 /// operator granted it — the wrong actor answering the question.
 pub use bee::security::SecurityConfig as SecuritySection;
+
+/// The `[credits]` table: per-provider credit grants (`[[credits.<provider>.grant]]`), optional
+/// Console balance anchors, and optional organization admin API key variable names. **Operator-only**
+/// — an untrusted repository may never select host admin credentials or spoof billing budgets.
+pub use bee::credits::CreditsConfig as CreditsSection;
 
 /// Where the provider TOML lives (the file naming the model, endpoint, and key variable).
 #[derive(Debug, Clone, Deserialize)]
@@ -257,6 +266,12 @@ impl FileConfig {
                  receives",
             ));
         }
+        if self.credits.is_some() {
+            found.push((
+                "[credits]",
+                "it names organization admin key variables and billing allotments",
+            ));
+        }
         found
     }
 }
@@ -302,6 +317,8 @@ pub enum LoadError {
         field: &'static str,
         why: &'static str,
     },
+    /// Semantic validation of a parsed section failed.
+    Invalid { path: PathBuf, detail: String },
 }
 
 impl std::fmt::Display for LoadError {
@@ -325,6 +342,9 @@ impl std::fmt::Display for LoadError {
                 origin.describe(),
                 path.display()
             ),
+            LoadError::Invalid { path, detail } => {
+                write!(f, "invalid configuration in {}: {detail}", path.display())
+            }
         }
     }
 }
@@ -357,6 +377,13 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
                 why,
             });
         }
+    }
+
+    if let Some(credits) = &config.credits {
+        credits.validate().map_err(|detail| LoadError::Invalid {
+            path: path.to_path_buf(),
+            detail,
+        })?;
     }
 
     Ok(Some(Layer {
@@ -468,6 +495,7 @@ mod tests {
             ("[mcp]\nconfig = \"m.toml\"\n", "[mcp]"),
             ("[security.reproductions.fixture]\nprogram = \"/bin/sh\"\ntimeout_secs = 2\nmax_repetitions = 3\n", "[security]"),
             ("[acp]\nclient_mcp = true\n", "[acp]"),
+            ("[[credits.anthropic.grant]]\namount_usd = 200\ngranted = \"2026-10-27\"\nexpires = \"2026-11-30\"\n", "[credits]"),
         ] {
             let path = write(dir.path(), "config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();

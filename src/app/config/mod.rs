@@ -116,6 +116,8 @@ pub struct EffectiveConfig {
     pub delegation: file::DelegationSection,
     /// `[acp]` (026), from trusted layers only, merged key by key.
     pub acp: file::AcpSection,
+    /// `[credits]`, from trusted layers only, merged provider by provider.
+    pub credits: file::CreditsSection,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -144,6 +146,7 @@ pub enum ResolveError {
     Policy { path: PathBuf, detail: String },
     Attenuation(String),
     Visual(String),
+    Credits(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -162,6 +165,7 @@ impl std::fmt::Display for ResolveError {
                 "refusing to run: the requested policy exceeds the ceiling: {detail}"
             ),
             ResolveError::Visual(detail) => write!(f, "{detail}"),
+            ResolveError::Credits(detail) => write!(f, "{detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -206,6 +210,7 @@ struct Merged {
     stuck: file::StuckSection,
     delegation: file::DelegationSection,
     acp: file::AcpSection,
+    credits: file::CreditsSection,
 }
 
 impl Merged {
@@ -299,6 +304,10 @@ impl Merged {
             if let Some(a) = &c.acp {
                 m.acp = std::mem::take(&mut m.acp).merge(a.clone());
             }
+            // Operator-only: a project layer carrying `[credits]` was refused before this point.
+            if let Some(cr) = &c.credits {
+                m.credits = std::mem::take(&mut m.credits).merge(cr.clone());
+            }
         }
 
         // Flags win over every file. Their paths are relative to the working directory, which is
@@ -362,6 +371,56 @@ pub fn resolve_presentation(
     let (theme, warning) = resolve_theme(flags, &m);
     let visual = resolve_visual(flags, &m)?;
     Ok((theme, warning, visual))
+}
+
+/// Resolve `[credits]` across discovered configuration files without requiring `[provider]`.
+///
+/// Project configuration carrying `[credits]` is still refused by [`file::discover`], so an
+/// untrusted repository cannot inject admin key variables or billing allotments even when the
+/// operator runs `bee credits` inside that directory.
+pub fn resolve_credits(cwd: &Path, flags: &Flags) -> Result<file::CreditsSection, ResolveError> {
+    let layers = file::discover(cwd, flags.config.as_deref())?;
+    resolve_credits_from_layers(&layers, flags)
+}
+
+/// Pure core of [`resolve_credits`] over already-discovered layers.
+pub fn resolve_credits_from_layers(
+    layers: &[Layer],
+    flags: &Flags,
+) -> Result<file::CreditsSection, ResolveError> {
+    let m = Merged::build(layers, flags);
+    m.credits.validate().map_err(ResolveError::Credits)?;
+    Ok(m.credits)
+}
+
+/// Best-effort list of model IDs configured in `[provider]` and `[providers.*]`, used by
+/// `bee credits` to tailor spend-down advice without requiring a provider to exist.
+pub fn configured_models_best_effort(cwd: &Path, flags: &Flags) -> Vec<String> {
+    let Ok(layers) = file::discover(cwd, flags.config.as_deref()) else {
+        return Vec::new();
+    };
+    configured_models_from_layers(&layers, flags)
+}
+
+pub fn configured_models_from_layers(layers: &[Layer], flags: &Flags) -> Vec<String> {
+    let m = Merged::build(layers, flags);
+    let mut out = Vec::new();
+    if let Some((path, _)) = &m.provider {
+        if let Ok(cfg) = ProviderConfig::from_path(path) {
+            if !cfg.model.is_empty() {
+                out.push(cfg.model_id());
+            }
+        }
+    }
+    for (path, _) in m.providers.values() {
+        if let Ok(cfg) = ProviderConfig::from_path(path) {
+            let id = cfg.model_id();
+            if !cfg.model.is_empty() && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 /// Theme: flag > `BEE_THEME` > file. An unknown name warns and falls back — theming is decoration
@@ -445,6 +504,7 @@ pub fn resolve_from_layers(
 
     let (theme, theme_warning) = resolve_theme(flags, &m);
     let visual = resolve_visual(flags, &m)?;
+    m.credits.validate().map_err(ResolveError::Credits)?;
 
     Ok(EffectiveConfig {
         provider,
@@ -471,6 +531,7 @@ pub fn resolve_from_layers(
         stuck: m.stuck,
         delegation: m.delegation,
         acp: m.acp,
+        credits: m.credits,
     })
 }
 

@@ -12,7 +12,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -122,6 +122,25 @@ impl CallRecord {
             pricing_version: pricing::PRICING_VERSION.to_string(),
         }
     }
+
+    /// Reconstruct the [`Usage`] counts recorded on this call.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+        }
+    }
+
+    /// Stored `cost_usd`, or a dynamic recomputation against the current [`pricing`] table when
+    /// `cost_usd` was `None` (historical calls logged before a model entered the pricing table).
+    /// Never mutates the log on disk.
+    pub fn effective_cost(&self) -> Option<f64> {
+        self.cost_usd
+            .or_else(|| pricing::cost(&self.model_id, &self.usage()))
+    }
 }
 
 /// The stop reason as the string stored in a record.
@@ -203,7 +222,7 @@ impl Recorder {
 }
 
 /// Append one record to `path` as a single JSON line (atomic for our line sizes on POSIX).
-fn append(path: &PathBuf, rec: &CallRecord) {
+fn append(path: &Path, rec: &CallRecord) {
     let Ok(mut line) = serde_json::to_string(rec) else {
         return;
     };
@@ -215,7 +234,7 @@ fn append(path: &PathBuf, rec: &CallRecord) {
 
 /// Read every record from the log at `path`, skipping unparseable lines (forward-compatible with
 /// records written by a newer schema).
-pub fn read_log(path: &PathBuf) -> Vec<CallRecord> {
+pub fn read_log(path: &Path) -> Vec<CallRecord> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };

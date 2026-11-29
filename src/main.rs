@@ -57,6 +57,8 @@ enum Cmd {
     Acp(Box<app::acp::AcpArgs>),
     /// Report on recorded LLM usage, cost, and latency.
     Metrics(app::metrics::MetricsArgs),
+    /// Show prepaid API credit balances, burn pace, and spend-down recommendations.
+    Credits(app::credits::CreditsArgs),
     /// Read the project's finding ledger, and adjudicate what is in it.
     ///
     /// Adjudication lives here, on the operator's side of the boundary, rather than in the agent's
@@ -161,6 +163,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "acp")]
         Cmd::Acp(args) => app::acp::main(*args),
         Cmd::Metrics(args) => app::metrics::main(args),
+        Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),
         #[cfg(feature = "intercept")]

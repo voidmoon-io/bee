@@ -877,7 +877,10 @@ mod tests {
         let mut rec = SessionRecord::new("repl-orig".into(), &repo, &old_ctx);
         rec.update(
             vec![
-                Message::User { text: "hi".into() },
+                Message::User {
+                    text: "hi".into(),
+                    attachments: Vec::new(),
+                },
                 Message::Assistant {
                     text: Some("hello".into()),
                     tool_calls: Vec::new(),
@@ -944,6 +947,7 @@ mod tests {
             .save_messages(
                 &[Message::User {
                     text: "diverged".into(),
+                    attachments: Vec::new(),
                 }],
                 &new_ctx,
             )

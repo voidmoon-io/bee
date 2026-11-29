@@ -939,6 +939,7 @@ mod tests {
         vec![
             Message::User {
                 text: "list files".into(),
+                attachments: Vec::new(),
             },
             Message::Assistant {
                 text: Some("Let me check.".into()),
@@ -961,6 +962,7 @@ mod tests {
                 content: "README.md\n".into(),
                 is_error: false,
                 provenance: Provenance::Child,
+                attachments: Vec::new(),
             },
             Message::Assistant {
                 text: Some("Found README.md.".into()),
@@ -1246,6 +1248,7 @@ mod tests {
 
         forked.messages.push(Message::User {
             text: "follow-up in fork".into(),
+            attachments: Vec::new(),
         });
         store.save(&forked).unwrap();
 
@@ -1291,6 +1294,7 @@ mod tests {
         let mut msgs = sample_messages();
         msgs.push(Message::User {
             text: "second question".into(),
+            attachments: Vec::new(),
         });
         msgs.push(Message::Assistant {
             text: Some("second answer".into()),
@@ -1310,13 +1314,19 @@ mod tests {
     #[test]
     fn undo_with_recorded_start_drops_steered_exchange_together() {
         let mut msgs = vec![
-            Message::User { text: "q1".into() },
+            Message::User {
+                text: "q1".into(),
+                attachments: Vec::new(),
+            },
             Message::Assistant {
                 text: Some("a1".into()),
                 tool_calls: Vec::new(),
                 reasoning: Vec::new(),
             },
-            Message::User { text: "q2".into() },
+            Message::User {
+                text: "q2".into(),
+                attachments: Vec::new(),
+            },
             Message::Assistant {
                 text: Some("working".into()),
                 tool_calls: Vec::new(),
@@ -1324,6 +1334,7 @@ mod tests {
             },
             Message::User {
                 text: "steering nudge".into(),
+                attachments: Vec::new(),
             },
             Message::Assistant {
                 text: Some("a2".into()),

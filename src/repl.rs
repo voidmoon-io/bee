@@ -3306,6 +3306,7 @@ mod durable_resume_tests {
                 (editor, Ok("/cancel".into()))
             })),
             hist_path: None,
+            question_rx: None,
             output: Arc::new(TerminalOutput::new(Box::new(terminal::PipePrinter))),
             consent_rx: None,
         };

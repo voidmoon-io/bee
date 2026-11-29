@@ -566,7 +566,7 @@ impl Model for FanOutModel {
         let cur = self.child_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.child_max_in_flight.fetch_max(cur, Ordering::SeqCst);
         let prompt = match convo.messages.first() {
-            Some(Message::User { text }) => text.clone(),
+            Some(Message::User { text, .. }) => text.clone(),
             _ => String::new(),
         };
         let delay = if prompt.contains("slow") { 120 } else { 40 };

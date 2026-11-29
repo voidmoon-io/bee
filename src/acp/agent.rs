@@ -581,7 +581,7 @@ fn prompt(
 pub fn replay_history(messages: &[Message], sink: &dyn UpdateSink) {
     for msg in messages {
         match msg {
-            Message::User { text } => {
+            Message::User { text, .. } => {
                 sink.send(SessionUpdate::UserMessageChunk(ContentChunk::new(
                     ContentBlock::Text(TextContent::new(text.clone())),
                 )));

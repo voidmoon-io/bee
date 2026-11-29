@@ -22,6 +22,7 @@
 pub mod driver;
 /// Durable decision core used by the optional shared session driver.
 pub mod durable;
+pub mod history;
 pub mod parts;
 pub mod spec;
 

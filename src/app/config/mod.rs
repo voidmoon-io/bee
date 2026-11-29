@@ -119,6 +119,9 @@ pub struct EffectiveConfig {
     pub acp: file::AcpSection,
     /// `[credits]`, from trusted layers only, merged provider by provider.
     pub credits: file::CreditsSection,
+    /// `[hooks]`: `[[hooks.deny]]` accumulated across all layers; `[[hooks.commands]]` from
+    /// trusted layers only.
+    pub hooks: file::HooksSection,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -148,6 +151,7 @@ pub enum ResolveError {
     Attenuation(String),
     Visual(String),
     Credits(String),
+    Hooks(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -167,6 +171,7 @@ impl std::fmt::Display for ResolveError {
             ),
             ResolveError::Visual(detail) => write!(f, "{detail}"),
             ResolveError::Credits(detail) => write!(f, "{detail}"),
+            ResolveError::Hooks(detail) => write!(f, "invalid [hooks]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -212,6 +217,7 @@ struct Merged {
     delegation: file::DelegationSection,
     acp: file::AcpSection,
     credits: file::CreditsSection,
+    hooks: file::HooksSection,
 }
 
 impl Merged {
@@ -308,6 +314,11 @@ impl Merged {
             // Operator-only: a project layer carrying `[credits]` was refused before this point.
             if let Some(cr) = &c.credits {
                 m.credits = std::mem::take(&mut m.credits).merge(cr.clone());
+            }
+            // `[[hooks.deny]]` accumulates across layers; `[[hooks.commands]]` in a project layer
+            // was already refused by `user_only_sections()`.
+            if let Some(h) = &c.hooks {
+                m.hooks = std::mem::take(&mut m.hooks).merge(h.clone());
             }
         }
 
@@ -506,6 +517,7 @@ pub fn resolve_from_layers(
     let (theme, theme_warning) = resolve_theme(flags, &m);
     let visual = resolve_visual(flags, &m)?;
     m.credits.validate().map_err(ResolveError::Credits)?;
+    m.hooks.validate().map_err(ResolveError::Hooks)?;
 
     Ok(EffectiveConfig {
         provider,
@@ -533,6 +545,7 @@ pub fn resolve_from_layers(
         delegation: m.delegation,
         acp: m.acp,
         credits: m.credits,
+        hooks: m.hooks,
     })
 }
 

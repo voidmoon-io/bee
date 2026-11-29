@@ -569,6 +569,8 @@ pub struct SessionLedger {
     pub total_denials: u32,
     pub message_log: Vec<String>,
     pub last_user_message: Option<String>,
+    /// Where each completed exchange began in the conversation, for `/undo`.
+    pub exchange_starts: Vec<usize>,
     #[cfg(feature = "durable-sessions")]
     pub durable_budget: Option<crate::session::driver::Budget>,
 }
@@ -593,9 +595,22 @@ impl SessionLedger {
             total_denials: 0,
             message_log: Vec::new(),
             last_user_message: None,
+            exchange_starts: Vec::new(),
             #[cfg(feature = "durable-sessions")]
             durable_budget: None,
         }
+    }
+
+    /// Start from a resumed conversation: its user messages are what `/history` and `/retry` see.
+    pub fn seed(&mut self, messages: &[crate::provider::Message]) {
+        self.message_log = messages
+            .iter()
+            .filter_map(|m| match m {
+                crate::provider::Message::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        self.last_user_message = self.message_log.last().cloned();
     }
 
     /// Record a non-command user prompt for `/history` and `/retry`.
@@ -705,6 +720,23 @@ pub enum CommandAction {
     Quit,
 }
 
+/// Rewrite the session record, if this session has one that was already written, after a command
+/// changed the conversation.
+fn save_history(
+    conversation: &Conversation,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+    model_id: &str,
+    output: &dyn ReplOutput,
+) {
+    if let Some(hist) = &config.history {
+        let ctx = crate::repl::session_context(model_id, &conversation.system, registry);
+        if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+            output.error(&format!("session record: {e}"));
+        }
+    }
+}
+
 /// Execute one parsed [`MetaCommand`] identically for both the inline REPL and the full-screen TUI.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_meta_command(
@@ -782,7 +814,25 @@ pub fn execute_meta_command(
                 return CommandAction::Handled;
             }
             conversation.system = text;
+            save_history(conversation, registry, config, model_id, output);
             output.info("system prompt updated.");
+            CommandAction::Handled
+        }
+        MetaCommand::Undo => {
+            let (msg, is_err) = crate::repl::apply_undo(
+                conversation,
+                &mut ledger.exchange_starts,
+                &mut ledger.message_log,
+                &mut ledger.last_user_message,
+                model_id,
+                registry,
+                config,
+            );
+            if is_err {
+                output.error(&msg);
+            } else {
+                output.info(&msg);
+            }
             CommandAction::Handled
         }
         MetaCommand::History => {
@@ -814,7 +864,11 @@ pub fn execute_meta_command(
                 return CommandAction::Handled;
             }
             conversation.messages.clear();
+            ledger.exchange_starts.clear();
+            ledger.message_log.clear();
+            ledger.last_user_message = None;
             lock_state(config).reset();
+            save_history(conversation, registry, config, model_id, output);
             output.clear_history();
             output.info("conversation history cleared (system prompt kept).");
             CommandAction::Handled

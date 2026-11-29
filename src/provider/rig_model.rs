@@ -311,21 +311,19 @@ fn reasoning_blocks_from_rig(r: Reasoning, provider: ProviderType) -> Vec<Reason
                     current.redacted = Some(data);
                 }
             }
-            ReasoningContent::Redacted { data } => {
-                if !data.is_empty() {
-                    if current.text.is_some()
-                        || current.signature.is_some()
-                        || current.redacted.is_some()
-                    {
-                        out.push(current);
-                        current = ReasoningBlock {
-                            id: id.clone(),
-                            provider: Some(tag.clone()),
-                            ..Default::default()
-                        };
-                    }
-                    current.redacted = Some(data);
+            ReasoningContent::Redacted { data } if !data.is_empty() => {
+                if current.text.is_some()
+                    || current.signature.is_some()
+                    || current.redacted.is_some()
+                {
+                    out.push(current);
+                    current = ReasoningBlock {
+                        id: id.clone(),
+                        provider: Some(tag.clone()),
+                        ..Default::default()
+                    };
                 }
+                current.redacted = Some(data);
             }
             _ => {}
         }
@@ -1163,12 +1161,14 @@ mod tests {
 
     #[test]
     fn usage_shape_normalizes_cached_and_reasoning_tokens_per_provider() {
-        let mut raw = rig_core::completion::Usage::default();
-        raw.input_tokens = 1_000;
-        raw.cached_input_tokens = 750;
-        raw.cache_creation_input_tokens = 50;
-        raw.output_tokens = 500;
-        raw.reasoning_tokens = 300;
+        let raw = rig_core::completion::Usage {
+            input_tokens: 1_000,
+            cached_input_tokens: 750,
+            cache_creation_input_tokens: 50,
+            output_tokens: 500,
+            reasoning_tokens: 300,
+            ..Default::default()
+        };
 
         // Anthropic: `input_tokens` is already uncached; `output_tokens` is kept as-is.
         let anth = usage_from_rig(&raw, UsageShape::for_provider(ProviderType::Anthropic));
@@ -1196,11 +1196,14 @@ mod tests {
         assert_eq!(gem.reasoning_tokens, 300);
 
         // Malformed provider telemetry where cached > input saturates cleanly at 0.
-        raw.input_tokens = 100;
-        raw.cached_input_tokens = 400;
-        raw.output_tokens = 50;
-        raw.reasoning_tokens = 200;
-        let clamped = usage_from_rig(&raw, UsageShape::for_provider(ProviderType::OpenAi));
+        let malformed = rig_core::completion::Usage {
+            input_tokens: 100,
+            cached_input_tokens: 400,
+            output_tokens: 50,
+            reasoning_tokens: 200,
+            ..raw
+        };
+        let clamped = usage_from_rig(&malformed, UsageShape::for_provider(ProviderType::OpenAi));
         assert_eq!(clamped.input_tokens, 0);
         assert_eq!(clamped.output_tokens, 0);
     }

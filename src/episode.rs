@@ -1306,6 +1306,7 @@ mod mcp_cgroup_spike {
             bee_core::Policy::from_path(&scenario.policy_path).expect("parse spike policy");
         let scope_id = format!("bee-episode-{}-{}", scenario.id, std::process::id());
         let (sandbox, _http) = crate::session::parts::kernel_sandbox(
+            &tmp,
             &policy,
             &scope_id,
             sandbox::key_vars(None),

@@ -160,8 +160,8 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
     let mut by_day: BTreeMap<String, GroupStat> = BTreeMap::new();
     let mut unpriced_cloud: BTreeMap<String, usize> = BTreeMap::new();
     let mut cache_by_model: BTreeMap<String, ModelCacheStat> = BTreeMap::new();
-    let mut sessions: BTreeMap<String, Vec<(usize, Option<OffsetDateTime>, &CallRecord)>> =
-        BTreeMap::new();
+    type SessionCalls<'a> = Vec<(usize, Option<OffsetDateTime>, &'a CallRecord)>;
+    let mut sessions: BTreeMap<String, SessionCalls<'_>> = BTreeMap::new();
     let mut non_mock_in = 0u64;
     let mut non_mock_read = 0u64;
     let mut non_mock_write = 0u64;

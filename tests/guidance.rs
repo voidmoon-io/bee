@@ -277,7 +277,7 @@ async fn session_system_prompt_stays_byte_identical_across_turns_and_clear() {
     )
     .await;
 
-    let recorded = seen_systems.lock().unwrap();
+    let recorded = seen_systems.lock().unwrap().clone();
     assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0], session.system_prompt);
     assert_eq!(recorded[0], recorded[1]);

@@ -619,6 +619,7 @@ struct SpendEvent {
     from_provider_bucket: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_local_events(
     provider: &str,
     records: &[CallRecord],
@@ -842,7 +843,7 @@ pub fn evaluate_provider(
         }
     };
 
-    events.sort_by(|a, b| a.ts.cmp(&b.ts));
+    events.sort_by_key(|a| a.ts);
 
     for ev in &events {
         if ev.usd <= 0.0 {

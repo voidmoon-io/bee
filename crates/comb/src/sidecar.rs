@@ -429,7 +429,6 @@ impl Interceptor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Run a fuzz run (US6): stream `variants` to the worker in batches of ≤ 256, and wait for its
     /// `fuzz.done`. The worker paces every variant at `min(rps, policy)` and the session's own limit,
     /// re-checks scope on each, and records each as an exchange tagged `fuzz` and `v<index>`.

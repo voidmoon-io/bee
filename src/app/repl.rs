@@ -236,6 +236,12 @@ async fn repl(args: ReplArgs) -> ExitCode {
     // Strip the provider key plus any MCP token variables from tool children (FR-018/FR-041).
     let mut strip_env = session::strip_vars(session.key_env.as_deref());
     strip_env.extend(mcp.token_env_names());
+    strip_env.extend(
+        cfg.providers
+            .values()
+            .filter(|p| !p.api_key_env.is_empty())
+            .map(|p| p.api_key_env.clone()),
+    );
 
     // The operator is sitting in front of this session, so a capability asked for is a question, not
     // a pre-authorization (024 FR-001). The inline REPL opens its terminal first: the questions asked
@@ -300,6 +306,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .system
             .clone()
             .unwrap_or_else(|| ReplConfig::default().system_prompt),
+        project_guidance: cfg.project_guidance.unwrap_or(true),
         strip_env,
         http_scope_advisory: args.http_scope_advisory,
         lease_turns: None,
@@ -344,10 +351,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         durable_timeout_secs: cfg.timeout_secs,
         #[cfg(feature = "durable-sessions")]
         durable_tool_call_limit: args.durable.tool_call_limit.unwrap_or(1024),
-        system_prompt: cfg
-            .system
-            .clone()
-            .unwrap_or_else(|| ReplConfig::default().system_prompt),
+        system_prompt: built.system_prompt.clone(),
         agent_turn_budget: cfg.budget,
         policy_label: policy_label.clone(),
         // How long a model stream may send nothing before the turn is ended; 0 turns it off.

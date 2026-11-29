@@ -102,6 +102,7 @@ impl Session {
             security: Default::default(),
             workdir: dir.path().to_path_buf(),
             system_prompt: String::new(),
+            project_guidance: false,
             strip_env: bee::sandbox::key_vars(None),
             // Host mode: the proxy alone enforces the scope.
             http_scope_advisory: true,

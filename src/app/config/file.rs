@@ -54,6 +54,10 @@ pub struct FileConfig {
     /// Which model the session talks to. **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub provider: Option<ProviderSection>,
+    /// Named secondary provider profiles (e.g. `[providers.fast]`), selectable by subagent
+    /// definitions (`model: fast`). **Operator-only** — see [`FileConfig::user_only_sections`].
+    #[serde(default)]
+    pub providers: Option<std::collections::BTreeMap<String, ProviderSection>>,
     #[serde(default)]
     pub policy: Option<PolicySection>,
     #[serde(default)]
@@ -176,6 +180,9 @@ pub struct SessionSection {
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub system: Option<String>,
+    /// Whether to load repository `AGENTS.md` / `CLAUDE.md` guidance into the Preamble.
+    #[serde(default)]
+    pub project_guidance: Option<bool>,
     /// Max model calls per user message (interactive sessions).
     #[serde(default)]
     pub budget: Option<u32>,
@@ -217,6 +224,12 @@ impl FileConfig {
             found.push((
                 "[provider]",
                 "it names the model, endpoint, and key variable the session talks to",
+            ));
+        }
+        if self.providers.as_ref().is_some_and(|p| !p.is_empty()) {
+            found.push((
+                "[providers]",
+                "it names secondary model endpoints and key variables subagents may talk to",
             ));
         }
         if self.policy.as_ref().is_some_and(|p| p.ceiling.is_some()) {

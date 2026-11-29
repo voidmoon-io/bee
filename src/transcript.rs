@@ -742,6 +742,8 @@ pub fn tool_result_from_output(
         inline_effect: None,
         provenance: crate::provider::Provenance::Harness,
         delegate: None,
+        attachments: Vec::new(),
+        diff: None,
     }
 }
 

@@ -312,6 +312,7 @@ mod tests {
                     arguments: json!({}),
                 })
                 .collect(),
+            reasoning: Vec::new(),
         }
     }
 

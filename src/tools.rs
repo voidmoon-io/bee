@@ -220,6 +220,14 @@ pub struct ToolResult {
     /// that cannot fulfil it refuses instead ([`ToolRegistry::execute`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<Box<DelegationRequest>>,
+    /// Multimodal binary attachments (images, PDFs) produced by a scoped worker. Never serialized into
+    /// legacy transcripts when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::provider::Attachment>,
+    /// Optional unified diff computed inside `bee file-worker` for presentation only; never sent to
+    /// the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 /// What the `task` tool hands the loop (018, contracts/task-tool.md): which agent, and the task. No
@@ -247,6 +255,8 @@ impl ToolResult {
             inline_effect: None,
             provenance: Provenance::Harness,
             delegate: None,
+            attachments: Vec::new(),
+            diff: None,
         }
     }
 
@@ -266,6 +276,8 @@ impl ToolResult {
             inline_effect: None,
             provenance: Provenance::Harness,
             delegate: None,
+            attachments: Vec::new(),
+            diff: None,
         }
     }
 
@@ -327,6 +339,16 @@ impl ToolResult {
     }
 }
 
+/// Which subprocess pipe emitted a live output chunk during foreground execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStream {
+    Stdout,
+    Stderr,
+}
+
+/// Callback receiving throttled live output lines while a foreground subprocess tool runs.
+pub type ToolOutputSink = dyn Fn(ToolStream, &str) + Send + Sync;
+
 /// A tool the agent may call. Object-safe so tools live in a `Box<dyn Tool>` registry.
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
@@ -341,6 +363,11 @@ pub trait Tool: Send + Sync {
     fn mcp_server(&self) -> Option<&str> {
         None
     }
+    /// Whether consecutive calls to parallel-safe tools in one model turn may execute concurrently
+    /// in isolated per-invocation cgroup slots. Defaults to `false` (mutations, terminal tools, MCP).
+    fn is_parallel_safe(&self) -> bool {
+        false
+    }
     /// Trusted implementation contract. Mutations and unknown tools never replay by default.
     fn durable_contract(&self) -> ToolContract {
         ToolContract {
@@ -351,6 +378,17 @@ pub trait Tool: Send + Sync {
 
     /// Execute inside `sandbox`. MUST NOT panic on bad `arguments` — return an error result.
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult;
+
+    /// Execute inside `sandbox`, optionally forwarding throttled live output chunks to `sink`.
+    async fn call_streaming(
+        &self,
+        arguments: serde_json::Value,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink>,
+    ) -> ToolResult {
+        let _ = sink;
+        self.call(arguments, sandbox).await
+    }
     #[cfg(feature = "durable-sessions")]
     fn supports_journal(&self) -> bool {
         false
@@ -386,6 +424,8 @@ pub struct ToolDeps {
     pub skills: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The registry holding agent definitions (018). `task` is registered only when it is set.
     pub agents: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
+    /// The session's operator, used by interactive clarification tools (`ask_user`).
+    pub operator: Option<crate::operator::Operator>,
     /// The finding ledger the security tools write to (016). `None` is each tool's own default: the
     /// ledger under the working directory.
     #[cfg(feature = "findings")]

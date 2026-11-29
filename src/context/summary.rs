@@ -86,7 +86,9 @@ pub fn render_request(
         out.push_str(&format!("turn {}:", first_turn + k as u32));
         for m in &convo.messages[span.start..span.end] {
             match m {
-                Message::Assistant { text, tool_calls } => {
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => {
                     out.push_str(&format!(" assistant: {}\n", text.as_deref().unwrap_or("")));
                     for c in tool_calls {
                         let args = c.arguments.to_string();
@@ -171,6 +173,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: json!({"command": "ls"}),
                     }],
+                    reasoning: Vec::new(),
                 },
                 Message::ToolResult {
                     call_id: "a".into(),

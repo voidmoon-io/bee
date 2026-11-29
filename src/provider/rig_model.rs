@@ -194,6 +194,7 @@ where
         let turn = Turn {
             text: (!text.is_empty()).then_some(text),
             tool_calls,
+            reasoning: Vec::new(),
             stop,
             usage: Some(usage),
         };
@@ -325,7 +326,9 @@ fn to_completion_request(
     for m in &convo.messages {
         match m {
             HMessage::User { text } => history.push(Message::user(text)),
-            HMessage::Assistant { text, tool_calls } => {
+            HMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut content: Vec<AssistantContent> = Vec::new();
                 if let Some(t) = text {
                     if !t.is_empty() {
@@ -440,6 +443,7 @@ fn to_turn(rt: RigTurn) -> Turn {
     Turn {
         text,
         tool_calls,
+        reasoning: Vec::new(),
         stop,
         usage,
     }
@@ -536,6 +540,7 @@ mod tests {
                         name: "read_file".to_string(),
                         arguments: serde_json::json!({ "path": "/etc/hostname" }),
                     }],
+                    reasoning: Vec::new(),
                 },
                 HMessage::ToolResult {
                     call_id: "call-1".to_string(),

@@ -423,6 +423,7 @@ impl Driver {
                     self.journal_mut().conversation.push(Message::Assistant {
                         text: turn.text.clone(),
                         tool_calls: turn.tool_calls.clone(),
+                        reasoning: turn.reasoning.clone(),
                     });
                     let index = self.active().turns.len() as u32;
                     self.active_mut().turns.push(TranscriptTurn {

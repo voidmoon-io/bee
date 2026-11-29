@@ -122,6 +122,7 @@ impl Model for TestModel {
                     name: SCRIPTED.into(),
                     arguments: json!({ "k": k }),
                 }],
+                reasoning: Vec::new(),
                 stop: StopReason::ToolUse,
                 usage: None,
             })
@@ -135,6 +136,7 @@ fn text(t: &str, usage: Option<Usage>) -> Turn {
     Turn {
         text: Some(t.into()),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
         stop: StopReason::EndTurn,
         usage,
     }

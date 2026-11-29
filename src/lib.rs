@@ -30,6 +30,7 @@ pub mod call;
 #[cfg(feature = "concurrent")]
 pub mod concurrent;
 pub mod config;
+pub mod credits;
 pub mod delegate;
 // Context budget and compaction for long runs (025-long-run-resilience).
 pub mod context;
@@ -38,6 +39,7 @@ pub mod episode;
 #[cfg(feature = "findings")]
 pub mod evidence;
 pub mod fileops;
+pub mod guidance;
 // The finding ledger (016-native-tools US2). Gated: it is the substrate the security tools write
 // into, and a build that selects none of them has nothing to record.
 #[cfg(feature = "findings")]

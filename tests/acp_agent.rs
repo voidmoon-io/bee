@@ -44,6 +44,7 @@ fn tool_turn(id: &str, name: &str, args: serde_json::Value) -> Turn {
             name: name.into(),
             arguments: args,
         }],
+        reasoning: Vec::new(),
         stop: ModelStop::ToolUse,
         usage: None,
     }
@@ -53,6 +54,7 @@ fn text_turn(t: &str) -> Turn {
     Turn {
         text: Some(t.into()),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
         stop: ModelStop::EndTurn,
         usage: None,
     }
@@ -101,6 +103,7 @@ impl SessionFactory for TestFactory {
             security: Default::default(),
             workdir: req.cwd.clone(),
             system_prompt: "test".into(),
+            project_guidance: false,
             strip_env: Vec::new(),
             http_scope_advisory: false,
             lease_turns: None,

@@ -73,7 +73,7 @@ impl ContextConfig {
     /// and `max_tokens` the reply limit, so a window too small to hold a reply is caught here.
     pub fn resolve(&self, window: u32, max_tokens: u32) -> Result<ResolvedContext, ConfigError> {
         let r = ResolvedContext {
-            compaction: self.compaction.unwrap_or(false),
+            compaction: self.compaction.unwrap_or(true),
             soft: self.soft.unwrap_or(DEFAULT_SOFT),
             hard: self.hard.unwrap_or(DEFAULT_HARD),
             target_gap: self.target_gap.unwrap_or(DEFAULT_TARGET_GAP),
@@ -158,10 +158,7 @@ mod tests {
     #[test]
     fn defaults_follow_the_data_model() {
         let r = resolve(ContextConfig::default()).unwrap();
-        assert!(
-            !r.compaction,
-            "compaction ships off until SC-010 (research R12)"
-        );
+        assert!(r.compaction, "compaction defaults to enabled");
         assert_eq!((r.soft, r.hard, r.target_gap), (0.60, 0.85, 0.10));
         assert_eq!(r.result_cap_bytes, 24_000);
     }

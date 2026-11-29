@@ -46,6 +46,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "edit_file",
     "ensure_line",
     "list_directory",
+    "glob",
     "search",
     "render",
 ];
@@ -83,6 +84,8 @@ pub struct Flags {
 pub struct EffectiveConfig {
     pub provider: ProviderConfig,
     pub provider_path: PathBuf,
+    /// Named secondary provider profiles from operator configuration (`[providers.<alias>]`).
+    pub providers: std::collections::BTreeMap<String, ProviderConfig>,
     /// The session's policy, already derived against the ceiling.
     pub policy: Option<Policy>,
     pub policy_path: Option<PathBuf>,
@@ -91,6 +94,7 @@ pub struct EffectiveConfig {
     pub mcp_config: Option<PathBuf>,
     pub tools: Vec<String>,
     pub system: Option<String>,
+    pub project_guidance: Option<bool>,
     pub budget: u32,
     pub turn_limit: u32,
     pub timeout_secs: u64,
@@ -184,11 +188,13 @@ type Sourced = (PathBuf, Origin);
 #[derive(Debug, Default)]
 struct Merged {
     provider: Option<Sourced>,
+    providers: std::collections::BTreeMap<String, Sourced>,
     policy: Option<Sourced>,
     ceiling: Option<Sourced>,
     mcp_config: Option<Sourced>,
     tools: Option<Vec<String>>,
     system: Option<String>,
+    project_guidance: Option<bool>,
     budget: Option<u32>,
     turn_limit: Option<u32>,
     timeout_secs: Option<u64>,
@@ -212,6 +218,12 @@ impl Merged {
             if let Some(p) = &c.provider {
                 m.provider = Some((layer.resolve_path(&p.path), layer.origin));
             }
+            if let Some(ps) = &c.providers {
+                for (alias, sec) in ps {
+                    m.providers
+                        .insert(alias.clone(), (layer.resolve_path(&sec.path), layer.origin));
+                }
+            }
             if let Some(p) = &c.policy {
                 if let Some(path) = &p.path {
                     m.policy = Some((layer.resolve_path(path), layer.origin));
@@ -226,6 +238,9 @@ impl Merged {
                 }
                 if let Some(v) = &s.system {
                     m.system = Some(v.clone());
+                }
+                if let Some(v) = s.project_guidance {
+                    m.project_guidance = Some(v);
                 }
                 if let Some(v) = s.budget {
                     m.budget = Some(v);
@@ -403,6 +418,15 @@ pub fn resolve_from_layers(
             detail: e.to_string(),
         })?;
 
+    let mut providers = std::collections::BTreeMap::new();
+    for (alias, (path, _)) in m.providers {
+        let cfg = ProviderConfig::from_path(&path).map_err(|e| ResolveError::Provider {
+            path: path.clone(),
+            detail: e.to_string(),
+        })?;
+        providers.insert(alias, cfg);
+    }
+
     let ceiling = load_policy(m.ceiling.as_ref())?;
     let requested = load_policy(m.policy.as_ref())?;
 
@@ -425,6 +449,7 @@ pub fn resolve_from_layers(
     Ok(EffectiveConfig {
         provider,
         provider_path,
+        providers,
         policy,
         policy_path: m.policy.map(|(p, _)| p),
         ceiling,
@@ -434,6 +459,7 @@ pub fn resolve_from_layers(
             .tools
             .unwrap_or_else(|| DEFAULT_TOOLS.iter().map(|s| s.to_string()).collect()),
         system: m.system,
+        project_guidance: m.project_guidance,
         budget: m.budget.unwrap_or(DEFAULT_BUDGET).max(1),
         turn_limit: m.turn_limit.unwrap_or(DEFAULT_TURN_LIMIT).max(1),
         timeout_secs: m.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),

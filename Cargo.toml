@@ -59,7 +59,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Errors / time.
 thiserror = "2"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 
 # Dev/test.
 proptest = "1"
@@ -98,7 +98,11 @@ path = "src/lib.rs"
 [features]
 default = ["tui"]
 # Official hosted System One decision APIs.
-decisions = ["dep:reqwest"]
+decisions = []
+# Scoped read-only HTTP fetch tool (`bee fetch-worker`).
+fetch = []
+# Operator-enabled external CLI second-opinion tool (`consult`).
+consult = []
 # Local durable session storage; the pure decision core has no SQLite dependency.
 durable-store = ["dep:rusqlite", "dep:sha2", "dep:getrandom"]
 durable-sessions = ["durable-store", "findings", "tokio/signal"]
@@ -218,7 +222,7 @@ bee-core = { workspace = true }
 bee-userspace = { workspace = true }
 
 rig-core = { workspace = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 async-stream = "0.3"
@@ -232,6 +236,8 @@ clap = { workspace = true }
 # `Match::text` (arbitrary bytes) the worker prints. NOT optional: `search` is a default tool, so the
 # worker must exist in every build.
 ripgrep-api = "0.2"
+ignore = "0.4"
+globset = "0.4"
 bstr = "1"
 # Keep the inline editor on the current release; ratatui 0.30 accepts its unicode-width version.
 rustyline = "19"

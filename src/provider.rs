@@ -65,18 +65,59 @@ impl Conversation {
     }
 }
 
+/// One reasoning / extended-thinking block returned by a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Opaque redacted or encrypted reasoning payload (`redacted_thinking` / `encrypted_content`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<String>,
+    /// Originating provider tag (`"anthropic"`, `"openai"`, `"gemini"`) so cross-provider replay
+    /// never forwards foreign opaque signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// Supported binary media formats for multimodal user prompts and tool results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    ImagePng,
+    ImageJpeg,
+    ImageGif,
+    ImageWebp,
+    Pdf,
+}
+
+/// A base64-encoded image or PDF attachment carried alongside text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub kind: MediaKind,
+    pub data_base64: String,
+    pub byte_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// One entry in a [`Conversation`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
     /// The initial task and any plain user text.
     User { text: String },
-    /// A model turn as recorded (prose and/or tool calls).
+    /// A model turn as recorded (reasoning, prose, and/or tool calls).
     Assistant {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<ReasoningBlock>,
     },
     /// A tool result fed back to the model.
     ToolResult {
@@ -100,6 +141,9 @@ pub struct Turn {
     /// Requested tool calls; empty ⇒ a candidate `no_tool_calls` terminal state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// Preserved reasoning / thinking blocks (including cryptographic signatures) for multi-turn replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningBlock>,
     /// Why the model stopped.
     pub stop: StopReason,
     /// Token usage when the provider reports it.
@@ -113,6 +157,7 @@ impl Turn {
         Turn {
             text: Some(msg.into()),
             tool_calls: Vec::new(),
+            reasoning: Vec::new(),
             stop: StopReason::EndTurn,
             usage: None,
         }
@@ -123,6 +168,7 @@ impl Turn {
         Turn {
             text: None,
             tool_calls: calls,
+            reasoning: Vec::new(),
             stop: StopReason::ToolUse,
             usage: None,
         }

@@ -309,6 +309,7 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         security: Default::default(),
         workdir: std::env::temp_dir(),
         system_prompt: "test".into(),
+        project_guidance: false,
         strip_env: Vec::new(),
         http_scope_advisory: false,
         lease_turns: None,

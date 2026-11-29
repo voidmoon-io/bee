@@ -209,8 +209,8 @@ impl Default for ReplConfig {
             #[cfg(feature = "durable-sessions")]
             durable_tool_call_limit: 1024,
             system_prompt: "You are a coding agent operating in a sandbox. You have access to \
-                            bash, read_file, write_file, edit_file, ensure_line, list_directory \
-                            and search tools. Prefer edit_file or ensure_line to rewriting a \
+                            bash, read_file, write_file, edit_file, ensure_line, list_directory, \
+                            glob and search tools. Prefer edit_file or ensure_line to rewriting a \
                             whole file; both are idempotent, so repeating one reports \
                             `unchanged`. Use them to help the user with their tasks."
                 .to_string(),
@@ -244,6 +244,8 @@ pub trait ReplOutput: Send + Sync {
     fn assistant_end(&self);
     /// A tool call the agent requested (before it runs).
     fn tool_call(&self, name: &str, arguments: &serde_json::Value);
+    /// Incremental live output emitted while a foreground subprocess tool runs.
+    fn tool_output(&self, _name: &str, _stream: crate::tools::ToolStream, _chunk: &str) {}
     /// A tool call's result, plus any kernel audit events it produced.
     fn tool_result(&self, result: &ToolResult, audit: &[AuditEvent]);
 
@@ -1011,6 +1013,7 @@ pub async fn run_exchange(
             conversation.push(Message::Assistant {
                 text: turn.text,
                 tool_calls: Vec::new(),
+                reasoning: turn.reasoning,
             });
             turns.push(TranscriptTurn {
                 notes: std::mem::take(&mut turn_notes),
@@ -1028,6 +1031,7 @@ pub async fn run_exchange(
         conversation.push(Message::Assistant {
             text: turn.text.clone(),
             tool_calls: turn.tool_calls.clone(),
+            reasoning: turn.reasoning.clone(),
         });
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
@@ -1708,31 +1712,30 @@ pub fn render_proxy_event(ev: &crate::proxy_event::ProxyEvent) -> String {
 }
 
 pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> String {
+    const RENDER_PRIMER: &str =
+        "You can also draw visualizations with the `render` tool: write a short Python script \
+         ending in `render(widget)` to produce bar/line charts, sparklines, tables, gauges, \
+         pass/fail dot grids, styled text, or sprites — the tool's schema lists the full \
+         drawing API. Reach for it when a chart, table, or status grid communicates results \
+         (comparisons, trends, distributions, progress, pass/fail) more clearly than plain \
+         text; keep using prose to explain. Chart and text colors resolve against the user's \
+         active color theme, so prefer semantic color names (accent, success, error, info) or \
+         the theme's palette names over raw hex. The user sees the rendered visual; you \
+         receive only a short text summary of what was drawn.";
+    const SKILL_PRIMER: &str =
+        "You have a `skill` tool that loads reusable, task-specific instructions. Its schema \
+         lists the available skills and what each is for; when a task matches one, call `skill` \
+         to load it *before* starting, then follow the returned instructions. Loading a skill \
+         only adds guidance — it grants no new capabilities.";
+
     let mut prompt = base.to_string();
-    if registry.contains("render") {
-        prompt.push_str(
-            "\n\n\
-             You can also draw visualizations with the `render` tool: write a short Python script \
-             ending in `render(widget)` to produce bar/line charts, sparklines, tables, gauges, \
-             pass/fail dot grids, styled text, or sprites — the tool's schema lists the full \
-             drawing API. Reach for it when a chart, table, or status grid communicates results \
-             (comparisons, trends, distributions, progress, pass/fail) more clearly than plain \
-             text; keep using prose to explain. Chart and text colors resolve against the user's \
-             active color theme, so prefer semantic color names (accent, success, error, info) or \
-             the theme's palette names over raw hex. The user sees the rendered visual; you \
-             receive only a short text summary of what was drawn.",
-        );
+    if registry.contains("render") && !prompt.contains(RENDER_PRIMER) {
+        prompt.push_str("\n\n");
+        prompt.push_str(RENDER_PRIMER);
     }
-    if registry.contains("skill") {
-        // The per-skill catalog lives in the `skill` tool's schema (re-derived each turn), so the
-        // nudge here stays short and never duplicates the trigger text.
-        prompt.push_str(
-            "\n\n\
-             You have a `skill` tool that loads reusable, task-specific instructions. Its schema \
-             lists the available skills and what each is for; when a task matches one, call `skill` \
-             to load it *before* starting, then follow the returned instructions. Loading a skill \
-             only adds guidance — it grants no new capabilities.",
-        );
+    if registry.contains("skill") && !prompt.contains(SKILL_PRIMER) {
+        prompt.push_str("\n\n");
+        prompt.push_str(SKILL_PRIMER);
     }
     prompt
 }
@@ -2667,6 +2670,7 @@ mod tests {
         Turn {
             text: None,
             tool_calls: Vec::new(),
+            reasoning: Vec::new(),
             stop,
             usage: Some(usage),
         }

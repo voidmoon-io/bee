@@ -75,6 +75,7 @@ pub fn tool_turn(text: Option<&str>, calls: &[(&str, &str)]) -> Turn {
                 arguments: serde_json::json!({}),
             })
             .collect(),
+        reasoning: Vec::new(),
         stop: StopReason::ToolUse,
         usage: None,
     }
@@ -90,6 +91,7 @@ pub fn text_turn(text: &str) -> Turn {
     Turn {
         text: Some(text.into()),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
         stop: StopReason::EndTurn,
         usage: None,
     }

@@ -24,10 +24,16 @@ use bee_userspace::{hardened_command, SpawnError};
 pub const DEFAULT_KEY_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
     "GROQ_API_KEY",
     "TYPESAFE_API_KEY",
     "CLOUDFLARE_API_TOKEN",
+    "BEE_ANTHROPIC_ADMIN_KEY",
+    "ANTHROPIC_ADMIN_KEY",
+    "BEE_OPENAI_ADMIN_KEY",
+    "OPENAI_ADMIN_KEY",
 ];
 
 /// The only environment variables a tool child inherits. Everything else is cleared.

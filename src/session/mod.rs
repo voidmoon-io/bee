@@ -309,6 +309,7 @@ async fn build_from(
             .then(|| skills.clone()),
         // 018: `task` is offered only when there is an agent to delegate to.
         agents: skills.agents().next().is_some().then(|| skills.clone()),
+        operator: Some(spec.operator.clone()),
         ..ToolDeps::default()
     }
     .with_security(&spec.security, Some(&grants.policy), &run_id);

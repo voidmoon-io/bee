@@ -49,14 +49,17 @@ pub enum FileRequest {
     Glob(GlobRequest),
 }
 
-/// Structured exit-0 payload emitted when `structured_output` is set on [`EditRequest`] or
-/// [`WriteRequest`]: `content` is byte-for-byte what plain mode writes to stdout, and `diff` is the
-/// presentation-only unified diff (never sent to the model).
+/// Structured exit-0 payload emitted when `structured_output` is set on [`ReadRequest`],
+/// [`EditRequest`], or [`WriteRequest`]: `content` is the model-facing text (`diff` is
+/// presentation-only, never sent to the model; `attachments` carries multimodal media for
+/// `read_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerOutput {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::provider::Attachment>,
 }
 
 /// A `glob` request.
@@ -124,7 +127,9 @@ pub struct ListRequest {
 
 /// A `read_file` request. `offset` is the 1-based first line and `limit` the most lines to show;
 /// `max_bytes` is set by the tool (never the model) so the worker cuts on a line boundary before the
-/// harness's own byte cap would cut mid-line.
+/// harness's own byte cap would cut mid-line. When `structured_output` is set, exit 0 writes
+/// [`WorkerOutput`] JSON to stdout and supported images/PDFs (detected strictly by magic bytes, up
+/// to [`crate::provider::media::MAX_MEDIA_BYTES`]) are returned as attachments.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadRequest {
     pub path: String,
@@ -134,6 +139,8 @@ pub struct ReadRequest {
     pub limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// An `edit_file` request.
@@ -301,8 +308,26 @@ fn run_read(req: &ReadRequest, out: &mut impl Write, err: &mut impl Write) -> u8
             return 2;
         }
     };
-    match read(io::BufReader::new(file), req, out) {
-        Ok(()) => 0,
+    let meta_len = file.metadata().ok().map(|m| m.len());
+    if !req.structured_output {
+        return match read(io::BufReader::new(file), req, out) {
+            Ok(()) => 0,
+            Err(ReadError::Refused(why)) => {
+                let _ = writeln!(err, "read_file: {}: {why}", req.path);
+                1
+            }
+            Err(ReadError::Io(e)) => {
+                let _ = writeln!(err, "read_file: {}: {e}", req.path);
+                2
+            }
+        };
+    }
+    match read_structured(io::BufReader::new(file), meta_len, req) {
+        Ok(payload) => {
+            let _ = serde_json::to_writer(&mut *out, &payload);
+            let _ = writeln!(out);
+            0
+        }
         Err(ReadError::Refused(why)) => {
             let _ = writeln!(err, "read_file: {}: {why}", req.path);
             1
@@ -312,6 +337,70 @@ fn run_read(req: &ReadRequest, out: &mut impl Write, err: &mut impl Write) -> u8
             2
         }
     }
+}
+
+/// Structured read for `read_file`: detects PNG/JPEG/GIF/WebP/PDF strictly by magic bytes (never
+/// by extension), enforces [`crate::provider::media::MAX_MEDIA_BYTES`], and returns either a
+/// media [`WorkerOutput`] (short description + base64 attachment) or the exact text output from
+/// [`read`].
+pub fn read_structured(
+    mut reader: impl BufRead,
+    file_len: Option<u64>,
+    req: &ReadRequest,
+) -> Result<WorkerOutput, ReadError> {
+    if req.offset == Some(0) {
+        return Err(ReadError::Refused(
+            "offset is 1-based; use 1 for the first line".into(),
+        ));
+    }
+    if req.limit == Some(0) {
+        return Err(ReadError::Refused("limit must be at least 1".into()));
+    }
+    let head = fill(&mut reader)?;
+    if let Some(kind) = crate::provider::media::detect_magic(head) {
+        let cap = crate::provider::media::MAX_MEDIA_BYTES;
+        if let Some(len) = file_len {
+            if len > cap as u64 {
+                return Err(ReadError::Refused(format!(
+                    "media file ({}, {len} bytes) exceeds the {} MiB ({cap}-byte) limit",
+                    kind.mime_type(),
+                    cap / (1024 * 1024),
+                )));
+            }
+        }
+        let mut bytes = Vec::new();
+        reader
+            .take((cap as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            return Err(ReadError::Refused(format!(
+                "media file ({}) exceeds the {} MiB ({cap}-byte) limit",
+                kind.mime_type(),
+                cap / (1024 * 1024),
+            )));
+        }
+        let content = crate::provider::media::describe_bytes(kind, &req.path, &bytes);
+        let attachment = crate::provider::Attachment {
+            kind,
+            data_base64: crate::provider::media::base64_encode(&bytes),
+            byte_len: bytes.len(),
+            name: Some(req.path.clone()),
+        };
+        return Ok(WorkerOutput {
+            content,
+            diff: None,
+            attachments: vec![attachment],
+        });
+    }
+
+    let mut buf = Vec::new();
+    read(reader, req, &mut buf)?;
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    Ok(WorkerOutput {
+        content,
+        diff: None,
+        attachments: Vec::new(),
+    })
 }
 
 /// Why a read failed: a rule (bad range, binary file) or the I/O itself.
@@ -871,7 +960,11 @@ fn emit_worker_output(
     out: &mut impl Write,
 ) {
     if structured {
-        let payload = WorkerOutput { content, diff };
+        let payload = WorkerOutput {
+            content,
+            diff,
+            attachments: Vec::new(),
+        };
         let _ = serde_json::to_writer(&mut *out, &payload);
         let _ = writeln!(out);
     } else {
@@ -1502,6 +1595,7 @@ mod tests {
             offset,
             limit,
             max_bytes: max,
+            structured_output: false,
         };
         let mut out = Vec::new();
         match read(content, &req, &mut out) {
@@ -2063,5 +2157,102 @@ mod tests {
         );
         let ow_diff = overwrote.diff.unwrap();
         assert!(ow_diff.contains("-world\n+rust"), "{ow_diff}");
+    }
+
+    #[test]
+    fn structured_read_detects_media_by_magic_bytes_never_extension() {
+        use crate::provider::media::{base64_encode, MAX_MEDIA_BYTES};
+        use crate::provider::MediaKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+        // Real PNG saved with a `.txt` extension MUST be detected as ImagePng.
+        let png_as_txt = dir.path().join("actually_a_png.txt");
+        std::fs::write(&png_as_txt, &png).unwrap();
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "read",
+            "path": png_as_txt,
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].kind, MediaKind::ImagePng);
+        assert_eq!(parsed.attachments[0].byte_len, png.len());
+        assert_eq!(parsed.attachments[0].data_base64, base64_encode(&png));
+        assert!(
+            parsed.content.contains("image/png") && parsed.content.contains("640x480"),
+            "{}",
+            parsed.content
+        );
+        assert!(
+            !parsed.content.contains(&parsed.attachments[0].data_base64),
+            "content must hold description, never base64"
+        );
+
+        // Plain text saved with a `.png` extension MUST be read as text, no attachment.
+        let fake_png_text = dir.path().join("fake.png");
+        std::fs::write(&fake_png_text, "just plain text\n").unwrap();
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "read",
+            "path": fake_png_text,
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.content, "just plain text\n");
+        assert!(parsed.attachments.is_empty());
+
+        // Unknown binary with a `.png` extension MUST be refused as binary.
+        let fake_png_bin = dir.path().join("fake_bin.png");
+        std::fs::write(&fake_png_bin, b"\x00\x01\x02\x03not a png").unwrap();
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "read",
+            "path": fake_png_bin,
+            "structured_output": true,
+        }));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("binary file"), "{err}");
+
+        // PDF detected by `%PDF-` magic bytes (even with no NUL bytes).
+        let pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\n";
+        let pdf_path = dir.path().join("doc.dat");
+        std::fs::write(&pdf_path, pdf).unwrap();
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "read",
+            "path": pdf_path,
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].kind, MediaKind::Pdf);
+        assert_eq!(parsed.attachments[0].byte_len, pdf.len());
+        assert!(
+            parsed.content.contains("application/pdf") && parsed.content.contains("2 pages"),
+            "{}",
+            parsed.content
+        );
+
+        // Media exceeding MAX_MEDIA_BYTES (5 MiB) is refused with exit 1 and a clear message.
+        let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        oversized.resize(MAX_MEDIA_BYTES + 1, 0xAA);
+        let big_jpg = dir.path().join("huge.jpg");
+        std::fs::write(&big_jpg, &oversized).unwrap();
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "read",
+            "path": big_jpg,
+            "structured_output": true,
+        }));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("5 MiB"), "{err}");
     }
 }

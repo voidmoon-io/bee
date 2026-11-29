@@ -80,6 +80,13 @@ impl Model for MockModel {
     ) -> Result<EventStream, ModelError> {
         let turn = self.complete(convo, tools).await?;
         let mut events: Vec<Result<StreamEvent, ModelError>> = Vec::new();
+        for block in &turn.reasoning {
+            if let Some(t) = &block.text {
+                if !t.is_empty() {
+                    events.push(Ok(StreamEvent::Reasoning(t.clone())));
+                }
+            }
+        }
         if let Some(text) = &turn.text {
             // Split on spaces, keeping each space attached to the following word so the reassembled
             // deltas concatenate back to the original text exactly.
@@ -145,5 +152,34 @@ mod tests {
         assert_eq!(calls, vec!["bash".to_string()]);
         assert_eq!(done.tool_calls.len(), 1);
         assert_eq!(done.stop, StopReason::ToolUse);
+    }
+
+    #[tokio::test]
+    async fn stream_emits_reasoning_and_preserves_blocks_in_done() {
+        use crate::provider::ReasoningBlock;
+        let block = ReasoningBlock {
+            id: Some("rs-1".into()),
+            text: Some("step one".into()),
+            signature: Some("sig-abc".into()),
+            redacted: None,
+            provider: Some("anthropic".into()),
+        };
+        let model = MockModel::scripted(vec![
+            Turn::text("answer").with_reasoning(vec![block.clone()])
+        ]);
+        let convo = Conversation::new("sys", "hi");
+        let mut s = model.stream(&convo, &[]).await.expect("stream opens");
+        let mut reasoning_deltas = Vec::new();
+        let mut done = None;
+        while let Some(ev) = s.next().await {
+            match ev.expect("event ok") {
+                StreamEvent::Reasoning(r) => reasoning_deltas.push(r),
+                StreamEvent::Done(t) => done = Some(t),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning_deltas, vec!["step one".to_string()]);
+        let done = done.expect("Done emitted");
+        assert_eq!(done.reasoning, vec![block]);
     }
 }

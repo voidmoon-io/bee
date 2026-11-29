@@ -57,7 +57,8 @@ pub fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+/// Normalize an IP address, unwrapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -76,6 +77,8 @@ fn is_non_public_v4(v4: Ipv4Addr) -> bool {
         || v4.is_documentation()
         || v4.is_unspecified()
         || v4.is_multicast()
+        // "This network" (0.0.0.0/8), which Linux routes to loopback
+        || octets[0] == 0
         // Shared address space / CGNAT (100.64.0.0/10)
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
         // Benchmarking (198.18.0.0/15) & IETF protocol assignments (192.0.0.0/24)
@@ -85,7 +88,10 @@ fn is_non_public_v4(v4: Ipv4Addr) -> bool {
         || (octets[0] & 0xf0) == 240
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
+/// Whether `ip` lies in loopback, RFC1918 private, link-local (including cloud metadata
+/// `169.254.169.254`), CGNAT (`100.64.0.0/10`), ULA, unspecified, multicast, documentation, or
+/// reserved space.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
         IpAddr::V4(v4) => is_non_public_v4(v4),
         IpAddr::V6(v6) => {

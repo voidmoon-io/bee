@@ -1,7 +1,7 @@
 //! Bounded subprocess I/O with one owner for the child and its cancellation cleanup.
 
 use crate::sandbox::Sandbox;
-use crate::tools::ToolResult;
+use crate::tools::{ToolOutputSink, ToolResult, ToolStream};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -10,6 +10,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Minimum interval between forwarded live output updates per pipe (10 Hz cap).
+pub const STREAM_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum bytes buffered for one live output line before discarding until the next newline.
+pub const STREAM_LINE_MAX_BYTES: usize = 4096;
 // 200 normalized findings at 4 KiB each fit comfortably. Raw reports need more space;
 // this is a protocol limit, independent of the small model-facing tool-result cap.
 #[cfg(any(feature = "scanners", feature = "gitlog"))]
@@ -114,19 +118,125 @@ struct Capture {
     total: usize,
 }
 
+/// Bounded line-tail state for throttled live output forwarding.
+struct LineTail {
+    buf: Vec<u8>,
+    overflow: bool,
+    pending: Option<String>,
+    last_emit: Option<Instant>,
+    min_interval: Duration,
+}
+
+impl LineTail {
+    fn new(min_interval: Duration) -> Self {
+        LineTail {
+            buf: Vec::new(),
+            overflow: false,
+            pending: None,
+            last_emit: None,
+            min_interval,
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        if !self.buf.is_empty() {
+            let text = String::from_utf8_lossy(&self.buf);
+            let safe = crate::safe_text::safe_line(&text);
+            if !safe.is_empty() {
+                self.pending = Some(safe.into_owned());
+            }
+            self.buf.clear();
+        }
+        self.overflow = false;
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.finish_line();
+            } else if !self.overflow {
+                if self.buf.len() < STREAM_LINE_MAX_BYTES {
+                    self.buf.push(b);
+                } else {
+                    self.overflow = true;
+                }
+            }
+        }
+    }
+
+    fn maybe_emit(&mut self, kind: ToolStream, sink: &ToolOutputSink<'_>) {
+        if self.pending.is_some()
+            && self
+                .last_emit
+                .is_none_or(|t| t.elapsed() >= self.min_interval)
+        {
+            if let Some(line) = self.pending.take() {
+                sink(kind, &line);
+                self.last_emit = Some(Instant::now());
+            }
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .and_then(|_| self.last_emit.map(|t| t + self.min_interval))
+    }
+
+    fn flush_eof(&mut self, kind: ToolStream, sink: &ToolOutputSink<'_>) {
+        self.finish_line();
+        if let Some(line) = self.pending.take() {
+            sink(kind, &line);
+        }
+    }
+}
+
 async fn drain(
+    pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    reject_overflow: bool,
+    stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
+) -> io::Result<Capture> {
+    drain_with_interval(pipe, cap, reject_overflow, stream, STREAM_MIN_INTERVAL).await
+}
+
+async fn drain_with_interval(
     mut pipe: impl AsyncRead + Unpin,
     cap: usize,
     reject_overflow: bool,
+    stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
+    min_interval: Duration,
 ) -> io::Result<Capture> {
     let mut output = Capture {
         bytes: Vec::new(),
         total: 0,
     };
     let mut chunk = [0; 8192];
+    let mut tail = stream.map(|_| LineTail::new(min_interval));
     loop {
-        let n = pipe.read(&mut chunk).await?;
+        let n = match (stream, tail.as_mut()) {
+            (Some((kind, sink)), Some(t)) => {
+                if let Some(wake) = t.next_wake() {
+                    tokio::select! {
+                        res = pipe.read(&mut chunk) => res?,
+                        () = tokio::time::sleep_until(wake.into()) => {
+                            t.maybe_emit(kind, sink);
+                            continue;
+                        }
+                    }
+                } else {
+                    pipe.read(&mut chunk).await?
+                }
+            }
+            _ => pipe.read(&mut chunk).await?,
+        };
         if n == 0 {
+            if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+                t.flush_eof(kind, sink);
+            }
             return Ok(output);
         }
         output.total = output.total.saturating_add(n);
@@ -138,9 +248,14 @@ async fn drain(
         }
         let keep = n.min(cap.saturating_sub(output.bytes.len()));
         output.bytes.extend_from_slice(&chunk[..keep]);
+        if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+            t.push(&chunk[..n]);
+            t.maybe_emit(kind, sink);
+        }
     }
 }
 
+#[cfg(any(feature = "scanners", feature = "gitlog"))]
 async fn capture(
     sandbox: &Sandbox,
     program: &str,
@@ -159,24 +274,26 @@ async fn capture(
             protocol,
             cwd: None,
             parent_death: false,
+            stream: None,
         },
     )
     .await
 }
 
-struct CaptureOptions {
+struct CaptureOptions<'a, 'b> {
     input: Option<Vec<u8>>,
     cap: usize,
     protocol: bool,
     cwd: Option<PathBuf>,
     parent_death: bool,
+    stream: Option<&'a ToolOutputSink<'b>>,
 }
 
 async fn capture_with(
     sandbox: &Sandbox,
     program: &str,
     args: &[String],
-    options: CaptureOptions,
+    options: CaptureOptions<'_, '_>,
 ) -> io::Result<(ExitStatus, Capture, Capture)> {
     let CaptureOptions {
         input,
@@ -184,6 +301,7 @@ async fn capture_with(
         protocol,
         cwd,
         parent_death,
+        stream,
     } = options;
     let (command, cgroup) = sandbox
         .invocation_command(program, args)
@@ -263,8 +381,18 @@ async fn capture_with(
     };
     let (status, out, err, ()) = tokio::try_join!(
         wait,
-        drain(stdout, cap, protocol),
-        drain(stderr, cap.min(64 * 1024), protocol),
+        drain(
+            stdout,
+            cap,
+            protocol,
+            stream.map(|s| (ToolStream::Stdout, s))
+        ),
+        drain(
+            stderr,
+            cap.min(64 * 1024),
+            protocol,
+            stream.map(|s| (ToolStream::Stderr, s)),
+        ),
         write
     )?;
     owner.cleanup()?;
@@ -313,8 +441,34 @@ pub async fn run_child(
     stdin_data: Option<Vec<u8>>,
     cap: usize,
 ) -> ToolResult {
+    run_child_streaming(sandbox, program, args, stdin_data, cap, None).await
+}
+
+/// [`run_child`], optionally forwarding throttled live stdout/stderr lines to `sink`.
+/// The returned [`ToolResult`] is byte-identical to [`run_child`].
+pub async fn run_child_streaming(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    stdin_data: Option<Vec<u8>>,
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+) -> ToolResult {
     child_result(
-        capture(sandbox, program, args, stdin_data, cap, false).await,
+        capture_with(
+            sandbox,
+            program,
+            args,
+            CaptureOptions {
+                input: stdin_data,
+                cap,
+                protocol: false,
+                cwd: None,
+                parent_death: false,
+                stream: sink,
+            },
+        )
+        .await,
         program,
         cap,
     )
@@ -339,6 +493,7 @@ pub(crate) async fn run_worker(
                 protocol: false,
                 cwd: None,
                 parent_death: true,
+                stream: None,
             },
         )
         .await,
@@ -429,6 +584,7 @@ pub async fn run_probe(
         protocol: true,
         cwd: Some(cwd),
         parent_death: false,
+        stream: None,
     };
     match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
         Err(_) => Err(ChildError::TimedOut(budget)),
@@ -485,5 +641,96 @@ mod harness_tests {
         );
         assert_eq!(harness_profile_dir(Path::new("/usr/local/bin/bee")), None);
         assert_eq!(harness_profile_dir(Path::new("/srv/out/bee")), None);
+    }
+
+    #[tokio::test]
+    async fn drain_streaming_matches_non_streaming_and_throttles_and_bounds() {
+        use super::{drain_with_interval, ToolOutputSink, ToolStream, STREAM_LINE_MAX_BYTES};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Burst of 1000 lines over a duplex pipe is throttled and produces byte-identical capture.
+        let mut payload = String::new();
+        for i in 0..1000 {
+            payload.push_str(&format!("line-{i}\n"));
+        }
+        let payload_bytes = payload.as_bytes().to_vec();
+
+        let (mut w_plain, r_plain) = tokio::io::duplex(64 * 1024);
+        let p1 = payload_bytes.clone();
+        let writer_plain = tokio::spawn(async move {
+            w_plain.write_all(&p1).await.unwrap();
+        });
+        let plain = drain_with_interval(r_plain, 1024, false, None, Duration::from_millis(50))
+            .await
+            .unwrap();
+        writer_plain.await.unwrap();
+
+        let (mut w_stream, r_stream) = tokio::io::duplex(64 * 1024);
+        let p2 = payload_bytes.clone();
+        let writer_stream = tokio::spawn(async move {
+            for chunk in p2.chunks(128) {
+                w_stream.write_all(chunk).await.unwrap();
+            }
+        });
+        let seen: Arc<Mutex<Vec<(ToolStream, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let sink = move |s: ToolStream, line: &str| {
+            seen_c.lock().unwrap().push((s, line.to_string()));
+        };
+        let streamed = drain_with_interval(
+            r_stream,
+            1024,
+            false,
+            Some((ToolStream::Stdout, &sink as &ToolOutputSink<'_>)),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        writer_stream.await.unwrap();
+
+        assert_eq!(streamed.bytes, plain.bytes);
+        assert_eq!(streamed.total, plain.total);
+        let emitted = seen.lock().unwrap().clone();
+        assert!(!emitted.is_empty());
+        assert!(
+            emitted.len() < 50,
+            "1000-line burst should be throttled, got {} emits",
+            emitted.len()
+        );
+        assert_eq!(emitted.last().unwrap().1, "line-999");
+
+        // 2. Oversized single line without newline + control sequence is bounded and sanitized.
+        let giant = format!("\x1b[2J{}\n", "a".repeat(STREAM_LINE_MAX_BYTES * 3));
+        let (mut w_giant, r_giant) = tokio::io::duplex(64 * 1024);
+        let g = giant.into_bytes();
+        let writer_giant = tokio::spawn(async move {
+            w_giant.write_all(&g).await.unwrap();
+        });
+        let seen2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2_c = seen2.clone();
+        let sink2 = move |_s: ToolStream, line: &str| {
+            seen2_c.lock().unwrap().push(line.to_string());
+        };
+        let _ = drain_with_interval(
+            r_giant,
+            64 * 1024,
+            false,
+            Some((ToolStream::Stderr, &sink2 as &ToolOutputSink<'_>)),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        writer_giant.await.unwrap();
+
+        let emitted2 = seen2.lock().unwrap();
+        assert_eq!(emitted2.len(), 1);
+        assert!(!emitted2[0].contains('\x1b'));
+        assert!(
+            emitted2[0].len() <= STREAM_LINE_MAX_BYTES + 16,
+            "oversized line must stay bounded, got {} bytes",
+            emitted2[0].len()
+        );
     }
 }

@@ -25,6 +25,7 @@
 //! The REPL turns its `tool_timeout_secs` into [`TimeoutPolicy::PerCall`]; the episode passes its
 //! wall-clock deadline as [`TimeoutPolicy::Deadline`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use bee_core::AuditEvent;
@@ -35,9 +36,28 @@ use crate::grants::{ActivePolicy, GrantOrigin};
 use crate::hooks::StepEvent;
 use crate::provider::ToolCall;
 use crate::proxy_event::ProxyEvent;
-use crate::sandbox::{CallContext, CallOrigin, Sandbox};
-use crate::tools::{ToolRegistry, ToolResult};
+use crate::sandbox::{CallContext, CallOrigin, ParallelSlot, Sandbox};
+use crate::tools::{ToolOutputSink, ToolRegistry, ToolResult};
 use crate::transcript::RecordedCall;
+
+/// Maximum number of consecutive parallel-safe tool calls executed concurrently in one batch.
+pub const MAX_PARALLEL_TOOLS: usize = 8;
+
+/// Whether `call` may join a concurrent read-only tool batch.
+///
+/// MCP tools stay sequential because their kernel audit is attributed by server scope / `tgid`
+/// rather than per-call `executor_cgroup_id`.
+pub fn can_parallelize(registry: &ToolRegistry, call: &ToolCall) -> bool {
+    registry.is_parallel_safe(&call.name) && registry.mcp_server(&call.name).is_none()
+}
+
+/// A contiguous run of parallel-safe tool calls from one assistant turn.
+pub struct BatchInput<'a> {
+    pub calls: &'a [ToolCall],
+    pub turn: u32,
+    pub origin: CallOrigin,
+    pub timeout: TimeoutPolicy,
+}
 
 /// How long one call may take, first attempt and retry together (FR-024).
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +219,19 @@ pub async fn run_call_with(
     esc: Option<Escalation<'_>>,
     delegator: Option<&crate::delegate::Delegator<'_>>,
 ) -> CallOutcome {
+    run_call_with_sink(input, sandbox, registry, esc, delegator, None).await
+}
+
+/// [`run_call_with`], optionally forwarding throttled live output chunks from foreground tools
+/// (`bash`) to `sink`.
+pub async fn run_call_with_sink(
+    input: CallInput<'_>,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    esc: Option<Escalation<'_>>,
+    delegator: Option<&crate::delegate::Delegator<'_>>,
+    sink: Option<&ToolOutputSink<'_>>,
+) -> CallOutcome {
     let deadline = match input.timeout {
         TimeoutPolicy::Deadline(d) => d,
         TimeoutPolicy::PerCall(t) => Instant::now() + t,
@@ -222,6 +255,7 @@ pub async fn run_call_with(
             registry,
             esc,
             delegator,
+            sink,
             deadline,
             &timeout_message,
             &mut outcome,
@@ -243,6 +277,401 @@ pub async fn run_call_with(
     outcome
 }
 
+/// Run a contiguous batch of parallel-safe tool calls concurrently (up to `MAX_PARALLEL_TOOLS`),
+/// returning outcomes in original call order.
+///
+/// `BeforeToolCall` hooks run serially in call order before dispatch. Under `enforce`, each
+/// admitted call gets an isolated child cgroup slot so the parent drains once and demuxes kernel
+/// audit events by `executor_cgroup_id`. Any call that suffers a kernel denial (or proxy refusal)
+/// falls back to the sequential reactive-escalation and retry path once all slots are torn down.
+pub async fn run_parallel_batch(
+    input: BatchInput<'_>,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    mut esc: Option<Escalation<'_>>,
+) -> Vec<CallOutcome> {
+    if input.calls.is_empty() {
+        return Vec::new();
+    }
+    if input.calls.len() == 1 {
+        let single = CallInput {
+            call: &input.calls[0],
+            turn: input.turn,
+            origin: input.origin,
+            timeout: input.timeout,
+        };
+        return vec![run_call(single, sandbox, registry, esc).await];
+    }
+
+    let deadline = match input.timeout {
+        TimeoutPolicy::Deadline(d) => d,
+        TimeoutPolicy::PerCall(t) => Instant::now() + t,
+    };
+    let timeout_message = match input.timeout {
+        TimeoutPolicy::Deadline(_) => {
+            "tool aborted: episode wall-clock deadline reached".to_string()
+        }
+        TimeoutPolicy::PerCall(t) => format!("tool timed out after {}s", t.as_secs()),
+    };
+
+    enum Entry<'a> {
+        Done(CallOutcome),
+        Admitted {
+            call: &'a ToolCall,
+            ctx: CallContext,
+            slot: ParallelSlot,
+            outcome: CallOutcome,
+        },
+    }
+
+    // 1. Serialized `BeforeToolCall` hooks and slot allocation in original call order.
+    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(input.calls.len());
+    for tc in input.calls {
+        if Instant::now() >= deadline {
+            entries.push(Entry::Done(stopped(
+                "tool deadline reached before dispatch".into(),
+                true,
+                false,
+            )));
+            break;
+        }
+        if let Err(err) = sandbox.check_cleanup() {
+            entries.push(Entry::Done(stopped(err, false, true)));
+            break;
+        }
+
+        let mut outcome = stopped(timeout_message.clone(), false, false);
+        if let Some(e) = esc.as_mut() {
+            match tokio::time::timeout_at(deadline.into(), before_call(e, tc, sandbox, registry))
+                .await
+            {
+                Err(_) => {
+                    outcome.timed_out = true;
+                    entries.push(Entry::Done(outcome));
+                    break;
+                }
+                Ok(Before::Stopped(reason)) => {
+                    entries.push(Entry::Done(stopped(reason, false, true)));
+                    break;
+                }
+                Ok(Before::Refused(reason)) => {
+                    outcome.result = ToolResult::refused_by_hook(&reason);
+                    outcome.refused_by_hook = Some(reason);
+                    entries.push(Entry::Done(outcome));
+                    continue;
+                }
+                Ok(Before::Run(Some(rec))) => outcome.escalations.push(rec),
+                Ok(Before::Run(None)) => {}
+            }
+        }
+
+        let ctx = CallContext {
+            call_id: tc.id.clone(),
+            turn: input.turn,
+            origin: input.origin.clone(),
+        };
+        let mut slot = match sandbox.parallel_slot(ctx.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                outcome.result = ToolResult::error(format!("{}: {e}", tc.name));
+                entries.push(Entry::Done(outcome));
+                continue;
+            }
+        };
+        if tokio::time::timeout_at(deadline.into(), sandbox.begin_side_call(&ctx))
+            .await
+            .is_err()
+        {
+            slot.cleanup();
+            outcome.timed_out = true;
+            entries.push(Entry::Done(outcome));
+            break;
+        }
+        entries.push(Entry::Admitted {
+            call: tc,
+            ctx,
+            slot,
+            outcome,
+        });
+    }
+
+    // 2. Concurrent execution across all admitted slots (futures collected before await for Send).
+    let futs: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Admitted { call, slot, .. } => {
+                let registry_ref: &ToolRegistry = &*registry;
+                let sb_ref: &Sandbox = &slot.sandbox;
+                let tc_ref: &ToolCall = call;
+                let msg_ref: &str = &timeout_message;
+                Some(attempt(
+                    tc_ref,
+                    sb_ref,
+                    registry_ref,
+                    deadline,
+                    msg_ref,
+                    None,
+                ))
+            }
+            Entry::Done(_) => None,
+        })
+        .collect();
+    let results = futures_util::future::join_all(futs).await;
+
+    let mut result_iter = results.into_iter();
+    for entry in &mut entries {
+        if let Entry::Admitted { call, outcome, .. } = entry {
+            let (mut res, timed_out) = result_iter.next().expect("one result per admitted call");
+            if res.delegate.take().is_some() {
+                res = ToolResult::error(format!(
+                    "{}: delegation is not available here (only a direct tool call can delegate)",
+                    call.name
+                ));
+            }
+            outcome.result = res;
+            outcome.timed_out = timed_out;
+        }
+    }
+
+    // 3. Clean up all slot cgroups (restoring `populated 0` on the parent scope), close side calls,
+    //    and drain + demux kernel audit on the parent by `executor_cgroup_id`.
+    let mut known_cgids: BTreeSet<u64> = BTreeSet::new();
+    let mut admitted_count = 0usize;
+    for entry in &mut entries {
+        if let Entry::Admitted {
+            ctx, slot, outcome, ..
+        } = entry
+        {
+            admitted_count += 1;
+            if let Some(cgid) = slot.executor_cgroup_id().filter(|&id| id != 0) {
+                known_cgids.insert(cgid);
+            }
+            slot.cleanup();
+            match tokio::time::timeout(Duration::from_secs(1), sandbox.end_side_call(ctx)).await {
+                Ok(events) => outcome.proxy_events = events,
+                Err(_) => sandbox.cleanup_failed("call cleanup timed out".into()),
+            }
+        }
+    }
+
+    let mut unmatched: Vec<AuditEvent> = Vec::new();
+    if admitted_count > 0 {
+        sandbox.settle().await;
+        let mut demuxed: BTreeMap<u64, Vec<AuditEvent>> = BTreeMap::new();
+        for _ in 0..admitted_count {
+            for event in sandbox.drain_audit(None) {
+                if let Some(cgid) = event
+                    .executor_cgroup_id
+                    .filter(|id| known_cgids.contains(id))
+                {
+                    demuxed.entry(cgid).or_default().push(event);
+                } else {
+                    unmatched.push(event);
+                }
+            }
+        }
+        let mut last_admitted = None;
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            if let Entry::Admitted { slot, outcome, .. } = entry {
+                last_admitted = Some(idx);
+                if let Some(cgid) = slot.executor_cgroup_id() {
+                    outcome.audit = demuxed.remove(&cgid).unwrap_or_default();
+                }
+            }
+        }
+        let sidecar = sandbox.drain_sidecar_audit();
+        if let Some(idx) = last_admitted {
+            if let Entry::Admitted { outcome, .. } = &mut entries[idx] {
+                outcome.proxy_audit = sidecar;
+            }
+        }
+    }
+
+    // 4. Sequential fallback reactive escalation + `AfterToolResult` in original call order.
+    let mut outcomes: Vec<CallOutcome> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Entry::Done(o) => {
+                let stop = o.terminated.is_some() || o.timed_out;
+                outcomes.push(o);
+                if stop {
+                    break;
+                }
+            }
+            Entry::Admitted {
+                call: tc,
+                ctx,
+                mut outcome,
+                ..
+            } => {
+                let needs_kernel_esc = !outcome.timed_out
+                    && outcome.terminated.is_none()
+                    && first_denial(&outcome.audit).is_some();
+                #[cfg(feature = "intercept")]
+                let needs_proxy_esc = !outcome.timed_out
+                    && outcome.terminated.is_none()
+                    && outcome
+                        .proxy_events
+                        .iter()
+                        .any(|e| e.kind == crate::proxy_event::ProxyEventKind::RefusedOutOfScope);
+                #[cfg(not(feature = "intercept"))]
+                let needs_proxy_esc = false;
+
+                if needs_kernel_esc || needs_proxy_esc {
+                    if let Some(e) = esc.as_mut() {
+                        if tokio::time::timeout_at(
+                            deadline.into(),
+                            sequential_escalation_fallback(
+                                tc,
+                                &ctx,
+                                &mut outcome,
+                                sandbox,
+                                registry,
+                                e,
+                                deadline,
+                                &timeout_message,
+                            ),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            outcome.timed_out = true;
+                            match tokio::time::timeout(Duration::from_secs(1), sandbox.end_call())
+                                .await
+                            {
+                                Ok(events) => outcome.proxy_events.extend(events),
+                                Err(_) => sandbox.cleanup_failed("call cleanup timed out".into()),
+                            }
+                            outcome.audit.extend(sandbox.drain_audit(None));
+                            outcome.proxy_audit.extend(sandbox.drain_sidecar_audit());
+                        }
+                    }
+                }
+
+                if outcome.terminated.is_none() {
+                    if let Some(e) = esc.as_mut() {
+                        match tokio::time::timeout_at(
+                            deadline.into(),
+                            crate::grants::escalate::lifecycle_step(
+                                e.config,
+                                e.active,
+                                StepEvent::AfterToolResult {
+                                    call: tc,
+                                    result: &outcome.result,
+                                    audit: &outcome.audit,
+                                },
+                                sandbox,
+                                registry,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(reason)) => outcome.terminated = Some(reason),
+                            Err(_) => outcome.timed_out = true,
+                        }
+                    }
+                }
+
+                let stop = outcome.terminated.is_some() || outcome.result.terminal;
+                outcomes.push(outcome);
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !unmatched.is_empty() {
+        if let Some(last) = outcomes.last_mut() {
+            last.audit.extend(unmatched);
+        }
+    }
+
+    outcomes
+}
+
+/// Sequential reactive escalation + single retry for a parallel call that hit a denial or proxy
+/// refusal. Runs after all parallel slots are cleaned up so `sandbox.reload()` sees `populated 0`.
+#[allow(clippy::too_many_arguments)]
+async fn sequential_escalation_fallback(
+    tc: &ToolCall,
+    ctx: &CallContext,
+    outcome: &mut CallOutcome,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    e: &mut Escalation<'_>,
+    deadline: Instant,
+    timeout_message: &str,
+) {
+    if let Some((op, target)) = first_denial(&outcome.audit) {
+        let decision = reactive(e, &op, &target, tc, sandbox, registry).await;
+        if let Err(reason) = &decision {
+            outcome.terminated = Some(reason.clone());
+        }
+        if let Ok(Some(rec)) = decision {
+            let granted = rec.outcome.is_granted();
+            outcome.escalations.push(rec);
+            if granted && !left(deadline).is_zero() {
+                sandbox.begin_call(ctx.clone()).await;
+                let (r, t) =
+                    attempt(tc, &*sandbox, &*registry, deadline, timeout_message, None).await;
+                sandbox.settle().await;
+                let mut retry_audit = sandbox.drain_audit(None);
+                let retry_proxy = sandbox.end_call().await;
+                outcome.proxy_audit.extend(sandbox.drain_sidecar_audit());
+                retry_audit.extend(sandbox.drain_audit(None));
+                if t {
+                    outcome.timed_out = true;
+                    outcome.audit.extend(retry_audit);
+                    outcome.proxy_events.extend(retry_proxy);
+                } else {
+                    outcome.denied_attempt_audit =
+                        std::mem::replace(&mut outcome.audit, retry_audit);
+                    outcome.denied_attempt_proxy_events =
+                        std::mem::replace(&mut outcome.proxy_events, retry_proxy);
+                    outcome.result = r;
+                    outcome.retried = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "intercept")]
+    if !outcome.retried && outcome.terminated.is_none() && !outcome.timed_out {
+        let decision = proxy_refusal(e, &outcome.proxy_events, tc, sandbox, registry).await;
+        if let Err(reason) = &decision {
+            outcome.terminated = Some(reason.clone());
+        }
+        if let Ok(Some(rec)) = decision {
+            let granted = rec.outcome.is_granted();
+            outcome.escalations.push(rec);
+            if granted && !left(deadline).is_zero() {
+                sandbox.begin_call(ctx.clone()).await;
+                let (r, t) =
+                    attempt(tc, &*sandbox, &*registry, deadline, timeout_message, None).await;
+                sandbox.settle().await;
+                let mut retry_audit = sandbox.drain_audit(None);
+                let retry_proxy = sandbox.end_call().await;
+                outcome.proxy_audit.extend(sandbox.drain_sidecar_audit());
+                retry_audit.extend(sandbox.drain_audit(None));
+                if t {
+                    outcome.timed_out = true;
+                    outcome.audit.extend(retry_audit);
+                    outcome.proxy_events.extend(retry_proxy);
+                } else {
+                    outcome.denied_attempt_audit =
+                        std::mem::replace(&mut outcome.audit, retry_audit);
+                    outcome.denied_attempt_proxy_events =
+                        std::mem::replace(&mut outcome.proxy_events, retry_proxy);
+                    outcome.result = r;
+                    outcome.retried = true;
+                }
+            }
+        }
+    }
+}
+
 /// Run one tool call to completion, following contracts/call-lifecycle.md. The returned future is
 /// `Send`: the concurrent runner spawns the episode loop.
 #[allow(clippy::too_many_arguments)]
@@ -252,6 +681,7 @@ async fn run_call_inner(
     registry: &mut ToolRegistry,
     mut esc: Option<Escalation<'_>>,
     delegator: Option<&crate::delegate::Delegator<'_>>,
+    sink: Option<&ToolOutputSink<'_>>,
     deadline: Instant,
     timeout_message: &str,
     outcome: &mut CallOutcome,
@@ -288,7 +718,7 @@ async fn run_call_inner(
     let server = server.as_deref();
     sandbox.begin_call(ctx.clone()).await;
     (outcome.result, outcome.timed_out) =
-        attempt(tc, &*sandbox, &*registry, deadline, timeout_message).await;
+        attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
     sandbox.settle().await;
     outcome.audit = sandbox.drain_audit(server);
 
@@ -303,7 +733,8 @@ async fn run_call_inner(
             let granted = rec.outcome.is_granted();
             outcome.escalations.push(rec);
             if granted && !left(deadline).is_zero() {
-                let (r, t) = attempt(tc, &*sandbox, &*registry, deadline, timeout_message).await;
+                let (r, t) =
+                    attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
                 sandbox.settle().await;
                 let retry_audit = sandbox.drain_audit(server);
                 if t {
@@ -339,7 +770,7 @@ async fn run_call_inner(
                 if granted && !left(deadline).is_zero() {
                     sandbox.begin_call(ctx.clone()).await;
                     let (r, t) =
-                        attempt(tc, &*sandbox, &*registry, deadline, timeout_message).await;
+                        attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
                     sandbox.settle().await;
                     let retry_audit = sandbox.drain_audit(server);
                     let retry_proxy = sandbox.end_call().await;
@@ -439,11 +870,17 @@ async fn attempt(
     registry: &ToolRegistry,
     deadline: Instant,
     timeout_message: &str,
+    sink: Option<&ToolOutputSink<'_>>,
 ) -> (ToolResult, bool) {
     if Instant::now() >= deadline {
         return (ToolResult::error(timeout_message), true);
     }
-    match tokio::time::timeout_at(deadline.into(), registry.execute_delegable(tc, sandbox)).await {
+    match tokio::time::timeout_at(
+        deadline.into(),
+        registry.execute_delegable_streaming(tc, sandbox, sink),
+    )
+    .await
+    {
         Ok(r) => (r, false),
         Err(_) => (ToolResult::error(timeout_message), true),
     }
@@ -665,5 +1102,30 @@ fn _assert_send_delegating<'a>(
         registry,
         None,
         Some(delegator),
+    ));
+}
+
+#[allow(dead_code)]
+fn _assert_send_parallel<'a>(
+    input: BatchInput<'a>,
+    sandbox: &'a mut Sandbox,
+    registry: &'a mut ToolRegistry,
+    esc: Option<Escalation<'a>>,
+) {
+    fn send<T: Send>(_: T) {}
+    send(run_parallel_batch(input, sandbox, registry, esc));
+}
+
+#[allow(dead_code)]
+fn _assert_send_streaming<'a>(
+    input: CallInput<'a>,
+    sandbox: &'a mut Sandbox,
+    registry: &'a mut ToolRegistry,
+    esc: Option<Escalation<'a>>,
+    sink: Option<&'a ToolOutputSink<'a>>,
+) {
+    fn send<T: Send>(_: T) {}
+    send(run_call_with_sink(
+        input, sandbox, registry, esc, None, sink,
     ));
 }

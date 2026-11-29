@@ -12,12 +12,17 @@ use serde::{Deserialize, Serialize};
 use crate::provider::{ToolCall, ToolSchema};
 use crate::sandbox::Sandbox;
 
+pub mod ask_user;
 pub mod bash;
+#[cfg(feature = "consult")]
+pub mod consult;
 pub mod ctf;
 #[cfg(feature = "decisions")]
 pub mod decision;
 pub mod exec;
 pub mod feedback;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod files;
 pub mod finish;
 #[cfg(feature = "source")]
@@ -77,6 +82,15 @@ pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
 /// run's surface itself, unless the scenario says `finish = false`.
 pub const RUN_TOOLS: &[&str] = &["finish"];
 
+/// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
+/// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
+/// scenarios. Under an Autonomous operator it returns an actionable `unavailable` result.
+pub const OPERATOR_TOOLS: &[&str] = &["ask_user"];
+
+/// Operator-enabled external CLI second-opinion tool (`consult`). Opt-in; compiled behind
+/// `--features consult` and registers a `NotCompiledIn` stub otherwise.
+pub const CONSULT_TOOLS: &[&str] = &["consult"];
+
 /// The visualization tools (003-visual-render, US6). **Not** in `DEFAULT_TOOLS` (NFR-003): a
 /// scenario or the REPL config opts in by listing `"render"`.
 pub const RENDER_TOOLS: &[&str] = &["render"];
@@ -99,6 +113,7 @@ pub const TASK_TOOLS: &[&str] = &["task"];
 /// are honest answers, and neither is "it ran and found nothing".
 pub const SEC_TOOLS: &[&str] = &[
     "ast_grep",
+    "symbols",
     "cvss",
     "record_finding",
     "list_findings",
@@ -142,7 +157,10 @@ pub fn is_known_tool(name: &str) -> bool {
     DEFAULT_TOOLS.contains(&name)
         || CTF_TOOLS.contains(&name)
         || name == "decision_evaluate"
+        || name == "web_fetch"
         || RUN_TOOLS.contains(&name)
+        || OPERATOR_TOOLS.contains(&name)
+        || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
         || SKILL_TOOLS.contains(&name)
         || TASK_TOOLS.contains(&name)
@@ -158,7 +176,9 @@ pub fn is_known_tool(name: &str) -> bool {
 pub fn sec_tool_family(name: &str) -> Option<&'static str> {
     match name {
         "decision_evaluate" => Some("decisions"),
-        "ast_grep" => Some("astgrep"),
+        "web_fetch" => Some("fetch"),
+        "consult" => Some("consult"),
+        "ast_grep" | "symbols" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
         "record_finding" | "list_findings" | "receipt_get" => Some("findings"),
@@ -348,7 +368,7 @@ pub enum ToolStream {
 }
 
 /// Callback receiving throttled live output lines while a foreground subprocess tool runs.
-pub type ToolOutputSink = dyn Fn(ToolStream, &str) + Send + Sync;
+pub type ToolOutputSink<'a> = dyn Fn(ToolStream, &str) + Send + Sync + 'a;
 
 /// A tool the agent may call. Object-safe so tools live in a `Box<dyn Tool>` registry.
 #[async_trait::async_trait]
@@ -385,7 +405,7 @@ pub trait Tool: Send + Sync {
         &self,
         arguments: serde_json::Value,
         sandbox: &Sandbox,
-        sink: Option<&ToolOutputSink>,
+        sink: Option<&ToolOutputSink<'_>>,
     ) -> ToolResult {
         let _ = sink;
         self.call(arguments, sandbox).await
@@ -427,6 +447,9 @@ pub struct ToolDeps {
     pub agents: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The session's operator, used by interactive clarification tools (`ask_user`).
     pub operator: Option<crate::operator::Operator>,
+    /// Inode-pinned external CLI grants for `consult` (`!`-prefixed entries in `policy.exec.allow`).
+    #[cfg(feature = "consult")]
+    pub consult_grants: Vec<crate::tools::consult::ConsultGrant>,
     /// The finding ledger the security tools write to (016). `None` is each tool's own default: the
     /// ledger under the working directory.
     #[cfg(feature = "findings")]
@@ -448,6 +471,10 @@ pub struct ToolDeps {
     /// [`interceptor`](Self::interceptor), and inherited by every child's dependencies.
     #[cfg(feature = "intercept")]
     pub child_proxies: Option<std::sync::Arc<crate::intercept::session::ChildProxies>>,
+    /// Policy-named `host:port` targets that `web_fetch` may reach even when they resolve to
+    /// non-public addresses (recomputed on policy widening via [`ToolDeps::with_policy`]).
+    #[cfg(feature = "fetch")]
+    pub fetch_allowed_non_public: Vec<crate::fetch::AllowedTarget>,
 }
 
 impl ToolDeps {
@@ -496,16 +523,38 @@ impl ToolDeps {
         {
             self.reproductions = security.reproductions.clone();
         }
+        #[cfg(feature = "fetch")]
+        {
+            self.fetch_allowed_non_public = policy
+                .map(crate::fetch::allowed_targets_from_policy)
+                .unwrap_or_default();
+        }
+        #[cfg(feature = "consult")]
+        {
+            self.consult_grants = crate::tools::consult::grants_from_policy(policy);
+        }
         self
     }
 
-    /// These dependencies after the active policy became `policy`: scanner grants are recomputed, so a
-    /// scanner a grant just allowed is usable by `scan` (024 US4). Nothing else depends on the policy.
-    #[cfg_attr(not(feature = "scanners"), allow(unused_variables, unused_mut))]
+    /// These dependencies after the active policy became `policy`: scanner grants, consult grants
+    /// and `web_fetch` non-public allow exceptions are recomputed, so a widened grant reaches
+    /// built-in tools (024 US4).
+    #[cfg_attr(
+        not(any(feature = "scanners", feature = "fetch", feature = "consult")),
+        allow(unused_variables, unused_mut)
+    )]
     pub fn with_policy(mut self, policy: &bee_core::Policy) -> ToolDeps {
         #[cfg(feature = "scanners")]
         {
             self.scanner_grants = crate::scanners::grants_from_policy(Some(policy), &self.security);
+        }
+        #[cfg(feature = "fetch")]
+        {
+            self.fetch_allowed_non_public = crate::fetch::allowed_targets_from_policy(policy);
+        }
+        #[cfg(feature = "consult")]
+        {
+            self.consult_grants = crate::tools::consult::grants_from_policy(Some(policy));
         }
         self
     }
@@ -708,7 +757,18 @@ impl ToolRegistry {
     /// [`execute`](Self::execute), leaving a delegation request on the result for the caller to
     /// fulfil (018). Only `crate::call` uses it.
     pub(crate) async fn execute_delegable(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
-        let result = self.dispatch(call, sandbox).await;
+        self.execute_delegable_streaming(call, sandbox, None).await
+    }
+
+    /// [`execute_delegable`](Self::execute_delegable), optionally forwarding throttled live output
+    /// chunks to `sink`.
+    pub(crate) async fn execute_delegable_streaming(
+        &self,
+        call: &ToolCall,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink<'_>>,
+    ) -> ToolResult {
+        let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
         if let Some(store) = self.deps.evidence.as_ref().filter(|_| {
             [
@@ -746,15 +806,23 @@ impl ToolRegistry {
 
     #[cfg_attr(not(feature = "findings"), allow(dead_code))]
     async fn execute_unrecorded(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
-        undelegated(call, self.dispatch(call, sandbox).await)
+        undelegated(call, self.dispatch_streaming(call, sandbox, None).await)
     }
 
-    async fn dispatch(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
+    async fn dispatch_streaming(
+        &self,
+        call: &ToolCall,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink<'_>>,
+    ) -> ToolResult {
         if let Err(error) = sandbox.check_cleanup() {
             return ToolResult::error(error);
         }
         match self.tools.get(call.name.as_str()) {
-            Some(tool) => tool.call(call.arguments.clone(), sandbox).await,
+            Some(tool) => {
+                tool.call_streaming(call.arguments.clone(), sandbox, sink)
+                    .await
+            }
             None => ToolResult::error(format!("unknown tool: {}", call.name)),
         }
     }
@@ -810,6 +878,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
     let tool: Box<dyn Tool> = match name {
         #[cfg(feature = "decisions")]
         "decision_evaluate" => Box::new(decision::DecisionTool::from_env()),
+        #[cfg(feature = "fetch")]
+        "web_fetch" => Box::new(fetch::WebFetchTool::new(
+            deps.fetch_allowed_non_public.clone(),
+        )),
         "bash" => Box::new(bash::Bash),
         "read_file" => Box::new(files::ReadFile),
         "write_file" => Box::new(files::WriteFile),
@@ -823,6 +895,12 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         },
         "give_up" => Box::new(ctf::GiveUp),
         "finish" => Box::new(finish::Finish),
+        "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
+        #[cfg(feature = "consult")]
+        "consult" => Box::new(consult::ConsultTool::new(
+            deps.consult_grants.clone(),
+            deps.operator.clone(),
+        )),
         "feedback" => Box::new(feedback::Feedback),
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),
@@ -841,6 +919,8 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         // must announce its absence, never answer as though it ran (Constitution I).
         #[cfg(feature = "astgrep")]
         "ast_grep" => Box::new(astgrep::AstGrepTool),
+        #[cfg(feature = "astgrep")]
+        "symbols" => Box::new(astgrep::SymbolsTool),
         #[cfg(feature = "gitlog")]
         "git_log" => Box::new(gitlog::GitLogTool),
         // The scoring tool writes `Scored` events, so it needs the same ledger the recorder uses —

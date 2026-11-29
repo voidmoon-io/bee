@@ -147,7 +147,7 @@ fn assert_invariants(convo: &Conversation, content: fn(&str) -> String) {
     let m = &convo.messages;
     // The preamble is the task, untouched.
     assert!(
-        matches!(&m[0], Message::User { text } if text == "go"),
+        matches!(&m[0], Message::User { text, .. } if text == "go"),
         "preamble changed"
     );
     // Every call has exactly one result after it and before the next assistant message.
@@ -192,7 +192,7 @@ fn assert_invariants(convo: &Conversation, content: fn(&str) -> String) {
     }
     // The head is only ever bee's summary and marker, and elision never touched them.
     for x in m.iter().skip(1).take(2) {
-        if let Message::User { text } = x {
+        if let Message::User { text, .. } = x {
             if text.starts_with("[bee: summary of turns") {
                 assert!(text.contains("<untrusted-data source=\"bee:summary\" nonce=\""));
             }
@@ -439,7 +439,7 @@ async fn summary_is_framed_untrusted_after_preamble() {
     let m = TestModel::new(40, Summary::Ok, content_600);
     episode(&m, inputs(8192, true)).await;
     let last = m.agent_requests().pop().unwrap();
-    let Message::User { text } = &last.messages[1] else {
+    let Message::User { text, .. } = &last.messages[1] else {
         panic!("no summary after the preamble")
     };
     assert!(
@@ -470,7 +470,7 @@ async fn summary_failure_removes_with_marker() {
         "{removed:?}"
     );
     let last = m.agent_requests().pop().unwrap();
-    let Message::User { text } = &last.messages[1] else {
+    let Message::User { text, .. } = &last.messages[1] else {
         panic!("no marker")
     };
     assert!(
@@ -697,7 +697,7 @@ async fn repl_clear_resets() {
             Some(0),
             "round {round}: the summary starts at the conversation's first turn"
         );
-        let Message::User { text } = &convo.messages[1] else {
+        let Message::User { text, .. } = &convo.messages[1] else {
             panic!("round {round}: no summary after the preamble")
         };
         assert!(
@@ -750,4 +750,327 @@ async fn progress_lines() {
             k(budget)
         )
     );
+}
+
+// ── Multimodal budget & compaction (Wave 2D) ────────────────────────────────────────────────────
+
+fn make_png(w: u32, h: u32, pad_bytes: usize) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    v.extend_from_slice(&13u32.to_be_bytes());
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&[8, 2, 0, 0, 0]);
+    if v.len() < pad_bytes {
+        v.resize(pad_bytes, 0x42);
+    }
+    v
+}
+
+struct MediaTool {
+    attachment: bee::provider::Attachment,
+    description: String,
+}
+
+#[async_trait::async_trait]
+impl bee::tools::Tool for MediaTool {
+    fn name(&self) -> &'static str {
+        "read_media"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "read_media".into(),
+            description: "returns an image attachment".into(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+    async fn call(&self, _arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let mut r = ToolResult::ok(self.description.clone())
+            .with_provenance(bee::provider::Provenance::Child);
+        r.attachments.push(self.attachment.clone());
+        r
+    }
+}
+
+/// Old attachments in the middle region count toward the context budget and are dropped by elision
+/// even though their text `content` is short, while recent-window attachments stay intact.
+#[tokio::test]
+async fn attachments_in_middle_region_are_accounted_for_and_elided() {
+    use bee::provider::media::base64_encode;
+    use bee::provider::mock_model::MockModel;
+    use bee::provider::{Attachment, MediaKind};
+
+    // 1500x750 PNG = 1500 vision tokens, padded to 40 KiB raw (~53 KiB base64).
+    let raw = make_png(1500, 750, 40_000);
+    let att = Attachment {
+        kind: MediaKind::ImagePng,
+        data_base64: base64_encode(&raw),
+        byte_len: raw.len(),
+        name: Some("shot.png".into()),
+    };
+
+    // 5 tool calls -> 5 * 1500 = 7500 media tokens, exceeding soft (75% of ~7000) in an 8192 window.
+    let turns = (0..5)
+        .map(|k| Turn {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: format!("m{k}"),
+                name: "read_media".into(),
+                arguments: json!({ "k": k }),
+            }],
+            reasoning: Vec::new(),
+            stop: StopReason::ToolUse,
+            usage: Some(Usage {
+                input_tokens: 2_000,
+                output_tokens: 20,
+                ..Default::default()
+            }),
+        })
+        .chain(std::iter::once(text("done", None)))
+        .collect();
+    let model = MockModel::scripted(turns);
+
+    let audit = Arc::new(ScriptedAudit::default());
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit);
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(MediaTool {
+        attachment: att.clone(),
+        description: "[attached image/png: shot.png (40000 bytes, 1500x750)]".into(),
+    }));
+
+    let t = run_loop(
+        &model,
+        &scenario("media-elide", &["read_media"], 10, 60),
+        &mut registry,
+        &mut sb,
+        &LoopOptions {
+            context: inputs(8192, true),
+            stuck: bee::stuck::StuckConfig {
+                stop: Some(false),
+                ..Default::default()
+            },
+            ..LoopOptions::default()
+        },
+    )
+    .await;
+
+    assert_eq!(t.status, EpisodeStatus::Completed);
+    assert!(
+        kinds(&t).contains(&CompactionKind::Elided),
+        "expected elision of old attachments: {:?}",
+        t.compactions
+    );
+    // Final model call must still carry the recent attachments, but fewer than all 5 (earlier ones
+    // were dropped by elision).
+    let per_turn = model.seen_attachments_per_turn();
+    assert_eq!(per_turn.len(), 6);
+    assert!(
+        per_turn.last().unwrap().len() < 5,
+        "older attachments must have been dropped: counts={:?}",
+        per_turn.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert!(
+        !per_turn.last().unwrap().is_empty(),
+        "recent window keeps newest attachment(s)"
+    );
+}
+
+/// Base64 size and media token billing never skew the text bytes-per-token calibration ratio.
+#[tokio::test]
+async fn media_attachments_do_not_corrupt_ratio_calibration() {
+    use bee::context::ContextManager;
+    use bee::provider::media::base64_encode;
+    use bee::provider::mock_model::MockModel;
+    use bee::provider::{Attachment, MediaKind};
+
+    let (mut ctx, _) = ContextManager::for_session(&inputs(32_000, true), None, "mock/test")
+        .expect("context manager");
+    let initial = ctx.ratio();
+    let raw = make_png(1200, 1000, 100_000);
+    let mut convo = Conversation {
+        system: "sys".into(),
+        messages: vec![Message::User {
+            text: "describe this".into(),
+            attachments: vec![Attachment {
+                kind: MediaKind::ImagePng,
+                data_base64: base64_encode(&raw),
+                byte_len: raw.len(),
+                name: Some("huge.png".into()),
+            }],
+        }],
+    };
+    let model = MockModel::scripted(vec![]);
+    let prepared = ctx
+        .prepare(
+            &mut convo,
+            &[],
+            &model,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            0,
+        )
+        .await
+        .expect("fits in 32k");
+    assert!(
+        prepared.sent_bytes < 5_000,
+        "base64 bytes must not inflate sent_bytes: {}",
+        prepared.sent_bytes
+    );
+    assert!(
+        prepared.estimate_tokens >= 1_600,
+        "image tokens must be counted: {}",
+        prepared.estimate_tokens
+    );
+    ctx.observe(
+        prepared.sent_bytes,
+        Some(&Usage {
+            input_tokens: 2_500,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        ctx.ratio(),
+        initial,
+        "multimodal turn must not corrupt text ratio calibration"
+    );
+
+    // Next pure-text turn recalibrates normally.
+    let mut text_convo = Conversation {
+        system: "sys".into(),
+        messages: vec![Message::User {
+            text: "x".repeat(3_600),
+            attachments: Vec::new(),
+        }],
+    };
+    let prepared_text = ctx
+        .prepare(
+            &mut text_convo,
+            &[],
+            &model,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            1,
+        )
+        .await
+        .expect("fits");
+    ctx.observe(
+        prepared_text.sent_bytes,
+        Some(&Usage {
+            input_tokens: 1_000,
+            ..Default::default()
+        }),
+    );
+    assert_ne!(ctx.ratio(), initial, "pure-text turn recalibrates ratio");
+}
+
+/// A PDF whose page-based token estimate exceeds the window ends as `ContextExhausted` before any
+/// over-budget request is sent.
+#[tokio::test]
+async fn oversized_pdf_ends_context_exhausted() {
+    use bee::provider::media::base64_encode;
+    use bee::provider::mock_model::MockModel;
+    use bee::provider::{Attachment, MediaKind};
+
+    // 5-page PDF = 5 * 2200 = 11,000 tokens > 8192-token window.
+    let pdf = b"%PDF-1.4\n/Type /Page\n/Type /Page\n/Type /Page\n/Type /Page\n/Type /Page\n";
+    let att = Attachment {
+        kind: MediaKind::Pdf,
+        data_base64: base64_encode(pdf),
+        byte_len: pdf.len(),
+        name: Some("five.pdf".into()),
+    };
+    let model = MockModel::scripted(vec![
+        Turn {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "p0".into(),
+                name: "read_media".into(),
+                arguments: json!({}),
+            }],
+            reasoning: Vec::new(),
+            stop: StopReason::ToolUse,
+            usage: None,
+        },
+        text("should never run", None),
+    ]);
+    let audit = Arc::new(ScriptedAudit::default());
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit);
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(MediaTool {
+        attachment: att,
+        description: "[attached application/pdf: five.pdf (74 bytes, 5 pages)]".into(),
+    }));
+    let t = run_loop(
+        &model,
+        &scenario("pdf-overflow", &["read_media"], 5, 30),
+        &mut registry,
+        &mut sb,
+        &LoopOptions {
+            context: inputs(8192, true),
+            ..LoopOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(t.status, EpisodeStatus::ContextExhausted { .. }),
+        "{:?}",
+        t.status
+    );
+    assert_eq!(
+        model.seen_attachments_per_turn().len(),
+        1,
+        "second request carrying the 11k-token PDF must never be sent"
+    );
+}
+
+/// End-to-end: `read_file` via `bee file-worker` detects a PNG by magic bytes, returns it as a
+/// `Provenance::Child` attachment, and the mock model records it on the next turn.
+#[tokio::test]
+async fn read_file_media_reaches_model_end_to_end() {
+    use bee::provider::mock_model::MockModel;
+    use bee::provider::{MediaKind, Provenance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = dir.path().join("diagram.bin"); // non-image extension on purpose
+    let png_bytes = make_png(800, 600, 64);
+    std::fs::write(&png_path, &png_bytes).unwrap();
+
+    let model = MockModel::scripted(vec![
+        Turn {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "r1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": png_path }),
+            }],
+            reasoning: Vec::new(),
+            stop: StopReason::ToolUse,
+            usage: None,
+        },
+        text("saw the 800x600 diagram", None),
+    ]);
+
+    let audit = Arc::new(ScriptedAudit::default());
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit);
+    let mut registry = bee::tools::registry_for(&["read_file".into()], None);
+    let t = run_loop(
+        &model,
+        &scenario("e2e-read-media", &["read_file"], 5, 30),
+        &mut registry,
+        &mut sb,
+        &LoopOptions::default(),
+    )
+    .await;
+
+    assert_eq!(t.status, EpisodeStatus::Completed);
+    let recorded = &t.turns[0].calls[0].result;
+    assert!(!recorded.is_error, "{}", recorded.content);
+    assert_eq!(recorded.provenance, Provenance::Child);
+    assert!(
+        recorded.content.contains("image/png") && recorded.content.contains("800x600"),
+        "{}",
+        recorded.content
+    );
+    let seen = model.seen_attachments();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].kind, MediaKind::ImagePng);
+    assert_eq!(seen[0].byte_len, png_bytes.len());
 }

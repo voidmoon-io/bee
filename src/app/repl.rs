@@ -20,8 +20,27 @@ const CMD: &str = "bee repl";
 
 #[derive(Args, Debug)]
 pub struct ReplArgs {
-    #[command(flatten)]
-    pub durable: super::durable::DurableArgs,
+    /// Persist a durable session in this absolute, private directory (requires durable-sessions).
+    #[arg(long, requires = "session_id")]
+    pub session_dir: Option<PathBuf>,
+    /// Stable durable session identity; must match the directory on reopen.
+    #[arg(long, requires = "session_dir")]
+    pub session_id: Option<String>,
+    /// Idempotency key for a durable submission; disallowed in REPL (use --resume).
+    #[arg(long, requires = "session_dir", conflicts_with = "resume")]
+    pub request_id: Option<String>,
+    /// Maximum charged tool attempts per durable submission, including unresolved attempts.
+    #[arg(long, requires = "session_dir")]
+    pub tool_call_limit: Option<u32>,
+    /// Resume a previous session. Without an ID, resumes the latest ordinary session for the
+    /// current working directory; with an ID, resumes that session. When paired with
+    /// `--session-dir`, names the admitted durable request ID to resume/replay.
+    #[arg(long, value_name = "ID", num_args = 0..=1, conflicts_with = "fork")]
+    pub resume: Option<Option<String>>,
+    /// Fork an existing ordinary session into a new session ID (copies conversation history and
+    /// leaves the original record untouched).
+    #[arg(long, value_name = "ID", conflicts_with = "resume")]
+    pub fork: Option<String>,
     /// Provider TOML (which model / endpoint, or a `mock` script). May also come from
     /// configuration.
     #[arg(long)]
@@ -90,6 +109,32 @@ pub struct ReplArgs {
 }
 
 impl ReplArgs {
+    fn durable_args(&self) -> Result<super::durable::DurableArgs, String> {
+        if self.session_dir.is_some() {
+            if self.fork.is_some() {
+                return Err("--fork cannot be used with --session-dir".into());
+            }
+            let resume = match &self.resume {
+                Some(Some(id)) => Some(id.clone()),
+                Some(None) => {
+                    return Err(
+                        "--resume requires a request ID when used with --session-dir".into(),
+                    )
+                }
+                None => None,
+            };
+            Ok(super::durable::DurableArgs {
+                session_dir: self.session_dir.clone(),
+                session_id: self.session_id.clone(),
+                request_id: self.request_id.clone(),
+                resume,
+                tool_call_limit: self.tool_call_limit,
+            })
+        } else {
+            Ok(super::durable::DurableArgs::default())
+        }
+    }
+
     fn flags(&self) -> Flags {
         Flags {
             config: self.config.clone(),
@@ -124,15 +169,69 @@ pub fn main(args: ReplArgs) -> ExitCode {
 }
 
 async fn repl(args: ReplArgs) -> ExitCode {
-    if let Err(error) = args.durable.validate() {
+    let durable_args = match args.durable_args() {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("{CMD}: {error}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    if let Err(error) = durable_args.validate() {
         eprintln!("{CMD}: {error}");
         return ExitCode::from(EX_USAGE);
     }
-    if args.durable.request_id.is_some() {
+    if durable_args.request_id.is_some() {
         eprintln!("{CMD}: use --resume for an admitted request; new REPL submissions receive fresh request IDs");
         return ExitCode::from(EX_USAGE);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // Ordinary session continuity (`--resume` / `--fork`, separate from `--session-dir` durable
+    // sessions): validate and load any requested record upfront so bad IDs or corrupt files fail
+    // immediately before building a sandbox.
+    let ordinary_history_mode = if args.session_dir.is_none() {
+        match (&args.resume, &args.fork) {
+            (Some(maybe_id), None) => Some(HistoryLoadMode::Resume(maybe_id.clone())),
+            (None, Some(id)) => Some(HistoryLoadMode::Fork(id.clone())),
+            (None, None) => Some(HistoryLoadMode::Fresh),
+            (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents both"),
+        }
+    } else {
+        None
+    };
+    let preloaded_history = match &ordinary_history_mode {
+        Some(HistoryLoadMode::Resume(maybe_id)) => {
+            let Some(store) = bee::session::history::SessionStore::default_location() else {
+                eprintln!(
+                    "{CMD}: cannot locate session state directory (set XDG_STATE_HOME or HOME)"
+                );
+                return ExitCode::from(EX_IOERR);
+            };
+            match preload_for_resume(&store, &cwd, maybe_id.as_deref()) {
+                Ok(rec) => Some((store, rec)),
+                Err(e) => {
+                    eprintln!("{CMD}: {e}");
+                    return ExitCode::from(EX_USAGE);
+                }
+            }
+        }
+        Some(HistoryLoadMode::Fork(source_id)) => {
+            let Some(store) = bee::session::history::SessionStore::default_location() else {
+                eprintln!(
+                    "{CMD}: cannot locate session state directory (set XDG_STATE_HOME or HOME)"
+                );
+                return ExitCode::from(EX_IOERR);
+            };
+            match store.load(source_id) {
+                Ok(rec) => Some((store, rec)),
+                Err(e) => {
+                    eprintln!("{CMD}: cannot fork session '{source_id}': {e}");
+                    return ExitCode::from(EX_USAGE);
+                }
+            }
+        }
+        _ => None,
+    };
 
     let cfg = match config::resolve(&cwd, &args.flags()) {
         Ok(c) => c,
@@ -199,14 +298,13 @@ async fn repl(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_USAGE);
         }
     };
-    if args.durable.session_dir.is_some() && cfg.mcp_config.is_some() {
+    if durable_args.session_dir.is_some() && cfg.mcp_config.is_some() {
         eprintln!("{CMD}: durable sessions do not yet support persistent MCP transports");
         return ExitCode::from(EX_USAGE);
     }
 
     #[cfg(feature = "durable-sessions")]
-    let durable = match args
-        .durable
+    let durable = match durable_args
         .open(
             &cfg,
             &cfg.tools,
@@ -242,21 +340,41 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .filter(|p| !p.api_key_env.is_empty())
             .map(|p| p.api_key_env.clone()),
     );
+    let configured_hooks = match cfg.hooks.build_hooks(&strip_env) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{CMD}: invalid [hooks]: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
 
     // The operator is sitting in front of this session, so a capability asked for is a question, not
     // a pre-authorization (024 FR-001). The inline REPL opens its terminal first: the questions asked
     // while the session is built and those asked while it runs share its one line reader.
-    let use_tui = choose_frontend(&args);
+    let mut use_tui = choose_frontend(&args);
+    if use_tui
+        && matches!(
+            ordinary_history_mode,
+            Some(HistoryLoadMode::Resume(_) | HistoryLoadMode::Fork(_))
+        )
+    {
+        eprintln!("{CMD}: --resume/--fork uses the inline REPL; switching off full-screen TUI");
+        use_tui = false;
+    }
     let (consent, consent_rx) = bee::operator::ChannelConsent::new();
-    let (operator, mut terminal, mut tui_consent) = if use_tui {
+    let (questions, question_rx) = bee::operator::QuestionChannel::new();
+    #[cfg_attr(not(feature = "tui"), allow(unused_mut, unused_variables))]
+    let (operator, mut terminal, mut tui_consent, mut tui_questions) = if use_tui {
         // The TUI asks in a modal; the operator reports into each turn's chat once it runs.
         (
             bee::operator::Operator::interactive(
                 consent,
                 std::sync::Arc::new(bee::operator::NullOutput),
-            ),
+            )
+            .with_questions(questions),
             None,
             Some(consent_rx),
+            Some(question_rx),
         )
     } else {
         // Off a terminal there is nobody to ask: the channel's far end is dropped, so every request
@@ -269,14 +387,15 @@ async fn repl(args: ReplArgs) -> ExitCode {
         };
         #[cfg(not(feature = "durable-sessions"))]
         let terminal = ReplTerminal::open();
-        let terminal = terminal.map(|t| t.with_consent(consent_rx));
+        let terminal = terminal.map(|t| t.with_consent(consent_rx).with_questions(question_rx));
         let output: std::sync::Arc<dyn bee::operator::SessionOutput> = match &terminal {
             Ok(t) => t.output(),
             Err(_) => std::sync::Arc::new(bee::operator::NullOutput),
         };
         (
-            bee::operator::Operator::interactive(consent, output),
+            bee::operator::Operator::interactive(consent, output).with_questions(questions),
             Some(terminal),
+            None,
             None,
         )
     };
@@ -328,6 +447,9 @@ async fn repl(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_USAGE);
         }
     };
+    if let Some(esc) = built.escalation.as_mut() {
+        esc.hooks.extend(configured_hooks);
+    }
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &durable {
         built.registry.enable_evidence(session.evidence());
@@ -342,6 +464,22 @@ async fn repl(args: ReplArgs) -> ExitCode {
     }
     let policy_label = policy_label(&cfg, args.host);
 
+    let history = match finalize_history(
+        ordinary_history_mode,
+        preloaded_history,
+        &cwd,
+        session.model.id(),
+        &built.system_prompt,
+        &built.registry,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            let _ = built.shutdown().await;
+            return ExitCode::from(EX_IOERR);
+        }
+    };
+
     let config = ReplConfig {
         // The base prompt: `run_repl` adds the notes for the tools the session holds, as the builder
         // did for the snapshot.
@@ -350,7 +488,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         #[cfg(feature = "durable-sessions")]
         durable_timeout_secs: cfg.timeout_secs,
         #[cfg(feature = "durable-sessions")]
-        durable_tool_call_limit: args.durable.tool_call_limit.unwrap_or(1024),
+        durable_tool_call_limit: durable_args.tool_call_limit.unwrap_or(1024),
         system_prompt: built.system_prompt.clone(),
         agent_turn_budget: cfg.budget,
         policy_label: policy_label.clone(),
@@ -389,7 +527,13 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .map(|h| bee::intercept::pane::pane_source(h.interceptor.clone())),
         context: context_inputs,
         stuck,
+        credits: cfg.credits.clone(),
+        configured_models: std::iter::once(cfg.provider.model.clone())
+            .chain(cfg.providers.values().map(|p| p.model.clone()))
+            .filter(|m| !m.is_empty())
+            .collect(),
         state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
+        history,
         ..ReplConfig::default()
     };
 
@@ -399,18 +543,22 @@ async fn repl(args: ReplArgs) -> ExitCode {
         #[cfg(feature = "tui")]
         {
             if use_tui {
-                if let Err(e) = bee::tui::run(
+                match bee::tui::run(
                     session.model.as_ref(),
                     &mut built.registry,
                     &mut built.sandbox,
                     &config,
                     tui_consent.take(),
+                    tui_questions.take(),
                 )
                 .await
                 {
-                    eprintln!("{CMD}: tui error: {e}");
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("{CMD}: tui error: {e}");
+                        None
+                    }
                 }
-                None
             } else {
                 Some(
                     run_repl(
@@ -490,6 +638,9 @@ fn print_banner(
 ) {
     println!("bee repl");
     println!("  model:  {}", session.model.id());
+    if let Some(hist) = &repl_config.history {
+        println!("  session: {}", hist.id());
+    }
     println!("  policy: {policy_label}");
     println!("  tools:  {}", cfg.tools.join(", "));
     println!("  theme:  {}", bee::viz::theme::active_theme().name);
@@ -564,4 +715,244 @@ fn terminal_rows() -> Option<u16> {
         }
     }
     None
+}
+
+enum HistoryLoadMode {
+    Fresh,
+    Resume(Option<String>),
+    Fork(String),
+}
+
+fn preload_for_resume(
+    store: &bee::session::history::SessionStore,
+    cwd: &std::path::Path,
+    id: Option<&str>,
+) -> Result<bee::session::history::SessionRecord, String> {
+    match id {
+        Some(id) => store
+            .load(id)
+            .map_err(|e| format!("cannot resume session '{id}': {e}")),
+        None => match store.latest_for_workdir(cwd) {
+            Ok(Some(rec)) => Ok(rec),
+            Ok(None) => Err(format!(
+                "no saved session found for working directory {}",
+                cwd.display()
+            )),
+            Err(e) => Err(format!("cannot search saved sessions: {e}")),
+        },
+    }
+}
+
+fn finalize_history(
+    mode: Option<HistoryLoadMode>,
+    preloaded: Option<(
+        bee::session::history::SessionStore,
+        bee::session::history::SessionRecord,
+    )>,
+    cwd: &std::path::Path,
+    model_id: &str,
+    system_prompt: &str,
+    registry: &bee::tools::ToolRegistry,
+) -> Result<Option<bee::session::history::SessionHistoryHandle>, String> {
+    use bee::session::history::{
+        generate_session_id, SessionContext, SessionHistoryHandle, SessionStore,
+    };
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    let ctx = SessionContext::new(
+        model_id,
+        system_prompt,
+        registry.schemas().into_iter().map(|s| s.name),
+    );
+    match mode {
+        HistoryLoadMode::Fresh => Ok(SessionStore::default_location().map(|store| {
+            let id = generate_session_id("repl");
+            SessionHistoryHandle::fresh(store, id, cwd, &ctx)
+        })),
+        HistoryLoadMode::Resume(_) => {
+            let (store, rec) = preloaded.expect("resumed session was preloaded");
+            let notice = format!(
+                "resumed session {} ({} messages)",
+                rec.id,
+                rec.messages.len()
+            );
+            Ok(Some(SessionHistoryHandle::restored(
+                store,
+                rec,
+                &ctx,
+                vec![notice],
+            )))
+        }
+        HistoryLoadMode::Fork(source_id) => {
+            let (store, _source) = preloaded.expect("fork source was preloaded");
+            let forked = store
+                .fork(&source_id, "repl")
+                .map_err(|e| format!("cannot fork session '{source_id}': {e}"))?;
+            let notice = format!(
+                "forked session {source_id} -> {} ({} messages; original untouched)",
+                forked.id,
+                forked.messages.len()
+            );
+            Ok(Some(SessionHistoryHandle::restored(
+                store,
+                forked,
+                &ctx,
+                vec![notice],
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: ReplArgs,
+    }
+
+    #[test]
+    fn repl_cli_parses_resume_with_and_without_id_and_fork() {
+        let latest = Wrapper::try_parse_from(["repl", "--resume", "--host"]).unwrap();
+        assert_eq!(latest.args.resume, Some(None));
+        assert!(latest.args.host);
+        assert!(latest.args.durable_args().unwrap().session_dir.is_none());
+
+        let by_id = Wrapper::try_parse_from(["repl", "--resume", "repl-123"]).unwrap();
+        assert_eq!(by_id.args.resume, Some(Some("repl-123".to_string())));
+
+        let forked = Wrapper::try_parse_from(["repl", "--fork", "repl-123"]).unwrap();
+        assert_eq!(forked.args.fork.as_deref(), Some("repl-123"));
+
+        // Durable invocation keeps working unchanged.
+        let durable = Wrapper::try_parse_from([
+            "repl",
+            "--session-dir",
+            "/tmp/s",
+            "--session-id",
+            "fixture",
+            "--resume",
+            "request",
+        ])
+        .unwrap();
+        let d = durable.args.durable_args().unwrap();
+        assert_eq!(d.session_dir, Some(PathBuf::from("/tmp/s")));
+        assert_eq!(d.session_id.as_deref(), Some("fixture"));
+        assert_eq!(d.resume.as_deref(), Some("request"));
+
+        // Durable --resume without a request ID is refused.
+        let durable_missing_req = Wrapper::try_parse_from([
+            "repl",
+            "--session-dir",
+            "/tmp/s",
+            "--session-id",
+            "fixture",
+            "--resume",
+        ])
+        .unwrap();
+        assert!(durable_missing_req.args.durable_args().is_err());
+
+        // --resume and --fork conflict.
+        assert!(Wrapper::try_parse_from(["repl", "--resume", "--fork", "a"]).is_err());
+    }
+
+    #[test]
+    fn preload_and_finalize_resume_and_fork_preserve_original_and_report_drift() {
+        use bee::provider::Message;
+        use bee::session::history::{SessionContext, SessionRecord, SessionStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let old_ctx = SessionContext::new(
+            "anthropic/claude-sonnet-4-5",
+            "old sys",
+            vec!["bash".to_string()],
+        );
+        let mut rec = SessionRecord::new("repl-orig".into(), &repo, &old_ctx);
+        rec.update(
+            vec![
+                Message::User {
+                    text: "hi".into(),
+                    attachments: Vec::new(),
+                },
+                Message::Assistant {
+                    text: Some("hello".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+            ],
+            &old_ctx,
+        );
+        store.save(&rec).unwrap();
+
+        // Resume latest for workdir.
+        let pre = preload_for_resume(&store, &repo, None).unwrap();
+        assert_eq!(pre.id, "repl-orig");
+        let reg = bee::tools::registry_for(&["bash".into(), "read_file".into()], None);
+        let handle = finalize_history(
+            Some(HistoryLoadMode::Resume(None)),
+            Some((store.clone(), pre)),
+            &repo,
+            "openai/gpt-5",
+            "new sys",
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(handle.id(), "repl-orig");
+        assert_eq!(handle.initial_messages.len(), 2);
+        assert!(
+            handle
+                .startup_notices
+                .iter()
+                .any(|n| n.contains("model changed")),
+            "{:?}",
+            handle.startup_notices
+        );
+        assert!(
+            handle
+                .startup_notices
+                .iter()
+                .any(|n| n.contains("system prompt changed")),
+            "{:?}",
+            handle.startup_notices
+        );
+
+        // Fork produces a new session id and leaves original untouched.
+        let src = store.load("repl-orig").unwrap();
+        let fork_handle = finalize_history(
+            Some(HistoryLoadMode::Fork("repl-orig".into())),
+            Some((store.clone(), src)),
+            &repo,
+            "anthropic/claude-sonnet-4-5",
+            "old sys",
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(fork_handle.id(), "repl-orig");
+        assert_eq!(fork_handle.initial_messages.len(), 2);
+        let new_ctx = SessionContext::new(
+            "anthropic/claude-sonnet-4-5",
+            "old sys",
+            vec!["bash".into()],
+        );
+        fork_handle
+            .save_messages(
+                &[Message::User {
+                    text: "diverged".into(),
+                    attachments: Vec::new(),
+                }],
+                &new_ctx,
+            )
+            .unwrap();
+        assert_eq!(store.load("repl-orig").unwrap().messages.len(), 2);
+        assert_eq!(store.load(&fork_handle.id()).unwrap().messages.len(), 1);
+    }
 }

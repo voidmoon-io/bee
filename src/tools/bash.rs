@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::tools::exec::run_child;
-use crate::tools::{Tool, ToolResult};
+use crate::tools::exec::run_child_streaming;
+use crate::tools::{Tool, ToolOutputSink, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
 
 #[derive(Deserialize)]
@@ -41,16 +41,26 @@ impl Tool for Bash {
     }
 
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        self.call_streaming(arguments, sandbox, None).await
+    }
+
+    async fn call_streaming(
+        &self,
+        arguments: serde_json::Value,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink<'_>>,
+    ) -> ToolResult {
         let args: Args = match serde_json::from_value(arguments) {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
-        run_child(
+        run_child_streaming(
             sandbox,
             "sh",
             &["-c".to_string(), args.command],
             None,
             DEFAULT_OUTPUT_CAP,
+            sink,
         )
         .await
     }

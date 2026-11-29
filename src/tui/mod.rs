@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod message;
 pub mod overlay;
 pub mod panels;
+pub mod question;
 pub mod term;
 pub mod theme_bridge;
 pub mod view;
@@ -32,12 +33,17 @@ use crossterm::event::EventStream;
 use futures_util::StreamExt;
 
 use crate::metrics::Recorder;
-use crate::operator::{ConsentAsk, ConsentReceiver, Decision};
+use crate::operator::{ConsentAsk, ConsentReceiver, Decision, QuestionReceiver};
 use crate::provider::{Conversation, Model};
-use crate::repl::{effective_system_prompt, run_exchange, ReplConfig, SteeringQueue};
+use crate::repl::presentation::{execute_meta_command, CommandAction, SessionLedger};
+use crate::repl::{
+    effective_system_prompt, lock_state, parse_meta_command, run_exchange, ExchangeResult,
+    ReplConfig, ReplSession, SteeringQueue,
+};
 use crate::sandbox::Sandbox;
 use crate::tools::ToolRegistry;
-use crate::tui::events::SessionSink;
+use crate::tui::events::{SessionEvent, SessionSink};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
 use app::{update, App};
@@ -63,16 +69,27 @@ pub async fn run(
     sandbox: &mut Sandbox,
     config: &ReplConfig,
     mut consent: Option<ConsentReceiver>,
-) -> io::Result<()> {
-    // Shared conversation core, identical to the inline REPL's setup (session/mod.rs).
+    mut questions: Option<QuestionReceiver>,
+) -> io::Result<ReplSession> {
+    // Shared conversation core and ledger, identical to the inline REPL's setup.
     let mut conversation = Conversation {
         system: effective_system_prompt(&config.system_prompt, registry),
         messages: Vec::new(),
     };
+    let mut ledger = SessionLedger::new();
     let steering: SteeringQueue = Arc::new(Mutex::new(VecDeque::new()));
     // Lines submitted while a turn ran; each becomes its own turn, in order, once that one ends.
     let mut queued: VecDeque<String> = VecDeque::new();
     let recorder = Recorder::new("tui", format!("tui:{}", std::process::id()));
+
+    // Session-lifetime sink bound once to the Operator so consent/operator lines emitted between
+    // turns are never dropped into a closed per-turn receiver (repl-visibility 07).
+    let (session_sink, mut session_rx) = SessionSink::new();
+    if let Some(esc) = &config.escalation {
+        esc.config
+            .operator
+            .set_output(Arc::new(session_sink.clone()));
+    }
 
     // Enter the alternate screen + raw mode; the panic hook (installed here) restores first. The
     // guard then covers the abnormal exits — an early `?` return or a panic unwinding through the
@@ -80,9 +97,18 @@ pub async fn run(
     let mut terminal = term::init();
     let mut restore_guard = term::RestoreGuard::terminal();
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (calls, verbosity) = {
+        let st = lock_state(config);
+        (st.calls.clone(), st.verbosity.clone())
+    };
     let mut app = App::new(cols, rows)
         .with_visual(config.visual)
-        .with_model(model.id().to_string());
+        .with_model(model.id().to_string())
+        .with_shared_state(calls, verbosity);
+    let hist_path = crate::repl::history_path();
+    if let Some(p) = &hist_path {
+        app.input.load_history(p);
+    }
     // bee's own opening: the header fades up and the footer slides in behind it (US5 §1, FR-026).
     app.chrome_cues
         .extend([effects::Chrome::Header, effects::Chrome::Footer]);
@@ -94,7 +120,7 @@ pub async fn run(
     app.chat.push(ChatMessage::text(
         Role::System,
         format!(
-            "interactive session — {} — type a message, ? for help, q to quit",
+            "interactive session — {} — type /help for commands, ? for keybindings, q to quit",
             model.id()
         ),
     ));
@@ -106,7 +132,7 @@ pub async fn run(
         .as_ref()
         .is_some_and(|s| s.resume_request().is_some())
     {
-        run_turn(
+        let result = run_turn(
             &mut app,
             &mut terminal,
             &mut events,
@@ -120,12 +146,19 @@ pub async fn run(
             &mut queued,
             recorder.as_ref(),
             &mut consent,
+            &mut questions,
+            &session_sink,
+            &mut session_rx,
         )
         .await?;
+        ledger.record_exchange(result);
     }
 
     // The Elm loop: draw, then wait for the next thing that changes the model.
     while !app.should_quit {
+        while let Ok(ev) = session_rx.try_recv() {
+            update(&mut app, Message::session(ev));
+        }
         let now = std::time::Instant::now();
         app.panels.prune(now);
         // The overlay's TTL and its phase changes fire here rather than on a keypress, so a takeover
@@ -137,21 +170,40 @@ pub async fn run(
         refresh_http_pane(&mut app, config);
         terminal.draw(|f| view::view(&mut app, f))?;
 
-        // A submitted line starts a model turn; drive it to completion while still pumping the UI.
+        // A submitted line runs through the shared slash-command router first; anything else starts
+        // a model turn driven to completion while still pumping the UI.
         if let Some(text) = queued.pop_front().or_else(|| app.take_outbox()) {
-            // `/http …` drives the HTTP pane; it never reaches the model.
-            if let Some(cmd) = crate::repl::parse_http_command(&text) {
-                let (msg, is_err) = crate::repl::run_http_command(config.http_pane.as_deref(), cmd);
-                app.system_line(if is_err { format!("error: {msg}") } else { msg });
-                refresh_http_pane(&mut app, config);
-                continue;
+            if let Some(p) = &hist_path {
+                input::InputState::append_history(p, &text);
             }
+            let prompt = match handle_tui_submission(
+                &text,
+                &mut app,
+                &mut conversation,
+                &mut ledger,
+                registry,
+                sandbox,
+                config,
+                model.id(),
+                &session_sink,
+                &mut session_rx,
+            ) {
+                CommandAction::Quit => {
+                    app.should_quit = true;
+                    break;
+                }
+                CommandAction::Handled => {
+                    refresh_http_pane(&mut app, config);
+                    continue;
+                }
+                CommandAction::Send(prompt) => prompt,
+            };
             #[allow(clippy::too_many_arguments)]
-            run_turn(
+            let result = run_turn(
                 &mut app,
                 &mut terminal,
                 &mut events,
-                &text,
+                &prompt,
                 model,
                 &mut conversation,
                 registry,
@@ -161,26 +213,43 @@ pub async fn run(
                 &mut queued,
                 recorder.as_ref(),
                 &mut consent,
+                &mut questions,
+                &session_sink,
+                &mut session_rx,
             )
             .await?;
+            ledger.record_exchange(result);
             continue;
         }
 
-        // Idle: block on a single terminal event, apply it, loop back to redraw — unless the
-        // scheduler says this session owes periodic wakeups (motion, an overlay countdown, or a
-        // panel TTL). With none of those this stays a pure blocking wait (no idle CPU).
-        let next = match tick_interval(&app) {
+        // Idle: wait for terminal input OR a between-turn session/operator event, waking
+        // periodically only when motion, an overlay countdown, or a panel TTL requires it.
+        enum IdleWake {
+            Input(Option<Result<crossterm::event::Event, io::Error>>),
+            Session(Box<SessionEvent>),
+            Tick,
+        }
+        let wake = match tick_interval(&app) {
             Some(period) => tokio::select! {
-                ev = events.next() => ev,
-                _ = tokio::time::sleep(period) => {
-                    app.periodic_redraws += 1;
-                    continue;
-                }
+                ev = events.next() => IdleWake::Input(ev),
+                Some(ev) = session_rx.recv() => IdleWake::Session(Box::new(ev)),
+                _ = tokio::time::sleep(period) => IdleWake::Tick,
             },
-            None => events.next().await,
+            None => tokio::select! {
+                ev = events.next() => IdleWake::Input(ev),
+                Some(ev) = session_rx.recv() => IdleWake::Session(Box::new(ev)),
+            },
         };
-        match next {
-            Some(Ok(ev)) => {
+        match wake {
+            IdleWake::Tick => {
+                app.periodic_redraws += 1;
+                continue;
+            }
+            IdleWake::Session(ev) => {
+                update(&mut app, Message::Session(ev));
+                continue;
+            }
+            IdleWake::Input(Some(Ok(ev))) => {
                 if let Some(msg) = message_from_event(ev) {
                     update(&mut app, msg);
                 }
@@ -189,7 +258,7 @@ pub async fn run(
                 }
             }
             // A read error or the stream ending both mean input is gone — exit cleanly.
-            Some(Err(_)) | None => break,
+            IdleWake::Input(Some(Err(_)) | None) => break,
         }
     }
 
@@ -197,7 +266,46 @@ pub async fn run(
     // so its Drop doesn't restore a second time (contracts/modes-and-cli.md: normal-quit row).
     term::restore();
     restore_guard.disarm();
-    Ok(())
+    Ok(ledger
+        .into_session(conversation, model.id(), config, sandbox)
+        .await)
+}
+
+/// Route a submitted TUI line through the shared slash-command router and fold all emitted
+/// [`SessionEvent`]s immediately into `app`.
+#[allow(clippy::too_many_arguments)]
+fn handle_tui_submission(
+    text: &str,
+    app: &mut App,
+    conversation: &mut Conversation,
+    ledger: &mut SessionLedger,
+    registry: &ToolRegistry,
+    sandbox: &Sandbox,
+    config: &ReplConfig,
+    model_id: &str,
+    sink: &SessionSink,
+    rx: &mut UnboundedReceiver<SessionEvent>,
+) -> CommandAction {
+    let trimmed = text.trim();
+    if let Some(cmd) = parse_meta_command(trimmed) {
+        let action = execute_meta_command(
+            cmd,
+            conversation,
+            ledger,
+            registry,
+            sandbox,
+            config,
+            model_id,
+            sink,
+        );
+        while let Ok(ev) = rx.try_recv() {
+            update(app, Message::session(ev));
+        }
+        action
+    } else {
+        ledger.record_user_message(trimmed);
+        CommandAction::Send(text.to_string())
+    }
 }
 
 /// How long the loop may sleep before it must redraw on its own — the scheduler of FR-002, as a
@@ -262,20 +370,19 @@ async fn run_turn(
     queued: &mut VecDeque<String>,
     recorder: Option<&Recorder>,
     consent: &mut Option<ConsentReceiver>,
-) -> io::Result<()> {
+    questions: &mut Option<QuestionReceiver>,
+    sink: &SessionSink,
+    rx: &mut UnboundedReceiver<SessionEvent>,
+) -> io::Result<ExchangeResult> {
     update(app, Message::ExchangeStarted);
     let started = std::time::Instant::now();
     // A cancelled turn leaves the conversation as it found it, so no half-finished tool call reaches
     // the next request.
     let before = conversation.messages.len();
-    let (sink, mut rx) = SessionSink::new();
-    // The operator reports its decisions into this turn's chat.
-    if let Some(esc) = &config.escalation {
-        esc.config.operator.set_output(Arc::new(sink.clone()));
-    }
     // The reply to the question on screen, if one is.
     let mut asking: Option<oneshot::Sender<Decision>> = None;
-    let cancelled = {
+    let mut question_queue = question::QuestionQueue::new();
+    let finished: Option<ExchangeResult> = {
         let exchange = run_exchange(
             text,
             model,
@@ -283,7 +390,7 @@ async fn run_turn(
             registry,
             sandbox,
             config,
-            &sink,
+            sink,
             steering,
             recorder,
         );
@@ -292,12 +399,13 @@ async fn run_turn(
         // The tick exists only for the duration of a turn — the "on-demand" tick (T018): it paces the
         // "working…" indicator's redraws and idles completely between turns. While effects are running
         // it tightens to the scheduler's 16ms so animations advance smoothly mid-turn (FR-002).
-        let mut turn_done = false;
+        let mut turn_result: Option<ExchangeResult> = None;
         #[cfg(feature = "durable-sessions")]
         let mut cancel_sent = false;
 
         loop {
             settle_consent(app, &mut asking);
+            question_queue.settle(app);
             let now = std::time::Instant::now();
             app.panels.prune(now);
             app.advance_overlay(now);
@@ -310,36 +418,39 @@ async fn run_turn(
             if app.should_quit {
                 #[cfg(feature = "durable-sessions")]
                 if let Some(session) = &config.durable {
-                    if !cancel_sent && !turn_done {
+                    if !cancel_sent && turn_result.is_none() {
                         cancel_sent = session.cancel().is_ok();
                     }
-                    if turn_done {
-                        return Ok(());
+                    if let Some(res) = turn_result.take() {
+                        return Ok(res);
                     }
                 } else {
-                    return Ok(());
+                    return Ok(turn_result.unwrap_or_else(ExchangeResult::cancelled));
                 }
                 #[cfg(not(feature = "durable-sessions"))]
-                return Ok(());
+                return Ok(turn_result.unwrap_or_else(ExchangeResult::cancelled));
             }
 
             tokio::select! {
                 // Guarded so a completed future is never polled again.
-                result = &mut exchange, if !turn_done => {
-                    turn_done = true;
+                result = &mut exchange, if turn_result.is_none() => {
                     // Say how the exchange ended — the same footer as the inline REPL — so a turn
                     // that produced nothing visible still leaves a line. Then fold in the trailing
                     // events, redraw once more via the loop head, and finish.
-                    footer(&sink, &result, started.elapsed(), model.id());
+                    footer(sink, &result, started.elapsed(), model.id());
                     while let Ok(ev) = rx.try_recv() {
                         update(app, Message::session(ev));
                     }
-                    update(app, Message::ExchangeFinished(result.outcome));
+                    update(app, Message::ExchangeFinished(result.outcome.clone()));
+                    turn_result = Some(result);
                 }
                 Some(ev) = rx.recv() => update(app, Message::session(ev)),
                 Some(ask) = next_ask(consent) => {
                     app.ask_consent(ask.request.render_lines());
                     asking = Some(ask.reply);
+                }
+                Some(ask) = question::next_question(questions) => {
+                    question_queue.push(app, ask);
                 }
                 maybe = events.next() => match maybe {
                     Some(Ok(ev)) => {
@@ -354,20 +465,20 @@ async fn run_turn(
                         #[cfg(not(feature = "durable-sessions"))]
                         let durable: Option<&()> = None;
                         // Esc or Ctrl-C: the same cancellation `/cancel` asks for.
-                        if app.take_cancel_request() && !turn_done {
+                        if app.take_cancel_request() && turn_result.is_none() {
                             #[cfg(feature = "durable-sessions")]
                             if let Some(session) = durable {
                                 if let Err(error) = session.cancel() {
-                                    crate::repl::ReplOutput::error(&sink, &error.to_string());
+                                    crate::repl::ReplOutput::error(sink, &error.to_string());
                                 }
                             }
                             if durable.is_none() {
-                                break true;
+                                break None;
                             }
                         }
                         if let Some(text) = app.take_outbox() {
                             match route_mid_turn(text, durable.is_some()) {
-                                MidTurn::Cancel if durable.is_none() => break true,
+                                MidTurn::Cancel if durable.is_none() => break None,
                                 MidTurn::Next(text) => {
                                     app.system_line("queued — sent when this turn ends");
                                     queued.push_back(text);
@@ -380,7 +491,7 @@ async fn run_turn(
                                         _ => session.cancel(),
                                     };
                                     if let Err(error) = admitted {
-                                        crate::repl::ReplOutput::error(&sink, &error.to_string());
+                                        crate::repl::ReplOutput::error(sink, &error.to_string());
                                     }
                                 }
                                 #[cfg(not(feature = "durable-sessions"))]
@@ -388,21 +499,23 @@ async fn run_turn(
                             }
                         }
                     }
-                    Some(Err(_)) | None => return Ok(()),
+                    Some(Err(_)) | None => return Ok(turn_result.unwrap_or_else(ExchangeResult::cancelled)),
                 },
                 _ = tokio::time::sleep(period) => app.periodic_redraws += 1,
             }
 
             // Once the turn has ended and its trailing events are drained, one final redraw + return.
-            if turn_done {
+            if let Some(res) = turn_result.take() {
                 refresh_http_pane(app, config);
                 terminal.draw(|f| view::view(app, f))?;
-                return Ok(());
+                return Ok(res);
             }
         }
     };
+    if let Some(res) = finished {
+        return Ok(res);
+    }
     // Only a non-durable cancel gets here: the exchange (and its in-flight call) is dropped.
-    debug_assert!(cancelled);
     while let Ok(ev) = rx.try_recv() {
         update(app, Message::session(ev));
     }
@@ -412,7 +525,7 @@ async fn run_turn(
         Message::ExchangeFinished(crate::repl::ExchangeOutcome::Terminated("cancelled".into())),
     );
     app.system_line(crate::repl::TURN_CANCELLED);
-    Ok(())
+    Ok(ExchangeResult::cancelled())
 }
 
 /// The per-exchange footer, through the sink like every other session line.
@@ -819,5 +932,284 @@ mod tests {
                 if s.starts_with("— terminated: hook timed out · no text")),
             "{got:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn tui_slash_commands_match_inline_router_and_persist_session_transcript() {
+        use crate::repl::presentation::Verbosity;
+        use crate::tools::registry_for;
+
+        let dir = tempfile::tempdir().unwrap();
+        let save_path = dir.path().join("tui-save.json");
+        let config = ReplConfig {
+            policy_label: "test-policy (enforced)".into(),
+            ..ReplConfig::default()
+        };
+        let registry = registry_for(&["read_file".to_string(), "bash".to_string()], None);
+        let mut sandbox = Sandbox::host(crate::sandbox::key_vars(None));
+        let mut conversation = Conversation {
+            system: "sys".into(),
+            messages: vec![crate::provider::Message::User {
+                text: "prior".into(),
+                attachments: Vec::new(),
+            }],
+        };
+        let mut ledger = SessionLedger::new();
+        let (sink, mut rx) = SessionSink::new();
+        let (calls, verbosity) = {
+            let st = lock_state(&config);
+            (st.calls.clone(), st.verbosity.clone())
+        };
+        let mut app = App::new(120, 40).with_shared_state(calls, verbosity);
+
+        let all_chat = |app: &App| -> String {
+            app.chat
+                .iter()
+                .filter_map(|m| match &m.body {
+                    chat::Body::Text(s) | chat::Body::Markdown(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // /help, /tools, /policy, /skills, /audit, /credits
+        for cmd in [
+            "/help", "/tools", "/policy", "/skills", "/audit", "/credits",
+        ] {
+            assert_eq!(
+                handle_tui_submission(
+                    cmd,
+                    &mut app,
+                    &mut conversation,
+                    &mut ledger,
+                    &registry,
+                    &sandbox,
+                    &config,
+                    "mock/x",
+                    &sink,
+                    &mut rx,
+                ),
+                CommandAction::Handled,
+                "{cmd}"
+            );
+        }
+        let text = all_chat(&app);
+        assert!(text.contains("/credits"), "/help lists /credits:\n{text}");
+        assert!(
+            text.contains("read_file"),
+            "/tools lists read_file:\n{text}"
+        );
+        assert!(
+            text.contains("policy: test-policy (enforced)"),
+            "/policy matches:\n{text}"
+        );
+        assert!(
+            text.contains("no skills discovered"),
+            "/skills matches:\n{text}"
+        );
+        assert!(
+            text.contains("no audit events recorded yet"),
+            "/audit matches:\n{text}"
+        );
+        assert!(
+            text.contains("no credit grants configured"),
+            "/credits matches:\n{text}"
+        );
+
+        // Unknown command gives the exact same error as inline REPL.
+        assert_eq!(
+            handle_tui_submission(
+                "/bogus",
+                &mut app,
+                &mut conversation,
+                &mut ledger,
+                &registry,
+                &sandbox,
+                &config,
+                "mock/x",
+                &sink,
+                &mut rx,
+            ),
+            CommandAction::Handled
+        );
+        assert!(
+            all_chat(&app).contains("error: unknown command: /bogus (try /help)"),
+            "unknown command error:\n{}",
+            all_chat(&app)
+        );
+
+        // /verbose toggles Normal -> Verbose and /verbose quiet sets Quiet.
+        assert_eq!(app.verbosity(), Verbosity::Normal);
+        handle_tui_submission(
+            "/verbose",
+            &mut app,
+            &mut conversation,
+            &mut ledger,
+            &registry,
+            &sandbox,
+            &config,
+            "mock/x",
+            &sink,
+            &mut rx,
+        );
+        assert_eq!(app.verbosity(), Verbosity::Verbose);
+        handle_tui_submission(
+            "/verbose quiet",
+            &mut app,
+            &mut conversation,
+            &mut ledger,
+            &registry,
+            &sandbox,
+            &config,
+            "mock/x",
+            &sink,
+            &mut rx,
+        );
+        assert_eq!(app.verbosity(), Verbosity::Quiet);
+
+        // Record a tool call via TUI SessionEvent, then expand it with /show 1.
+        update(
+            &mut app,
+            Message::session(SessionEvent::ToolCall {
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            }),
+        );
+        update(
+            &mut app,
+            Message::session(SessionEvent::ToolResult {
+                result: crate::tools::ToolResult::ok("pub mod render;\n"),
+                audit: vec![],
+            }),
+        );
+        handle_tui_submission(
+            "/show 1",
+            &mut app,
+            &mut conversation,
+            &mut ledger,
+            &registry,
+            &sandbox,
+            &config,
+            "mock/x",
+            &sink,
+            &mut rx,
+        );
+        assert!(
+            all_chat(&app).contains("pub mod render;"),
+            "/show 1 expands full tool output:\n{}",
+            all_chat(&app)
+        );
+
+        // Normal message + /retry
+        assert_eq!(
+            handle_tui_submission(
+                "check the tests",
+                &mut app,
+                &mut conversation,
+                &mut ledger,
+                &registry,
+                &sandbox,
+                &config,
+                "mock/x",
+                &sink,
+                &mut rx,
+            ),
+            CommandAction::Send("check the tests".into())
+        );
+        assert_eq!(
+            handle_tui_submission(
+                "/retry",
+                &mut app,
+                &mut conversation,
+                &mut ledger,
+                &registry,
+                &sandbox,
+                &config,
+                "mock/x",
+                &sink,
+                &mut rx,
+            ),
+            CommandAction::Send("check the tests".into())
+        );
+
+        // /save writes valid JSON transcript
+        handle_tui_submission(
+            &format!("/save {}", save_path.display()),
+            &mut app,
+            &mut conversation,
+            &mut ledger,
+            &registry,
+            &sandbox,
+            &config,
+            "mock/x",
+            &sink,
+            &mut rx,
+        );
+        let saved = std::fs::read_to_string(&save_path).expect("saved transcript");
+        let parsed: serde_json::Value = serde_json::from_str(&saved).expect("valid json");
+        assert_eq!(parsed["model_id"], "mock/x");
+
+        // /clear clears conversation and TUI chat history
+        handle_tui_submission(
+            "/clear",
+            &mut app,
+            &mut conversation,
+            &mut ledger,
+            &registry,
+            &sandbox,
+            &config,
+            "mock/x",
+            &sink,
+            &mut rx,
+        );
+        assert!(conversation.messages.is_empty());
+        assert_eq!(app.chat.len(), 1, "only the clear ack remains");
+
+        // /quit returns CommandAction::Quit
+        assert_eq!(
+            handle_tui_submission(
+                "/quit",
+                &mut app,
+                &mut conversation,
+                &mut ledger,
+                &registry,
+                &sandbox,
+                &config,
+                "mock/x",
+                &sink,
+                &mut rx,
+            ),
+            CommandAction::Quit
+        );
+
+        // SessionLedger finalizes into a complete ReplSession (backing `--save --tui`).
+        let session = ledger
+            .into_session(conversation, "mock/x", &config, &mut sandbox)
+            .await;
+        assert!(session.transcript.is_some());
+        assert_eq!(session.transcript.unwrap().model_id, "mock/x");
+    }
+
+    #[test]
+    fn session_lifetime_operator_sink_delivers_messages_between_turns() {
+        use crate::operator::{ChannelConsent, Operator};
+        let (consent, _consent_rx) = ChannelConsent::new();
+        let op = Operator::interactive(consent, Arc::new(crate::operator::NullOutput));
+        let (session_sink, mut session_rx) = SessionSink::new();
+        op.set_output(Arc::new(session_sink));
+
+        // Emit a line outside any turn — the receiver is still alive so it is never dropped.
+        op.output().info("granted /tmp/work = write (5 turns)");
+
+        let mut app = App::new(120, 40);
+        let ev = session_rx
+            .try_recv()
+            .expect("between-turn operator event received");
+        update(&mut app, Message::session(ev));
+        assert!(app.chat.iter().any(|m| matches!(
+            &m.body,
+            chat::Body::Text(t) if t.contains("granted /tmp/work = write")
+        )));
     }
 }

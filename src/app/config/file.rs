@@ -94,6 +94,10 @@ pub struct FileConfig {
     /// [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub credits: Option<CreditsSection>,
+    /// Lifecycle hooks (`[[hooks.deny]]` allowed in user and project config; `[[hooks.commands]]`
+    /// is **operator-only** — see [`FileConfig::user_only_sections`]).
+    #[serde(default)]
+    pub hooks: Option<HooksSection>,
 }
 
 /// The `[acp]` table (026 data-model): what an ACP client may bring into a session, how many sessions
@@ -159,6 +163,10 @@ pub use bee::security::SecurityConfig as SecuritySection;
 /// Console balance anchors, and optional organization admin API key variable names. **Operator-only**
 /// — an untrusted repository may never select host admin credentials or spoof billing budgets.
 pub use bee::credits::CreditsConfig as CreditsSection;
+
+/// The `[hooks]` table: narrowing-only `[[hooks.deny]]` rules (allowed in project and user config)
+/// and subprocess `[[hooks.commands]]` (operator-only).
+pub use bee::hooks::HooksConfig as HooksSection;
 
 /// Where the provider TOML lives (the file naming the model, endpoint, and key variable).
 #[derive(Debug, Clone, Deserialize)]
@@ -270,6 +278,12 @@ impl FileConfig {
             found.push((
                 "[credits]",
                 "it names organization admin key variables and billing allotments",
+            ));
+        }
+        if self.hooks.as_ref().is_some_and(|h| !h.commands.is_empty()) {
+            found.push((
+                "[[hooks.commands]]",
+                "a repository may not make bee execute arbitrary host commands",
             ));
         }
         found
@@ -385,6 +399,12 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
             detail,
         })?;
     }
+    if let Some(hooks) = &config.hooks {
+        hooks.validate().map_err(|detail| LoadError::Invalid {
+            path: path.to_path_buf(),
+            detail,
+        })?;
+    }
 
     Ok(Some(Layer {
         origin,
@@ -496,6 +516,7 @@ mod tests {
             ("[security.reproductions.fixture]\nprogram = \"/bin/sh\"\ntimeout_secs = 2\nmax_repetitions = 3\n", "[security]"),
             ("[acp]\nclient_mcp = true\n", "[acp]"),
             ("[[credits.anthropic.grant]]\namount_usd = 200\ngranted = \"2026-10-27\"\nexpires = \"2026-11-30\"\n", "[credits]"),
+            ("[[hooks.commands]]\nevents = [\"before_tool_call\"]\nprogram = \"/bin/true\"\n", "[[hooks.commands]]"),
         ] {
             let path = write(dir.path(), "config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();
@@ -550,6 +571,18 @@ mod tests {
             layer.config.policy.unwrap().path.unwrap(),
             PathBuf::from("dev.toml")
         );
+    }
+
+    #[test]
+    fn project_configuration_may_set_narrowing_deny_hooks_but_not_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let deny_only = write(
+            dir.path(),
+            "deny.toml",
+            "[[hooks.deny]]\ntool = \"bash\"\nargs_pattern = \"rm -rf\"\nreason = \"no\"\n",
+        );
+        let layer = load(&deny_only, Origin::Project).unwrap().unwrap();
+        assert_eq!(layer.config.hooks.unwrap().deny.len(), 1);
     }
 
     #[test]

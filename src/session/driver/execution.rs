@@ -439,7 +439,7 @@ impl Driver {
                             .any(|m| {
                                 matches!(
                                     m,
-                                    Message::User { text }
+                                    Message::User { text, .. }
                                         if text == crate::episode::FINISH_REMINDER
                                 )
                             });
@@ -502,6 +502,7 @@ impl Driver {
                                 output.info(crate::episode::FINISH_REMINDER);
                                 self.journal_mut().conversation.push(Message::User {
                                     text: crate::episode::FINISH_REMINDER.into(),
+                                    attachments: Vec::new(),
                                 });
                                 self.active_mut().step = Step::Model {
                                     operation: None,
@@ -690,6 +691,7 @@ impl Driver {
                             name: call.name.clone(),
                             content: result.content.clone(),
                             is_error: result.is_error,
+                            attachments: result.attachments.clone(),
                         });
                     }
                     self.active_mut()
@@ -807,6 +809,7 @@ impl Driver {
                 name: call.name.clone(),
                 content: result.content.clone(),
                 is_error: true,
+                attachments: Vec::new(),
             });
             if let Some(turn) = self.active_mut().turns.last_mut() {
                 turn.calls.push(RecordedCall {

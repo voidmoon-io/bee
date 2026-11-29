@@ -107,14 +107,21 @@ pub struct ReplConfig {
     /// Stuck detection (025 US2), already validated: the front-end resolves `[stuck]` at start-up so a
     /// bad table is refused before the first message.
     pub stuck: crate::stuck::ResolvedStuck,
+    /// Operator `[credits]` config for `/credits` (non-blocking cached summary).
+    pub credits: crate::credits::CreditsConfig,
+    /// Configured model ids for `/credits` spend-down advice.
+    pub configured_models: Vec<String>,
     /// State that outlives one exchange (025): the context manager and bee's queued notes. Behind a
     /// lock for the reason [`ReplEscalation`] is: [`run_exchange`] takes `&ReplConfig`. Never held
     /// across an `.await`.
     pub state: Mutex<ReplState>,
+    /// Ordinary session continuity record store (`--resume`, `--fork`, `/undo`). `None` disables
+    /// on-disk session history persistence (e.g. unit tests and durable sessions).
+    pub history: Option<crate::session::history::SessionHistoryHandle>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReplState {
     /// Built on first use from [`ReplConfig::context`] and the model's id, unless the front-end built
     /// it at start-up (to report a bad `[context]` before the first message).
@@ -129,6 +136,25 @@ pub struct ReplState {
     /// a call is stamped with. Monotonic across exchanges, and not reset by `/clear` — a lease
     /// outlives the conversation that asked for it.
     pub model_turns: u32,
+    /// Numbered tool-call cards for `/show <n>`, shared with the active front-end output.
+    pub calls: Arc<Mutex<presentation::CallLedger>>,
+    /// Active presentation verbosity (`Verbosity::to_u8`), toggled at runtime via `/verbose`.
+    pub verbosity: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl Default for ReplState {
+    fn default() -> Self {
+        Self {
+            context: None,
+            pending: Vec::new(),
+            stuck: None,
+            model_turns: 0,
+            calls: Arc::new(Mutex::new(presentation::CallLedger::default())),
+            verbosity: Arc::new(std::sync::atomic::AtomicU8::new(
+                presentation::Verbosity::Normal.to_u8(),
+            )),
+        }
+    }
 }
 
 impl ReplState {
@@ -136,9 +162,7 @@ impl ReplState {
     pub fn with_context(context: crate::context::ContextManager) -> ReplState {
         ReplState {
             context: Some(context),
-            pending: Vec::new(),
-            stuck: None,
-            model_turns: 0,
+            ..Self::default()
         }
     }
 
@@ -171,6 +195,7 @@ impl ReplState {
         if let Some(t) = &mut self.stuck {
             t.reset();
         }
+        self.calls.lock().expect("call ledger").clear();
     }
 }
 
@@ -229,7 +254,10 @@ impl Default for ReplConfig {
             http_pane: None,
             context: crate::context::ContextInputs::default(),
             stuck: crate::stuck::ResolvedStuck::default(),
+            credits: crate::credits::CreditsConfig::default(),
+            configured_models: Vec::new(),
             state: Mutex::new(ReplState::default()),
+            history: None,
         }
     }
 }
@@ -284,6 +312,8 @@ pub trait ReplOutput: Send + Sync {
     /// A front-end holding its own copy of the transcript (the TUI's chat pane) overrides this —
     /// otherwise it keeps displaying a conversation the model has already forgotten (010).
     fn clear_history(&self) {}
+    /// Update the active presentation verbosity (`/verbose`). Defaults to a no-op.
+    fn set_verbosity(&self, _level: presentation::Verbosity) {}
     /// A dim per-exchange summary footer. Defaults to [`ReplOutput::info`].
     fn footer(&self, msg: &str) {
         self.info(msg);
@@ -510,10 +540,19 @@ pub enum MetaCommand {
     History,
     /// `/retry` — re-send the last user message.
     Retry,
+    /// `/undo` — drop the last exchange from the conversation and session record (does not undo
+    /// file changes).
+    Undo,
     /// `/help` — list available commands.
     Help,
     /// `/http filter …` — filter the HTTP history pane with a combq query.
     Http(HttpCommand),
+    /// `/credits` — show cached prepaid API credit balance and burn pace.
+    Credits,
+    /// `/show [n]` — print the full arguments, result, and audit events for call `#n` (or the last call).
+    Show(Option<String>),
+    /// `/verbose [quiet|normal|verbose]` — toggle or set call-card verbosity.
+    Verbose(Option<String>),
     /// An unrecognized `/command`.
     Unknown(String),
 }
@@ -547,26 +586,34 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "/system" => MetaCommand::System(arg),
         "/history" => MetaCommand::History,
         "/retry" => MetaCommand::Retry,
+        "/credits" => MetaCommand::Credits,
+        "/show" => MetaCommand::Show(arg),
+        "/verbose" => MetaCommand::Verbose(arg),
+        "/undo" => MetaCommand::Undo,
         "/help" => MetaCommand::Help,
         other => MetaCommand::Unknown(other.to_string()),
     })
 }
 
-const HELP_TEXT: &str = "commands:\n  \
-    /help           show this help\n  \
-    /tools          list the tools the agent has\n  \
-    /policy         show the active policy / enforcement mode\n  \
-    /mcp            show configured MCP servers and the domain policy\n  \
-    /skill [name]   list skills, or load one's instructions into the conversation\n  \
-    /system [text]  show the system prompt, or replace it\n  \
-    /history        show recent messages this session\n  \
-    /http filter q  filter the HTTP history pane with a combq query (no q: clear)\n  \
-    /retry          re-send your last message\n  \
-    /save [path]    write the session transcript to a JSON file (default: bee-repl-session.json)\n  \
-    /audit          summarize the audit events seen so far\n  \
-    /clear          clear the conversation history (keeps the system prompt)\n  \
-    /cancel         while the agent is working: cancel the turn (so does Ctrl-C)\n  \
-    /quit, /exit    end the session (so does Ctrl-C twice, or Ctrl-D)\n\
+pub(crate) const HELP_TEXT: &str = "commands:\n  \
+    /help            show this help\n  \
+    /tools           list the tools the agent has\n  \
+    /policy          show the active policy / enforcement mode\n  \
+    /mcp             show configured MCP servers and the domain policy\n  \
+    /skill [name]    list skills, or load one's instructions into the conversation\n  \
+    /system [text]   show the system prompt, or replace it\n  \
+    /history         show recent messages this session\n  \
+    /http filter q   filter the HTTP history pane with a combq query (no q: clear)\n  \
+    /credits         show cached API credit balance and burn pace\n  \
+    /show [n]        expand full arguments, output, and audit for call #n (default: last)\n  \
+    /verbose [level] toggle verbose output, or set quiet / normal / verbose\n  \
+    /retry           re-send your last message\n  \
+    /undo            drop the last exchange from the conversation (does not undo file changes)\n  \
+    /save [path]     write the session transcript to a JSON file (default: bee-session.json)\n  \
+    /audit           summarize the audit events seen so far\n  \
+    /clear           clear the conversation history (keeps the system prompt)\n  \
+    /cancel          while the agent is working: cancel the turn (so does Ctrl-C)\n  \
+    /quit, /exit     end the session (so does Ctrl-C twice, or Ctrl-D)\n\
     anything else is sent to the agent. while the agent is working, what you type is queued as a \
     steering message and reaches it on its next turn.";
 
@@ -592,7 +639,10 @@ fn drain_steering(queue: &SteeringQueue, convo: &mut Conversation, output: &dyn 
         match next {
             Some(text) => {
                 output.steering(&format!("↳ steering: {text}"));
-                convo.push(Message::User { text });
+                convo.push(Message::User {
+                    text,
+                    attachments: Vec::new(),
+                });
                 drained += 1;
             }
             None => break,
@@ -741,6 +791,35 @@ pub async fn run_exchange(
     steering: &SteeringQueue,
     recorder: Option<&crate::metrics::Recorder>,
 ) -> ExchangeResult {
+    run_exchange_with_attachments(
+        user_message,
+        Vec::new(),
+        model,
+        conversation,
+        registry,
+        sandbox,
+        config,
+        output,
+        steering,
+        recorder,
+    )
+    .await
+}
+
+/// Like [`run_exchange`], carrying multimodal `attachments` on the user's message.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_exchange_with_attachments(
+    user_message: &str,
+    attachments: Vec<crate::provider::Attachment>,
+    model: &dyn Model,
+    conversation: &mut Conversation,
+    registry: &mut ToolRegistry,
+    sandbox: &mut Sandbox,
+    config: &ReplConfig,
+    output: &dyn ReplOutput,
+    steering: &SteeringQueue,
+    recorder: Option<&crate::metrics::Recorder>,
+) -> ExchangeResult {
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &config.durable {
         return crate::session::driver::exchange(
@@ -758,6 +837,7 @@ pub async fn run_exchange(
     }
     conversation.push(Message::User {
         text: user_message.to_string(),
+        attachments,
     });
 
     let mut turns: Vec<TranscriptTurn> = Vec::new();
@@ -869,7 +949,10 @@ pub async fn run_exchange(
         let mut turn_notes: Vec<HarnessNote> = Vec::new();
         for note in sandbox.turn_notes() {
             output.info(&note);
-            conversation.push(Message::User { text: note.clone() });
+            conversation.push(Message::User {
+                text: note.clone(),
+                attachments: Vec::new(),
+            });
             turn_notes.push(HarnessNote::new(NoteKind::Passive, note));
         }
         let queued = std::mem::take(&mut lock_state(config).pending);
@@ -877,6 +960,7 @@ pub async fn run_exchange(
             output.info(&note.text);
             conversation.push(Message::User {
                 text: note.text.clone(),
+                attachments: Vec::new(),
             });
             turn_notes.push(note);
         }
@@ -1035,182 +1119,310 @@ pub async fn run_exchange(
         });
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
-        for tc in &turn.tool_calls {
-            tool_calls += 1;
-            output.tool_call(&tc.name, &tc.arguments);
+        let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
+        let delegator = config.delegation.as_ref().map(|cfg| {
+            crate::delegate::Delegator::new(cfg, model).with_escalation(parent_escalation)
+        });
+        let calls = &turn.tool_calls;
+        let mut next = 0;
+        while next < calls.len() {
+            let (seg_end, fan_out, parallel_batch) = match &delegator {
+                Some(d) if calls[next].name == "task" => {
+                    let run = calls[next..]
+                        .iter()
+                        .take_while(|c| c.name == "task")
+                        .count();
+                    let end = next + run.min(d.config.max_concurrent.max(1));
+                    (end, end - next > 1, false)
+                }
+                _ if crate::call::can_parallelize(registry, &calls[next]) => {
+                    let run = calls[next..]
+                        .iter()
+                        .take_while(|c| crate::call::can_parallelize(registry, c))
+                        .count();
+                    let end = next + run.min(crate::call::MAX_PARALLEL_TOOLS);
+                    (end, false, end - next > 1)
+                }
+                _ => (next + 1, false, false),
+            };
 
-            // The call, start to finish: escalation, the timed attempt, its audit, at most one retry,
-            // the proxy and late drains (024, src/call.rs). A retry shares the call's time limit
-            // (FR-024). The active policy is locked once for the whole call.
-            let mut active_guard = match config.escalation.as_ref() {
-                Some(esc) => Some(esc.active.lock().await),
-                None => None,
-            };
-            let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
-                (Some(esc), Some(active)) => Some(crate::call::Escalation {
-                    config: &esc.config,
-                    active,
-                    lease_turn: model_turn,
-                }),
-                _ => None,
-            };
-            let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
-            let delegator = config.delegation.as_ref().map(|config| {
-                crate::delegate::Delegator::new(config, model).with_escalation(parent_escalation)
-            });
-            let outcome = crate::call::run_call_with(
-                crate::call::CallInput {
-                    call: tc,
-                    turn: model_turn,
-                    origin: crate::sandbox::CallOrigin::Tool,
-                    timeout: crate::call::TimeoutPolicy::PerCall(Duration::from_secs(
-                        config.tool_timeout_secs,
-                    )),
-                },
-                sandbox,
-                registry,
-                escalation,
-                delegator.as_ref(),
-            )
-            .await;
-            drop(active_guard);
-            if let Some(warning) = sandbox.audit_warning() {
-                output.error(&warning);
+            let mut seg: Vec<(usize, crate::call::CallOutcome)> = Vec::new();
+            if parallel_batch {
+                for tc in &calls[next..seg_end] {
+                    output.tool_call(&tc.name, &tc.arguments);
+                }
+                let mut active_guard = match config.escalation.as_ref() {
+                    Some(esc) => Some(esc.active.lock().await),
+                    None => None,
+                };
+                let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
+                    (Some(esc), Some(active)) => Some(crate::call::Escalation {
+                        config: &esc.config,
+                        active,
+                        lease_turn: model_turn,
+                    }),
+                    _ => None,
+                };
+                let outcomes = crate::call::run_parallel_batch(
+                    crate::call::BatchInput {
+                        calls: &calls[next..seg_end],
+                        turn: model_turn,
+                        origin: crate::sandbox::CallOrigin::Tool,
+                        timeout: crate::call::TimeoutPolicy::PerCall(Duration::from_secs(
+                            config.tool_timeout_secs,
+                        )),
+                    },
+                    sandbox,
+                    registry,
+                    escalation,
+                )
+                .await;
+                drop(active_guard);
+                for (k, outcome) in outcomes.into_iter().enumerate() {
+                    seg.push((next + k, outcome));
+                }
+            } else {
+                for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
+                    output.tool_call(&tc.name, &tc.arguments);
+
+                    // The call, start to finish: escalation, the timed attempt, its audit, at most
+                    // one retry, the proxy and late drains (024, src/call.rs). A retry shares the
+                    // call's time limit (FR-024). The active policy is locked once for the call.
+                    let mut active_guard = match config.escalation.as_ref() {
+                        Some(esc) => Some(esc.active.lock().await),
+                        None => None,
+                    };
+                    let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
+                        (Some(esc), Some(active)) => Some(crate::call::Escalation {
+                            config: &esc.config,
+                            active,
+                            lease_turn: model_turn,
+                        }),
+                        _ => None,
+                    };
+                    let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
+                    // A question waits on the operator, so it outlasts the ordinary tool limit.
+                    let tool_timeout = if tc.name == "ask_user" || tc.name == "consult" {
+                        let extra = if tc.name == "consult" { 305 } else { 5 };
+                        registry
+                            .deps()
+                            .operator
+                            .as_ref()
+                            .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
+                                op.timeout().saturating_add(Duration::from_secs(extra))
+                            })
+                    } else {
+                        Duration::from_secs(config.tool_timeout_secs)
+                    };
+                    let tool_name = tc.name.as_str();
+                    let sink = |stream: crate::tools::ToolStream, chunk: &str| {
+                        output.tool_output(tool_name, stream, chunk);
+                    };
+                    let outcome = crate::call::run_call_with_sink(
+                        crate::call::CallInput {
+                            call: tc,
+                            turn: model_turn,
+                            origin: crate::sandbox::CallOrigin::Tool,
+                            timeout: crate::call::TimeoutPolicy::PerCall(tool_timeout),
+                        },
+                        sandbox,
+                        registry,
+                        escalation,
+                        call_delegator.as_ref(),
+                        Some(&sink as &crate::tools::ToolOutputSink<'_>),
+                    )
+                    .await;
+                    drop(active_guard);
+                    let stop = outcome.terminated.is_some()
+                        || outcome.timed_out
+                        || sandbox.check_cleanup().is_err();
+                    seg.push((at, outcome));
+                    if stop {
+                        break;
+                    }
+                }
+
+                // Concurrent `task` fan-out: run the segment's deferred subagents together.
+                if let (true, Some(d)) = (fan_out, delegator.as_ref()) {
+                    let mut slots = Vec::new();
+                    let mut pending = Vec::new();
+                    for (k, (_, o)) in seg.iter_mut().enumerate() {
+                        if let Some(p) = o.pending_delegation.take() {
+                            slots.push(k);
+                            pending.push(*p);
+                        }
+                    }
+                    let runner = d.deferring(false);
+                    let fan_out_deadline =
+                        Instant::now() + Duration::from_secs(config.tool_timeout_secs);
+                    let done = crate::delegate::run_all(
+                        &runner,
+                        &pending,
+                        &*registry,
+                        &*sandbox,
+                        fan_out_deadline,
+                    )
+                    .await;
+                    for (k, done) in slots.into_iter().zip(done) {
+                        seg[k].1.result = done.result;
+                        seg[k].1.delegation = Some(Box::new(done.record));
+                    }
+                }
             }
-            if let Some(detail) = outcome
-                .terminated
-                .as_ref()
-                .cloned()
-                .or_else(|| sandbox.check_cleanup().err())
-            {
-                // Close the `▸ tool` line before the exchange ends, so the call is not left open.
+            next = seg.last().map_or(seg_end, |(at, _)| at + 1);
+
+            for (at, outcome) in seg {
+                let tc = &calls[at];
+                tool_calls += 1;
+                if let Some(warning) = sandbox.audit_warning() {
+                    output.error(&warning);
+                }
+                if let Some(detail) = outcome
+                    .terminated
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| sandbox.check_cleanup().err())
+                {
+                    // Close the `▸ tool` line before the exchange ends, so the call is not left
+                    // open.
+                    let audit: Vec<AuditEvent> = outcome
+                        .audit
+                        .iter()
+                        .chain(&outcome.proxy_audit)
+                        .cloned()
+                        .collect();
+                    output.tool_result(&outcome.result, &audit);
+                    audit_all.extend(outcome.audit_trail().cloned());
+                    recorded.push(outcome.to_recorded(tc));
+                    turns.push(TranscriptTurn {
+                        index: turns.len() as u32,
+                        assistant_text,
+                        calls: recorded,
+                        duration_ms: turn_start.elapsed().as_millis() as u64,
+                        notes: turn_notes,
+                    });
+                    terminate!(detail);
+                }
+                for rec in &outcome.escalations {
+                    let subject = match &rec.trigger {
+                        crate::call::Trigger::Proactive => "capability".to_string(),
+                        crate::call::Trigger::KernelDenial { op, target } => {
+                            format!("{op} {target}")
+                        }
+                        crate::call::Trigger::ProxyRefusal { host, port } => {
+                            format!("http target {host}:{port}")
+                        }
+                    };
+                    report_escalation(output, &subject, &rec.outcome);
+                }
+
+                denials += outcome.tool_denials() as u32;
                 let audit: Vec<AuditEvent> = outcome
                     .audit
                     .iter()
                     .chain(&outcome.proxy_audit)
                     .cloned()
                     .collect();
-                output.tool_result(&outcome.result, &audit);
+                let result = &outcome.result;
+                output.tool_result(result, &audit);
+                for ev in &outcome.proxy_events {
+                    output.proxy_event(ev);
+                }
+                // If the tool produced a visualization (the `render` tool), surface it — routed by
+                // its target: inline into chat, or upserted into a named panel (008-grid-tui,
+                // FR-008). The model still receives only `result.content` (the text summary), never
+                // the art (FR-023).
+                if let Some(spec) = &result.render_spec {
+                    let fx = result.inline_effect.as_ref();
+                    match &result.render_target {
+                        // Legacy results routed panels via `render_target`; honor them for
+                        // back-compat.
+                        crate::render_spec::RenderTarget::Panel { id } => {
+                            output.panel_update(id, spec)
+                        }
+                        // A takeover the gate admitted. `ReplOutput::overlay` defaults to drawing
+                        // it inline, which is the inline REPL's honest degrade — it scrolls, so it
+                        // has no surface to take over. The full-screen front-end overrides it.
+                        crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
+                            output.overlay(spec, *ttl_ms, fx)
+                        }
+                        crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
+                    }
+                }
+                // Then each panel-lifecycle effect, in order (008-grid-tui, US2).
+                for op in &result.panel_ops {
+                    output.panel_op(op);
+                }
+
+                // The model sees the capped result; the record keeps the tool's own (025 FR-022).
+                // What its stub would say is noted now, while the call's audit is at hand (R5).
+                let content = match lock_state(config).context.as_mut() {
+                    Some(ctx) => {
+                        ctx.note_call(
+                            &tc.id,
+                            crate::context::compact::CallNote::from_outcome(tc, &outcome),
+                        );
+                        ctx.cap(&result.content, result.original_len)
+                    }
+                    None => result.content.clone(),
+                };
+                conversation.push(Message::ToolResult {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content,
+                    is_error: result.is_error,
+                    provenance: result.provenance.clone(),
+                    attachments: result.attachments.clone(),
+                });
+                // The session's audit keeps the denial a retry replaced (FR-021).
                 audit_all.extend(outcome.audit_trail().cloned());
                 recorded.push(outcome.to_recorded(tc));
-                turns.push(TranscriptTurn {
-                    index: turns.len() as u32,
-                    assistant_text,
-                    calls: recorded,
-                    duration_ms: turn_start.elapsed().as_millis() as u64,
-                    notes: turn_notes,
-                });
-                terminate!(detail);
-            }
-            for rec in &outcome.escalations {
-                let subject = match &rec.trigger {
-                    crate::call::Trigger::Proactive => "capability".to_string(),
-                    crate::call::Trigger::KernelDenial { op, target } => format!("{op} {target}"),
-                    crate::call::Trigger::ProxyRefusal { host, port } => {
-                        format!("http target {host}:{port}")
+
+                let signal = lock_state(config)
+                    .stuck_for(config.stuck)
+                    .observe(tc, &outcome);
+                match signal {
+                    crate::stuck::StuckSignal::None => {}
+                    crate::stuck::StuckSignal::Remind(r) => {
+                        lock_state(config).pending.push(r.into_note())
                     }
-                };
-                report_escalation(output, &subject, &rec.outcome);
-            }
-
-            denials += outcome.tool_denials() as u32;
-            let audit: Vec<AuditEvent> = outcome
-                .audit
-                .iter()
-                .chain(&outcome.proxy_audit)
-                .cloned()
-                .collect();
-            let result = &outcome.result;
-            output.tool_result(result, &audit);
-            for ev in &outcome.proxy_events {
-                output.proxy_event(ev);
-            }
-            // If the tool produced a visualization (the `render` tool), surface it — routed by its
-            // target: inline into chat, or upserted into a named panel (008-grid-tui, FR-008). The
-            // model still receives only `result.content` (the text summary), never the art (FR-023).
-            if let Some(spec) = &result.render_spec {
-                let fx = result.inline_effect.as_ref();
-                match &result.render_target {
-                    // Legacy results routed panels via `render_target`; honor them for back-compat.
-                    crate::render_spec::RenderTarget::Panel { id } => output.panel_update(id, spec),
-                    // A takeover the gate admitted. `ReplOutput::overlay` defaults to drawing it
-                    // inline, which is the inline REPL's honest degrade — it scrolls, so it has no
-                    // surface to take over. The full-screen front-end overrides it.
-                    crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
-                        output.overlay(spec, *ttl_ms, fx)
-                    }
-                    crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
-                }
-            }
-            // Then each panel-lifecycle effect, in order (008-grid-tui, US2).
-            for op in &result.panel_ops {
-                output.panel_op(op);
-            }
-
-            // The model sees the capped result; the record keeps the tool's own (025 FR-022). What
-            // its stub would say is noted now, while the call's audit is at hand (R5).
-            let content = match lock_state(config).context.as_mut() {
-                Some(ctx) => {
-                    ctx.note_call(
-                        &tc.id,
-                        crate::context::compact::CallNote::from_outcome(tc, &outcome),
-                    );
-                    ctx.cap(&result.content, result.original_len)
-                }
-                None => result.content.clone(),
-            };
-            conversation.push(Message::ToolResult {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                content,
-                is_error: result.is_error,
-                provenance: result.provenance.clone(),
-            });
-            // The session's audit keeps the denial a retry replaced (FR-021).
-            audit_all.extend(outcome.audit_trail().cloned());
-            recorded.push(outcome.to_recorded(tc));
-
-            let signal = lock_state(config)
-                .stuck_for(config.stuck)
-                .observe(tc, &outcome);
-            match signal {
-                crate::stuck::StuckSignal::None => {}
-                crate::stuck::StuckSignal::Remind(r) => {
-                    lock_state(config).pending.push(r.into_note())
-                }
-                crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
-                    output.error(&format!(
-                        "stopped: {tool} was repeated {repeats} times with the same failing result"
-                    ));
-                    // The session goes on, so the conversation must stay well formed: every call the
-                    // model made gets a result, including the ones this stop kept from running.
-                    let ran = recorded.len();
-                    for skipped in &turn.tool_calls[ran..] {
-                        if let Some(ctx) = lock_state(config).context.as_mut() {
-                            ctx.note_call(
-                                &skipped.id,
-                                crate::context::compact::CallNote::not_run(skipped),
-                            );
+                    crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
+                        output.error(&format!(
+                            "stopped: {tool} was repeated {repeats} times with the same failing \
+                             result"
+                        ));
+                        // The session goes on, so the conversation must stay well formed: every
+                        // call the model made gets a result, including the ones this stop kept
+                        // from running.
+                        let ran = recorded.len();
+                        for skipped in &turn.tool_calls[ran..] {
+                            if let Some(ctx) = lock_state(config).context.as_mut() {
+                                ctx.note_call(
+                                    &skipped.id,
+                                    crate::context::compact::CallNote::not_run(skipped),
+                                );
+                            }
+                            conversation.push(Message::ToolResult {
+                                call_id: skipped.id.clone(),
+                                name: skipped.name.clone(),
+                                content: format!(
+                                    "[bee] not run: the exchange was stopped after {tool} was \
+                                     repeated {repeats} times"
+                                ),
+                                is_error: true,
+                                provenance: crate::provider::Provenance::Harness,
+                                attachments: Vec::new(),
+                            });
                         }
-                        conversation.push(Message::ToolResult {
-                            call_id: skipped.id.clone(),
-                            name: skipped.name.clone(),
-                            content: format!(
-                                "[bee] not run: the exchange was stopped after {tool} was repeated \
-                                 {repeats} times"
-                            ),
-                            is_error: true,
-                            provenance: crate::provider::Provenance::Harness,
+                        turns.push(TranscriptTurn {
+                            notes: std::mem::take(&mut turn_notes),
+                            index: turns.len() as u32,
+                            assistant_text,
+                            calls: recorded,
+                            duration_ms: turn_start.elapsed().as_millis() as u64,
                         });
+                        end!(ExchangeOutcome::Stuck { tool, repeats });
                     }
-                    turns.push(TranscriptTurn {
-                        notes: std::mem::take(&mut turn_notes),
-                        index: turns.len() as u32,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: turn_start.elapsed().as_millis() as u64,
-                    });
-                    end!(ExchangeOutcome::Stuck { tool, repeats });
                 }
             }
         }
@@ -1233,7 +1445,7 @@ pub async fn run_exchange(
 
 /// The REPL's session state, recovering from a poisoned lock: the state is plain data, and a panic
 /// elsewhere must not wedge the session.
-fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
+pub(crate) fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
     config.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1421,7 +1633,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 /// Build a session transcript from the accumulated turns. A REPL session always ends `Completed`
 /// (there is no turn limit or deadline that could time it out).
 #[allow(clippy::too_many_arguments)]
-fn build_transcript(
+pub(crate) fn build_transcript(
     model_id: &str,
     started_at: OffsetDateTime,
     start: Instant,
@@ -1460,7 +1672,7 @@ fn build_transcript(
 }
 
 /// Summarize the audit events seen so far: total denials and a per-op breakdown.
-fn audit_summary(audit: &[AuditEvent]) -> String {
+pub(crate) fn audit_summary(audit: &[AuditEvent]) -> String {
     if audit.is_empty() {
         return "no audit events recorded yet.".to_string();
     }
@@ -1483,7 +1695,7 @@ fn audit_summary(audit: &[AuditEvent]) -> String {
 }
 
 /// List discovered skills and their (first-line) descriptions, marking user/model visibility.
-fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
+pub(crate) fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
     if skills.is_empty() {
         return "no skills discovered.".to_string();
     }
@@ -1503,7 +1715,7 @@ fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
 }
 
 /// List the enabled tools and their (first-line) descriptions.
-fn tools_summary(registry: &ToolRegistry) -> String {
+pub(crate) fn tools_summary(registry: &ToolRegistry) -> String {
     let schemas = registry.schemas();
     if schemas.is_empty() {
         return "no tools enabled.".to_string();
@@ -1517,7 +1729,7 @@ fn tools_summary(registry: &ToolRegistry) -> String {
 }
 
 /// Show the most recent user messages this session (capped).
-fn history_summary(log: &[String]) -> String {
+pub(crate) fn history_summary(log: &[String]) -> String {
     if log.is_empty() {
         return "no messages sent yet.".to_string();
     }
@@ -1531,7 +1743,7 @@ fn history_summary(log: &[String]) -> String {
 
 /// The path the input history is persisted to: `$XDG_STATE_HOME/bee/repl_history`, falling back to
 /// `~/.local/state/bee/repl_history`. Creates the parent directory. `None` if neither var is set.
-fn history_path() -> Option<PathBuf> {
+pub(crate) fn history_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
@@ -1552,6 +1764,7 @@ pub struct ReplTerminal {
     hist_path: Option<PathBuf>,
     output: Arc<TerminalOutput>,
     consent_rx: Option<crate::operator::ConsentReceiver>,
+    question_rx: Option<crate::operator::QuestionReceiver>,
 }
 
 impl ReplTerminal {
@@ -1590,12 +1803,19 @@ impl ReplTerminal {
             hist_path,
             output: Arc::new(TerminalOutput::new(printer)),
             consent_rx: None,
+            question_rx: None,
         })
     }
 
     /// Answer consent from `rx`: the operator's questions come here, start-up and in-loop alike.
     pub fn with_consent(mut self, rx: crate::operator::ConsentReceiver) -> Self {
         self.consent_rx = Some(rx);
+        self
+    }
+
+    /// Answer `ask_user` questions from `rx` on the same single terminal reader.
+    pub fn with_questions(mut self, rx: crate::operator::QuestionReceiver) -> Self {
+        self.question_rx = Some(rx);
         self
     }
 
@@ -1661,6 +1881,16 @@ impl ReplTerminal {
 async fn next_ask(
     rx: &mut Option<crate::operator::ConsentReceiver>,
 ) -> Option<crate::operator::ConsentAsk> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next `ask_user` question, or never when there is no channel.
+async fn next_question(
+    rx: &mut Option<crate::operator::QuestionReceiver>,
+) -> Option<crate::operator::QuestionAsk> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1740,12 +1970,81 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
     prompt
 }
 
+/// Build the active session context fingerprint for session-record persistence.
+pub(crate) fn session_context(
+    model_id: &str,
+    system: &str,
+    registry: &ToolRegistry,
+) -> crate::session::history::SessionContext {
+    crate::session::history::SessionContext::new(
+        model_id,
+        system,
+        registry.schemas().into_iter().map(|s| s.name),
+    )
+}
+
+/// Drop the last exchange from `conversation`, synchronize `message_log`/`last_user_message`,
+/// reset transient per-conversation state, and persist the updated session record. Returns the
+/// operator-facing status line and whether it is an error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_undo(
+    conversation: &mut Conversation,
+    exchange_starts: &mut Vec<usize>,
+    message_log: &mut Vec<String>,
+    last_user_message: &mut Option<String>,
+    model_id: &str,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+) -> (String, bool) {
+    #[cfg(feature = "durable-sessions")]
+    if config.durable.is_some() {
+        return (
+            "durable history is retained; /undo is only available in ordinary sessions".to_string(),
+            true,
+        );
+    }
+    let recorded_start = loop {
+        match exchange_starts.pop() {
+            Some(idx) if idx < conversation.messages.len() => break Some(idx),
+            Some(_) => continue,
+            None => break None,
+        }
+    };
+    match crate::session::history::undo_last_exchange(&mut conversation.messages, recorded_start) {
+        Some(dropped) => {
+            lock_state(config).reset();
+            *message_log = conversation
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            *last_user_message = message_log.last().cloned();
+            let mut msg = format!(
+                "undid last exchange (dropped {}). note: /undo only rewinds conversation history \
+                 and does not undo file changes or other tool side effects.",
+                plural(dropped as u32, "message")
+            );
+            if let Some(hist) = &config.history {
+                let ctx = session_context(model_id, &conversation.system, registry);
+                if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+                    msg.push_str(&format!(" (warning: could not update session record: {e})"));
+                }
+            }
+            (msg, false)
+        }
+        None => ("nothing to undo.".to_string(), true),
+    }
+}
+
 /// Drive an interactive REPL session over a ready sandbox: read a user message, run the agent turn
 /// loop (streaming every assistant message, tool call, tool result, and audit denial), then return
 /// to the prompt. While the agent works, whatever the user types is queued as a steering message and
 /// injected on the agent's next turn. Meta-commands (`/help`, `/tools`, `/policy`, `/system`,
-/// `/history`, `/retry`, `/save`, `/audit`, `/clear`, `/quit`) are handled inline. Returns the
-/// [`ReplSession`] record when the user quits or EOF is reached.
+/// `/history`, `/retry`, `/undo`, `/save`, `/audit`, `/clear`, `/quit`) are handled inline. Returns
+/// the [`ReplSession`] record when the user quits or EOF is reached.
 pub async fn run_repl(
     terminal: Result<ReplTerminal, String>,
     model: &dyn Model,
@@ -1753,45 +2052,28 @@ pub async fn run_repl(
     sandbox: &mut Sandbox,
     config: &ReplConfig,
 ) -> ReplSession {
-    let started_at = OffsetDateTime::now_utc();
-    let start = Instant::now();
-
+    let initial_messages = config
+        .history
+        .as_ref()
+        .map(|h| h.initial_messages.clone())
+        .unwrap_or_default();
     let mut conversation = Conversation {
         system: effective_system_prompt(&config.system_prompt, registry),
-        messages: Vec::new(),
+        messages: initial_messages,
     };
-    let mut turns: Vec<TranscriptTurn> = Vec::new();
-    let mut audit_trail: Vec<AuditEvent> = Vec::new();
-    let mut compactions: Vec<crate::transcript::CompactionEvent> = Vec::new();
-    let mut usage_total: Option<Usage> = None;
-    let mut exchanges = 0u32;
-    let mut total_tool_calls = 0u32;
-    let mut total_denials = 0u32;
-    let mut message_log: Vec<String> = Vec::new();
-    let mut last_user_message: Option<String> = None;
-    #[cfg(feature = "durable-sessions")]
-    let mut durable_budget: Option<crate::session::driver::Budget> = None;
+    let mut ledger = presentation::SessionLedger::new();
+    ledger.seed(&conversation.messages);
 
     let terminal = match terminal {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("bee-repl: {e}");
-            let transcript = build_transcript(
-                model.id(),
-                started_at,
-                start,
-                &turns,
-                &audit_trail,
-                usage_total,
-                &compactions,
-                #[cfg(feature = "durable-sessions")]
-                durable_budget.clone(),
-            );
+            eprintln!("bee: {e}");
+            let transcript = ledger.snapshot_transcript(model.id(), config, sandbox);
             return ReplSession {
                 conversation,
-                exchanges,
-                total_tool_calls,
-                total_denials,
+                exchanges: ledger.exchanges,
+                total_tool_calls: ledger.total_tool_calls,
+                total_denials: ledger.total_denials,
                 transcript: Some(transcript),
             };
         }
@@ -1802,9 +2084,15 @@ pub async fn run_repl(
         hist_path,
         output: output_arc,
         consent_rx,
+        question_rx,
     } = terminal;
     let mut consent_rx = consent_rx;
+    let mut question_rx = question_rx;
     let output: &TerminalOutput = &output_arc;
+    {
+        let st = lock_state(config);
+        output.attach_shared(st.calls.clone(), st.verbosity.clone());
+    }
     // The operator's own lines (each consent decision) go to this terminal too.
     let operator = config.escalation.as_ref().map(|e| &e.config.operator);
     if let Some(op) = operator {
@@ -1844,6 +2132,12 @@ pub async fn run_repl(
         "interactive session — {} — type /help for commands",
         model.id()
     ));
+    if let Some(hist) = &config.history {
+        output.info(&format!("session id: {}", hist.id()));
+        for notice in &hist.startup_notices {
+            output.info(notice);
+        }
+    }
 
     // One metrics recorder for the whole session (None if no metrics path is resolvable).
     let recorder = crate::metrics::Recorder::new("repl", format!("repl:{}", std::process::id()));
@@ -1908,108 +2202,22 @@ pub async fn run_repl(
             let mut to_run: Option<String> = None;
             let mut quit = false;
             if let Some(cmd) = parse_meta_command(&line) {
-                match cmd {
-                    MetaCommand::Quit => quit = true,
-                    MetaCommand::Help => output.info(HELP_TEXT),
-                    MetaCommand::Audit => output.info(&audit_summary(&audit_trail)),
-                    MetaCommand::Tools => output.info(&tools_summary(registry)),
-                    MetaCommand::Policy => output.info(&format!("policy: {}", config.policy_label)),
-                    MetaCommand::Mcp => output.info(
-                        config
-                            .mcp_summary
-                            .as_deref()
-                            .unwrap_or("MCP: not configured"),
-                    ),
-                    MetaCommand::Skill(None) => output.info(&skills_summary(&config.skills)),
-                    MetaCommand::Skill(Some(name)) => match config.skills.get(&name) {
-                        Some(skill) => match skill.body() {
-                            Ok(body) => {
-                                output
-                                    .info(&format!("loaded skill '{name}' into the conversation."));
-                                // Show the operator the instructions the agent was just handed. A
-                                // SKILL.md body is markdown by definition (006-skills), so it is
-                                // declared as such rather than guessed at (010).
-                                output.markdown(&body);
-                                to_run = Some(crate::tools::skill::load_message(
-                                    &skill.name,
-                                    &body,
-                                    &serde_json::Value::Null,
-                                ));
-                            }
-                            Err(e) => output.error(&format!("skill '{name}': {e}")),
-                        },
-                        None => output
-                            .error(&format!("unknown skill '{name}'. try /skill to list them.")),
-                    },
-                    MetaCommand::System(None) => {
-                        output.info(&format!("system prompt:\n{}", conversation.system));
-                    }
-                    MetaCommand::System(Some(text)) => {
-                        #[cfg(feature = "durable-sessions")]
-                        if config.durable.is_some() {
-                            output.error("durable sessions bind the system prompt; start a new session to change it");
-                            pending = issue_read(editor, prompt.clone());
-                            continue;
-                        }
-                        conversation.system = text;
-                        output.info("system prompt updated.");
-                    }
-                    MetaCommand::History => output.info(&history_summary(&message_log)),
-                    MetaCommand::Http(cmd) => {
-                        let (msg, is_err) = run_http_command(config.http_pane.as_deref(), cmd);
-                        if is_err {
-                            output.error(&msg);
-                        } else {
-                            output.info(&msg);
-                        }
-                    }
-                    MetaCommand::Retry => match &last_user_message {
-                        Some(m) => to_run = Some(m.clone()),
-                        None => output.error("nothing to retry yet."),
-                    },
-                    MetaCommand::Clear => {
-                        #[cfg(feature = "durable-sessions")]
-                        if config.durable.is_some() {
-                            output.error("durable history is retained; start a new session for an empty conversation");
-                            pending = issue_read(editor, prompt.clone());
-                            continue;
-                        }
-                        conversation.messages.clear();
-                        lock_state(config).reset();
-                        // Before the info line, so a front-end that wipes its transcript still shows the
-                        // acknowledgement afterwards rather than clearing it away again (010).
-                        output.clear_history();
-                        output.info("conversation history cleared (system prompt kept).");
-                    }
-                    MetaCommand::Save(path) => {
-                        let path = path.unwrap_or_else(|| "bee-repl-session.json".to_string());
-                        let mut transcript = build_transcript(
-                            model.id(),
-                            started_at,
-                            start,
-                            &turns,
-                            &audit_trail,
-                            usage_total,
-                            &compactions,
-                            #[cfg(feature = "durable-sessions")]
-                            durable_budget.clone(),
-                        );
-                        transcript.consents = operator.map(|op| op.log()).unwrap_or_default();
-                        // Each MCP server's own kernel events so far (024 FR-027).
-                        transcript.mcp_audit = sandbox.mcp_audit().clone();
-                        transcript.audit_health = sandbox.audit_health();
-                        match std::fs::write(&path, transcript.to_json()) {
-                            Ok(()) => output.info(&format!("saved transcript to {path}")),
-                            Err(e) => output.error(&format!("could not write {path}: {e}")),
-                        }
-                    }
-                    MetaCommand::Unknown(c) => {
-                        output.error(&format!("unknown command: {c} (try /help)"));
-                    }
+                match presentation::execute_meta_command(
+                    cmd,
+                    &mut conversation,
+                    &mut ledger,
+                    registry,
+                    sandbox,
+                    config,
+                    model.id(),
+                    output,
+                ) {
+                    presentation::CommandAction::Quit => quit = true,
+                    presentation::CommandAction::Handled => {}
+                    presentation::CommandAction::Send(prompt) => to_run = Some(prompt),
                 }
             } else {
-                last_user_message = Some(line.clone());
-                message_log.push(line.clone());
+                ledger.record_user_message(&line);
                 to_run = Some(line);
             }
 
@@ -2046,30 +2254,33 @@ pub async fn run_repl(
                 recorder.as_ref(),
             );
             tokio::pin!(fut);
-            // A consent question from the operator, waiting on this terminal's one reader.
-            let mut asking: Option<consent_input::Pending> = None;
+            // Consent and `ask_user` prompts serialized on this terminal's one reader.
+            let mut prompts = consent_input::PromptQueue::new();
             loop {
                 tokio::select! {
                     r = &mut fut => break Some(r),
                     Some(ask) = next_ask(&mut consent_rx) => {
-                        let question = consent_input::Pending::new(ask);
-                        question.show(output);
-                        asking = Some(question);
+                        prompts.push_consent(ask, output);
+                    }
+                    Some(q) = next_question(&mut question_rx) => {
+                        prompts.push_question(q, output);
                     }
                     joined = &mut pending, if !quit_after => {
                         let (mut editor, line_res) = joined.expect("readline task panicked");
                         // `/cancel` or Ctrl-C: cancel the turn. Never sent to the model.
                         let mut cancel = false;
                         match line_res {
-                            Ok(l) if l.trim() == "/cancel" => cancel = true,
+                            Ok(l) if l.trim() == "/cancel" => {
+                                prompts.dismiss_all();
+                                cancel = true;
+                            }
                             Ok(l) => {
                                 let l = l.trim().to_string();
-                                match consent_input::route(&mut asking, &l) {
-                                    consent_input::Routed::Answered => {}
-                                    consent_input::Routed::TooLate => {
-                                        output.info(consent_input::TOO_LATE);
-                                    }
-                                    consent_input::Routed::Steering => {
+                                match prompts.route(&l, output) {
+                                    consent_input::QueueRouted::Answered
+                                    | consent_input::QueueRouted::TooLate
+                                    | consent_input::QueueRouted::Reprompt => {}
+                                    consent_input::QueueRouted::Steering => {
                                         if !l.is_empty() {
                                             remember(&mut editor, &hist_path, &l);
                                             output.steering(&format!("↳ queued: {l}"));
@@ -2081,17 +2292,19 @@ pub async fn run_repl(
                                             }
                                             steering.lock().expect("steering queue").push_back(l);
                                         }
-                                        if let Some(q) = &asking {
-                                            q.show(output);
-                                        }
+                                        prompts.reshow(output);
                                     }
                                 }
                             }
                             // Ctrl-D mid-exchange: quit once this exchange finishes.
-                            Err(ReadlineError::Eof) => quit_after = true,
+                            Err(ReadlineError::Eof) => {
+                                prompts.dismiss_all();
+                                quit_after = true;
+                            }
                             // Ctrl-C mid-exchange cancels the turn; a second one close behind it
                             // also quits.
                             Err(ReadlineError::Interrupted) => {
+                                prompts.dismiss_all();
                                 quit_after |= second_interrupt(&mut last_interrupt);
                                 cancel = true;
                             }
@@ -2115,6 +2328,7 @@ pub async fn run_repl(
                 }
             }
         };
+        let completed = finished.is_some();
         let result = match finished {
             Some(result) => result,
             None => {
@@ -2125,33 +2339,25 @@ pub async fn run_repl(
                 ExchangeResult::cancelled()
             }
         };
-
-        exchanges += 1;
-        total_tool_calls += result.tool_calls;
-        total_denials += result.denials;
-        if let Some(u) = result.usage {
-            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
+        if completed {
+            if conversation.messages.len() > before {
+                ledger.exchange_starts.push(before);
+            }
+            if let Some(hist) = &config.history {
+                let ctx = session_context(model.id(), &conversation.system, registry);
+                if let Err(e) = hist.save_messages(&conversation.messages, &ctx) {
+                    output.error(&format!("session record: {e}"));
+                }
+            }
         }
+
         let footer = exchange_footer(&result, ex_start.elapsed(), model.id());
         if footer_is_alert(&result) {
             output.footer_alert(&footer);
         } else {
             output.footer(&footer);
         }
-        #[cfg(feature = "durable-sessions")]
-        if let Some(budget) = result.durable_budget {
-            durable_budget
-                .get_or_insert_with(Default::default)
-                .reservations
-                .extend(budget.reservations);
-        }
-        // Re-index the exchange's turns into the session-wide sequence before accumulating.
-        for mut t in result.turns {
-            t.index = turns.len() as u32;
-            turns.push(t);
-        }
-        audit_trail.extend(result.audit);
-        compactions.extend(result.compactions);
+        ledger.record_exchange(result);
 
         if quit_after {
             break;
@@ -2160,32 +2366,14 @@ pub async fn run_repl(
 
     output.info(&format!(
         "session ended ({}, {}, {})",
-        plural(exchanges, "exchange"),
-        plural(total_tool_calls, "tool call"),
-        plural(total_denials, "denial")
+        plural(ledger.exchanges, "exchange"),
+        plural(ledger.total_tool_calls, "tool call"),
+        plural(ledger.total_denials, "denial")
     ));
 
-    let mut transcript = build_transcript(
-        model.id(),
-        started_at,
-        start,
-        &turns,
-        &audit_trail,
-        usage_total,
-        &compactions,
-        #[cfg(feature = "durable-sessions")]
-        durable_budget.clone(),
-    );
-    transcript.consents = operator.map(|op| op.log()).unwrap_or_default();
-    transcript.mcp_audit = sandbox.finish_mcp_audit().await;
-    transcript.audit_health = sandbox.audit_health();
-    ReplSession {
-        conversation,
-        exchanges,
-        total_tool_calls,
-        total_denials,
-        transcript: Some(transcript),
-    }
+    ledger
+        .into_session(conversation, model.id(), config, sandbox)
+        .await
 }
 
 #[cfg(test)]
@@ -2411,7 +2599,7 @@ mod tests {
             .messages
             .iter()
             .filter_map(|m| match m {
-                Message::User { text } => Some(text.as_str()),
+                Message::User { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -2505,6 +2693,7 @@ mod tests {
         );
         assert_eq!(parse_meta_command("/history"), Some(MetaCommand::History));
         assert_eq!(parse_meta_command("/retry"), Some(MetaCommand::Retry));
+        assert_eq!(parse_meta_command("/undo"), Some(MetaCommand::Undo));
         assert_eq!(
             parse_meta_command("/system"),
             Some(MetaCommand::System(None))
@@ -2517,6 +2706,20 @@ mod tests {
         assert_eq!(
             parse_meta_command("/save out.json"),
             Some(MetaCommand::Save(Some("out.json".to_string())))
+        );
+        assert_eq!(parse_meta_command("/credits"), Some(MetaCommand::Credits));
+        assert_eq!(parse_meta_command("/show"), Some(MetaCommand::Show(None)));
+        assert_eq!(
+            parse_meta_command("/show 3"),
+            Some(MetaCommand::Show(Some("3".to_string())))
+        );
+        assert_eq!(
+            parse_meta_command("/verbose"),
+            Some(MetaCommand::Verbose(None))
+        );
+        assert_eq!(
+            parse_meta_command("/verbose quiet"),
+            Some(MetaCommand::Verbose(Some("quiet".to_string())))
         );
         assert_eq!(
             parse_meta_command("/bogus"),
@@ -2928,6 +3131,139 @@ mod tests {
         assert_eq!(plural(0, "denial"), "0 denials");
         assert_eq!(plural(2, "exchange"), "2 exchanges");
     }
+
+    #[tokio::test]
+    async fn undo_drops_last_exchange_from_conversation_and_session_record() {
+        use crate::session::history::{SessionContext, SessionHistoryHandle, SessionStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let created = dir.path().join("touched.txt");
+        let cmd = format!("printf kept > {}", created.display());
+        let model = MockModel::scripted(vec![
+            Turn::text("first reply"),
+            Turn::calls(vec![bash_call("c1", &cmd)]),
+            Turn::text("second reply after bash"),
+        ]);
+        let mut registry = registry_for(&["bash".to_string()], None);
+        let mut sb = host_sandbox();
+        let sys = "system prompt";
+        let ctx = SessionContext::new(model.id(), sys, vec!["bash".to_string()]);
+        let handle =
+            SessionHistoryHandle::fresh(store.clone(), "repl-undo-1".into(), dir.path(), &ctx);
+        let config = ReplConfig {
+            system_prompt: sys.into(),
+            history: Some(handle),
+            ..ReplConfig::default()
+        };
+        let mut convo = Conversation {
+            system: sys.into(),
+            messages: Vec::new(),
+        };
+        let out = Collector::default();
+        let steering = empty_steering();
+        let mut exchange_starts = Vec::new();
+        let mut message_log = Vec::new();
+
+        // Exchange 1
+        let start1 = convo.messages.len();
+        message_log.push("first".into());
+        let mut last_user = Some("first".into());
+        run_exchange(
+            "first",
+            &model,
+            &mut convo,
+            &mut registry,
+            &mut sb,
+            &config,
+            &out,
+            &steering,
+            None,
+        )
+        .await;
+        exchange_starts.push(start1);
+        config
+            .history
+            .as_ref()
+            .unwrap()
+            .save_messages(&convo.messages, &ctx)
+            .unwrap();
+        assert_eq!(convo.messages.len(), 2);
+        assert_eq!(last_user.as_deref(), Some("first"));
+
+        // Exchange 2 (with tool call creating a file)
+        let start2 = convo.messages.len();
+        message_log.push("second".into());
+        last_user = Some("second".into());
+        run_exchange(
+            "second",
+            &model,
+            &mut convo,
+            &mut registry,
+            &mut sb,
+            &config,
+            &out,
+            &steering,
+            None,
+        )
+        .await;
+        exchange_starts.push(start2);
+        config
+            .history
+            .as_ref()
+            .unwrap()
+            .save_messages(&convo.messages, &ctx)
+            .unwrap();
+        assert_eq!(convo.messages.len(), 6);
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "kept");
+
+        // Undo exchange 2
+        let (msg, is_err) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            model.id(),
+            &registry,
+            &config,
+        );
+        assert!(!is_err, "{msg}");
+        assert!(msg.contains("does not undo file changes"), "{msg}");
+        assert_eq!(convo.messages.len(), 2);
+        assert_eq!(last_user.as_deref(), Some("first"));
+        // File created by tool call is NOT undone.
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "kept");
+        // Disk record matches the rewound conversation.
+        let reloaded = store.load("repl-undo-1").unwrap();
+        assert_eq!(reloaded.messages.len(), 2);
+
+        // Undo exchange 1
+        let (msg2, is_err2) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            model.id(),
+            &registry,
+            &config,
+        );
+        assert!(!is_err2, "{msg2}");
+        assert!(convo.messages.is_empty());
+        assert_eq!(store.load("repl-undo-1").unwrap().messages.len(), 0);
+
+        // Undo on empty returns error
+        let (msg3, is_err3) = apply_undo(
+            &mut convo,
+            &mut exchange_starts,
+            &mut message_log,
+            &mut last_user,
+            model.id(),
+            &registry,
+            &config,
+        );
+        assert!(is_err3);
+        assert!(msg3.contains("nothing to undo"), "{msg3}");
+    }
 }
 
 #[cfg(all(test, feature = "durable-sessions"))]
@@ -2970,6 +3306,7 @@ mod durable_resume_tests {
                 (editor, Ok("/cancel".into()))
             })),
             hist_path: None,
+            question_rx: None,
             output: Arc::new(TerminalOutput::new(Box::new(terminal::PipePrinter))),
             consent_rx: None,
         };

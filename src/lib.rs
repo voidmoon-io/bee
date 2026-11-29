@@ -38,6 +38,8 @@ pub mod context;
 pub mod episode;
 #[cfg(feature = "findings")]
 pub mod evidence;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod fileops;
 pub mod guidance;
 // The finding ledger (016-native-tools US2). Gated: it is the substrate the security tools write
@@ -65,6 +67,7 @@ pub mod proxy_scope;
 pub use bee_core::proxy_event;
 #[cfg(feature = "acp")]
 pub mod acp;
+pub mod render;
 pub mod render_api;
 pub mod render_spec;
 pub mod repl;

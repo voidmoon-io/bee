@@ -56,14 +56,8 @@ pub fn terminal_dims() -> (u16, bool) {
 /// it is the source split into lines: the markdown parser is `tui`-gated on purpose (a batch run has
 /// no chat pane and should not carry one), and markdown source is designed to read as plain text —
 /// so the fallback shows the block as written rather than as nothing (010).
-#[cfg(feature = "tui")]
 fn markdown_rows(content: &str, width: u16) -> Vec<Line<'static>> {
-    crate::tui::markdown::render(content, width)
-}
-
-#[cfg(not(feature = "tui"))]
-fn markdown_rows(content: &str, _width: u16) -> Vec<Line<'static>> {
-    content.lines().map(|l| Line::raw(l.to_string())).collect()
+    crate::render::markdown::render_lines(content, width)
 }
 
 /// The deterministic terminal-row height a spec occupies at `width` (before the [`MAX_HEIGHT`] clamp).

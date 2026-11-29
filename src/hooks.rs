@@ -15,6 +15,14 @@
 //! [`crate::call::run_call`]; `TurnStart` by [`crate::turn::turn_start`], at the top of every model
 //! turn in both loops. Every event offered here is dispatched, and every flow is acted on (FR-033).
 
+use std::process::Stdio;
+use std::time::Duration;
+
+use globset::{Glob, GlobMatcher};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use crate::grants::{GrantDelta, GrantId};
 use crate::provider::ToolCall;
 
@@ -195,6 +203,465 @@ pub(crate) async fn dispatch_bounded(
         })
 }
 
+/// Default per-invocation timeout for subprocess lifecycle hooks (seconds).
+pub const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum per-invocation timeout for subprocess lifecycle hooks (seconds).
+pub const MAX_COMMAND_HOOK_TIMEOUT_SECS: u64 = 60;
+
+/// Maximum bytes read from a subprocess hook's stdout or stderr.
+const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum compiled regex size for `[[hooks.deny]]` `args_pattern` (1 MiB).
+const MAX_REGEX_BYTES: usize = 1024 * 1024;
+
+/// Declarative `[hooks]` configuration:
+/// - `[[hooks.deny]]`: narrowing-only tool-call refusal rules (allowed in user, project, and
+///   explicit config; can only refuse tool calls, never allow or widen).
+/// - `[[hooks.commands]]`: operator-only subprocess lifecycle hooks (allowed ONLY in trusted user
+///   and explicit config; rejected in project config).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub deny: Vec<DenyHookRule>,
+    #[serde(default)]
+    pub commands: Vec<CommandHookConfig>,
+}
+
+/// One narrowing-only refusal rule (`[[hooks.deny]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenyHookRule {
+    /// Exact tool name or glob pattern (e.g. `"bash"`, `"mcp__*"`, `"*"`).
+    pub tool: String,
+    /// Optional regex matched against the JSON-serialized tool arguments. When omitted, every call
+    /// to a matching tool is refused.
+    #[serde(default)]
+    pub args_pattern: Option<String>,
+    /// Reason returned to the model when the call is refused.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Lifecycle event names selectable in `[[hooks.commands]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEventName {
+    TurnStart,
+    BeforeModelCall,
+    BeforeToolCall,
+    AfterToolResult,
+}
+
+impl HookEventName {
+    fn kind(self) -> StepEventKind {
+        match self {
+            HookEventName::TurnStart => StepEventKind::TurnStart,
+            HookEventName::BeforeModelCall => StepEventKind::BeforeModelCall,
+            HookEventName::BeforeToolCall => StepEventKind::BeforeToolCall,
+            HookEventName::AfterToolResult => StepEventKind::AfterToolResult,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            HookEventName::TurnStart => "turn_start",
+            HookEventName::BeforeModelCall => "before_model_call",
+            HookEventName::BeforeToolCall => "before_tool_call",
+            HookEventName::AfterToolResult => "after_tool_result",
+        }
+    }
+}
+
+/// One operator-only subprocess lifecycle hook (`[[hooks.commands]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandHookConfig {
+    /// Which lifecycle events invoke this command.
+    pub events: Vec<HookEventName>,
+    /// Executable path or program name (invoked directly without a shell).
+    pub program: String,
+    /// Fixed arguments passed to `program`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional tool-name glob filter for tool events (`before_tool_call`, `after_tool_result`).
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Per-invocation timeout in seconds (default 10, max 60).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl HooksConfig {
+    /// Combine two layers by appending rules. A later layer (such as project config) can only add
+    /// narrowing `deny` rules, never remove or weaken rules from an earlier layer.
+    pub fn merge(mut self, later: HooksConfig) -> HooksConfig {
+        self.deny.extend(later.deny);
+        self.commands.extend(later.commands);
+        self
+    }
+
+    /// Validate every configured deny rule and command hook before a session starts.
+    pub fn validate(&self) -> Result<(), String> {
+        for (i, rule) in self.deny.iter().enumerate() {
+            compile_deny_rule(rule).map_err(|e| format!("hooks.deny[{i}]: {e}"))?;
+        }
+        for (i, cmd) in self.commands.iter().enumerate() {
+            compile_command_hook(cmd, &[]).map_err(|e| format!("hooks.commands[{i}]: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Compile all configured hooks into [`LoopHook`] instances. `strip_env` lists sensitive
+    /// environment variable names removed from subprocess hook environments.
+    pub fn build_hooks(&self, strip_env: &[String]) -> Result<Vec<Box<dyn LoopHook>>, String> {
+        let mut out: Vec<Box<dyn LoopHook>> = Vec::new();
+        if !self.deny.is_empty() {
+            let mut rules = Vec::with_capacity(self.deny.len());
+            for (i, rule) in self.deny.iter().enumerate() {
+                rules.push(compile_deny_rule(rule).map_err(|e| format!("hooks.deny[{i}]: {e}"))?);
+            }
+            out.push(Box::new(DenyRulesHook { rules }));
+        }
+        for (i, cmd) in self.commands.iter().enumerate() {
+            let hook = compile_command_hook(cmd, strip_env)
+                .map_err(|e| format!("hooks.commands[{i}]: {e}"))?;
+            out.push(Box::new(hook));
+        }
+        Ok(out)
+    }
+}
+
+struct CompiledDenyRule {
+    tool_raw: String,
+    tool: GlobMatcher,
+    args_pattern: Option<Regex>,
+    reason: Option<String>,
+}
+
+fn compile_deny_rule(rule: &DenyHookRule) -> Result<CompiledDenyRule, String> {
+    if rule.tool.trim().is_empty() {
+        return Err("tool pattern must not be empty".into());
+    }
+    let tool = Glob::new(&rule.tool)
+        .map_err(|e| format!("invalid tool glob '{}': {e}", rule.tool))?
+        .compile_matcher();
+    let args_pattern = match &rule.args_pattern {
+        Some(pat) => {
+            if pat.is_empty() {
+                return Err("args_pattern must not be empty when set".into());
+            }
+            let re = RegexBuilder::new(pat)
+                .size_limit(MAX_REGEX_BYTES)
+                .build()
+                .map_err(|e| format!("invalid args_pattern regex: {e}"))?;
+            Some(re)
+        }
+        None => None,
+    };
+    Ok(CompiledDenyRule {
+        tool_raw: rule.tool.clone(),
+        tool,
+        args_pattern,
+        reason: rule.reason.clone(),
+    })
+}
+
+/// Narrowing-only hook built from `[[hooks.deny]]`: can only return `Continue` or `Deny`.
+struct DenyRulesHook {
+    rules: Vec<CompiledDenyRule>,
+}
+
+#[async_trait::async_trait]
+impl LoopHook for DenyRulesHook {
+    fn observes(&self, kind: StepEventKind) -> bool {
+        kind == StepEventKind::BeforeToolCall
+    }
+
+    async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+        let StepEvent::BeforeToolCall(call) = ev else {
+            return Flow::Continue;
+        };
+        let mut args_json: Option<String> = None;
+        for rule in &self.rules {
+            if !rule.tool.is_match(&call.name) {
+                continue;
+            }
+            if let Some(re) = &rule.args_pattern {
+                let text = args_json.get_or_insert_with(|| call.arguments.to_string());
+                if !re.is_match(text) {
+                    continue;
+                }
+            }
+            let reason = rule.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "tool '{}' denied by hooks.deny rule ({})",
+                    call.name, rule.tool_raw
+                )
+            });
+            return Flow::Deny(reason);
+        }
+        Flow::Continue
+    }
+}
+
+struct CommandHook {
+    events: Vec<StepEventKind>,
+    program: String,
+    args: Vec<String>,
+    tool_filter: Option<GlobMatcher>,
+    timeout: Duration,
+    strip_env: Vec<String>,
+}
+
+fn compile_command_hook(
+    cfg: &CommandHookConfig,
+    strip_env: &[String],
+) -> Result<CommandHook, String> {
+    if cfg.events.is_empty() {
+        return Err("events must list at least one lifecycle event".into());
+    }
+    if cfg.program.trim().is_empty() || cfg.program.contains('\0') {
+        return Err("program must be a non-empty executable path or name".into());
+    }
+    let tool_filter = match &cfg.tool {
+        Some(pat) => {
+            if pat.trim().is_empty() {
+                return Err("tool filter must not be empty when set".into());
+            }
+            Some(
+                Glob::new(pat)
+                    .map_err(|e| format!("invalid tool glob '{pat}': {e}"))?
+                    .compile_matcher(),
+            )
+        }
+        None => None,
+    };
+    let timeout_secs = match cfg.timeout_secs {
+        Some(0) => return Err("timeout_secs must be at least 1".into()),
+        Some(n) if n > MAX_COMMAND_HOOK_TIMEOUT_SECS => {
+            return Err(format!(
+                "timeout_secs ({n}) exceeds maximum ({MAX_COMMAND_HOOK_TIMEOUT_SECS})"
+            ));
+        }
+        Some(n) => n,
+        None => DEFAULT_COMMAND_HOOK_TIMEOUT_SECS,
+    };
+    let events = cfg.events.iter().map(|e| e.kind()).collect();
+    Ok(CommandHook {
+        events,
+        program: cfg.program.clone(),
+        args: cfg.args.clone(),
+        tool_filter,
+        timeout: Duration::from_secs(timeout_secs),
+        strip_env: strip_env.to_vec(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum CommandHookResponse {
+    Continue,
+    Deny { reason: Option<String> },
+    Terminate { reason: Option<String> },
+}
+
+fn event_payload<'a>(
+    ev: &StepEvent<'a>,
+) -> Option<(HookEventName, Option<&'a str>, serde_json::Value)> {
+    match ev {
+        StepEvent::TurnStart { turn } => Some((
+            HookEventName::TurnStart,
+            None,
+            serde_json::json!({
+                "event": HookEventName::TurnStart.as_str(),
+                "turn": turn,
+            }),
+        )),
+        StepEvent::BeforeModelCall { convo, schemas } => Some((
+            HookEventName::BeforeModelCall,
+            None,
+            serde_json::json!({
+                "event": HookEventName::BeforeModelCall.as_str(),
+                "message_count": convo.messages.len(),
+                "tool_count": schemas.len(),
+            }),
+        )),
+        StepEvent::BeforeToolCall(call) => Some((
+            HookEventName::BeforeToolCall,
+            Some(call.name.as_str()),
+            serde_json::json!({
+                "event": HookEventName::BeforeToolCall.as_str(),
+                "call_id": call.id,
+                "tool": call.name,
+                "arguments": call.arguments,
+            }),
+        )),
+        StepEvent::AfterToolResult {
+            call,
+            result,
+            audit,
+        } => {
+            let denials = audit.iter().filter(|e| e.decision == "denied").count();
+            Some((
+                HookEventName::AfterToolResult,
+                Some(call.name.as_str()),
+                serde_json::json!({
+                    "event": HookEventName::AfterToolResult.as_str(),
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "is_error": result.is_error,
+                    "denials": denials,
+                }),
+            ))
+        }
+        StepEvent::KernelDenial { .. } | StepEvent::ProxyRefusal { .. } => None,
+    }
+}
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut buf = Vec::new();
+    let mut capped = reader.take((limit + 1) as u64);
+    capped.read_to_end(&mut buf).await?;
+    let overflow = buf.len() > limit;
+    if overflow {
+        buf.truncate(limit);
+    }
+    Ok((buf, overflow))
+}
+
+#[async_trait::async_trait]
+impl LoopHook for CommandHook {
+    fn observes(&self, kind: StepEventKind) -> bool {
+        self.events.contains(&kind)
+    }
+
+    async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+        let Some((event_name, tool_name, payload)) = event_payload(ev) else {
+            return Flow::Continue;
+        };
+        if let (Some(filter), Some(tool)) = (&self.tool_filter, tool_name) {
+            if !filter.is_match(tool) {
+                return Flow::Continue;
+            }
+        }
+        let Ok(input_bytes) = serde_json::to_vec(&payload) else {
+            return Flow::Terminate(format!(
+                "hook '{}' failed to encode event payload",
+                self.program
+            ));
+        };
+
+        let run = async {
+            let mut cmd = tokio::process::Command::new(&self.program);
+            cmd.args(&self.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for var in &self.strip_env {
+                cmd.env_remove(var);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("hook '{}' failed to start: {e}", self.program))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(&input_bytes).await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(format!("hook '{}' stdin error: {e}", self.program));
+                    }
+                }
+                drop(stdin);
+            }
+
+            let mut stdout_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("hook '{}' missing stdout pipe", self.program))?;
+            let mut stderr_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| format!("hook '{}' missing stderr pipe", self.program))?;
+
+            let (out_res, err_res, status_res) = tokio::join!(
+                read_bounded(&mut stdout_pipe, MAX_HOOK_OUTPUT_BYTES),
+                read_bounded(&mut stderr_pipe, MAX_HOOK_OUTPUT_BYTES),
+                child.wait()
+            );
+
+            let (stdout, stdout_overflow) =
+                out_res.map_err(|e| format!("hook '{}' stdout read error: {e}", self.program))?;
+            let (stderr, _) =
+                err_res.map_err(|e| format!("hook '{}' stderr read error: {e}", self.program))?;
+            let status =
+                status_res.map_err(|e| format!("hook '{}' wait error: {e}", self.program))?;
+
+            if !status.success() {
+                let err_preview = String::from_utf8_lossy(&stderr);
+                let err_line = crate::safe_text::safe_line(err_preview.trim());
+                let detail = if err_line.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err_line}")
+                };
+                return Err(format!("hook '{}' failed ({status}){detail}", self.program));
+            }
+            if stdout_overflow {
+                return Err(format!(
+                    "hook '{}' stdout exceeded {MAX_HOOK_OUTPUT_BYTES} bytes",
+                    self.program
+                ));
+            }
+            let text = std::str::from_utf8(&stdout)
+                .map_err(|_| format!("hook '{}' produced non-UTF-8 stdout", self.program))?
+                .trim();
+            if text.is_empty() {
+                return Ok(Flow::Continue);
+            }
+            let resp: CommandHookResponse = serde_json::from_str(text).map_err(|e| {
+                format!(
+                    "hook '{}' returned invalid JSON response: {e}",
+                    self.program
+                )
+            })?;
+            Ok(match resp {
+                CommandHookResponse::Continue => Flow::Continue,
+                CommandHookResponse::Deny { reason } => {
+                    let why =
+                        reason.unwrap_or_else(|| format!("refused by hook '{}'", self.program));
+                    if event_name == HookEventName::BeforeToolCall {
+                        Flow::Deny(why)
+                    } else {
+                        Flow::Terminate(format!(
+                            "hook '{}' denied {}: {why}",
+                            self.program,
+                            event_name.as_str()
+                        ))
+                    }
+                }
+                CommandHookResponse::Terminate { reason } => Flow::Terminate(
+                    reason.unwrap_or_else(|| format!("terminated by hook '{}'", self.program)),
+                ),
+            })
+        };
+
+        match tokio::time::timeout(self.timeout, run).await {
+            Ok(Ok(flow)) => flow,
+            Ok(Err(reason)) => Flow::Terminate(reason),
+            Err(_) => Flow::Terminate(format!(
+                "hook '{}' timed out after {}s",
+                self.program,
+                self.timeout.as_secs()
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +773,233 @@ mod tests {
     async fn all_continue_yields_nothing() {
         let hooks = at_turn(vec![Flow::Continue, Flow::Continue]);
         assert_eq!(dispatch(&hooks, &turn_ev()).await, Dispatch::default());
+    }
+
+    fn call(name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: args,
+        }
+    }
+
+    #[tokio::test]
+    async fn deny_rules_hook_matches_glob_and_args_and_never_widens() {
+        let cfg = HooksConfig {
+            deny: vec![
+                DenyHookRule {
+                    tool: "bash".into(),
+                    args_pattern: Some(r"rm\s+-rf".into()),
+                    reason: Some("destructive rm blocked".into()),
+                },
+                DenyHookRule {
+                    tool: "mcp__*".into(),
+                    args_pattern: None,
+                    reason: None,
+                },
+            ],
+            commands: Vec::new(),
+        };
+        let hooks = cfg.build_hooks(&[]).unwrap();
+
+        let bad_bash = call("bash", serde_json::json!({"command": "rm -rf /tmp/x"}));
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&bad_bash)).await;
+        assert_eq!(d.deny.as_deref(), Some("destructive rm blocked"));
+        assert_eq!(d.escalate, None);
+
+        let safe_bash = call("bash", serde_json::json!({"command": "ls -la"}));
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&safe_bash)).await;
+        assert_eq!(d, Dispatch::default());
+
+        let mcp = call("mcp__github__delete", serde_json::json!({}));
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&mcp)).await;
+        assert!(d.deny.as_deref().unwrap().contains("mcp__*"));
+
+        // Merging two layers only adds deny rules; an empty later layer never clears earlier rules.
+        let merged = cfg.merge(HooksConfig::default());
+        assert_eq!(merged.deny.len(), 2);
+    }
+
+    #[test]
+    fn hooks_config_validation_rejects_invalid_globs_regexes_and_timeouts() {
+        let bad_glob = HooksConfig {
+            deny: vec![DenyHookRule {
+                tool: "[unclosed".into(),
+                args_pattern: None,
+                reason: None,
+            }],
+            commands: Vec::new(),
+        };
+        assert!(bad_glob.validate().is_err());
+
+        let bad_regex = HooksConfig {
+            deny: vec![DenyHookRule {
+                tool: "bash".into(),
+                args_pattern: Some("(".into()),
+                reason: None,
+            }],
+            commands: Vec::new(),
+        };
+        assert!(bad_regex.validate().is_err());
+
+        let bad_timeout = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/true".into(),
+                args: Vec::new(),
+                tool: None,
+                timeout_secs: Some(0),
+            }],
+        };
+        assert!(bad_timeout.validate().is_err());
+
+        let empty_events = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: Vec::new(),
+                program: "/bin/true".into(),
+                args: Vec::new(),
+                tool: None,
+                timeout_secs: None,
+            }],
+        };
+        assert!(empty_events.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn command_hook_continue_deny_and_fail_closed_on_errors() {
+        let tc = call("bash", serde_json::json!({"command": "echo hi"}));
+
+        // 1. Exit 0 with empty stdout -> Continue
+        let ok_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "cat >/dev/null".into()],
+                tool: Some("bash".into()),
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = ok_cfg.build_hooks(&[]).unwrap();
+        assert_eq!(
+            dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await,
+            Dispatch::default()
+        );
+
+        // 2. Exit 0 with {"action":"deny","reason":"nope"} -> Flow::Deny
+        let deny_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"printf '{"action":"deny","reason":"blocked by script"}'"#.into(),
+                ],
+                tool: None,
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = deny_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert_eq!(d.deny.as_deref(), Some("blocked by script"));
+        assert_eq!(d.terminate, None);
+
+        // 3. Non-zero exit -> fail-closed Terminate
+        let fail_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo boom >&2; exit 2".into()],
+                tool: None,
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = fail_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate.as_deref().is_some_and(|m| m.contains("boom")),
+            "{d:?}"
+        );
+
+        // 4. Missing executable -> fail-closed Terminate
+        let missing_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/nonexistent/bee-hook-binary".into(),
+                args: Vec::new(),
+                tool: None,
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = missing_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("failed to start")),
+            "{d:?}"
+        );
+
+        // 5. Invalid JSON or disallowed action ("allow"/"escalate") -> fail-closed Terminate
+        let bad_json_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), r#"printf '{"action":"escalate"}'"#.into()],
+                tool: None,
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = bad_json_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("invalid JSON response")),
+            "{d:?}"
+        );
+
+        // 6. Timeout -> fail-closed Terminate
+        let slow_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 10".into()],
+                tool: None,
+                timeout_secs: Some(1),
+            }],
+        };
+        let hooks = slow_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out")),
+            "{d:?}"
+        );
+
+        // 7. Non-matching tool filter skips execution (even if program doesn't exist)
+        let filtered_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/nonexistent/never-invoked".into(),
+                args: Vec::new(),
+                tool: Some("write_file".into()),
+                timeout_secs: Some(5),
+            }],
+        };
+        let hooks = filtered_cfg.build_hooks(&[]).unwrap();
+        assert_eq!(
+            dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await,
+            Dispatch::default()
+        );
     }
 }

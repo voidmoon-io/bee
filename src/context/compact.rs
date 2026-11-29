@@ -82,6 +82,7 @@ impl CallNote {
         } else {
             NoteOutcome::Ok
         };
+        let att_bytes: usize = result.attachments.iter().map(|a| a.byte_len).sum();
         CallNote {
             tool: call.name.clone(),
             args_short: args_short(call),
@@ -89,7 +90,8 @@ impl CallNote {
             original_bytes: result
                 .original_len
                 .unwrap_or(result.content.len())
-                .max(result.content.len()),
+                .max(result.content.len())
+                .saturating_add(att_bytes),
             denials: cap_denials(denials),
         }
     }
@@ -106,7 +108,13 @@ impl CallNote {
     }
 
     /// A note from the message alone, for a result pushed without one.
-    fn from_message(name: &str, content: &str, is_error: bool) -> CallNote {
+    fn from_message(
+        name: &str,
+        content: &str,
+        is_error: bool,
+        attachments: &[crate::provider::Attachment],
+    ) -> CallNote {
+        let att_bytes: usize = attachments.iter().map(|a| a.byte_len).sum();
         CallNote {
             tool: name.to_string(),
             args_short: String::new(),
@@ -115,7 +123,7 @@ impl CallNote {
             } else {
                 NoteOutcome::Ok
             },
-            original_bytes: content.len(),
+            original_bytes: content.len().saturating_add(att_bytes),
             denials: Vec::new(),
         }
     }
@@ -215,12 +223,25 @@ pub fn segment(convo: &Conversation, from: usize) -> Vec<TurnSpan> {
         .collect()
 }
 
-/// The bytes `span` adds to a request.
+/// The text bytes `span` adds to a request.
 pub fn span_bytes(convo: &Conversation, span: TurnSpan) -> usize {
     convo.messages[span.start..span.end]
         .iter()
         .map(budget::message_bytes)
         .sum()
+}
+
+/// The media attachment tokens `span` adds to a request.
+pub fn span_media_tokens(convo: &Conversation, span: TurnSpan) -> u32 {
+    convo.messages[span.start..span.end]
+        .iter()
+        .map(budget::message_media_tokens)
+        .fold(0u32, u32::saturating_add)
+}
+
+/// The total estimated tokens (text + media attachments) `span` adds to a request.
+pub fn span_tokens(convo: &Conversation, span: TurnSpan, ratio: f32) -> u32 {
+    budget::tokens(span_bytes(convo, span), ratio).saturating_add(span_media_tokens(convo, span))
 }
 
 /// The index into `spans` where the recent window begins: the newest turns that fit within `share` of
@@ -237,7 +258,7 @@ pub fn recent_start(
     let mut kept = 0usize;
     let mut used = 0u64;
     for span in spans.iter().rev() {
-        let size = u64::from(budget::tokens(span_bytes(convo, *span), ratio));
+        let size = u64::from(span_tokens(convo, *span, ratio));
         if kept < 2 || used + size <= room {
             used += size;
             kept += 1;
@@ -248,43 +269,85 @@ pub fn recent_start(
     spans.len() - kept
 }
 
-/// Replace bulky tool results in `messages[from..to]` with stubs, oldest first, until `bytes` (the
-/// request's current size, kept up to date here) is at most `target_bytes`. Returns how many results
-/// were elided. A result is bulky above `bulky_bytes`; a stub is far smaller, so it is never elided
-/// again.
+/// Replace bulky tool results and old attachments in `messages[from..to]` with stubs, oldest first,
+/// until the estimated token count (`tokens(text_bytes, ratio) + media_tokens`, kept up to date
+/// here) is at most `target_tokens`. Returns how many items were elided.
+#[allow(clippy::too_many_arguments)]
 pub fn elide(
     convo: &mut Conversation,
     notes: &std::collections::HashMap<String, CallNote>,
     from: usize,
     to: usize,
     bulky_bytes: usize,
-    bytes: &mut usize,
-    target_bytes: usize,
+    ratio: f32,
+    text_bytes: &mut usize,
+    media_tokens: &mut u32,
+    target_tokens: u32,
 ) -> u32 {
     let mut items = 0;
     for m in &mut convo.messages[from..to] {
-        if *bytes <= target_bytes {
+        let current = budget::tokens(*text_bytes, ratio).saturating_add(*media_tokens);
+        if current <= target_tokens {
             break;
         }
-        if let Message::ToolResult {
-            call_id,
-            name,
-            content,
-            is_error,
-            provenance,
-        } = m
-        {
-            if content.len() <= bulky_bytes {
-                continue;
+        match m {
+            Message::ToolResult {
+                call_id,
+                name,
+                content,
+                is_error,
+                provenance,
+                attachments,
+            } => {
+                if content.len() <= bulky_bytes && attachments.is_empty() {
+                    continue;
+                }
+                let dropped_media: u32 = attachments
+                    .iter()
+                    .map(budget::attachment_tokens)
+                    .fold(0u32, u32::saturating_add);
+                let stub = match notes.get(call_id.as_str()) {
+                    Some(n) => n.stub(),
+                    None => CallNote::from_message(name, content, *is_error, attachments).stub(),
+                };
+                *text_bytes = text_bytes.saturating_sub(content.len()) + stub.len();
+                *media_tokens = media_tokens.saturating_sub(dropped_media);
+                *content = stub;
+                *provenance = Provenance::Harness;
+                attachments.clear();
+                items += 1;
             }
-            let stub = match notes.get(call_id.as_str()) {
-                Some(n) => n.stub(),
-                None => CallNote::from_message(name, content, *is_error).stub(),
-            };
-            *bytes = bytes.saturating_sub(content.len()) + stub.len();
-            *content = stub;
-            *provenance = Provenance::Harness;
-            items += 1;
+            Message::User { text, attachments } if !attachments.is_empty() => {
+                let dropped_media: u32 = attachments
+                    .iter()
+                    .map(budget::attachment_tokens)
+                    .fold(0u32, u32::saturating_add);
+                let summary: Vec<String> = attachments
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{} ({}, {} bytes)",
+                            a.kind.mime_type(),
+                            a.name.as_deref().unwrap_or("unnamed"),
+                            a.byte_len
+                        )
+                    })
+                    .collect();
+                let note = format!(
+                    "[bee: attachment elided to save context: {}]",
+                    summary.join(", ")
+                );
+                let old_len = text.len();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&note);
+                *text_bytes = text_bytes.saturating_sub(old_len) + text.len();
+                *media_tokens = media_tokens.saturating_sub(dropped_media);
+                attachments.clear();
+                items += 1;
+            }
+            _ => {}
         }
     }
     items
@@ -298,7 +361,10 @@ mod tests {
     use serde_json::json;
 
     fn user(t: &str) -> Message {
-        Message::User { text: t.into() }
+        Message::User {
+            text: t.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn asst(ids: &[&str]) -> Message {
@@ -323,6 +389,7 @@ mod tests {
             content: content.into(),
             is_error: false,
             provenance: Provenance::Child,
+            attachments: Vec::new(),
         }
     }
 
@@ -483,8 +550,19 @@ mod tests {
             result("b", &big),
         ]);
         let mut bytes = budget::estimate_bytes(&c, &[]);
-        let target = bytes - 4000;
-        let n = elide(&mut c, &Default::default(), 1, 5, 1200, &mut bytes, target);
+        let mut media = budget::estimate_media_tokens(&c);
+        let target_tokens = budget::tokens(bytes - 4000, budget::INITIAL_RATIO);
+        let n = elide(
+            &mut c,
+            &Default::default(),
+            1,
+            5,
+            1200,
+            budget::INITIAL_RATIO,
+            &mut bytes,
+            &mut media,
+            target_tokens,
+        );
         assert_eq!(n, 1, "one elision reached the target");
         let Message::ToolResult {
             content,
@@ -501,5 +579,64 @@ mod tests {
             budget::estimate_bytes(&c, &[]),
             "the running size stays exact"
         );
+        assert_eq!(media, 0);
+    }
+
+    #[test]
+    fn elision_drops_middle_region_attachments_and_reclaims_media_tokens() {
+        use crate::provider::media::base64_encode;
+        use crate::provider::{Attachment, MediaKind};
+
+        let pdf_bytes = b"%PDF-1.4\n/Type /Page\n/Type /Page\n";
+        let pdf = Attachment {
+            kind: MediaKind::Pdf,
+            data_base64: base64_encode(pdf_bytes),
+            byte_len: pdf_bytes.len(),
+            name: Some("manual.pdf".into()),
+        };
+        let mut c = convo(vec![
+            user("task"),
+            asst(&["a"]),
+            Message::ToolResult {
+                call_id: "a".into(),
+                name: "read_file".into(),
+                content: "[attached application/pdf: manual.pdf (33 bytes, 2 pages)]".into(),
+                is_error: false,
+                provenance: Provenance::Child,
+                attachments: vec![pdf.clone()],
+            },
+            Message::User {
+                text: "see this too".into(),
+                attachments: vec![pdf],
+            },
+        ]);
+        let mut bytes = budget::estimate_bytes(&c, &[]);
+        let mut media = budget::estimate_media_tokens(&c);
+        assert_eq!(media, 8_800);
+        // Target low enough to require dropping both attachments.
+        let n = elide(
+            &mut c,
+            &Default::default(),
+            1,
+            4,
+            1200,
+            budget::INITIAL_RATIO,
+            &mut bytes,
+            &mut media,
+            500,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(media, 0);
+        assert_eq!(budget::estimate_media_tokens(&c), 0);
+        assert_eq!(bytes, budget::estimate_bytes(&c, &[]));
+        let Message::ToolResult { attachments, .. } = &c.messages[2] else {
+            panic!()
+        };
+        assert!(attachments.is_empty());
+        let Message::User { text, attachments } = &c.messages[3] else {
+            panic!()
+        };
+        assert!(attachments.is_empty());
+        assert!(text.contains("attachment elided"), "{text}");
     }
 }

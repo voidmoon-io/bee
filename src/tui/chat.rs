@@ -7,6 +7,7 @@
 
 use ratatui::text::Line;
 
+use crate::render::markdown::StreamMarkdown;
 use crate::render_spec::{EffectSpec, RenderSpec};
 
 /// Who produced a chat message.
@@ -43,19 +44,19 @@ pub struct ChatMessage {
     /// The presentation identity of a grouped tool call row (023), and its enclosing call.
     pub invocation: Option<crate::repl::presentation::InvocationId>,
     pub parent: Option<crate::repl::presentation::InvocationId>,
+    /// Session-scoped 1-based call number for compact call cards (`/show <n>`).
+    pub call_number: Option<usize>,
     pub body: Body,
     /// Whether the message is finished. Assistant prose starts open and closes on `AssistantEnd`;
-    /// everything else arrives complete. The view renders closed prose as markdown and open prose
-    /// raw — re-parsing a half-streamed message would flip it between code-block and paragraph on
-    /// every delta as an unclosed fence opens and closes (010).
+    /// everything else arrives complete. While open, completed top-level markdown blocks render
+    /// styled while the single currently-open block renders raw so an unclosed fence never flickers.
     pub done: bool,
     /// Rendered markdown rows and the width they were laid out for.
-    ///
-    /// Parsing is ~5× the cost of wrapping plain text, and the view re-lays the *whole* backlog every
-    /// frame — at 60fps a few hundred messages would spend the entire frame budget re-parsing prose
-    /// that has not changed since it arrived. Invalidated by anything that changes the source or the
-    /// width (010).
     cache: Option<(u16, Vec<Line<'static>>)>,
+    /// Block-buffered streaming markdown splitter, active while an assistant message is open.
+    stream_md: Option<StreamMarkdown>,
+    /// Completed top-level markdown blocks emitted while streaming (rendered and cached in `cache`).
+    completed_blocks: Vec<String>,
 }
 
 impl ChatMessage {
@@ -67,19 +68,36 @@ impl ChatMessage {
             cache: None,
             invocation: None,
             parent: None,
+            call_number: None,
+            stream_md: None,
+            completed_blocks: Vec::new(),
         }
     }
 
     /// A prose message. Assistant prose is born open (it streams); everything else is complete the
     /// moment it exists.
     pub fn text(role: Role, s: impl Into<String>) -> Self {
+        let s = s.into();
+        let done = role != Role::Assistant;
+        let mut stream_md = None;
+        let mut completed_blocks = Vec::new();
+        if !done {
+            let mut sm = StreamMarkdown::new();
+            for block in sm.push(&s) {
+                completed_blocks.push(block.text);
+            }
+            stream_md = Some(sm);
+        }
         ChatMessage {
             role,
-            body: Body::Text(s.into()),
-            done: role != Role::Assistant,
+            body: Body::Text(s),
+            done,
             cache: None,
             invocation: None,
             parent: None,
+            call_number: None,
+            stream_md,
+            completed_blocks,
         }
     }
 
@@ -92,6 +110,9 @@ impl ChatMessage {
             cache: None,
             invocation: None,
             parent: None,
+            call_number: None,
+            stream_md: None,
+            completed_blocks: Vec::new(),
         }
     }
 
@@ -104,6 +125,9 @@ impl ChatMessage {
             cache: None,
             invocation: None,
             parent: None,
+            call_number: None,
+            stream_md: None,
+            completed_blocks: Vec::new(),
         }
     }
 
@@ -116,13 +140,19 @@ impl ChatMessage {
             cache: None,
             invocation: None,
             parent: None,
+            call_number: None,
+            stream_md: None,
+            completed_blocks: Vec::new(),
         }
     }
 
-    /// Close the message to further appends — the point at which prose becomes markdown-renderable.
+    /// Close the message to further appends — the final render parses the full source once so the
+    /// result never depends on how the stream was chunked.
     pub fn mark_done(&mut self) {
         self.done = true;
-        self.cache = None; // it was raw text a moment ago; it is markdown now
+        self.stream_md = None;
+        self.completed_blocks.clear();
+        self.cache = None;
     }
 
     /// The markdown source this message should render as, if any: a block whose sender declared it
@@ -137,7 +167,7 @@ impl ChatMessage {
     }
 
     /// The message's rendered markdown rows at `width`, parsing only when the cache cannot answer.
-    /// Returns `None` for a message that is not markdown.
+    /// Returns `None` for a message that is not settled markdown.
     pub fn rendered_markdown(&mut self, width: u16) -> Option<&[Line<'static>]> {
         self.markdown_source()?;
         let stale = !matches!(&self.cache, Some((w, _)) if *w == width);
@@ -149,13 +179,53 @@ impl ChatMessage {
         self.cache.as_ref().map(|(_, lines)| lines.as_slice())
     }
 
-    /// The already-rendered rows, but only if they were laid out for `width`. Read-only companion to
-    /// [`Self::rendered_markdown`], for the layout pass that must not re-parse.
+    /// Refresh the markdown render cache for both settled markdown and the completed top-level
+    /// blocks of an actively streaming assistant message.
+    pub fn refresh_markdown(&mut self, width: u16) {
+        if self.markdown_source().is_some() {
+            let _ = self.rendered_markdown(width);
+            return;
+        }
+        if self.is_open_assistant() && !self.completed_blocks.is_empty() {
+            let stale = !matches!(&self.cache, Some((w, _)) if *w == width);
+            if stale {
+                let joined = self.completed_blocks.join("\n\n");
+                let lines = super::markdown::render(&joined, width);
+                self.cache = Some((width, lines));
+            }
+        }
+    }
+
+    /// The already-rendered rows, but only if they were laid out for `width` (for settled markdown).
     pub fn cached_markdown(&self, width: u16) -> Option<&[Line<'static>]> {
+        self.markdown_source()?;
         match &self.cache {
             Some((w, lines)) if *w == width => Some(lines),
             _ => None,
         }
+    }
+
+    /// Completed styled markdown rows for an actively streaming assistant message at `width`,
+    /// paired with the raw text of the currently open (incomplete) block.
+    pub fn streaming_parts(&self, width: u16) -> Option<(&[Line<'static>], String)> {
+        if !self.is_open_assistant() {
+            return None;
+        }
+        let completed = match &self.cache {
+            Some((w, lines)) if *w == width && !self.completed_blocks.is_empty() => {
+                lines.as_slice()
+            }
+            _ => &[],
+        };
+        let open = self
+            .stream_md
+            .as_ref()
+            .map(StreamMarkdown::open_text)
+            .unwrap_or_else(|| match &self.body {
+                Body::Text(t) => t.clone(),
+                _ => String::new(),
+            });
+        Some((completed, open))
     }
 
     /// Append streamed prose. Returns `false` if this message isn't a text body (so the caller starts
@@ -164,11 +234,20 @@ impl ChatMessage {
         match &mut self.body {
             Body::Text(t) => {
                 t.push_str(s);
-                self.cache = None;
+                if self.role == Role::Assistant && !self.done {
+                    let sm = self.stream_md.get_or_insert_with(StreamMarkdown::new);
+                    let newly_completed = sm.push(s);
+                    if !newly_completed.is_empty() {
+                        for block in newly_completed {
+                            self.completed_blocks.push(block.text);
+                        }
+                        self.cache = None;
+                    }
+                } else {
+                    self.cache = None;
+                }
                 true
             }
-            // A widget has no prose to append to, and a markdown block arrives whole — appending to
-            // one mid-render would re-parse a document that was never partial.
             Body::Widget(..) | Body::Markdown(_) | Body::Mascot => false,
         }
     }
@@ -207,7 +286,6 @@ mod tests {
         assert!(m.cached_markdown(20).is_some());
         assert_eq!(m.cached_markdown(80), None, "a different width is a miss");
 
-        // Re-laying at a wider pane replaces the cache rather than reusing rows sized for 20.
         let rows_at_80 = m.rendered_markdown(80).expect("markdown").len();
         assert!(rows_at_80 < rows_at_20, "wider pane, fewer rows");
         assert!(m.cached_markdown(80).is_some());
@@ -221,7 +299,6 @@ mod tests {
         m.rendered_markdown(40).expect("markdown");
         assert!(m.cached_markdown(40).is_some());
 
-        // A closed message that reopens for more prose must not keep rows for the shorter text.
         m.done = false;
         assert!(m.push_str(" and **two**"));
         assert_eq!(m.cached_markdown(40), None, "append invalidated it");
@@ -238,5 +315,29 @@ mod tests {
             text.contains("two"),
             "the appended half is rendered: {text:?}"
         );
+    }
+
+    #[test]
+    fn streaming_message_renders_completed_blocks_and_keeps_open_block_raw() {
+        let mut m = ChatMessage::text(
+            Role::Assistant,
+            "# Title\n\nFirst **bold** para.\n\nOpen **tail",
+        );
+        m.refresh_markdown(60);
+        let (completed, open) = m.streaming_parts(60).expect("streaming");
+        let done_text: String = completed
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            done_text.contains("# Title"),
+            "heading rendered: {done_text}"
+        );
+        assert!(
+            done_text.contains("First bold para.") && !done_text.contains("**"),
+            "completed paragraph rendered as markdown: {done_text}"
+        );
+        assert_eq!(open, "Open **tail", "open paragraph stays raw");
     }
 }

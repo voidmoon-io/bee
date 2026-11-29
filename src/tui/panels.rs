@@ -471,6 +471,8 @@ mod tests {
 
     #[test]
     fn a_second_update_mid_transition_replaces_the_first_instead_of_stacking_on_it() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // FR-005 / US1 §3. The discriminator is what's on screen one frame after the second update:
         // with cancellation the outgoing snapshot shows in its own colors, whereas a surviving
         // entrance would still be dragging every cell toward the theme's fade-from color.
@@ -550,6 +552,8 @@ mod tests {
 
     #[test]
     fn a_suppressed_transition_registers_nothing_and_says_so() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // FR-006c at the panel level: with motion off the caller is told `false`, which means the
         // final content is already on screen.
         let mut r = PanelRegistry::new();
@@ -605,6 +609,8 @@ mod tests {
 
     #[test]
     fn an_agent_requested_effect_replaces_the_default_transition() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // FR-022: `chart.effect(slide_in("left", 400))` is directional intent, and it must actually
         // be what plays — otherwise the whole Python surface is decoration on decoration.
         let mut r = PanelRegistry::new();
@@ -641,6 +647,8 @@ mod tests {
 
     #[test]
     fn a_requested_effect_lasts_as_long_as_it_asked_for() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // US4 §1: a 400ms slide is active for 400ms — not the panel default's 300.
         let at = panel_area();
         let mut r = PanelRegistry::new();
@@ -671,6 +679,8 @@ mod tests {
 
     #[test]
     fn no_request_means_the_default_transition_not_a_still_panel() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // `None` is the absence of a *request*, never a request for stillness.
         let mut r = PanelRegistry::new();
         let mut e = Effects::new();
@@ -691,6 +701,8 @@ mod tests {
 
     #[test]
     fn a_requested_effect_is_still_subject_to_the_kill_switch() {
+        // The default transitions are colour effects, and other tests toggle `NO_COLOR`.
+        let _no_color = crate::viz::palette::lock_no_color();
         // FR-006b outranks FR-022: asking for a specific effect is not a way around the operator's
         // motion setting.
         let mut r = PanelRegistry::new();

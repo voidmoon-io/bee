@@ -384,13 +384,17 @@ pub async fn run_loop(
         let mut turn_notes: Vec<HarnessNote> = Vec::new();
         for note in sandbox.turn_notes() {
             emit(opts, format!("  {note}"));
-            convo.push(Message::User { text: note.clone() });
+            convo.push(Message::User {
+                text: note.clone(),
+                attachments: Vec::new(),
+            });
             turn_notes.push(HarnessNote::new(NoteKind::Passive, note));
         }
         for note in std::mem::take(&mut pending) {
             emit(opts, format!("  {}", note.text));
             convo.push(Message::User {
                 text: note.text.clone(),
+                attachments: Vec::new(),
             });
             turn_notes.push(note);
         }
@@ -674,6 +678,7 @@ pub async fn run_loop(
                     content: ctx.cap(&result.content, result.original_len),
                     is_error: result.is_error,
                     provenance: result.provenance.clone(),
+                    attachments: result.attachments.clone(),
                 });
                 ctx.note_call(
                     &tc.id,

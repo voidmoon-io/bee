@@ -167,6 +167,7 @@ mod tests {
     fn user(n: usize) -> Message {
         Message::User {
             text: format!("message {n}"),
+            attachments: Vec::new(),
         }
     }
 

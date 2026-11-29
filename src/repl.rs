@@ -592,7 +592,10 @@ fn drain_steering(queue: &SteeringQueue, convo: &mut Conversation, output: &dyn 
         match next {
             Some(text) => {
                 output.steering(&format!("↳ steering: {text}"));
-                convo.push(Message::User { text });
+                convo.push(Message::User {
+                    text,
+                    attachments: Vec::new(),
+                });
                 drained += 1;
             }
             None => break,
@@ -741,6 +744,35 @@ pub async fn run_exchange(
     steering: &SteeringQueue,
     recorder: Option<&crate::metrics::Recorder>,
 ) -> ExchangeResult {
+    run_exchange_with_attachments(
+        user_message,
+        Vec::new(),
+        model,
+        conversation,
+        registry,
+        sandbox,
+        config,
+        output,
+        steering,
+        recorder,
+    )
+    .await
+}
+
+/// Like [`run_exchange`], carrying multimodal `attachments` on the user's message.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_exchange_with_attachments(
+    user_message: &str,
+    attachments: Vec<crate::provider::Attachment>,
+    model: &dyn Model,
+    conversation: &mut Conversation,
+    registry: &mut ToolRegistry,
+    sandbox: &mut Sandbox,
+    config: &ReplConfig,
+    output: &dyn ReplOutput,
+    steering: &SteeringQueue,
+    recorder: Option<&crate::metrics::Recorder>,
+) -> ExchangeResult {
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &config.durable {
         return crate::session::driver::exchange(
@@ -758,6 +790,7 @@ pub async fn run_exchange(
     }
     conversation.push(Message::User {
         text: user_message.to_string(),
+        attachments,
     });
 
     let mut turns: Vec<TranscriptTurn> = Vec::new();
@@ -869,7 +902,10 @@ pub async fn run_exchange(
         let mut turn_notes: Vec<HarnessNote> = Vec::new();
         for note in sandbox.turn_notes() {
             output.info(&note);
-            conversation.push(Message::User { text: note.clone() });
+            conversation.push(Message::User {
+                text: note.clone(),
+                attachments: Vec::new(),
+            });
             turn_notes.push(HarnessNote::new(NoteKind::Passive, note));
         }
         let queued = std::mem::take(&mut lock_state(config).pending);
@@ -877,6 +913,7 @@ pub async fn run_exchange(
             output.info(&note.text);
             conversation.push(Message::User {
                 text: note.text.clone(),
+                attachments: Vec::new(),
             });
             turn_notes.push(note);
         }
@@ -1165,6 +1202,7 @@ pub async fn run_exchange(
                 content,
                 is_error: result.is_error,
                 provenance: result.provenance.clone(),
+                attachments: result.attachments.clone(),
             });
             // The session's audit keeps the denial a retry replaced (FR-021).
             audit_all.extend(outcome.audit_trail().cloned());
@@ -1201,6 +1239,7 @@ pub async fn run_exchange(
                             ),
                             is_error: true,
                             provenance: crate::provider::Provenance::Harness,
+                            attachments: Vec::new(),
                         });
                     }
                     turns.push(TranscriptTurn {
@@ -2411,7 +2450,7 @@ mod tests {
             .messages
             .iter()
             .filter_map(|m| match m {
-                Message::User { text } => Some(text.as_str()),
+                Message::User { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();

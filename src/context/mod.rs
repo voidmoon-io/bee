@@ -65,6 +65,9 @@ pub struct ContextManager {
     budget: ContextBudget,
     /// Bytes per token (R2).
     ratio: f32,
+    /// Estimated media tokens in the most recent [`prepare`](Self::prepare) call, so
+    /// [`observe`](Self::observe) never lets vision/PDF billing skew text `ratio` calibration.
+    last_media_tokens: u32,
     /// What each pushed result's stub would say, by call id (R5).
     notes: HashMap<String, CallNote>,
     summary: Option<SummaryState>,
@@ -111,6 +114,7 @@ impl ContextManager {
                 cfg: resolved,
                 budget,
                 ratio: budget::INITIAL_RATIO,
+                last_media_tokens: 0,
                 notes: HashMap::new(),
                 summary: None,
                 head_summary: false,
@@ -198,7 +202,9 @@ impl ContextManager {
             summary_usage = self.compact(convo, tools, model, deadline, turn).await;
         }
         let sent_bytes = budget::estimate_bytes(convo, tools);
-        let estimate_tokens = self.tokens(sent_bytes);
+        let media_tokens = budget::estimate_media_tokens(convo);
+        let estimate_tokens = self.tokens(sent_bytes).saturating_add(media_tokens);
+        self.last_media_tokens = media_tokens;
         if estimate_tokens > self.budget.tokens() {
             return Err(ContextExhausted {
                 detail: format!(
@@ -229,10 +235,13 @@ impl ContextManager {
         let b = f64::from(self.budget.tokens());
         let soft = (b * f64::from(self.cfg.soft)) as u32;
         let hard = (b * f64::from(self.cfg.hard)) as u32;
-        let target_bytes = self.share_bytes(self.cfg.soft - self.cfg.target_gap);
+        let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
 
-        let mut bytes = budget::estimate_bytes(convo, tools);
-        if self.tokens(bytes) < soft {
+        let mut text_bytes = budget::estimate_bytes(convo, tools);
+        let mut media_tokens = budget::estimate_media_tokens(convo);
+        let total_tokens =
+            |tb: usize, mt: u32, ratio: f32| budget::tokens(tb, ratio).saturating_add(mt);
+        if total_tokens(text_bytes, media_tokens, self.ratio) < soft {
             return None;
         }
         let preamble = convo.messages.len().min(1);
@@ -250,8 +259,8 @@ impl ContextManager {
         }
         let middle_end = spans[recent].start;
 
-        // 1. Elision (R5).
-        let before = self.tokens(bytes);
+        // 1. Elision (R5): bulky text results and old attachments in the middle region.
+        let before = total_tokens(text_bytes, media_tokens, self.ratio);
         let bulky_bytes = (self.cfg.bulky_tokens as f32 * self.ratio) as usize;
         let elided = compact::elide(
             convo,
@@ -259,9 +268,12 @@ impl ContextManager {
             head_end,
             middle_end,
             bulky_bytes,
-            &mut bytes,
-            target_bytes,
+            self.ratio,
+            &mut text_bytes,
+            &mut media_tokens,
+            target_tokens,
         );
+        let after_elide = total_tokens(text_bytes, media_tokens, self.ratio);
         if elided > 0 {
             self.events.push(CompactionEvent {
                 turn,
@@ -269,30 +281,37 @@ impl ContextManager {
                 items: elided,
                 turns: None,
                 before_tokens: before,
-                after_tokens: self.tokens(bytes),
+                after_tokens: after_elide,
                 usage: None,
                 error: None,
             });
         }
-        if self.tokens(bytes) < hard {
+        if after_elide < hard {
             return None;
         }
 
         // 2. Summarize the oldest middle turns, enough to reach the target (R6).
         let middle = &spans[..recent];
         let mut fold = 0;
-        let mut freed = 0usize;
+        let mut freed_text = 0usize;
+        let mut freed_media = 0u32;
         for span in middle {
             fold += 1;
-            freed += compact::span_bytes(convo, *span);
-            if bytes.saturating_sub(freed) <= target_bytes {
+            freed_text += compact::span_bytes(convo, *span);
+            freed_media = freed_media.saturating_add(compact::span_media_tokens(convo, *span));
+            let remaining = total_tokens(
+                text_bytes.saturating_sub(freed_text),
+                media_tokens.saturating_sub(freed_media),
+                self.ratio,
+            );
+            if remaining <= target_tokens {
                 break;
             }
         }
         let folded: Vec<TurnSpan> = middle[..fold].to_vec();
         let fold_end = folded[fold - 1].end;
         let (first, last) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
-        let before = self.tokens(bytes);
+        let before = after_elide;
 
         let mut prev = self.summary.as_ref().map(|s| s.text.clone());
         if self.head_marker {
@@ -324,6 +343,7 @@ impl ContextManager {
                     preamble,
                     Message::User {
                         text: state.message_text(),
+                        attachments: Vec::new(),
                     },
                 );
                 self.summary = Some(state);
@@ -335,7 +355,7 @@ impl ContextManager {
                     items: fold as u32,
                     turns: Some((first, last)),
                     before_tokens: before,
-                    after_tokens: self.tokens(budget::estimate_bytes(convo, tools)),
+                    after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
                     usage,
                     error: None,
                 });
@@ -347,6 +367,7 @@ impl ContextManager {
                 self.removed += fold as u32;
                 let marker = Message::User {
                     text: compact::removal_marker(self.removed),
+                    attachments: Vec::new(),
                 };
                 let at = preamble + usize::from(self.head_summary);
                 if self.head_marker {
@@ -361,7 +382,7 @@ impl ContextManager {
                     items: fold as u32,
                     turns: Some((first, last)),
                     before_tokens: before,
-                    after_tokens: self.tokens(budget::estimate_bytes(convo, tools)),
+                    after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
                     usage: None,
                     error: Some(error),
                 });
@@ -372,8 +393,9 @@ impl ContextManager {
 
     /// Recalibrate the estimator from what the provider reported for the request just sent (R2).
     pub fn observe(&mut self, sent_bytes: usize, usage: Option<&Usage>) {
+        let media_tokens = std::mem::take(&mut self.last_media_tokens);
         if let Some(u) = usage {
-            self.ratio = budget::recalibrate(self.ratio, sent_bytes, u);
+            self.ratio = budget::recalibrate_text(self.ratio, sent_bytes, media_tokens, u);
         }
     }
 
@@ -385,6 +407,7 @@ impl ContextManager {
     /// Forget per-conversation state (`/clear`, FR-019). The calibrated ratio is kept: it describes the
     /// model, not the conversation.
     pub fn reset(&mut self) {
+        self.last_media_tokens = 0;
         self.notes.clear();
         self.summary = None;
         self.head_summary = false;

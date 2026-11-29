@@ -620,7 +620,10 @@ impl Driver {
             let deadline_ms = started_ms
                 .checked_add(limits.timeout_ms)
                 .ok_or(core::Error::Limit)?;
-            self.journal_mut().conversation.push(Message::User { text });
+            self.journal_mut().conversation.push(Message::User {
+                text,
+                attachments: Vec::new(),
+            });
             self.journal_mut().active = Some(Active {
                 request_id: request.into(),
                 limits,
@@ -715,7 +718,10 @@ impl Driver {
                     self.cancel_intent().await?;
                 }
                 Input::Steering { parent: p, text } if p == parent && inject => {
-                    self.journal_mut().conversation.push(Message::User { text });
+                    self.journal_mut().conversation.push(Message::User {
+                        text,
+                        attachments: Vec::new(),
+                    });
                     self.active_mut().consumed_inputs = entry.sequence;
                     self.save().await?;
                 }
@@ -967,6 +973,7 @@ impl Driver {
                             name: call.name.clone(),
                             content: result.content.clone(),
                             is_error: true,
+                            attachments: Vec::new(),
                         });
                         let audit = root_audit
                             .as_ref()

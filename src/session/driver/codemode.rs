@@ -756,6 +756,7 @@ impl Driver {
                 name: "codemode".into(),
                 content: result.content.clone(),
                 is_error: result.is_error,
+                attachments: result.attachments.clone(),
             });
         }
         let turn = self

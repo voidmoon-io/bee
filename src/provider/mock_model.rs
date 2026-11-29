@@ -6,7 +6,10 @@
 
 use std::sync::Mutex;
 
-use super::{Conversation, EventStream, Model, ModelError, StreamEvent, ToolSchema, Turn};
+use super::{
+    Attachment, Conversation, EventStream, Message, Model, ModelError, StreamEvent, ToolSchema,
+    Turn,
+};
 
 enum Script {
     /// Successive scripted turns; when exhausted, a graceful text-only turn ends the episode.
@@ -19,6 +22,7 @@ enum Script {
 pub struct MockModel {
     id: String,
     script: Script,
+    recorded_attachments: Mutex<Vec<Vec<Attachment>>>,
 }
 
 impl MockModel {
@@ -28,6 +32,7 @@ impl MockModel {
         MockModel {
             id: "mock/scripted".to_string(),
             script: Script::Steps(Mutex::new(turns.into())),
+            recorded_attachments: Mutex::new(Vec::new()),
         }
     }
 
@@ -39,6 +44,7 @@ impl MockModel {
         MockModel {
             id: "mock/closure".to_string(),
             script: Script::Closure(Box::new(f)),
+            recorded_attachments: Mutex::new(Vec::new()),
         }
     }
 
@@ -46,6 +52,25 @@ impl MockModel {
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
+    }
+
+    /// Every attachment sent to this mock across all model calls, in order.
+    pub fn seen_attachments(&self) -> Vec<Attachment> {
+        self.recorded_attachments
+            .lock()
+            .expect("mock attachments mutex")
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Attachments present in the conversation on each model call, one entry per call.
+    pub fn seen_attachments_per_turn(&self) -> Vec<Vec<Attachment>> {
+        self.recorded_attachments
+            .lock()
+            .expect("mock attachments mutex")
+            .clone()
     }
 }
 
@@ -60,6 +85,21 @@ impl Model for MockModel {
         convo: &Conversation,
         _tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
+        let turn_attachments: Vec<Attachment> = convo
+            .messages
+            .iter()
+            .flat_map(|m| match m {
+                Message::User { attachments, .. } | Message::ToolResult { attachments, .. } => {
+                    attachments.as_slice()
+                }
+                Message::Assistant { .. } => &[],
+            })
+            .cloned()
+            .collect();
+        self.recorded_attachments
+            .lock()
+            .expect("mock attachments mutex")
+            .push(turn_attachments);
         match &self.script {
             Script::Steps(q) => Ok(q
                 .lock()
@@ -181,5 +221,46 @@ mod tests {
         assert_eq!(reasoning_deltas, vec!["step one".to_string()]);
         let done = done.expect("Done emitted");
         assert_eq!(done.reasoning, vec![block]);
+    }
+
+    #[tokio::test]
+    async fn mock_model_records_attachments_per_turn() {
+        use crate::provider::MediaKind;
+        let att = Attachment {
+            kind: MediaKind::ImagePng,
+            data_base64: "iVBORw==".into(),
+            byte_len: 4,
+            name: Some("shot.png".into()),
+        };
+        let model = MockModel::scripted(vec![Turn::text("one"), Turn::text("two")]);
+        let mut convo = Conversation {
+            system: "sys".into(),
+            messages: vec![Message::User {
+                text: "look".into(),
+                attachments: vec![att.clone()],
+            }],
+        };
+        let _ = model.complete(&convo, &[]).await.unwrap();
+        convo.messages.push(Message::ToolResult {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            content: "[attached application/pdf: doc.pdf (10 bytes)]".into(),
+            is_error: false,
+            provenance: crate::provider::Provenance::Child,
+            attachments: vec![Attachment {
+                kind: MediaKind::Pdf,
+                data_base64: "JVBERi0=".into(),
+                byte_len: 5,
+                name: Some("doc.pdf".into()),
+            }],
+        });
+        let _ = model.stream(&convo, &[]).await.unwrap();
+
+        let per_turn = model.seen_attachments_per_turn();
+        assert_eq!(per_turn.len(), 2);
+        assert_eq!(per_turn[0], vec![att.clone()]);
+        assert_eq!(per_turn[1].len(), 2);
+        assert_eq!(per_turn[1][1].kind, MediaKind::Pdf);
+        assert_eq!(model.seen_attachments().len(), 3);
     }
 }

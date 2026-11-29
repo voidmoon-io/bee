@@ -115,8 +115,13 @@ pub fn render_request(
                         frame_untrusted(&format!("tool:{tool}"), &content[..cut], &fresh_nonce())
                     ));
                 }
-                Message::User { text } => {
-                    out.push_str(&format!("  note: {text}\n"));
+                Message::User { text, attachments } => {
+                    if !text.is_empty() {
+                        out.push_str(&format!("  note: {text}\n"));
+                    }
+                    for a in attachments {
+                        out.push_str(&format!("  attachment: {}\n", a.short_description()));
+                    }
                 }
             }
         }
@@ -135,7 +140,10 @@ pub async fn summarize(
 ) -> Result<(String, Option<Usage>), String> {
     let convo = Conversation {
         system,
-        messages: vec![Message::User { text: request }],
+        messages: vec![Message::User {
+            text: request,
+            attachments: Vec::new(),
+        }],
     };
     let turn =
         crate::episode::complete_with_retry(model, &convo, &[], MAX_RETRIES, deadline).await?;
@@ -165,6 +173,7 @@ mod tests {
             messages: vec![
                 Message::User {
                     text: "task".into(),
+                    attachments: Vec::new(),
                 },
                 Message::Assistant {
                     text: Some("looking".into()),
@@ -181,9 +190,11 @@ mod tests {
                     content: "y".repeat(5000),
                     is_error: false,
                     provenance: Provenance::Child,
+                    attachments: Vec::new(),
                 },
                 Message::User {
                     text: "a steering line".into(),
+                    attachments: Vec::new(),
                 },
             ],
         };

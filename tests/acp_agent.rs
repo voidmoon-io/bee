@@ -70,6 +70,8 @@ struct TestFactory {
     client_mcp: Mutex<Vec<String>>,
     /// The operator of the last session opened: its log is the session's consent record.
     operator: Mutex<Option<bee::operator::Operator>>,
+    /// Attachments seen by the model across all sessions opened by this factory.
+    seen_attachments: Arc<Mutex<Vec<bee::provider::Attachment>>>,
     #[cfg(feature = "test-support")]
     audit: Option<Arc<bee::sandbox::ScriptedAudit>>,
 }
@@ -126,9 +128,25 @@ impl SessionFactory for TestFactory {
             escalation,
             ..ReplConfig::default()
         };
+        let turns = Mutex::new(VecDeque::from(script));
+        let recorded = self.seen_attachments.clone();
+        let model = MockModel::from_fn(move |convo| {
+            for m in &convo.messages {
+                if let bee::provider::Message::User { attachments, .. }
+                | bee::provider::Message::ToolResult { attachments, .. } = m
+                {
+                    recorded.lock().unwrap().extend(attachments.iter().cloned());
+                }
+            }
+            turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Turn::text("[mock] script exhausted"))
+        });
         Ok(OpenedSession {
             session,
-            model: Box::new(MockModel::scripted(script)),
+            model: Box::new(model),
             config,
             notices: vec!["test session ready".into()],
         })
@@ -291,7 +309,7 @@ async fn initialize_advertises_v1_and_no_client_methods() {
         "{v}"
     );
     assert_eq!(
-        v["agentCapabilities"]["promptCapabilities"]["image"], false,
+        v["agentCapabilities"]["promptCapabilities"]["image"], true,
         "{v}"
     );
     assert!(
@@ -434,6 +452,91 @@ async fn cancel_ends_the_turn_cancelled() {
     assert_eq!(first, StopReason::Cancelled);
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(second, StopReason::EndTurn);
+}
+
+#[tokio::test]
+async fn prompt_accepts_image_and_pdf_blocks_and_rejects_invalid_media() {
+    use agent_client_protocol::v1::schema::{
+        BlobResourceContents, EmbeddedResource, EmbeddedResourceResource, ImageContent,
+    };
+    use bee::provider::media::base64_encode;
+    use bee::provider::MediaKind;
+
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&320u32.to_be_bytes());
+    png.extend_from_slice(&200u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(factory(vec![vec![text_turn("analyzed media")]]));
+    let seen = Arc::new(Seen::default());
+    let cwd = dir.path().to_path_buf();
+    let (ok_stop, bad_img_err, bad_blob_err) = with_client(f.clone(), seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        let blocks = vec![
+            ContentBlock::Text(TextContent::new("check these".to_string())),
+            ContentBlock::Image(
+                ImageContent::new(base64_encode(&png), "image/png").uri("file:///shot.png"),
+            ),
+            ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::BlobResourceContents(
+                    BlobResourceContents::new(base64_encode(pdf), "file:///spec.pdf")
+                        .mime_type("application/pdf"),
+                ),
+            )),
+        ];
+        let r = cx
+            .send_request(PromptRequest::new(id.clone(), blocks))
+            .block_task()
+            .await?;
+
+        // Spoofed image (plain text claiming image/png) must be refused by magic-byte check.
+        let bad_img = cx
+            .send_request(PromptRequest::new(
+                id.clone(),
+                vec![ContentBlock::Image(ImageContent::new(
+                    base64_encode(b"not a png"),
+                    "image/png",
+                ))],
+            ))
+            .block_task()
+            .await
+            .expect_err("spoofed image refused");
+
+        // Unsupported binary resource must be refused.
+        let bad_blob = cx
+            .send_request(PromptRequest::new(
+                id,
+                vec![ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::BlobResourceContents(BlobResourceContents::new(
+                        base64_encode(b"\x7fELF\x02\x01"),
+                        "file:///a.out",
+                    )),
+                ))],
+            ))
+            .block_task()
+            .await
+            .expect_err("unsupported blob refused");
+
+        Ok((r.stop_reason, format!("{bad_img}"), format!("{bad_blob}")))
+    })
+    .await;
+
+    assert_eq!(ok_stop, StopReason::EndTurn);
+    assert!(bad_img_err.contains("magic bytes"), "{bad_img_err}");
+    assert!(
+        bad_blob_err.contains("unsupported binary resource"),
+        "{bad_blob_err}"
+    );
+    let recorded = f.seen_attachments.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].kind, MediaKind::ImagePng);
+    assert_eq!(recorded[0].byte_len, png.len());
+    assert_eq!(recorded[1].kind, MediaKind::Pdf);
+    assert_eq!(recorded[1].byte_len, pdf.len());
 }
 
 // ── US2 ─────────────────────────────────────────────────────────────────────────────────────────

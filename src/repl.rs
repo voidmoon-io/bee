@@ -1110,194 +1110,310 @@ pub async fn run_exchange_with_attachments(
         });
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
-        for tc in &turn.tool_calls {
-            tool_calls += 1;
-            output.tool_call(&tc.name, &tc.arguments);
+        let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
+        let delegator = config.delegation.as_ref().map(|cfg| {
+            crate::delegate::Delegator::new(cfg, model).with_escalation(parent_escalation)
+        });
+        let calls = &turn.tool_calls;
+        let mut next = 0;
+        while next < calls.len() {
+            let (seg_end, fan_out, parallel_batch) = match &delegator {
+                Some(d) if calls[next].name == "task" => {
+                    let run = calls[next..]
+                        .iter()
+                        .take_while(|c| c.name == "task")
+                        .count();
+                    let end = next + run.min(d.config.max_concurrent.max(1));
+                    (end, end - next > 1, false)
+                }
+                _ if crate::call::can_parallelize(registry, &calls[next]) => {
+                    let run = calls[next..]
+                        .iter()
+                        .take_while(|c| crate::call::can_parallelize(registry, c))
+                        .count();
+                    let end = next + run.min(crate::call::MAX_PARALLEL_TOOLS);
+                    (end, false, end - next > 1)
+                }
+                _ => (next + 1, false, false),
+            };
 
-            // The call, start to finish: escalation, the timed attempt, its audit, at most one retry,
-            // the proxy and late drains (024, src/call.rs). A retry shares the call's time limit
-            // (FR-024). The active policy is locked once for the whole call.
-            let mut active_guard = match config.escalation.as_ref() {
-                Some(esc) => Some(esc.active.lock().await),
-                None => None,
-            };
-            let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
-                (Some(esc), Some(active)) => Some(crate::call::Escalation {
-                    config: &esc.config,
-                    active,
-                    lease_turn: model_turn,
-                }),
-                _ => None,
-            };
-            let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
-            let delegator = config.delegation.as_ref().map(|config| {
-                crate::delegate::Delegator::new(config, model).with_escalation(parent_escalation)
-            });
-            let tool_timeout = if tc.name == "ask_user" || tc.name == "consult" {
-                let extra = if tc.name == "consult" { 305 } else { 5 };
-                registry
-                    .deps()
-                    .operator
-                    .as_ref()
-                    .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
-                        op.timeout().saturating_add(Duration::from_secs(extra))
-                    })
+            let mut seg: Vec<(usize, crate::call::CallOutcome)> = Vec::new();
+            if parallel_batch {
+                for tc in &calls[next..seg_end] {
+                    output.tool_call(&tc.name, &tc.arguments);
+                }
+                let mut active_guard = match config.escalation.as_ref() {
+                    Some(esc) => Some(esc.active.lock().await),
+                    None => None,
+                };
+                let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
+                    (Some(esc), Some(active)) => Some(crate::call::Escalation {
+                        config: &esc.config,
+                        active,
+                        lease_turn: model_turn,
+                    }),
+                    _ => None,
+                };
+                let outcomes = crate::call::run_parallel_batch(
+                    crate::call::BatchInput {
+                        calls: &calls[next..seg_end],
+                        turn: model_turn,
+                        origin: crate::sandbox::CallOrigin::Tool,
+                        timeout: crate::call::TimeoutPolicy::PerCall(Duration::from_secs(
+                            config.tool_timeout_secs,
+                        )),
+                    },
+                    sandbox,
+                    registry,
+                    escalation,
+                )
+                .await;
+                drop(active_guard);
+                for (k, outcome) in outcomes.into_iter().enumerate() {
+                    seg.push((next + k, outcome));
+                }
             } else {
-                Duration::from_secs(config.tool_timeout_secs)
-            };
-            let outcome = crate::call::run_call_with(
-                crate::call::CallInput {
-                    call: tc,
-                    turn: model_turn,
-                    origin: crate::sandbox::CallOrigin::Tool,
-                    timeout: crate::call::TimeoutPolicy::PerCall(tool_timeout),
-                },
-                sandbox,
-                registry,
-                escalation,
-                delegator.as_ref(),
-            )
-            .await;
-            drop(active_guard);
-            if let Some(warning) = sandbox.audit_warning() {
-                output.error(&warning);
+                for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
+                    output.tool_call(&tc.name, &tc.arguments);
+
+                    // The call, start to finish: escalation, the timed attempt, its audit, at most
+                    // one retry, the proxy and late drains (024, src/call.rs). A retry shares the
+                    // call's time limit (FR-024). The active policy is locked once for the call.
+                    let mut active_guard = match config.escalation.as_ref() {
+                        Some(esc) => Some(esc.active.lock().await),
+                        None => None,
+                    };
+                    let escalation = match (config.escalation.as_ref(), active_guard.as_mut()) {
+                        (Some(esc), Some(active)) => Some(crate::call::Escalation {
+                            config: &esc.config,
+                            active,
+                            lease_turn: model_turn,
+                        }),
+                        _ => None,
+                    };
+                    let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
+                    // A question waits on the operator, so it outlasts the ordinary tool limit.
+                    let tool_timeout = if tc.name == "ask_user" || tc.name == "consult" {
+                        let extra = if tc.name == "consult" { 305 } else { 5 };
+                        registry
+                            .deps()
+                            .operator
+                            .as_ref()
+                            .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
+                                op.timeout().saturating_add(Duration::from_secs(extra))
+                            })
+                    } else {
+                        Duration::from_secs(config.tool_timeout_secs)
+                    };
+                    let tool_name = tc.name.as_str();
+                    let sink = |stream: crate::tools::ToolStream, chunk: &str| {
+                        output.tool_output(tool_name, stream, chunk);
+                    };
+                    let outcome = crate::call::run_call_with_sink(
+                        crate::call::CallInput {
+                            call: tc,
+                            turn: model_turn,
+                            origin: crate::sandbox::CallOrigin::Tool,
+                            timeout: crate::call::TimeoutPolicy::PerCall(tool_timeout),
+                        },
+                        sandbox,
+                        registry,
+                        escalation,
+                        call_delegator.as_ref(),
+                        Some(&sink as &crate::tools::ToolOutputSink<'_>),
+                    )
+                    .await;
+                    drop(active_guard);
+                    let stop = outcome.terminated.is_some()
+                        || outcome.timed_out
+                        || sandbox.check_cleanup().is_err();
+                    seg.push((at, outcome));
+                    if stop {
+                        break;
+                    }
+                }
+
+                // Concurrent `task` fan-out: run the segment's deferred subagents together.
+                if let (true, Some(d)) = (fan_out, delegator.as_ref()) {
+                    let mut slots = Vec::new();
+                    let mut pending = Vec::new();
+                    for (k, (_, o)) in seg.iter_mut().enumerate() {
+                        if let Some(p) = o.pending_delegation.take() {
+                            slots.push(k);
+                            pending.push(*p);
+                        }
+                    }
+                    let runner = d.deferring(false);
+                    let fan_out_deadline =
+                        Instant::now() + Duration::from_secs(config.tool_timeout_secs);
+                    let done = crate::delegate::run_all(
+                        &runner,
+                        &pending,
+                        &*registry,
+                        &*sandbox,
+                        fan_out_deadline,
+                    )
+                    .await;
+                    for (k, done) in slots.into_iter().zip(done) {
+                        seg[k].1.result = done.result;
+                        seg[k].1.delegation = Some(Box::new(done.record));
+                    }
+                }
             }
-            if let Some(detail) = outcome
-                .terminated
-                .as_ref()
-                .cloned()
-                .or_else(|| sandbox.check_cleanup().err())
-            {
-                // Close the `▸ tool` line before the exchange ends, so the call is not left open.
+            next = seg.last().map_or(seg_end, |(at, _)| at + 1);
+
+            for (at, outcome) in seg {
+                let tc = &calls[at];
+                tool_calls += 1;
+                if let Some(warning) = sandbox.audit_warning() {
+                    output.error(&warning);
+                }
+                if let Some(detail) = outcome
+                    .terminated
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| sandbox.check_cleanup().err())
+                {
+                    // Close the `▸ tool` line before the exchange ends, so the call is not left
+                    // open.
+                    let audit: Vec<AuditEvent> = outcome
+                        .audit
+                        .iter()
+                        .chain(&outcome.proxy_audit)
+                        .cloned()
+                        .collect();
+                    output.tool_result(&outcome.result, &audit);
+                    audit_all.extend(outcome.audit_trail().cloned());
+                    recorded.push(outcome.to_recorded(tc));
+                    turns.push(TranscriptTurn {
+                        index: turns.len() as u32,
+                        assistant_text,
+                        calls: recorded,
+                        duration_ms: turn_start.elapsed().as_millis() as u64,
+                        notes: turn_notes,
+                    });
+                    terminate!(detail);
+                }
+                for rec in &outcome.escalations {
+                    let subject = match &rec.trigger {
+                        crate::call::Trigger::Proactive => "capability".to_string(),
+                        crate::call::Trigger::KernelDenial { op, target } => {
+                            format!("{op} {target}")
+                        }
+                        crate::call::Trigger::ProxyRefusal { host, port } => {
+                            format!("http target {host}:{port}")
+                        }
+                    };
+                    report_escalation(output, &subject, &rec.outcome);
+                }
+
+                denials += outcome.tool_denials() as u32;
                 let audit: Vec<AuditEvent> = outcome
                     .audit
                     .iter()
                     .chain(&outcome.proxy_audit)
                     .cloned()
                     .collect();
-                output.tool_result(&outcome.result, &audit);
+                let result = &outcome.result;
+                output.tool_result(result, &audit);
+                for ev in &outcome.proxy_events {
+                    output.proxy_event(ev);
+                }
+                // If the tool produced a visualization (the `render` tool), surface it — routed by
+                // its target: inline into chat, or upserted into a named panel (008-grid-tui,
+                // FR-008). The model still receives only `result.content` (the text summary), never
+                // the art (FR-023).
+                if let Some(spec) = &result.render_spec {
+                    let fx = result.inline_effect.as_ref();
+                    match &result.render_target {
+                        // Legacy results routed panels via `render_target`; honor them for
+                        // back-compat.
+                        crate::render_spec::RenderTarget::Panel { id } => {
+                            output.panel_update(id, spec)
+                        }
+                        // A takeover the gate admitted. `ReplOutput::overlay` defaults to drawing
+                        // it inline, which is the inline REPL's honest degrade — it scrolls, so it
+                        // has no surface to take over. The full-screen front-end overrides it.
+                        crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
+                            output.overlay(spec, *ttl_ms, fx)
+                        }
+                        crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
+                    }
+                }
+                // Then each panel-lifecycle effect, in order (008-grid-tui, US2).
+                for op in &result.panel_ops {
+                    output.panel_op(op);
+                }
+
+                // The model sees the capped result; the record keeps the tool's own (025 FR-022).
+                // What its stub would say is noted now, while the call's audit is at hand (R5).
+                let content = match lock_state(config).context.as_mut() {
+                    Some(ctx) => {
+                        ctx.note_call(
+                            &tc.id,
+                            crate::context::compact::CallNote::from_outcome(tc, &outcome),
+                        );
+                        ctx.cap(&result.content, result.original_len)
+                    }
+                    None => result.content.clone(),
+                };
+                conversation.push(Message::ToolResult {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content,
+                    is_error: result.is_error,
+                    provenance: result.provenance.clone(),
+                    attachments: result.attachments.clone(),
+                });
+                // The session's audit keeps the denial a retry replaced (FR-021).
                 audit_all.extend(outcome.audit_trail().cloned());
                 recorded.push(outcome.to_recorded(tc));
-                turns.push(TranscriptTurn {
-                    index: turns.len() as u32,
-                    assistant_text,
-                    calls: recorded,
-                    duration_ms: turn_start.elapsed().as_millis() as u64,
-                    notes: turn_notes,
-                });
-                terminate!(detail);
-            }
-            for rec in &outcome.escalations {
-                let subject = match &rec.trigger {
-                    crate::call::Trigger::Proactive => "capability".to_string(),
-                    crate::call::Trigger::KernelDenial { op, target } => format!("{op} {target}"),
-                    crate::call::Trigger::ProxyRefusal { host, port } => {
-                        format!("http target {host}:{port}")
+
+                let signal = lock_state(config)
+                    .stuck_for(config.stuck)
+                    .observe(tc, &outcome);
+                match signal {
+                    crate::stuck::StuckSignal::None => {}
+                    crate::stuck::StuckSignal::Remind(r) => {
+                        lock_state(config).pending.push(r.into_note())
                     }
-                };
-                report_escalation(output, &subject, &rec.outcome);
-            }
-
-            denials += outcome.tool_denials() as u32;
-            let audit: Vec<AuditEvent> = outcome
-                .audit
-                .iter()
-                .chain(&outcome.proxy_audit)
-                .cloned()
-                .collect();
-            let result = &outcome.result;
-            output.tool_result(result, &audit);
-            for ev in &outcome.proxy_events {
-                output.proxy_event(ev);
-            }
-            // If the tool produced a visualization (the `render` tool), surface it — routed by its
-            // target: inline into chat, or upserted into a named panel (008-grid-tui, FR-008). The
-            // model still receives only `result.content` (the text summary), never the art (FR-023).
-            if let Some(spec) = &result.render_spec {
-                let fx = result.inline_effect.as_ref();
-                match &result.render_target {
-                    // Legacy results routed panels via `render_target`; honor them for back-compat.
-                    crate::render_spec::RenderTarget::Panel { id } => output.panel_update(id, spec),
-                    // A takeover the gate admitted. `ReplOutput::overlay` defaults to drawing it
-                    // inline, which is the inline REPL's honest degrade — it scrolls, so it has no
-                    // surface to take over. The full-screen front-end overrides it.
-                    crate::render_spec::RenderTarget::Overlay { ttl_ms } => {
-                        output.overlay(spec, *ttl_ms, fx)
-                    }
-                    crate::render_spec::RenderTarget::Inline => output.render_widget(spec, fx),
-                }
-            }
-            // Then each panel-lifecycle effect, in order (008-grid-tui, US2).
-            for op in &result.panel_ops {
-                output.panel_op(op);
-            }
-
-            // The model sees the capped result; the record keeps the tool's own (025 FR-022). What
-            // its stub would say is noted now, while the call's audit is at hand (R5).
-            let content = match lock_state(config).context.as_mut() {
-                Some(ctx) => {
-                    ctx.note_call(
-                        &tc.id,
-                        crate::context::compact::CallNote::from_outcome(tc, &outcome),
-                    );
-                    ctx.cap(&result.content, result.original_len)
-                }
-                None => result.content.clone(),
-            };
-            conversation.push(Message::ToolResult {
-                call_id: tc.id.clone(),
-                name: tc.name.clone(),
-                content,
-                is_error: result.is_error,
-                provenance: result.provenance.clone(),
-                attachments: result.attachments.clone(),
-            });
-            // The session's audit keeps the denial a retry replaced (FR-021).
-            audit_all.extend(outcome.audit_trail().cloned());
-            recorded.push(outcome.to_recorded(tc));
-
-            let signal = lock_state(config)
-                .stuck_for(config.stuck)
-                .observe(tc, &outcome);
-            match signal {
-                crate::stuck::StuckSignal::None => {}
-                crate::stuck::StuckSignal::Remind(r) => {
-                    lock_state(config).pending.push(r.into_note())
-                }
-                crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
-                    output.error(&format!(
-                        "stopped: {tool} was repeated {repeats} times with the same failing result"
-                    ));
-                    // The session goes on, so the conversation must stay well formed: every call the
-                    // model made gets a result, including the ones this stop kept from running.
-                    let ran = recorded.len();
-                    for skipped in &turn.tool_calls[ran..] {
-                        if let Some(ctx) = lock_state(config).context.as_mut() {
-                            ctx.note_call(
-                                &skipped.id,
-                                crate::context::compact::CallNote::not_run(skipped),
-                            );
+                    crate::stuck::StuckSignal::Stop { tool, repeats, .. } => {
+                        output.error(&format!(
+                            "stopped: {tool} was repeated {repeats} times with the same failing \
+                             result"
+                        ));
+                        // The session goes on, so the conversation must stay well formed: every
+                        // call the model made gets a result, including the ones this stop kept
+                        // from running.
+                        let ran = recorded.len();
+                        for skipped in &turn.tool_calls[ran..] {
+                            if let Some(ctx) = lock_state(config).context.as_mut() {
+                                ctx.note_call(
+                                    &skipped.id,
+                                    crate::context::compact::CallNote::not_run(skipped),
+                                );
+                            }
+                            conversation.push(Message::ToolResult {
+                                call_id: skipped.id.clone(),
+                                name: skipped.name.clone(),
+                                content: format!(
+                                    "[bee] not run: the exchange was stopped after {tool} was \
+                                     repeated {repeats} times"
+                                ),
+                                is_error: true,
+                                provenance: crate::provider::Provenance::Harness,
+                                attachments: Vec::new(),
+                            });
                         }
-                        conversation.push(Message::ToolResult {
-                            call_id: skipped.id.clone(),
-                            name: skipped.name.clone(),
-                            content: format!(
-                                "[bee] not run: the exchange was stopped after {tool} was repeated \
-                                 {repeats} times"
-                            ),
-                            is_error: true,
-                            provenance: crate::provider::Provenance::Harness,
-                            attachments: Vec::new(),
+                        turns.push(TranscriptTurn {
+                            notes: std::mem::take(&mut turn_notes),
+                            index: turns.len() as u32,
+                            assistant_text,
+                            calls: recorded,
+                            duration_ms: turn_start.elapsed().as_millis() as u64,
                         });
+                        end!(ExchangeOutcome::Stuck { tool, repeats });
                     }
-                    turns.push(TranscriptTurn {
-                        notes: std::mem::take(&mut turn_notes),
-                        index: turns.len() as u32,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: turn_start.elapsed().as_millis() as u64,
-                    });
-                    end!(ExchangeOutcome::Stuck { tool, repeats });
                 }
             }
         }

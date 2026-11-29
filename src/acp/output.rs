@@ -1,8 +1,8 @@
 //! What a session shows its ACP client: bee's front-end events as `session/update` notifications
 //! (026 contracts/acp-agent.md, "session/update mapping").
 //!
-//! An exchange runs its tool calls one at a time, so a result always belongs to the oldest call still
-//! open: [`AcpOutput`] numbers calls as it sees them and pairs each result with that call.
+//! [`AcpOutput`] numbers calls as it sees them and pairs each result with the oldest open call
+//! (FIFO, supporting both sequential calls and ordered parallel read-only batches).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -45,10 +45,51 @@ pub struct AcpOutput<S: UpdateSink> {
     state: Mutex<CallState>,
 }
 
+/// Maximum lines kept in the live rolling tail shown during foreground tool execution.
+const MAX_LIVE_TAIL_LINES: usize = 20;
+/// Maximum UTF-8 bytes kept in the live rolling tail.
+const MAX_LIVE_TAIL_BYTES: usize = 4096;
+
 #[derive(Default)]
 struct CallState {
     next: u64,
     open: VecDeque<String>,
+    live_tail: VecDeque<String>,
+    live_tail_bytes: usize,
+}
+
+impl CallState {
+    fn push_tail(&mut self, mut line: String) {
+        if line.len() > MAX_LIVE_TAIL_BYTES {
+            let mut end = MAX_LIVE_TAIL_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+        }
+        self.live_tail_bytes = self.live_tail_bytes.saturating_add(line.len());
+        self.live_tail.push_back(line);
+        while self.live_tail.len() > MAX_LIVE_TAIL_LINES
+            || (self.live_tail_bytes > MAX_LIVE_TAIL_BYTES && self.live_tail.len() > 1)
+        {
+            if let Some(old) = self.live_tail.pop_front() {
+                self.live_tail_bytes = self.live_tail_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
+    fn render_tail(&self) -> String {
+        self.live_tail
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn clear_tail(&mut self) {
+        self.live_tail.clear();
+        self.live_tail_bytes = 0;
+    }
 }
 
 impl<S: UpdateSink> AcpOutput<S> {
@@ -132,14 +173,40 @@ impl<S: UpdateSink> ReplOutput for AcpOutput<S> {
         ));
     }
 
+    fn tool_output(&self, _name: &str, stream: crate::tools::ToolStream, chunk: &str) {
+        let clean = safe_line(chunk);
+        if clean.is_empty() {
+            return;
+        }
+        let line = match stream {
+            crate::tools::ToolStream::Stdout => clean.into_owned(),
+            crate::tools::ToolStream::Stderr => format!("[stderr] {clean}"),
+        };
+        let (id, text) = {
+            let mut st = self.state.lock().expect("acp output state");
+            let Some(id) = st.open.front().cloned() else {
+                return;
+            };
+            st.push_tail(line);
+            (id, st.render_tail())
+        };
+        let content: Vec<ToolCallContent> = vec![ContentBlock::Text(TextContent::new(text)).into()];
+        self.sink
+            .send(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                id,
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::InProgress)
+                    .content(content),
+            )));
+    }
+
     fn tool_result(&self, result: &ToolResult, audit: &[AuditEvent]) {
-        let Some(id) = self
-            .state
-            .lock()
-            .expect("acp output state")
-            .open
-            .pop_front()
-        else {
+        let id = {
+            let mut st = self.state.lock().expect("acp output state");
+            st.clear_tail();
+            st.open.pop_front()
+        };
+        let Some(id) = id else {
             return;
         };
         // The result is a tool's output: data, shown under the call it belongs to, never as bee's
@@ -255,5 +322,71 @@ mod tests {
         AcpOutput::new(&c).info("HTTP interception on");
         let shown = serde_json::to_string(&c.0.lock().unwrap()[0]).unwrap();
         assert!(shown.contains("bee: HTTP interception on"), "{shown}");
+    }
+
+    #[test]
+    fn tool_output_emits_in_progress_updates_sanitized_and_bounded() {
+        use crate::tools::ToolStream;
+
+        let c = Collect::default();
+        let out = AcpOutput::new(&c);
+        out.tool_call("bash", &serde_json::json!({"command": "echo hi"}));
+        out.tool_output("bash", ToolStream::Stdout, "line 1\u{1b}[2J");
+        out.tool_output("bash", ToolStream::Stderr, "warn 1");
+        for i in 0..30 {
+            out.tool_output("bash", ToolStream::Stdout, &format!("row-{i}"));
+        }
+        out.tool_output(
+            "bash",
+            ToolStream::Stdout,
+            &"x".repeat(MAX_LIVE_TAIL_BYTES * 2),
+        );
+        out.tool_result(&ToolResult::ok("final output"), &[]);
+
+        let got = c.0.lock().unwrap();
+        let SessionUpdate::ToolCall(call) = &got[0] else {
+            panic!("{:?}", got[0]);
+        };
+        let id = call.tool_call_id.clone();
+
+        // First live update: sanitized stdout on the same call id, still InProgress.
+        let SessionUpdate::ToolCallUpdate(u1) = &got[1] else {
+            panic!("{:?}", got[1]);
+        };
+        assert_eq!(u1.tool_call_id, id);
+        assert_eq!(u1.fields.status, Some(ToolCallStatus::InProgress));
+        let u1_json = serde_json::to_string(&u1.fields.content).unwrap();
+        assert!(u1_json.contains("line 1"), "{u1_json}");
+        assert!(!u1_json.contains("\\u001b"), "{u1_json}");
+
+        // Second live update: carries stderr prefix alongside prior stdout line.
+        let SessionUpdate::ToolCallUpdate(u2) = &got[2] else {
+            panic!("{:?}", got[2]);
+        };
+        assert_eq!(u2.fields.status, Some(ToolCallStatus::InProgress));
+        let u2_json = serde_json::to_string(&u2.fields.content).unwrap();
+        assert!(u2_json.contains("[stderr] warn 1"), "{u2_json}");
+
+        // Last live update before completion: bounded in lines and bytes.
+        let SessionUpdate::ToolCallUpdate(last_live) = &got[got.len() - 2] else {
+            panic!("{:?}", got[got.len() - 2]);
+        };
+        assert_eq!(last_live.fields.status, Some(ToolCallStatus::InProgress));
+        let live_json = serde_json::to_string(&last_live.fields.content).unwrap();
+        assert!(
+            live_json.len() <= MAX_LIVE_TAIL_BYTES + 256,
+            "live tail should stay bounded, got {} bytes",
+            live_json.len()
+        );
+
+        // Final update: Completed with the final result content.
+        let SessionUpdate::ToolCallUpdate(done) = got.last().unwrap() else {
+            panic!("{:?}", got.last());
+        };
+        assert_eq!(done.tool_call_id, id);
+        assert_eq!(done.fields.status, Some(ToolCallStatus::Completed));
+        let done_json = serde_json::to_string(&done.fields.content).unwrap();
+        assert!(done_json.contains("final output"), "{done_json}");
+        assert!(!done_json.contains("row-29"), "{done_json}");
     }
 }

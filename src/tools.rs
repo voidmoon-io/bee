@@ -368,7 +368,7 @@ pub enum ToolStream {
 }
 
 /// Callback receiving throttled live output lines while a foreground subprocess tool runs.
-pub type ToolOutputSink = dyn Fn(ToolStream, &str) + Send + Sync;
+pub type ToolOutputSink<'a> = dyn Fn(ToolStream, &str) + Send + Sync + 'a;
 
 /// A tool the agent may call. Object-safe so tools live in a `Box<dyn Tool>` registry.
 #[async_trait::async_trait]
@@ -405,7 +405,7 @@ pub trait Tool: Send + Sync {
         &self,
         arguments: serde_json::Value,
         sandbox: &Sandbox,
-        sink: Option<&ToolOutputSink>,
+        sink: Option<&ToolOutputSink<'_>>,
     ) -> ToolResult {
         let _ = sink;
         self.call(arguments, sandbox).await
@@ -757,7 +757,18 @@ impl ToolRegistry {
     /// [`execute`](Self::execute), leaving a delegation request on the result for the caller to
     /// fulfil (018). Only `crate::call` uses it.
     pub(crate) async fn execute_delegable(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
-        let result = self.dispatch(call, sandbox).await;
+        self.execute_delegable_streaming(call, sandbox, None).await
+    }
+
+    /// [`execute_delegable`](Self::execute_delegable), optionally forwarding throttled live output
+    /// chunks to `sink`.
+    pub(crate) async fn execute_delegable_streaming(
+        &self,
+        call: &ToolCall,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink<'_>>,
+    ) -> ToolResult {
+        let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
         if let Some(store) = self.deps.evidence.as_ref().filter(|_| {
             [
@@ -795,15 +806,23 @@ impl ToolRegistry {
 
     #[cfg_attr(not(feature = "findings"), allow(dead_code))]
     async fn execute_unrecorded(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
-        undelegated(call, self.dispatch(call, sandbox).await)
+        undelegated(call, self.dispatch_streaming(call, sandbox, None).await)
     }
 
-    async fn dispatch(&self, call: &ToolCall, sandbox: &Sandbox) -> ToolResult {
+    async fn dispatch_streaming(
+        &self,
+        call: &ToolCall,
+        sandbox: &Sandbox,
+        sink: Option<&ToolOutputSink<'_>>,
+    ) -> ToolResult {
         if let Err(error) = sandbox.check_cleanup() {
             return ToolResult::error(error);
         }
         match self.tools.get(call.name.as_str()) {
-            Some(tool) => tool.call(call.arguments.clone(), sandbox).await,
+            Some(tool) => {
+                tool.call_streaming(call.arguments.clone(), sandbox, sink)
+                    .await
+            }
             None => ToolResult::error(format!("unknown tool: {}", call.name)),
         }
     }

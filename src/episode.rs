@@ -517,73 +517,121 @@ pub async fn run_loop(
         });
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
-        // The turn's calls, in segments (018 US5): one call, or a run of consecutive `task` calls
-        // whose subagents run together. Each call still goes through the call lifecycle in order —
-        // its hooks, its audit, its own time — and the results are taken in call order; only the
-        // subagents overlap. Every other call is a segment of one, handled exactly as before.
+        // The turn's calls, in segments: a run of consecutive `task` calls whose subagents overlap
+        // (018 US5), a run of consecutive parallel-safe read-only calls bounded by
+        // `MAX_PARALLEL_TOOLS`, or a single barrier call run alone in sequence. Results are always
+        // committed in original call order.
         let calls = &turn.tool_calls;
         let mut next = 0;
         while next < calls.len() {
-            let seg_end = match &delegator {
+            let (seg_end, fan_out, parallel_batch) = match &delegator {
                 Some(d) if calls[next].name == "task" => {
                     let run = calls[next..]
                         .iter()
                         .take_while(|c| c.name == "task")
                         .count();
-                    next + run.min(d.config.max_concurrent.max(1))
+                    let end = next + run.min(d.config.max_concurrent.max(1));
+                    (end, end - next > 1, false)
                 }
-                _ => next + 1,
+                _ if crate::call::can_parallelize(registry, &calls[next]) => {
+                    let run = calls[next..]
+                        .iter()
+                        .take_while(|c| crate::call::can_parallelize(registry, c))
+                        .count();
+                    let end = next + run.min(crate::call::MAX_PARALLEL_TOOLS);
+                    (end, false, end - next > 1)
+                }
+                _ => (next + 1, false, false),
             };
-            let fan_out = seg_end - next > 1;
             let mut seg: Vec<(usize, crate::call::CallOutcome)> = Vec::new();
             let mut out_of_time = false;
-            for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
-                any_tool_called = true;
+            if parallel_batch {
                 if deadline.saturating_duration_since(Instant::now()).is_zero() {
                     out_of_time = true;
-                    break;
+                } else {
+                    for tc in &calls[next..seg_end] {
+                        any_tool_called = true;
+                        emit(
+                            opts,
+                            format!(
+                                "  call {} {}",
+                                tc.name,
+                                preview(&tc.arguments.to_string(), 100)
+                            ),
+                        );
+                    }
+                    let outcomes = crate::call::run_parallel_batch(
+                        crate::call::BatchInput {
+                            calls: &calls[next..seg_end],
+                            turn: index,
+                            origin: crate::sandbox::CallOrigin::Tool,
+                            timeout: crate::call::TimeoutPolicy::Deadline(deadline),
+                        },
+                        sandbox,
+                        registry,
+                        match (opts.escalation.as_ref(), active_policy.as_mut()) {
+                            (Some(config), Some(active)) => Some(crate::call::Escalation {
+                                config,
+                                active,
+                                lease_turn: index,
+                            }),
+                            _ => None,
+                        },
+                    )
+                    .await;
+                    for (k, outcome) in outcomes.into_iter().enumerate() {
+                        seg.push((next + k, outcome));
+                    }
                 }
+            } else {
+                for (at, tc) in calls.iter().enumerate().take(seg_end).skip(next) {
+                    any_tool_called = true;
+                    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                        out_of_time = true;
+                        break;
+                    }
 
-                emit(
-                    opts,
-                    format!(
-                        "  call {} {}",
-                        tc.name,
-                        preview(&tc.arguments.to_string(), 100)
-                    ),
-                );
+                    emit(
+                        opts,
+                        format!(
+                            "  call {} {}",
+                            tc.name,
+                            preview(&tc.arguments.to_string(), 100)
+                        ),
+                    );
 
-                // The call, start to finish: escalation, the timed attempt, its audit, at most one
-                // retry, the proxy and late drains (024, src/call.rs). Rendering it stays here.
-                let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
-                let outcome = crate::call::run_call_with(
-                    crate::call::CallInput {
-                        call: tc,
-                        turn: index,
-                        origin: crate::sandbox::CallOrigin::Tool,
-                        timeout: crate::call::TimeoutPolicy::Deadline(deadline),
-                    },
-                    sandbox,
-                    registry,
-                    match (opts.escalation.as_ref(), active_policy.as_mut()) {
-                        (Some(config), Some(active)) => Some(crate::call::Escalation {
-                            config,
-                            active,
-                            lease_turn: index,
-                        }),
-                        _ => None,
-                    },
-                    call_delegator.as_ref(),
-                )
-                .await;
-                // Whatever ends the turn ends the segment: later calls are never dispatched.
-                let stop = outcome.terminated.is_some()
-                    || outcome.result.terminal
-                    || outcome.timed_out
-                    || sandbox.check_cleanup().is_err();
-                seg.push((at, outcome));
-                if stop {
-                    break;
+                    // The call, start to finish: escalation, the timed attempt, its audit, at most
+                    // one retry, the proxy and late drains (024, src/call.rs). Rendering stays here.
+                    let call_delegator = delegator.as_ref().map(|d| d.deferring(fan_out));
+                    let outcome = crate::call::run_call_with(
+                        crate::call::CallInput {
+                            call: tc,
+                            turn: index,
+                            origin: crate::sandbox::CallOrigin::Tool,
+                            timeout: crate::call::TimeoutPolicy::Deadline(deadline),
+                        },
+                        sandbox,
+                        registry,
+                        match (opts.escalation.as_ref(), active_policy.as_mut()) {
+                            (Some(config), Some(active)) => Some(crate::call::Escalation {
+                                config,
+                                active,
+                                lease_turn: index,
+                            }),
+                            _ => None,
+                        },
+                        call_delegator.as_ref(),
+                    )
+                    .await;
+                    // Whatever ends the turn ends the segment: later calls are never dispatched.
+                    let stop = outcome.terminated.is_some()
+                        || outcome.result.terminal
+                        || outcome.timed_out
+                        || sandbox.check_cleanup().is_err();
+                    seg.push((at, outcome));
+                    if stop {
+                        break;
+                    }
                 }
             }
             next = seg.last().map_or(seg_end, |(at, _)| at + 1);

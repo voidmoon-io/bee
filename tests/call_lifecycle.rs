@@ -460,3 +460,275 @@ async fn canceled_proxy_policy_update_stops_future_dispatch() {
     );
     assert!(!marker.exists());
 }
+
+// Parallel read-only batch: a kernel denial in one call is demuxed by `executor_cgroup_id`,
+// escalates and retries sequentially without corrupting its siblings' results or audit.
+#[tokio::test]
+async fn parallel_denial_escalates_sequentially_without_corrupting_siblings() {
+    use bee::call::{run_parallel_batch, BatchInput};
+    use bee::tools::{Tool, ToolResult};
+    use std::sync::atomic::AtomicUsize;
+
+    struct ParallelDenialTool {
+        audit: Arc<ScriptedAudit>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        denied_once: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ParallelDenialTool {
+        fn name(&self) -> &'static str {
+            "par_read"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> bee::provider::ToolSchema {
+            bee::provider::ToolSchema {
+                name: "par_read".into(),
+                description: "parallel test reader".into(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let key = arguments["key"].as_str().unwrap_or("").to_string();
+            let deny_target = arguments
+                .get("deny_target")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(target) = deny_target {
+                let first_time = self.denied_once.lock().unwrap().insert(key.clone());
+                if first_time {
+                    let mut d = denial(&target);
+                    d.executor_cgroup_id = sandbox.executor_cgroup_id();
+                    self.audit.push_tool(vec![d]);
+                    return ToolResult::error(format!("EACCES {target}"));
+                }
+            }
+            self.audit.push_tool(Vec::new());
+            ToolResult::ok(format!("value:{key}"))
+        }
+    }
+
+    let audit = Arc::new(ScriptedAudit::default());
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit.clone());
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(ParallelDenialTool {
+        audit,
+        in_flight,
+        max_in_flight: max_in_flight.clone(),
+        denied_once: Default::default(),
+    }));
+
+    let consent = RecordingConsent::new(true);
+    let base = policy(&[]);
+    let ceiling = policy(&[("/tmp", Access::Write)]);
+    let config = LoopEscalation {
+        base: base.clone(),
+        ceiling: ceiling.clone(),
+        hooks: vec![Box::new(DenialEscalationHook { enabled: true })],
+        operator: bee::operator::Operator::with_consent(
+            bee::operator::OperatorKind::Autonomous,
+            consent.clone(),
+        )
+        .with_timeout(Duration::from_secs(5)),
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(base, ceiling).unwrap();
+
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"key": "alpha"}),
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"key": "secret", "deny_target": "/tmp/secret"}),
+        },
+        ToolCall {
+            id: "c2".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"key": "gamma"}),
+        },
+    ];
+
+    let outcomes = run_parallel_batch(
+        BatchInput {
+            calls: &calls,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: per_call(),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+
+    assert_eq!(outcomes.len(), 3);
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "siblings should overlap concurrently"
+    );
+
+    // Sibling 0: clean, uncorrupted.
+    assert_eq!(outcomes[0].result.content, "value:alpha");
+    assert!(!outcomes[0].result.is_error);
+    assert!(!outcomes[0].retried);
+    assert!(outcomes[0].audit.is_empty());
+    assert!(outcomes[0].denied_attempt_audit.is_empty());
+    assert!(outcomes[0].escalations.is_empty());
+
+    // Denied call 1: escalated & retried sequentially.
+    assert_eq!(outcomes[1].result.content, "value:secret");
+    assert!(!outcomes[1].result.is_error);
+    assert!(outcomes[1].retried);
+    assert_eq!(
+        targets(&outcomes[1].denied_attempt_audit),
+        vec![("/tmp/secret", "denied")]
+    );
+    assert!(outcomes[1].audit.is_empty());
+    assert_eq!(outcomes[1].tool_denials(), 0);
+    assert_eq!(
+        escalations(&outcomes[1]),
+        vec![(kernel("/tmp/secret"), "granted")]
+    );
+
+    // Sibling 2: clean, uncorrupted.
+    assert_eq!(outcomes[2].result.content, "value:gamma");
+    assert!(!outcomes[2].result.is_error);
+    assert!(!outcomes[2].retried);
+    assert!(outcomes[2].audit.is_empty());
+    assert!(outcomes[2].denied_attempt_audit.is_empty());
+    assert!(outcomes[2].escalations.is_empty());
+
+    assert_eq!(
+        consent.asked().len(),
+        1,
+        "only the denied call should ask for consent"
+    );
+}
+
+// Parallel read-only batch: a refused (above-ceiling) denial in one call stays isolated to that
+// call and does not corrupt siblings or trigger spurious retries.
+#[tokio::test]
+async fn parallel_refused_denial_does_not_corrupt_siblings() {
+    use bee::call::{run_parallel_batch, BatchInput};
+    use bee::tools::{Tool, ToolResult};
+
+    struct RefusedParallelTool {
+        audit: Arc<ScriptedAudit>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for RefusedParallelTool {
+        fn name(&self) -> &'static str {
+            "par_read"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> bee::provider::ToolSchema {
+            bee::provider::ToolSchema {
+                name: "par_read".into(),
+                description: "parallel test reader".into(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(target) = arguments.get("deny_target").and_then(|v| v.as_str()) {
+                let mut d = denial(target);
+                d.executor_cgroup_id = sandbox.executor_cgroup_id();
+                self.audit.push_tool(vec![d]);
+                return ToolResult::error(format!("EACCES {target}"));
+            }
+            self.audit.push_tool(Vec::new());
+            ToolResult::ok(arguments["key"].as_str().unwrap_or("ok"))
+        }
+    }
+
+    let audit = Arc::new(ScriptedAudit::default());
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit.clone());
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(RefusedParallelTool { audit }));
+
+    let consent = RecordingConsent::new(true);
+    let base = policy(&[]);
+    let ceiling = policy(&[("/tmp", Access::Write)]);
+    let config = LoopEscalation {
+        base: base.clone(),
+        ceiling: ceiling.clone(),
+        hooks: vec![Box::new(DenialEscalationHook { enabled: true })],
+        operator: bee::operator::Operator::with_consent(
+            bee::operator::OperatorKind::Autonomous,
+            consent.clone(),
+        )
+        .with_timeout(Duration::from_secs(5)),
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(base, ceiling).unwrap();
+
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"key": "ok0"}),
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"deny_target": "/etc/shadow"}),
+        },
+        ToolCall {
+            id: "c2".into(),
+            name: "par_read".into(),
+            arguments: serde_json::json!({"key": "ok2"}),
+        },
+    ];
+
+    let outcomes = run_parallel_batch(
+        BatchInput {
+            calls: &calls,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: per_call(),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].result.content, "ok0");
+    assert!(!outcomes[0].result.is_error && outcomes[0].tool_denials() == 0);
+    assert!(outcomes[1].result.is_error);
+    assert!(!outcomes[1].retried);
+    assert_eq!(outcomes[1].tool_denials(), 1);
+    assert_eq!(
+        escalations(&outcomes[1]),
+        vec![(kernel("/etc/shadow"), "refused")]
+    );
+    assert_eq!(outcomes[2].result.content, "ok2");
+    assert!(!outcomes[2].result.is_error && outcomes[2].tool_denials() == 0);
+    assert_eq!(consent.asked().len(), 0);
+}

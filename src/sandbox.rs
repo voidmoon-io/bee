@@ -280,6 +280,9 @@ pub struct HostSandbox {
     /// denials that drive grants, so this never compiles into a shipping build.
     #[cfg(feature = "test-support")]
     scripted: Option<std::sync::Arc<ScriptedAudit>>,
+    /// Synthetic per-slot executor id for host-mode parallel audit demux tests (`test-support` only).
+    #[cfg(feature = "test-support")]
+    executor_cgroup_id: Option<u64>,
 }
 
 impl HostSandbox {
@@ -392,12 +395,90 @@ pub struct EnforcedSandbox {
     poisoned: Option<String>,
 }
 
-/// Borrowed execution boundary for one durable batch member. The parent sandbox owns
+/// Borrowed execution boundary for one batch or parallel member. The parent sandbox owns
 /// enforcement and the sole audit reader; this handle can only spawn beneath its slot.
 #[cfg(feature = "enforce")]
 pub struct BatchSandbox {
     path: std::path::PathBuf,
+    cgroup_id: u64,
     env: ChildEnv,
+}
+
+/// Isolated execution slot for one call in a concurrent read-only batch.
+/// Under `enforce`, owns its child cgroup directory and kills/removes it on cleanup or drop.
+pub(crate) struct ParallelSlot {
+    pub(crate) sandbox: Sandbox,
+    executor_cgroup_id: Option<u64>,
+    #[cfg(feature = "enforce")]
+    path: Option<std::path::PathBuf>,
+}
+
+impl ParallelSlot {
+    pub(crate) fn executor_cgroup_id(&self) -> Option<u64> {
+        self.executor_cgroup_id
+    }
+
+    /// Confirm all descendants in this slot exited and remove its cgroup directory.
+    pub(crate) fn cleanup(&mut self) {
+        #[cfg(feature = "enforce")]
+        if let Some(path) = self.path.take() {
+            if let Err(err) = cleanup_slot_cgroup(&path) {
+                self.sandbox.cleanup_failed(err.to_string());
+            }
+        }
+    }
+}
+
+impl Drop for ParallelSlot {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(feature = "enforce")]
+fn cleanup_slot_cgroup(path: &std::path::Path) -> io::Result<()> {
+    if let Err(e) = std::fs::write(path.join("cgroup.kill"), "1") {
+        if e.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let empty = std::fs::read_to_string(path.join("cgroup.events"))?
+            .lines()
+            .any(|line| line == "populated 0");
+        if empty {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "parallel slot cgroup cleanup could not confirm exit",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let mut paths = vec![path.to_path_buf()];
+    let mut index = 0;
+    while index < paths.len() {
+        for entry in std::fs::read_dir(&paths[index])? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if paths.len() >= 256 {
+                    return Err(io::Error::other(
+                        "parallel slot cgroup tree exceeds cleanup bound",
+                    ));
+                }
+                paths.push(entry.path());
+            }
+        }
+        index += 1;
+    }
+    for p in paths.iter().rev() {
+        std::fs::remove_dir(p)?;
+    }
+    Ok(())
 }
 
 /// The execution environment handed to every [`crate::tools::Tool`].
@@ -601,6 +682,8 @@ impl Sandbox {
             env: ChildEnv::new(strip_env),
             #[cfg(feature = "test-support")]
             scripted: None,
+            #[cfg(feature = "test-support")]
+            executor_cgroup_id: None,
         }))
     }
 
@@ -610,6 +693,7 @@ impl Sandbox {
         Sandbox::Host(Box::new(HostSandbox {
             env: ChildEnv::new(strip_env),
             scripted: Some(audit),
+            executor_cgroup_id: None,
         }))
     }
 
@@ -1149,6 +1233,21 @@ impl Sandbox {
         self.child_env_mut().cwd = dir.map(Into::into);
     }
 
+    /// The executor slot cgroup id when this sandbox is a parallel/batch slot under `enforce`
+    /// (or a scripted-audit parallel slot under `test-support`). `None` otherwise.
+    pub fn executor_cgroup_id(&self) -> Option<u64> {
+        match self {
+            #[cfg(feature = "enforce")]
+            Self::Batch(b) => Some(b.cgroup_id),
+            #[cfg(feature = "test-support")]
+            Self::Host(h) => h.executor_cgroup_id,
+            #[cfg(not(feature = "test-support"))]
+            Self::Host(_) => None,
+            #[cfg(feature = "enforce")]
+            Self::Enforced(_) => None,
+        }
+    }
+
     #[cfg(feature = "enforce")]
     pub(crate) fn scope_path(&self) -> Option<&std::path::Path> {
         match self {
@@ -1158,6 +1257,76 @@ impl Sandbox {
         }
     }
 
+    /// Allocate an isolated per-call slot for a concurrent read-only tool batch.
+    /// Under `enforce`, creates a child cgroup directory beneath the parent scope so kernel audit
+    /// events carry this slot's `executor_cgroup_id` and can be demuxed by the parent.
+    pub(crate) fn parallel_slot(&self, call: CallContext) -> std::io::Result<ParallelSlot> {
+        self.check_cleanup().map_err(std::io::Error::other)?;
+        #[cfg(feature = "enforce")]
+        if let Some(parent) = self.scope_path() {
+            use std::os::unix::fs::MetadataExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = parent.join(format!(
+                "parallel-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path)?;
+            let cgroup_id = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta.ino(),
+                Err(e) => {
+                    let _ = std::fs::remove_dir(&path);
+                    return Err(e);
+                }
+            };
+            let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
+            env.cleanup_error = self.child_env().cleanup_error.clone();
+            env.cwd = self.child_env().cwd.clone();
+            env.provider = self.child_env().provider.clone();
+            env.call = Some(call);
+            return Ok(ParallelSlot {
+                sandbox: Self::Batch(Box::new(BatchSandbox {
+                    path: path.clone(),
+                    cgroup_id,
+                    env,
+                })),
+                executor_cgroup_id: Some(cgroup_id),
+                path: Some(path),
+            });
+        }
+        #[cfg(feature = "test-support")]
+        let slot_id = match self {
+            Self::Host(h) if h.scripted.is_some() => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT_HOST_SLOT: AtomicU64 = AtomicU64::new(1);
+                Some(NEXT_HOST_SLOT.fetch_add(1, Ordering::Relaxed))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "test-support"))]
+        let slot_id: Option<u64> = None;
+
+        let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
+        env.cleanup_error = self.child_env().cleanup_error.clone();
+        env.cwd = self.child_env().cwd.clone();
+        env.provider = self.child_env().provider.clone();
+        env.call = Some(call);
+        let sandbox = Sandbox::Host(Box::new(HostSandbox {
+            env,
+            #[cfg(feature = "test-support")]
+            scripted: None,
+            #[cfg(feature = "test-support")]
+            executor_cgroup_id: slot_id,
+        }));
+        Ok(ParallelSlot {
+            sandbox,
+            executor_cgroup_id: slot_id,
+            #[cfg(feature = "enforce")]
+            path: None,
+        })
+    }
+
     /// Allocate a stable slot before dispatch. It stays present until the driver has
     /// durably recorded quiescence, so crash recovery can verify its inode.
     #[cfg(feature = "durable-sessions")]
@@ -1165,6 +1334,7 @@ impl Sandbox {
         self.check_cleanup().map_err(std::io::Error::other)?;
         #[cfg(feature = "enforce")]
         if let Some(parent) = self.scope_path() {
+            use std::os::unix::fs::MetadataExt;
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             if !self.durable_compatible() {
@@ -1178,10 +1348,21 @@ impl Sandbox {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&path)?;
+            let cgroup_id = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta.ino(),
+                Err(e) => {
+                    let _ = std::fs::remove_dir(&path);
+                    return Err(e);
+                }
+            };
             let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
-            return Ok(Self::Batch(Box::new(BatchSandbox { path, env })));
+            return Ok(Self::Batch(Box::new(BatchSandbox {
+                path,
+                cgroup_id,
+                env,
+            })));
         }
         let mut slot = Self::host(self.child_env().strip_env.to_vec());
         slot.child_env_mut().cleanup_error = self.child_env().cleanup_error.clone();

@@ -471,3 +471,107 @@ fn an_unknown_delegation_key_is_refused() {
     let path = f.write("user.toml", "[delegation]\nmax_width = 3\n");
     assert!(load(&path, Origin::User).is_err());
 }
+
+// --- [credits] (credit-pacing issue 02) ---------------------------------------------------------
+
+#[test]
+fn project_configuration_setting_credits_is_refused() {
+    let f = Fixture::new();
+    let proj = f.write(
+        ".bee/config.toml",
+        r#"
+[[credits.anthropic.grant]]
+name = "spoofed"
+amount_usd = 500
+granted = "2026-11-01"
+expires = "2026-12-01"
+admin_key_env = "AWS_SECRET_ACCESS_KEY"
+"#,
+    );
+    let err = load(&proj, Origin::Project).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("[credits]"), "{text}");
+    assert!(text.contains("project configuration"), "{text}");
+
+    // Even an empty `[credits]` table in `.bee/config.toml` is refused.
+    let empty_proj = f.write("empty-project.toml", "[credits]\n");
+    let empty_err = load(&empty_proj, Origin::Project).unwrap_err();
+    assert!(empty_err.to_string().contains("[credits]"), "{empty_err}");
+}
+
+#[test]
+fn resolve_credits_works_without_a_provider_and_merges_trusted_layers() {
+    let f = Fixture::new();
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        r#"
+[[credits.anthropic.grant]]
+name                   = "API credit (Ultra)"
+amount_usd             = 200
+recurring              = "monthly"
+granted                = "2026-10-27"
+expires                = "2026-11-30T00:00:00Z"
+observed_remaining_usd = 182.06
+observed_at            = "2026-11-17"
+admin_key_env          = "BEE_ANTHROPIC_ADMIN_KEY"
+"#,
+    );
+    let explicit = f.layer(
+        "explicit.toml",
+        Origin::Explicit,
+        r#"
+[[credits.openai.grant]]
+name                   = "org credit (Default org)"
+amount_usd             = 100
+recurring              = "monthly"
+renews_day             = 5
+observed_remaining_usd = 59.00
+observed_at            = "2026-11-17"
+admin_key_env          = "BEE_OPENAI_ADMIN_KEY"
+"#,
+    );
+
+    // Works without any `[provider]` configured!
+    let credits = resolve_credits_from_layers(&[user.clone(), explicit.clone()], &Flags::default())
+        .expect("resolve_credits_from_layers");
+    assert_eq!(credits.providers["anthropic"].grant.len(), 1);
+    assert_eq!(credits.providers["openai"].grant.len(), 1);
+    assert_eq!(credits.providers["openai"].grant[0].renews_day, Some(5));
+
+    // Also carried on `EffectiveConfig` when resolving a full session config.
+    let provider = f.provider("p.toml");
+    let cfg = resolve_from_layers(&[user, explicit], &flags_with_provider(&provider)).unwrap();
+    assert_eq!(cfg.credits.providers.len(), 2);
+}
+
+#[test]
+fn credits_rejects_unknown_fields_and_unsafe_admin_key_env() {
+    let f = Fixture::new();
+
+    // Unknown field inside `[[credits.<provider>.grant]]` is rejected by `deny_unknown_fields`.
+    let unknown_grant_field = f.write(
+        "bad1.toml",
+        "[[credits.anthropic.grant]]\namount_usd = 100\ngranted = \"2026-11-01\"\nexpires = \"2026-12-01\"\nrollover = true\n",
+    );
+    assert!(load(&unknown_grant_field, Origin::User).is_err());
+
+    // Empty or unsafe `admin_key_env` names are rejected.
+    for bad_env in ["", "   ", "BAD-NAME", "FOO=BAR", "PATH", "LD_PRELOAD"] {
+        let body = format!(
+            "[[credits.anthropic.grant]]\namount_usd = 100\ngranted = \"2026-11-01\"\nexpires = \"2026-12-01\"\nadmin_key_env = \"{bad_env}\"\n"
+        );
+        let p = f.write("bad_env.toml", &body);
+        assert!(
+            load(&p, Origin::User).is_err(),
+            "expected `{bad_env}` to be rejected"
+        );
+    }
+
+    // Half-specified observed balance anchor is rejected.
+    let half_anchor = f.write(
+        "bad_anchor.toml",
+        "[[credits.anthropic.grant]]\namount_usd = 100\ngranted = \"2026-11-01\"\nexpires = \"2026-12-01\"\nobserved_remaining_usd = 50.0\n",
+    );
+    assert!(load(&half_anchor, Origin::User).is_err());
+}

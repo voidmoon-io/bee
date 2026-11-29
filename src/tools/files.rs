@@ -46,9 +46,19 @@ fn read_only_contract() -> crate::tools::ToolContract {
 /// cuts on a line boundary before the harness's byte cap could cut mid-line.
 const READ_HEADROOM: usize = 1024;
 
-/// Exec `bee file-worker` in the scope with `req` on stdin. There is no fallback without our own
-/// binary: doing the file I/O here would open the file outside the scope.
-async fn run_file_worker(tool: &str, req: &FileRequest, sandbox: &Sandbox) -> ToolResult {
+/// Pipe cap for `read_file` structured worker output: a 5 MiB media file expands to ~6.7 MiB of
+/// base64 inside [`WorkerOutput`] JSON, while text reads remain capped by `ReadRequest::max_bytes`.
+const READ_WORKER_CAP: usize = 8 * 1024 * 1024;
+
+/// Exec `bee file-worker` in the scope with `req` on stdin and `cap` on the worker's stdout pipe.
+/// There is no fallback without our own binary: doing the file I/O here would open the file outside
+/// the scope.
+async fn run_file_worker_with_cap(
+    tool: &str,
+    req: &FileRequest,
+    sandbox: &Sandbox,
+    cap: usize,
+) -> ToolResult {
     let exe = match crate::tools::exec::bee_executable() {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => return ToolResult::error(format!("{tool}: cannot locate bee executable: {e}")),
@@ -57,25 +67,24 @@ async fn run_file_worker(tool: &str, req: &FileRequest, sandbox: &Sandbox) -> To
         Ok(b) => b,
         Err(e) => return ToolResult::error(format!("{tool}: encoding request: {e}")),
     };
-    run_child(
-        sandbox,
-        &exe,
-        &["file-worker".to_string()],
-        Some(body),
-        DEFAULT_OUTPUT_CAP,
-    )
-    .await
+    run_child(sandbox, &exe, &["file-worker".to_string()], Some(body), cap).await
+}
+
+/// Exec `bee file-worker` in the scope with `req` on stdin and [`DEFAULT_OUTPUT_CAP`].
+async fn run_file_worker(tool: &str, req: &FileRequest, sandbox: &Sandbox) -> ToolResult {
+    run_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
 }
 
 /// Exec `bee file-worker` for an operation whose exit-0 stdout is [`WorkerOutput`] JSON, splitting
-/// the display-only unified diff onto [`ToolResult::diff`] while keeping [`ToolResult::content`]
-/// byte-for-byte identical to plain worker output.
-async fn run_structured_file_worker(
+/// any display-only unified diff onto [`ToolResult::diff`] and media payloads onto
+/// [`ToolResult::attachments`] while keeping [`ToolResult::content`] concise text.
+async fn run_structured_file_worker_with_cap(
     tool: &str,
     req: &FileRequest,
     sandbox: &Sandbox,
+    cap: usize,
 ) -> ToolResult {
-    let mut result = run_file_worker(tool, req, sandbox).await;
+    let mut result = run_file_worker_with_cap(tool, req, sandbox, cap).await;
     if result.is_error || result.truncated {
         return result;
     }
@@ -83,10 +92,20 @@ async fn run_structured_file_worker(
         Ok(parsed) => {
             result.content = parsed.content;
             result.diff = parsed.diff;
+            result.attachments = parsed.attachments;
             result
         }
         Err(e) => ToolResult::error(format!("{tool}: invalid worker output: {e}")),
     }
+}
+
+/// [`run_structured_file_worker_with_cap`] with [`DEFAULT_OUTPUT_CAP`].
+async fn run_structured_file_worker(
+    tool: &str,
+    req: &FileRequest,
+    sandbox: &Sandbox,
+) -> ToolResult {
+    run_structured_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
 }
 
 #[derive(Deserialize)]
@@ -115,11 +134,13 @@ impl Tool for ReadFile {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "read_file".to_string(),
-            description: "Read a text file, exactly as stored (invalid UTF-8 is shown lossily). For \
-                          a large file pass `offset` (1-based first line) and `limit` (line count). \
-                          When less than the whole file is shown, a final `[lines a-b of N; continue \
-                          with offset=…]` note says where to resume. Binary files are refused. Errors \
-                          if the file is missing or access is denied."
+            description: "Read a text file, or an image (PNG, JPEG, GIF, WebP) or PDF up to 5 MiB \
+                          (detected by magic bytes). Text files are returned as stored (invalid \
+                          UTF-8 is shown lossily); for a large text file pass `offset` (1-based \
+                          first line) and `limit` (line count). When less than the whole file is \
+                          shown, a final `[lines a-b of N; continue with offset=…]` note says \
+                          where to resume. Other binary files are refused. Errors if the file is \
+                          missing or access is denied."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -150,8 +171,9 @@ impl Tool for ReadFile {
             offset: args.offset,
             limit: args.limit,
             max_bytes: Some(DEFAULT_OUTPUT_CAP - READ_HEADROOM),
+            structured_output: true,
         });
-        run_file_worker("read_file", &req, sandbox).await
+        run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await
     }
 }
 

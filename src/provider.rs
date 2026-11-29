@@ -12,6 +12,7 @@ use thiserror::Error;
 
 pub mod framing;
 pub mod limits;
+pub mod media;
 pub mod mock_model;
 pub(crate) mod retry;
 pub mod rig_model;
@@ -56,7 +57,10 @@ impl Conversation {
     pub fn new(system: impl Into<String>, task: impl Into<String>) -> Self {
         Conversation {
             system: system.into(),
-            messages: vec![Message::User { text: task.into() }],
+            messages: vec![Message::User {
+                text: task.into(),
+                attachments: Vec::new(),
+            }],
         }
     }
 
@@ -108,8 +112,12 @@ pub struct Attachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
-    /// The initial task and any plain user text.
-    User { text: String },
+    /// The initial task and any plain user text (plus optional multimodal attachments).
+    User {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+    },
     /// A model turn as recorded (reasoning, prose, and/or tool calls).
     Assistant {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +137,9 @@ pub enum Message {
         /// serialised before it deserialise unchanged.
         #[serde(default, skip_serializing_if = "Provenance::is_harness")]
         provenance: Provenance,
+        /// Multimodal binary attachments (images, PDFs) produced by a scoped worker.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
 }
 

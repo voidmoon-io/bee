@@ -131,7 +131,7 @@ pub fn initialize_response(_req: &InitializeRequest) -> InitializeResponse {
                 .load_session(false)
                 .prompt_capabilities(
                     PromptCapabilities::new()
-                        .image(false)
+                        .image(true)
                         .audio(false)
                         .embedded_context(true),
                 )
@@ -240,14 +240,14 @@ async fn run(
                     ));
                     continue;
                 };
-                let text = match prompt_text(&req.prompt) {
-                    Ok(t) => t,
+                let (text, attachments) = match prompt_parts(&req.prompt) {
+                    Ok(p) => p,
                     Err(why) => {
                         reply(Err(AcpError::invalid_params().data(why)));
                         continue;
                     }
                 };
-                prompt(&slot, cx.clone(), id, text, reply);
+                prompt(&slot, cx.clone(), id, text, attachments, reply);
             }
             Msg::Cancel(n) => {
                 if let Some(slot) = sessions.get(&n.session_id.to_string()) {
@@ -261,12 +261,14 @@ async fn run(
     shutdown(sessions).await
 }
 
-/// Start `text` as the session's prompt, unless one is already running.
+/// Start `text` (and any multimodal `attachments`) as the session's prompt, unless one is already
+/// running.
 fn prompt(
     slot: &Arc<Slot>,
     cx: ConnectionTo<Client>,
     id: String,
     text: String,
+    attachments: Vec<crate::provider::Attachment>,
     reply: Reply<PromptResponse>,
 ) {
     let mut running = slot.running.lock().expect("running");
@@ -293,8 +295,9 @@ fn prompt(
             config,
             ..
         } = opened;
-        crate::repl::run_exchange(
+        crate::repl::run_exchange_with_attachments(
             &text,
+            attachments,
             model.as_ref(),
             conversation,
             &mut session.registry,
@@ -339,28 +342,74 @@ pub fn stop_reason(outcome: &ExchangeOutcome) -> StopReason {
     }
 }
 
-/// The user message a prompt carries: its text, embedded text resources, and resource links as
-/// their URIs. Images and audio were not advertised, and are refused.
-pub fn prompt_text(blocks: &[ContentBlock]) -> Result<String, String> {
+/// Extract the text and validated multimodal attachments (PNG/JPEG/GIF/WebP images and PDF blobs,
+/// verified strictly by magic bytes and bounded to [`crate::provider::media::MAX_MEDIA_BYTES`])
+/// from an ACP prompt's content blocks. Audio and unrecognized binary resources are refused.
+pub fn prompt_parts(
+    blocks: &[ContentBlock],
+) -> Result<(String, Vec<crate::provider::Attachment>), String> {
+    use crate::provider::media::{
+        base64_decode_bounded, base64_encode, detect_magic, MAX_MEDIA_BYTES,
+    };
+    use crate::provider::Attachment;
+
     let mut parts = Vec::new();
+    let mut attachments = Vec::new();
     for b in blocks {
         match b {
             ContentBlock::Text(t) => parts.push(t.text.clone()),
+            ContentBlock::Image(img) => {
+                let bytes = base64_decode_bounded(&img.data, MAX_MEDIA_BYTES)
+                    .map_err(|e| format!("invalid image prompt block: {e}"))?;
+                let Some(kind) = detect_magic(&bytes).filter(|k| k.is_image()) else {
+                    return Err(
+                        "unsupported image prompt block (expected PNG, JPEG, GIF, or WebP magic bytes)"
+                            .into(),
+                    );
+                };
+                attachments.push(Attachment {
+                    kind,
+                    data_base64: base64_encode(&bytes),
+                    byte_len: bytes.len(),
+                    name: img.uri.clone(),
+                });
+            }
             ContentBlock::Resource(r) => match &r.resource {
                 EmbeddedResourceResource::TextResourceContents(t) => parts.push(format!(
                     "<resource uri=\"{}\" source=\"client\">\n{}\n</resource>",
                     t.uri, t.text
                 )),
+                EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    let bytes = base64_decode_bounded(&blob.blob, MAX_MEDIA_BYTES)
+                        .map_err(|e| format!("invalid binary resource '{}': {e}", blob.uri))?;
+                    let Some(kind) = detect_magic(&bytes) else {
+                        return Err(format!(
+                            "unsupported binary resource '{}' (only PNG, JPEG, GIF, WebP, and PDF are supported)",
+                            blob.uri
+                        ));
+                    };
+                    attachments.push(Attachment {
+                        kind,
+                        data_base64: base64_encode(&bytes),
+                        byte_len: bytes.len(),
+                        name: Some(blob.uri.clone()),
+                    });
+                }
                 _ => return Err("binary resources are not supported".into()),
             },
             ContentBlock::ResourceLink(l) => parts.push(l.uri.clone()),
-            _ => return Err("only text prompts are supported (no image or audio)".into()),
+            _ => return Err("unsupported prompt block (audio is not supported)".into()),
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() && attachments.is_empty() {
         return Err("empty prompt".into());
     }
-    Ok(parts.join("\n\n"))
+    Ok((parts.join("\n\n"), attachments))
+}
+
+/// The text portion of an ACP prompt (see [`prompt_parts`] for text + multimodal attachments).
+pub fn prompt_text(blocks: &[ContentBlock]) -> Result<String, String> {
+    prompt_parts(blocks).map(|(text, _)| text)
 }
 
 /// The client's working directory must be absolute and an existing directory (026 R4). Whether the

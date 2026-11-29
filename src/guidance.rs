@@ -179,6 +179,7 @@ async fn read_repo_candidate(path: &Path, sandbox: &Sandbox) -> RepoCandidate {
         offset: None,
         limit: None,
         max_bytes: Some(WORKER_READ_CAP),
+        structured_output: false,
     });
     let Ok(body) = serde_json::to_vec(&req) else {
         return RepoCandidate::Unavailable;

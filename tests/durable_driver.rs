@@ -246,7 +246,7 @@ async fn preloaded_steering_reaches_even_an_immediate_response() {
     let mut registry = registry(root.path(), &session);
     let model = MockModel::from_fn(|conversation| {
         assert!(conversation.messages.iter().any(|message| {
-            matches!(message, Message::User { text } if text == "queued steering")
+            matches!(message, Message::User { text, .. } if text == "queued steering")
         }));
         Turn::text("done")
     });
@@ -380,7 +380,7 @@ async fn steering_left_unread_by_a_terminal_tool_is_reported() {
     assert!(!conversation
         .messages
         .iter()
-        .any(|m| matches!(m, Message::User { text } if text == "late steering")));
+        .any(|m| matches!(m, Message::User { text, .. } if text == "late steering")));
     let text = output.text.lock().unwrap();
     assert!(text.contains("ended before using it"), "{text}");
 }
@@ -520,7 +520,7 @@ async fn stream_chunks_and_steering_are_committed_before_acknowledgement_or_use(
     let model = MockModel::from_fn(|c| {
         if c.messages
             .iter()
-            .any(|m| matches!(m, Message::User { text } if text == "steering arrived"))
+            .any(|m| matches!(m, Message::User { text, .. } if text == "steering arrived"))
         {
             Turn::text("second")
         } else {
@@ -546,7 +546,7 @@ async fn stream_chunks_and_steering_are_committed_before_acknowledgement_or_use(
     assert!(conversation
         .messages
         .iter()
-        .any(|m| matches!(m, Message::User { text } if text == "steering arrived")));
+        .any(|m| matches!(m, Message::User { text, .. } if text == "steering arrived")));
     let db = rusqlite::Connection::open(root.path().join("session/session.sqlite3")).unwrap();
     let count: u32 = db
         .query_row("SELECT count(*) FROM submissions", [], |r| r.get(0))
@@ -1748,7 +1748,7 @@ fn bulky_model(bytes: usize) -> MockModel {
             .messages
             .iter()
             .filter_map(|m| match m {
-                Message::User { text } => Some(text.clone()),
+                Message::User { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();

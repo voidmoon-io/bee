@@ -87,6 +87,9 @@ impl ReplOutput for SessionSink {
     fn clear_history(&self) {
         self.emit(SessionEvent::Cleared);
     }
+    fn set_verbosity(&self, level: crate::repl::presentation::Verbosity) {
+        self.emit(SessionEvent::Verbosity(level));
+    }
     fn busy_start(&self) {
         self.emit(SessionEvent::TurnStarted);
     }

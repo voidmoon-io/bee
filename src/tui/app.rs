@@ -5,6 +5,8 @@
 //! (sending a submitted line to the model) are surfaced as data via [`App::take_outbox`], not done
 //! here. Panels (US2) and the live-panel routing land in later tasks.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -17,6 +19,10 @@ use super::overlay::Overlay;
 use super::panels::PanelRegistry;
 use crate::config::VisualConfig;
 use crate::render_spec::RenderSpec;
+use crate::repl::presentation::{
+    render_call_card, CallContext, CallEvent, CallLedger, CallOutcome, CardLineKind, InvocationId,
+    Verbosity,
+};
 use crate::tui::events::SessionEvent;
 use crate::viz::bee::Mood;
 
@@ -137,9 +143,14 @@ pub struct App {
     pub mascot_mood: Mood,
     mascot_had_error: bool,
     mascot_pending_tools: usize,
-    /// FIFO of calls whose results come next, so each result line summarizes against its own call
-    /// even when multiple calls are in flight.
-    pending_tool_calls: std::collections::VecDeque<(String, serde_json::Value)>,
+    /// FIFO of calls whose results come next, so each result updates its own compact card even
+    /// when multiple calls are in flight.
+    pending_tool_calls:
+        std::collections::VecDeque<(InvocationId, String, serde_json::Value, Instant)>,
+    /// Session-scoped numbered call ledger shared with `/show <n>`.
+    calls: Arc<Mutex<CallLedger>>,
+    /// Active presentation verbosity shared with `/verbose`.
+    verbosity: Arc<AtomicU8>,
     /// A consent question on screen (024 T059). It swallows input until answered.
     pub consent: Option<ConsentModal>,
     /// The operator's answer to [`App::consent`], for the event loop to send (drained via
@@ -196,6 +207,8 @@ impl App {
             mascot_had_error: false,
             mascot_pending_tools: 0,
             pending_tool_calls: std::collections::VecDeque::new(),
+            calls: Arc::new(Mutex::new(CallLedger::default())),
+            verbosity: Arc::new(AtomicU8::new(Verbosity::Normal.to_u8())),
             consent: None,
             consent_answer: None,
         }
@@ -283,6 +296,22 @@ impl App {
     pub fn with_visual(mut self, visual: VisualConfig) -> Self {
         self.visual = visual;
         self
+    }
+
+    /// Share the session's call ledger and verbosity atomic with the slash-command router.
+    pub fn with_shared_state(
+        mut self,
+        calls: Arc<Mutex<CallLedger>>,
+        verbosity: Arc<AtomicU8>,
+    ) -> Self {
+        self.calls = calls;
+        self.verbosity = verbosity;
+        self
+    }
+
+    /// Active presentation verbosity (`/verbose`).
+    pub fn verbosity(&self) -> Verbosity {
+        Verbosity::from_u8(self.verbosity.load(Ordering::SeqCst))
     }
 
     /// Stamp the frame clock, setting [`App::dt`] to the time since the previous frame. The first
@@ -678,7 +707,6 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
 /// untrusted string passes through; styling and markdown rendering happen downstream, on clean text.
 fn handle_session(app: &mut App, ev: SessionEvent) {
     use crate::safe_text::{safe_block, safe_line};
-    use crate::viz::glyph;
 
     // Every session event is data arriving; the header's working indicator phases off this count.
     app.activity = app.activity.wrapping_add(1);
@@ -720,17 +748,18 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             }
         }
         // A grouped call (023): rows are keyed by their presentation identity, so a completion or
-        // a replay updates its row in place and a nested call sits under its enclosing script.
+        // a replay updates its compact card in place and a nested call sits under its enclosing
+        // script. Full detail stays behind `/show <n>`.
         SessionEvent::ToolPresentation(event) => {
             match &event.outcome {
-                crate::repl::presentation::CallOutcome::Running => {
+                CallOutcome::Running => {
                     app.mascot_pending_tools = app.mascot_pending_tools.saturating_add(1);
                     app.set_mascot_mood(Mood::Working);
                 }
                 outcome => {
                     app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
                     let failed = match outcome {
-                        crate::repl::presentation::CallOutcome::Completed { result, audit } => {
+                        CallOutcome::Completed { result, audit } => {
                             result.is_error || audit.iter().any(|e| e.decision == "denied")
                         }
                         _ => true,
@@ -745,6 +774,21 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                     });
                 }
             }
+            let number = app
+                .calls
+                .lock()
+                .expect("call ledger")
+                .record_event(event.clone(), None);
+            let card_lines = render_call_card(number, &event, None, app.verbosity());
+            let mut body_parts = Vec::new();
+            let mut denial_parts = Vec::new();
+            for line in card_lines {
+                if line.kind == CardLineKind::Denial {
+                    denial_parts.push(line.text);
+                } else {
+                    body_parts.push(line.text);
+                }
+            }
             let id = &event.context.invocation;
             if let Some(parent) = &event.context.parent {
                 if !app
@@ -754,48 +798,96 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 {
                     let mut row = ChatMessage::text(
                         Role::Tool,
-                        format!("codemode {} [running]", safe_line(&parent.call)),
+                        format!(
+                            "{} codemode {} [running]",
+                            crate::viz::glyph::ARROW,
+                            safe_line(&parent.call)
+                        ),
                     );
                     row.invocation = Some(parent.clone());
                     app.chat.push(row);
                 }
             }
-            let mut row = ChatMessage::text(Role::Tool, safe_block(&event.text()).into_owned());
-            row.invocation = Some(id.clone());
-            row.parent = event.context.parent.clone();
-            if let Some(index) = app
-                .chat
-                .iter()
-                .position(|row| row.invocation.as_ref() == Some(id))
-            {
-                app.chat[index] = row;
-            } else if let Some(parent) = &event.context.parent {
-                let index = app
+            if !body_parts.is_empty() {
+                let mut row = ChatMessage::text(Role::Tool, body_parts.join("\n"));
+                row.invocation = Some(id.clone());
+                row.parent = event.context.parent.clone();
+                row.call_number = Some(number);
+                if let Some(index) = app
                     .chat
                     .iter()
-                    .rposition(|row| {
-                        row.invocation.as_ref() == Some(parent)
-                            || row.parent.as_ref() == Some(parent)
-                    })
-                    .map_or(app.chat.len(), |i| i + 1);
-                app.chat.insert(index, row);
-            } else {
-                app.chat.push(row);
+                    .position(|row| row.invocation.as_ref() == Some(id))
+                {
+                    app.chat[index] = row;
+                } else if let Some(parent) = &event.context.parent {
+                    let index = app
+                        .chat
+                        .iter()
+                        .rposition(|row| {
+                            row.invocation.as_ref() == Some(parent)
+                                || row.parent.as_ref() == Some(parent)
+                        })
+                        .map_or(app.chat.len(), |i| i + 1);
+                    app.chat.insert(index, row);
+                } else {
+                    app.chat.push(row);
+                }
+            }
+            // Kernel denials stand out in Alert role even on grouped/codemode results (Principle 2).
+            for denial in denial_parts {
+                let already = app.chat.iter().any(|m| {
+                    m.role == Role::Alert
+                        && m.call_number == Some(number)
+                        && matches!(&m.body, super::chat::Body::Text(t) if t == &denial)
+                });
+                if !already {
+                    let mut alert = ChatMessage::text(Role::Alert, denial);
+                    alert.call_number = Some(number);
+                    app.chat.push(alert);
+                }
             }
             app.autoscroll();
         }
         SessionEvent::ToolCall { name, arguments } => {
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_add(1);
             app.set_mascot_mood(Mood::Working);
-            let what = match crate::repl::summary::target(&name, &arguments) {
-                Some(target) => format!(" {target}"),
-                None => safe_line(&compact_args(&arguments)).into_owned(),
+            let (number, invocation) = app
+                .calls
+                .lock()
+                .expect("call ledger")
+                .begin_plain(&name, &arguments);
+            app.pending_tool_calls.push_back((
+                invocation.clone(),
+                name.clone(),
+                arguments.clone(),
+                Instant::now(),
+            ));
+            let event = CallEvent {
+                context: CallContext {
+                    invocation,
+                    parent: None,
+                    replay: false,
+                    depth: 0,
+                },
+                call: crate::provider::ToolCall {
+                    id: format!("call-{number}"),
+                    name,
+                    arguments,
+                },
+                outcome: CallOutcome::Running,
             };
-            app.push_line(
-                Role::Tool,
-                format!("{} {}{what}", glyph::ARROW, safe_line(&name)),
-            );
-            app.pending_tool_calls.push_back((name, arguments));
+            let card_lines = render_call_card(number, &event, None, app.verbosity());
+            if !card_lines.is_empty() {
+                let text = card_lines
+                    .into_iter()
+                    .map(|l| l.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut row = ChatMessage::text(Role::Tool, text);
+                row.call_number = Some(number);
+                app.chat.push(row);
+                app.autoscroll();
+            }
         }
         SessionEvent::ToolResult { result, audit } => {
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
@@ -808,38 +900,52 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             } else {
                 Mood::Thinking
             });
-            let mark = if result.is_error {
-                glyph::CROSS
-            } else {
-                glyph::CHECK
+            let pending = app.pending_tool_calls.pop_front();
+            let (inv, name, args, dur) = match pending {
+                Some((inv, name, args, started)) => {
+                    (Some(inv), name, args, Some(started.elapsed()))
+                }
+                None => (None, String::new(), serde_json::Value::Null, None),
             };
-            let call = app.pending_tool_calls.pop_front();
-            let outcome = call
-                .as_ref()
-                .and_then(|(name, args)| crate::repl::summary::outcome(name, args, &result));
-            let line = match outcome {
-                Some(outcome) => outcome,
-                None => safe_line(result.content.lines().next().unwrap_or_default()).into_owned(),
-            };
-            app.push_line(Role::Tool, format!("{mark} {line}"));
-            // A failure keeps a few lines of why, since only one line of output is shown.
-            let name = call.as_ref().map_or("", |(name, _)| name.as_str());
-            for line in crate::repl::summary::preview(name, &result) {
-                app.push_line(Role::Tool, format!("  {line}"));
+            let (number, event) = app.calls.lock().expect("call ledger").finish_plain(
+                inv,
+                &name,
+                &args,
+                result.clone(),
+                audit,
+                dur,
+            );
+            let card_lines = render_call_card(number, &event, dur, app.verbosity());
+            let mut body_parts = Vec::new();
+            let mut denial_parts = Vec::new();
+            for line in card_lines {
+                if line.kind == CardLineKind::Denial {
+                    denial_parts.push(line.text);
+                } else {
+                    body_parts.push(line.text);
+                }
+            }
+            if !body_parts.is_empty() {
+                let mut row = ChatMessage::text(Role::Tool, body_parts.join("\n"));
+                row.call_number = Some(number);
+                if let Some(index) = app
+                    .chat
+                    .iter()
+                    .rposition(|r| r.role == Role::Tool && r.call_number == Some(number))
+                {
+                    app.chat[index] = row;
+                } else {
+                    app.chat.push(row);
+                }
             }
             // A kernel denial stands out whatever the result's own mark says: a call can exit 0
             // having been refused something. The target is a string the model chose.
-            for event in audit.iter().filter(|event| event.decision == "denied") {
-                app.push_line(
-                    Role::Alert,
-                    format!(
-                        "  {} DENIED {} {}",
-                        glyph::WARN,
-                        safe_line(&event.op),
-                        safe_line(&event.target)
-                    ),
-                );
+            for denial in denial_parts {
+                let mut alert = ChatMessage::text(Role::Alert, denial);
+                alert.call_number = Some(number);
+                app.chat.push(alert);
             }
+            app.autoscroll();
             // Flash the chat so the eye finds the result that belongs to the call above it — accent
             // for the ordinary case, the verdict colors when a run actually ended (FR-026).
             app.chrome_cues.push(if result.terminal {
@@ -889,8 +995,12 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         // command says "conversation history", and it means it.
         SessionEvent::Cleared => {
             app.chat.clear();
+            app.pending_tool_calls.clear();
             app.set_mascot_mood(Mood::Idle);
             app.scroll_to_bottom();
+        }
+        SessionEvent::Verbosity(level) => {
+            app.verbosity.store(level.to_u8(), Ordering::SeqCst);
         }
         SessionEvent::TurnStarted => {
             app.turn = TurnState::Streaming;
@@ -899,17 +1009,6 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             }
         }
         SessionEvent::TurnDone => app.turn = TurnState::Idle,
-    }
-}
-
-/// A compact one-line arg summary for a tool-call line (empty for no/`{}` args).
-fn compact_args(v: &serde_json::Value) -> String {
-    let s = v.to_string();
-    if s == "{}" || s == "null" {
-        String::new()
-    } else {
-        let short: String = s.chars().take(48).collect();
-        format!(" {short}")
     }
 }
 
@@ -937,6 +1036,13 @@ mod tests {
                 arguments: serde_json::json!({ "path": "src/a.rs" }),
             }),
         );
+        let running = chat_lines(&app);
+        assert!(
+            running
+                .iter()
+                .any(|l| l.contains("▸ #1 read_file src/a.rs")),
+            "{running:?}"
+        );
         update(
             &mut app,
             Message::session(SessionEvent::ToolResult {
@@ -945,11 +1051,12 @@ mod tests {
             }),
         );
         let lines = chat_lines(&app);
+        // The completed card replaces the running card in place as a single compact line.
+        assert_eq!(lines.len(), 1, "single compact call card: {lines:?}");
         assert!(
-            lines.contains(&"▸ read_file src/a.rs".to_string()),
+            lines[0].contains("✓ #1 read_file src/a.rs → 2 lines"),
             "{lines:?}"
         );
-        assert!(lines.contains(&"✓ 2 lines".to_string()), "{lines:?}");
     }
 
     #[test]
@@ -975,13 +1082,17 @@ mod tests {
             }),
         );
         let lines = chat_lines(&app);
-        let at = lines
-            .iter()
-            .position(|l| l == "✗ exit 101")
-            .expect("exit line");
-        assert_eq!(
-            lines[at + 1..],
-            ["  Compiling x", "  error[E0425]: not found"]
+        assert_eq!(lines.len(), 1, "one call card message: {lines:?}");
+        let card_rows: Vec<&str> = lines[0].lines().collect();
+        assert!(
+            card_rows[0].contains("✗ #1 bash cargo build → exit 101"),
+            "{card_rows:?}"
+        );
+        assert_eq!(card_rows[1], "  Compiling x");
+        assert_eq!(card_rows[2], "  error[E0425]: not found");
+        assert!(
+            card_rows[3].contains("/show 1"),
+            "hint to expand full output: {card_rows:?}"
         );
     }
 
@@ -1043,7 +1154,14 @@ mod tests {
                         detail: "pending".into(),
                     },
                 };
-                let terminal = event.text();
+                let full_text = event.text();
+                let expected_number = depth + 1;
+                let expected_card =
+                    render_call_card(expected_number, &event, None, Verbosity::Normal)
+                        .into_iter()
+                        .map(|l| l.text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 handle_session(&mut app, SessionEvent::ToolPresentation(event));
                 let row = app
                     .chat
@@ -1053,14 +1171,65 @@ mod tests {
                 let crate::tui::chat::Body::Text(text) = &row.body else {
                     panic!("text row")
                 };
-                assert_eq!(text, &terminal);
+                assert_eq!(text, &expected_card);
                 assert_eq!(text.len() - text.trim_start().len(), depth * 4);
+                // Full detail remains available verbatim via the session CallLedger (`/show`).
+                assert_eq!(
+                    app.calls
+                        .lock()
+                        .unwrap()
+                        .get(expected_number)
+                        .unwrap()
+                        .event
+                        .text(),
+                    full_text
+                );
             }
             assert_eq!(
                 app.chat.iter().filter(|r| r.invocation.is_some()).count(),
                 4
             );
         }
+    }
+
+    #[test]
+    fn grouped_tool_presentation_surfaces_kernel_denials_as_alerts() {
+        use crate::repl::presentation::{CallContext, CallEvent, CallOutcome};
+        let mut app = App::new(120, 40);
+        let audit = bee_core::AuditEvent {
+            ts: "2026-11-29T00:00:00Z".into(),
+            scope_id: None,
+            cgroup_id: 0,
+            executor_cgroup_id: None,
+            pid: None,
+            tgid: None,
+            op: "file_open".into(),
+            decision: "denied".into(),
+            errno: 13,
+            target: "/etc/shadow".into(),
+        };
+        let event = CallEvent {
+            context: CallContext::new("req", 0, "c1", None, false, 0),
+            call: crate::provider::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "/etc/shadow" }),
+            },
+            outcome: CallOutcome::Completed {
+                result: Box::new(crate::tools::ToolResult::ok("ok")),
+                audit: vec![audit],
+            },
+        };
+        handle_session(&mut app, SessionEvent::ToolPresentation(event));
+        assert!(
+            app.chat.iter().any(|m| {
+                m.role == Role::Alert
+                    && matches!(&m.body, crate::tui::chat::Body::Text(t)
+                        if t.contains('\u{26A0}') && t.contains("DENIED file_open /etc/shadow"))
+            }),
+            "grouped presentation must emit alert denial line: {:?}",
+            chat_lines(&app)
+        );
     }
 
     fn app() -> App {

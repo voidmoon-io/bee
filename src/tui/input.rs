@@ -184,6 +184,43 @@ impl InputState {
         }
     }
 
+    /// Load previously persisted history from `path` (compatible with rustyline's `#V2` format).
+    /// Errors are ignored — history is a convenience, never load-bearing.
+    pub fn load_history(&mut self, path: &std::path::Path) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in raw.lines() {
+            if line == "#V2" || line.trim().is_empty() {
+                continue;
+            }
+            let entry = line.replace("\\n", "\n");
+            self.history.push(entry);
+        }
+    }
+
+    /// Append one submitted entry to `path` (creating the file with rustyline's `#V2` header if
+    /// missing). Errors are ignored.
+    pub fn append_history(path: &std::path::Path, entry: &str) {
+        use std::io::Write;
+        let existed = path.exists();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+        if !existed {
+            let _ = writeln!(file, "#V2");
+        }
+        let escaped = entry.replace('\n', "\\n");
+        let _ = writeln!(file, "{escaped}");
+    }
+
     fn set_from(&mut self, s: String) {
         self.chars = s.chars().collect();
         self.cursor = self.chars.len();
@@ -246,5 +283,20 @@ mod tests {
         assert!(!i.cursor_up());
         assert!(!i.cursor_down());
         assert_eq!(i.line_col(), (0, 0));
+    }
+
+    #[test]
+    fn history_persists_across_sessions_in_rustyline_v2_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repl_history");
+        InputState::append_history(&path, "first command");
+        InputState::append_history(&path, "line one\nline two");
+
+        let mut loaded = InputState::default();
+        loaded.load_history(&path);
+        loaded.history_prev();
+        assert_eq!(loaded.text(), "line one\nline two");
+        loaded.history_prev();
+        assert_eq!(loaded.text(), "first command");
     }
 }

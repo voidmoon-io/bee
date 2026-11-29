@@ -65,6 +65,8 @@ pub enum SessionEvent {
     /// TUI's chat pane — has to be told, or it goes on showing a conversation the model has
     /// forgotten (010).
     Cleared,
+    /// Presentation verbosity updated via `/verbose`.
+    Verbosity(crate::repl::presentation::Verbosity),
     /// The "working" indicator began (`busy_start`) — the assistant turn is in flight.
     TurnStarted,
     /// The "working" indicator ended (`busy_stop`).

@@ -1,5 +1,5 @@
 //! Structured file tools (FR-004): `read_file`, `edit_file`, `ensure_line`, `write_file`,
-//! `list_directory`. Each
+//! `list_directory`, and `glob`. Each
 //! takes typed arguments but still executes as a sandboxed child so the LSM enforces the operation
 //! (contracts/tool-contracts.md — tools never pre-check paths in user space). Each execs
 //! `bee file-worker` ([`crate::fileops`]) with the request on stdin as JSON — never on argv — so the
@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::fileops::{
-    EditRequest, EnsureLineRequest, FileRequest, ListRequest, ReadRequest, WriteRequest,
+    EditRequest, EnsureLineRequest, FileRequest, GlobRequest, ListRequest, ReadRequest,
+    WorkerOutput, WriteRequest,
 };
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
@@ -66,6 +67,28 @@ async fn run_file_worker(tool: &str, req: &FileRequest, sandbox: &Sandbox) -> To
     .await
 }
 
+/// Exec `bee file-worker` for an operation whose exit-0 stdout is [`WorkerOutput`] JSON, splitting
+/// the display-only unified diff onto [`ToolResult::diff`] while keeping [`ToolResult::content`]
+/// byte-for-byte identical to plain worker output.
+async fn run_structured_file_worker(
+    tool: &str,
+    req: &FileRequest,
+    sandbox: &Sandbox,
+) -> ToolResult {
+    let mut result = run_file_worker(tool, req, sandbox).await;
+    if result.is_error || result.truncated {
+        return result;
+    }
+    match serde_json::from_str::<WorkerOutput>(&result.content) {
+        Ok(parsed) => {
+            result.content = parsed.content;
+            result.diff = parsed.diff;
+            result
+        }
+        Err(e) => ToolResult::error(format!("{tool}: invalid worker output: {e}")),
+    }
+}
+
 #[derive(Deserialize)]
 struct ReadArgs {
     path: String,
@@ -82,6 +105,9 @@ pub struct ReadFile;
 impl Tool for ReadFile {
     fn name(&self) -> &'static str {
         "read_file"
+    }
+    fn is_parallel_safe(&self) -> bool {
+        true
     }
     fn durable_contract(&self) -> crate::tools::ToolContract {
         read_only_contract()
@@ -129,6 +155,15 @@ impl Tool for ReadFile {
     }
 }
 
+#[derive(Deserialize)]
+struct EditArgs {
+    path: String,
+    old_string: String,
+    new_string: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
 /// `{ path, old_string, new_string, replace_all? }` → `bee file-worker` with an edit request on stdin.
 pub struct EditFile;
 
@@ -164,11 +199,18 @@ impl Tool for EditFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let req: EditRequest = match serde_json::from_value(arguments) {
-            Ok(r) => r,
+        let args: EditArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("edit_file", e),
         };
-        run_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await
+        let req = EditRequest {
+            path: args.path,
+            old_string: args.old_string,
+            new_string: args.new_string,
+            replace_all: args.replace_all,
+            structured_output: true,
+        };
+        run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await
     }
 }
 
@@ -241,6 +283,13 @@ impl Tool for EnsureLine {
     }
 }
 
+#[derive(Deserialize)]
+struct WriteArgs {
+    path: String,
+    #[serde(default)]
+    content: String,
+}
+
 /// `{ "path": string, "content": string }` → `bee file-worker` with a write request on stdin.
 pub struct WriteFile;
 
@@ -266,11 +315,16 @@ impl Tool for WriteFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let req: WriteRequest = match serde_json::from_value(arguments) {
-            Ok(r) => r,
+        let args: WriteArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("write_file", e),
         };
-        run_file_worker("write_file", &FileRequest::Write(req), sandbox).await
+        let req = WriteRequest {
+            path: args.path,
+            content: args.content,
+            structured_output: true,
+        };
+        run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await
     }
 }
 
@@ -281,6 +335,9 @@ pub struct ListDirectory;
 impl Tool for ListDirectory {
     fn name(&self) -> &'static str {
         "list_directory"
+    }
+    fn is_parallel_safe(&self) -> bool {
+        true
     }
     fn durable_contract(&self) -> crate::tools::ToolContract {
         read_only_contract()
@@ -301,5 +358,80 @@ impl Tool for ListDirectory {
         };
         let req = FileRequest::List(ListRequest { path: args.path });
         run_file_worker("list_directory", &req, sandbox).await
+    }
+}
+
+#[derive(Deserialize)]
+struct GlobArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    include_hidden: Option<bool>,
+}
+
+/// `{ pattern, path?, limit?, include_hidden? }` → `bee file-worker` with a glob request on stdin.
+pub struct Glob;
+
+#[async_trait::async_trait]
+impl Tool for Glob {
+    fn name(&self) -> &'static str {
+        "glob"
+    }
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+    fn durable_contract(&self) -> crate::tools::ToolContract {
+        read_only_contract()
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "glob".to_string(),
+            description: "Find files and directories by glob pattern inside the scope, honoring \
+                          .gitignore and skipping .git/. Patterns without `/` (e.g. `*.rs` or \
+                          `Cargo.toml`) match file names at any depth; patterns containing `/` \
+                          match paths relative to `path`. Matched directories end with `/`. \
+                          Results are sorted and capped (default 500, max 2000)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob pattern to match, e.g. \"*.rs\" or \"src/**/*.toml\"."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to search under. Defaults to \".\"."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2000,
+                        "description": "Maximum matches to return (default 500, max 2000)."
+                    },
+                    "include_hidden": {
+                        "type": "boolean",
+                        "description": "Include dotfiles and hidden directories (.git/ is always skipped)."
+                    }
+                },
+                "required": ["pattern"]
+            }),
+        }
+    }
+    async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+        let args: GlobArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("glob", e),
+        };
+        let req = FileRequest::Glob(GlobRequest {
+            pattern: args.pattern,
+            path: args.path,
+            limit: args.limit,
+            include_hidden: args.include_hidden.unwrap_or(false),
+        });
+        run_file_worker("glob", &req, sandbox).await
     }
 }

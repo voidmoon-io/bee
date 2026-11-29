@@ -43,6 +43,10 @@ impl Tool for Search {
         "search"
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "search".to_string(),

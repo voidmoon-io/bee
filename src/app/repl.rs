@@ -394,6 +394,11 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .map(|h| bee::intercept::pane::pane_source(h.interceptor.clone())),
         context: context_inputs,
         stuck,
+        credits: cfg.credits.clone(),
+        configured_models: std::iter::once(cfg.provider.model.clone())
+            .chain(cfg.providers.values().map(|p| p.model.clone()))
+            .filter(|m| !m.is_empty())
+            .collect(),
         state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
         ..ReplConfig::default()
     };
@@ -404,7 +409,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         #[cfg(feature = "tui")]
         {
             if use_tui {
-                if let Err(e) = bee::tui::run(
+                match bee::tui::run(
                     session.model.as_ref(),
                     &mut built.registry,
                     &mut built.sandbox,
@@ -414,9 +419,12 @@ async fn repl(args: ReplArgs) -> ExitCode {
                 )
                 .await
                 {
-                    eprintln!("{CMD}: tui error: {e}");
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("{CMD}: tui error: {e}");
+                        None
+                    }
                 }
-                None
             } else {
                 Some(
                     run_repl(

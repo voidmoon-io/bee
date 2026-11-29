@@ -21,6 +21,7 @@ use super::effects::{self, Chrome};
 use super::panels::{self, PanelArea};
 use super::theme_bridge::{badge_style, dim_style, role_style, role_style_bold};
 use crate::render_spec::{EffectSpec, RenderSpec};
+use crate::viz::glyph;
 use crate::viz::theme::Role as ThemeRole;
 
 /// Draw the whole UI for the current model state.
@@ -191,10 +192,23 @@ fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
 }
 
 /// The working indicator's frames: a three-cell comb filling with honey and draining again — bee's
-/// own spinner, not the stock braille one. Its phase comes from [`App::activity`], not a clock: it
-/// advances when session events arrive and freezes when the stream stalls, so the comb *is* a
-/// report of data flowing rather than an animation asserting liveness the session may not have.
-const WORKING_FRAMES: [&str; 6] = ["⬡⬡⬡", "⬢⬡⬡", "⬢⬢⬡", "⬢⬢⬢", "⬡⬢⬢", "⬡⬡⬢"];
+/// own spinner, composed from [`glyph::HEX`] and [`glyph::HEX_FILLED`]. Its phase comes from
+/// [`App::activity`], not a clock: it advances when session events arrive and freezes when the
+/// stream stalls.
+fn working_comb(phase: usize, animated: bool) -> String {
+    let (h, f) = (glyph::HEX, glyph::HEX_FILLED);
+    if !animated {
+        return format!("{f}{f}{f}");
+    }
+    match phase % 6 {
+        0 => format!("{h}{h}{h}"),
+        1 => format!("{f}{h}{h}"),
+        2 => format!("{f}{f}{h}"),
+        3 => format!("{f}{f}{f}"),
+        4 => format!("{h}{f}{f}"),
+        _ => format!("{h}{h}{f}"),
+    }
+}
 
 fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
     let mut left = vec![Span::styled(" bee ", badge_style(ThemeRole::Info))];
@@ -205,11 +219,7 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
     if app.turn == TurnState::Streaming {
         // A motionless session gets a full, still comb: state shown, nothing moving (FR-006c's
         // spirit — the operator turned motion off, and a phase that ticks per event is motion).
-        let cells = if app.visual.animations {
-            WORKING_FRAMES[app.activity as usize % WORKING_FRAMES.len()]
-        } else {
-            "⬢⬢⬢"
-        };
+        let cells = working_comb(app.activity as usize, app.visual.animations);
         right.push(Span::styled(
             format!(
                 "{cells} {} ",
@@ -398,10 +408,10 @@ fn split_gutter(area: Rect) -> (Rect, Option<Rect>) {
 fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let (area, gutter) = split_gutter(area);
     let width = area.width.max(1);
-    // Refresh any markdown whose cache cannot answer for this width, so the layout pass below is
-    // pure lookup. Parsing the backlog every frame is what this avoids (010).
+    // Refresh any markdown whose cache cannot answer for this width, including completed blocks of
+    // an actively streaming assistant message, so the layout pass below is pure lookup (010).
     for msg in app.chat.iter_mut() {
-        msg.rendered_markdown(width);
+        msg.refresh_markdown(width);
     }
     let animate_mascot = app.mascot_motion_allowed();
     let mascot_elapsed =
@@ -576,6 +586,26 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
         // Markdown, already rendered by the refresh pass — borrowed rather than rebuilt.
         if let Some(lines) = msg.cached_markdown(width) {
             out.extend(lines.iter().map(Item::Cached));
+            out.push(Item::Line(Line::raw("")));
+            continue;
+        }
+        // Streaming assistant prose: completed top-level blocks render as styled markdown while
+        // the single open (incomplete) block renders raw and dim so unclosed fences never flicker.
+        if let Some((completed, open)) = msg.streaming_parts(width) {
+            out.extend(completed.iter().map(Item::Cached));
+            if !completed.is_empty() && !open.is_empty() {
+                out.push(Item::Line(Line::raw("")));
+            }
+            if !open.is_empty() {
+                let open_style = if completed.is_empty() {
+                    line_style(msg.role)
+                } else {
+                    dim_style()
+                };
+                for wl in textwrap::wrap(&open, wrap_w.max(4)) {
+                    out.push(Item::Line(Line::styled(wl.into_owned(), open_style)));
+                }
+            }
             out.push(Item::Line(Line::raw("")));
             continue;
         }
@@ -755,7 +785,11 @@ fn render_panels(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         // The comb cell is bee's bullet: honey marker, accent id — the same two-tone the header
         // badge establishes. Filled comb = expanded, hollow = collapsed; reverse video marks the
         // selection while the column has focus (the one universally-supported selection signal).
-        let marker = if *collapsed { "⬡" } else { "⬢" };
+        let marker = if *collapsed {
+            glyph::HEX
+        } else {
+            glyph::HEX_FILLED
+        };
         let selected = focused && i == sel;
         let rv = |s: Style| {
             if selected {
@@ -1527,6 +1561,25 @@ mod tests {
         assert!(
             !closed.contains("**"),
             "the asterisks became weight:\n{closed}"
+        );
+    }
+
+    #[test]
+    fn streaming_assistant_renders_completed_blocks_immediately_and_keeps_open_tail_raw() {
+        let mut app = App::new(120, 40);
+        app.chat.push(ChatMessage::text(
+            Role::Assistant,
+            "# Heading\n\nFirst **bold** block.\n\nSecond **open",
+        ));
+        let mid = render_settled(&mut app, 60, 16);
+        assert!(mid.contains("# Heading"), "heading visible:\n{mid}");
+        assert!(
+            mid.contains("First bold block."),
+            "completed paragraph styled mid-stream:\n{mid}"
+        );
+        assert!(
+            mid.contains("Second **open"),
+            "open trailing paragraph stays raw:\n{mid}"
         );
     }
 

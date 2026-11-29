@@ -3,10 +3,10 @@
 //! line without corrupting whatever the user is typing (which is what lets streaming output and
 //! concurrent steering input coexist).
 //!
-//! Color is inline escapes (no color crate) and is suppressed when `NO_COLOR` is set (per
-//! <https://no-color.org>). Assistant prose streams in, word-wrapped a line at a time as it
-//! arrives; tool calls and results are indented and tagged; audit denials are called out in bold
-//! red; a dim footer summarizes each exchange.
+//! Assistant prose streams through the shared block-buffered markdown renderer
+//! ([`crate::render::markdown`]); tool calls render as compact numbered cards shared with the TUI
+//! ([`super::presentation`]); audit denials are called out in bold error role; a dim footer
+//! summarizes each exchange.
 //!
 //! **Every text method of the [`ReplOutput`] impl below sanitizes its input** through
 //! [`crate::safe_text`] before doing anything else. This is the trust boundary: what arrives here is
@@ -15,6 +15,7 @@
 //! Escaping happens first and painting second, so bee's own SGR sequences are always added to
 //! already-clean text and nothing the harness draws is ever escaped.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,12 +24,18 @@ use bee_core::AuditEvent;
 use rustyline::ExternalPrinter;
 use tokio::task::JoinHandle;
 
+use super::presentation::{
+    render_call_card, CallContext, CallEvent, CallLedger, CallOutcome, CardLine, CardLineKind,
+    InvocationId, Verbosity,
+};
 use super::ReplOutput;
+use crate::provider::ToolCall;
+use crate::render::markdown::{render_ansi, FlushedBlock, StreamMarkdown};
 use crate::render_spec::{AnimationSpec, EffectSpec, RenderSpec};
-use crate::safe_text::{safe_block, safe_line};
+use crate::safe_text::safe_block;
 use crate::tools::ToolResult;
 use crate::viz::theme::Role;
-use crate::viz::{animator, glyph, palette, sprite_render};
+use crate::viz::{animator, palette, sprite_render};
 
 #[cfg(feature = "durable-sessions")]
 pub(super) struct PipePrinter;
@@ -46,12 +53,10 @@ const KIND_NONE: u8 = 0;
 const KIND_SPINNER: u8 = 1;
 const KIND_ANIM: u8 = 2;
 
-/// Width to word-wrap assistant prose to.
-const WRAP_WIDTH: usize = 88;
-/// Max lines of a single tool result to print before eliding the rest.
-const MAX_RESULT_LINES: usize = 40;
-/// Max characters of a tool call's argument JSON to show on the call line.
-const MAX_ARG_CHARS: usize = 100;
+/// Readable maximum column width for streamed markdown prose in the inline REPL.
+const WRAP_WIDTH: usize = 100;
+/// Maximum raw preview rows kept reclaimable for an in-progress streaming block.
+const MAX_STREAM_PREVIEW_ROWS: usize = 8;
 /// How often the "working" spinner advances a frame.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(90);
 /// Braille spinner frames.
@@ -60,8 +65,9 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 /// A shared handle to the external printer — shared between the render path and the spinner task.
 type SharedPrinter = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
 
-/// Render one spinner frame's text (dim when color is on). `tick` selects the glyph; once a second
-/// has passed, the elapsed time is appended so a long wait reads as progress, not a hang.
+/// Render one spinner frame's text (resolved through `Role::Dim` when color is on). `tick` selects
+/// the glyph; once a second has passed, the elapsed time is appended so a long wait reads as
+/// progress, not a hang.
 fn spinner_frame(tick: u64, start: Instant, color: bool) -> String {
     let glyph = SPINNER_FRAMES[(tick as usize) % SPINNER_FRAMES.len()];
     let elapsed = start.elapsed().as_secs_f64();
@@ -70,22 +76,30 @@ fn spinner_frame(tick: u64, start: Instant, color: bool) -> String {
     } else {
         format!("{glyph} thinking…")
     };
-    if color {
-        format!("\x1b[2m{text}\x1b[0m")
-    } else {
-        text
-    }
+    palette::role_if(color, Role::Dim, &text)
 }
 
-/// The mutable state of the in-progress streamed assistant paragraph. Deltas arrive a few tokens at
-/// a time; we buffer the current visual line and emit it (wrapped) as soon as it fills or a newline
-/// lands, so prose appears line-by-line as the model generates it.
+/// The mutable state of the in-progress streamed assistant response. Deltas feed into
+/// [`StreamMarkdown`], which emits completed top-level blocks immediately while holding only the
+/// currently open block in memory.
 #[derive(Default)]
 struct StreamState {
     /// Whether the leading blank separator line for this assistant block has been printed.
     started: bool,
-    /// The current, not-yet-emitted visual line (never contains `\n`, kept within `WRAP_WIDTH`).
-    line: String,
+    /// Block-buffered markdown splitter.
+    md: StreamMarkdown,
+    /// Number of permanent blocks already emitted in this assistant message.
+    blocks_emitted: usize,
+    /// Number of reclaimable dim preview rows currently on screen for the open block.
+    preview_rows: usize,
+}
+
+/// In-flight plain `tool_call` awaiting its matching `tool_result`.
+struct PendingPlainCall {
+    invocation: InvocationId,
+    name: String,
+    arguments: serde_json::Value,
+    started_at: Instant,
 }
 
 /// Writes the REPL through a rustyline external printer (with ANSI color unless `NO_COLOR` is set).
@@ -106,9 +120,12 @@ pub struct TerminalOutput {
     reclaim_rows: Arc<AtomicUsize>,
     /// The running spinner/animation task, if any.
     spin_task: Mutex<Option<JoinHandle<()>>>,
-    /// The call whose result comes next: calls run one at a time, and the result line is summarized
-    /// from its name and arguments.
-    last_call: Mutex<Option<(String, serde_json::Value)>>,
+    /// FIFO of in-flight plain tool calls so results match their originating call and duration.
+    pending_calls: Mutex<VecDeque<PendingPlainCall>>,
+    /// Session-scoped numbered call ledger shared with `/show <n>`.
+    calls: Mutex<Arc<Mutex<CallLedger>>>,
+    /// Active verbosity shared with `/verbose`.
+    verbosity: Mutex<Arc<AtomicU8>>,
 }
 
 impl TerminalOutput {
@@ -124,13 +141,34 @@ impl TerminalOutput {
             active_rows: Arc::new(AtomicUsize::new(0)),
             reclaim_rows: Arc::new(AtomicUsize::new(0)),
             spin_task: Mutex::new(None),
-            last_call: Mutex::new(None),
+            pending_calls: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Arc::new(Mutex::new(CallLedger::default()))),
+            verbosity: Mutex::new(Arc::new(AtomicU8::new(Verbosity::Normal.to_u8()))),
         }
     }
 
+    /// Attach the session's shared call ledger and verbosity atomic (from [`super::ReplState`]).
+    pub(crate) fn attach_shared(&self, calls: Arc<Mutex<CallLedger>>, verbosity: Arc<AtomicU8>) {
+        *self.calls.lock().expect("calls lock") = calls;
+        *self.verbosity.lock().expect("verbosity lock") = verbosity;
+    }
+
+    fn current_verbosity(&self) -> Verbosity {
+        let v = self
+            .verbosity
+            .lock()
+            .expect("verbosity lock")
+            .load(Ordering::SeqCst);
+        Verbosity::from_u8(v)
+    }
+
+    fn prose_width(&self) -> u16 {
+        let (cols, _tty) = crate::viz::terminal_dims();
+        cols.clamp(20, WRAP_WIDTH as u16)
+    }
+
     /// Paint `text` in a semantic [`Role`] from the active theme, honoring this output's color
-    /// decision (made once at construction). Replaces the 003 `paint(code, …)` — the color role is
-    /// now in the name, not a magic SGR string (005-themes, FR-044/FR-027).
+    /// decision (made once at construction).
     fn role(&self, role: Role, text: &str) -> String {
         palette::role_if(self.color, role, text)
     }
@@ -146,8 +184,8 @@ impl TerminalOutput {
         }
     }
 
-    /// Emit a multi-row block (a sprite frame): the first row honors a pending reclaim, the rest print
-    /// plainly beneath it.
+    /// Emit a multi-row block (a sprite frame or preview): the first row honors a pending reclaim,
+    /// the rest print plainly beneath it.
     fn emit_block(&self, rows: &[String]) {
         if rows.is_empty() {
             return;
@@ -161,6 +199,84 @@ impl TerminalOutput {
                 out.push('\n');
             }
             let _ = p.print(out);
+        }
+    }
+
+    fn emit_card_lines(&self, lines: &[CardLine]) {
+        for line in lines {
+            let indented = format!("  {}", line.text);
+            match line.kind {
+                CardLineKind::Running | CardLineKind::Preview | CardLineKind::Audit => {
+                    self.emit(&self.role(Role::Dim, &indented));
+                }
+                CardLineKind::Success => {
+                    self.emit(&self.role(Role::Success, &indented));
+                }
+                CardLineKind::Error => {
+                    self.emit(&self.role(Role::Error, &indented));
+                }
+                CardLineKind::Detail => {
+                    self.emit(&indented);
+                }
+                CardLineKind::Denial => {
+                    self.emit(&palette::bold_role_if(self.color, Role::Error, &indented));
+                }
+            }
+        }
+    }
+
+    fn emit_markdown_block(&self, st: &mut StreamState, block: &FlushedBlock, width: u16) {
+        if st.preview_rows > 0 {
+            self.reclaim_rows
+                .fetch_add(st.preview_rows, Ordering::SeqCst);
+            st.preview_rows = 0;
+        }
+        if st.blocks_emitted > 0 {
+            self.emit("");
+        }
+        if block.raw {
+            for raw_line in block.text.lines() {
+                for row in wrap_raw_line(raw_line, usize::from(width)) {
+                    self.emit(&self.role(Role::Dim, &row));
+                }
+            }
+        } else {
+            for row in render_ansi(&block.text, width, self.color) {
+                self.emit(&row);
+            }
+        }
+        st.blocks_emitted += 1;
+    }
+
+    fn update_stream_preview(&self, st: &mut StreamState, width: u16) {
+        // Reclaimable live preview is only used when ANSI control escapes are enabled (color on).
+        if !self.color {
+            return;
+        }
+        if st.preview_rows > 0 {
+            self.reclaim_rows
+                .fetch_add(st.preview_rows, Ordering::SeqCst);
+            st.preview_rows = 0;
+        }
+        let open = st.md.open_text();
+        if open.trim().is_empty() {
+            return;
+        }
+        let mut preview: Vec<String> = Vec::new();
+        for raw_line in open.lines() {
+            for row in wrap_raw_line(raw_line, usize::from(width)) {
+                preview.push(self.role(Role::Dim, &row));
+                if preview.len() >= MAX_STREAM_PREVIEW_ROWS {
+                    break;
+                }
+            }
+            if preview.len() >= MAX_STREAM_PREVIEW_ROWS {
+                break;
+            }
+        }
+        if !preview.is_empty() {
+            st.preview_rows = preview.len();
+            self.emit_block(&preview);
         }
     }
 
@@ -236,17 +352,33 @@ impl TerminalOutput {
         });
         *self.spin_task.lock().expect("spin task") = Some(handle);
     }
-
-    /// Emit the current buffered assistant line and clear it.
-    fn flush_line(&self, st: &mut StreamState) {
-        let line = std::mem::take(&mut st.line);
-        self.emit(&line);
-    }
 }
 
-/// Display width of a string in columns (char count; good enough for wrap decisions on prose).
-fn width(s: &str) -> usize {
-    s.chars().count()
+/// Wrap one plain line to `max_cols` characters for raw open-block preview.
+fn wrap_raw_line(s: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(1);
+    if s.chars().count() <= max_cols {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        cur.push(ch);
+        if cur.chars().count() >= max_cols {
+            if let Some(sp) = cur.rfind(' ') {
+                let tail = cur[sp + 1..].to_string();
+                cur.truncate(sp);
+                out.push(std::mem::take(&mut cur));
+                cur = tail;
+            } else {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// The cursor sequence that makes an emitted line reclaim `n` drawn rows in place. `n == 1` reproduces
@@ -262,144 +394,145 @@ fn reclaim_prefix(n: usize) -> String {
 
 impl ReplOutput for TerminalOutput {
     fn assistant_delta(&self, chunk: &str) {
-        // Prose, so newlines are data; every other control is not. Sanitizing per chunk is safe
-        // because an escape sequence split across two chunks is still escaped character by
-        // character — the ESC alone is enough to defang the sequence.
+        // Sanitize every incoming chunk at the boundary before buffering or parsing markdown.
         let chunk = safe_block(chunk);
+        let width = self.prose_width();
         let mut st = self.stream.lock().expect("stream state");
         if !st.started {
-            self.emit(""); // blank separator before the assistant block
+            self.emit("");
             st.started = true;
+            st.blocks_emitted = 0;
         }
-        for c in chunk.chars() {
-            if c == '\n' {
-                self.flush_line(&mut st);
-                continue;
-            }
-            st.line.push(c);
-            if width(&st.line) > WRAP_WIDTH {
-                // Greedy wrap: break at the last space, else hard-break an over-long word.
-                if let Some(sp) = st.line.rfind(' ') {
-                    let tail = st.line[sp + 1..].to_string();
-                    st.line.truncate(sp);
-                    self.flush_line(&mut st);
-                    st.line = tail;
-                } else {
-                    self.flush_line(&mut st);
-                }
-            }
+        let completed = st.md.push(&chunk);
+        for block in &completed {
+            self.emit_markdown_block(&mut st, block, width);
         }
+        self.update_stream_preview(&mut st, width);
     }
 
     fn assistant_end(&self) {
+        let width = self.prose_width();
         let mut st = self.stream.lock().expect("stream state");
-        if !st.line.is_empty() {
-            self.flush_line(&mut st);
+        if st.preview_rows > 0 {
+            self.reclaim_rows
+                .fetch_add(st.preview_rows, Ordering::SeqCst);
+            st.preview_rows = 0;
+        }
+        if let Some(block) = st.md.finish() {
+            self.emit_markdown_block(&mut st, &block, width);
         }
         st.started = false;
+        st.blocks_emitted = 0;
+        st.md.reset();
     }
 
-    fn tool_event(&self, event: &crate::repl::presentation::CallEvent) {
-        for line in safe_block(&event.text()).lines() {
-            self.emit(line);
+    fn markdown(&self, md: &str) {
+        let width = self.prose_width();
+        for row in render_ansi(md, width, self.color) {
+            self.emit(&row);
         }
+    }
+
+    fn set_verbosity(&self, level: Verbosity) {
+        self.verbosity
+            .lock()
+            .expect("verbosity lock")
+            .store(level.to_u8(), Ordering::SeqCst);
+    }
+
+    fn tool_event(&self, event: &CallEvent) {
+        let calls_arc = self.calls.lock().expect("calls lock").clone();
+        let number = calls_arc
+            .lock()
+            .expect("call ledger")
+            .record_event(event.clone(), None);
+        let lines = render_call_card(number, event, None, self.current_verbosity());
+        self.emit_card_lines(&lines);
     }
 
     fn tool_call(&self, name: &str, arguments: &serde_json::Value) {
-        let what = match super::summary::target(name, arguments) {
-            Some(target) => target,
-            None => clip(&safe_line(&arguments.to_string()), MAX_ARG_CHARS),
+        let calls_arc = self.calls.lock().expect("calls lock").clone();
+        let (number, invocation) = calls_arc
+            .lock()
+            .expect("call ledger")
+            .begin_plain(name, arguments);
+        self.pending_calls
+            .lock()
+            .expect("pending calls")
+            .push_back(PendingPlainCall {
+                invocation: invocation.clone(),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+                started_at: Instant::now(),
+            });
+        let event = CallEvent {
+            context: CallContext {
+                invocation,
+                parent: None,
+                replay: false,
+                depth: 0,
+            },
+            call: ToolCall {
+                id: format!("call-{number}"),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+            },
+            outcome: CallOutcome::Running,
         };
-        *self.last_call.lock().expect("last call") = Some((name.to_string(), arguments.clone()));
-        let line = format!("  {} {} {what}", glyph::ARROW, safe_line(name));
-        self.emit(&self.role(Role::Dim, &line)); // dim
+        let lines = render_call_card(number, &event, None, self.current_verbosity());
+        self.emit_card_lines(&lines);
     }
 
     fn tool_result(&self, result: &ToolResult, audit: &[AuditEvent]) {
-        let (mark, role) = if result.is_error {
-            (glyph::CROSS, Role::Error)
-        } else {
-            (glyph::CHECK, Role::Success)
+        let pending = self
+            .pending_calls
+            .lock()
+            .expect("pending calls")
+            .pop_front();
+        let (inv, name, args, dur) = match pending {
+            Some(p) => (
+                Some(p.invocation),
+                p.name,
+                p.arguments,
+                Some(p.started_at.elapsed()),
+            ),
+            None => (None, String::new(), serde_json::Value::Null, None),
         };
-        let call = self.last_call.lock().expect("last call").take();
-        let summary = call
-            .as_ref()
-            .and_then(|(name, args)| super::summary::outcome(name, args, result));
-        let content = if result.content.trim().is_empty() {
-            "(no output)".to_string()
-        } else {
-            safe_block(&result.content).into_owned()
-        };
-
-        // The outcome, when the tool has one, heads the block; the output follows it, indented.
-        let mut lines: Vec<&str> = Vec::new();
-        if let Some(s) = &summary {
-            lines.push(s);
-        }
-        let body: Vec<&str> = content.lines().collect();
-        let shown = body.len().min(MAX_RESULT_LINES);
-        lines.extend(&body[..shown]);
-        for (i, line) in lines.iter().enumerate() {
-            let prefixed = if i == 0 {
-                format!("  {mark} {line}")
-            } else {
-                format!("    {line}")
-            };
-            self.emit(&self.role(role, &prefixed));
-        }
-        if body.len() > shown {
-            let more = body.len() - shown;
-            self.emit(&self.role(Role::Dim, &format!("    … {more} more line(s)")));
-        }
-
-        // Kernel denials stand out in bold error color regardless of the result glyph above.
-        for e in audit {
-            if e.decision == "denied" {
-                // The denied target is a path the model chose; it reaches the operator's screen
-                // verbatim, so it is exactly the string an attacker would load with an escape.
-                let line = format!(
-                    "  {} DENIED {} {}",
-                    glyph::WARN,
-                    safe_line(&e.op),
-                    safe_line(&e.target)
-                );
-                self.emit(&palette::bold_role_if(self.color, Role::Error, &line));
-                // bold red
-            }
-        }
+        let calls_arc = self.calls.lock().expect("calls lock").clone();
+        let (number, event) = calls_arc.lock().expect("call ledger").finish_plain(
+            inv,
+            &name,
+            &args,
+            result.clone(),
+            audit.to_vec(),
+            dur,
+        );
+        let lines = render_call_card(number, &event, dur, self.current_verbosity());
+        self.emit_card_lines(&lines);
     }
 
     fn error(&self, msg: &str) {
         let msg = safe_block(msg);
-        self.emit(&self.role(Role::Error, &format!("error: {msg}"))); // red
+        self.emit(&self.role(Role::Error, &format!("error: {msg}")));
     }
 
     fn info(&self, msg: &str) {
-        // `info` carries harness-composed lines, but those lines interpolate untrusted names (a
-        // skill's, a tool's, a transcript path) and `markdown` defaults straight into it with a
-        // skill's whole body. None of bee's own callers pass pre-painted text, so sanitizing the
-        // whole message costs nothing and closes every one of those paths at one point.
-        self.emit(&self.role(Role::Info, &safe_block(msg))); // yellow / info
+        self.emit(&self.role(Role::Info, &safe_block(msg)));
     }
 
     fn footer(&self, msg: &str) {
-        self.emit(&self.role(Role::Dim, &safe_block(msg))); // dim
+        self.emit(&self.role(Role::Dim, &safe_block(msg)));
     }
 
     fn footer_alert(&self, msg: &str) {
-        // The exchange did not end in a visible reply; dim would read as routine metadata.
         self.emit(&self.role(Role::Error, &safe_block(msg)));
     }
 
     fn steering(&self, msg: &str) {
-        // accent — user's steering nudge
         self.emit(&self.role(Role::Accent, &safe_block(msg)));
     }
 
     fn render_widget(&self, spec: &RenderSpec, _effect: Option<&EffectSpec>) {
-        // Sprites/animations use the hand-rolled half-block renderer (truecolor, Slice 2); every other
-        // widget goes through the headless ratatui pipeline (FR-025). Each row goes through the same
-        // `ExternalPrinter` path as every other line — no alt-screen, no raw mode (SC-011).
         match spec {
             RenderSpec::Sprite { spec } => {
                 let (_, tty) = crate::viz::terminal_dims();
@@ -419,7 +552,6 @@ impl ReplOutput for TerminalOutput {
     }
 
     fn busy_start(&self) {
-        // Idempotent for the spinner; a running animation is preempted (FR-031).
         if self.kind.load(Ordering::SeqCst) == KIND_SPINNER {
             return;
         }
@@ -428,8 +560,6 @@ impl ReplOutput for TerminalOutput {
         self.kind.store(KIND_SPINNER, Ordering::SeqCst);
         self.active_rows.store(1, Ordering::SeqCst);
         let start = Instant::now();
-        // Draw the first frame synchronously so feedback is instant on send (honoring a pending
-        // reclaim so it reuses a prior element's row); then let a background task advance it in place.
         self.emit(&spinner_frame(0, start, self.color));
         let printer = self.printer.clone();
         let spinning = self.spinning.clone();
@@ -439,12 +569,9 @@ impl ReplOutput for TerminalOutput {
             loop {
                 tokio::time::sleep(SPINNER_INTERVAL).await;
                 let Ok(mut p) = printer.lock() else { break };
-                // Re-check under the printer lock so we never draw a frame after a reclaiming
-                // emit has already reused the spinner row.
                 if !spinning.load(Ordering::SeqCst) {
                     break;
                 }
-                // Redraw the row directly above the prompt in place.
                 let _ = p.print(format!(
                     "\x1b[1A\r\x1b[2K{}\n",
                     spinner_frame(tick, start, color)
@@ -457,22 +584,10 @@ impl ReplOutput for TerminalOutput {
     }
 
     fn busy_stop(&self) {
-        // Only stops the spinner; an animation is ended by the next `busy_start` or by completion.
         if self.kind.load(Ordering::SeqCst) != KIND_SPINNER {
             return;
         }
         self.stop_active();
-    }
-}
-
-/// The first `max` chars of `s`'s single-line form, with an ellipsis when clipped.
-fn clip(s: &str, max: usize) -> String {
-    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() > max {
-        let kept: String = one_line.chars().take(max).collect();
-        format!("{kept}…")
-    } else {
-        one_line
     }
 }
 
@@ -504,8 +619,6 @@ mod tests {
     #[test]
     fn streamed_deltas_reassemble_into_wrapped_lines() {
         let (t, buf) = term();
-        // Feed a paragraph in arbitrary chunks; the emitted text (minus wrap newlines) must contain
-        // the original words in order.
         for chunk in ["Hello ", "there, ", "how can ", "I help", " you today?"] {
             t.assistant_delta(chunk);
         }
@@ -526,20 +639,34 @@ mod tests {
         t.assistant_end();
         let out = buf.lock().unwrap().clone();
         for line in out.lines().filter(|l| !l.is_empty()) {
-            assert!(width(line) <= WRAP_WIDTH, "line exceeds width: {line:?}");
+            assert!(
+                crate::render::markdown::display_width(line) <= WRAP_WIDTH,
+                "line exceeds width: {line:?}"
+            );
         }
     }
 
     #[test]
-    fn a_known_tool_is_summarized_and_its_output_follows() {
+    fn a_known_tool_renders_compact_card_by_default_and_full_output_when_verbose() {
         let (t, buf) = term();
         t.tool_call("read_file", &serde_json::json!({ "path": "src/a.rs" }));
         t.tool_result(&ToolResult::ok("fn a() {}\nfn b() {}".to_string()), &[]);
-        let out = buf.lock().unwrap().clone();
-        assert!(out.contains("read_file src/a.rs\n"), "{out}");
+        let normal = buf.lock().unwrap().clone();
+        assert!(normal.contains("#1 read_file src/a.rs"), "{normal}");
+        assert!(normal.contains("2 lines"), "{normal}");
         assert!(
-            out.contains("2 lines\n    fn a() {}\n    fn b() {}"),
-            "{out}"
+            !normal.contains("fn a() {}"),
+            "normal mode collapses successful read_file output: {normal}"
+        );
+
+        t.set_verbosity(Verbosity::Verbose);
+        buf.lock().unwrap().clear();
+        t.tool_call("read_file", &serde_json::json!({ "path": "src/a.rs" }));
+        t.tool_result(&ToolResult::ok("fn a() {}\nfn b() {}".to_string()), &[]);
+        let verbose = buf.lock().unwrap().clone();
+        assert!(
+            verbose.contains("fn a() {}") && verbose.contains("fn b() {}"),
+            "verbose mode restores body output: {verbose}"
         );
     }
 
@@ -550,7 +677,7 @@ mod tests {
         t.tool_result(&ToolResult::ok("200 OK".to_string()), &[]);
         let out = buf.lock().unwrap().clone();
         assert!(out.contains("http_get {\"url\":\"http://x\"}"), "{out}");
-        assert!(out.contains(" 200 OK"), "{out}");
+        assert!(out.contains("200 OK"), "{out}");
     }
 
     #[test]
@@ -564,10 +691,8 @@ mod tests {
     /// off here, so *any* ESC in the buffer came from the payload rather than from bee's palette.
     #[test]
     fn untrusted_text_cannot_emit_control_sequences() {
-        // Screen-clear, window-title set, and a `\r` line-overwrite — the three cheap forgeries.
         const ATTACK: &str = "\x1b[2J\x1b]0;pwned\x07ok\rDENIED nothing";
 
-        /// Drive one output method with the attack payload and assert nothing interpretable escapes.
         fn check(name: &str, emit: impl Fn(&TerminalOutput)) {
             let (t, buf) = term();
             emit(&t);
@@ -630,7 +755,6 @@ mod tests {
     async fn spinner_draws_immediately_then_reclaims_its_row() {
         let (t, buf) = term();
         t.busy_start();
-        // The first frame is drawn synchronously — instant feedback on send.
         {
             let s = buf.lock().unwrap();
             assert!(s.contains("thinking…"), "spinner frame missing: {s:?}");
@@ -639,8 +763,6 @@ mod tests {
                 "spinner glyph missing: {s:?}"
             );
         }
-        // Stop before the ~90ms task ticks, then emit real output: it must reuse the spinner's row
-        // in place (cursor-up + clear-line) rather than leaving a "thinking…" line behind.
         t.busy_stop();
         t.info("real output");
         let s = buf.lock().unwrap().clone();
@@ -651,7 +773,6 @@ mod tests {
     }
 
     fn tiny_anim() -> AnimationSpec {
-        // 2×4 px → 2 terminal rows per frame; 2 frames.
         let px = vec![
             Some((255, 0, 0)),
             None,
@@ -677,7 +798,6 @@ mod tests {
 
     #[tokio::test]
     async fn animation_preempts_spinner() {
-        // SC-017: starting a sprite animation while the spinner runs stops the spinner.
         let (t, _buf) = term();
         t.busy_start();
         assert_eq!(t.kind.load(Ordering::SeqCst), KIND_SPINNER);
@@ -692,7 +812,6 @@ mod tests {
 
     #[tokio::test]
     async fn animation_reclaims_all_its_rows() {
-        // SC-016(c): a 2-row animation, once stopped, leaves 2 rows for the next output to reclaim.
         let (t, buf) = term();
         t.render_widget(&RenderSpec::Animation { spec: tiny_anim() }, None);
         t.stop_active();
@@ -710,7 +829,6 @@ mod tests {
 
     #[test]
     fn spinner_frame_shows_glyph_and_advances() {
-        // Fresh start: under a second, no elapsed suffix, glyph advances with the tick.
         let start = Instant::now();
         let f = spinner_frame(3, start, false);
         assert!(f.contains(SPINNER_FRAMES[3]), "glyph missing: {f:?}");
@@ -722,10 +840,29 @@ mod tests {
     }
 
     #[test]
-    fn clip_collapses_and_truncates() {
-        assert_eq!(clip("a  b\n c", 100), "a b c");
-        let long = clip(&"x".repeat(200), 10);
-        assert!(long.ends_with('…'));
-        assert_eq!(long.chars().count(), 11);
+    fn inline_streaming_never_re_emits_already_scrolled_blocks() {
+        let (t, buf) = term();
+        t.assistant_delta("# Heading\n\nFirst paragraph.\n\nSecond ");
+        let after_first = buf.lock().unwrap().clone();
+        assert!(after_first.contains("# Heading"), "{after_first}");
+        assert!(after_first.contains("First paragraph."), "{after_first}");
+        assert!(
+            !after_first.contains("Second"),
+            "open paragraph stays buffered until complete: {after_first}"
+        );
+        t.assistant_delta("paragraph.");
+        t.assistant_end();
+        let final_out = buf.lock().unwrap().clone();
+        assert_eq!(
+            final_out.matches("# Heading").count(),
+            1,
+            "completed heading emitted exactly once: {final_out}"
+        );
+        assert_eq!(
+            final_out.matches("First paragraph.").count(),
+            1,
+            "completed paragraph emitted exactly once: {final_out}"
+        );
+        assert!(final_out.contains("Second paragraph."), "{final_out}");
     }
 }

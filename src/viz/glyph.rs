@@ -15,8 +15,10 @@ pub const CHECK: &str = "\u{2713}"; // ✓
 pub const CROSS: &str = "\u{2717}"; // ✗
 /// Kernel denial / warning.
 pub const WARN: &str = "\u{26A0}"; // ⚠
-/// The bee / honeycomb identity glyph.
+/// The bee / honeycomb identity glyph (hollow).
 pub const HEX: &str = "\u{2B21}"; // ⬡
+/// Filled honeycomb cell (expanded panel / working comb).
+pub const HEX_FILLED: &str = "\u{2B22}"; // ⬢
 /// Horizontal rule / separator.
 pub const HLINE: &str = "\u{2500}"; // ─
 /// Vertical separator.

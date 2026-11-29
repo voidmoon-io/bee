@@ -1,7 +1,35 @@
+//! Shared REPL/TUI presentation: call identities, compact call cards, session ledger, verbosity,
+//! and the slash-command router used by both front-ends.
+//!
 //! Presentation identities are scoped independently of model messages and recovery tokens.
-use crate::provider::ToolCall;
-use crate::tools::ToolResult;
+
+use std::time::{Duration, Instant};
+
 use bee_core::AuditEvent;
+use time::OffsetDateTime;
+
+use crate::provider::{Conversation, ToolCall, Usage};
+use crate::repl::{
+    audit_summary, build_transcript, history_summary, lock_state, run_http_command, skills_summary,
+    tools_summary, ExchangeResult, MetaCommand, ReplConfig, ReplOutput, ReplSession, HELP_TEXT,
+};
+use crate::safe_text::{safe_block, safe_line};
+use crate::sandbox::Sandbox;
+use crate::tools::{ToolRegistry, ToolResult};
+use crate::transcript::{CompactionEvent, EpisodeTranscript, TranscriptTurn};
+use crate::viz::glyph;
+
+/// Max characters of compact JSON arguments shown on a fallback call card.
+const MAX_CARD_ARG_CHARS: usize = 80;
+/// Max characters of a fallback first-line outcome shown on a call card.
+const MAX_CARD_OUTCOME_CHARS: usize = 80;
+/// Max lines of tool output shown in `Verbose` mode before eliding the rest.
+const MAX_VERBOSE_RESULT_LINES: usize = 40;
+/// Max preview lines shown under a failed call card in `Quiet`/`Normal` mode.
+const MAX_ERROR_PREVIEW_LINES: usize = 5;
+
+/// Default filename for `/save` when no path argument is supplied.
+pub const DEFAULT_SAVE_PATH: &str = "bee-session.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationId {
@@ -61,7 +89,7 @@ pub struct CallEvent {
 }
 
 impl CallEvent {
-    /// Full details remain available in ordinary scrollback, including receipts and denials.
+    /// Full details remain available via `/show <n>`, including arguments, receipts, and raw audit.
     pub fn text(&self) -> String {
         let status = match &self.outcome {
             CallOutcome::Running => "running",
@@ -104,5 +132,904 @@ impl CallEvent {
         } else {
             text
         }
+    }
+}
+
+// --- Verbosity ----------------------------------------------------------------------------------
+
+/// Presentation verbosity shared by the inline REPL and the TUI (`repl-look-and-feel` 08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verbosity {
+    /// Failures and denials only.
+    Quiet,
+    /// Compact one-line call cards, error previews, and human denial lines (default).
+    #[default]
+    Normal,
+    /// Call cards plus full arguments, up to 40 lines of output, and every audit event.
+    Verbose,
+}
+
+impl Verbosity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verbosity::Quiet => "quiet",
+            Verbosity::Normal => "normal",
+            Verbosity::Verbose => "verbose",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "q" => Some(Verbosity::Quiet),
+            "normal" | "n" | "off" => Some(Verbosity::Normal),
+            "verbose" | "v" | "on" => Some(Verbosity::Verbose),
+            _ => None,
+        }
+    }
+
+    /// `/verbose` with no argument toggles between `Verbose` and `Normal`.
+    pub fn toggle(self) -> Self {
+        match self {
+            Verbosity::Verbose => Verbosity::Normal,
+            Verbosity::Quiet | Verbosity::Normal => Verbosity::Verbose,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Verbosity::Quiet => 0,
+            Verbosity::Normal => 1,
+            Verbosity::Verbose => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Verbosity::Quiet,
+            2 => Verbosity::Verbose,
+            _ => Verbosity::Normal,
+        }
+    }
+}
+
+// --- Session-scoped numbered call ledger (`/show <n>`) ------------------------------------------
+
+/// One session-numbered tool call stored for `/show <n>`.
+#[derive(Debug, Clone)]
+pub struct RecordedCard {
+    /// 1-based session call number shown on the compact card (`#1`, `#2`, ...).
+    pub number: usize,
+    pub event: CallEvent,
+    pub duration: Option<Duration>,
+}
+
+/// Ordered ledger of tool calls seen in a session, indexed 1..=len for `/show <n>`.
+#[derive(Debug, Default)]
+pub struct CallLedger {
+    cards: Vec<RecordedCard>,
+    next_plain: u32,
+}
+
+impl CallLedger {
+    /// Record or update a grouped [`CallEvent`] by its [`InvocationId`]. Returns its 1-based `#n`.
+    pub fn record_event(&mut self, event: CallEvent, duration: Option<Duration>) -> usize {
+        if let Some(existing) = self
+            .cards
+            .iter_mut()
+            .find(|c| c.event.context.invocation == event.context.invocation)
+        {
+            existing.event = event;
+            if duration.is_some() {
+                existing.duration = duration;
+            }
+            return existing.number;
+        }
+        let number = self.cards.len() + 1;
+        self.cards.push(RecordedCard {
+            number,
+            event,
+            duration,
+        });
+        number
+    }
+
+    /// Record the start of a plain (`tool_call`) invocation. Returns its 1-based `#n` and id.
+    pub fn begin_plain(
+        &mut self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> (usize, InvocationId) {
+        self.next_plain = self.next_plain.saturating_add(1);
+        let call_id = format!("call-{}", self.next_plain);
+        let context = CallContext::new("repl", self.next_plain, &call_id, None, false, 0);
+        let invocation = context.invocation.clone();
+        let event = CallEvent {
+            context,
+            call: ToolCall {
+                id: call_id,
+                name: name.to_string(),
+                arguments: arguments.clone(),
+            },
+            outcome: CallOutcome::Running,
+        };
+        let number = self.record_event(event, None);
+        (number, invocation)
+    }
+
+    /// Complete a plain invocation (updating its `Running` entry when `id` matches, else appending
+    /// a fresh entry). Returns its 1-based `#n` and the completed [`CallEvent`].
+    pub fn finish_plain(
+        &mut self,
+        id: Option<InvocationId>,
+        name: &str,
+        arguments: &serde_json::Value,
+        result: ToolResult,
+        audit: Vec<AuditEvent>,
+        duration: Option<Duration>,
+    ) -> (usize, CallEvent) {
+        let context = match id {
+            Some(inv) => CallContext {
+                invocation: inv,
+                parent: None,
+                replay: false,
+                depth: 0,
+            },
+            None => {
+                self.next_plain = self.next_plain.saturating_add(1);
+                let call_id = format!("call-{}", self.next_plain);
+                CallContext::new("repl", self.next_plain, &call_id, None, false, 0)
+            }
+        };
+        let event = CallEvent {
+            call: ToolCall {
+                id: context.invocation.call.clone(),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+            },
+            context,
+            outcome: CallOutcome::Completed {
+                result: Box::new(result),
+                audit,
+            },
+        };
+        let number = self.record_event(event.clone(), duration);
+        (number, event)
+    }
+
+    /// Look up the 1-based call `#n`.
+    pub fn get(&self, number: usize) -> Option<&RecordedCard> {
+        number.checked_sub(1).and_then(|idx| self.cards.get(idx))
+    }
+
+    /// The most recently recorded call.
+    pub fn last(&self) -> Option<&RecordedCard> {
+        self.cards.last()
+    }
+
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.cards.clear();
+        self.next_plain = 0;
+    }
+}
+
+// --- Compact call cards (shared by inline REPL and TUI) -----------------------------------------
+
+/// Semantic classification of one rendered line belonging to a call card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardLineKind {
+    Running,
+    Success,
+    Error,
+    Preview,
+    Detail,
+    Denial,
+    Audit,
+}
+
+/// One pre-sanitized line of a compact call card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardLine {
+    pub kind: CardLineKind,
+    pub text: String,
+}
+
+/// Format a call card according to `verbosity`. Every line is sanitized via [`safe_line`] /
+/// [`safe_block`] and uses only glyphs from [`crate::viz::glyph`].
+pub fn render_call_card(
+    number: usize,
+    event: &CallEvent,
+    duration: Option<Duration>,
+    verbosity: Verbosity,
+) -> Vec<CardLine> {
+    let indent = "    ".repeat(event.context.depth);
+    let replay = if event.context.replay {
+        " [replay]"
+    } else {
+        ""
+    };
+    let name = safe_line(&event.call.name);
+    let target_part = format_target(&event.call.name, &event.call.arguments);
+    let dur = duration
+        .map(|d| format!("  {:.1}s", d.as_secs_f64()))
+        .unwrap_or_default();
+
+    let mut lines = Vec::new();
+    match &event.outcome {
+        CallOutcome::Running => {
+            if verbosity == Verbosity::Quiet {
+                return lines;
+            }
+            lines.push(CardLine {
+                kind: CardLineKind::Running,
+                text: format!(
+                    "{indent}{} #{number} {name}{target_part}{replay}",
+                    glyph::ARROW
+                ),
+            });
+            if verbosity == Verbosity::Verbose {
+                let raw_args = event.call.arguments.to_string();
+                let args = safe_line(&raw_args);
+                if args != "{}" && args != "null" {
+                    lines.push(CardLine {
+                        kind: CardLineKind::Detail,
+                        text: format!("{indent}  args: {args}"),
+                    });
+                }
+            }
+        }
+        CallOutcome::Unresolved { detail } => {
+            let first = safe_line(detail.lines().next().unwrap_or("unresolved"));
+            lines.push(CardLine {
+                kind: CardLineKind::Error,
+                text: format!(
+                    "{indent}{} #{number} {name}{target_part} → unresolved: {first}{replay}",
+                    glyph::WARN
+                ),
+            });
+            if verbosity == Verbosity::Verbose {
+                for extra in safe_block(detail).lines().skip(1) {
+                    lines.push(CardLine {
+                        kind: CardLineKind::Detail,
+                        text: format!("{indent}  {extra}"),
+                    });
+                }
+            }
+        }
+        CallOutcome::Completed { result, audit } => {
+            let (mark, kind) = if result.is_error {
+                (glyph::CROSS, CardLineKind::Error)
+            } else {
+                (glyph::CHECK, CardLineKind::Success)
+            };
+
+            let outcome = match crate::repl::summary::outcome(
+                &event.call.name,
+                &event.call.arguments,
+                result,
+            ) {
+                Some(s) => s,
+                None => fallback_outcome(result),
+            };
+
+            let show_card = match verbosity {
+                Verbosity::Quiet => result.is_error,
+                Verbosity::Normal | Verbosity::Verbose => true,
+            };
+
+            if show_card {
+                let primary = if name.is_empty() {
+                    format!("{indent}{mark} {outcome}{dur}")
+                } else {
+                    format!("{indent}{mark} #{number} {name}{target_part} → {outcome}{replay}{dur}")
+                };
+                lines.push(CardLine {
+                    kind,
+                    text: primary,
+                });
+
+                match verbosity {
+                    Verbosity::Verbose => {
+                        let raw_args = event.call.arguments.to_string();
+                        let args = safe_line(&raw_args);
+                        if !name.is_empty() && args != "{}" && args != "null" {
+                            lines.push(CardLine {
+                                kind: CardLineKind::Detail,
+                                text: format!("{indent}  args: {args}"),
+                            });
+                        }
+                        let body_text = if result.content.trim().is_empty() {
+                            "(no output)".to_string()
+                        } else {
+                            safe_block(&result.content).into_owned()
+                        };
+                        let body_lines: Vec<&str> = body_text.lines().collect();
+                        let shown = body_lines.len().min(MAX_VERBOSE_RESULT_LINES);
+                        for bl in &body_lines[..shown] {
+                            lines.push(CardLine {
+                                kind: CardLineKind::Detail,
+                                text: format!("{indent}  {bl}"),
+                            });
+                        }
+                        if body_lines.len() > shown {
+                            let more = body_lines.len() - shown;
+                            lines.push(CardLine {
+                                kind: CardLineKind::Preview,
+                                text: format!(
+                                    "{indent}  … {more} more line(s) (/show {number} for full output)"
+                                ),
+                            });
+                        }
+                    }
+                    Verbosity::Normal | Verbosity::Quiet => {
+                        if result.is_error {
+                            let preview = crate::repl::summary::preview(&event.call.name, result);
+                            for pl in preview.iter().take(MAX_ERROR_PREVIEW_LINES) {
+                                lines.push(CardLine {
+                                    kind: CardLineKind::Preview,
+                                    text: format!("{indent}  {pl}"),
+                                });
+                            }
+                            if !name.is_empty() && result.content.lines().count() > 1 {
+                                lines.push(CardLine {
+                                    kind: CardLineKind::Preview,
+                                    text: format!("{indent}  (/show {number} for full output)"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Kernel denials ALWAYS surface as human lines regardless of verbosity (Principle 2).
+            for ev in audit {
+                if ev.decision == "denied" {
+                    lines.push(CardLine {
+                        kind: CardLineKind::Denial,
+                        text: format!(
+                            "{indent}  {} DENIED {} {}",
+                            glyph::WARN,
+                            safe_line(&ev.op),
+                            safe_line(&ev.target)
+                        ),
+                    });
+                } else if verbosity == Verbosity::Verbose {
+                    lines.push(CardLine {
+                        kind: CardLineKind::Audit,
+                        text: format!(
+                            "{indent}  audit {} {} {}",
+                            safe_line(&ev.decision),
+                            safe_line(&ev.op),
+                            safe_line(&ev.target)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn format_target(name: &str, arguments: &serde_json::Value) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    match crate::repl::summary::target(name, arguments) {
+        Some(t) if !t.is_empty() => format!(" {t}"),
+        _ => {
+            let raw = arguments.to_string();
+            if raw == "{}" || raw == "null" {
+                String::new()
+            } else {
+                format!(" {}", clip_line(&safe_line(&raw), MAX_CARD_ARG_CHARS))
+            }
+        }
+    }
+}
+
+fn fallback_outcome(result: &ToolResult) -> String {
+    let first = result
+        .content
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("(no output)");
+    clip_line(&safe_line(first), MAX_CARD_OUTCOME_CHARS)
+}
+
+fn clip_line(s: &str, max: usize) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > max {
+        let kept: String = one_line.chars().take(max).collect();
+        format!("{kept}…")
+    } else {
+        one_line
+    }
+}
+
+// --- Shared session ledger (inline REPL + TUI transcript accumulation) --------------------------
+
+/// Session-lifetime accumulator shared by the inline REPL and the full-screen TUI so `/save`,
+/// `/audit`, `/history`, `/retry`, and `--save` produce identical results in both front-ends.
+pub struct SessionLedger {
+    pub started_at: OffsetDateTime,
+    pub start: Instant,
+    pub turns: Vec<TranscriptTurn>,
+    pub audit_trail: Vec<AuditEvent>,
+    pub compactions: Vec<CompactionEvent>,
+    pub usage_total: Option<Usage>,
+    pub exchanges: u32,
+    pub total_tool_calls: u32,
+    pub total_denials: u32,
+    pub message_log: Vec<String>,
+    pub last_user_message: Option<String>,
+    #[cfg(feature = "durable-sessions")]
+    pub durable_budget: Option<crate::session::driver::Budget>,
+}
+
+impl Default for SessionLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionLedger {
+    pub fn new() -> Self {
+        Self {
+            started_at: OffsetDateTime::now_utc(),
+            start: Instant::now(),
+            turns: Vec::new(),
+            audit_trail: Vec::new(),
+            compactions: Vec::new(),
+            usage_total: None,
+            exchanges: 0,
+            total_tool_calls: 0,
+            total_denials: 0,
+            message_log: Vec::new(),
+            last_user_message: None,
+            #[cfg(feature = "durable-sessions")]
+            durable_budget: None,
+        }
+    }
+
+    /// Record a non-command user prompt for `/history` and `/retry`.
+    pub fn record_user_message(&mut self, line: &str) {
+        let s = line.to_string();
+        self.last_user_message = Some(s.clone());
+        self.message_log.push(s);
+    }
+
+    /// Fold one completed [`ExchangeResult`] into the session totals and transcript history.
+    pub fn record_exchange(&mut self, result: ExchangeResult) {
+        self.exchanges += 1;
+        self.total_tool_calls += result.tool_calls;
+        self.total_denials += result.denials;
+        if let Some(u) = result.usage {
+            self.usage_total = Some(self.usage_total.map_or(u, |acc| acc + u));
+        }
+        #[cfg(feature = "durable-sessions")]
+        if let Some(budget) = result.durable_budget {
+            self.durable_budget
+                .get_or_insert_with(Default::default)
+                .reservations
+                .extend(budget.reservations);
+        }
+        for mut t in result.turns {
+            t.index = self.turns.len() as u32;
+            self.turns.push(t);
+        }
+        self.audit_trail.extend(result.audit);
+        self.compactions.extend(result.compactions);
+    }
+
+    /// Build a snapshot [`EpisodeTranscript`] of the session so far (for `/save`).
+    pub fn snapshot_transcript(
+        &self,
+        model_id: &str,
+        config: &ReplConfig,
+        sandbox: &Sandbox,
+    ) -> EpisodeTranscript {
+        let mut transcript = build_transcript(
+            model_id,
+            self.started_at,
+            self.start,
+            &self.turns,
+            &self.audit_trail,
+            self.usage_total,
+            &self.compactions,
+            #[cfg(feature = "durable-sessions")]
+            self.durable_budget.clone(),
+        );
+        transcript.consents = config
+            .escalation
+            .as_ref()
+            .map(|e| e.config.operator.log())
+            .unwrap_or_default();
+        transcript.mcp_audit = sandbox.mcp_audit().clone();
+        transcript.audit_health = sandbox.audit_health();
+        transcript
+    }
+
+    /// Finalize into a [`ReplSession`] on exit (for `--save` in both inline REPL and TUI).
+    pub async fn into_session(
+        self,
+        conversation: Conversation,
+        model_id: &str,
+        config: &ReplConfig,
+        sandbox: &mut Sandbox,
+    ) -> ReplSession {
+        let mut transcript = build_transcript(
+            model_id,
+            self.started_at,
+            self.start,
+            &self.turns,
+            &self.audit_trail,
+            self.usage_total,
+            &self.compactions,
+            #[cfg(feature = "durable-sessions")]
+            self.durable_budget.clone(),
+        );
+        transcript.consents = config
+            .escalation
+            .as_ref()
+            .map(|e| e.config.operator.log())
+            .unwrap_or_default();
+        transcript.mcp_audit = sandbox.finish_mcp_audit().await;
+        transcript.audit_health = sandbox.audit_health();
+        ReplSession {
+            conversation,
+            exchanges: self.exchanges,
+            total_tool_calls: self.total_tool_calls,
+            total_denials: self.total_denials,
+            transcript: Some(transcript),
+        }
+    }
+}
+
+// --- Shared slash-command router (inline REPL + TUI) --------------------------------------------
+
+/// What the front-end's outer loop should do after executing a slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandAction {
+    /// Command handled locally; remain idle at the prompt.
+    Handled,
+    /// Command produced a prompt to send to the model (`/skill <name>`, `/retry`).
+    Send(String),
+    /// End the session (`/quit`, `/exit`).
+    Quit,
+}
+
+/// Execute one parsed [`MetaCommand`] identically for both the inline REPL and the full-screen TUI.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_meta_command(
+    cmd: MetaCommand,
+    conversation: &mut Conversation,
+    ledger: &mut SessionLedger,
+    registry: &ToolRegistry,
+    sandbox: &Sandbox,
+    config: &ReplConfig,
+    model_id: &str,
+    output: &dyn ReplOutput,
+) -> CommandAction {
+    match cmd {
+        MetaCommand::Quit => CommandAction::Quit,
+        MetaCommand::Help => {
+            output.info(HELP_TEXT);
+            CommandAction::Handled
+        }
+        MetaCommand::Audit => {
+            output.info(&audit_summary(&ledger.audit_trail));
+            CommandAction::Handled
+        }
+        MetaCommand::Tools => {
+            output.info(&tools_summary(registry));
+            CommandAction::Handled
+        }
+        MetaCommand::Policy => {
+            output.info(&format!("policy: {}", config.policy_label));
+            CommandAction::Handled
+        }
+        MetaCommand::Mcp => {
+            output.info(
+                config
+                    .mcp_summary
+                    .as_deref()
+                    .unwrap_or("MCP: not configured"),
+            );
+            CommandAction::Handled
+        }
+        MetaCommand::Skill(None) => {
+            output.info(&skills_summary(&config.skills));
+            CommandAction::Handled
+        }
+        MetaCommand::Skill(Some(name)) => match config.skills.get(&name) {
+            Some(skill) => match skill.body() {
+                Ok(body) => {
+                    output.info(&format!("loaded skill '{name}' into the conversation."));
+                    output.markdown(&body);
+                    CommandAction::Send(crate::tools::skill::load_message(
+                        &skill.name,
+                        &body,
+                        &serde_json::Value::Null,
+                    ))
+                }
+                Err(e) => {
+                    output.error(&format!("skill '{name}': {e}"));
+                    CommandAction::Handled
+                }
+            },
+            None => {
+                output.error(&format!("unknown skill '{name}'. try /skill to list them."));
+                CommandAction::Handled
+            }
+        },
+        MetaCommand::System(None) => {
+            output.info(&format!("system prompt:\n{}", conversation.system));
+            CommandAction::Handled
+        }
+        MetaCommand::System(Some(text)) => {
+            #[cfg(feature = "durable-sessions")]
+            if config.durable.is_some() {
+                output.error(
+                    "durable sessions bind the system prompt; start a new session to change it",
+                );
+                return CommandAction::Handled;
+            }
+            conversation.system = text;
+            output.info("system prompt updated.");
+            CommandAction::Handled
+        }
+        MetaCommand::History => {
+            output.info(&history_summary(&ledger.message_log));
+            CommandAction::Handled
+        }
+        MetaCommand::Http(cmd) => {
+            let (msg, is_err) = run_http_command(config.http_pane.as_deref(), cmd);
+            if is_err {
+                output.error(&msg);
+            } else {
+                output.info(&msg);
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Retry => match &ledger.last_user_message {
+            Some(m) => CommandAction::Send(m.clone()),
+            None => {
+                output.error("nothing to retry yet.");
+                CommandAction::Handled
+            }
+        },
+        MetaCommand::Clear => {
+            #[cfg(feature = "durable-sessions")]
+            if config.durable.is_some() {
+                output.error(
+                    "durable history is retained; start a new session for an empty conversation",
+                );
+                return CommandAction::Handled;
+            }
+            conversation.messages.clear();
+            lock_state(config).reset();
+            output.clear_history();
+            output.info("conversation history cleared (system prompt kept).");
+            CommandAction::Handled
+        }
+        MetaCommand::Save(path) => {
+            let path = path.unwrap_or_else(|| DEFAULT_SAVE_PATH.to_string());
+            let transcript = ledger.snapshot_transcript(model_id, config, sandbox);
+            match std::fs::write(&path, transcript.to_json()) {
+                Ok(()) => output.info(&format!("saved transcript to {path}")),
+                Err(e) => output.error(&format!("could not write {path}: {e}")),
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Credits => {
+            let summary =
+                crate::credits::cached_summary(&config.credits, &config.configured_models);
+            output.info(summary.trim_end());
+            CommandAction::Handled
+        }
+        MetaCommand::Show(arg) => {
+            let calls_arc = lock_state(config).calls.clone();
+            let calls = calls_arc.lock().expect("call ledger");
+            if calls.is_empty() {
+                output.error("no tool calls recorded yet.");
+                return CommandAction::Handled;
+            }
+            let card = match arg.as_deref() {
+                None => calls.last(),
+                Some(raw) => {
+                    let trimmed = raw.trim().trim_start_matches('#');
+                    match trimmed.parse::<usize>() {
+                        Ok(n) if n >= 1 => match calls.get(n) {
+                            Some(c) => Some(c),
+                            None => {
+                                output.error(&format!(
+                                    "no call #{n} (recorded: 1..={})",
+                                    calls.len()
+                                ));
+                                return CommandAction::Handled;
+                            }
+                        },
+                        _ => {
+                            output
+                                .error(&format!("invalid call number '{raw}' (usage: /show [n])"));
+                            return CommandAction::Handled;
+                        }
+                    }
+                }
+            };
+            if let Some(card) = card {
+                output.info(&card.event.text());
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Verbose(arg) => {
+            let verbosity_arc = lock_state(config).verbosity.clone();
+            let cur = Verbosity::from_u8(verbosity_arc.load(std::sync::atomic::Ordering::SeqCst));
+            let next = match arg.as_deref() {
+                None => cur.toggle(),
+                Some(raw) => match Verbosity::parse(raw) {
+                    Some(v) => v,
+                    None => {
+                        output.error(&format!(
+                            "unknown verbosity '{raw}' (expected: quiet, normal, verbose)"
+                        ));
+                        return CommandAction::Handled;
+                    }
+                },
+            };
+            verbosity_arc.store(next.to_u8(), std::sync::atomic::Ordering::SeqCst);
+            output.set_verbosity(next);
+            output.info(&format!("verbosity: {}", next.as_str()));
+            CommandAction::Handled
+        }
+        MetaCommand::Unknown(c) => {
+            output.error(&format!("unknown command: {c} (try /help)"));
+            CommandAction::Handled
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_read_event(idx: usize, path: &str, lines: &str, depth: usize) -> CallEvent {
+        CallEvent {
+            context: CallContext::new(
+                "req",
+                0,
+                &format!("call-{idx}"),
+                (depth > 0).then_some("parent"),
+                false,
+                depth,
+            ),
+            call: ToolCall {
+                id: format!("call-{idx}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": path }),
+            },
+            outcome: CallOutcome::Completed {
+                result: Box::new(ToolResult::ok(lines.to_string())),
+                audit: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn codemode_batch_reading_five_files_renders_under_eight_lines_in_normal_mode() {
+        let mut ledger = CallLedger::default();
+        let parent = CallEvent {
+            context: CallContext::new("req", 0, "parent", None, false, 0),
+            call: ToolCall {
+                id: "parent".into(),
+                name: "codemode".into(),
+                arguments: serde_json::json!({ "source": "# inspect five files\nfor f in files: read_file(f)\n" }),
+            },
+            outcome: CallOutcome::Completed {
+                result: Box::new(ToolResult::ok("done")),
+                audit: vec![],
+            },
+        };
+        let mut all_lines = Vec::new();
+        let n0 = ledger.record_event(parent.clone(), None);
+        all_lines.extend(render_call_card(n0, &parent, None, Verbosity::Normal));
+        for i in 1..=5 {
+            let ev = sample_read_event(i, &format!("src/f{i}.rs"), "a\nb\nc\nd\ne\nf\n", 1);
+            let n = ledger.record_event(ev.clone(), None);
+            all_lines.extend(render_call_card(n, &ev, None, Verbosity::Normal));
+        }
+        assert!(
+            all_lines.len() <= 8,
+            "expected <= 8 lines for 5-file codemode batch, got {}:\n{all_lines:#?}",
+            all_lines.len()
+        );
+        // Full detail via CallLedger matches CallEvent::text() byte-for-byte.
+        let card2 = ledger.get(2).expect("call #2");
+        assert_eq!(
+            card2.event.text(),
+            sample_read_event(1, "src/f1.rs", "a\nb\nc\nd\ne\nf\n", 1).text()
+        );
+    }
+
+    #[test]
+    fn verbosity_levels_change_card_detail_while_always_showing_denials() {
+        let audit = vec![
+            AuditEvent {
+                ts: "2026-11-29T00:00:00Z".into(),
+                scope_id: None,
+                cgroup_id: 0,
+                executor_cgroup_id: None,
+                pid: None,
+                tgid: None,
+                op: "file_open".into(),
+                decision: "allowed".into(),
+                errno: 0,
+                target: "/tmp/ok".into(),
+            },
+            AuditEvent {
+                ts: "2026-11-29T00:00:00Z".into(),
+                scope_id: None,
+                cgroup_id: 0,
+                executor_cgroup_id: None,
+                pid: None,
+                tgid: None,
+                op: "file_open".into(),
+                decision: "denied".into(),
+                errno: 13,
+                target: "/etc/shadow".into(),
+            },
+        ];
+        let ev = CallEvent {
+            context: CallContext::new("req", 0, "c1", None, false, 0),
+            call: ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "src/a.rs" }),
+            },
+            outcome: CallOutcome::Completed {
+                result: Box::new(ToolResult::ok("line 1\nline 2\n".to_string())),
+                audit,
+            },
+        };
+
+        let quiet = render_call_card(1, &ev, None, Verbosity::Quiet);
+        assert_eq!(quiet.len(), 1, "quiet shows only denial: {quiet:?}");
+        assert_eq!(quiet[0].kind, CardLineKind::Denial);
+        assert!(quiet[0].text.contains("DENIED file_open /etc/shadow"));
+
+        let normal = render_call_card(1, &ev, None, Verbosity::Normal);
+        assert_eq!(
+            normal.len(),
+            2,
+            "normal shows 1 card + 1 denial: {normal:?}"
+        );
+        assert!(normal[0].text.contains("#1 read_file src/a.rs → 2 lines"));
+        assert_eq!(normal[1].kind, CardLineKind::Denial);
+
+        let verbose = render_call_card(1, &ev, None, Verbosity::Verbose);
+        let texts: Vec<&str> = verbose.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("line 1")),
+            "verbose includes output body: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("audit allowed file_open /tmp/ok")),
+            "verbose includes allowed audit: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("DENIED file_open /etc/shadow")),
+            "verbose includes denial: {texts:?}"
+        );
     }
 }

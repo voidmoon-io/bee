@@ -107,6 +107,10 @@ pub struct ReplConfig {
     /// Stuck detection (025 US2), already validated: the front-end resolves `[stuck]` at start-up so a
     /// bad table is refused before the first message.
     pub stuck: crate::stuck::ResolvedStuck,
+    /// Operator `[credits]` config for `/credits` (non-blocking cached summary).
+    pub credits: crate::credits::CreditsConfig,
+    /// Configured model ids for `/credits` spend-down advice.
+    pub configured_models: Vec<String>,
     /// State that outlives one exchange (025): the context manager and bee's queued notes. Behind a
     /// lock for the reason [`ReplEscalation`] is: [`run_exchange`] takes `&ReplConfig`. Never held
     /// across an `.await`.
@@ -114,7 +118,7 @@ pub struct ReplConfig {
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReplState {
     /// Built on first use from [`ReplConfig::context`] and the model's id, unless the front-end built
     /// it at start-up (to report a bad `[context]` before the first message).
@@ -129,6 +133,25 @@ pub struct ReplState {
     /// a call is stamped with. Monotonic across exchanges, and not reset by `/clear` — a lease
     /// outlives the conversation that asked for it.
     pub model_turns: u32,
+    /// Numbered tool-call cards for `/show <n>`, shared with the active front-end output.
+    pub calls: Arc<Mutex<presentation::CallLedger>>,
+    /// Active presentation verbosity (`Verbosity::to_u8`), toggled at runtime via `/verbose`.
+    pub verbosity: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl Default for ReplState {
+    fn default() -> Self {
+        Self {
+            context: None,
+            pending: Vec::new(),
+            stuck: None,
+            model_turns: 0,
+            calls: Arc::new(Mutex::new(presentation::CallLedger::default())),
+            verbosity: Arc::new(std::sync::atomic::AtomicU8::new(
+                presentation::Verbosity::Normal.to_u8(),
+            )),
+        }
+    }
 }
 
 impl ReplState {
@@ -136,9 +159,7 @@ impl ReplState {
     pub fn with_context(context: crate::context::ContextManager) -> ReplState {
         ReplState {
             context: Some(context),
-            pending: Vec::new(),
-            stuck: None,
-            model_turns: 0,
+            ..Self::default()
         }
     }
 
@@ -171,6 +192,7 @@ impl ReplState {
         if let Some(t) = &mut self.stuck {
             t.reset();
         }
+        self.calls.lock().expect("call ledger").clear();
     }
 }
 
@@ -229,6 +251,8 @@ impl Default for ReplConfig {
             http_pane: None,
             context: crate::context::ContextInputs::default(),
             stuck: crate::stuck::ResolvedStuck::default(),
+            credits: crate::credits::CreditsConfig::default(),
+            configured_models: Vec::new(),
             state: Mutex::new(ReplState::default()),
         }
     }
@@ -284,6 +308,8 @@ pub trait ReplOutput: Send + Sync {
     /// A front-end holding its own copy of the transcript (the TUI's chat pane) overrides this —
     /// otherwise it keeps displaying a conversation the model has already forgotten (010).
     fn clear_history(&self) {}
+    /// Update the active presentation verbosity (`/verbose`). Defaults to a no-op.
+    fn set_verbosity(&self, _level: presentation::Verbosity) {}
     /// A dim per-exchange summary footer. Defaults to [`ReplOutput::info`].
     fn footer(&self, msg: &str) {
         self.info(msg);
@@ -514,6 +540,12 @@ pub enum MetaCommand {
     Help,
     /// `/http filter …` — filter the HTTP history pane with a combq query.
     Http(HttpCommand),
+    /// `/credits` — show cached prepaid API credit balance and burn pace.
+    Credits,
+    /// `/show [n]` — print the full arguments, result, and audit events for call `#n` (or the last call).
+    Show(Option<String>),
+    /// `/verbose [quiet|normal|verbose]` — toggle or set call-card verbosity.
+    Verbose(Option<String>),
     /// An unrecognized `/command`.
     Unknown(String),
 }
@@ -547,26 +579,32 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "/system" => MetaCommand::System(arg),
         "/history" => MetaCommand::History,
         "/retry" => MetaCommand::Retry,
+        "/credits" => MetaCommand::Credits,
+        "/show" => MetaCommand::Show(arg),
+        "/verbose" => MetaCommand::Verbose(arg),
         "/help" => MetaCommand::Help,
         other => MetaCommand::Unknown(other.to_string()),
     })
 }
 
-const HELP_TEXT: &str = "commands:\n  \
-    /help           show this help\n  \
-    /tools          list the tools the agent has\n  \
-    /policy         show the active policy / enforcement mode\n  \
-    /mcp            show configured MCP servers and the domain policy\n  \
-    /skill [name]   list skills, or load one's instructions into the conversation\n  \
-    /system [text]  show the system prompt, or replace it\n  \
-    /history        show recent messages this session\n  \
-    /http filter q  filter the HTTP history pane with a combq query (no q: clear)\n  \
-    /retry          re-send your last message\n  \
-    /save [path]    write the session transcript to a JSON file (default: bee-repl-session.json)\n  \
-    /audit          summarize the audit events seen so far\n  \
-    /clear          clear the conversation history (keeps the system prompt)\n  \
-    /cancel         while the agent is working: cancel the turn (so does Ctrl-C)\n  \
-    /quit, /exit    end the session (so does Ctrl-C twice, or Ctrl-D)\n\
+pub(crate) const HELP_TEXT: &str = "commands:\n  \
+    /help            show this help\n  \
+    /tools           list the tools the agent has\n  \
+    /policy          show the active policy / enforcement mode\n  \
+    /mcp             show configured MCP servers and the domain policy\n  \
+    /skill [name]    list skills, or load one's instructions into the conversation\n  \
+    /system [text]   show the system prompt, or replace it\n  \
+    /history         show recent messages this session\n  \
+    /http filter q   filter the HTTP history pane with a combq query (no q: clear)\n  \
+    /credits         show cached API credit balance and burn pace\n  \
+    /show [n]        expand full arguments, output, and audit for call #n (default: last)\n  \
+    /verbose [level] toggle verbose output, or set quiet / normal / verbose\n  \
+    /retry           re-send your last message\n  \
+    /save [path]     write the session transcript to a JSON file (default: bee-session.json)\n  \
+    /audit           summarize the audit events seen so far\n  \
+    /clear           clear the conversation history (keeps the system prompt)\n  \
+    /cancel          while the agent is working: cancel the turn (so does Ctrl-C)\n  \
+    /quit, /exit     end the session (so does Ctrl-C twice, or Ctrl-D)\n\
     anything else is sent to the agent. while the agent is working, what you type is queued as a \
     steering message and reaches it on its next turn.";
 
@@ -1233,7 +1271,7 @@ pub async fn run_exchange(
 
 /// The REPL's session state, recovering from a poisoned lock: the state is plain data, and a panic
 /// elsewhere must not wedge the session.
-fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
+pub(crate) fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
     config.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1421,7 +1459,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 /// Build a session transcript from the accumulated turns. A REPL session always ends `Completed`
 /// (there is no turn limit or deadline that could time it out).
 #[allow(clippy::too_many_arguments)]
-fn build_transcript(
+pub(crate) fn build_transcript(
     model_id: &str,
     started_at: OffsetDateTime,
     start: Instant,
@@ -1460,7 +1498,7 @@ fn build_transcript(
 }
 
 /// Summarize the audit events seen so far: total denials and a per-op breakdown.
-fn audit_summary(audit: &[AuditEvent]) -> String {
+pub(crate) fn audit_summary(audit: &[AuditEvent]) -> String {
     if audit.is_empty() {
         return "no audit events recorded yet.".to_string();
     }
@@ -1483,7 +1521,7 @@ fn audit_summary(audit: &[AuditEvent]) -> String {
 }
 
 /// List discovered skills and their (first-line) descriptions, marking user/model visibility.
-fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
+pub(crate) fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
     if skills.is_empty() {
         return "no skills discovered.".to_string();
     }
@@ -1503,7 +1541,7 @@ fn skills_summary(skills: &crate::skills::SkillRegistry) -> String {
 }
 
 /// List the enabled tools and their (first-line) descriptions.
-fn tools_summary(registry: &ToolRegistry) -> String {
+pub(crate) fn tools_summary(registry: &ToolRegistry) -> String {
     let schemas = registry.schemas();
     if schemas.is_empty() {
         return "no tools enabled.".to_string();
@@ -1517,7 +1555,7 @@ fn tools_summary(registry: &ToolRegistry) -> String {
 }
 
 /// Show the most recent user messages this session (capped).
-fn history_summary(log: &[String]) -> String {
+pub(crate) fn history_summary(log: &[String]) -> String {
     if log.is_empty() {
         return "no messages sent yet.".to_string();
     }
@@ -1531,7 +1569,7 @@ fn history_summary(log: &[String]) -> String {
 
 /// The path the input history is persisted to: `$XDG_STATE_HOME/bee/repl_history`, falling back to
 /// `~/.local/state/bee/repl_history`. Creates the parent directory. `None` if neither var is set.
-fn history_path() -> Option<PathBuf> {
+pub(crate) fn history_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
@@ -1753,45 +1791,22 @@ pub async fn run_repl(
     sandbox: &mut Sandbox,
     config: &ReplConfig,
 ) -> ReplSession {
-    let started_at = OffsetDateTime::now_utc();
-    let start = Instant::now();
-
     let mut conversation = Conversation {
         system: effective_system_prompt(&config.system_prompt, registry),
         messages: Vec::new(),
     };
-    let mut turns: Vec<TranscriptTurn> = Vec::new();
-    let mut audit_trail: Vec<AuditEvent> = Vec::new();
-    let mut compactions: Vec<crate::transcript::CompactionEvent> = Vec::new();
-    let mut usage_total: Option<Usage> = None;
-    let mut exchanges = 0u32;
-    let mut total_tool_calls = 0u32;
-    let mut total_denials = 0u32;
-    let mut message_log: Vec<String> = Vec::new();
-    let mut last_user_message: Option<String> = None;
-    #[cfg(feature = "durable-sessions")]
-    let mut durable_budget: Option<crate::session::driver::Budget> = None;
+    let mut ledger = presentation::SessionLedger::new();
 
     let terminal = match terminal {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("bee-repl: {e}");
-            let transcript = build_transcript(
-                model.id(),
-                started_at,
-                start,
-                &turns,
-                &audit_trail,
-                usage_total,
-                &compactions,
-                #[cfg(feature = "durable-sessions")]
-                durable_budget.clone(),
-            );
+            eprintln!("bee: {e}");
+            let transcript = ledger.snapshot_transcript(model.id(), config, sandbox);
             return ReplSession {
                 conversation,
-                exchanges,
-                total_tool_calls,
-                total_denials,
+                exchanges: ledger.exchanges,
+                total_tool_calls: ledger.total_tool_calls,
+                total_denials: ledger.total_denials,
                 transcript: Some(transcript),
             };
         }
@@ -1805,6 +1820,10 @@ pub async fn run_repl(
     } = terminal;
     let mut consent_rx = consent_rx;
     let output: &TerminalOutput = &output_arc;
+    {
+        let st = lock_state(config);
+        output.attach_shared(st.calls.clone(), st.verbosity.clone());
+    }
     // The operator's own lines (each consent decision) go to this terminal too.
     let operator = config.escalation.as_ref().map(|e| &e.config.operator);
     if let Some(op) = operator {
@@ -1908,108 +1927,22 @@ pub async fn run_repl(
             let mut to_run: Option<String> = None;
             let mut quit = false;
             if let Some(cmd) = parse_meta_command(&line) {
-                match cmd {
-                    MetaCommand::Quit => quit = true,
-                    MetaCommand::Help => output.info(HELP_TEXT),
-                    MetaCommand::Audit => output.info(&audit_summary(&audit_trail)),
-                    MetaCommand::Tools => output.info(&tools_summary(registry)),
-                    MetaCommand::Policy => output.info(&format!("policy: {}", config.policy_label)),
-                    MetaCommand::Mcp => output.info(
-                        config
-                            .mcp_summary
-                            .as_deref()
-                            .unwrap_or("MCP: not configured"),
-                    ),
-                    MetaCommand::Skill(None) => output.info(&skills_summary(&config.skills)),
-                    MetaCommand::Skill(Some(name)) => match config.skills.get(&name) {
-                        Some(skill) => match skill.body() {
-                            Ok(body) => {
-                                output
-                                    .info(&format!("loaded skill '{name}' into the conversation."));
-                                // Show the operator the instructions the agent was just handed. A
-                                // SKILL.md body is markdown by definition (006-skills), so it is
-                                // declared as such rather than guessed at (010).
-                                output.markdown(&body);
-                                to_run = Some(crate::tools::skill::load_message(
-                                    &skill.name,
-                                    &body,
-                                    &serde_json::Value::Null,
-                                ));
-                            }
-                            Err(e) => output.error(&format!("skill '{name}': {e}")),
-                        },
-                        None => output
-                            .error(&format!("unknown skill '{name}'. try /skill to list them.")),
-                    },
-                    MetaCommand::System(None) => {
-                        output.info(&format!("system prompt:\n{}", conversation.system));
-                    }
-                    MetaCommand::System(Some(text)) => {
-                        #[cfg(feature = "durable-sessions")]
-                        if config.durable.is_some() {
-                            output.error("durable sessions bind the system prompt; start a new session to change it");
-                            pending = issue_read(editor, prompt.clone());
-                            continue;
-                        }
-                        conversation.system = text;
-                        output.info("system prompt updated.");
-                    }
-                    MetaCommand::History => output.info(&history_summary(&message_log)),
-                    MetaCommand::Http(cmd) => {
-                        let (msg, is_err) = run_http_command(config.http_pane.as_deref(), cmd);
-                        if is_err {
-                            output.error(&msg);
-                        } else {
-                            output.info(&msg);
-                        }
-                    }
-                    MetaCommand::Retry => match &last_user_message {
-                        Some(m) => to_run = Some(m.clone()),
-                        None => output.error("nothing to retry yet."),
-                    },
-                    MetaCommand::Clear => {
-                        #[cfg(feature = "durable-sessions")]
-                        if config.durable.is_some() {
-                            output.error("durable history is retained; start a new session for an empty conversation");
-                            pending = issue_read(editor, prompt.clone());
-                            continue;
-                        }
-                        conversation.messages.clear();
-                        lock_state(config).reset();
-                        // Before the info line, so a front-end that wipes its transcript still shows the
-                        // acknowledgement afterwards rather than clearing it away again (010).
-                        output.clear_history();
-                        output.info("conversation history cleared (system prompt kept).");
-                    }
-                    MetaCommand::Save(path) => {
-                        let path = path.unwrap_or_else(|| "bee-repl-session.json".to_string());
-                        let mut transcript = build_transcript(
-                            model.id(),
-                            started_at,
-                            start,
-                            &turns,
-                            &audit_trail,
-                            usage_total,
-                            &compactions,
-                            #[cfg(feature = "durable-sessions")]
-                            durable_budget.clone(),
-                        );
-                        transcript.consents = operator.map(|op| op.log()).unwrap_or_default();
-                        // Each MCP server's own kernel events so far (024 FR-027).
-                        transcript.mcp_audit = sandbox.mcp_audit().clone();
-                        transcript.audit_health = sandbox.audit_health();
-                        match std::fs::write(&path, transcript.to_json()) {
-                            Ok(()) => output.info(&format!("saved transcript to {path}")),
-                            Err(e) => output.error(&format!("could not write {path}: {e}")),
-                        }
-                    }
-                    MetaCommand::Unknown(c) => {
-                        output.error(&format!("unknown command: {c} (try /help)"));
-                    }
+                match presentation::execute_meta_command(
+                    cmd,
+                    &mut conversation,
+                    &mut ledger,
+                    registry,
+                    sandbox,
+                    config,
+                    model.id(),
+                    output,
+                ) {
+                    presentation::CommandAction::Quit => quit = true,
+                    presentation::CommandAction::Handled => {}
+                    presentation::CommandAction::Send(prompt) => to_run = Some(prompt),
                 }
             } else {
-                last_user_message = Some(line.clone());
-                message_log.push(line.clone());
+                ledger.record_user_message(&line);
                 to_run = Some(line);
             }
 
@@ -2126,32 +2059,13 @@ pub async fn run_repl(
             }
         };
 
-        exchanges += 1;
-        total_tool_calls += result.tool_calls;
-        total_denials += result.denials;
-        if let Some(u) = result.usage {
-            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
-        }
         let footer = exchange_footer(&result, ex_start.elapsed(), model.id());
         if footer_is_alert(&result) {
             output.footer_alert(&footer);
         } else {
             output.footer(&footer);
         }
-        #[cfg(feature = "durable-sessions")]
-        if let Some(budget) = result.durable_budget {
-            durable_budget
-                .get_or_insert_with(Default::default)
-                .reservations
-                .extend(budget.reservations);
-        }
-        // Re-index the exchange's turns into the session-wide sequence before accumulating.
-        for mut t in result.turns {
-            t.index = turns.len() as u32;
-            turns.push(t);
-        }
-        audit_trail.extend(result.audit);
-        compactions.extend(result.compactions);
+        ledger.record_exchange(result);
 
         if quit_after {
             break;
@@ -2160,32 +2074,14 @@ pub async fn run_repl(
 
     output.info(&format!(
         "session ended ({}, {}, {})",
-        plural(exchanges, "exchange"),
-        plural(total_tool_calls, "tool call"),
-        plural(total_denials, "denial")
+        plural(ledger.exchanges, "exchange"),
+        plural(ledger.total_tool_calls, "tool call"),
+        plural(ledger.total_denials, "denial")
     ));
 
-    let mut transcript = build_transcript(
-        model.id(),
-        started_at,
-        start,
-        &turns,
-        &audit_trail,
-        usage_total,
-        &compactions,
-        #[cfg(feature = "durable-sessions")]
-        durable_budget.clone(),
-    );
-    transcript.consents = operator.map(|op| op.log()).unwrap_or_default();
-    transcript.mcp_audit = sandbox.finish_mcp_audit().await;
-    transcript.audit_health = sandbox.audit_health();
-    ReplSession {
-        conversation,
-        exchanges,
-        total_tool_calls,
-        total_denials,
-        transcript: Some(transcript),
-    }
+    ledger
+        .into_session(conversation, model.id(), config, sandbox)
+        .await
 }
 
 #[cfg(test)]
@@ -2517,6 +2413,20 @@ mod tests {
         assert_eq!(
             parse_meta_command("/save out.json"),
             Some(MetaCommand::Save(Some("out.json".to_string())))
+        );
+        assert_eq!(parse_meta_command("/credits"), Some(MetaCommand::Credits));
+        assert_eq!(parse_meta_command("/show"), Some(MetaCommand::Show(None)));
+        assert_eq!(
+            parse_meta_command("/show 3"),
+            Some(MetaCommand::Show(Some("3".to_string())))
+        );
+        assert_eq!(
+            parse_meta_command("/verbose"),
+            Some(MetaCommand::Verbose(None))
+        );
+        assert_eq!(
+            parse_meta_command("/verbose quiet"),
+            Some(MetaCommand::Verbose(Some("quiet".to_string())))
         );
         assert_eq!(
             parse_meta_command("/bogus"),

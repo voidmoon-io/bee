@@ -66,6 +66,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "edit_file",
     "ensure_line",
     "list_directory",
+    "glob",
     "search",
 ];
 
@@ -651,6 +652,12 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
+    /// Whether the registered tool `name` may execute concurrently in isolated invocation slots
+    /// ([`Tool::is_parallel_safe`]). Unknown tools return `false`.
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.is_parallel_safe())
+    }
+
     /// The MCP server tool `name` forwards to, if it is an MCP tool (024 FR-027).
     pub fn mcp_server(&self, name: &str) -> Option<&str> {
         self.tools.get(name).and_then(|t| t.mcp_server())
@@ -809,6 +816,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "edit_file" => Box::new(files::EditFile),
         "ensure_line" => Box::new(files::EnsureLine),
         "list_directory" => Box::new(files::ListDirectory),
+        "glob" => Box::new(files::Glob),
         "submit_flag" => match &deps.ctf_flag {
             Some(value) => Box::new(ctf::SubmitFlag::new(value.clone())),
             None => return Ok(None),

@@ -27,9 +27,18 @@ const MAX_PREVIEW_LINES: usize = 3;
 /// not parse), in which case the caller shows its generic form.
 pub fn target(name: &str, args: &Value) -> Option<String> {
     let s = |key: &str| args.get(key).and_then(Value::as_str);
+    let u = |key: &str| args.get(key).and_then(Value::as_u64);
     let t = match name {
-        "read_file" | "write_file" => s("path")?.to_string(),
+        "read_file" => read_file_target(s("path")?, u("offset"), u("limit")),
+        "write_file" | "edit_file" | "ensure_line" => s("path")?.to_string(),
         "list_directory" => s("path").unwrap_or(".").to_string(),
+        "glob" => {
+            let mut t = format!("\"{}\"", s("pattern")?);
+            if let Some(path) = s("path").filter(|p| !p.is_empty() && *p != ".") {
+                t.push_str(&format!(" in {path}"));
+            }
+            t
+        }
         "search" => {
             let mut t = format!("\"{}\"", s("pattern")?);
             if let Some(path) = s("path").filter(|p| !p.is_empty() && *p != ".") {
@@ -59,7 +68,7 @@ pub fn target(name: &str, args: &Value) -> Option<String> {
 /// caller shows the first line of output instead.
 pub fn outcome(name: &str, args: &Value, result: &ToolResult) -> Option<String> {
     if name == "bash" {
-        return Some(bash_outcome(result));
+        return Some(clip(&safe_line(&bash_outcome(result)), MAX_TARGET_CHARS));
     }
     if result.is_error {
         // A refused or failed call: its own first line says why better than any count would.
@@ -71,20 +80,28 @@ pub fn outcome(name: &str, args: &Value, result: &ToolResult) -> Option<String> 
             let written = args.get("content").and_then(Value::as_str).unwrap_or("");
             format!("{} written", count(lines(written), "line", false))
         }
+        "edit_file" => edit_outcome(result),
+        "ensure_line" => ensure_line_outcome(&result.content),
         "list_directory" => count(lines(&result.content), "entry", result.truncated),
+        "glob" => glob_outcome(&result.content, result.truncated),
         "search" => search_outcome(&result.content),
         _ => return None,
     };
-    Some(o)
+    Some(clip(&safe_line(&o), MAX_TARGET_CHARS))
 }
 
 /// Lines worth showing under the result line even when the output is otherwise hidden: the tail of
-/// a failed command (where compilers and test runners put the error), or the rest of another tool's
-/// error message. Empty for a call that succeeded.
+/// a failed command (where compilers and test runners put the error), or the diagnostic lines of a
+/// failed worker/tool (`glob`, `edit_file`, `ensure_line`, …). Empty for a call that succeeded.
 pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
     if !result.is_error {
         return Vec::new();
     }
+    let first_is_meaningful = result
+        .content
+        .lines()
+        .next()
+        .is_some_and(|l| !l.trim().is_empty() && l.trim_end() != "[stderr]");
     let meaningful: Vec<&str> = result
         .content
         .lines()
@@ -95,10 +112,13 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
         let from = meaningful.len().saturating_sub(MAX_PREVIEW_LINES);
         meaningful[from..].to_vec()
     } else {
-        // The first line is already the outcome line.
+        // When line 0 was already shown as the outcome line, skip it; when line 0 was blank
+        // before `[stderr]` (as `run_child` formats `file-worker` errors for `glob`, `edit_file`,
+        // `ensure_line`, etc.), keep `meaningful[0]` so the worker's diagnostic is shown.
+        let skip = usize::from(first_is_meaningful);
         meaningful
             .iter()
-            .skip(1)
+            .skip(skip)
             .take(MAX_PREVIEW_LINES)
             .copied()
             .collect()
@@ -107,6 +127,93 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
         .into_iter()
         .map(|l| clip(&safe_line(l), MAX_TARGET_CHARS * 2))
         .collect()
+}
+
+fn read_file_target(path: &str, offset: Option<u64>, limit: Option<u64>) -> String {
+    match (offset.filter(|&n| n >= 1), limit.filter(|&n| n >= 1)) {
+        (None, None) => path.to_string(),
+        (Some(off), Some(lim)) => {
+            let end = off.saturating_add(lim).saturating_sub(1);
+            format!("{path}:{off}..{end}")
+        }
+        (None, Some(lim)) => format!("{path}:1..{lim}"),
+        (Some(off), None) => format!("{path}:{off}.."),
+    }
+}
+
+fn edit_outcome(result: &ToolResult) -> String {
+    if let Some(diff) = result.diff.as_deref() {
+        let (added, removed) = diff_counts(diff);
+        if added == 0 && removed == 0 {
+            return "unchanged".to_string();
+        }
+        return format!("+{added} \u{2212}{removed}");
+    }
+    let first = result.content.lines().next().unwrap_or("").trim();
+    if first.is_empty() || first.starts_with("unchanged") {
+        "unchanged".to_string()
+    } else {
+        first.to_string()
+    }
+}
+
+fn diff_counts(diff: &str) -> (usize, usize) {
+    if let Some(last) = diff.lines().last() {
+        if let Some(totals) = parse_diff_trailer_totals(last) {
+            return totals;
+        }
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+fn parse_diff_trailer_totals(line: &str) -> Option<(usize, usize)> {
+    let inner = line.strip_prefix("[...")?.strip_suffix(" total]")?;
+    let (_, tail) = inner.rsplit_once("; ")?;
+    let (plus, minus) = tail.split_once(' ')?;
+    let added = plus.strip_prefix('+')?.parse().ok()?;
+    let removed = minus.strip_prefix('-')?.parse().ok()?;
+    Some((added, removed))
+}
+
+fn ensure_line_outcome(content: &str) -> String {
+    let first = content.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        "unchanged".to_string()
+    } else {
+        first.to_string()
+    }
+}
+
+fn glob_outcome(output: &str, truncated: bool) -> String {
+    let mut matched = 0usize;
+    let mut capped = truncated;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "no files matched" {
+            continue;
+        }
+        if (trimmed.starts_with("[showing ") || trimmed.starts_with("[truncated:"))
+            && trimmed.ends_with(']')
+        {
+            capped = true;
+            continue;
+        }
+        matched += 1;
+    }
+    if matched == 0 {
+        "no matches".to_string()
+    } else {
+        count(matched, "file", capped)
+    }
 }
 
 /// The script's first comment or docstring line, else its size.
@@ -376,9 +483,143 @@ mod tests {
     #[test]
     fn malformed_args_and_unknown_tools_fall_back() {
         assert_eq!(target("read_file", &json!({ "path": 7 })), None);
+        assert_eq!(target("edit_file", &json!({ "old_string": "a" })), None);
+        assert_eq!(target("ensure_line", &json!({})), None);
+        assert_eq!(target("glob", &json!({ "path": "src" })), None);
         assert_eq!(target("bash", &json!("not an object")), None);
         assert_eq!(target("http_get", &json!({ "url": "x" })), None);
         assert_eq!(outcome("http_get", &json!({}), &ok("x")), None);
+    }
+
+    #[test]
+    fn read_file_formats_offset_and_limit_ranges() {
+        assert_eq!(
+            target(
+                "read_file",
+                &json!({ "path": "src/repl.rs", "offset": 10, "limit": 20 })
+            )
+            .as_deref(),
+            Some("src/repl.rs:10..29")
+        );
+        assert_eq!(
+            target("read_file", &json!({ "path": "src/repl.rs", "limit": 15 })).as_deref(),
+            Some("src/repl.rs:1..15")
+        );
+        assert_eq!(
+            target("read_file", &json!({ "path": "src/repl.rs", "offset": 40 })).as_deref(),
+            Some("src/repl.rs:40..")
+        );
+    }
+
+    #[test]
+    fn glob_shows_pattern_and_counts_matched_files() {
+        assert_eq!(
+            target("glob", &json!({ "pattern": "*.rs" })).as_deref(),
+            Some("\"*.rs\"")
+        );
+        assert_eq!(
+            target("glob", &json!({ "pattern": "*.rs", "path": "." })).as_deref(),
+            Some("\"*.rs\"")
+        );
+        let in_src = json!({ "pattern": "**/*.rs", "path": "src" });
+        assert_eq!(
+            target("glob", &in_src).as_deref(),
+            Some("\"**/*.rs\" in src")
+        );
+        assert_eq!(
+            outcome("glob", &in_src, &ok("no files matched\n")).as_deref(),
+            Some("no matches")
+        );
+        assert_eq!(
+            outcome("glob", &in_src, &ok("src/lib.rs\n")).as_deref(),
+            Some("1 file")
+        );
+        assert_eq!(
+            outcome("glob", &in_src, &ok("src/a.rs\nsrc/b.rs\nsrc/tools/\n")).as_deref(),
+            Some("3 files")
+        );
+        let capped = "src/a.rs\nsrc/b.rs\n[showing 2 of 9 matches; narrow pattern or path]\n";
+        assert_eq!(
+            outcome("glob", &in_src, &ok(capped)).as_deref(),
+            Some("2+ files")
+        );
+    }
+
+    #[test]
+    fn edit_file_derives_plus_minus_from_diff_or_falls_back() {
+        let args = json!({ "path": "src/fileops.rs" });
+        assert_eq!(
+            target("edit_file", &args).as_deref(),
+            Some("src/fileops.rs")
+        );
+        let with_diff = ToolResult {
+            diff: Some(
+                "--- a/src/fileops.rs\n+++ b/src/fileops.rs\n@@ -1,3 +1,4 @@\n a\n-b\n+B1\n+B2\n c"
+                    .to_string(),
+            ),
+            ..ok("edited src/fileops.rs: 1 replacement\n")
+        };
+        assert_eq!(
+            outcome("edit_file", &args, &with_diff).as_deref(),
+            Some("+2 \u{2212}1")
+        );
+
+        let capped_diff = ToolResult {
+            diff: Some(
+                "--- a/src/fileops.rs\n+++ b/src/fileops.rs\n@@ -1,30 +1,25 @@\n-old 1\n\
+                 [... 46 more diff lines; +25 -30 total]"
+                    .to_string(),
+            ),
+            ..ok("edited src/fileops.rs: 1 replacement\n")
+        };
+        assert_eq!(
+            outcome("edit_file", &args, &capped_diff).as_deref(),
+            Some("+25 \u{2212}30")
+        );
+
+        let unchanged =
+            ok("unchanged src/fileops.rs: already applied (old_string is gone, new_string is in place)\n");
+        assert_eq!(
+            outcome("edit_file", &args, &unchanged).as_deref(),
+            Some("unchanged")
+        );
+
+        let plain = ok("edited src/fileops.rs: 2 replacements\n");
+        assert_eq!(
+            outcome("edit_file", &args, &plain).as_deref(),
+            Some("edited src/fileops.rs: 2 replacements")
+        );
+    }
+
+    #[test]
+    fn ensure_line_reports_first_line_and_worker_errors_preview_stderr() {
+        let args = json!({ "path": "sshd_config" });
+        assert_eq!(target("ensure_line", &args).as_deref(), Some("sshd_config"));
+        assert_eq!(
+            outcome(
+                "ensure_line",
+                &args,
+                &ok("changed sshd_config: replaced line 4\n")
+            )
+            .as_deref(),
+            Some("changed sshd_config: replaced line 4")
+        );
+        assert_eq!(
+            outcome(
+                "ensure_line",
+                &args,
+                &ok("unchanged sshd_config: line 4 already matches\n")
+            )
+            .as_deref(),
+            Some("unchanged sshd_config: line 4 already matches")
+        );
+
+        let worker_err = exited(1, "\n[stderr]\nedit_file: old_string matches 2 times\n");
+        assert_eq!(outcome("edit_file", &args, &worker_err), None);
+        assert_eq!(
+            preview("edit_file", &worker_err),
+            ["edit_file: old_string matches 2 times"]
+        );
     }
 
     #[test]
@@ -387,5 +628,14 @@ mod tests {
         let t = target("bash", &args).unwrap();
         assert!(!t.contains('\u{1b}'), "{t:?}");
         assert!(t.chars().count() <= MAX_TARGET_CHARS && t.ends_with('…'));
+
+        let evil_outcome = outcome(
+            "ensure_line",
+            &json!({ "path": "f" }),
+            &ok(&format!("changed \u{1b}[31mf: {}", "y".repeat(200))),
+        )
+        .unwrap();
+        assert!(!evil_outcome.contains('\u{1b}'), "{evil_outcome:?}");
+        assert!(evil_outcome.chars().count() <= MAX_TARGET_CHARS && evil_outcome.ends_with('…'));
     }
 }

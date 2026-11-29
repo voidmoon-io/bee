@@ -30,4 +30,4 @@ pub mod transport;
 #[cfg(feature = "mcp")]
 pub use bridge::{ConnectedServer, McpBridge, ServerStatus};
 #[cfg(feature = "mcp")]
-pub use proxy::McpToolProxy;
+pub use proxy::{McpListResourcesProxy, McpReadResourceProxy, McpToolProxy};

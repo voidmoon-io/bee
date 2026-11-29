@@ -43,8 +43,8 @@ use crate::tools::ToolRegistry;
 
 use super::config::{McpServerConfig, McpTransport};
 use super::policy::McpPolicy;
-use super::proxy::{tool_schema, McpToolProxy};
-use super::transport::spawn_stdio;
+use super::proxy::{tool_schema, McpListResourcesProxy, McpReadResourceProxy, McpToolProxy};
+use super::transport::{build_remote_http_client, spawn_stdio};
 
 /// Stdio spawn + `initialize` handshake budget (NFR-005).
 const STDIO_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,6 +63,24 @@ fn filter_tools(cfg: &McpServerConfig, tools: &[RmcpTool]) -> Vec<(String, ToolS
         .filter(|t| cfg.tool_allowed(&t.name))
         .map(|t| (t.name.to_string(), tool_schema(&cfg.name, t)))
         .collect()
+}
+
+/// Whether the synthetic `list_resources` and `read_resource` tools should be exposed for `cfg`,
+/// respecting `allowed_tools`/`denied_tools` and avoiding shadowing an explicit tool of the same
+/// bare name.
+fn resource_tools_enabled(
+    cfg: &McpServerConfig,
+    has_resources: bool,
+    tools: &[(String, ToolSchema)],
+) -> (bool, bool) {
+    if !has_resources {
+        return (false, false);
+    }
+    let list_ok = cfg.tool_allowed("list_resources")
+        && !tools.iter().any(|(bare, _)| bare == "list_resources");
+    let read_ok =
+        cfg.tool_allowed("read_resource") && !tools.iter().any(|(bare, _)| bare == "read_resource");
+    (list_ok, read_ok)
 }
 
 /// The `rmcp` client handler for one server. On a `tools/list_changed` notification it re-fetches the
@@ -189,10 +207,16 @@ pub struct ConnectedServer {
     config: McpServerConfig,
     /// The server's current (filtered, namespaced) tools — refreshed on `tools/list_changed`.
     tools: SharedTools,
+    /// Whether the server advertised the `resources` capability during `initialize`.
+    has_resources: bool,
     status: ServerStatus,
+    /// Dropped BEFORE `child_sandbox` (Rust drops fields in declaration order) so `rmcp` closes
+    /// stdio and reaps the direct child before the cgroup scope is killed and removed.
     handle: Option<ServerHandle>,
-    /// The stdio child's `tgid`, for attributing its kernel events (FR-027). `None` for a remote
-    /// server or one that never connected.
+    /// Dedicated per-server child scope sandbox (`enforce` builds; `None` in host/remote modes).
+    child_sandbox: Option<Sandbox>,
+    /// The stdio child's `tgid`, for attributing its kernel events in host mode (FR-027). `None`
+    /// for a remote server or one that never connected.
     tgid: Option<u32>,
 }
 
@@ -203,8 +227,16 @@ impl ConnectedServer {
     pub fn status(&self) -> &ServerStatus {
         &self.status
     }
+    pub fn has_resources(&self) -> bool {
+        self.has_resources
+    }
+    pub fn child_sandbox(&self) -> Option<&Sandbox> {
+        self.child_sandbox.as_ref()
+    }
     pub fn tool_count(&self) -> usize {
-        self.tools.lock().expect("mcp tools lock").len()
+        let tools = self.tools.lock().expect("mcp tools lock");
+        let (list_ok, read_ok) = resource_tools_enabled(&self.config, self.has_resources, &tools);
+        tools.len() + usize::from(list_ok) + usize::from(read_ok)
     }
 }
 
@@ -260,7 +292,8 @@ impl McpBridge {
     }
 
     /// Register one [`McpToolProxy`] per surviving tool of each connected server into `registry`
-    /// (FR-036/FR-039). Reads each server's current (possibly refreshed) tool cache.
+    /// (FR-036/FR-039), plus `mcp__{server}__list_resources` and `mcp__{server}__read_resource`
+    /// when the server advertises the `resources` capability.
     pub fn register_into(&self, registry: &mut ToolRegistry) {
         let timeout = self.policy.tool_timeout();
         for (name, srv) in &self.servers {
@@ -269,8 +302,17 @@ impl McpBridge {
             }
             let Some(handle) = &srv.handle else { continue };
             let tools = srv.tools.lock().expect("mcp tools lock").clone();
+            let (list_ok, read_ok) = resource_tools_enabled(&srv.config, srv.has_resources, &tools);
             for (bare, schema) in tools {
                 let proxy = McpToolProxy::new(name, bare, schema, handle.peer.clone(), timeout);
+                registry.insert(Box::new(proxy));
+            }
+            if list_ok {
+                let proxy = McpListResourcesProxy::new(name, handle.peer.clone(), timeout);
+                registry.insert(Box::new(proxy));
+            }
+            if read_ok {
+                let proxy = McpReadResourceProxy::new(name, handle.peer.clone(), timeout);
                 registry.insert(Box::new(proxy));
             }
         }
@@ -332,9 +374,15 @@ impl McpBridge {
         out
     }
 
-    /// Tear down: drop every server handle, killing stdio children. Consumes the bridge.
-    pub fn teardown(self) {
-        // Dropping `self.servers` drops each `RunningService`, whose kill-on-drop reaps the child.
+    /// Tear down: drop every server handle, killing stdio children and tearing down any per-server
+    /// child scopes (`cgroup.kill`). Consumes the bridge.
+    pub fn teardown(mut self) {
+        for (_, mut srv) in std::mem::take(&mut self.servers) {
+            drop(srv.handle.take());
+            if let Some(sb) = srv.child_sandbox.take() {
+                let _ = sb.teardown();
+            }
+        }
     }
 }
 
@@ -342,34 +390,49 @@ fn failed_server(cfg: &McpServerConfig, why: String) -> ConnectedServer {
     ConnectedServer {
         config: cfg.clone(),
         tools: Arc::new(Mutex::new(Vec::new())),
+        has_resources: false,
         status: ServerStatus::Failed(why),
         handle: None,
+        child_sandbox: None,
         tgid: None,
     }
 }
 
-/// After the `initialize` handshake, fetch + filter the server's tools into `shared` and build the
-/// connected record. Shared by the stdio and remote paths.
+/// After the `initialize` handshake, inspect peer capabilities, fetch + filter the server's tools
+/// into `shared`, and build the connected record. Shared by the stdio and remote paths.
 async fn finalize_connection(
     cfg: &McpServerConfig,
     running: RunningService<RoleClient, NotifyHandler>,
     shared: SharedTools,
     deadline: tokio::time::Instant,
 ) -> ConnectedServer {
-    let tools = match discover_tools(running.peer(), deadline).await {
-        Ok(t) => t,
-        Err(e) => return failed_server(cfg, format!("list_tools failed: {e}")),
+    let (has_tools, has_resources) = match running.peer().peer_info() {
+        Some(info) => (
+            info.capabilities.tools.is_some(),
+            info.capabilities.resources.is_some(),
+        ),
+        None => (true, false),
+    };
+    let tools = if has_tools || !has_resources {
+        match discover_tools(running.peer(), deadline).await {
+            Ok(t) => t,
+            Err(e) => return failed_server(cfg, format!("list_tools failed: {e}")),
+        }
+    } else {
+        Vec::new()
     };
     *shared.lock().expect("mcp tools lock") = filter_tools(cfg, &tools);
     let peer = running.peer().clone();
     ConnectedServer {
         config: cfg.clone(),
         tools: shared,
+        has_resources,
         status: ServerStatus::Connected,
         handle: Some(ServerHandle {
             service: running,
             peer,
         }),
+        child_sandbox: None,
         tgid: None,
     }
 }
@@ -386,9 +449,10 @@ fn handler_for(cfg: &McpServerConfig, dirty: Arc<AtomicBool>) -> (NotifyHandler,
     (handler, shared)
 }
 
-/// Connect one stdio MCP server: spawn it sandboxed, run the `initialize` handshake under the
-/// startup budget, then finalize. Never panics — any failure yields a [`ServerStatus::Failed`]
-/// server with no tools (fail-closed, Constitution I).
+/// Connect one stdio MCP server: spawn it sandboxed (in a dedicated per-server sibling scope under
+/// `enforce`), run the `initialize` handshake under the startup budget, then finalize. Never
+/// panics — any failure yields a [`ServerStatus::Failed`] server with no tools (fail-closed,
+/// Constitution I).
 async fn connect_stdio(
     cfg: &McpServerConfig,
     sandbox: &Sandbox,
@@ -406,7 +470,12 @@ async fn connect_stdio(
     {
         return failed_server(cfg, "MCP credential setup deadline exceeded".into());
     }
-    let (transport, tgid) = match spawn_stdio(sandbox, cfg) {
+    let child_sandbox = match sandbox.mcp_child_sandbox(&cfg.name) {
+        Ok(sb) => sb,
+        Err(e) => return failed_server(cfg, format!("mcp scope setup failed: {e}")),
+    };
+    let exec_sandbox = child_sandbox.as_ref().unwrap_or(sandbox);
+    let (transport, tgid) = match spawn_stdio(exec_sandbox, cfg) {
         Ok(t) => t,
         Err(e) => return failed_server(cfg, e),
     };
@@ -424,15 +493,18 @@ async fn connect_stdio(
             )
         }
     };
-    ConnectedServer {
-        tgid,
-        ..finalize_connection(cfg, running, shared, deadline).await
+    let mut server = finalize_connection(cfg, running, shared, deadline).await;
+    if matches!(server.status, ServerStatus::Connected) {
+        server.tgid = tgid;
+        server.child_sandbox = child_sandbox;
     }
+    server
 }
 
 /// Connect one remote MCP server over Streamable HTTP. The domain gate is checked **first** — a
-/// refused domain yields a `Failed` server with **no transport opened** (SC-021). The `token_env`
-/// value (if any) becomes the `Authorization: Bearer` header (FR-041); it is never logged.
+/// refused domain yields a `Failed` server with **no transport opened** (SC-021), and every HTTP
+/// redirect hop is re-validated against `policy` (`TRIAGE f049`). The `token_env` value (if any)
+/// becomes the `Authorization: Bearer` header (FR-041); it is never logged.
 async fn connect_remote(
     cfg: &McpServerConfig,
     policy: &McpPolicy,
@@ -443,15 +515,25 @@ async fn connect_remote(
         None => return failed_server(cfg, "remote transport requires `url`".into()),
     };
 
-    // Deny-by-default domain gate, BEFORE any socket is opened (Constitution I, SC-021).
-    if let Err(reason) = policy.allow_url(url) {
-        return failed_server(cfg, reason);
-    }
+    let token_env_name = cfg
+        .token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let has_bearer_auth = token_env_name.is_some();
+
+    // Deny-by-default domain gate + hardened redirect-revalidating HTTP client BEFORE any socket
+    // is opened (Constitution I, SC-021, TRIAGE f049).
+    let client =
+        match build_remote_http_client(policy, url, has_bearer_auth, REMOTE_STARTUP_TIMEOUT) {
+            Ok(c) => c,
+            Err(reason) => return failed_server(cfg, reason),
+        };
 
     // `transport = "sse"` is a deprecated alias for the Streamable-HTTP client (research R2); both
     // land here. (No logger to warn through; the deprecation is documented in the config contract.)
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
-    if let Some(name) = &cfg.token_env {
+    if let Some(name) = token_env_name {
         // rmcp applies this via `bearer_auth`, i.e. it prepends "Bearer " — pass the raw token.
         if let Ok(token) = std::env::var(name) {
             if !token.is_empty() {
@@ -461,7 +543,7 @@ async fn connect_remote(
     }
 
     let deadline = tokio::time::Instant::now() + REMOTE_STARTUP_TIMEOUT;
-    let transport = StreamableHttpClientTransport::from_config(config);
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     let (handler, shared) = handler_for(cfg, dirty);
     let running = match tokio::time::timeout_at(deadline, handler.serve(transport)).await {
         Ok(Ok(r)) => r,
@@ -574,5 +656,127 @@ mod tests {
     async fn connect_disabled_policy_is_empty() {
         let bridge = McpBridge::connect(McpPolicy::default(), &Sandbox::host(vec![])).await;
         assert_eq!(bridge.servers().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn resource_capable_peer_exposes_parallel_safe_remote_provenance_tools() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id") else { continue };
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "resources": {} },
+                        "serverInfo": { "name": "res-fixture", "version": "1.0" }
+                    }),
+                    "resources/list" => serde_json::json!({
+                        "resources": [
+                            { "uri": "memo://doc", "name": "Doc", "mimeType": "text/plain" }
+                        ]
+                    }),
+                    "resources/read" => serde_json::json!({
+                        "contents": [
+                            { "uri": "memo://doc", "mimeType": "text/plain", "text": "untrusted memo body" }
+                        ]
+                    }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                if write
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let cfg = McpServerConfig {
+            name: "kb".into(),
+            transport: McpTransport::Stdio,
+            command: Some("true".into()),
+            args: vec![],
+            env: Default::default(),
+            url: None,
+            token_env: None,
+            allowed_tools: None,
+            denied_tools: None,
+        };
+        let (handler, shared) = handler_for(&cfg, Arc::new(AtomicBool::new(false)));
+        let running = handler.serve(client).await.unwrap();
+        let connected = finalize_connection(
+            &cfg,
+            running,
+            shared,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(connected.has_resources());
+        assert_eq!(connected.tool_count(), 2);
+
+        let mut servers = BTreeMap::new();
+        servers.insert("kb".into(), connected);
+        let bridge = McpBridge {
+            policy: McpPolicy {
+                enabled: true,
+                ..Default::default()
+            },
+            servers,
+            dirty: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut reg = ToolRegistry::new();
+        bridge.register_into(&mut reg);
+        assert_eq!(reg.mcp_server("mcp__kb__list_resources"), Some("kb"));
+        assert_eq!(reg.mcp_server("mcp__kb__read_resource"), Some("kb"));
+
+        let sandbox = Sandbox::host(vec![]);
+        let list_res = reg
+            .execute(
+                &crate::provider::ToolCall {
+                    id: "c1".into(),
+                    name: "mcp__kb__list_resources".into(),
+                    arguments: serde_json::json!({}),
+                },
+                &sandbox,
+            )
+            .await;
+        assert!(!list_res.is_error, "{}", list_res.content);
+        assert!(list_res.content.contains("memo://doc"));
+        assert_eq!(
+            list_res.provenance,
+            crate::provider::Provenance::Remote {
+                source: "mcp:kb".into()
+            }
+        );
+
+        let read_res = reg
+            .execute(
+                &crate::provider::ToolCall {
+                    id: "c2".into(),
+                    name: "mcp__kb__read_resource".into(),
+                    arguments: serde_json::json!({ "uri": "memo://doc" }),
+                },
+                &sandbox,
+            )
+            .await;
+        assert!(!read_res.is_error, "{}", read_res.content);
+        assert_eq!(read_res.content, "untrusted memo body");
+        assert_eq!(
+            read_res.provenance,
+            crate::provider::Provenance::Remote {
+                source: "mcp:kb".into()
+            }
+        );
+
+        reg.remove_mcp_tools();
+        assert!(reg.schemas().is_empty());
+        bridge.teardown();
     }
 }

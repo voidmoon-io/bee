@@ -90,6 +90,7 @@ mod enforce {
         cgroup_id: u64,
         path: PathBuf,
         parent: Option<String>,
+        plan: EnforcementPlan,
     }
 
     struct Router {
@@ -205,6 +206,7 @@ mod enforce {
                     cgroup_id: scope.cgroup_id,
                     path: scope.path.clone(),
                     parent,
+                    plan: plan.clone(),
                 },
             );
             Ok(ScopeHandle {
@@ -215,16 +217,43 @@ mod enforce {
             })
         }
 
-        fn reload(&self, cgroup_id: u64, plan: &EnforcementPlan) -> Result<(), ReloadError> {
+        pub(crate) fn plan(&self, id: &str) -> Option<EnforcementPlan> {
+            self.inner
+                .scopes
+                .lock()
+                .expect("supervisor scopes")
+                .get(id)
+                .map(|r| r.plan.clone())
+        }
+
+        pub(crate) fn is_live(&self, id: &str) -> bool {
+            self.inner
+                .scopes
+                .lock()
+                .expect("supervisor scopes")
+                .contains_key(id)
+        }
+
+        pub(crate) fn reload_by_id(
+            &self,
+            id: &str,
+            cgroup_id: u64,
+            plan: &EnforcementPlan,
+        ) -> Result<(), ReloadError> {
+            let mut scopes = self.inner.scopes.lock().expect("supervisor scopes");
             self.inner
                 .engine
                 .lock()
                 .expect("supervisor engine")
-                .reload_scope(cgroup_id, plan)
+                .reload_scope(cgroup_id, plan)?;
+            if let Some(rec) = scopes.get_mut(id) {
+                rec.plan = plan.clone();
+            }
+            Ok(())
         }
 
         /// Read the ring, file every event under its scope, and return `cgroup_id`'s.
-        fn drain(&self, cgroup_id: u64) -> Drained {
+        pub(crate) fn drain_cgroup(&self, cgroup_id: u64) -> Drained {
             let mut router = self.inner.audit.lock().expect("supervisor audit");
             let Router { reader, pending } = &mut *router;
             let mut exhausted = false;
@@ -308,15 +337,21 @@ mod enforce {
             Ok(move || cgroup::raw_join_self(&procs))
         }
 
+        /// Snapshot of the enforcement plan currently installed on this scope, or `None` if torn
+        /// down.
+        pub fn plan(&self) -> Option<EnforcementPlan> {
+            self.supervisor.plan(&self.id)
+        }
+
         /// Replace this scope's rule maps with `plan` (007). See `Engine::reload_scope` for the
         /// all-or-nothing contract.
         pub fn reload(&self, plan: &EnforcementPlan) -> Result<(), ReloadError> {
-            self.supervisor.reload(self.cgroup_id, plan)
+            self.supervisor.reload_by_id(&self.id, self.cgroup_id, plan)
         }
 
         /// This scope's kernel events since its last drain, each stamped with its label.
         pub fn drain(&self) -> Drained {
-            self.supervisor.drain(self.cgroup_id)
+            self.supervisor.drain_cgroup(self.cgroup_id)
         }
 
         /// Kill everything left in this scope and its descendants, then remove their cgroups.

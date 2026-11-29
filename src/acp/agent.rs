@@ -29,7 +29,10 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::output::{agent_text, AcpOutput, ConnectionSink, UpdateSink};
 use super::{ClientMcpServer, OpenSession, OpenedSession, SessionFactory};
-use crate::operator::{ChannelConsent, ConsentReceiver, Decision, NullOutput, Operator};
+use crate::operator::{
+    ChannelConsent, ConsentReceiver, Decision, NullOutput, Operator, QuestionAnswer,
+    QuestionChannel, QuestionOutcome, QuestionReceiver,
+};
 use crate::provider::Conversation;
 use crate::repl::{ExchangeOutcome, SteeringQueue};
 
@@ -171,8 +174,11 @@ async fn run(
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 );
                 let (consent, consent_rx) = ChannelConsent::new();
+                let (questions, question_rx) = QuestionChannel::new();
                 tokio::spawn(answer_consent(cx.clone(), id.clone(), consent_rx));
-                let operator = Operator::interactive(consent, Arc::new(NullOutput));
+                tokio::spawn(answer_questions(cx.clone(), id.clone(), question_rx));
+                let operator =
+                    Operator::interactive(consent, Arc::new(NullOutput)).with_questions(questions);
                 let request = OpenSession {
                     id: id.clone(),
                     cwd: req.cwd.clone(),
@@ -437,6 +443,84 @@ async fn answer_consent(cx: ConnectionTo<Client>, session_id: String, mut rx: Co
             Err(_) => Decision::Denied,
         };
         let _ = ask.reply.send(decision);
+    }
+}
+
+/// Surface `ask_user` questions to the ACP client as choice cards over `RequestPermissionRequest`.
+/// This never touches `ConsentLog` and never grants any capability on the bee side.
+async fn answer_questions(cx: ConnectionTo<Client>, session_id: String, mut rx: QuestionReceiver) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    while let Some(ask) = rx.recv().await {
+        if ask.request.options.is_empty() {
+            let _ = ask.reply.send(QuestionOutcome::Unavailable(
+                "this ACP client supports choice cards only; re-ask with 1 to 6 options".into(),
+            ));
+            continue;
+        }
+        let safe = crate::safe_text::safe_line;
+        let lines = ask.request.render_lines();
+        let first_q = ask
+            .request
+            .question
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(safe)
+            .unwrap_or_default();
+        let title = if ask.request.subagents.is_empty() {
+            format!("Question: {first_q}")
+        } else {
+            format!("{} {first_q}", ask.request.header_line())
+        };
+        let content: Vec<ToolCallContent> =
+            vec![ContentBlock::Text(TextContent::new(lines.join("\n"))).into()];
+        let call = ToolCallUpdate::new(
+            format!("question-{}", SEQ.fetch_add(1, Ordering::Relaxed)),
+            ToolCallUpdateFields::new()
+                .title(title)
+                .kind(ToolKind::Other)
+                .content(content),
+        );
+        let mut options: Vec<PermissionOption> = ask
+            .request
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                let name = match opt.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                    Some(desc) => format!("{} — {}", safe(&opt.label), safe(desc)),
+                    None => safe(&opt.label).into_owned(),
+                };
+                PermissionOption::new(format!("option-{i}"), name, PermissionOptionKind::AllowOnce)
+            })
+            .collect();
+        options.push(PermissionOption::new(
+            "decline",
+            "Decline",
+            PermissionOptionKind::RejectOnce,
+        ));
+        let request = RequestPermissionRequest::new(session_id.clone(), call, options);
+        let outcome = match cx.send_request(request).block_task().await {
+            Ok(r) => match r.outcome {
+                RequestPermissionOutcome::Selected(s) => {
+                    let id = s.option_id.to_string();
+                    id.strip_prefix("option-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|idx| ask.request.options.get(idx).map(|opt| (idx, opt)))
+                        .map(|(idx, opt)| {
+                            QuestionOutcome::Answered(QuestionAnswer::option(
+                                idx,
+                                opt.label.clone(),
+                            ))
+                        })
+                        .unwrap_or(QuestionOutcome::Declined)
+                }
+                _ => QuestionOutcome::Declined,
+            },
+            Err(_) => {
+                QuestionOutcome::Unavailable("ACP client failed to handle question request".into())
+            }
+        };
+        let _ = ask.reply.send(outcome);
     }
 }
 

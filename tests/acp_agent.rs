@@ -96,7 +96,7 @@ impl SessionFactory for TestFactory {
             policy: self.policy.clone(),
             ceiling: self.ceiling.clone(),
             enforcement: bee::session::Enforcement::Host,
-            tools: vec!["write_file".into(), "bash".into()],
+            tools: vec!["write_file".into(), "bash".into(), "ask_user".into()],
             ctf_flag: None,
             skill_roots: Vec::new(),
             mcp: Default::default(),
@@ -555,5 +555,119 @@ mod consent {
         let (f, _seen, _) = ask_once(None).await;
         let l = log(&f);
         assert_eq!(l[0].decision, Verdict::Refused);
+    }
+}
+
+mod questions {
+    use super::*;
+
+    #[tokio::test]
+    async fn ask_user_surfaces_choice_cards_and_never_touches_consent_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Arc::new(factory(vec![vec![
+            tool_turn(
+                "q1",
+                "ask_user",
+                json!({
+                    "question": "Which database\x1b[2J should we use?",
+                    "options": [
+                        {"label": "PostgreSQL", "description": "Relational"},
+                        {"label": "SQLite"}
+                    ]
+                }),
+            ),
+            text_turn("Using SQLite."),
+        ]]));
+        let seen = Arc::new(Seen::default());
+        seen.answers.lock().unwrap().push_back("option-1");
+        let cwd = dir.path().to_path_buf();
+
+        let stop = with_client(f.clone(), seen.clone(), async |cx| {
+            let id = new_session(&cx, &cwd).await?;
+            let r = cx
+                .send_request(PromptRequest::new(id, text("pick a db")))
+                .block_task()
+                .await?;
+            Ok(r.stop_reason)
+        })
+        .await;
+
+        assert_eq!(stop, StopReason::EndTurn);
+        let asked = seen.permissions.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        let req_json = serde_json::to_string(&asked[0]).unwrap();
+        assert!(req_json.contains("question-"), "{req_json}");
+        assert!(
+            !req_json.contains("requests extra capabilities"),
+            "must not masquerade as capability consent: {req_json}"
+        );
+        assert!(
+            !req_json.contains('\x1b'),
+            "control sequences must be stripped: {req_json}"
+        );
+        let opt_ids: Vec<String> = asked[0]
+            .options
+            .iter()
+            .map(|o| o.option_id.to_string())
+            .collect();
+        assert_eq!(opt_ids, vec!["option-0", "option-1", "decline"]);
+        let opt_names: Vec<&str> = asked[0].options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            opt_names,
+            vec!["PostgreSQL — Relational", "SQLite", "Decline"]
+        );
+
+        let consent_log = f.operator.lock().unwrap().as_ref().unwrap().log();
+        assert!(
+            consent_log.is_empty(),
+            "ask_user must never record in ConsentLog: {consent_log:?}"
+        );
+
+        let updates_json = serde_json::to_string(&*seen.updates.lock().unwrap()).unwrap();
+        assert!(updates_json.contains("SQLite"), "{updates_json}");
+        assert!(updates_json.contains("answered"), "{updates_json}");
+    }
+
+    #[tokio::test]
+    async fn ask_user_decline_and_empty_options_succeed_without_consent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Arc::new(factory(vec![vec![
+            tool_turn(
+                "q1",
+                "ask_user",
+                json!({
+                    "question": "Pick one",
+                    "options": [{"label": "A"}, {"label": "B"}]
+                }),
+            ),
+            tool_turn("q2", "ask_user", json!({"question": "Open-ended?"})),
+            text_turn("Proceeding with defaults."),
+        ]]));
+        let seen = Arc::new(Seen::default());
+        // Answer q1 with decline; q2 has no options so it should not send a permission card.
+        seen.answers.lock().unwrap().push_back("decline");
+        let cwd = dir.path().to_path_buf();
+
+        let stop = with_client(f.clone(), seen.clone(), async |cx| {
+            let id = new_session(&cx, &cwd).await?;
+            let r = cx
+                .send_request(PromptRequest::new(id, text("ask both")))
+                .block_task()
+                .await?;
+            Ok(r.stop_reason)
+        })
+        .await;
+
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(
+            seen.permissions.lock().unwrap().len(),
+            1,
+            "only the option-bearing question should send a choice card"
+        );
+        let consent_log = f.operator.lock().unwrap().as_ref().unwrap().log();
+        assert!(consent_log.is_empty());
+        let updates_json = serde_json::to_string(&*seen.updates.lock().unwrap()).unwrap();
+        assert!(updates_json.contains("declined"), "{updates_json}");
+        assert!(updates_json.contains("unavailable"), "{updates_json}");
     }
 }

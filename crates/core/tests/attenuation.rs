@@ -290,3 +290,80 @@ fn inherited_read_only_region_stays_readable() {
         Some(&bee_core::Access::Read)
     );
 }
+
+#[test]
+fn child_omitting_exfiltration_inherits_parent_controls() {
+    // f032: omitting [policy.exfiltration] must never silently disable a parent's exfiltration
+    // detection or drop its sensitive paths.
+    let parent = p(r#"
+[policy]
+name = "parent"
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["/secrets/api.key", "*.pem"]
+"#);
+    let derived = parent.derive(p("[policy]\nname = \"child\"\n")).unwrap();
+    assert!(derived.exfiltration.enabled);
+    assert_eq!(
+        derived.exfiltration.sensitive_paths,
+        vec!["/secrets/api.key".to_string(), "*.pem".to_string()]
+    );
+
+    // Even explicitly setting enabled = false in the child cannot disable the parent's detection.
+    let explicit_false = parent
+        .derive(p(
+            "[policy]\nname = \"child-off\"\n[policy.exfiltration]\nenabled = false\n",
+        ))
+        .unwrap();
+    assert!(explicit_false.exfiltration.enabled);
+    assert_eq!(
+        explicit_false.exfiltration.sensitive_paths,
+        vec!["/secrets/api.key".to_string(), "*.pem".to_string()]
+    );
+}
+
+#[test]
+fn child_adding_exfiltration_paths_unions_without_duplicates() {
+    let parent = p(r#"
+[policy]
+name = "parent"
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["/secrets/a", "/secrets/b"]
+"#);
+    let child = p(r#"
+[policy]
+name = "child"
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["/secrets/b", "/secrets/c"]
+"#);
+    let derived = parent.derive(child).unwrap();
+    assert!(derived.exfiltration.enabled);
+    assert_eq!(
+        derived.exfiltration.sensitive_paths,
+        vec![
+            "/secrets/b".to_string(),
+            "/secrets/c".to_string(),
+            "/secrets/a".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn child_may_enable_exfiltration_under_disabled_parent() {
+    let parent = p("[policy]\nname = \"parent\"\n");
+    let child = p(r#"
+[policy]
+name = "child"
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["/secrets/token"]
+"#);
+    let derived = parent.derive(child).unwrap();
+    assert!(derived.exfiltration.enabled);
+    assert_eq!(
+        derived.exfiltration.sensitive_paths,
+        vec!["/secrets/token".to_string()]
+    );
+}

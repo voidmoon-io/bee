@@ -86,7 +86,8 @@ impl Policy {
         self.check_network(&request)?;
         self.check_http(&request)?;
         self.check_limits(&request)?;
-        // Exfiltration: a child may only *add* sensitive paths / enable detection (narrowing) — no check.
+        // Exfiltration: monotonic via `inherit_restrictions` (a child inherits the parent's
+        // enabled flag and every sensitive path; it may only add paths or enable detection).
 
         Ok(self.inherit_restrictions(request))
     }
@@ -224,6 +225,16 @@ impl Policy {
         }
         if child.limits.cpu_max.is_none() {
             child.limits.cpu_max = self.limits.cpu_max;
+        }
+
+        // Exfiltration (`[policy.exfiltration]`, f032): monotonic — a child inherits the parent's
+        // enabled flag and every sensitive path so omitting the section can never silently disable
+        // detection.
+        child.exfiltration.enabled |= self.exfiltration.enabled;
+        for path in &self.exfiltration.sensitive_paths {
+            if !child.exfiltration.sensitive_paths.contains(path) {
+                child.exfiltration.sensitive_paths.push(path.clone());
+            }
         }
 
         child

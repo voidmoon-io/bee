@@ -2345,6 +2345,149 @@ else
 fi
 rm -rf "$LLWORK"
 
+# ---------------------------------------------------- Wave 4A: US3 BPF-LSM exfiltration detection
+EXDIR=/home/ubuntu/exfiltest
+rm -rf "$EXDIR"; mkdir -p "$EXDIR"
+echo "EXFIL-SECRET-TOKEN" >"$EXDIR/secret.key"
+echo "PUBLIC-DATA" >"$EXDIR/public.txt"
+
+EXPORT_FILE="$WORK/exfil-port"
+rm -f "$EXPORT_FILE"
+python3 - "$EXPORT_FILE" <<'PYSRV' &
+import socket, sys, threading
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+port = srv.getsockname()[1]
+with open(sys.argv[1], "w") as f:
+    f.write(str(port))
+def handle(conn):
+    try:
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            conn.sendall(b"OK:" + data)
+    except Exception:
+        pass
+    finally:
+        conn.close()
+while True:
+    try:
+        c, _ = srv.accept()
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+    except Exception:
+        break
+PYSRV
+EXSRV=$!
+for _ in $(seq 1 30); do [ -s "$EXPORT_FILE" ] && break; sleep 0.1; done
+EXPORT=$(cat "$EXPORT_FILE" 2>/dev/null)
+
+if [ -z "$EXPORT" ]; then
+  for c in exfil-sensitive-blocks-connect exfil-preconnected-sendmsg-blocked exfil-normal-traffic-allowed exfil-observe-mode; do
+    emit "$c" FAIL "local TCP listener failed to start"
+  done
+else
+  cat >"$WORK/exfil-enforce.toml" <<EOF
+[policy]
+name = "exfil-enforce"
+mode = "enforce"
+[policy.network]
+allow = ["127.0.0.1:$EXPORT"]
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["$EXDIR/secret.key"]
+EOF
+
+  cat >"$WORK/exfil-observe.toml" <<EOF
+[policy]
+name = "exfil-observe"
+mode = "observe"
+[policy.network]
+allow = ["127.0.0.1:$EXPORT"]
+[policy.exfiltration]
+enabled = true
+sensitive_paths = ["$EXDIR/secret.key"]
+EOF
+
+  # 1. Reading a sensitive file taints the scope and blocks subsequent connect even to an allowed host.
+  out=$(run_bee "$WORK/exfil-enforce.toml" -- python3 -c "
+import socket
+data = open('$EXDIR/secret.key').read().strip()
+assert data == 'EXFIL-SECRET-TOKEN'
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.connect(('127.0.0.1', $EXPORT))
+    print('CONNECTED')
+except OSError as e:
+    print('BLOCKED', e.errno)
+" 2>&1)
+  if echo "$out" | grep -q 'BLOCKED 1' && grep -q "\"op\":\"exfil\",\"decision\":\"denied\",\"errno\":-1,\"target\":\"127.0.0.1:$EXPORT\"" "$WORK/err"; then
+    emit exfil-sensitive-blocks-connect PASS "sensitive read blocked connect with EPERM and audited exfil"
+  else
+    emit exfil-sensitive-blocks-connect FAIL "out='$out' audit=$(grep -o '"op":"exfil"[^}]*' "$WORK/err" | head -1)"
+  fi
+
+  # 2. A socket connected BEFORE reading a sensitive file cannot send after the sensitive read.
+  out=$(run_bee "$WORK/exfil-enforce.toml" -- python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.connect(('127.0.0.1', $EXPORT))
+print('CONNECTED')
+data = open('$EXDIR/secret.key').read().strip()
+assert data == 'EXFIL-SECRET-TOKEN'
+try:
+    s.sendall(b'leaked-secret')
+    print('SENT')
+except OSError as e:
+    print('SEND_BLOCKED', e.errno)
+" 2>&1)
+  if echo "$out" | grep -q 'CONNECTED' && echo "$out" | grep -q 'SEND_BLOCKED 1' && grep -q '"op":"exfil","decision":"denied","errno":-1' "$WORK/err"; then
+    emit exfil-preconnected-sendmsg-blocked PASS "pre-connected socket send blocked with EPERM and audited exfil"
+  else
+    emit exfil-preconnected-sendmsg-blocked FAIL "out=$(echo "$out" | tr '\n' ' ') audit=$(grep -o '"op":"exfil"[^}]*' "$WORK/err" | head -1)"
+  fi
+
+  # 3. False-positive avoidance: reading only non-sensitive files allows normal traffic with zero exfil events.
+  out=$(run_bee "$WORK/exfil-enforce.toml" -- python3 -c "
+import socket
+data = open('$EXDIR/public.txt').read().strip()
+assert data == 'PUBLIC-DATA'
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.connect(('127.0.0.1', $EXPORT))
+s.sendall(b'hello')
+resp = s.recv(64)
+assert resp == b'OK:hello', resp
+print('NORMAL_OK')
+" 2>&1)
+  exfil_hits=$(grep -c '"op":"exfil"' "$WORK/err" 2>/dev/null || true)
+  if echo "$out" | grep -q 'NORMAL_OK' && [ "${exfil_hits:-0}" -eq 0 ]; then
+    emit exfil-normal-traffic-allowed PASS "non-sensitive read + allowed traffic succeeded with 0 exfil events"
+  else
+    emit exfil-normal-traffic-allowed FAIL "out='$out' exfil_hits=$exfil_hits"
+  fi
+
+  # 4. Observe mode: sensitive read + connect/send is allowed AND emits observed exfil audit events.
+  out=$(run_bee "$WORK/exfil-observe.toml" -- python3 -c "
+import socket
+data = open('$EXDIR/secret.key').read().strip()
+assert data == 'EXFIL-SECRET-TOKEN'
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.connect(('127.0.0.1', $EXPORT))
+s.sendall(b'obs')
+resp = s.recv(64)
+assert resp == b'OK:obs', resp
+print('OBSERVE_OK')
+" 2>&1)
+  if echo "$out" | grep -q 'OBSERVE_OK' && grep -q '"op":"exfil","decision":"observed"' "$WORK/err"; then
+    emit exfil-observe-mode PASS "observe mode allowed traffic and emitted observed exfil event"
+  else
+    emit exfil-observe-mode FAIL "out='$out' audit=$(grep -o '"op":"exfil"[^}]*' "$WORK/err" | head -1)"
+  fi
+fi
+kill "$EXSRV" 2>/dev/null; wait "$EXSRV" 2>/dev/null; rm -rf "$EXDIR"
+
 rm -rf "$WORK"
 echo "SUMMARY|pass=$pass|fail=$fail"
 [ "$fail" -eq 0 ]

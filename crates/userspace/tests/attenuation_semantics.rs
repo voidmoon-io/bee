@@ -40,6 +40,18 @@ impl ScopeMaps for Maps {
     fn remove_exec(&mut self, _: u64) -> Result<(), String> {
         Ok(())
     }
+    fn exfil(&self, _: u64) -> Result<Option<DenyList>, String> {
+        Ok(None)
+    }
+    fn set_exfil(&mut self, _: u64, _: DenyList) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove_exfil(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove_exfil_taint(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
     fn net_keys(&self, _: u64) -> Result<Vec<NetKey>, String> {
         Ok(vec![])
     }

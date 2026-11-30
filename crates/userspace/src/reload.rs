@@ -39,6 +39,11 @@ pub trait ScopeMaps {
     fn set_exec(&mut self, cgroup_id: u64, rules: DenyList) -> Result<(), String>;
     fn remove_exec(&mut self, cgroup_id: u64) -> Result<(), String>;
 
+    fn exfil(&self, cgroup_id: u64) -> Result<Option<DenyList>, String>;
+    fn set_exfil(&mut self, cgroup_id: u64, rules: DenyList) -> Result<(), String>;
+    fn remove_exfil(&mut self, cgroup_id: u64) -> Result<(), String>;
+    fn remove_exfil_taint(&mut self, cgroup_id: u64) -> Result<(), String>;
+
     /// Every `NET_ALLOW` key currently installed for `cgroup_id`.
     fn net_keys(&self, cgroup_id: u64) -> Result<Vec<NetKey>, String>;
     fn insert_net(&mut self, key: NetKey) -> Result<(), String>;
@@ -62,6 +67,7 @@ enum Undo {
     Meta(ScopeMeta),
     Fs(Option<DenyList>),
     Exec(Option<DenyList>),
+    Exfil(Option<DenyList>),
     NetInserted(NetKey),
     NetRemoved(NetKey),
 }
@@ -83,6 +89,7 @@ pub fn apply<M: ScopeMaps>(
         .ok_or_else(|| ReloadError::Refused(format!("cgroup {cgroup_id} is not a live scope")))?;
     let prev_fs = maps.fs(cgroup_id).map_err(read)?;
     let prev_exec = maps.exec(cgroup_id).map_err(read)?;
+    let prev_exfil = maps.exfil(cgroup_id).map_err(read)?;
     let installed = maps.net_keys(cgroup_id).map_err(read)?;
 
     let wanted: Vec<NetKey> = plan
@@ -93,7 +100,8 @@ pub fn apply<M: ScopeMaps>(
 
     let mut undo: Vec<Undo> = Vec::new();
     match write_all(
-        maps, cgroup_id, plan, &wanted, &installed, prev_meta, prev_fs, prev_exec, &mut undo,
+        maps, cgroup_id, plan, &wanted, &installed, prev_meta, prev_fs, prev_exec, prev_exfil,
+        &mut undo,
     ) {
         Ok(()) => Ok(()),
         Err(cause) => match roll_back(maps, cgroup_id, undo) {
@@ -118,6 +126,7 @@ fn write_all<M: ScopeMaps>(
     prev_meta: ScopeMeta,
     prev_fs: Option<DenyList>,
     prev_exec: Option<DenyList>,
+    prev_exfil: Option<DenyList>,
     undo: &mut Vec<Undo>,
 ) -> Result<(), String> {
     for key in wanted.iter().filter(|k| !installed.contains(k)) {
@@ -146,6 +155,14 @@ fn write_all<M: ScopeMaps>(
         undo.push(Undo::Exec(prev_exec));
     }
 
+    if plan.has_exfil_rules {
+        maps.set_exfil(cgroup_id, plan.exfil_rules)?;
+        undo.push(Undo::Exfil(prev_exfil));
+    } else if prev_exfil.is_some() {
+        maps.remove_exfil(cgroup_id)?;
+        undo.push(Undo::Exfil(prev_exfil));
+    }
+
     for key in installed.iter().filter(|k| !wanted.contains(k)) {
         maps.remove_net(key)?;
         undo.push(Undo::NetRemoved(*key));
@@ -164,6 +181,8 @@ fn roll_back<M: ScopeMaps>(maps: &mut M, cgroup_id: u64, undo: Vec<Undo>) -> Res
             Undo::Fs(None) => maps.remove_fs(cgroup_id),
             Undo::Exec(Some(d)) => maps.set_exec(cgroup_id, d),
             Undo::Exec(None) => maps.remove_exec(cgroup_id),
+            Undo::Exfil(Some(d)) => maps.set_exfil(cgroup_id, d),
+            Undo::Exfil(None) => maps.remove_exfil(cgroup_id),
             Undo::NetInserted(k) => maps.remove_net(&k),
             Undo::NetRemoved(k) => maps.insert_net(k),
         };
@@ -175,7 +194,7 @@ fn roll_back<M: ScopeMaps>(maps: &mut M, cgroup_id: u64, undo: Vec<Undo>) -> Res
 }
 
 /// Remove every BPF map entry belonging to `cgroup_id` across `NET_ALLOW`, `FS_DENY`,
-/// `EXEC_ALLOW`, and `SCOPES` (f045).
+/// `EXEC_ALLOW`, `EXFIL_SENSITIVE`, `EXFIL_TAINT`, and `SCOPES` (f045).
 ///
 /// Already-absent entries are treated as no-ops. Errors are collected without aborting so a
 /// failure on one map never leaves the remaining maps orphaned; the first error (if any) is
@@ -208,6 +227,14 @@ pub fn cleanup<M: ScopeMaps>(maps: &mut M, cgroup_id: u64) -> Result<(), String>
         Ok(None) => {}
         Err(e) => record(Err(e)),
     }
+
+    match maps.exfil(cgroup_id) {
+        Ok(Some(_)) => record(maps.remove_exfil(cgroup_id)),
+        Ok(None) => {}
+        Err(e) => record(Err(e)),
+    }
+
+    record(maps.remove_exfil_taint(cgroup_id));
 
     match maps.meta(cgroup_id) {
         Ok(Some(_)) => record(maps.remove_meta(cgroup_id)),
@@ -263,6 +290,8 @@ mod tests {
             has_fs_rules: fs.is_some(),
             exec_rules: exec.unwrap_or(DenyList::EMPTY),
             has_exec_rules: exec.is_some(),
+            exfil_rules: DenyList::EMPTY,
+            has_exfil_rules: false,
             net_rules: ports.iter().map(|p| net(0, *p)).collect(),
             limits: bee_core::ResourceLimits::default(),
         }
@@ -275,6 +304,8 @@ mod tests {
         meta: BTreeMap<u64, ScopeMeta>,
         fs: BTreeMap<u64, DenyList>,
         exec: BTreeMap<u64, DenyList>,
+        exfil: BTreeMap<u64, DenyList>,
+        exfil_taint: BTreeSet<u64>,
         net: BTreeSet<(u64, u16)>,
         #[allow(clippy::struct_field_names)]
         writes: usize,
@@ -297,6 +328,8 @@ mod tests {
                 meta: self.meta.clone(),
                 fs: self.fs.clone(),
                 exec: self.exec.clone(),
+                exfil: self.exfil.clone(),
+                exfil_taint: self.exfil_taint.clone(),
                 net: self.net.clone(),
                 ..Fake::default()
             }
@@ -339,6 +372,23 @@ mod tests {
         fn remove_exec(&mut self, c: u64) -> Result<(), String> {
             self.tick()?;
             self.exec.remove(&c).map(|_| ()).ok_or_else(absent)
+        }
+        fn exfil(&self, c: u64) -> Result<Option<DenyList>, String> {
+            Ok(self.exfil.get(&c).copied())
+        }
+        fn set_exfil(&mut self, c: u64, d: DenyList) -> Result<(), String> {
+            self.tick()?;
+            self.exfil.insert(c, d);
+            Ok(())
+        }
+        fn remove_exfil(&mut self, c: u64) -> Result<(), String> {
+            self.tick()?;
+            self.exfil.remove(&c).map(|_| ()).ok_or_else(absent)
+        }
+        fn remove_exfil_taint(&mut self, c: u64) -> Result<(), String> {
+            self.tick()?;
+            self.exfil_taint.remove(&c);
+            Ok(())
         }
         fn net_keys(&self, c: u64) -> Result<Vec<NetKey>, String> {
             Ok(self
@@ -547,5 +597,68 @@ mod tests {
         assert!(!f.meta.contains_key(&CG));
         assert_eq!(f.net.iter().filter(|(cg, _)| *cg == CG).count(), 1);
         assert_eq!(f.meta.get(&OTHER), Some(&meta(1)));
+    }
+
+    #[test]
+    fn exfil_reload_updates_and_rolls_back_atomically() {
+        let with_exfil = |count: u32| {
+            let mut p = plan(bee_common::FLAG_EXFIL_ENFORCED, None, None, &[2]);
+            p.exfil_rules = deny(count);
+            p.has_exfil_rules = true;
+            p
+        };
+
+        let mut f = live();
+        f.exfil.insert(CG, deny(1));
+        f.exfil_taint.insert(CG);
+
+        let update_plan = with_exfil(3);
+        let remove_plan = plan(0, None, None, &[2]);
+
+        for (name, p) in [("update", update_plan.clone()), ("remove", remove_plan)] {
+            let mut probe = f.clone();
+            apply(&mut probe, CG, &p).unwrap();
+            let total = probe.writes;
+            assert!(total > 0, "{name}: plan made no writes");
+            // Reload must never clear existing exfiltration taint.
+            assert!(probe.exfil_taint.contains(&CG));
+
+            for k in 0..total {
+                let mut failing = Fake {
+                    fail_at: Some(k),
+                    ..f.clone()
+                };
+                let err = apply(&mut failing, CG, &p).unwrap_err();
+                assert!(
+                    matches!(err, ReloadError::Refused(_)),
+                    "{name} write {k}: {err}"
+                );
+                assert_eq!(
+                    failing.state(),
+                    f.state(),
+                    "{name} write {k} left inconsistent exfil state"
+                );
+            }
+        }
+
+        apply(&mut f, CG, &update_plan).unwrap();
+        assert_eq!(f.exfil.get(&CG), Some(&deny(3)));
+        assert!(f.exfil_taint.contains(&CG));
+    }
+
+    #[test]
+    fn cleanup_clears_exfil_sensitive_and_taint_without_touching_other_scopes() {
+        let mut f = live();
+        f.exfil.insert(CG, deny(2));
+        f.exfil_taint.insert(CG);
+        f.exfil.insert(OTHER, deny(4));
+        f.exfil_taint.insert(OTHER);
+
+        cleanup(&mut f, CG).unwrap();
+
+        assert!(!f.exfil.contains_key(&CG));
+        assert!(!f.exfil_taint.contains(&CG));
+        assert_eq!(f.exfil.get(&OTHER), Some(&deny(4)));
+        assert!(f.exfil_taint.contains(&OTHER));
     }
 }

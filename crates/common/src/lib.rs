@@ -93,6 +93,9 @@ pub const FLAG_NET_ENFORCED: u8 = 0b0000_0001;
 /// unset, the scope declares no writable roots and writes are allowed unless an explicit `deny`/`read`
 /// rule blocks them (bee is not managing this scope's write surface). See `matcher::fs_open_blocked`.
 pub const FLAG_FS_WRITE_DEFAULT_DENY: u8 = 0b0000_0010;
+/// `ScopeMeta.flags` bit: this scope enforces exfiltration correlation (taints the scope when any
+/// process opens a path matching `EXFIL_SENSITIVE` and blocks subsequent network connects/sends).
+pub const FLAG_EXFIL_ENFORCED: u8 = 0b0000_0100;
 
 /// File access mode bitflags. `DENY` is a hard sentinel that overrides grants at equal specificity.
 #[repr(transparent)]

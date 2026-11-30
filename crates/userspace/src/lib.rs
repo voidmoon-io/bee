@@ -245,6 +245,18 @@ impl Engine {
                 .map_err(|e| ScopeError::Map(e.to_string()))?;
         }
 
+        if plan.has_exfil_rules {
+            let map = self
+                .ebpf
+                .map_mut("EXFIL_SENSITIVE")
+                .ok_or_else(|| ScopeError::Map("EXFIL_SENSITIVE map missing".into()))?;
+            let mut exfil: aya::maps::HashMap<_, u64, bee_common::layout::DenyList> =
+                aya::maps::HashMap::try_from(map).map_err(|e| ScopeError::Map(e.to_string()))?;
+            exfil
+                .insert(cgroup_id, plan.exfil_rules, 0)
+                .map_err(|e| ScopeError::Map(e.to_string()))?;
+        }
+
         Ok(())
     }
 
@@ -279,8 +291,8 @@ impl Engine {
         reload::apply(&mut AyaScopeMaps(&mut self.ebpf), cgroup_id, plan)
     }
 
-    /// Remove all BPF map entries (`NET_ALLOW`, `FS_DENY`, `EXEC_ALLOW`, `SCOPES`) for a torn-down
-    /// scope and forget its tracked path (f045).
+    /// Remove all BPF map entries (`NET_ALLOW`, `FS_DENY`, `EXEC_ALLOW`, `EXFIL_SENSITIVE`,
+    /// `EXFIL_TAINT`, `SCOPES`) for a torn-down scope and forget its tracked path (f045).
     #[cfg(feature = "enforce")]
     pub fn remove_scope_maps(&mut self, cgroup_id: u64) -> Result<(), ScopeError> {
         let res =
@@ -416,6 +428,22 @@ impl reload::ScopeMaps for AyaScopeMaps<'_> {
     }
     fn remove_exec(&mut self, cgroup_id: u64) -> Result<(), String> {
         self.remove::<u64, bee_common::layout::DenyList>("EXEC_ALLOW", &cgroup_id)
+    }
+    fn exfil(&self, cgroup_id: u64) -> Result<Option<bee_common::layout::DenyList>, String> {
+        self.get("EXFIL_SENSITIVE", cgroup_id)
+    }
+    fn set_exfil(
+        &mut self,
+        cgroup_id: u64,
+        rules: bee_common::layout::DenyList,
+    ) -> Result<(), String> {
+        self.set("EXFIL_SENSITIVE", cgroup_id, rules)
+    }
+    fn remove_exfil(&mut self, cgroup_id: u64) -> Result<(), String> {
+        self.remove::<u64, bee_common::layout::DenyList>("EXFIL_SENSITIVE", &cgroup_id)
+    }
+    fn remove_exfil_taint(&mut self, cgroup_id: u64) -> Result<(), String> {
+        self.remove::<u64, u8>("EXFIL_TAINT", &cgroup_id)
     }
     fn net_keys(&self, cgroup_id: u64) -> Result<Vec<bee_common::layout::NetKey>, String> {
         let net = self.map::<bee_common::layout::NetKey, u8>("NET_ALLOW")?;

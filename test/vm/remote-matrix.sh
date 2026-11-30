@@ -85,6 +85,23 @@ case "$out" in
 esac
 kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null; rm -f "$SOCK"
 
+# f003: unconnected UDP sendto bypasses socket_connect; socket_sendmsg must deny unlisted dests
+# and audit the 20-byte binary target as ip:port.
+out=$(run_bee "$WORK/net.toml" -- python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.sendto(b'hi', ('8.8.8.8', 53))
+    print('SENT')
+except OSError as e:
+    print('BLOCKED', e.errno)
+" 2>&1)
+if echo "$out" | grep -q 'BLOCKED' && grep -q '"op":"sendmsg","decision":"denied","errno":-1,"target":"8.8.8.8:53"' "$WORK/err"; then
+  emit net-udp-sendmsg-denied PASS "unconnected UDP sendto blocked and audited ($out)"
+else
+  emit net-udp-sendmsg-denied FAIL "out='$out' audit=$(grep -o '"op":"sendmsg"[^}]*' "$WORK/err" | head -1)"
+fi
+
 # ---------------------------------------------------------------- file deny / allow
 cat >"$WORK/fs.toml" <<'EOF'
 [policy]
@@ -113,7 +130,12 @@ if [ "$out" != "SECRETDATA" ]; then emit file-glob-deny PASS "*.secret blocked";
 out=$(run_bee "$WORK/glob.toml" -- cat /tmp/g.txt)
 if [ "$out" = "plaindata" ]; then emit file-glob-allow PASS "non-matching file opens"; else emit file-glob-allow FAIL "out='$out'"; fi
 
-# fail-closed on an unenforceable segment rule (`**/name`) — must refuse, not silently under-enforce
+# segment glob (`**/target`) — matches exact path component anywhere, not prefix/suffix substrings
+SEGDIR=/home/ubuntu/segtest
+rm -rf "$SEGDIR"; mkdir -p "$SEGDIR/proj/target/debug" "$SEGDIR/proj/targets" "$SEGDIR/proj/my_target"
+echo SEGSECRET >"$SEGDIR/proj/target/debug/x"
+echo SEGALLOW1 >"$SEGDIR/proj/targets/ok"
+echo SEGALLOW2 >"$SEGDIR/proj/my_target/ok"
 cat >"$WORK/seg.toml" <<'EOF'
 [policy]
 name = "seg"
@@ -121,13 +143,119 @@ mode = "enforce"
 [policy.filesystem]
 "**/target" = "deny"
 EOF
-sudo "$BEE" exec --policy "$WORK/seg.toml" -- true >/dev/null 2>"$WORK/err"
-rc=$?
-if [ "$rc" -eq 64 ] && grep -q 'cannot enforce filesystem segment rule' "$WORK/err"; then
-  emit file-segment-refused PASS "fail-closed on unenforceable rule"
+out=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/target/debug/x")
+if [ "$out" != "SEGSECRET" ]; then emit file-segment-deny PASS "**/target blocked"; else emit file-segment-deny FAIL "leaked"; fi
+out1=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/targets/ok")
+out2=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/my_target/ok")
+if [ "$out1" = "SEGALLOW1" ] && [ "$out2" = "SEGALLOW2" ]; then
+  emit file-segment-allow PASS "non-matching sibling components allowed"
 else
-  emit file-segment-refused FAIL "rc=$rc (expected refusal)"
+  emit file-segment-allow FAIL "out1='$out1' out2='$out2'"
 fi
+rm -rf "$SEGDIR"
+
+# bounded-star basename glob (`secret*.env`)
+STARDIR=/home/ubuntu/startest
+rm -rf "$STARDIR"; mkdir -p "$STARDIR/sub"
+echo STARSECRET >"$STARDIR/sub/secret_prod.env"
+echo STARALLOW >"$STARDIR/sub/public_prod.env"
+cat >"$WORK/star.toml" <<'EOF'
+[policy]
+name = "star"
+mode = "enforce"
+[policy.filesystem]
+"secret*.env" = "deny"
+EOF
+out=$(run_bee "$WORK/star.toml" -- cat "$STARDIR/sub/secret_prod.env")
+if [ "$out" != "STARSECRET" ]; then emit file-star-deny PASS "secret*.env blocked"; else emit file-star-deny FAIL "leaked"; fi
+out=$(run_bee "$WORK/star.toml" -- cat "$STARDIR/sub/public_prod.env")
+if [ "$out" = "STARALLOW" ]; then emit file-star-allow PASS "non-matching basename allowed"; else emit file-star-allow FAIL "out='$out'"; fi
+rm -rf "$STARDIR"
+
+# f009: root rule `/` matches every absolute path; more-specific write subtree overrides it
+ROOTW=/home/ubuntu/rootwtest
+rm -rf "$ROOTW"; mkdir -p "$ROOTW/ok" "$ROOTW/ro"
+echo keep >"$ROOTW/ro/f"
+cat >"$WORK/root.toml" <<EOF
+[policy]
+name = "root"
+mode = "enforce"
+[policy.filesystem]
+"/" = "read"
+"$ROOTW/ok/" = "write"
+EOF
+run_bee "$WORK/root.toml" -- bash -c "echo bad > $ROOTW/ro/f" >/dev/null 2>&1
+run_bee "$WORK/root.toml" -- bash -c "echo good > $ROOTW/ok/f" >/dev/null 2>&1
+if [ "$(cat "$ROOTW/ro/f" 2>/dev/null)" = "keep" ] && [ "$(cat "$ROOTW/ok/f" 2>/dev/null)" = "good" ]; then
+  emit file-root-rule PASS "root '/' read blocks writes outside trailing-slash writable subtree"
+else
+  emit file-root-rule FAIL "ro='$(cat "$ROOTW/ro/f" 2>/dev/null)' ok='$(cat "$ROOTW/ok/f" 2>/dev/null)'"
+fi
+rm -rf "$ROOTW"
+
+# path-mutation LSM hooks: unlink, rename, link (alias escape), truncate, chmod, mkdir, symlink
+PM=/home/ubuntu/pmtest
+rm -rf "$PM"; mkdir -p "$PM/ro" "$PM/rw"
+echo "protected" >"$PM/ro/file.txt"
+chmod 0644 "$PM/ro/file.txt"
+cat >"$WORK/pm.toml" <<EOF
+[policy]
+name = "pm"
+mode = "enforce"
+[policy.filesystem]
+"$PM/rw" = "write"
+"$PM/ro" = "read"
+EOF
+
+run_bee "$WORK/pm.toml" -- rm -f "$PM/ro/file.txt" >/dev/null 2>&1
+if [ -f "$PM/ro/file.txt" ] && grep -q '"op":"path_unlink"' "$WORK/err"; then
+  emit path-unlink-denied PASS "unlink on read-only file blocked"
+else
+  emit path-unlink-denied FAIL "file_exists=$([ -f "$PM/ro/file.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- mv "$PM/ro/file.txt" "$PM/rw/stolen.txt" >/dev/null 2>&1
+if [ -f "$PM/ro/file.txt" ] && [ ! -e "$PM/rw/stolen.txt" ] && grep -q '"op":"path_rename"' "$WORK/err"; then
+  emit path-rename-denied PASS "rename out of read-only dir blocked"
+else
+  emit path-rename-denied FAIL "src=$([ -f "$PM/ro/file.txt" ] && echo yes || echo no) dst=$([ -e "$PM/rw/stolen.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- ln "$PM/ro/file.txt" "$PM/rw/alias.txt" >/dev/null 2>&1
+if [ ! -e "$PM/rw/alias.txt" ] && grep -q '"op":"path_link"' "$WORK/err"; then
+  emit path-link-alias-denied PASS "hard link from read-only file into writable dir blocked"
+else
+  emit path-link-alias-denied FAIL "alias_exists=$([ -e "$PM/rw/alias.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- python3 -c "import os; os.truncate('$PM/ro/file.txt', 0)" >/dev/null 2>&1
+if [ "$(cat "$PM/ro/file.txt" 2>/dev/null)" = "protected" ] && grep -q '"op":"path_truncate"' "$WORK/err"; then
+  emit path-truncate-denied PASS "truncate on read-only file blocked"
+else
+  emit path-truncate-denied FAIL "content='$(cat "$PM/ro/file.txt" 2>/dev/null)'"
+fi
+
+run_bee "$WORK/pm.toml" -- chmod 0777 "$PM/ro/file.txt" >/dev/null 2>&1
+if [ "$(stat -c %a "$PM/ro/file.txt" 2>/dev/null)" = "644" ] && grep -q '"op":"path_chmod"' "$WORK/err"; then
+  emit path-chmod-denied PASS "chmod on read-only file blocked"
+else
+  emit path-chmod-denied FAIL "mode=$(stat -c %a "$PM/ro/file.txt" 2>/dev/null)"
+fi
+
+run_bee "$WORK/pm.toml" -- mkdir "$PM/ro/sub" >/dev/null 2>&1
+if [ ! -d "$PM/ro/sub" ] && grep -q '"op":"path_mkdir"' "$WORK/err"; then
+  emit path-mkdir-denied PASS "mkdir inside read-only dir blocked"
+else
+  emit path-mkdir-denied FAIL "dir_exists=$([ -d "$PM/ro/sub" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- ln -s "$PM/rw/x" "$PM/ro/sym" >/dev/null 2>&1
+if [ ! -L "$PM/ro/sym" ] && grep -q '"op":"path_symlink"' "$WORK/err"; then
+  emit path-symlink-denied PASS "symlink inside read-only dir blocked"
+else
+  emit path-symlink-denied FAIL "sym_exists=$([ -L "$PM/ro/sym" ] && echo yes || echo no)"
+fi
+rm -rf "$PM"
 
 # ------------------------------------------------------- US2 AS-2: read/write mode enforcement
 # A policy granting `write` to a scratch dir and `read` to a source dir: writing the source is

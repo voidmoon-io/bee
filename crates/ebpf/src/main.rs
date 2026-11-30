@@ -4,40 +4,28 @@
 //! bee eBPF LSM programs.
 //!
 //! Programs are attached globally (`BPF_LSM_MAC`) and scope enforcement per cgroup by filtering on
-//! `bpf_get_current_cgroup_id()`. Return `0` to allow, a negative errno to deny.
+//! `bpf_get_current_cgroup_id()` (with ancestor walk via [`resolve_scope`]). Return `0` to allow,
+//! a negative errno to deny.
 //!
-//! Two hooks:
-//! * `socket_connect` — deny outbound connections for a bee-managed cgroup (no struct reads).
-//! * `file_open` — resolve the path with `bpf_d_path` and apply the per-scope rule list: deny
-//!   subtrees/patterns, and enforce read-only (`read`-marked paths block write-opens) plus
-//!   deny-by-default writes for scopes that declare a writable surface. The requested access is the
-//!   `FMODE_WRITE` bit of `file->f_mode`, read by a direct load at a constant offset.
+//! Mediated hooks:
+//! * `socket_connect` / `socket_sendmsg` — deny outbound connections and unconnected datagrams
+//!   (f003) outside the per-scope `NET_ALLOW` allowlist.
+//! * `file_open` — resolve the path with `bpf_d_path` and apply the per-scope rule list (subtree,
+//!   postfix `*.ext`, segment `**/name`, bounded-star single-segment `*` globs) plus
+//!   deny-by-default writes.
+//! * `bprm_check_security` — enforce executable allowlists (inode-pinned identity first, then
+//!   path).
+//! * Path-mutation hooks (`path_unlink`, `path_rmdir`, `path_mkdir`, `path_mknod`, `path_symlink`,
+//!   `path_truncate`, `file_truncate`, `path_chmod`, `path_chown`, `path_rename`, `path_link`) —
+//!   all mediated as writes (`is_write = true`) against the full resolved target path(s).
 //!
 //! **A hook that cannot evaluate an operation refuses it** ([`deny_unevaluated`]). Null arguments,
-//! an unavailable scratch buffer, a `bpf_d_path` failure, and an address family the hook does not
-//! decode all return the denial errno rather than `0`, and all emit an audit record. The trigger is
-//! reachable by an attacker — a directory chain longer than the 4KB path buffer, a pathless memfd
-//! image, an AF_UNIX destination the `host:port` policy language cannot describe — so allowing on
-//! failure handed out exactly the operation the scope exists to mediate. This only applies once the
-//! scope has been shown to enforce that dimension; an unenforced scope still returns `0` early.
+//! an unavailable scratch buffer, an unresolvable path, a depth/length overflow, and an address
+//! family the hook does not decode all return the denial errno rather than `0`, and emit an audit
+//! record.
 //!
-//! `bpf_d_path` needs a `*mut path`; we get it as `&file->f_path`. The `file`/`path`/`linux_binprm`
-//! structs in `aya-ebpf-bindings` are opaque, so we read fields at compile-time-constant offsets (the
-//! BPF verifier requires *constant* offsets into a BTF pointer, so these cannot be made
-//! runtime-configurable — full kernel portability requires CO-RE relocation of these offsets).
-//!
-//! The offsets live in [`bee_common::offsets`] (shared source of truth) and target kernel 6.8 x86_64.
-//! Because a wrong offset reads the wrong field and fails **open**, user space validates them against
-//! the running kernel's BTF at startup and refuses to enforce on a mismatch (`bee-userspace::kbtf`).
-//! To retarget another kernel, update `bee_common::offsets` from its BTF: `pahole -C file | grep -E
-//! 'f_mode|f_path'` and `pahole -C linux_binprm | grep file`.
-//!
-//! NOTE on CO-RE: true auto-relocating CO-RE is not currently achievable here. `aya-tool`/bindgen
-//! generate plain `#[repr(C)]` bindings with **no `preserve_access_index`**, so aya-ebpf field access
-//! compiles to fixed offsets and emits no BPF_CORE_FIELD relocations — functionally identical to
-//! these constants. (aya's *loader* can apply CO-RE relocations, but the probe side doesn't emit
-//! them.) Porting across kernels therefore means updating these two constants until the Rust eBPF
-//! toolchain gains `preserve_access_index` field-relocation support.
+//! All hardcoded kernel struct offsets live in [`bee_common::offsets`] and are validated against
+//! `/sys/kernel/btf/vmlinux` at startup (`bee-userspace::kbtf`).
 
 use core::ffi::c_void;
 
@@ -45,14 +33,17 @@ use aya_ebpf::{
     bindings::path,
     helpers::{
         bpf_d_path, bpf_get_current_ancestor_cgroup_id, bpf_get_current_cgroup_id,
-        bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, generated,
     },
     macros::{lsm, map},
     maps::{HashMap, PerCpuArray, RingBuf},
     programs::LsmContext,
 };
 use bee_common::{
-    layout::{DenyList, DenyRule, NetKey, ScopeMeta, FS_KIND_POSTFIX, FS_KIND_SUBTREE},
+    layout::{
+        DenyList, DenyRule, NetKey, ScopeMeta, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
+        FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+    },
     AccessMode, AuditRecord, Decision, Op, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, PATH_MAX,
     TARGET_MAX,
 };
@@ -60,9 +51,15 @@ use bee_common::{
 const EPERM: i32 = 1;
 const EACCES: i32 = 13;
 
-/// Kernel struct field offsets (target 6.8 x86_64), shared with user space so its startup guard can
-/// validate them against the running kernel's BTF (see `bee_common::offsets` and module docs).
-use bee_common::offsets::{BINPRM_FILE as BINPRM_FILE_OFF, FILE_F_INODE as FILE_F_INODE_OFF, FILE_F_MODE as FILE_F_MODE_OFF, FILE_F_PATH as FILE_F_PATH_OFF, INODE_I_INO as INODE_I_INO_OFF, INODE_I_SB as INODE_I_SB_OFF, SUPER_BLOCK_S_DEV as SUPER_BLOCK_S_DEV_OFF};
+/// Kernel struct field offsets (target 6.8 x86_64), validated against BTF at startup.
+use bee_common::offsets::{
+    BINPRM_FILE as BINPRM_FILE_OFF, DENTRY_D_NAME as DENTRY_D_NAME_OFF,
+    DENTRY_D_PARENT as DENTRY_D_PARENT_OFF, FILE_F_INODE as FILE_F_INODE_OFF,
+    FILE_F_MODE as FILE_F_MODE_OFF, FILE_F_PATH as FILE_F_PATH_OFF, INODE_I_INO as INODE_I_INO_OFF,
+    INODE_I_SB as INODE_I_SB_OFF, MSGHDR_MSG_NAME as MSGHDR_MSG_NAME_OFF,
+    MSGHDR_MSG_NAMELEN as MSGHDR_MSG_NAMELEN_OFF, PATH_DENTRY as PATH_DENTRY_OFF,
+    QSTR_NAME as QSTR_NAME_OFF, SUPER_BLOCK_S_DEV as SUPER_BLOCK_S_DEV_OFF,
+};
 
 /// `FMODE_WRITE` (UAPI-stable): the open requests write access. Set for `O_WRONLY`/`O_RDWR`.
 const FMODE_WRITE: u32 = 0x2;
@@ -73,49 +70,72 @@ use bee_common::{FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED};
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 
+/// Max dentry depth walked via `dentry->d_parent`. Exceeding this fails closed.
+const MAX_DENTRY_DEPTH: usize = 48;
+/// Scratch buffer size for reading a single path component (`NAME_MAX` = 255 + NUL).
+const NAME_BUF_SIZE: usize = 512;
+const NAME_MAX_LEN: usize = 255;
+/// Reserve 256 bytes at the tail of `WALKBUF` / `PATHBUF` so variable-offset
+/// `bpf_probe_read_kernel` writes of up to `NAME_MAX_LEN` bytes are provably in bounds.
+const WALK_END: usize = PATH_MAX - 256;
+/// Max bytes scanned by `match_segment` and `compute_mount_prefix_len`. Beyond this bound,
+/// `match_segment` fails closed (`deny` matches, grant does not) and `compute_mount_prefix_len`
+/// fails closed (`-1`).
+const SEGMENT_SCAN_MAX: usize = 192;
+/// Max steps for the two-pointer wildcard matcher on a basename (`<= 255` bytes). Beyond this
+/// bound on long basenames or pathological backtracking, `match_bounded_star` fails closed
+/// (`deny` matches, grant does not).
+const STAR_MAX_STEPS: usize = 128;
+
 /// Cgroups bee manages, keyed by cgroup id → mode/flags. Absence ⇒ not ours ⇒ do not enforce.
 #[map]
 static SCOPES: HashMap<u64, ScopeMeta> = HashMap::with_max_entries(1024, 0);
 
-/// How many cgroup ancestor levels [`resolve_scope`] walks. A bee scope lives at
-/// `/sys/fs/cgroup/bee/<id>` — three or four levels from the root — so the scope is always well
-/// within this bound; the levels *below* it (the sub-cgroups a migrating process would create) do
-/// not need to be reached, only the scope itself. Kept small so the walk fits the verifier budget.
 const MAX_CGROUP_DEPTH: i32 = 16;
 
-/// Resolve the bee scope governing the current task, returning its **scope** cgroup id (the map key
-/// for every per-scope rule list) and metadata.
-///
-/// The exact current cgroup id is tried first — the common case, a tool child sitting directly in
-/// its scope. If that is not a bee scope, walk the cgroup ancestors: a process that was privileged
-/// enough to `mkdir` a child cgroup and migrate into it has a *different* current cgroup id, which
-/// an exact-match lookup misses — and a miss means "not ours, allow", i.e. the process walks out of
-/// enforcement. Checking ancestors closes that: the scope is still an ancestor of wherever it moved.
-///
-/// Every caller must key `FS_DENY` / `EXEC_ALLOW` / `NET_ALLOW` and audit records off the returned
-/// scope id, not `bpf_get_current_cgroup_id()`, or a migrated task's rules would not be found.
-fn resolve_scope() -> Option<(u64, ScopeMeta)> {
+/// Resolve the bee scope governing the current task. Returns the governing scope cgroup id, or `0`
+/// if the current task is not inside any bee scope.
+#[inline(never)]
+fn resolve_scope() -> u64 {
     let cur = unsafe { bpf_get_current_cgroup_id() };
-    if let Some(meta) = unsafe { SCOPES.get(&cur) } {
-        return Some((cur, *meta));
+    if unsafe { SCOPES.get(&cur) }.is_some() {
+        return cur;
     }
-    // `bpf_get_current_ancestor_cgroup_id(level)` counts levels from the root (level 0). We do not
-    // know the current task's depth, so probe each level up to the bound; levels past the task's own
-    // depth return 0 and are skipped. The scope, being an ancestor, appears at its (shallow) level.
     let mut level: i32 = 0;
     while level < MAX_CGROUP_DEPTH {
         let id = unsafe { bpf_get_current_ancestor_cgroup_id(level) };
-        if id != 0 && id != cur {
-            if let Some(meta) = unsafe { SCOPES.get(&id) } {
-                return Some((id, *meta));
-            }
+        if id != 0 && id != cur && unsafe { SCOPES.get(&id) }.is_some() {
+            return id;
         }
         level += 1;
     }
-    None
+    0
 }
 
-/// Per-cgroup file deny prefixes.
+/// Does this scope enforce filesystem rules (either an `FS_DENY` entry or
+/// `FLAG_FS_WRITE_DEFAULT_DENY`)? Kept `#[inline(never)]` so callers do not split verifier state
+/// on `ScopeMeta.flags` before invoking `check_pathbuf`.
+#[inline(never)]
+fn scope_enforces_fs(cgid: u64) -> bool {
+    if unsafe { FS_DENY.get(&cgid) }.is_some() {
+        return true;
+    }
+    if let Some(meta) = unsafe { SCOPES.get(&cgid) } {
+        return meta.flags & FLAG_FS_WRITE_DEFAULT_DENY != 0;
+    }
+    false
+}
+
+/// Does this scope enforce network egress (`FLAG_NET_ENFORCED`)?
+#[inline(never)]
+fn scope_enforces_net(cgid: u64) -> bool {
+    if let Some(meta) = unsafe { SCOPES.get(&cgid) } {
+        return meta.flags & FLAG_NET_ENFORCED != 0;
+    }
+    false
+}
+
+/// Per-cgroup file rules (denies + read/write grants, sorted most-specific-first).
 #[map]
 static FS_DENY: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
 
@@ -123,33 +143,39 @@ static FS_DENY: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
 #[map]
 static NET_ALLOW: HashMap<NetKey, u8> = HashMap::with_max_entries(4096, 0);
 
-/// Per-cgroup executable allowlist (path prefixes). Presence of an entry ⇒ exec is enforced.
+/// Per-cgroup executable allowlist (inode pins + path prefixes). Presence ⇒ exec is enforced.
 #[map]
 static EXEC_ALLOW: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
 
-/// Scratch buffer for `bpf_d_path` output (PATH_MAX won't fit on the 512-byte stack).
+/// Primary per-CPU path scratch buffer (`bpf_d_path` output / assembled full path).
 #[map]
 static PATHBUF: PerCpuArray<[u8; PATH_MAX]> = PerCpuArray::with_max_entries(1, 0);
+
+/// Secondary per-CPU path scratch buffer for bounded `dentry->d_parent` walks and suffix checks.
+#[map]
+static WALKBUF: PerCpuArray<[u8; PATH_MAX]> = PerCpuArray::with_max_entries(1, 0);
+
+/// Per-CPU scratch buffer for reading a single dentry component name (`qstr.name`).
+#[map]
+static NAMEBUF: PerCpuArray<[u8; NAME_BUF_SIZE]> = PerCpuArray::with_max_entries(1, 0);
+
+/// Per-CPU matcher state (`[u16; 6]`) so loop-carried matcher variables live in map memory and
+/// converge cleanly across branches in the BPF verifier without bit-packing overhead.
+#[map]
+static MATCH_STATE: PerCpuArray<[u16; 6]> = PerCpuArray::with_max_entries(1, 0);
 
 /// Audit records streamed to user space.
 #[map]
 static AUDIT_RB: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// Refuse an operation the hook enforces but could not evaluate — a null argument, an unreadable
-/// struct field, an unresolvable path, an address family with no allowlist to check against.
-///
-/// Constitution I is unconditional: "cannot tell" is "no". Every one of these branches used to
-/// `return 0`, which meant an attacker who could *provoke* the failure — a directory chain longer
-/// than `bpf_d_path`'s buffer, a socket family the hook does not decode — got an unenforced
-/// operation out of an enforcing scope. Reaching one of these is either an attack or a bug in bee,
-/// and both deserve the audit record this emits.
-///
-/// Only ever called after the scope has been shown to enforce the dimension in question (a network
-/// flag, a deny list, an exec allowlist), so an unenforced scope is unaffected. `errno` is negative,
-/// as returned; observe mode records without blocking, exactly as a policy denial does.
-fn deny_unevaluated(cgid: u64, meta: ScopeMeta, op: Op, errno: i32) -> i32 {
-    let observe = meta.mode == ScopeMode::Observe as u8;
-    emit_audit(cgid, op, observe, errno, None);
+/// Refuse an operation the hook enforces but could not evaluate.
+#[inline(never)]
+fn deny_unevaluated(cgid: u64, op: u8, errno: i32) -> i32 {
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    emit_audit(cgid, op, observe, errno, false);
     if observe {
         0
     } else {
@@ -157,55 +183,73 @@ fn deny_unevaluated(cgid: u64, meta: ScopeMeta, op: Op, errno: i32) -> i32 {
     }
 }
 
-#[lsm(hook = "socket_connect")]
-pub fn socket_connect(ctx: LsmContext) -> i32 {
-    let (cgid, meta) = match resolve_scope() {
-        Some(s) => s,
-        None => return 0,
+// ---------------------------------------------------------------------------
+// Network hooks: socket_connect & socket_sendmsg (f003)
+// ---------------------------------------------------------------------------
+
+/// Validate a destination `sockaddr` against `NET_ALLOW` for `socket_connect` and `socket_sendmsg`.
+#[inline(never)]
+fn mediate_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
+    if addr.is_null() || addr_len < 2 {
+        return deny_unevaluated(cgid, op, -EPERM);
+    }
+    let family = match unsafe { bpf_probe_read_kernel(addr as *const u16) } {
+        Ok(f) => f,
+        Err(_) => return deny_unevaluated(cgid, op, -EPERM),
     };
-    if meta.flags & FLAG_NET_ENFORCED == 0 {
-        return 0; // network not enforced for this scope
-    }
 
-    // arg1 of socket_connect is `struct sockaddr *address` (UAPI-stable layout).
-    let addr: *const u8 = ctx.arg(1);
-    if addr.is_null() {
-        return deny_unevaluated(cgid, meta, Op::Connect, -EPERM);
-    }
-    let family = unsafe { bpf_probe_read_kernel(addr as *const u16).unwrap_or(0) };
-
-    let mut key = NetKey { cgroup_id: cgid, family, port: 0, _pad: [0; 4], addr: [0; 16] };
+    let mut key = NetKey {
+        cgroup_id: cgid,
+        family,
+        port: 0,
+        _pad: [0; 4],
+        addr: [0; 16],
+    };
     match family {
         AF_INET => {
-            // sockaddr_in: sin_port @2 (be16), sin_addr @4 (4 bytes).
-            let port_be = unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16).unwrap_or(0) };
-            let a = unsafe { bpf_probe_read_kernel((addr as usize + 4) as *const [u8; 4]).unwrap_or([0; 4]) };
+            if addr_len < 8 {
+                return deny_unevaluated(cgid, op, -EPERM);
+            }
+            let port_be = match unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) }
+            {
+                Ok(p) => p,
+                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            };
+            let a = match unsafe { bpf_probe_read_kernel((addr as usize + 4) as *const [u8; 4]) } {
+                Ok(a) => a,
+                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            };
             key.port = u16::from_be(port_be);
             key.addr[..4].copy_from_slice(&a);
         }
         AF_INET6 => {
-            // sockaddr_in6: sin6_port @2 (be16), sin6_addr @8 (16 bytes).
-            let port_be = unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16).unwrap_or(0) };
-            let a = unsafe { bpf_probe_read_kernel((addr as usize + 8) as *const [u8; 16]).unwrap_or([0; 16]) };
+            if addr_len < 24 {
+                return deny_unevaluated(cgid, op, -EPERM);
+            }
+            let port_be = match unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) }
+            {
+                Ok(p) => p,
+                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            };
+            let a = match unsafe { bpf_probe_read_kernel((addr as usize + 8) as *const [u8; 16]) } {
+                Ok(a) => a,
+                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            };
             key.port = u16::from_be(port_be);
             key.addr = a;
         }
-        // A non-IP family (unix, netlink, …). The policy language describes destinations as
-        // `host:port`, so there is no rule that could ever allow one — and "no rule matches" in an
-        // enforcing scope means deny, not allow. An AF_UNIX connect to a local agent socket is
-        // egress just as surely as a TCP one; letting it through because the allowlist cannot spell
-        // it is the enforcement gap, not the policy's silence.
-        _ => return deny_unevaluated(cgid, meta, Op::Connect, -EPERM),
+        _ => return deny_unevaluated(cgid, op, -EPERM),
     }
 
     if unsafe { NET_ALLOW.get(&key) }.is_some() {
-        return 0; // destination is on the allowlist
+        return 0;
     }
 
-    let observe = meta.mode == ScopeMode::Observe as u8;
-    // Name the destination (019 P5, FR-009): a denial that does not say where it was going can be
-    // neither acted on by the operator nor turned into a grant by reactive escalation.
-    emit_audit_connect(cgid, observe, -EPERM, &key);
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    emit_audit_net(cgid, op, observe, -EPERM, &key);
     if observe {
         0
     } else {
@@ -213,112 +257,123 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
     }
 }
 
+#[lsm(hook = "socket_connect")]
+pub fn socket_connect(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_net(cgid) {
+        return 0;
+    }
+    let addr: *const u8 = ctx.arg(1);
+    let addr_len: i32 = ctx.arg(2);
+    mediate_sockaddr(cgid, Op::Connect as u8, addr, addr_len)
+}
+
+#[lsm(hook = "socket_sendmsg")]
+pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_net(cgid) {
+        return 0;
+    }
+    // arg1 is `struct msghdr *msg`.
+    let msg: *const u8 = ctx.arg(1);
+    if msg.is_null() {
+        return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM);
+    }
+    let msg_name = match unsafe {
+        bpf_probe_read_kernel((msg as usize + MSGHDR_MSG_NAME_OFF) as *const *const u8)
+    } {
+        Ok(p) => p,
+        Err(_) => return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM),
+    };
+    let msg_namelen = match unsafe {
+        bpf_probe_read_kernel((msg as usize + MSGHDR_MSG_NAMELEN_OFF) as *const i32)
+    } {
+        Ok(n) => n,
+        Err(_) => return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM),
+    };
+    // Already-connected socket: destination was mediated by `socket_connect`.
+    if msg_name.is_null() || msg_namelen <= 0 {
+        return 0;
+    }
+    mediate_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen)
+}
+
+// ---------------------------------------------------------------------------
+// File open & exec hooks
+// ---------------------------------------------------------------------------
+
 #[lsm(hook = "file_open")]
 pub fn file_open(ctx: LsmContext) -> i32 {
-    let (cgid, meta) = match resolve_scope() {
-        Some(s) => s,
-        None => return 0,
-    };
-    let list = match unsafe { FS_DENY.get(&cgid) } {
-        Some(l) => l,
-        None => return 0, // scope has no file deny rules
-    };
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
 
-    // Resolve the path into the per-CPU buffer.
-    let buf_ptr = match PATHBUF.get_ptr_mut(0) {
-        Some(p) => p,
-        None => return deny_unevaluated(cgid, meta, Op::FileOpen, -EACCES),
-    };
-    // arg0 of file_open is `struct file *`.
     let file: *const c_void = ctx.arg(0);
     if file.is_null() {
-        return deny_unevaluated(cgid, meta, Op::FileOpen, -EACCES);
+        return deny_unevaluated(cgid, Op::FileOpen as u8, -EACCES);
     }
-    // Requested access: direct load of `file->f_mode` (a scalar field on a trusted LSM BTF pointer,
-    // so the verifier maps offset 20 to the u32 field — same mechanism as `bprm->file` below).
     let f_mode = unsafe { *((file as usize + FILE_F_MODE_OFF) as *const u32) };
-    let is_write = f_mode & FMODE_WRITE != 0;
+    let is_write_raw = f_mode & FMODE_WRITE;
 
+    let buf_ptr = match PATHBUF.get_ptr_mut(0) {
+        Some(p) => p,
+        None => return deny_unevaluated(cgid, Op::FileOpen as u8, -EACCES),
+    };
     let path_ptr = (file as usize + FILE_F_PATH_OFF) as *mut path;
-    // SAFETY: bpf_d_path writes up to PATH_MAX bytes into buf_ptr and returns the length (incl. NUL).
     let ret = unsafe { bpf_d_path(path_ptr, buf_ptr as *mut i8, PATH_MAX as u32) };
     if ret <= 0 {
-        // Unresolvable (most often a resolved path longer than the 4KB buffer). A rule list cannot
-        // be applied to a path we do not have, and a scope with deny rules does not get to skip them
-        // because an attacker nested the target deeply enough.
-        return deny_unevaluated(cgid, meta, Op::FileOpen, -EACCES);
+        return deny_unevaluated(cgid, Op::FileOpen as u8, -EACCES);
     }
     let plen = resolved_len(ret);
-
-    // SAFETY: buf_ptr points at a valid [u8; PATH_MAX] map value.
-    let buf = unsafe { &*buf_ptr };
-    let write_default_deny = meta.flags & FLAG_FS_WRITE_DEFAULT_DENY != 0;
-    if !fs_should_block(buf, plen, list, is_write, write_default_deny) {
-        return 0; // access permitted by the rule list
-    }
-
-    let observe = meta.mode == ScopeMode::Observe as u8;
-    emit_audit(cgid, Op::FileOpen, observe, -EACCES, Some(buf));
-    if observe {
-        0
-    } else {
-        -EACCES
-    }
+    check_pathbuf(cgid, Op::FileOpen as u8, is_write_raw, plen)
 }
 
 #[lsm(hook = "bprm_check_security")]
 pub fn bprm_check_security(ctx: LsmContext) -> i32 {
-    let (cgid, meta) = match resolve_scope() {
-        Some(s) => s,
-        None => return 0,
-    };
-    // No exec allowlist for this scope ⇒ exec is not enforced.
+    let cgid = resolve_scope();
+    if cgid == 0 {
+        return 0;
+    }
     let allow = match unsafe { EXEC_ALLOW.get(&cgid) } {
         Some(a) => a,
         None => return 0,
     };
 
-    // arg0 of bprm_check_security is `struct linux_binprm *`; read bprm->file (a `struct file*`).
     let bprm: *const u8 = ctx.arg(0);
     if bprm.is_null() {
-        return deny_unevaluated(cgid, meta, Op::Exec, -EACCES);
+        return deny_unevaluated(cgid, Op::Exec as u8, -EACCES);
     }
-    // Direct load of bprm->file. Because `bprm` is a trusted LSM BTF pointer, the verifier maps
-    // offset 64 to the `file*` field and keeps the loaded value a trusted pointer (which
-    // `bpf_d_path` requires) — unlike `bpf_probe_read`, which would yield an untyped scalar.
     let file_val = unsafe { *((bprm as usize + BINPRM_FILE_OFF) as *const usize) };
     if file_val == 0 {
-        return deny_unevaluated(cgid, meta, Op::Exec, -EACCES);
+        return deny_unevaluated(cgid, Op::Exec as u8, -EACCES);
     }
 
-    // Identity first, path second (017). A pinned rule names a *file*, and this hook holds the very
-    // file the kernel is about to load — so the decision needs no name at all, and cannot be raced
-    // by re-pointing one. It is also the cheaper question: three loads against a path resolution.
     let (ino, dev) = file_identity(file_val);
     if allow_pins(allow, ino, dev) {
-        return 0; // this exact image was granted
+        return 0;
     }
 
     let buf_ptr = match PATHBUF.get_ptr_mut(0) {
         Some(p) => p,
-        None => return deny_unevaluated(cgid, meta, Op::Exec, -EACCES),
+        None => return deny_unevaluated(cgid, Op::Exec as u8, -EACCES),
     };
     let path_ptr = (file_val + FILE_F_PATH_OFF) as *mut path;
     let ret = unsafe { bpf_d_path(path_ptr, buf_ptr as *mut i8, PATH_MAX as u32) };
     if ret <= 0 {
-        // An allowlist names paths; an image whose path will not resolve cannot be on it. This is
-        // the sharpest of the four — a >4KB directory chain, or a memfd image with no path at all,
-        // was the way to exec anything at all out of an exec-enforced scope.
-        return deny_unevaluated(cgid, meta, Op::Exec, -EACCES);
+        return deny_unevaluated(cgid, Op::Exec as u8, -EACCES);
     }
     let plen = resolved_len(ret);
     let buf = unsafe { &*buf_ptr };
     if matches_any(buf, plen, allow) {
-        return 0; // executable is allowlisted
+        return 0;
     }
 
-    let observe = meta.mode == ScopeMode::Observe as u8;
-    emit_audit(cgid, Op::Exec, observe, -EACCES, Some(buf));
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    emit_audit(cgid, Op::Exec as u8, observe, -EACCES, true);
     if observe {
         0
     } else {
@@ -326,40 +381,616 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
     }
 }
 
-/// Convert `bpf_d_path`'s return (bytes written, including the trailing NUL) to the path length,
-/// clamped into `[0, PATH_MAX-1]` so downstream indexing stays in bounds.
-fn resolved_len(ret: i64) -> usize {
-    let n = if ret > 0 { ret as usize } else { 0 };
-    let n = n.saturating_sub(1); // drop the trailing NUL
-    if n < PATH_MAX {
-        n
+// ---------------------------------------------------------------------------
+// Path-mutation hooks (all checked with is_write = true)
+// ---------------------------------------------------------------------------
+
+#[lsm(hook = "path_unlink")]
+pub fn path_unlink(ctx: LsmContext) -> i32 {
+    let dir: *mut path = ctx.arg(0);
+    let dentry: *const u8 = ctx.arg(1);
+    mediate_dir_dentry_hook(Op::PathUnlink as u8, dir, dentry)
+}
+
+#[lsm(hook = "path_rmdir")]
+pub fn path_rmdir(ctx: LsmContext) -> i32 {
+    let dir: *mut path = ctx.arg(0);
+    let dentry: *const u8 = ctx.arg(1);
+    mediate_dir_dentry_hook(Op::PathRmdir as u8, dir, dentry)
+}
+
+#[lsm(hook = "path_mkdir")]
+pub fn path_mkdir(ctx: LsmContext) -> i32 {
+    let dir: *mut path = ctx.arg(0);
+    let dentry: *const u8 = ctx.arg(1);
+    mediate_dir_dentry_hook(Op::PathMkdir as u8, dir, dentry)
+}
+
+#[lsm(hook = "path_mknod")]
+pub fn path_mknod(ctx: LsmContext) -> i32 {
+    // Use bounded dentry->d_parent walk so this works even on kernels where path_mknod is outside
+    // sleepable_lsm_hooks / btf_allowlist_d_path.
+    let dir: *const u8 = ctx.arg(0);
+    let dentry: *const u8 = ctx.arg(1);
+    mediate_dir_dentry_walk_hook(Op::PathMknod as u8, dir, dentry)
+}
+
+#[lsm(hook = "path_symlink")]
+pub fn path_symlink(ctx: LsmContext) -> i32 {
+    let dir: *mut path = ctx.arg(0);
+    let dentry: *const u8 = ctx.arg(1);
+    mediate_dir_dentry_hook(Op::PathSymlink as u8, dir, dentry)
+}
+
+#[lsm(hook = "path_truncate")]
+pub fn path_truncate(ctx: LsmContext) -> i32 {
+    let p: *mut path = ctx.arg(0);
+    mediate_path_hook(Op::PathTruncate as u8, p)
+}
+
+#[lsm(hook = "file_truncate")]
+pub fn file_truncate(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+
+    // arg0 is `struct file *`. `security_file_truncate` is not in Linux 6.8's d_path allowlist,
+    // so resolve `file->f_path.dentry` via a bounded `dentry->d_parent` walk.
+    let file: *const u8 = ctx.arg(0);
+    if file.is_null() {
+        return deny_unevaluated(cgid, Op::FileTruncate as u8, -EACCES);
+    }
+    let dentry = match unsafe {
+        bpf_probe_read_kernel(
+            (file as usize + FILE_F_PATH_OFF + PATH_DENTRY_OFF) as *const *const u8,
+        )
+    } {
+        Ok(d) => d,
+        Err(_) => return deny_unevaluated(cgid, Op::FileTruncate as u8, -EACCES),
+    };
+    let plen = walk_dentry_into_pathbuf(dentry);
+    if plen <= 0 {
+        return deny_unevaluated(cgid, Op::FileTruncate as u8, -EACCES);
+    }
+    check_pathbuf(cgid, Op::FileTruncate as u8, 1, plen as usize)
+}
+
+#[lsm(hook = "path_chmod")]
+pub fn path_chmod(ctx: LsmContext) -> i32 {
+    let p: *mut path = ctx.arg(0);
+    mediate_path_hook(Op::PathChmod as u8, p)
+}
+
+#[lsm(hook = "path_chown")]
+pub fn path_chown(ctx: LsmContext) -> i32 {
+    let p: *mut path = ctx.arg(0);
+    mediate_path_hook(Op::PathChown as u8, p)
+}
+
+#[lsm(hook = "path_rename")]
+pub fn path_rename(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+
+    // Mediate BOTH old_dir + old_dentry AND new_dir + new_dentry as writes.
+    let old_dir: *mut path = ctx.arg(0);
+    let old_dentry: *const u8 = ctx.arg(1);
+    let r1 = mediate_dir_dentry_in_scope(cgid, Op::PathRename as u8, old_dir, old_dentry);
+    if r1 != 0 {
+        return r1;
+    }
+
+    let new_dir: *mut path = ctx.arg(2);
+    let new_dentry: *const u8 = ctx.arg(3);
+    mediate_dir_dentry_in_scope(cgid, Op::PathRename as u8, new_dir, new_dentry)
+}
+
+#[lsm(hook = "path_link")]
+pub fn path_link(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+
+    let old_dentry: *const u8 = ctx.arg(0);
+    let new_dir: *mut path = ctx.arg(1);
+    let new_dentry: *const u8 = ctx.arg(2);
+
+    // 1. Mediate destination `new_dir + new_dentry` as write.
+    let r1 = mediate_dir_dentry_in_scope(cgid, Op::PathLink as u8, new_dir, new_dentry);
+    if r1 != 0 {
+        return r1;
+    }
+
+    // 2. Mediate source `old_dentry` as write (hard-linking a denied or read-only file into a
+    // writable directory would grant a writable alias to the same inode). Reconcile any submount
+    // prefix from `new_dir` (hard links cannot cross mounts).
+    let plen = resolve_link_source_path(old_dentry, new_dir);
+    if plen <= 0 {
+        return deny_unevaluated(cgid, Op::PathLink as u8, -EACCES);
+    }
+    check_pathbuf(cgid, Op::PathLink as u8, 1, plen as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Path mediation helpers (all `#[inline(never)]` subprograms obey BPF ABI:
+// <= 5 scalar/ptr args, <= 64-bit return value)
+// ---------------------------------------------------------------------------
+
+/// Evaluate `PATHBUF[0..plen]` against `FS_DENY[cgid]` + `write_default_deny` and emit audit on
+/// denial/observation. `is_write_raw != 0` indicates a write operation; kept as a raw `u32` until
+/// after `fs_match_mode` returns so the verifier does not multiply rule-matching states by 4x.
+#[inline(never)]
+fn check_pathbuf(cgid: u64, op: u8, is_write_raw: u32, plen: usize) -> i32 {
+    let meta = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => *m,
+        None => return 0,
+    };
+    let buf_ptr = match PATHBUF.get_ptr(0) {
+        Some(p) => p,
+        None => return deny_unevaluated(cgid, op, -EACCES),
+    };
+    let buf = unsafe { &*buf_ptr };
+    let matched_mode = match unsafe { FS_DENY.get(&cgid) } {
+        Some(list) => fs_match_mode(buf, plen, list),
+        None => -1,
+    };
+    let is_write = is_write_raw != 0;
+    let blocked = if matched_mode >= 0 {
+        let mode = AccessMode(matched_mode as u8);
+        if mode.is_deny() {
+            true
+        } else {
+            let requested = if is_write {
+                AccessMode::WRITE
+            } else {
+                AccessMode::READ
+            };
+            !mode.contains(requested)
+        }
     } else {
-        PATH_MAX - 1
+        is_write && (meta.flags & FLAG_FS_WRITE_DEFAULT_DENY != 0)
+    };
+    if !blocked {
+        return 0;
+    }
+    let observe = meta.mode == ScopeMode::Observe as u8;
+    emit_audit(cgid, op, observe, -EACCES, true);
+    if observe {
+        0
+    } else {
+        -EACCES
     }
 }
 
-/// Does `buf` (a resolved path of length `plen`) match `rule`, dispatched on its kind? `plen` comes
-/// from `bpf_d_path`'s return value — scanning the 4KB buffer for a NUL blows the verifier's
-/// instruction budget, so we never do that. Segment / bounded-star kinds never reach a scope's list
-/// (user space fails closed on them), so an unknown kind is treated as no-match.
+#[inline(always)]
+fn mediate_path_hook(op: u8, p: *mut path) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+    if p.is_null() {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let buf_ptr = match PATHBUF.get_ptr_mut(0) {
+        Some(ptr) => ptr,
+        None => return deny_unevaluated(cgid, op, -EACCES),
+    };
+    let ret = unsafe { bpf_d_path(p, buf_ptr as *mut i8, PATH_MAX as u32) };
+    if ret <= 0 {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let plen = resolved_len(ret);
+    check_pathbuf(cgid, op, 1, plen)
+}
+
+#[inline(always)]
+fn mediate_dir_dentry_hook(op: u8, dir: *mut path, dentry: *const u8) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+    mediate_dir_dentry_in_scope(cgid, op, dir, dentry)
+}
+
+/// Resolve `dir` via `bpf_d_path`, append `'/'` + `dentry->d_name.name`, and mediate as write.
+/// Kept `#[inline(always)]` so `dir` retains its trusted BTF pointer type for `bpf_d_path`.
+#[inline(always)]
+fn mediate_dir_dentry_in_scope(cgid: u64, op: u8, dir: *mut path, dentry: *const u8) -> i32 {
+    if dir.is_null() || dentry.is_null() {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let buf_ptr = match PATHBUF.get_ptr_mut(0) {
+        Some(p) => p,
+        None => return deny_unevaluated(cgid, op, -EACCES),
+    };
+    let ret = unsafe { bpf_d_path(dir, buf_ptr as *mut i8, PATH_MAX as u32) };
+    if ret <= 0 {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let dir_len = resolved_len(ret);
+    let full_len = append_dentry_name_to_pathbuf(dir_len, dentry);
+    if full_len <= 0 {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    check_pathbuf(cgid, op, 1, full_len as usize)
+}
+
+/// Non-`bpf_d_path` variant for hooks outside `btf_allowlist_d_path` (`path_mknod`): walk
+/// `dir->dentry` via `dentry->d_parent`, then append `dentry->d_name.name`.
+#[inline(never)]
+fn mediate_dir_dentry_walk_hook(op: u8, dir: *const u8, dentry: *const u8) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 || !scope_enforces_fs(cgid) {
+        return 0;
+    }
+    if dir.is_null() || dentry.is_null() {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let dir_dentry = match unsafe {
+        bpf_probe_read_kernel((dir as usize + PATH_DENTRY_OFF) as *const *const u8)
+    } {
+        Ok(d) => d,
+        Err(_) => return deny_unevaluated(cgid, op, -EACCES),
+    };
+    let dir_len = walk_dentry_into_pathbuf(dir_dentry);
+    if dir_len <= 0 {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    let full_len = append_dentry_name_to_pathbuf(dir_len as usize, dentry);
+    if full_len <= 0 {
+        return deny_unevaluated(cgid, op, -EACCES);
+    }
+    check_pathbuf(cgid, op, 1, full_len as usize)
+}
+
+/// Append `'/'` (unless `PATHBUF[0..dir_len]` is `"/"`) and `dentry->d_name.name` to `PATHBUF`,
+/// NUL-terminating the result. Returns new length `> 0`, or `-1` on error/overflow (fail-closed).
+#[inline(never)]
+fn append_dentry_name_to_pathbuf(dir_len: usize, dentry: *const u8) -> i64 {
+    if dir_len == 0 || dir_len > WALK_END - 2 || dentry.is_null() {
+        return -1;
+    }
+    let Ok(name_ptr) = (unsafe {
+        bpf_probe_read_kernel(
+            (dentry as usize + DENTRY_D_NAME_OFF + QSTR_NAME_OFF) as *const *const u8,
+        )
+    }) else {
+        return -1;
+    };
+    if name_ptr.is_null() {
+        return -1;
+    }
+    let Some(name_buf) = NAMEBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let nret = unsafe {
+        generated::bpf_probe_read_kernel_str(
+            name_buf as *mut c_void,
+            NAME_BUF_SIZE as u32,
+            name_ptr as *const c_void,
+        )
+    };
+    if nret <= 1 {
+        return -1;
+    }
+    let nlen = (nret as usize) - 1;
+    if nlen == 0 || nlen > NAME_MAX_LEN {
+        return -1;
+    }
+
+    let Some(path_buf_ptr) = PATHBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let path_buf = unsafe { &mut *path_buf_ptr };
+    let mut pos = dir_len;
+    if !(dir_len == 1 && path_buf[0] == b'/') {
+        path_buf[pos] = b'/';
+        pos += 1;
+    }
+    if pos > WALK_END - 1 {
+        return -1;
+    }
+    // Single helper copy of `nlen + 1` bytes (includes trailing NUL); `pos <= WALK_END - 1` and
+    // `nlen + 1 <= 256` guarantee `pos + nlen + 1 <= PATH_MAX`.
+    let rc = unsafe {
+        generated::bpf_probe_read_kernel(
+            (path_buf_ptr as *mut u8).add(pos) as *mut c_void,
+            (nlen + 1) as u32,
+            name_buf as *const c_void,
+        )
+    };
+    if rc < 0 {
+        return -1;
+    }
+    let total = pos + nlen;
+    path_buf[total & (PATH_MAX - 1)] = 0;
+    total as i64
+}
+
+// ---------------------------------------------------------------------------
+// Bounded `dentry->d_parent` walker + `path_link` mount-prefix reconciliation
+// ---------------------------------------------------------------------------
+
+/// Walk `dentry` up to its mount root into `WALKBUF` (right-aligned ending at `WALK_END`).
+/// Returns packed `((start_off as i64) << 16) | (len as i64)` on success, or `-1` on error.
+#[inline(never)]
+fn walk_dentry_to_walkbuf(dentry: *const u8) -> i64 {
+    if dentry.is_null() {
+        return -1;
+    }
+    let Some(walk_buf_ptr) = WALKBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let Some(name_buf) = NAMEBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+
+    let mut cur = dentry as usize;
+    let mut pos = WALK_END;
+    let mut reached_root = false;
+
+    let mut step = 0usize;
+    while step < MAX_DENTRY_DEPTH {
+        let Ok(parent) =
+            (unsafe { bpf_probe_read_kernel((cur + DENTRY_D_PARENT_OFF) as *const usize) })
+        else {
+            return -1;
+        };
+        if parent == 0 {
+            return -1;
+        }
+        if parent == cur {
+            reached_root = true;
+            break;
+        }
+        let Ok(name_ptr) = (unsafe {
+            bpf_probe_read_kernel((cur + DENTRY_D_NAME_OFF + QSTR_NAME_OFF) as *const *const u8)
+        }) else {
+            return -1;
+        };
+        if name_ptr.is_null() {
+            return -1;
+        }
+        let nret = unsafe {
+            generated::bpf_probe_read_kernel_str(
+                name_buf as *mut c_void,
+                NAME_BUF_SIZE as u32,
+                name_ptr as *const c_void,
+            )
+        };
+        if nret <= 1 {
+            return -1;
+        }
+        let nlen = (nret as usize) - 1;
+        if nlen == 0 || nlen > NAME_MAX_LEN || pos < 1 + nlen {
+            return -1;
+        }
+        let new_pos = pos - nlen;
+        if new_pos > WALK_END {
+            return -1;
+        }
+        // `new_pos <= WALK_END` (`PATH_MAX - 256`) and `nlen <= 255` ⇒ provably in bounds.
+        let rc = unsafe {
+            generated::bpf_probe_read_kernel(
+                (walk_buf_ptr as *mut u8).add(new_pos) as *mut c_void,
+                nlen as u32,
+                name_buf as *const c_void,
+            )
+        };
+        if rc < 0 {
+            return -1;
+        }
+        unsafe { (*walk_buf_ptr)[(new_pos - 1) & (PATH_MAX - 1)] = b'/' };
+        pos = new_pos - 1;
+        cur = parent;
+        step += 1;
+    }
+
+    if !reached_root {
+        return -1;
+    }
+    let walk_buf = unsafe { &mut *walk_buf_ptr };
+    if pos == WALK_END {
+        walk_buf[WALK_END - 1] = b'/';
+        walk_buf[WALK_END] = 0;
+        return (((WALK_END - 1) as i64) << 16) | 1;
+    }
+    walk_buf[WALK_END] = 0;
+    let len = WALK_END - pos;
+    ((pos as i64) << 16) | (len as i64)
+}
+
+/// Walk `dentry` into `WALKBUF` and copy the resulting path left-aligned into `PATHBUF` (with NUL).
+/// Returns length `> 0`, or `-1` on error.
+#[inline(never)]
+fn walk_dentry_into_pathbuf(dentry: *const u8) -> i64 {
+    let packed = walk_dentry_to_walkbuf(dentry);
+    if packed < 0 {
+        return -1;
+    }
+    let start = ((packed >> 16) as usize) & (PATH_MAX - 1);
+    let len = (packed & 0xffff) as usize;
+    if len == 0 || len > WALK_END {
+        return -1;
+    }
+    let Some(walk_buf_ptr) = WALKBUF.get_ptr(0) else {
+        return -1;
+    };
+    let Some(path_buf_ptr) = PATHBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let rc = unsafe {
+        generated::bpf_probe_read_kernel(
+            path_buf_ptr as *mut c_void,
+            len as u32,
+            (walk_buf_ptr as *const u8).add(start) as *const c_void,
+        )
+    };
+    if rc < 0 {
+        return -1;
+    }
+    let path_buf = unsafe { &mut *path_buf_ptr };
+    path_buf[len & (PATH_MAX - 1)] = 0;
+    len as i64
+}
+
+/// Resolve `old_dentry` for `path_link(old_dentry, new_dir, new_dentry)` into `PATHBUF`.
+/// Returns path length `> 0`, or `-1` on error.
+///
+/// Kept `#[inline(always)]` so `new_dir` retains its trusted BTF pointer type for `bpf_d_path`.
+#[inline(always)]
+fn resolve_link_source_path(old_dentry: *const u8, new_dir: *mut path) -> i64 {
+    if old_dentry.is_null() || new_dir.is_null() {
+        return -1;
+    }
+    let Some(path_buf_ptr) = PATHBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let ret = unsafe { bpf_d_path(new_dir, path_buf_ptr as *mut i8, PATH_MAX as u32) };
+    if ret <= 0 {
+        return -1;
+    }
+    let full_len = resolved_len(ret);
+    if full_len == 0 {
+        return -1;
+    }
+    let Ok(new_dir_dentry) = (unsafe {
+        bpf_probe_read_kernel((new_dir as usize + PATH_DENTRY_OFF) as *const *const u8)
+    }) else {
+        return -1;
+    };
+    let rel_packed = walk_dentry_to_walkbuf(new_dir_dentry);
+    if rel_packed < 0 {
+        return -1;
+    }
+    let rel_start = ((rel_packed >> 16) as usize) & (PATH_MAX - 1);
+    let rel_len = (rel_packed & 0xffff) as usize;
+
+    let mount_prefix_len = compute_mount_prefix_len(full_len, rel_start, rel_len);
+    if mount_prefix_len < 0 {
+        return -1;
+    }
+    let old_packed = walk_dentry_to_walkbuf(old_dentry);
+    if old_packed < 0 {
+        return -1;
+    }
+    let old_start = ((old_packed >> 16) as usize) & (PATH_MAX - 1);
+    let old_len = (old_packed & 0xffff) as usize;
+
+    assemble_mounted_path(mount_prefix_len as usize, old_start, old_len)
+}
+
+#[inline(never)]
+fn compute_mount_prefix_len(full_len: usize, rel_start: usize, rel_len: usize) -> i64 {
+    if full_len == 0 || rel_len == 0 || full_len < rel_len || rel_len > SEGMENT_SCAN_MAX {
+        return -1;
+    }
+    let Some(pbuf_ptr) = PATHBUF.get_ptr(0) else {
+        return -1;
+    };
+    let Some(wbuf_ptr) = WALKBUF.get_ptr(0) else {
+        return -1;
+    };
+    let pbuf = unsafe { &*pbuf_ptr };
+    let wbuf = unsafe { &*wbuf_ptr };
+    if rel_len == 1 && wbuf[rel_start & (PATH_MAX - 1)] == b'/' {
+        if full_len == 1 && pbuf[0] == b'/' {
+            return 0;
+        }
+        return full_len as i64;
+    }
+    let prefix_len = full_len - rel_len;
+    let mut mismatch = 0u8;
+    let mut i = 0usize;
+    while i < SEGMENT_SCAN_MAX {
+        if i >= rel_len {
+            break;
+        }
+        let a = pbuf[(prefix_len + i) & (PATH_MAX - 1)];
+        let b = wbuf[(rel_start + i) & (PATH_MAX - 1)];
+        mismatch |= a ^ b;
+        i += 1;
+    }
+    if mismatch != 0 {
+        return -1;
+    }
+    prefix_len as i64
+}
+
+#[inline(never)]
+fn assemble_mounted_path(mount_prefix_len: usize, old_start: usize, old_len: usize) -> i64 {
+    if old_len == 0 || mount_prefix_len > 2048 || old_len > 2046 {
+        return -1;
+    }
+    let copy_len = core::hint::black_box(old_len) & 0x7ff;
+    let Some(wbuf_ptr) = WALKBUF.get_ptr(0) else {
+        return -1;
+    };
+    let Some(pbuf_ptr) = PATHBUF.get_ptr_mut(0) else {
+        return -1;
+    };
+    let wbuf = unsafe { &*wbuf_ptr };
+    let pbuf = unsafe { &mut *pbuf_ptr };
+    if mount_prefix_len > 0 && copy_len == 1 && wbuf[old_start & (PATH_MAX - 1)] == b'/' {
+        pbuf[mount_prefix_len & (PATH_MAX - 1)] = 0;
+        return mount_prefix_len as i64;
+    }
+    // `mount_prefix_len <= 2048` and `copy_len <= 2047` ⇒ `mount_prefix_len + copy_len <= 4095`.
+    let rc = unsafe {
+        generated::bpf_probe_read_kernel(
+            (pbuf_ptr as *mut u8).add(mount_prefix_len) as *mut c_void,
+            copy_len as u32,
+            (wbuf_ptr as *const u8).add(old_start & (PATH_MAX - 1)) as *const c_void,
+        )
+    };
+    if rc < 0 {
+        return -1;
+    }
+    let total = mount_prefix_len + copy_len;
+    pbuf[total & (PATH_MAX - 1)] = 0;
+    total as i64
+}
+
+// ---------------------------------------------------------------------------
+// Path matching primitives (exact mirrors of `bee_common::matcher`)
+// ---------------------------------------------------------------------------
+
+/// Convert `bpf_d_path`'s positive return (bytes written, `1..=PATH_MAX`, including trailing NUL)
+/// to path length in `0..=PATH_MAX-1` without branching (branching here forks downstream verifier
+/// verification of `check_pathbuf` into separate `plen=4095` and `plen=scalar` paths).
+#[inline(always)]
+fn resolved_len(ret: i64) -> usize {
+    ((ret as usize).wrapping_sub(1)) & (PATH_MAX - 1)
+}
+
+/// Dispatch `buf[0..plen]` against `rule` by `rule.kind`.
+#[inline(never)]
 fn rule_matches(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
+    // Break BPF verifier scalar-ID linkage between caller's `plen` and the four matchers so no
+    // matcher's length checks narrow `fs_should_block`'s `plen` and fork subsequent rules.
+    let local_plen = if let Some(st_ptr) = MATCH_STATE.get_ptr_mut(0) {
+        let slot = (st_ptr as *mut u16).wrapping_add(5);
+        unsafe {
+            core::ptr::write_volatile(slot, plen as u16);
+            (core::ptr::read_volatile(slot) as usize) & (PATH_MAX - 1)
+        }
+    } else {
+        return AccessMode(rule.mode).is_deny();
+    };
     match rule.kind {
-        FS_KIND_SUBTREE => match_subtree(buf, plen, rule),
-        FS_KIND_POSTFIX => match_postfix(buf, plen, rule),
+        FS_KIND_SUBTREE => match_subtree(buf, local_plen, rule),
+        FS_KIND_POSTFIX => match_postfix(buf, local_plen, rule),
+        FS_KIND_SEGMENT => match_segment(buf, local_plen, rule),
+        FS_KIND_BOUNDED_STAR => match_bounded_star(buf, local_plen, rule),
         _ => false,
     }
 }
 
-/// The identity of the file being executed: `(i_ino, s_dev)`, reached from the `struct file *` the
-/// exec hook already holds.
-///
-/// Direct loads at constant offsets, the same mechanism `f_mode` uses: because `file` came out of a
-/// trusted LSM BTF pointer, the verifier maps each offset to its field and keeps the intermediate
-/// `inode *` / `super_block *` loads typed. `bpf_probe_read` would hand back untyped scalars and the
-/// chain would not verify.
-///
-/// A zero inode means the chain gave nothing — the caller must treat that as "matches no pin",
-/// never as "matches every pin", which is why [`allow_pins`] tests it explicitly.
+/// The identity of the file being executed: `(i_ino, s_dev)`.
 #[inline(always)]
 fn file_identity(file_val: usize) -> (u64, u32) {
     let inode = unsafe { *((file_val + FILE_F_INODE_OFF) as *const usize) };
@@ -375,12 +1006,9 @@ fn file_identity(file_val: usize) -> (u64, u32) {
     (ino, dev)
 }
 
-/// Does any **pinned** rule in `list` admit `(ino, dev)`? Bounded, early-returning, verifier-safe —
-/// the same shape as [`matches_any`], which handles the unpinned half of the same list.
+#[inline(never)]
 fn allow_pins(list: &DenyList, ino: u64, dev: u32) -> bool {
     if ino == 0 {
-        // No identity, no identity-based grant. An image whose inode the hook cannot read is left to
-        // the path scan, which fails closed on an unresolvable path.
         return false;
     }
     let count = if (list.count as usize) < DENY_MAX_RULES {
@@ -402,12 +1030,8 @@ fn allow_pins(list: &DenyList, ino: u64, dev: u32) -> bool {
     false
 }
 
-/// Does any rule in `list` match `buf`? Used for the executable allowlist (pure membership, mode
-/// ignored). Bounded, verifier-safe.
-///
-/// **Pinned rules are skipped here.** They were already decided on identity by [`allow_pins`], and a
-/// pin that also matched its own path would silently degrade to a path rule the moment the file it
-/// named was replaced — which is the one thing a pin exists to prevent (017 FR-002).
+/// Executable allowlist scan (unpinned rules only; pins handled by [`allow_pins`]).
+#[inline(never)]
 fn matches_any(buf: &[u8; PATH_MAX], plen: usize, list: &DenyList) -> bool {
     let count = if (list.count as usize) < DENY_MAX_RULES {
         list.count as usize
@@ -420,7 +1044,7 @@ fn matches_any(buf: &[u8; PATH_MAX], plen: usize, list: &DenyList) -> bool {
             break;
         }
         let rule = &list.rules[i];
-        if rule.ino == 0 && rule_matches(buf, plen, rule) {
+        if rule.ino == 0 && match_subtree(buf, plen, rule) {
             return true;
         }
         i += 1;
@@ -428,27 +1052,11 @@ fn matches_any(buf: &[u8; PATH_MAX], plen: usize, list: &DenyList) -> bool {
     false
 }
 
-/// The `file_open` access decision (returns `true` ⇒ block). Verifier-safe, buffer-indexed mirror
-/// of `bee_common::matcher::fs_open_blocked` (see there and `contracts/policy.schema.md` / R13 for
-/// the precedence).
-///
-/// The rule list is **pre-sorted most-specific-first (deny breaking ties)** by user space
-/// (`bee_common::matcher::rule_sort_key`), so the **first matching rule is the most specific** and
-/// this is a single **early-returning** scan — the same shape as the exec allowlist match, which is
-/// why it stays within the verifier's 1M-instruction budget. Tracking a "best specificity" scalar
-/// across all rules instead (no early return) explodes the verifier state and overruns the budget.
-///
-/// First matching rule decides: `deny` ⇒ block; a grant ⇒ block iff it does not grant the requested
-/// access (read for a read-open, write for a write-open — grants always include read, so reads are
-/// only ever blocked by a `deny`). With no matching rule: reads are allowed; writes are denied only
-/// where the scope manages its write surface (`write_default_deny`).
-fn fs_should_block(
-    buf: &[u8; PATH_MAX],
-    plen: usize,
-    list: &DenyList,
-    is_write: bool,
-    write_default_deny: bool,
-) -> bool {
+/// Return the `AccessMode` byte of the first matching rule in `list` (`0..=255`), or `-1` if no
+/// rule matched. Kept independent of `is_write` and `write_default_deny` so the verifier checks
+/// the rule loop once per call site instead of multiplying by 4x.
+#[inline(never)]
+fn fs_match_mode(buf: &[u8; PATH_MAX], plen: usize, list: &DenyList) -> i32 {
     let count = if (list.count as usize) < DENY_MAX_RULES {
         list.count as usize
     } else {
@@ -462,25 +1070,15 @@ fn fs_should_block(
         }
         let rule = &list.rules[i];
         if rule_matches(buf, plen, rule) {
-            let mode = AccessMode(rule.mode);
-            if mode.is_deny() {
-                return true;
-            }
-            let requested = if is_write { AccessMode::WRITE } else { AccessMode::READ };
-            return !mode.contains(requested);
+            return rule.mode as i32;
         }
         i += 1;
     }
-
-    // No rule matched: allow reads; deny writes only where the scope manages its write surface.
-    if !is_write {
-        return false;
-    }
-    write_default_deny
+    -1
 }
 
-/// Path ends with `rule.bytes[..len]` (compiled from `*.ext`). Compares from the end; buffer indices
-/// are masked with `& (PATH_MAX-1)` so the verifier can bound the (runtime-derived) access.
+/// Path ends with `rule.bytes[..len]` (compiled from `*.ext`).
+#[inline(never)]
 fn match_postfix(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
     let rl = rule.len as usize;
     if rl == 0 || rl > DENY_PREFIX_MAX || plen < rl {
@@ -491,7 +1089,6 @@ fn match_postfix(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
         if i >= rl {
             break;
         }
-        // plen > i (since plen >= rl > i), so these are non-negative; mask keeps the verifier happy.
         let pidx = (plen - 1 - i) & (PATH_MAX - 1);
         let ridx = (rl - 1 - i) & (DENY_PREFIX_MAX - 1);
         if buf[pidx] != rule.bytes[ridx] {
@@ -502,11 +1099,24 @@ fn match_postfix(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
     true
 }
 
-/// Subtree/exact match (verifier-safe): does `buf` start with `rule.bytes[..rule.len]` at a path
-/// boundary (exact match or the next byte is `/`)?
+/// Subtree/exact match (f009): matches `bee_common::matcher::subtree_match` exactly.
+/// Handles root `"/"` (matches any absolute path) and trailing slashes on prefix rules.
+#[inline(never)]
 fn match_subtree(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
-    let len = rule.len as usize;
-    if len == 0 || len > DENY_PREFIX_MAX || len > plen {
+    let mut len = rule.len as usize;
+    if len == 0 || len > DENY_PREFIX_MAX {
+        return false;
+    }
+    if len == 1 && rule.bytes[0] == b'/' {
+        return plen > 0 && buf[0] == b'/';
+    }
+    if rule.bytes[(len - 1) & (DENY_PREFIX_MAX - 1)] == b'/' {
+        len -= 1;
+    }
+    if len == 0 || (len == 1 && rule.bytes[0] == b'/') {
+        return plen > 0 && buf[0] == b'/';
+    }
+    if len > plen {
         return false;
     }
     let mut i = 0usize;
@@ -514,18 +1124,181 @@ fn match_subtree(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
         if i >= len {
             break;
         }
-        if buf[i] != rule.bytes[i] {
+        if buf[i & (PATH_MAX - 1)] != rule.bytes[i & (DENY_PREFIX_MAX - 1)] {
             return false;
         }
         i += 1;
     }
-    // Boundary: exact match (len == plen) or the next byte is a separator.
     len == plen || buf[len & (PATH_MAX - 1)] == b'/'
 }
 
-// Preserve the policy scope for routing, and separately identify the executor beneath it.
-// Looking up the ancestor while the task is alive also covers invocation cgroups removed
-// before userspace drains the ring.
+/// Segment match (`**/name`): scans `buf[0..plen]` keeping `comp_pos` in `MATCH_STATE[0]` via
+/// volatile map reads/writes so every loop iteration converges to one verifier state. Exact mirror
+/// of `bee_common::matcher::segment_match` (and fails closed if `plen > SEGMENT_SCAN_MAX`).
+#[inline(never)]
+fn match_segment(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
+    let rlen = rule.len as usize;
+    if rlen == 0 || rlen > DENY_PREFIX_MAX || plen < rlen {
+        return false;
+    }
+    let Some(st_ptr) = MATCH_STATE.get_ptr_mut(0) else {
+        return AccessMode(rule.mode).is_deny();
+    };
+    let st = st_ptr as *mut u16;
+    let truncated = (plen > SEGMENT_SCAN_MAX) as u16;
+    let raw_limit = if plen < SEGMENT_SCAN_MAX {
+        plen
+    } else {
+        SEGMENT_SCAN_MAX
+    };
+    unsafe {
+        core::ptr::write_volatile(st.add(0), 0); // comp_pos
+        core::ptr::write_volatile(st.add(1), truncated);
+        core::ptr::write_volatile(st.add(2), raw_limit as u16);
+    }
+
+    let limit = (unsafe { core::ptr::read_volatile(st.add(2)) } as usize) & 0x1ff;
+    let mut i = 0usize;
+    while i < SEGMENT_SCAN_MAX {
+        if i >= limit {
+            break;
+        }
+        let b = buf[i & (PATH_MAX - 1)];
+        let comp_pos = unsafe { core::ptr::read_volatile(st.add(0)) } as usize;
+        let next_pos: u16;
+        if b == b'/' {
+            if comp_pos == rlen {
+                return true;
+            }
+            next_pos = 0;
+        } else if comp_pos < rlen && b == rule.bytes[comp_pos & (DENY_PREFIX_MAX - 1)] {
+            next_pos = (comp_pos + 1) as u16;
+        } else {
+            next_pos = (DENY_PREFIX_MAX + 1) as u16;
+        }
+        unsafe { core::ptr::write_volatile(st.add(0), next_pos) };
+        i += 1;
+    }
+    if unsafe { core::ptr::read_volatile(st.add(1)) } != 0 {
+        // Path exceeded scan bound without an earlier match: fail closed.
+        return AccessMode(rule.mode).is_deny();
+    }
+    let final_pos = unsafe { core::ptr::read_volatile(st.add(0)) } as usize;
+    final_pos == rlen
+}
+
+/// Bounded-star basename glob match: scans backwards up to 256 bytes (Linux `NAME_MAX` = 255) for
+/// the last `'/'`, then runs the linear two-pointer wildcard matcher with loop-carried `u16` state
+/// in `MATCH_STATE[0..4]`. Exact mirror of `bee_common::matcher::bounded_star_match` (fails closed
+/// if step cap is exceeded).
+#[inline(never)]
+fn match_bounded_star(buf: &[u8; PATH_MAX], plen: usize, rule: &DenyRule) -> bool {
+    let rlen = rule.len as usize;
+    if rlen == 0 || rlen > DENY_PREFIX_MAX || plen == 0 {
+        return false;
+    }
+
+    let Some(st_ptr) = MATCH_STATE.get_ptr_mut(0) else {
+        return AccessMode(rule.mode).is_deny();
+    };
+    let st = st_ptr as *mut u16;
+
+    // Find the last '/' within the final 256 bytes (Linux NAME_MAX = 255).
+    unsafe {
+        core::ptr::write_volatile(st.add(4), 0);
+        core::ptr::write_volatile(st.add(5), plen as u16);
+    }
+    let mut back = 0usize;
+    while back < 256 {
+        if back >= plen {
+            break;
+        }
+        let idx = (plen - 1 - back) & (PATH_MAX - 1);
+        if buf[idx] == b'/' {
+            unsafe {
+                core::ptr::write_volatile(st.add(4), (plen - back) as u16);
+                core::ptr::write_volatile(st.add(5), back as u16);
+            }
+            break;
+        }
+        back += 1;
+    }
+    let base_start = (unsafe { core::ptr::read_volatile(st.add(4)) } as usize) & (PATH_MAX - 1);
+    let base_len = (unsafe { core::ptr::read_volatile(st.add(5)) } as usize) & (PATH_MAX - 1);
+    if base_len == 0 || base_len > NAME_MAX_LEN {
+        return false;
+    }
+
+    unsafe {
+        core::ptr::write_volatile(st.add(0), 0); // bi
+        core::ptr::write_volatile(st.add(1), 0); // pi
+        core::ptr::write_volatile(st.add(2), u16::MAX); // star_pi (u16::MAX == None)
+        core::ptr::write_volatile(st.add(3), 0); // star_bi
+    }
+
+    let mut step = 0usize;
+    while step < STAR_MAX_STEPS {
+        let bi = unsafe { core::ptr::read_volatile(st.add(0)) } as usize;
+        let bl = (unsafe { core::ptr::read_volatile(st.add(5)) } as usize) & 0xff;
+        if bi >= bl {
+            break;
+        }
+        let pi = unsafe { core::ptr::read_volatile(st.add(1)) } as usize;
+        let star_pi = unsafe { core::ptr::read_volatile(st.add(2)) } as usize;
+        let star_bi = unsafe { core::ptr::read_volatile(st.add(3)) } as usize;
+
+        let b = buf[(base_start + (bi & 0xff)) & (PATH_MAX - 1)];
+        let p = rule.bytes[pi & (DENY_PREFIX_MAX - 1)];
+        let mut next_bi = bi;
+        let mut next_pi = pi;
+        let mut next_star_pi = star_pi;
+        let mut next_star_bi = star_bi;
+        if pi < rlen && p == b'*' {
+            next_star_pi = pi;
+            next_pi = pi + 1;
+            next_star_bi = bi;
+        } else if pi < rlen && p == b {
+            next_pi = pi + 1;
+            next_bi = bi + 1;
+        } else if star_pi != u16::MAX as usize {
+            next_pi = star_pi + 1;
+            next_star_bi = star_bi + 1;
+            next_bi = star_bi + 1;
+        } else {
+            return false;
+        }
+        unsafe {
+            core::ptr::write_volatile(st.add(0), next_bi as u16);
+            core::ptr::write_volatile(st.add(1), next_pi as u16);
+            core::ptr::write_volatile(st.add(2), next_star_pi as u16);
+            core::ptr::write_volatile(st.add(3), next_star_bi as u16);
+        }
+        step += 1;
+    }
+
+    let bi = unsafe { core::ptr::read_volatile(st.add(0)) } as usize;
+    if bi < base_len {
+        // Long basename or pathological backtracking hit step cap: fail closed.
+        return AccessMode(rule.mode).is_deny();
+    }
+    let mut pi = unsafe { core::ptr::read_volatile(st.add(1)) } as usize;
+    let mut t = 0usize;
+    while t < DENY_PREFIX_MAX {
+        let ch = rule.bytes[pi & (DENY_PREFIX_MAX - 1)];
+        if pi >= rlen || ch != b'*' {
+            break;
+        }
+        pi += 1;
+        t += 1;
+    }
+    pi == rlen
+}
+
+// ---------------------------------------------------------------------------
+// Audit helpers
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
 fn executor_cgroup_id(scope: u64) -> u64 {
     let mut level = 0;
     while level < MAX_CGROUP_DEPTH - 1 {
@@ -538,79 +1311,85 @@ fn executor_cgroup_id(scope: u64) -> u64 {
     scope
 }
 
-fn emit_audit(cgid: u64, op: Op, observe: bool, errno: i32, path: Option<&[u8; PATH_MAX]>) {
+#[inline(never)]
+fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, has_path: bool) {
     if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {
         let pidtgid = bpf_get_current_pid_tgid();
-        let mut target = [0u8; TARGET_MAX];
-        let mut tlen = 0u16;
-        if let Some(p) = path {
-            let mut i = 0usize;
-            while i < TARGET_MAX - 1 {
-                let b = p[i];
-                if b == 0 {
-                    break;
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).ts_ns).write_unaligned(bpf_ktime_get_ns());
+            core::ptr::addr_of_mut!((*ptr).cgroup_id).write_unaligned(cgid);
+            core::ptr::addr_of_mut!((*ptr).executor_cgroup_id)
+                .write_unaligned(executor_cgroup_id(cgid));
+            core::ptr::addr_of_mut!((*ptr).pid).write_unaligned(pidtgid as u32);
+            core::ptr::addr_of_mut!((*ptr).tgid).write_unaligned((pidtgid >> 32) as u32);
+            core::ptr::addr_of_mut!((*ptr).op).write_unaligned(op);
+            core::ptr::addr_of_mut!((*ptr).decision).write_unaligned(if observe {
+                Decision::Observed as u8
+            } else {
+                Decision::Denied as u8
+            });
+            core::ptr::addr_of_mut!((*ptr).errno).write_unaligned(if observe { 0 } else { errno });
+            let mut tlen = 0u16;
+            if has_path {
+                if let Some(p_ptr) = PATHBUF.get_ptr(0) {
+                    let p = &*p_ptr;
+                    let dst = core::ptr::addr_of_mut!((*ptr).target) as *mut u8;
+                    let mut i = 0usize;
+                    while i < TARGET_MAX - 1 {
+                        let b = p[i];
+                        if b == 0 {
+                            break;
+                        }
+                        dst.add(i).write(b);
+                        i += 1;
+                    }
+                    tlen = i as u16;
                 }
-                target[i] = b;
-                i += 1;
             }
-            tlen = i as u16;
+            core::ptr::addr_of_mut!((*ptr).target_len).write_unaligned(tlen);
         }
-        let rec = AuditRecord {
-            ts_ns: unsafe { bpf_ktime_get_ns() },
-            cgroup_id: cgid,
-            executor_cgroup_id: executor_cgroup_id(cgid),
-            pid: pidtgid as u32,
-            tgid: (pidtgid >> 32) as u32,
-            op: op as u8,
-            decision: if observe { Decision::Observed as u8 } else { Decision::Denied as u8 },
-            _pad: [0; 2],
-            errno: if observe { 0 } else { errno },
-            target_len: tlen,
-            _pad2: [0; 6],
-            target,
-        };
-        // SAFETY: the reserved slot is sized for AuditRecord.
-        unsafe { core::ptr::write_unaligned(slot.as_mut_ptr(), rec) };
         slot.submit(0);
     }
 }
 
-/// Emit a connect audit record whose target is the decoded destination, as a fixed 20-byte binary
-/// encoding: `family: u16 LE`, `port: u16 BE`, then `addr: [u8; 16]` exactly as in `NetKey.addr`
-/// (IPv4 in `addr[0..4]`, the rest zero; IPv6 in all 16). User space formats it as `ip:port`
-/// (`bee_core::AuditEvent::from_record`). Binary rather than text because formatting an address in
-/// the kernel would cost verifier budget for no gain — and the `AuditRecord` layout is unchanged.
-fn emit_audit_connect(cgid: u64, observe: bool, errno: i32, key: &NetKey) {
+/// Emit a network audit record (`Op::Connect` or `Op::SendMsg`) carrying the 20-byte binary
+/// destination encoding (`family: u16 LE`, `port: u16 BE`, `addr: [u8; 16]`).
+#[inline(never)]
+fn emit_audit_net(cgid: u64, op: u8, observe: bool, errno: i32, key: &NetKey) {
     if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {
         let pidtgid = bpf_get_current_pid_tgid();
-        let mut target = [0u8; TARGET_MAX];
-        let fam = key.family.to_le_bytes();
-        let port = key.port.to_be_bytes();
-        target[0] = fam[0];
-        target[1] = fam[1];
-        target[2] = port[0];
-        target[3] = port[1];
-        let mut i = 0usize;
-        while i < 16 {
-            target[4 + i] = key.addr[i];
-            i += 1;
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).ts_ns).write_unaligned(bpf_ktime_get_ns());
+            core::ptr::addr_of_mut!((*ptr).cgroup_id).write_unaligned(cgid);
+            core::ptr::addr_of_mut!((*ptr).executor_cgroup_id)
+                .write_unaligned(executor_cgroup_id(cgid));
+            core::ptr::addr_of_mut!((*ptr).pid).write_unaligned(pidtgid as u32);
+            core::ptr::addr_of_mut!((*ptr).tgid).write_unaligned((pidtgid >> 32) as u32);
+            core::ptr::addr_of_mut!((*ptr).op).write_unaligned(op);
+            core::ptr::addr_of_mut!((*ptr).decision).write_unaligned(if observe {
+                Decision::Observed as u8
+            } else {
+                Decision::Denied as u8
+            });
+            core::ptr::addr_of_mut!((*ptr).errno).write_unaligned(if observe { 0 } else { errno });
+            core::ptr::addr_of_mut!((*ptr).target_len).write_unaligned(20u16);
+            let dst = core::ptr::addr_of_mut!((*ptr).target) as *mut u8;
+            let fam = key.family.to_le_bytes();
+            let port = key.port.to_be_bytes();
+            dst.add(0).write(fam[0]);
+            dst.add(1).write(fam[1]);
+            dst.add(2).write(port[0]);
+            dst.add(3).write(port[1]);
+            let mut i = 0usize;
+            while i < 16 {
+                dst.add(4 + i).write(key.addr[i]);
+                i += 1;
+            }
         }
-        let rec = AuditRecord {
-            ts_ns: unsafe { bpf_ktime_get_ns() },
-            cgroup_id: cgid,
-            executor_cgroup_id: executor_cgroup_id(cgid),
-            pid: pidtgid as u32,
-            tgid: (pidtgid >> 32) as u32,
-            op: Op::Connect as u8,
-            decision: if observe { Decision::Observed as u8 } else { Decision::Denied as u8 },
-            _pad: [0; 2],
-            errno: if observe { 0 } else { errno },
-            target_len: 20,
-            _pad2: [0; 6],
-            target,
-        };
-        // SAFETY: the reserved slot is sized for AuditRecord.
-        unsafe { core::ptr::write_unaligned(slot.as_mut_ptr(), rec) };
         slot.submit(0);
     }
 }

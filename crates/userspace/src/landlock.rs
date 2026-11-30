@@ -1376,13 +1376,28 @@ mod tests {
         assert!(out.status.success(), "allowlisted pinned /bin/cat must run");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hello-ro\n");
 
-        let echo_err = exec_plan
-            .command("/bin/echo", &["blocked".into()])
+        // The binary that must be denied has to be a different file from cat. With multicall
+        // coreutils (uutils on Ubuntu 26.04+, busybox) `echo` and `cat` share one inode, so
+        // allowlisting cat admits echo as well. That is a policy gap tracked as MOON-326; this
+        // test checks that a genuinely unlisted file is refused.
+        let cat_id = (meta.dev(), meta.ino());
+        let denied = [
+            "/bin/echo",
+            "/bin/ls",
+            "/bin/true",
+            "/bin/sh",
+            "/usr/bin/env",
+        ]
+        .into_iter()
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| (m.dev(), m.ino()) != cat_id))
+        .expect("no executable distinct from /bin/cat to use as the denied binary");
+        let denied_err = exec_plan
+            .command(denied, &["--version".into()])
             .unwrap()
             .output();
-        match echo_err {
+        match denied_err {
             Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EACCES)),
-            Ok(out) => panic!("unallowlisted /bin/echo unexpectedly succeeded: {out:?}"),
+            Ok(out) => panic!("unallowlisted {denied} unexpectedly succeeded: {out:?}"),
         }
 
         // 5. Wrong inode pin fails closed at build_ruleset_fd time.

@@ -6,8 +6,9 @@
 
 use bee_common::layout::{DenyList, NetKey, ScopeMeta};
 use bee_common::{
-    AccessMode, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, FLAG_FS_WRITE_DEFAULT_DENY,
-    FLAG_NET_ENFORCED, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+    AccessMode, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, FLAG_EXFIL_ENFORCED,
+    FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
+    FS_KIND_SEGMENT, FS_KIND_SUBTREE,
 };
 use bee_core::{CompiledPolicy, FsPrimitive};
 use thiserror::Error;
@@ -23,6 +24,8 @@ pub struct EnforcementPlan {
     pub(crate) has_fs_rules: bool,
     pub(crate) exec_rules: DenyList,
     pub(crate) has_exec_rules: bool,
+    pub(crate) exfil_rules: DenyList,
+    pub(crate) has_exfil_rules: bool,
     /// Map-ready templates. Scope installation fills in the runtime cgroup id.
     pub(crate) net_rules: Vec<NetKey>,
     /// Cgroup v2 resource limits applied to the scope cgroup.
@@ -39,9 +42,14 @@ impl EnforcementPlan {
         let exec_rules = plan_exec(&compiled.exec)?;
         let net_rules = plan_network(&compiled.net)?;
 
-        if compiled.exfiltration_enabled {
-            return Err(PlanError::UnsupportedExfiltration);
-        }
+        let (exfil_rules, has_exfil_rules) = if compiled.exfiltration_enabled {
+            if compiled.sensitive.is_empty() {
+                return Err(PlanError::EmptyExfiltrationPaths);
+            }
+            (plan_exfiltration(&compiled.sensitive)?, true)
+        } else {
+            (DenyList::EMPTY, false)
+        };
         // 019: a tool policy with `[policy.http]` whose proxy loopback rule was never applied would
         // install with no network rule — which this backend reads as unrestricted egress.
         if compiled.proxy_loopback_required {
@@ -59,6 +67,9 @@ impl EnforcementPlan {
         {
             flags |= FLAG_FS_WRITE_DEFAULT_DENY;
         }
+        if has_exfil_rules {
+            flags |= FLAG_EXFIL_ENFORCED;
+        }
 
         Ok(Self {
             meta: ScopeMeta {
@@ -70,6 +81,8 @@ impl EnforcementPlan {
             fs_rules,
             has_exec_rules: exec_rules.count > 0,
             exec_rules,
+            exfil_rules,
+            has_exfil_rules,
             net_rules,
             limits: compiled.limits,
         })
@@ -99,6 +112,16 @@ impl EnforcementPlan {
         self.net_rules.len()
     }
 
+    /// Number of exfiltration sensitive-path rules that will be installed.
+    pub fn exfiltration_rule_count(&self) -> usize {
+        self.exfil_rules.count as usize
+    }
+
+    /// Whether exfiltration detection is enforced by this plan.
+    pub fn exfiltration_enabled(&self) -> bool {
+        self.has_exfil_rules
+    }
+
     /// Cgroup v2 resource limits carried by this plan.
     pub fn limits(&self) -> bee_core::ResourceLimits {
         self.limits
@@ -116,8 +139,8 @@ pub enum PlanError {
     /// remains unenforceable is a pin whose file could not be identified.
     #[error("inode-pinned executable '{target}' has no resolved identity")]
     UnidentifiedPin { target: String },
-    #[error("eBPF backend cannot enforce enabled exfiltration detection")]
-    UnsupportedExfiltration,
+    #[error("exfiltration detection is enabled but no sensitive_paths are configured")]
+    EmptyExfiltrationPaths,
     /// A tool policy with `[policy.http]` targets reached the backend without its proxy loopback
     /// rule (019). Installing it would leave the scope with no network rule at all.
     #[error(
@@ -217,6 +240,48 @@ fn plan_filesystem(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
     Ok(list)
 }
 
+fn plan_exfiltration(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
+    let mut encoded: Vec<(u8, &[u8])> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let (kind, bytes) = match rule {
+            FsPrimitive::Prefix { path, .. } => (FS_KIND_SUBTREE, path.as_slice()),
+            FsPrimitive::Postfix { suffix, .. } => (FS_KIND_POSTFIX, suffix.as_slice()),
+            FsPrimitive::Segment { name, .. } => (FS_KIND_SEGMENT, name.as_slice()),
+            FsPrimitive::BoundedStar { pattern, .. } => (FS_KIND_BOUNDED_STAR, pattern.as_slice()),
+        };
+        if bytes.len() > DENY_PREFIX_MAX {
+            return Err(PlanError::RuleTooLong {
+                capability: "exfiltration",
+                target: display_bytes(bytes),
+                actual: bytes.len(),
+                max: DENY_PREFIX_MAX,
+            });
+        }
+        if !encoded.iter().any(|(k, b)| *k == kind && *b == bytes) {
+            encoded.push((kind, bytes));
+        }
+    }
+
+    if encoded.len() > DENY_MAX_RULES {
+        return Err(PlanError::TooManyRules {
+            capability: "exfiltration",
+            actual: encoded.len(),
+            max: DENY_MAX_RULES,
+        });
+    }
+
+    let mut list = DenyList::EMPTY;
+    for (i, (kind, bytes)) in encoded.iter().enumerate() {
+        list.rules[i].kind = *kind;
+        // Mark as DENY so in-kernel matcher scan-cap overflows fail closed (taint the scope).
+        list.rules[i].mode = AccessMode::DENY.0;
+        list.rules[i].len = bytes.len() as u16;
+        list.rules[i].bytes[..bytes.len()].copy_from_slice(bytes);
+    }
+    list.count = encoded.len() as u32;
+    Ok(list)
+}
+
 fn plan_exec(rules: &[bee_core::CompiledExec]) -> Result<DenyList, PlanError> {
     if rules.len() > DENY_MAX_RULES {
         return Err(PlanError::TooManyRules {
@@ -299,7 +364,9 @@ fn plan_network(rules: &[bee_core::CompiledNet]) -> Result<Vec<NetKey>, PlanErro
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use bee_common::{AccessMode, FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED};
+    use bee_common::{
+        AccessMode, FLAG_EXFIL_ENFORCED, FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED,
+    };
     use bee_core::{CompiledExec, CompiledNet, CompiledPolicy, FsPrimitive};
 
     use super::*;
@@ -666,22 +733,88 @@ mod tests {
     }
 
     #[test]
-    fn enabled_exfiltration_fails_closed() {
-        let compiled = CompiledPolicy {
+    fn exfiltration_planning_enforces_paths_and_fails_closed_when_empty_or_oversized() {
+        let empty = CompiledPolicy {
             exfiltration_enabled: true,
             ..CompiledPolicy::default()
         };
         assert_eq!(
-            EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap_err(),
-            PlanError::UnsupportedExfiltration
+            EnforcementPlan::prepare(&empty, ScopeMode::Enforce).unwrap_err(),
+            PlanError::EmptyExfiltrationPaths
         );
+
+        let configured = CompiledPolicy {
+            exfiltration_enabled: true,
+            sensitive: vec![
+                prefix(b"/secrets/key", AccessMode::READ),
+                FsPrimitive::Postfix {
+                    suffix: b".pem".to_vec(),
+                    mode: AccessMode::READ,
+                },
+                FsPrimitive::Segment {
+                    name: b"credentials".to_vec(),
+                    mode: AccessMode::READ,
+                },
+                FsPrimitive::BoundedStar {
+                    pattern: b"token*.json".to_vec(),
+                    mode: AccessMode::READ,
+                },
+                // Duplicate entry is deduplicated without consuming an extra slot.
+                prefix(b"/secrets/key", AccessMode::READ),
+            ],
+            ..CompiledPolicy::default()
+        };
+        let plan = EnforcementPlan::prepare(&configured, ScopeMode::Enforce).unwrap();
+        assert!(plan.exfiltration_enabled());
+        assert_eq!(plan.exfiltration_rule_count(), 4);
+        assert_ne!(plan.meta.flags & FLAG_EXFIL_ENFORCED, 0);
+        assert_eq!(plan.exfil_rules.rules[0].kind, FS_KIND_SUBTREE);
+        assert_eq!(plan.exfil_rules.rules[1].kind, FS_KIND_POSTFIX);
+        assert_eq!(plan.exfil_rules.rules[2].kind, FS_KIND_SEGMENT);
+        assert_eq!(plan.exfil_rules.rules[3].kind, FS_KIND_BOUNDED_STAR);
+        for rule in plan.exfil_rules.rules.iter().take(4) {
+            assert!(AccessMode(rule.mode).is_deny());
+        }
 
         let disabled_metadata = CompiledPolicy {
             exfiltration_enabled: false,
             sensitive: vec![prefix(b"/secret", AccessMode::READ)],
             ..CompiledPolicy::default()
         };
-        assert!(EnforcementPlan::prepare(&disabled_metadata, ScopeMode::Enforce).is_ok());
+        let disabled_plan =
+            EnforcementPlan::prepare(&disabled_metadata, ScopeMode::Enforce).unwrap();
+        assert!(!disabled_plan.exfiltration_enabled());
+        assert_eq!(disabled_plan.exfiltration_rule_count(), 0);
+        assert_eq!(disabled_plan.meta.flags & FLAG_EXFIL_ENFORCED, 0);
+
+        let too_many = CompiledPolicy {
+            exfiltration_enabled: true,
+            sensitive: (0..=DENY_MAX_RULES)
+                .map(|i| prefix(format!("/secret/{i}").as_bytes(), AccessMode::READ))
+                .collect(),
+            ..CompiledPolicy::default()
+        };
+        assert_eq!(
+            EnforcementPlan::prepare(&too_many, ScopeMode::Enforce).unwrap_err(),
+            PlanError::TooManyRules {
+                capability: "exfiltration",
+                actual: DENY_MAX_RULES + 1,
+                max: DENY_MAX_RULES,
+            }
+        );
+
+        let long = CompiledPolicy {
+            exfiltration_enabled: true,
+            sensitive: vec![prefix(&[b'x'; DENY_PREFIX_MAX + 1], AccessMode::READ)],
+            ..CompiledPolicy::default()
+        };
+        assert!(matches!(
+            EnforcementPlan::prepare(&long, ScopeMode::Enforce),
+            Err(PlanError::RuleTooLong {
+                capability: "exfiltration",
+                ..
+            })
+        ));
     }
 
     #[test]

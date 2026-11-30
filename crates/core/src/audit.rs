@@ -100,7 +100,10 @@ impl AuditEvent {
     /// the record's monotonic `ts_ns` to (the monotonic→wall conversion is a loader concern).
     pub fn from_record(rec: &AuditRecord, scope_id: Option<String>, ts: OffsetDateTime) -> Self {
         let len = (rec.target_len as usize).min(rec.target.len());
-        let target = if rec.op == Op::Connect as u8 || rec.op == Op::SendMsg as u8 {
+        let target = if rec.op == Op::Connect as u8
+            || rec.op == Op::SendMsg as u8
+            || rec.op == Op::Exfil as u8
+        {
             format_connect_target(&rec.target[..len])
         } else {
             String::from_utf8_lossy(&rec.target[..len]).into_owned()
@@ -250,6 +253,30 @@ mod tests {
         let ev = AuditEvent::from_record(&r, None, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(ev.op, "sendmsg");
         assert_eq!(ev.target, "8.8.8.8:53");
+    }
+
+    #[test]
+    fn exfil_formats_binary_destination_and_empty_target() {
+        let mut r4 = connect_rec(2, 443, v4([127, 0, 0, 1]), 20);
+        r4.op = Op::Exfil as u8;
+        let ev4 = AuditEvent::from_record(&r4, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev4.op, "exfil");
+        assert_eq!(ev4.target, "127.0.0.1:443");
+
+        let ip6: std::net::Ipv6Addr = "::1".parse().unwrap();
+        let mut r6 = connect_rec(10, 8443, ip6.octets(), 20);
+        r6.op = Op::Exfil as u8;
+        let ev6 = AuditEvent::from_record(&r6, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev6.op, "exfil");
+        assert_eq!(ev6.target, "[::1]:8443");
+
+        // Pre-connected sendmsg without msg_name carries an empty target (len == 0).
+        let mut empty = rec();
+        empty.op = Op::Exfil as u8;
+        empty.target_len = 0;
+        let ev_empty = AuditEvent::from_record(&empty, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev_empty.op, "exfil");
+        assert_eq!(ev_empty.target, "");
     }
 
     #[test]

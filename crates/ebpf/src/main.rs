@@ -64,7 +64,7 @@ use bee_common::offsets::{
 /// `FMODE_WRITE` (UAPI-stable): the open requests write access. Set for `O_WRONLY`/`O_RDWR`.
 const FMODE_WRITE: u32 = 0x2;
 
-use bee_common::{FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED};
+use bee_common::{FLAG_EXFIL_ENFORCED, FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED};
 
 // UAPI address families (stable ABI).
 const AF_INET: u16 = 2;
@@ -135,6 +135,27 @@ fn scope_enforces_net(cgid: u64) -> bool {
     false
 }
 
+/// Does this scope enforce exfiltration correlation (`FLAG_EXFIL_ENFORCED`)?
+#[inline(never)]
+fn scope_enforces_exfil(cgid: u64) -> bool {
+    if let Some(meta) = unsafe { SCOPES.get(&cgid) } {
+        return meta.flags & FLAG_EXFIL_ENFORCED != 0;
+    }
+    false
+}
+
+/// Does `file_open` need to inspect paths for this scope (either FS rules or exfil correlation)?
+#[inline(never)]
+fn scope_needs_file_open(cgid: u64) -> bool {
+    scope_enforces_fs(cgid) || scope_enforces_exfil(cgid)
+}
+
+/// Has any process in `cgid` opened a sensitive path?
+#[inline(never)]
+fn is_exfil_tainted(cgid: u64) -> bool {
+    matches!(unsafe { EXFIL_TAINT.get(&cgid) }, Some(&1))
+}
+
 /// Per-cgroup file rules (denies + read/write grants, sorted most-specific-first).
 #[map]
 static FS_DENY: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
@@ -146,6 +167,15 @@ static NET_ALLOW: HashMap<NetKey, u8> = HashMap::with_max_entries(4096, 0);
 /// Per-cgroup executable allowlist (inode pins + path prefixes). Presence ⇒ exec is enforced.
 #[map]
 static EXEC_ALLOW: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
+
+/// Per-cgroup sensitive path patterns for exfiltration correlation (US3 / FR-012).
+#[map]
+static EXFIL_SENSITIVE: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
+
+/// Scope-wide exfiltration taint latch (`cgid -> 1` once any process in the scope opens a
+/// sensitive path). Cleared only on scope teardown.
+#[map]
+static EXFIL_TAINT: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 
 /// Primary per-CPU path scratch buffer (`bpf_d_path` output / assembled full path).
 #[map]
@@ -184,61 +214,122 @@ fn deny_unevaluated(cgid: u64, op: u8, errno: i32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Network hooks: socket_connect & socket_sendmsg (f003)
+// Network hooks: socket_connect & socket_sendmsg (f003, US3 exfiltration)
 // ---------------------------------------------------------------------------
 
-/// Validate a destination `sockaddr` against `NET_ALLOW` for `socket_connect` and `socket_sendmsg`.
+/// Parse an `AF_INET` or `AF_INET6` `sockaddr` into `key.{family, port, addr}`.
+/// Returns `true` iff `addr` is a valid IPv4/IPv6 sockaddr.
 #[inline(never)]
-fn mediate_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
+fn parse_ip_sockaddr(addr: *const u8, addr_len: i32, key: &mut NetKey) -> bool {
     if addr.is_null() || addr_len < 2 {
-        return deny_unevaluated(cgid, op, -EPERM);
+        return false;
     }
     let family = match unsafe { bpf_probe_read_kernel(addr as *const u16) } {
         Ok(f) => f,
-        Err(_) => return deny_unevaluated(cgid, op, -EPERM),
-    };
-
-    let mut key = NetKey {
-        cgroup_id: cgid,
-        family,
-        port: 0,
-        _pad: [0; 4],
-        addr: [0; 16],
+        Err(_) => return false,
     };
     match family {
         AF_INET => {
             if addr_len < 8 {
-                return deny_unevaluated(cgid, op, -EPERM);
+                return false;
             }
-            let port_be = match unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) }
-            {
-                Ok(p) => p,
-                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            let Ok(port_be) = (unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) })
+            else {
+                return false;
             };
-            let a = match unsafe { bpf_probe_read_kernel((addr as usize + 4) as *const [u8; 4]) } {
-                Ok(a) => a,
-                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            let Ok(a) = (unsafe { bpf_probe_read_kernel((addr as usize + 4) as *const [u8; 4]) })
+            else {
+                return false;
             };
+            key.family = AF_INET;
             key.port = u16::from_be(port_be);
+            key.addr = [0; 16];
             key.addr[..4].copy_from_slice(&a);
+            true
         }
         AF_INET6 => {
             if addr_len < 24 {
-                return deny_unevaluated(cgid, op, -EPERM);
+                return false;
             }
-            let port_be = match unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) }
-            {
-                Ok(p) => p,
-                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            let Ok(port_be) = (unsafe { bpf_probe_read_kernel((addr as usize + 2) as *const u16) })
+            else {
+                return false;
             };
-            let a = match unsafe { bpf_probe_read_kernel((addr as usize + 8) as *const [u8; 16]) } {
-                Ok(a) => a,
-                Err(_) => return deny_unevaluated(cgid, op, -EPERM),
+            let Ok(a) = (unsafe { bpf_probe_read_kernel((addr as usize + 8) as *const [u8; 16]) })
+            else {
+                return false;
             };
+            key.family = AF_INET6;
             key.port = u16::from_be(port_be);
             key.addr = a;
+            true
         }
-        _ => return deny_unevaluated(cgid, op, -EPERM),
+        _ => false,
+    }
+}
+
+/// Block (or observe) a network operation from an exfiltration-tainted scope.
+/// Extracts the 20-byte binary `ip:port` target when `addr` is a valid `AF_INET`/`AF_INET6`
+/// `sockaddr`, or emits an empty target otherwise (e.g. pre-connected `sendmsg` or non-IP).
+#[inline(never)]
+fn block_exfil_net(cgid: u64, addr: *const u8, addr_len: i32) -> i32 {
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    let mut key = NetKey {
+        cgroup_id: cgid,
+        family: 0,
+        port: 0,
+        _pad: [0; 4],
+        addr: [0; 16],
+    };
+    if parse_ip_sockaddr(addr, addr_len, &mut key) {
+        emit_audit_net(cgid, Op::Exfil as u8, observe, -EPERM, &key);
+    } else {
+        emit_audit(cgid, Op::Exfil as u8, observe, -EPERM, false);
+    }
+    if observe {
+        0
+    } else {
+        -EPERM
+    }
+}
+
+/// Block (or observe) `socket_sendmsg` from an exfiltration-tainted scope, extracting
+/// `msg->msg_name` when present (e.g. unconnected UDP `sendto`) or auditing an empty target for
+/// pre-connected sockets (`msg_name == NULL`).
+#[inline(never)]
+fn block_exfil_sendmsg(cgid: u64, msg: *const u8) -> i32 {
+    let mut msg_name: *const u8 = core::ptr::null();
+    let mut msg_namelen: i32 = 0;
+    if !msg.is_null() {
+        if let Ok(p) = unsafe {
+            bpf_probe_read_kernel((msg as usize + MSGHDR_MSG_NAME_OFF) as *const *const u8)
+        } {
+            msg_name = p;
+        }
+        if let Ok(n) =
+            unsafe { bpf_probe_read_kernel((msg as usize + MSGHDR_MSG_NAMELEN_OFF) as *const i32) }
+        {
+            msg_namelen = n;
+        }
+    }
+    block_exfil_net(cgid, msg_name, msg_namelen)
+}
+
+/// Validate a destination `sockaddr` against `NET_ALLOW` for `socket_connect` and `socket_sendmsg`.
+#[inline(never)]
+fn mediate_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
+    let mut key = NetKey {
+        cgroup_id: cgid,
+        family: 0,
+        port: 0,
+        _pad: [0; 4],
+        addr: [0; 16],
+    };
+    if !parse_ip_sockaddr(addr, addr_len, &mut key) {
+        return deny_unevaluated(cgid, op, -EPERM);
     }
 
     if unsafe { NET_ALLOW.get(&key) }.is_some() {
@@ -260,22 +351,40 @@ fn mediate_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
 #[lsm(hook = "socket_connect")]
 pub fn socket_connect(ctx: LsmContext) -> i32 {
     let cgid = resolve_scope();
-    if cgid == 0 || !scope_enforces_net(cgid) {
+    if cgid == 0 {
         return 0;
     }
     let addr: *const u8 = ctx.arg(1);
     let addr_len: i32 = ctx.arg(2);
+    if scope_enforces_exfil(cgid) && is_exfil_tainted(cgid) {
+        let rc = block_exfil_net(cgid, addr, addr_len);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if !scope_enforces_net(cgid) {
+        return 0;
+    }
     mediate_sockaddr(cgid, Op::Connect as u8, addr, addr_len)
 }
 
 #[lsm(hook = "socket_sendmsg")]
 pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
     let cgid = resolve_scope();
-    if cgid == 0 || !scope_enforces_net(cgid) {
+    if cgid == 0 {
         return 0;
     }
     // arg1 is `struct msghdr *msg`.
     let msg: *const u8 = ctx.arg(1);
+    if scope_enforces_exfil(cgid) && is_exfil_tainted(cgid) {
+        let rc = block_exfil_sendmsg(cgid, msg);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if !scope_enforces_net(cgid) {
+        return 0;
+    }
     if msg.is_null() {
         return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM);
     }
@@ -302,10 +411,32 @@ pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
 // File open & exec hooks
 // ---------------------------------------------------------------------------
 
+/// If `PATHBUF[0..plen]` matches any sensitive-path rule in `EXFIL_SENSITIVE[cgid]`, latch
+/// `EXFIL_TAINT[cgid] = 1`.
+#[inline(never)]
+fn check_exfil_taint_pathbuf(cgid: u64, plen: usize) {
+    if is_exfil_tainted(cgid) {
+        return;
+    }
+    let buf_ptr = match PATHBUF.get_ptr(0) {
+        Some(p) => p,
+        None => return,
+    };
+    let sensitive = match unsafe { EXFIL_SENSITIVE.get(&cgid) } {
+        Some(list) => list,
+        None => return,
+    };
+    let buf = unsafe { &*buf_ptr };
+    if fs_match_mode(buf, plen, sensitive) >= 0 {
+        let val: u8 = 1;
+        let _ = EXFIL_TAINT.insert(&cgid, &val, 0);
+    }
+}
+
 #[lsm(hook = "file_open")]
 pub fn file_open(ctx: LsmContext) -> i32 {
     let cgid = resolve_scope();
-    if cgid == 0 || !scope_enforces_fs(cgid) {
+    if cgid == 0 || !scope_needs_file_open(cgid) {
         return 0;
     }
 
@@ -326,7 +457,16 @@ pub fn file_open(ctx: LsmContext) -> i32 {
         return deny_unevaluated(cgid, Op::FileOpen as u8, -EACCES);
     }
     let plen = resolved_len(ret);
-    check_pathbuf(cgid, Op::FileOpen as u8, is_write_raw, plen)
+    if scope_enforces_fs(cgid) {
+        let rc = check_pathbuf(cgid, Op::FileOpen as u8, is_write_raw, plen);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if scope_enforces_exfil(cgid) {
+        check_exfil_taint_pathbuf(cgid, plen);
+    }
+    0
 }
 
 #[lsm(hook = "bprm_check_security")]

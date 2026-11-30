@@ -335,8 +335,12 @@ never runs with silently-absent enforcement.
   `CompiledPolicy`; `bee-userspace` must then produce an eBPF `EnforcementPlan` before any kernel state
   is touched. `bee validate` runs both stages, so success means the policy is runnable by this backend.
 * **Current eBPF glob support** covers exact/subtree, postfix (`*.ext`), segment (`**/name`), and
-  single-segment bounded-star (`*`) patterns, as well as inode-pinned executables (`!path`). Enabled
-  exfiltration detection is still rejected during enforcement planning. Nothing is silently weakened.
+  single-segment bounded-star (`*`) patterns, as well as inode-pinned executables (`!path`) and
+  scope-wide exfiltration correlation (`[policy.exfiltration]`, correlating allowed sensitive-file
+  opens with subsequent `socket_connect` and `socket_sendmsg` calls). Enabled exfiltration detection
+  with empty `sensitive_paths` fails closed during enforcement planning, and non-eBPF fallback
+  backends (Landlock+seccomp, Seatbelt) fail closed when exfiltration detection is enabled. Nothing
+  is silently weakened.
 * **Path matching sees resolved paths.** LSM hooks mediate opens and path mutations (unlink, rename,
   hard link, mkdir/rmdir, mknod, symlink, truncate, chmod, chown) after path resolution, so
   enforcement is TOCTOU-resistant, though a rule written against a *symlink's* name won't match its
@@ -345,10 +349,17 @@ never runs with silently-absent enforcement.
 * **Capabilities** to load LSM programs: `CAP_BPF + CAP_PERFMON` (possibly `+ CAP_MAC_ADMIN`) or
   `CAP_SYS_ADMIN`. The exact minimal set is kernel-version-dependent — verify empirically per target.
 
-## Not in the MVP
+## Beyond the MVP & remaining boundaries
 
-Exfiltration detection (US3), the Landlock+seccomp degraded fallback, macOS/Windows, and behavior when
-bee runs inside an existing container are out of scope for the MVP (see the spec's assumptions).
+Exfiltration detection (US3 / FR-012) is now enforced in the BPF-LSM backend (correlating
+sensitive-file opens across the scope with subsequent `socket_connect` and `socket_sendmsg` calls,
+including pre-connected sockets). The unprivileged Linux Landlock+seccomp fallback
+(`--sandbox landlock`) and experimental macOS Seatbelt backend (`--sandbox seatbelt`) are also
+implemented, failing closed on capabilities those backends cannot enforce (such as observe mode,
+exfiltration detection, and cgroup resource limits).
+
+Windows support and behavior when bee runs inside an existing container without BPF-LSM or
+delegated cgroup v2 remain out of scope (see the spec's assumptions).
 
 ## License
 

@@ -74,11 +74,8 @@ fn unsupported_plan_is_rejected_before_kernel_probe() {
 }
 
 #[test]
-fn an_inode_pin_now_validates_and_enabled_exfiltration_is_still_rejected() {
-    // 017 flipped the first half. A pinned entry used to be refused here — "eBPF backend cannot
-    // enforce inode-pinned executable" — which made every 016 scanner grant uninstallable, since a
-    // grant is *only* ever a pinned entry. The kernel matches identity now, so this is a policy bee
-    // can actually run.
+fn an_inode_pin_and_configured_exfiltration_validate_while_empty_exfil_fails_closed() {
+    // 017: a pinned entry matches inode identity in the kernel, so it validates cleanly.
     let pinned = policy("pinned", "[policy.exec]\nallow = [\"!sh\"]\n");
     let output = validate(&pinned);
     assert_eq!(
@@ -88,21 +85,89 @@ fn an_inode_pin_now_validates_and_enabled_exfiltration_is_still_rejected() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let exfil = policy("exfil", "[policy.exfiltration]\nenabled = true\n");
-    let output = validate(&exfil);
+    // US3: enabled exfiltration with sensitive_paths validates cleanly.
+    let exfil_ok = policy(
+        "exfil-ok",
+        "[policy.exfiltration]\nenabled = true\nsensitive_paths = [\"/etc/shadow\", \"*.pem\"]\n",
+    );
+    let output = validate(&exfil_ok);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("valid and runnable"));
+
+    // Enabled exfiltration with empty sensitive_paths fails closed.
+    let exfil_empty = policy("exfil-empty", "[policy.exfiltration]\nenabled = true\n");
+    let output = validate(&exfil_empty);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exfiltration"));
+
+    // Enabled exfiltration with >8 sensitive_paths exceeds DENY_MAX_RULES and fails closed.
+    let many_paths = (0..9)
+        .map(|i| format!("\"/tmp/secret-{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let exfil_many = policy(
+        "exfil-many",
+        &format!("[policy.exfiltration]\nenabled = true\nsensitive_paths = [{many_paths}]\n"),
+    );
+    let output = validate(&exfil_many);
     assert_eq!(output.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&output.stderr).contains("exfiltration"));
 }
 
 #[test]
 fn attenuated_child_must_also_be_runnable() {
-    let parent = policy("parent", "[policy.exfiltration]\nenabled = true\n");
-    let child = policy("child", "[policy.exfiltration]\nenabled = true\n");
+    // A child omitting [policy.exfiltration] inherits the parent's enabled flag & sensitive paths.
+    let parent_ok = policy(
+        "parent-ok",
+        "[policy.exfiltration]\nenabled = true\nsensitive_paths = [\"/tmp/secret\"]\n",
+    );
+    let child_silent = policy("child-silent", "");
     let output = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(["validate", "--policy"])
-        .arg(&child)
+        .arg(&child_silent)
         .arg("--parent")
-        .arg(&parent)
+        .arg(&parent_ok)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A parent with enabled=true and empty sensitive_paths is unrunnable; a silent child inherits
+    // that unrunnable exfiltration config and fails closed too.
+    let parent_empty = policy("parent-empty", "[policy.exfiltration]\nenabled = true\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["validate", "--policy"])
+        .arg(&child_silent)
+        .arg("--parent")
+        .arg(&parent_empty)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exfiltration"));
+
+    // Parent (5 paths) + child (4 disjoint paths) = 9 effective paths > DENY_MAX_RULES (8) ⇒ fail closed.
+    let parent_5 = policy(
+        "parent-5",
+        "[policy.exfiltration]\nenabled = true\nsensitive_paths = [\"/tmp/p0\", \"/tmp/p1\", \"/tmp/p2\", \"/tmp/p3\", \"/tmp/p4\"]\n",
+    );
+    let child_4 = policy(
+        "child-4",
+        "[policy.exfiltration]\nenabled = true\nsensitive_paths = [\"/tmp/c0\", \"/tmp/c1\", \"/tmp/c2\", \"/tmp/c3\"]\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["validate", "--policy"])
+        .arg(&child_4)
+        .arg("--parent")
+        .arg(&parent_5)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(64));

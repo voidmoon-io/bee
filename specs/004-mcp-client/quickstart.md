@@ -150,6 +150,70 @@ cargo run -p bee-harness --features mcp --bin bee-repl -- \
 
 ---
 
+## Gate 8 — OAuth 2.1 sign-in for remote servers (MOON-333)
+
+A remote server that only accepts OAuth (for example Linear's `https://mcp.linear.app/mcp`) opts in
+with `auth = "oauth"` in the MCP configuration file that the user configuration's `[mcp] config`
+names. `[mcp]` is user-only, so a repository can never add one.
+
+```toml
+[mcp]
+enabled = true
+allowed_domains = ["mcp.linear.app"]   # also every authorization-server host the server names
+
+[[mcp.servers]]
+name = "linear"
+transport = "streamable_http"
+url = "https://mcp.linear.app/mcp"
+auth = "oauth"
+# [mcp.servers.oauth]
+# client_id = "…"          # a pre-registered client; omit to register dynamically
+# scopes = ["read"]        # omit to request what the server advertises
+```
+
+`auth = "oauth"` and `token_env` are mutually exclusive; configuring both is an error.
+
+**Sign-in is the operator's, never the agent's.**
+
+```sh
+bee mcp login linear              # opens the browser
+bee mcp login linear --no-browser # prints the URL instead
+bee mcp status                    # every server and its auth state; never prints a token
+bee mcp logout linear             # removes the stored sign-in
+```
+
+`login` discovers the authorization server (protected-resource metadata, then authorization-server
+metadata), registers a client when no `client_id` is configured, and waits up to five minutes for the
+redirect on a single-use listener at `http://127.0.0.1:<random port>/callback`. A callback with the
+wrong `state` aborts the sign-in. The authorization server's host must be in `allowed_domains` too:
+bee refuses to sign in or refresh against a host the domain gate does not allow.
+
+**Where credentials live.** One file per server, `$XDG_STATE_HOME/bee/mcp-auth/<name>.json`
+(default `~/.local/state/bee/mcp-auth/`), outside any project root. The directory is 0700 and each
+file 0600, replaced atomically; bee never follows a symlink at either and refuses a file that other
+users can read. The file records the server's canonical URL — changing `url` in the config makes the
+sign-in read as missing — and the authorization-server origin found at login.
+
+**In a session.** bee loads the stored sign-in, refreshes an expired access token (saving the new
+tokens), and sends it on the same domain-gated, redirect-revalidating HTTP client used for bearer
+tokens; cross-origin redirects are refused. A refresh may contact only the authorization-server
+origin recorded at login. A session never opens a browser or starts a sign-in: a server with no
+sign-in, or one whose refresh or token is rejected, fails on its own with
+"run `bee mcp login <name>`" and every other server keeps working.
+
+**Expect** (automated: `tests/mcp_oauth.rs` against a loopback fake authorization server + MCP
+server; `mcp::oauth` unit tests for the store):
+- `bee mcp login` → stored file is 0600; `bee mcp status` shows `oauth: signed in via <origin>`.
+- A session lists the server's tools; after expiry it refreshes and keeps working.
+- Revoked tokens → that server is `failed: … run bee mcp login <name>`; others connect.
+- No token appears in the transcript, the session summary, `bee mcp status`, or a stdio server
+  child's environment.
+
+**Manual** (needs a person and a browser): sign in to Linear's MCP server and list its tools in
+`bee repl`.
+
+---
+
 ## Success-criteria coverage map
 
 | SC | Gate | SC | Gate |

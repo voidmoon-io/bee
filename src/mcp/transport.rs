@@ -27,7 +27,7 @@ use super::policy::McpPolicy;
 /// - caps redirect hops (`<= 5`) and aborts redirect loops;
 /// - re-validates every redirect target URL against `policy` (`allow_host`) and refuses
 ///   loopback/private/link-local/metadata IP SSRF targets and HTTPS-to-HTTP downgrades;
-/// - when `has_bearer_auth` (`token_env`) is configured, refuses any cross-origin redirect
+/// - when `has_bearer_auth` (`token_env` or `auth = "oauth"`) is set, refuses any cross-origin redirect
 ///   (`scheme`, `host`, or `port` differs from `initial_url`).
 pub fn build_remote_http_client(
     policy: &McpPolicy,

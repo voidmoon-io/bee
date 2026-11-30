@@ -417,6 +417,14 @@ pub fn resolve_credits(cwd: &Path, flags: &Flags) -> Result<file::CreditsSection
     resolve_credits_from_layers(&layers, flags)
 }
 
+/// Resolve where the MCP configuration lives (`--mcp-config`, else `[mcp] config`) without requiring
+/// `[provider]`, for `bee mcp`. A project configuration carrying `[mcp]` is refused by
+/// [`file::discover`] as it is for a session, so a repository cannot point sign-in at a server.
+pub fn resolve_mcp_config(cwd: &Path, flags: &Flags) -> Result<Option<PathBuf>, ResolveError> {
+    let layers = file::discover(cwd, flags.config.as_deref())?;
+    Ok(Merged::build(&layers, flags).mcp_config.map(|(p, _)| p))
+}
+
 /// Pure core of [`resolve_credits`] over already-discovered layers.
 pub fn resolve_credits_from_layers(
     layers: &[Layer],

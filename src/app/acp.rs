@@ -339,6 +339,8 @@ fn add_client_mcp(
             env: s.env.into_iter().collect(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };

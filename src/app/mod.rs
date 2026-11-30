@@ -19,6 +19,9 @@ pub mod findings;
 // `bee http` — the operator's view of recorded HTTP traffic (019-http-intercept US9).
 #[cfg(feature = "intercept")]
 pub mod http;
+// `bee mcp` — operator sign-in for OAuth MCP servers (MOON-333). Gated with the MCP runtime.
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod metrics;
 pub mod repl;
 pub mod run;

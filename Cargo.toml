@@ -121,7 +121,9 @@ concurrent = ["enforce"]
 # no MCP code compiles and `rmcp` never enters bee-core/bee-common's tree unless this is enabled. Gates
 # the optional `rmcp` dep below. Stdio (`transport-child-process`) ships first; the remote
 # Streamable-HTTP transport feature is added with the domain-gating slice (US9, task T024).
-mcp = ["dep:rmcp"]
+# `http` is the request/response type rmcp's OAuth HTTP-client hook speaks (MOON-333); it is already
+# in the tree through reqwest/hyper, at the same 1.x version.
+mcp = ["dep:rmcp", "dep:http"]
 # ACP (026): `bee acp`, bee as an Agent Client Protocol agent for clients such as t3code. The library
 # is runtime-neutral; tokio-util adapts tokio's stdio to its `futures` I/O.
 acp = ["dep:agent-client-protocol", "dep:tokio-util", "tokio/io-std", "tokio/io-util"]
@@ -282,10 +284,13 @@ tachyonfx = { version = "0.25", default-features = false, features = [
 # enable the SERVER, not the client — we add `client` explicitly. `transport-child-process` is the
 # sandboxed stdio transport (research R3); `transport-streamable-http-client-reqwest` is the
 # domain-gated remote transport (US9 — rmcp 2.x removed the SSE client, so `transport = "sse"` is a
-# deprecated alias routed here, research R2).
+# deprecated alias routed here, research R2). `auth` is rmcp's OAuth 2.1 client (MOON-333): discovery,
+# dynamic registration, PKCE, token exchange and refresh. It adds `oauth2` (no default features, so no
+# HTTP or TLS stack of its own) and `url`; every OAuth request still goes through bee's reqwest client.
 agent-client-protocol = { version = "5.1", default-features = false, optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
-rmcp = { version = "2.2", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"], optional = true }
+rmcp = { version = "2.2", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"], optional = true }
+http = { version = "1", optional = true }
 
 # Markdown → ratatui `Text` (010, application package only — MUST NOT propagate to bee-core/bee-common).
 # Optional + `tui`-gated, like every other terminal dep. NOT the `ratatui-markdown` crate: that one

@@ -23,6 +23,8 @@ async fn mcp_summary_reports_servers_and_domain_policy() {
         env: Default::default(),
         url: Some("https://mcp.evil.dev/tools".into()), // not in the allowlist → refused, no network
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     };

@@ -29,6 +29,27 @@ impl McpTransport {
     }
 }
 
+/// How bee authenticates to a remote MCP server, beyond the static `token_env` bearer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuth {
+    /// OAuth 2.1 (authorization code + PKCE). The operator signs in with `bee mcp login <name>`;
+    /// a session only ever loads, refreshes, and uses the stored credentials (MOON-333).
+    Oauth,
+}
+
+/// Optional `oauth` table of a server with `auth = "oauth"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthConfig {
+    /// A pre-registered client id. When absent, `bee mcp login` registers one dynamically.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Scopes to request. When absent, the scopes the server advertises are requested.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+}
+
 /// One `[[mcp.servers]]` entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -53,6 +74,12 @@ pub struct McpServerConfig {
     /// **Name** of the env var holding the Bearer token (never the token itself; FR-041).
     #[serde(default)]
     pub token_env: Option<String>,
+    /// `auth = "oauth"` opts a remote server into OAuth 2.1. Mutually exclusive with `token_env`.
+    #[serde(default)]
+    pub auth: Option<McpAuth>,
+    /// Settings for `auth = "oauth"`; only valid together with it.
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
 
     // --- tool filtering (convenience, not a security boundary) ---
     /// If set, only these bare tool names are exposed.
@@ -78,6 +105,11 @@ impl McpServerConfig {
             }
         }
         true
+    }
+
+    /// Whether this server signs in with OAuth (`auth = "oauth"`).
+    pub fn uses_oauth(&self) -> bool {
+        self.auth == Some(McpAuth::Oauth)
     }
 
     /// Semantic validation for one server entry. Returns a human-readable error string on failure
@@ -121,6 +153,51 @@ impl McpServerConfig {
                 }
             }
         }
+        self.validate_auth()
+    }
+
+    fn validate_auth(&self) -> Result<(), String> {
+        let name = &self.name;
+        if !self.uses_oauth() {
+            if self.oauth.is_some() {
+                return Err(format!(
+                    "mcp server '{name}': an `oauth` table requires `auth = \"oauth\"`"
+                ));
+            }
+            return Ok(());
+        }
+        if !self.transport.is_remote() {
+            return Err(format!(
+                "mcp server '{name}': `auth = \"oauth\"` is only for remote servers, not stdio"
+            ));
+        }
+        if self.token_env.is_some() {
+            return Err(format!(
+                "mcp server '{name}': `auth = \"oauth\"` and `token_env` are mutually exclusive \
+                 — use one way of authenticating"
+            ));
+        }
+        if let Some(oauth) = &self.oauth {
+            if oauth
+                .client_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            {
+                return Err(format!(
+                    "mcp server '{name}': `oauth.client_id` must not be empty"
+                ));
+            }
+            if let Some(scopes) = &oauth.scopes {
+                if scopes
+                    .iter()
+                    .any(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace()))
+                {
+                    return Err(format!(
+                        "mcp server '{name}': each `oauth.scopes` entry must be one non-empty scope"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -139,6 +216,8 @@ mod tests {
             env: BTreeMap::new(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: Some(vec!["read".into(), "write".into()]),
             denied_tools: Some(vec!["write".into()]),
         };
@@ -160,6 +239,8 @@ mod tests {
             env: BTreeMap::new(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };
@@ -183,9 +264,130 @@ mod tests {
             env: BTreeMap::new(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };
         assert!(c.validate().is_err());
+    }
+
+    fn parse_server(toml_text: &str) -> McpServerConfig {
+        toml::from_str(toml_text).expect("server entry parses")
+    }
+
+    #[test]
+    fn oauth_server_parses_and_validates() {
+        let c = parse_server(
+            r#"
+            name = "linear"
+            transport = "streamable_http"
+            url = "https://mcp.linear.app/mcp"
+            auth = "oauth"
+            [oauth]
+            client_id = "pre-registered"
+            scopes = ["read", "write"]
+            "#,
+        );
+        assert!(c.uses_oauth());
+        let oauth = c.oauth.as_ref().unwrap();
+        assert_eq!(oauth.client_id.as_deref(), Some("pre-registered"));
+        assert_eq!(oauth.scopes.as_deref().unwrap(), ["read", "write"]);
+        c.validate().unwrap();
+
+        let bare = parse_server(
+            r#"
+            name = "linear"
+            transport = "streamable_http"
+            url = "https://mcp.linear.app/mcp"
+            auth = "oauth"
+            "#,
+        );
+        bare.validate().unwrap();
+        assert!(bare.oauth.is_none());
+    }
+
+    #[test]
+    fn oauth_and_token_env_are_mutually_exclusive() {
+        let c = parse_server(
+            r#"
+            name = "linear"
+            transport = "streamable_http"
+            url = "https://mcp.linear.app/mcp"
+            auth = "oauth"
+            token_env = "LINEAR_TOKEN"
+            "#,
+        );
+        let err = c.validate().unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn oauth_rejects_stdio_stray_table_and_bad_values() {
+        let stdio = parse_server(
+            r#"
+            name = "fs"
+            transport = "stdio"
+            command = "srv"
+            auth = "oauth"
+            "#,
+        );
+        assert!(stdio.validate().unwrap_err().contains("only for remote"));
+
+        let stray = parse_server(
+            r#"
+            name = "x"
+            transport = "streamable_http"
+            url = "https://x.test/mcp"
+            [oauth]
+            client_id = "abc"
+            "#,
+        );
+        assert!(stray.validate().unwrap_err().contains("requires `auth"));
+
+        let empty_id = parse_server(
+            r#"
+            name = "x"
+            transport = "streamable_http"
+            url = "https://x.test/mcp"
+            auth = "oauth"
+            [oauth]
+            client_id = " "
+            "#,
+        );
+        assert!(empty_id.validate().is_err());
+
+        let bad_scope = parse_server(
+            r#"
+            name = "x"
+            transport = "streamable_http"
+            url = "https://x.test/mcp"
+            auth = "oauth"
+            [oauth]
+            scopes = ["read write"]
+            "#,
+        );
+        assert!(bad_scope.validate().is_err());
+
+        assert!(toml::from_str::<McpServerConfig>(
+            r#"
+            name = "x"
+            transport = "streamable_http"
+            url = "https://x.test/mcp"
+            auth = "basic"
+            "#
+        )
+        .is_err());
+        assert!(toml::from_str::<McpServerConfig>(
+            r#"
+            name = "x"
+            transport = "streamable_http"
+            url = "https://x.test/mcp"
+            auth = "oauth"
+            [oauth]
+            client_secret = "nope"
+            "#
+        )
+        .is_err());
     }
 }

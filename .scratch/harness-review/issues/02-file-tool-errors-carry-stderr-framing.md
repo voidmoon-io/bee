@@ -1,6 +1,6 @@
 # File-tool errors are framed as child stderr: leading blank line + `[stderr]`
 
-Status: ready-for-agent
+Status: fixed-unverified (not compiled — verify at restart)
 Severity: low (token noise; confusing to the model)
 
 ## Probe
@@ -19,3 +19,9 @@ When stdout is empty, the error is just the message: `read_file: …: No such fi
 Generally: only emit the `[stderr]` separator when there is stdout to separate it from (match
 `run_shell_streaming`). `repl/summary.rs`, `episode.rs:82` and `consult.rs:651` parse this
 framing — update them together.
+
+## Comments
+- Fixed in `exec::child_result`: a *failed* child with empty stdout returns its stderr unframed.
+  Successes with stderr, and failures with both streams, keep `\n[stderr]\n` (consult.rs splits on it).
+  summary.rs/episode.rs already tolerate both shapes. Tests: `hardening::a_failed_child_with_only_stderr_is_its_message_unframed`,
+  `repl::summary` edit_file preview case. Live check: `read_file /nope` → first line is the message.

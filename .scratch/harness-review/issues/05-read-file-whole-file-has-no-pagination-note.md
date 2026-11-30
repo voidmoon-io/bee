@@ -1,6 +1,6 @@
 # read_file with no range returns the whole file; the context cap then cuts it blind
 
-Status: needs-triage
+Status: fixed-unverified (not compiled — verify at restart)
 Severity: medium (wastes ~24 KB of context per read; loses line numbers)
 
 ## Probe
@@ -18,3 +18,11 @@ from the worker, which shows the whole file.
 read_file sets `max_bytes` (fileops `ReadRequest::max_bytes`) to the context's result cap, so the
 worker stops on a line boundary itself and emits `[lines 1-N of 5000; continue with offset=N+1]`.
 The context cap then never has to elide a read_file result.
+
+## Comments
+- Fixed: `ContextManager::prepare` publishes `result_cap()` (`tools::files::set_read_budget`);
+  `read_file` sets `max_bytes = min(cap, DEFAULT_OUTPUT_CAP) - 1024` (floor 2 KiB), so the worker
+  stops on a line and emits `[lines 1-N of M; continue with offset=N+1]`.
+  Test: `tools::files::tests::a_read_fits_the_published_context_cap_with_room_for_its_note`.
+- Live check: `read_file /tmp/beeprobe/big.txt` (5000 lines) → no `[bee: … cut from the middle]`
+  marker; ends with a continue note.

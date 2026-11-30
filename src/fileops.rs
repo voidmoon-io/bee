@@ -984,10 +984,59 @@ fn is_readable_file(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Truncate (or create) the file and write the content, as `tee` did. When `structured_output` is
-/// set, reads up to 256 KiB of an existing text file over the same write-enabled descriptor so an
-/// overwrite diff can be returned without an extra `file_open` event.
+/// Create `path`'s missing parent directories, outermost first, returning those it made. Each
+/// `mkdir` runs in the worker, inside the scope, so the policy decides every directory, not just
+/// the file. A parent whose existence cannot be checked (e.g. denied) is left alone: the write that
+/// follows reports the real error.
+fn create_parents(path: &str) -> Result<Vec<std::path::PathBuf>, (std::path::PathBuf, io::Error)> {
+    let mut missing = Vec::new();
+    let mut dir = std::path::Path::new(path).parent();
+    while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        match std::fs::metadata(d) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(d.to_path_buf()),
+            _ => break,
+        }
+        dir = d.parent();
+    }
+    missing.reverse();
+    for d in &missing {
+        match std::fs::create_dir(d) {
+            Ok(()) => {}
+            // Another writer made it between the check and here: as good as ours.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => return Err((d.clone(), e)),
+        }
+    }
+    Ok(missing)
+}
+
+/// `" (created dir/, dir/sub/)"` for the directories a write made, or `""`.
+fn created_note(dirs: &[std::path::PathBuf]) -> String {
+    if dirs.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = dirs.iter().map(|d| format!("{}/", d.display())).collect();
+    format!(" (created {})", list.join(", "))
+}
+
+/// Truncate (or create) the file and write the content, as `tee` did. Missing parent directories
+/// are created first ([`create_parents`]). When `structured_output` is set, reads up to 256 KiB of
+/// an existing text file over the same write-enabled descriptor so an overwrite diff can be
+/// returned without an extra `file_open` event.
 fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let created = match create_parents(&req.path) {
+        Ok(created) => created,
+        Err((dir, e)) => {
+            let _ = writeln!(
+                err,
+                "write_file: {}: creating directory {}: {e}",
+                req.path,
+                dir.display()
+            );
+            return 2;
+        }
+    };
+    let note = created_note(&created);
     if !req.structured_output {
         let written = std::fs::OpenOptions::new()
             .write(true)
@@ -1002,7 +1051,12 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
             let _ = writeln!(err, "write_file: {}: {e}", req.path);
             return 2;
         }
-        let _ = writeln!(out, "wrote {} bytes to {}", req.content.len(), req.path);
+        let _ = writeln!(
+            out,
+            "wrote {} bytes to {}{note}",
+            req.content.len(),
+            req.path
+        );
         return 0;
     }
 
@@ -1096,7 +1150,7 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
         None
     };
 
-    let content = format!("wrote {} bytes to {}\n", req.content.len(), req.path);
+    let content = format!("wrote {} bytes to {}{note}\n", req.content.len(), req.path);
     emit_worker_output(true, content, diff, out);
     0
 }
@@ -2088,6 +2142,53 @@ mod tests {
         assert_eq!(code, 2);
         assert!(out.is_empty());
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn a_write_creates_missing_parent_directories_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a/b/c.txt");
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "write",
+            "path": file,
+            "content": "hi",
+        }));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi");
+        assert_eq!(
+            out,
+            format!(
+                "wrote 2 bytes to {} (created {}/, {}/)\n",
+                file.display(),
+                dir.path().join("a").display(),
+                dir.path().join("a/b").display()
+            )
+        );
+
+        // Parents already there: no note.
+        let (code, out, _) = run_json(serde_json::json!({
+            "op": "write",
+            "path": file,
+            "content": "again",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0);
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed.content,
+            format!("wrote 5 bytes to {}\n", file.display())
+        );
+
+        // A parent that is a file: the mkdir fails and names the directory.
+        let blocker = dir.path().join("plain");
+        std::fs::write(&blocker, "").unwrap();
+        let (code, _, err) = run_json(serde_json::json!({
+            "op": "write",
+            "path": blocker.join("x/y.txt"),
+            "content": "",
+        }));
+        assert_eq!(code, 2);
+        assert!(err.contains("write_file:"), "{err}");
     }
 
     #[test]

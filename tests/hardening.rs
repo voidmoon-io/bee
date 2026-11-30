@@ -364,6 +364,26 @@ async fn a_shell_timeout_keeps_what_was_printed_and_kills_the_group() {
 }
 
 #[tokio::test]
+async fn a_failed_child_with_only_stderr_is_its_message_unframed() {
+    // harness-review 02: every file-worker error came back as "\n[stderr]\nread_file: …", so the
+    // first line the model and the result card saw was `[stderr]`.
+    let sandbox = Sandbox::host(vec![]);
+    let only_err = sh_child(&sandbox, "echo 'read_file: x: No such file' >&2; exit 2").await;
+    assert!(only_err.is_error);
+    assert_eq!(only_err.content, "read_file: x: No such file\n");
+    // Both streams, or stderr from a success: the marker still separates them.
+    let both = sh_child(&sandbox, "echo out; echo err >&2; exit 2").await;
+    assert_eq!(both.content, "out\n\n[stderr]\nerr\n");
+    let warned = sh_child(&sandbox, "echo warn >&2").await;
+    assert!(!warned.is_error);
+    assert_eq!(warned.content, "\n[stderr]\nwarn\n");
+}
+
+async fn sh_child(sandbox: &Sandbox, script: &str) -> bee::tools::ToolResult {
+    bee::tools::exec::run_child(sandbox, "sh", &["-c".into(), script.into()], None, 4096).await
+}
+
+#[tokio::test]
 async fn noisy_both_pipes_are_drained_and_bounded() {
     let result = bee::tools::exec::run_child(
         &Sandbox::host(vec![]),

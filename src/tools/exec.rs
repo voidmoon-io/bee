@@ -694,14 +694,20 @@ fn child_result(
         Err(e) => return ToolResult::error(format!("{program}: {e}")),
     };
     let mut text = String::from_utf8_lossy(&out.bytes).into_owned();
-    if err.total > 0 {
+    // A failed child that printed nothing on stdout (every `file-worker` error) is its stderr,
+    // unframed: a leading blank line and `[stderr]` would only make `[stderr]` the first thing the
+    // model and the result card see (harness-review 02). Otherwise the marker separates the two.
+    let bare = out.total == 0 && !status.success();
+    let marker = if err.total == 0 || bare {
+        0
+    } else {
         text.push_str("\n[stderr]\n");
+        10
+    };
+    if err.total > 0 {
         text.push_str(&String::from_utf8_lossy(&err.bytes));
     }
-    let total = out
-        .total
-        .saturating_add(err.total)
-        .saturating_add(if err.total > 0 { 10 } else { 0 });
+    let total = out.total.saturating_add(err.total).saturating_add(marker);
     let mut result =
         crate::transcript::tool_result_from_output(text, status.code(), !status.success(), cap);
     if total > cap {

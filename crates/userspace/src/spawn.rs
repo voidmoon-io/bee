@@ -53,11 +53,17 @@ pub fn is_privileged_target(path: &Path) -> io::Result<bool> {
 }
 
 /// Detect a non-empty `security.capability` xattr (file capabilities).
+#[cfg(target_os = "linux")]
 fn has_file_caps(path: &CString) -> bool {
     let name = c"security.capability";
     // SAFETY: null value pointer with size 0 asks only for the attribute size; -1/ENODATA if absent.
     let rc = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
     rc > 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_file_caps(_path: &CString) -> bool {
+    false
 }
 
 /// Build a `Command` that hardens the child (in `pre_exec`, between fork and exec) after refusing a
@@ -71,6 +77,22 @@ pub fn hardened_command<F>(
 where
     F: Fn() -> io::Result<()> + Send + Sync + 'static,
 {
+    hardened_command_with_hooks::<F, fn() -> io::Result<()>>(program, args, cgroup_move, None)
+}
+
+/// Like [`hardened_command`], with both a `pre_harden` hook (runs BEFORE `pre_exec_hardening` and
+/// `drop_privileges`, e.g. cgroup join or userns mount-mask setup) and a `post_harden` hook (runs
+/// AFTER `PR_SET_NO_NEW_PRIVS` and capability drop, e.g. `landlock_restrict_self` + seccomp).
+pub fn hardened_command_with_hooks<F1, F2>(
+    program: &str,
+    args: &[String],
+    pre_harden: Option<F1>,
+    post_harden: Option<F2>,
+) -> Result<Command, SpawnError>
+where
+    F1: Fn() -> io::Result<()> + Send + Sync + 'static,
+    F2: Fn() -> io::Result<()> + Send + Sync + 'static,
+{
     let resolved = resolve_in_path(program).ok_or_else(|| SpawnError::NotFound(program.into()))?;
     if is_privileged_target(&resolved)? {
         return Err(SpawnError::PrivilegedTarget(resolved.display().to_string()));
@@ -78,30 +100,38 @@ where
 
     let mut cmd = Command::new(&resolved);
     cmd.args(args);
-    // Strip LD_* in the PARENT (fork-safe): remove them from the child's environment before exec.
-    // Doing this in pre_exec would deadlock — env access takes locks and allocates, which is unsafe
-    // after fork() in a multithreaded process.
+    // Strip LD_* (and DYLD_* on macOS) in the PARENT (fork-safe): remove them from the child's
+    // environment before exec. Doing this in pre_exec would deadlock — env access takes locks and
+    // allocates, which is unsafe after fork() in a multithreaded process.
     for key in crate::hardening::ld_env_keys(std::env::vars().map(|(k, _)| k)) {
         cmd.env_remove(key);
     }
+    #[cfg(target_os = "macos")]
+    for (key, _) in std::env::vars() {
+        if key.starts_with("DYLD_") {
+            cmd.env_remove(key);
+        }
+    }
     // SAFETY: the pre_exec closure runs in the forked child before exec and issues only
-    // async-signal-safe operations: the raw setrlimit/prctl/capset syscalls in `pre_exec_hardening`
-    // and `drop_privileges`, plus the caller-supplied cgroup join (which, under the enforce feature,
-    // must itself use raw open/write syscalls — not std::fs — to stay fork-safe).
+    // async-signal-safe operations: the caller's hooks plus raw setrlimit/prctl syscalls in
+    // `pre_exec_hardening` and `drop_privileges`.
     unsafe {
         cmd.pre_exec(move || {
-            // The cgroup join goes FIRST: writing the scope's `cgroup.procs` needs the launcher's
-            // authority, and `drop_privileges` is about to discard it. Joining afterwards would
-            // fail with EACCES and — because the error propagates — turn every enforced spawn into
-            // a spawn failure.
-            if let Some(join) = &cgroup_move {
-                join()?;
+            // `pre_harden` runs FIRST: cgroup join needs launcher privileges, and userns uid_map
+            // setup needs `PR_SET_DUMPABLE` not yet cleared to 0.
+            if let Some(pre) = &pre_harden {
+                pre()?;
             }
             crate::hardening::pre_exec_hardening()?;
             // Only now shed privilege, so the child cannot exec its way to a capability the policy
             // never granted or wield CAP_SYS_ADMIN/CAP_BPF to detach bee's own LSM (FR-015). The DAC
             // pair is kept so file access still flows through the LSM hook — see `drop_privileges`.
             crate::hardening::drop_privileges()?;
+            // `post_harden` runs AFTER `PR_SET_NO_NEW_PRIVS` is set (required by Landlock and
+            // seccomp filter installation).
+            if let Some(post) = &post_harden {
+                post()?;
+            }
             Ok(())
         });
     }

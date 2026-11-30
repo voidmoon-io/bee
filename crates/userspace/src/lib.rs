@@ -10,35 +10,51 @@
 //!   embeds the eBPF programs, attaches the LSM hooks ([`loader`]), populates per-scope maps, and
 //!   streams audit events ([`events`]).
 
+#[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod detect;
+#[cfg(target_os = "linux")]
 pub mod events;
 // Pre-exec / pre-main process hardening (FR-011). Was its own package until consolidation issue
 // 07: one source file, one consumer (`spawn`), and none of the runtime, kernel, `no_std`, or
 // BPF-target constraints that earn the other crates their separation.
 pub mod hardening;
+#[cfg(target_os = "linux")]
 pub mod kbtf;
+#[cfg(target_os = "linux")]
+pub mod landlock;
+#[cfg(target_os = "linux")]
 pub mod loader;
 pub mod plan;
+#[cfg(target_os = "linux")]
 pub mod reload;
 pub mod resolve;
+pub mod seatbelt;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
 pub mod spawn;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub mod async_events;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub mod audit_demux;
 
 pub use bee_common::ScopeMode;
-pub use detect::{detect, Support};
+pub use detect::{detect, detect_all, BackendSupport, SandboxBackend, Support};
+#[cfg(target_os = "linux")]
+pub use landlock::{LandlockPlan, LandlockPlanError};
 pub use plan::{filesystem_allows_write, EnforcementPlan, PlanError};
+#[cfg(target_os = "linux")]
 pub use reload::ReloadError;
 pub use resolve::SystemResolver;
-pub use spawn::{hardened_command, SpawnError};
+pub use seatbelt::{SeatbeltPlan, SeatbeltPlanError};
+#[cfg(target_os = "linux")]
+pub use seccomp::SeccompFilter;
+pub use spawn::{hardened_command, hardened_command_with_hooks, SpawnError};
 
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub use async_events::AsyncAuditStream;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub use audit_demux::{AuditDemux, AuditSubscription};
 
 use thiserror::Error;
@@ -77,23 +93,24 @@ pub struct Engine {
     #[cfg(feature = "enforce")]
     ebpf: std::mem::ManuallyDrop<aya::Ebpf>,
     #[cfg(feature = "enforce")]
-    scope_paths: Vec<std::path::PathBuf>,
+    scope_paths: Vec<(std::path::PathBuf, u64)>,
 }
 
 #[cfg(feature = "enforce")]
 impl Drop for Engine {
     fn drop(&mut self) {
-        for path in &self.scope_paths {
-            if !path.exists() {
-                continue;
+        let tracked = std::mem::take(&mut self.scope_paths);
+        for (path, cgroup_id) in tracked {
+            if path.exists() {
+                if let Err(error) = cgroup::kill_scope_cgroup(&path) {
+                    // Detaching would remove enforcement from surviving children. Keep the link
+                    // descriptors open for the rest of this process's lifetime instead.
+                    eprintln!("bee: retaining enforcement after failed scope cleanup: {error}");
+                    return;
+                }
+                let _ = cgroup::teardown_scope_cgroup(&path);
             }
-            if let Err(error) = cgroup::kill_scope_cgroup(path) {
-                // Detaching would remove enforcement from surviving children. Keep the link
-                // descriptors open for the rest of this process's lifetime instead.
-                eprintln!("bee: retaining enforcement after failed scope cleanup: {error}");
-                return;
-            }
-            let _ = cgroup::teardown_scope_cgroup(path);
+            let _ = reload::cleanup(&mut AyaScopeMaps(&mut self.ebpf), cgroup_id);
         }
         // SAFETY: this is the sole owner, and all owned scopes are confirmed empty.
         unsafe {
@@ -144,10 +161,36 @@ impl Engine {
         parent_cgroup: &str,
         plan: &EnforcementPlan,
     ) -> Result<Scope, ScopeError> {
+        cgroup::enable_parent_controllers(std::path::Path::new(parent_cgroup), &plan.limits)?;
         let path = cgroup::create_scope_cgroup(parent_cgroup, scope_id)?;
-        self.scope_paths.push(path.clone());
-        let cgroup_id = cgroup::cgroup_id(&path)?;
+        if let Err(e) = cgroup::apply_scope_limits(&path, &plan.limits) {
+            let _ = cgroup::teardown_scope_cgroup(&path);
+            return Err(ScopeError::Cgroup(e));
+        }
+        let cgroup_id = match cgroup::cgroup_id(&path) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = cgroup::teardown_scope_cgroup(&path);
+                return Err(ScopeError::Cgroup(e));
+            }
+        };
 
+        if let Err(e) = self.insert_scope_maps(cgroup_id, plan) {
+            let _ = reload::cleanup(&mut AyaScopeMaps(&mut self.ebpf), cgroup_id);
+            let _ = cgroup::teardown_scope_cgroup(&path);
+            return Err(e);
+        }
+
+        self.scope_paths.push((path.clone(), cgroup_id));
+        Ok(Scope { path, cgroup_id })
+    }
+
+    #[cfg(feature = "enforce")]
+    fn insert_scope_maps(
+        &mut self,
+        cgroup_id: u64,
+        plan: &EnforcementPlan,
+    ) -> Result<(), ScopeError> {
         // Planning has already validated all capabilities and encoded the mode/flags.
         {
             let map = self
@@ -202,7 +245,7 @@ impl Engine {
                 .map_err(|e| ScopeError::Map(e.to_string()))?;
         }
 
-        Ok(Scope { path, cgroup_id })
+        Ok(())
     }
 
     /// Re-populate an already-created scope's rule maps from `plan` (007-dynamic-grants), supporting
@@ -223,7 +266,27 @@ impl Engine {
         cgroup_id: u64,
         plan: &EnforcementPlan,
     ) -> Result<(), ReloadError> {
+        if !plan.limits.is_empty() {
+            if let Some((path, _)) = self.scope_paths.iter().find(|(_, id)| *id == cgroup_id) {
+                if let Some(parent) = path.parent() {
+                    cgroup::enable_parent_controllers(parent, &plan.limits)
+                        .map_err(|e| ReloadError::Refused(format!("cgroup controllers: {e}")))?;
+                }
+                cgroup::apply_scope_limits(path, &plan.limits)
+                    .map_err(|e| ReloadError::Refused(format!("cgroup limits: {e}")))?;
+            }
+        }
         reload::apply(&mut AyaScopeMaps(&mut self.ebpf), cgroup_id, plan)
+    }
+
+    /// Remove all BPF map entries (`NET_ALLOW`, `FS_DENY`, `EXEC_ALLOW`, `SCOPES`) for a torn-down
+    /// scope and forget its tracked path (f045).
+    #[cfg(feature = "enforce")]
+    pub fn remove_scope_maps(&mut self, cgroup_id: u64) -> Result<(), ScopeError> {
+        let res =
+            reload::cleanup(&mut AyaScopeMaps(&mut self.ebpf), cgroup_id).map_err(ScopeError::Map);
+        self.scope_paths.retain(|(_, id)| *id != cgroup_id);
+        res
     }
 
     /// Take ownership of the audit ring buffer as a synchronous reader (call once). (enforce feature)
@@ -324,6 +387,9 @@ impl reload::ScopeMaps for AyaScopeMaps<'_> {
         meta: bee_common::layout::ScopeMeta,
     ) -> Result<(), String> {
         self.set("SCOPES", cgroup_id, meta)
+    }
+    fn remove_meta(&mut self, cgroup_id: u64) -> Result<(), String> {
+        self.remove::<u64, bee_common::layout::ScopeMeta>("SCOPES", &cgroup_id)
     }
     fn fs(&self, cgroup_id: u64) -> Result<Option<bee_common::layout::DenyList>, String> {
         self.get("FS_DENY", cgroup_id)

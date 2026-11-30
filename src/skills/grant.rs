@@ -218,6 +218,7 @@ mod tests {
             defaults: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            limits: Default::default(),
         };
         for (path, access) in fs {
             p.filesystem.insert(path.to_string(), *access);

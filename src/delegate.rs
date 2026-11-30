@@ -1473,6 +1473,7 @@ mod tests {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            limits: Default::default(),
         }
     }
 

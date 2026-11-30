@@ -5,9 +5,152 @@
 //! unit-tested with fixtures; [`detect`] wires it to the real `/proc` and `/sys` files.
 
 use std::fmt;
+use std::str::FromStr;
+
+/// Explicit sandbox enforcement backend chosen by the operator (`--sandbox` / `[sandbox] backend`).
+///
+/// Bee never silently downgrades from one backend to another (Constitution I).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SandboxBackend {
+    /// Linux eBPF-LSM + cgroup v2 scope (default; requires `--features enforce`, BPF-LSM kernel,
+    /// and privileges to load eBPF programs).
+    Ebpf,
+    /// Unprivileged Linux Landlock + seccomp filter (works without `--features enforce` or root).
+    Landlock,
+    /// Experimental macOS Seatbelt (`/usr/bin/sandbox-exec`). Fails closed on non-macOS hosts.
+    Seatbelt,
+    /// Hardened, credential-stripped host processes with no kernel scope (explicitly requested).
+    Host,
+}
+
+impl SandboxBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ebpf => "ebpf",
+            Self::Landlock => "landlock",
+            Self::Seatbelt => "seatbelt",
+            Self::Host => "host",
+        }
+    }
+}
+
+impl fmt::Display for SandboxBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SandboxBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ebpf" => Ok(Self::Ebpf),
+            "landlock" => Ok(Self::Landlock),
+            "seatbelt" => Ok(Self::Seatbelt),
+            "host" => Ok(Self::Host),
+            other => Err(format!(
+                "unknown sandbox backend '{other}' (expected one of: ebpf, landlock, seatbelt, host)"
+            )),
+        }
+    }
+}
 
 /// Minimum kernel for BPF LSM programs.
 pub const MIN_KERNEL: (u32, u32) = (5, 7);
+
+/// Combined support probe across all sandbox backends (`bee check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendSupport {
+    /// eBPF-LSM + cgroup v2 support gates.
+    pub ebpf: Support,
+    /// Linux Landlock ABI version (`Some(abi)` when ABI >= 1, `None` when unavailable).
+    pub landlock_abi: Option<u32>,
+    /// Whether unprivileged `CLONE_NEWUSER | CLONE_NEWNS` mount masks succeed (required for
+    /// nested carve-outs under Landlock).
+    pub landlock_userns: bool,
+    /// Whether Linux `SECCOMP_MODE_FILTER` (`SECCOMP_RET_ERRNO`) is supported.
+    pub seccomp_filter: bool,
+    /// Whether macOS Seatbelt (`/usr/bin/sandbox-exec`) is available.
+    pub seatbelt_available: bool,
+}
+
+impl BackendSupport {
+    /// Whether `backend` can run on this host (not counting build-time Cargo features like
+    /// `--features enforce`).
+    pub fn is_backend_supported(&self, backend: SandboxBackend) -> bool {
+        match backend {
+            SandboxBackend::Ebpf => self.ebpf.is_supported(),
+            SandboxBackend::Landlock => self.landlock_abi.is_some() && self.seccomp_filter,
+            SandboxBackend::Seatbelt => self.seatbelt_available,
+            SandboxBackend::Host => true,
+        }
+    }
+}
+
+impl fmt::Display for BackendSupport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{}", self.ebpf)?;
+        match self.landlock_abi {
+            Some(abi) => {
+                let userns = if self.landlock_userns {
+                    "available"
+                } else {
+                    "restricted (no nested carve-out masks)"
+                };
+                writeln!(
+                    f,
+                    "landlock         [PASS] ABI v{abi} (userns mount masks: {userns})"
+                )?;
+            }
+            None => {
+                writeln!(f, "landlock         [FAIL] unavailable")?;
+            }
+        }
+        writeln!(
+            f,
+            "seccomp filter   [{}]",
+            if self.seccomp_filter { "PASS" } else { "FAIL" }
+        )?;
+        write!(
+            f,
+            "macos seatbelt   [{}]{}",
+            if self.seatbelt_available {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            if cfg!(target_os = "macos") {
+                ""
+            } else {
+                " macOS only"
+            }
+        )
+    }
+}
+
+/// Probe all sandbox backends on the running host.
+pub fn detect_all() -> BackendSupport {
+    let ebpf = detect();
+    #[cfg(target_os = "linux")]
+    let (landlock_abi, landlock_userns, seccomp_filter) = (
+        crate::landlock::probe_abi(),
+        crate::landlock::probe_userns(),
+        crate::seccomp::probe_seccomp(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (landlock_abi, landlock_userns, seccomp_filter) = (None, false, false);
+
+    let seatbelt_available = crate::seatbelt::probe_available();
+
+    BackendSupport {
+        ebpf,
+        landlock_abi,
+        landlock_userns,
+        seccomp_filter,
+        seatbelt_available,
+    }
+}
 
 /// Result of the support probe. Enforcement is available only when every gate passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +231,10 @@ pub fn detect() -> Support {
 
     // Validate compiled kernel struct offsets against the running kernel's BTF (fail-closed: a
     // mismatch would make the eBPF probe read the wrong fields and fail open).
+    #[cfg(target_os = "linux")]
     let offset_check = crate::kbtf::check_running();
+    #[cfg(not(target_os = "linux"))]
+    let offset_check: Result<(), String> = Err("eBPF LSM is only supported on Linux".into());
     let offsets_ok = offset_check.is_ok();
     let offset_reason = offset_check.err();
 
@@ -175,5 +321,48 @@ mod tests {
             reason: Some("old kernel".into()),
         };
         assert!(!s.is_supported());
+    }
+
+    #[test]
+    fn sandbox_backend_parse_and_display() {
+        for (raw, expected) in [
+            ("ebpf", SandboxBackend::Ebpf),
+            ("EBPF", SandboxBackend::Ebpf),
+            ("landlock", SandboxBackend::Landlock),
+            ("seatbelt", SandboxBackend::Seatbelt),
+            ("host", SandboxBackend::Host),
+        ] {
+            let parsed: SandboxBackend = raw.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), expected.as_str());
+        }
+        assert!("bogus".parse::<SandboxBackend>().is_err());
+    }
+
+    #[test]
+    fn backend_support_reports_each_backend() {
+        let ebpf = Support {
+            kernel_ok: true,
+            bpf_lsm_active: false,
+            cgroup_v2: true,
+            offsets_ok: true,
+            kernel_version: Some((6, 8)),
+            reason: Some("no bpf".into()),
+        };
+        let bs = BackendSupport {
+            ebpf,
+            landlock_abi: Some(4),
+            landlock_userns: false,
+            seccomp_filter: true,
+            seatbelt_available: false,
+        };
+        assert!(!bs.is_backend_supported(SandboxBackend::Ebpf));
+        assert!(bs.is_backend_supported(SandboxBackend::Landlock));
+        assert!(!bs.is_backend_supported(SandboxBackend::Seatbelt));
+        assert!(bs.is_backend_supported(SandboxBackend::Host));
+        let rendered = bs.to_string();
+        assert!(rendered.contains("landlock         [PASS] ABI v4"));
+        assert!(rendered.contains("seccomp filter   [PASS]"));
+        assert!(rendered.contains("macos seatbelt   [FAIL]"));
     }
 }

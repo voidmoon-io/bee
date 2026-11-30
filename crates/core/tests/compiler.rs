@@ -223,3 +223,148 @@ fn compilation_does_not_apply_backend_encoded_length_limits() {
         .iter()
         .any(|rule| matches!(rule, FsPrimitive::Prefix { path: p, .. } if p.len() == path.len())));
 }
+
+// ---------------------------------------------------------------------------
+// f043: reject relative filesystem Prefix paths and `..` traversal components.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_relative_and_traversal_filesystem_paths() {
+    for bad in [
+        "src/lib.rs",
+        "./foo",
+        "../secret",
+        "",
+        "/proj/../etc/passwd",
+        ":project_root/../secret",
+        "~/../other",
+        ":project_root_evil/x",
+        "~evil/x",
+        "/proj/..",
+    ] {
+        let toml = format!("[policy]\nname = \"t\"\n[policy.filesystem]\n\"{bad}\" = \"read\"\n");
+        let err = Policy::from_toml(&toml)
+            .unwrap()
+            .compile(&Mock)
+            .unwrap_err();
+        assert!(
+            matches!(err, CompileError::RelativePath(_)),
+            "expected RelativePath for '{bad}', got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_relative_and_traversal_sensitive_paths() {
+    for bad in ["secrets/key", "./id_rsa", "../.ssh", "/home/u/../root"] {
+        let toml = format!(
+            "[policy]\nname = \"t\"\n[policy.exfiltration]\nsensitive_paths = [\"{bad}\"]\n"
+        );
+        let err = Policy::from_toml(&toml)
+            .unwrap()
+            .compile(&Mock)
+            .unwrap_err();
+        assert!(
+            matches!(err, CompileError::RelativePath(_)),
+            "expected RelativePath for sensitive path '{bad}', got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_misconfigured_relative_resolver_roots() {
+    struct RelativeRoot;
+    impl Resolver for RelativeRoot {
+        fn project_root(&self) -> &str {
+            "relative/proj"
+        }
+        fn home(&self) -> &str {
+            "/home/u"
+        }
+        fn resolve_exec(&self, n: &str) -> Result<PathBuf, CompileError> {
+            Mock.resolve_exec(n)
+        }
+        fn resolve_exec_identity(&self, p: &std::path::Path) -> Result<ExecIdentity, CompileError> {
+            Mock.resolve_exec_identity(p)
+        }
+        fn resolve_host(&self, h: &str) -> Result<Vec<IpAddr>, CompileError> {
+            Mock.resolve_host(h)
+        }
+    }
+
+    let policy = Policy::from_toml(
+        "[policy]\nname = \"t\"\n[policy.filesystem]\n\":project_root/src\" = \"read\"\n",
+    )
+    .unwrap();
+    let err = policy.compile(&RelativeRoot).unwrap_err();
+    assert!(matches!(err, CompileError::RelativePath(_)), "{err:?}");
+}
+
+#[test]
+fn allows_dotdot_inside_filenames_that_are_not_traversal_segments() {
+    let toml = r#"
+[policy]
+name = "t"
+[policy.filesystem]
+"/proj/..hidden" = "read"
+":project_root/foo..bar" = "write"
+"#;
+    let compiled = Policy::from_toml(toml).unwrap().compile(&Mock).unwrap();
+    assert!(has_prefix(
+        &compiled.fs,
+        b"/proj/..hidden",
+        AccessMode::READ
+    ));
+    assert!(has_prefix(
+        &compiled.fs,
+        b"/proj/foo..bar",
+        AccessMode::READ.union(AccessMode::WRITE)
+    ));
+}
+
+#[test]
+fn compile_propagates_and_validates_resource_limits() {
+    let toml = r#"
+[policy]
+name = "t"
+[policy.limits]
+pids_max = 16
+memory_max = "256MiB"
+cpu_max = "50%"
+"#;
+    let compiled = Policy::from_toml(toml).unwrap().compile(&Mock).unwrap();
+    assert_eq!(compiled.limits.pids_max, Some(16));
+    assert_eq!(compiled.limits.memory_max, Some(256 * 1024 * 1024));
+    assert_eq!(
+        compiled.limits.cpu_max,
+        Some(bee_core::CpuMax {
+            quota_us: 50_000,
+            period_us: 100_000,
+        })
+    );
+
+    // Even a Rust-constructed Policy with invalid limits fails closed in compile().
+    let mut bad = Policy::from_toml("[policy]\nname = \"t\"\n").unwrap();
+    bad.limits.pids_max = Some(0);
+    assert!(matches!(
+        bad.compile(&Mock),
+        Err(CompileError::InvalidLimit(ref k, _)) if k == "pids_max"
+    ));
+
+    bad.limits.pids_max = None;
+    bad.limits.memory_max = Some(0);
+    assert!(matches!(
+        bad.compile(&Mock),
+        Err(CompileError::InvalidLimit(ref k, _)) if k == "memory_max"
+    ));
+
+    bad.limits.memory_max = None;
+    bad.limits.cpu_max = Some(bee_core::CpuMax {
+        quota_us: 500,
+        period_us: 100_000,
+    });
+    assert!(matches!(
+        bad.compile(&Mock),
+        Err(CompileError::InvalidLimit(ref k, _)) if k == "cpu_max"
+    ));
+}

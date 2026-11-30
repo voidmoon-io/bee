@@ -255,6 +255,7 @@ impl Agent {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            limits: Default::default(),
         };
         if let Some(r) = &self.requires {
             for (path, access) in &r.filesystem {

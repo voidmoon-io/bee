@@ -378,6 +378,10 @@ async fn run_inner(
         source_binding: "unbound".into(),
         execution_posture: match sandbox.get() {
             Sandbox::Host(_) => "host",
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(_) => "landlock",
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(_) => "seatbelt",
             #[cfg(feature = "enforce")]
             _ => "bee-scope",
         }

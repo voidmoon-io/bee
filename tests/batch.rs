@@ -224,6 +224,7 @@ fn enforcement_trace_extracts_audit() {
         finish_offered: false,
         compactions: Vec::new(),
         summary_usage: None,
+        sandbox_backend: None,
         http_scope: None,
         scenario_id: "s".into(),
         model_id: "mock/x".into(),

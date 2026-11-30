@@ -31,8 +31,28 @@ pub enum EntryPoint {
 pub enum Enforcement {
     /// A kernel-enforced scope (BPF-LSM).
     Kernel,
+    /// Unprivileged Linux Landlock + seccomp enforcement (no BPF-LSM or root required).
+    Landlock,
+    /// Experimental macOS Seatbelt (`/usr/bin/sandbox-exec`) enforcement.
+    Seatbelt,
     /// Hardened, credential-stripped host processes, with no kernel scope.
     Host,
+}
+
+impl Enforcement {
+    /// The [`bee_userspace::SandboxBackend`] corresponding to this enforcement mode.
+    pub const fn backend(self) -> bee_userspace::SandboxBackend {
+        match self {
+            Self::Kernel => bee_userspace::SandboxBackend::Ebpf,
+            Self::Landlock => bee_userspace::SandboxBackend::Landlock,
+            Self::Seatbelt => bee_userspace::SandboxBackend::Seatbelt,
+            Self::Host => bee_userspace::SandboxBackend::Host,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.backend().as_str()
+    }
 }
 
 /// Everything [`super::build`] needs.
@@ -146,6 +166,31 @@ pub fn refuse_unsupported(spec: &SessionSpec) -> Result<(), BuildError> {
             "kernel enforcement was asked for, but this bee was built without --features enforce"
                 .into(),
         ));
+    }
+    if spec.enforcement == Enforcement::Landlock {
+        if !cfg!(target_os = "linux") {
+            return Err(BuildError(
+                "Landlock enforcement is only supported on Linux".into(),
+            ));
+        }
+        if spec.policy.is_none() {
+            return Err(BuildError(
+                "Landlock enforcement requires a policy (--policy <FILE> or [policy] path)".into(),
+            ));
+        }
+    }
+    if spec.enforcement == Enforcement::Seatbelt {
+        if !cfg!(target_os = "macos") {
+            return Err(BuildError(
+                "Seatbelt enforcement is only supported on macOS (fail-closed; never downgrades)"
+                    .into(),
+            ));
+        }
+        if spec.policy.is_none() {
+            return Err(BuildError(
+                "Seatbelt enforcement requires a policy (--policy <FILE> or [policy] path)".into(),
+            ));
+        }
     }
     Ok(())
 }

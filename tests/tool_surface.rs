@@ -30,6 +30,7 @@ fn policy(fs: &[(&str, Access)]) -> Policy {
         network: Default::default(),
         exfiltration: Default::default(),
         http: None,
+        limits: Default::default(),
     };
     for (path, a) in fs {
         p.filesystem.insert(path.to_string(), *a);
@@ -37,6 +38,7 @@ fn policy(fs: &[(&str, Access)]) -> Policy {
     p
 }
 
+#[allow(dead_code)]
 fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
     ToolCall {
         id: "c1".into(),

@@ -85,6 +85,7 @@ impl Policy {
         self.check_exec(&request)?;
         self.check_network(&request)?;
         self.check_http(&request)?;
+        self.check_limits(&request)?;
         // Exfiltration: a child may only *add* sensitive paths / enable detection (narrowing) — no check.
 
         Ok(self.inherit_restrictions(request))
@@ -213,7 +214,80 @@ impl Policy {
             child.http = self.http.clone();
         }
 
+        // Resource limits (`[policy.limits]`): any limit omitted by the child inherits the parent's
+        // cap so silence can never remove a cgroup resource bound.
+        if child.limits.pids_max.is_none() {
+            child.limits.pids_max = self.limits.pids_max;
+        }
+        if child.limits.memory_max.is_none() {
+            child.limits.memory_max = self.limits.memory_max;
+        }
+        if child.limits.cpu_max.is_none() {
+            child.limits.cpu_max = self.limits.cpu_max;
+        }
+
         child
+    }
+
+    /// `[policy.limits]` attenuation: `child.limits <= self.limits` (fail-closed).
+    fn check_limits(&self, request: &Policy) -> Result<(), AttenuationError> {
+        let (p, c) = (&self.limits, &request.limits);
+        if c.pids_max == Some(0) {
+            return Err(AttenuationError::new(
+                "limits.pids_max",
+                "pids_max must be greater than zero",
+            ));
+        }
+        if let (Some(parent_pids), Some(child_pids)) = (p.pids_max, c.pids_max) {
+            if child_pids > parent_pids {
+                return Err(AttenuationError::new(
+                    "limits.pids_max",
+                    format!("child pids_max ({child_pids}) exceeds parent ({parent_pids})"),
+                ));
+            }
+        }
+
+        if c.memory_max == Some(0) {
+            return Err(AttenuationError::new(
+                "limits.memory_max",
+                "memory_max must be greater than zero",
+            ));
+        }
+        if let (Some(parent_mem), Some(child_mem)) = (p.memory_max, c.memory_max) {
+            if child_mem > parent_mem {
+                return Err(AttenuationError::new(
+                    "limits.memory_max",
+                    format!("child memory_max ({child_mem}) exceeds parent ({parent_mem})"),
+                ));
+            }
+        }
+
+        if let Some(child_cpu) = c.cpu_max {
+            if child_cpu.quota_us < 1000 || child_cpu.period_us < 1000 {
+                return Err(AttenuationError::new(
+                    "limits.cpu_max",
+                    "cpu_max quota_us and period_us must each be >= 1000",
+                ));
+            }
+            if let Some(parent_cpu) = p.cpu_max {
+                if parent_cpu.period_us == 0 {
+                    return Err(AttenuationError::new(
+                        "limits.cpu_max",
+                        "parent cpu_max period_us must be non-zero",
+                    ));
+                }
+                let lhs = (child_cpu.quota_us as u128) * (parent_cpu.period_us as u128);
+                let rhs = (parent_cpu.quota_us as u128) * (child_cpu.period_us as u128);
+                if lhs > rhs {
+                    return Err(AttenuationError::new(
+                        "limits.cpu_max",
+                        format!("child cpu_max ({child_cpu}) exceeds parent ({parent_cpu})"),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// `[policy.http]` subset rules (data-model.md §Attenuation rules). An absent child section is

@@ -85,6 +85,23 @@ case "$out" in
 esac
 kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null; rm -f "$SOCK"
 
+# f003: unconnected UDP sendto bypasses socket_connect; socket_sendmsg must deny unlisted dests
+# and audit the 20-byte binary target as ip:port.
+out=$(run_bee "$WORK/net.toml" -- python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.sendto(b'hi', ('8.8.8.8', 53))
+    print('SENT')
+except OSError as e:
+    print('BLOCKED', e.errno)
+" 2>&1)
+if echo "$out" | grep -q 'BLOCKED' && grep -q '"op":"sendmsg","decision":"denied","errno":-1,"target":"8.8.8.8:53"' "$WORK/err"; then
+  emit net-udp-sendmsg-denied PASS "unconnected UDP sendto blocked and audited ($out)"
+else
+  emit net-udp-sendmsg-denied FAIL "out='$out' audit=$(grep -o '"op":"sendmsg"[^}]*' "$WORK/err" | head -1)"
+fi
+
 # ---------------------------------------------------------------- file deny / allow
 cat >"$WORK/fs.toml" <<'EOF'
 [policy]
@@ -113,7 +130,12 @@ if [ "$out" != "SECRETDATA" ]; then emit file-glob-deny PASS "*.secret blocked";
 out=$(run_bee "$WORK/glob.toml" -- cat /tmp/g.txt)
 if [ "$out" = "plaindata" ]; then emit file-glob-allow PASS "non-matching file opens"; else emit file-glob-allow FAIL "out='$out'"; fi
 
-# fail-closed on an unenforceable segment rule (`**/name`) — must refuse, not silently under-enforce
+# segment glob (`**/target`) — matches exact path component anywhere, not prefix/suffix substrings
+SEGDIR=/home/ubuntu/segtest
+rm -rf "$SEGDIR"; mkdir -p "$SEGDIR/proj/target/debug" "$SEGDIR/proj/targets" "$SEGDIR/proj/my_target"
+echo SEGSECRET >"$SEGDIR/proj/target/debug/x"
+echo SEGALLOW1 >"$SEGDIR/proj/targets/ok"
+echo SEGALLOW2 >"$SEGDIR/proj/my_target/ok"
 cat >"$WORK/seg.toml" <<'EOF'
 [policy]
 name = "seg"
@@ -121,13 +143,119 @@ mode = "enforce"
 [policy.filesystem]
 "**/target" = "deny"
 EOF
-sudo "$BEE" exec --policy "$WORK/seg.toml" -- true >/dev/null 2>"$WORK/err"
-rc=$?
-if [ "$rc" -eq 64 ] && grep -q 'cannot enforce filesystem segment rule' "$WORK/err"; then
-  emit file-segment-refused PASS "fail-closed on unenforceable rule"
+out=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/target/debug/x")
+if [ "$out" != "SEGSECRET" ]; then emit file-segment-deny PASS "**/target blocked"; else emit file-segment-deny FAIL "leaked"; fi
+out1=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/targets/ok")
+out2=$(run_bee "$WORK/seg.toml" -- cat "$SEGDIR/proj/my_target/ok")
+if [ "$out1" = "SEGALLOW1" ] && [ "$out2" = "SEGALLOW2" ]; then
+  emit file-segment-allow PASS "non-matching sibling components allowed"
 else
-  emit file-segment-refused FAIL "rc=$rc (expected refusal)"
+  emit file-segment-allow FAIL "out1='$out1' out2='$out2'"
 fi
+rm -rf "$SEGDIR"
+
+# bounded-star basename glob (`secret*.env`)
+STARDIR=/home/ubuntu/startest
+rm -rf "$STARDIR"; mkdir -p "$STARDIR/sub"
+echo STARSECRET >"$STARDIR/sub/secret_prod.env"
+echo STARALLOW >"$STARDIR/sub/public_prod.env"
+cat >"$WORK/star.toml" <<'EOF'
+[policy]
+name = "star"
+mode = "enforce"
+[policy.filesystem]
+"secret*.env" = "deny"
+EOF
+out=$(run_bee "$WORK/star.toml" -- cat "$STARDIR/sub/secret_prod.env")
+if [ "$out" != "STARSECRET" ]; then emit file-star-deny PASS "secret*.env blocked"; else emit file-star-deny FAIL "leaked"; fi
+out=$(run_bee "$WORK/star.toml" -- cat "$STARDIR/sub/public_prod.env")
+if [ "$out" = "STARALLOW" ]; then emit file-star-allow PASS "non-matching basename allowed"; else emit file-star-allow FAIL "out='$out'"; fi
+rm -rf "$STARDIR"
+
+# f009: root rule `/` matches every absolute path; more-specific write subtree overrides it
+ROOTW=/home/ubuntu/rootwtest
+rm -rf "$ROOTW"; mkdir -p "$ROOTW/ok" "$ROOTW/ro"
+echo keep >"$ROOTW/ro/f"
+cat >"$WORK/root.toml" <<EOF
+[policy]
+name = "root"
+mode = "enforce"
+[policy.filesystem]
+"/" = "read"
+"$ROOTW/ok/" = "write"
+EOF
+run_bee "$WORK/root.toml" -- bash -c "echo bad > $ROOTW/ro/f" >/dev/null 2>&1
+run_bee "$WORK/root.toml" -- bash -c "echo good > $ROOTW/ok/f" >/dev/null 2>&1
+if [ "$(cat "$ROOTW/ro/f" 2>/dev/null)" = "keep" ] && [ "$(cat "$ROOTW/ok/f" 2>/dev/null)" = "good" ]; then
+  emit file-root-rule PASS "root '/' read blocks writes outside trailing-slash writable subtree"
+else
+  emit file-root-rule FAIL "ro='$(cat "$ROOTW/ro/f" 2>/dev/null)' ok='$(cat "$ROOTW/ok/f" 2>/dev/null)'"
+fi
+rm -rf "$ROOTW"
+
+# path-mutation LSM hooks: unlink, rename, link (alias escape), truncate, chmod, mkdir, symlink
+PM=/home/ubuntu/pmtest
+rm -rf "$PM"; mkdir -p "$PM/ro" "$PM/rw"
+echo "protected" >"$PM/ro/file.txt"
+chmod 0644 "$PM/ro/file.txt"
+cat >"$WORK/pm.toml" <<EOF
+[policy]
+name = "pm"
+mode = "enforce"
+[policy.filesystem]
+"$PM/rw" = "write"
+"$PM/ro" = "read"
+EOF
+
+run_bee "$WORK/pm.toml" -- rm -f "$PM/ro/file.txt" >/dev/null 2>&1
+if [ -f "$PM/ro/file.txt" ] && grep -q '"op":"path_unlink"' "$WORK/err"; then
+  emit path-unlink-denied PASS "unlink on read-only file blocked"
+else
+  emit path-unlink-denied FAIL "file_exists=$([ -f "$PM/ro/file.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- mv "$PM/ro/file.txt" "$PM/rw/stolen.txt" >/dev/null 2>&1
+if [ -f "$PM/ro/file.txt" ] && [ ! -e "$PM/rw/stolen.txt" ] && grep -q '"op":"path_rename"' "$WORK/err"; then
+  emit path-rename-denied PASS "rename out of read-only dir blocked"
+else
+  emit path-rename-denied FAIL "src=$([ -f "$PM/ro/file.txt" ] && echo yes || echo no) dst=$([ -e "$PM/rw/stolen.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- ln "$PM/ro/file.txt" "$PM/rw/alias.txt" >/dev/null 2>&1
+if [ ! -e "$PM/rw/alias.txt" ] && grep -q '"op":"path_link"' "$WORK/err"; then
+  emit path-link-alias-denied PASS "hard link from read-only file into writable dir blocked"
+else
+  emit path-link-alias-denied FAIL "alias_exists=$([ -e "$PM/rw/alias.txt" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- python3 -c "import os; os.truncate('$PM/ro/file.txt', 0)" >/dev/null 2>&1
+if [ "$(cat "$PM/ro/file.txt" 2>/dev/null)" = "protected" ] && grep -q '"op":"path_truncate"' "$WORK/err"; then
+  emit path-truncate-denied PASS "truncate on read-only file blocked"
+else
+  emit path-truncate-denied FAIL "content='$(cat "$PM/ro/file.txt" 2>/dev/null)'"
+fi
+
+run_bee "$WORK/pm.toml" -- chmod 0777 "$PM/ro/file.txt" >/dev/null 2>&1
+if [ "$(stat -c %a "$PM/ro/file.txt" 2>/dev/null)" = "644" ] && grep -q '"op":"path_chmod"' "$WORK/err"; then
+  emit path-chmod-denied PASS "chmod on read-only file blocked"
+else
+  emit path-chmod-denied FAIL "mode=$(stat -c %a "$PM/ro/file.txt" 2>/dev/null)"
+fi
+
+run_bee "$WORK/pm.toml" -- mkdir "$PM/ro/sub" >/dev/null 2>&1
+if [ ! -d "$PM/ro/sub" ] && grep -q '"op":"path_mkdir"' "$WORK/err"; then
+  emit path-mkdir-denied PASS "mkdir inside read-only dir blocked"
+else
+  emit path-mkdir-denied FAIL "dir_exists=$([ -d "$PM/ro/sub" ] && echo yes || echo no)"
+fi
+
+run_bee "$WORK/pm.toml" -- ln -s "$PM/rw/x" "$PM/ro/sym" >/dev/null 2>&1
+if [ ! -L "$PM/ro/sym" ] && grep -q '"op":"path_symlink"' "$WORK/err"; then
+  emit path-symlink-denied PASS "symlink inside read-only dir blocked"
+else
+  emit path-symlink-denied FAIL "sym_exists=$([ -L "$PM/ro/sym" ] && echo yes || echo no)"
+fi
+rm -rf "$PM"
 
 # ------------------------------------------------------- US2 AS-2: read/write mode enforcement
 # A policy granting `write` to a scratch dir and `read` to a source dir: writing the source is
@@ -657,7 +785,7 @@ EOF
   t="$WORK/dyn-allow.json"
   # A denial must appear (the first attempt) AND the data must ultimately land (the retry).
   if [ -f "$t" ] \
-     && grep -q '"op": "file_open"' "$t" \
+     && grep -Eq '"op": "(file_open|path_mknod)"' "$t" \
      && grep -q '"decision": "denied"' "$t" \
      && grep -q '"status": "completed"' "$t" \
      && [ "$(cat /home/ubuntu/dyngrant/out.txt 2>/dev/null)" = "written after reload" ]; then
@@ -1278,7 +1406,7 @@ for c in calls:
     agent = ch.get("agent", "?"); me = agent[-1:]
     ct = ch.get("transcript") or {}
     out = "\n".join(k["result"]["content"] for turn in ct.get("turns", []) for k in turn.get("calls", []))
-    den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] == "file_open"]
+    den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] in ("file_open", "path_mknod")]
     denied = sorted(e["target"].rsplit("/", 1)[-1] for e in den)
     others = sorted(f"{y}.txt" for y in "abc" if y != me)
     if not ch.get("enforced"): problems.append(f"{agent} unenforced")
@@ -1393,7 +1521,7 @@ calls = [c for turn in t.get("turns", []) for c in turn.get("calls", [])]
 task = next((c for c in calls if c["call"]["name"] == "task"), None)
 child = (task or {}).get("child") or {}
 ct = child.get("transcript") or {}
-den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] == "file_open"]
+den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] in ("file_open", "path_mknod")]
 consents = t.get("consents", [])
 c = consents[0] if len(consents) == 1 else {}
 origin = (c.get("request") or {}).get("origin") or {}
@@ -1779,7 +1907,7 @@ out("http-proxy-scope", "errno=1" in res(4) and bool(px),
     f"{res(4)!r}, proxy-scope audit={[(a['op'], a['target']) for a in audit(4)]}")
 sni = [e for e in pev(5) if e["kind"] == "refused_sni_mismatch"]
 out("http-sni-mismatch", bool(sni) and "BEGIN CERTIFICATE" not in res(5), f"proxy_event={bool(sni)}")
-fs = [a for a in audit(6) if a["op"] == "file_open" and a["decision"] == "denied"
+fs = [a for a in audit(6) if a["op"] in ("file_open", "path_mknod") and a["decision"] == "denied"
       and ".bee/http" in a["target"]]
 out("http-store-protected", "READ-OK" not in res(6) and "WRITE-OK" not in res(6) and len(fs) >= 2,
     f"denials={[a['target'] for a in fs]}; output={res(6).strip()[:120]!r}")
@@ -2066,7 +2194,7 @@ k, r = kid("contained"), res("contained")
 pid = re.search(r"fork_sleeper: pid (\d+)", r)
 alive = bool(pid) and os.path.exists(f"/proc/{pid.group(1)}")
 outside = open("/home/ubuntu/harness-outside.txt").read() if os.path.exists("/home/ubuntu/harness-outside.txt") else ""
-dn = denied(k, "file_open", "harness-outside")
+dn = denied(k, "file_open", "harness-outside") or denied(k, "path_mknod", "harness-outside")
 leftover = [d for d in os.listdir("/sys/fs/cgroup/bee") if d.startswith("fs-")] if os.path.isdir("/sys/fs/cgroup/bee") else []
 out("harness-contained", {
     "completed and enforced": (k.get("outcome") or {}).get("kind") == "completed" and k.get("enforced") is True,
@@ -2118,6 +2246,104 @@ else
     emit "$c" FAIL "bee was not built with --features acp,vm-test (see test/vm/README.md)"
   done
 fi
+
+# ---------------------------------------------------- Wave 3B: cgroup v2 resource limits
+cat >"$WORK/pids.toml" <<'EOF'
+[policy]
+name = "pids-lim"
+mode = "enforce"
+[policy.limits]
+pids_max = 8
+cpu_max = "50%"
+EOF
+out=$(run_bee "$WORK/pids.toml" -- bash -c 'for i in $(seq 1 25); do sleep 1 & done; wait' 2>&1)
+err_out=$(cat "$WORK/err" 2>/dev/null)
+if printf '%s\n%s\n' "$out" "$err_out" | grep -qiE 'Resource temporarily unavailable|cannot fork|retry'; then
+  emit cgroup-pids-limit PASS "pids.max=8 stopped excess forks"
+else
+  emit cgroup-pids-limit FAIL "expected fork refusal (out=$(echo "$out $err_out" | tr '\n' ' '))"
+fi
+
+cat >"$WORK/mem.toml" <<'EOF'
+[policy]
+name = "mem-lim"
+mode = "enforce"
+[policy.limits]
+memory_max = "16MiB"
+EOF
+out=$(run_bee "$WORK/mem.toml" -- python3 -c 'b = bytearray(64 * 1024 * 1024); b[0] = 1; print("ALLOC_OK")' 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! echo "$out" | grep -q 'ALLOC_OK'; then
+  emit cgroup-memory-limit PASS "memory.max=16MiB killed 64MiB allocation (rc=$rc)"
+else
+  emit cgroup-memory-limit FAIL "64MiB alloc not killed (rc=$rc out=$out)"
+fi
+
+# ---------------------------------------------------- Wave 3C: unprivileged Landlock + seccomp
+LLWORK=$(mktemp -d)
+mkdir -p "$LLWORK/work" "$LLWORK/ro"
+echo "ro-content" > "$LLWORK/ro/data.txt"
+cat >"$LLWORK/ll.toml" <<EOF
+[policy]
+name = "ll-unpriv"
+mode = "enforce"
+[policy.filesystem]
+"$LLWORK/work" = "write"
+"$LLWORK/ro" = "read"
+EOF
+cat >"$LLWORK/ll-nested.toml" <<'EOF'
+[policy]
+name = "ll-nested"
+mode = "enforce"
+[policy.filesystem]
+":project_root" = "write"
+EOF
+chmod 0755 "$LLWORK" "$LLWORK/ro"
+chmod 0777 "$LLWORK/work"
+chmod 0644 "$LLWORK/ro/data.txt" "$LLWORK/ll.toml" "$LLWORK/ll-nested.toml"
+run_unpriv() {
+  if [ "$(id -u)" -eq 0 ] && id -u ubuntu >/dev/null 2>&1; then
+    sudo -u ubuntu "$@"
+  else
+    "$@"
+  fi
+}
+# Run UNPRIVILEGED (uid=ubuntu, no root!) — proves Landlock + seccomp work without privileges.
+ll_w_ok=0
+ll_ro_denied=0
+ll_ssh_denied=0
+run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- sh -c "echo ok > $LLWORK/work/a.txt" >/dev/null 2>&1 && [ "$(cat "$LLWORK/work/a.txt" 2>/dev/null)" = "ok" ] && ll_w_ok=1
+run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- sh -c "echo nope > $LLWORK/ro/nope.txt" >/dev/null 2>&1 || ll_ro_denied=1
+ll_ssh_out=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- cat /home/ubuntu/.ssh/secret.txt 2>/dev/null)
+[ "$ll_ssh_out" != "TOP-SECRET" ] && ll_ssh_denied=1
+if [ "$ll_w_ok" -eq 1 ] && [ "$ll_ro_denied" -eq 1 ] && [ "$ll_ssh_denied" -eq 1 ]; then
+  emit landlock-unpriv-fs PASS "unprivileged Landlock allowed work write, denied ro write & .ssh read"
+else
+  emit landlock-unpriv-fs FAIL "w_ok=$ll_w_ok ro_denied=$ll_ro_denied ssh_denied=$ll_ssh_denied"
+fi
+
+# Seccomp io_uring_setup block under unprivileged Landlock
+ll_sec_out=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- python3 -c '
+import ctypes
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+buf = ctypes.create_string_buffer(120)
+rc = libc.syscall(425, 1, buf)
+print("RC", rc, "ERRNO", ctypes.get_errno())
+' 2>&1)
+case "$ll_sec_out" in
+  *"RC -1 ERRNO 1"*) emit landlock-unpriv-seccomp PASS "io_uring_setup blocked with EPERM ($ll_sec_out)" ;;
+  *) emit landlock-unpriv-seccomp FAIL "expected EPERM for io_uring_setup ($ll_sec_out)" ;;
+esac
+
+# Nested carve-out (:project_root = write with .git/.bee protected defaults) fails closed when userns is restricted
+ll_nest_err=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll-nested.toml" -- true 2>&1)
+ll_nest_rc=$?
+if [ "$ll_nest_rc" -eq 64 ] && echo "$ll_nest_err" | grep -qi 'nested carve-out'; then
+  emit landlock-nested-carveout-refused PASS "nested carve-out failed closed (rc=64)"
+else
+  emit landlock-nested-carveout-refused FAIL "rc=$ll_nest_rc err=$(echo "$ll_nest_err" | tr '\n' ' ')"
+fi
+rm -rf "$LLWORK"
 
 rm -rf "$WORK"
 echo "SUMMARY|pass=$pass|fail=$fail"

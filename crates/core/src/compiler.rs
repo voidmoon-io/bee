@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use bee_common::AccessMode;
 
 use crate::error::CompileError;
-use crate::policy::{Mode, Policy};
+use crate::policy::{Mode, Policy, ResourceLimits};
 
 /// Host-environment resolution injected into the compiler so it stays pure and testable.
 pub trait Resolver {
@@ -105,6 +105,8 @@ pub struct CompiledPolicy {
     /// a grant, `bee exec` — can install the tool scope with *no* network rule, which the kernel
     /// would read as unrestricted egress. [`with_proxy_loopback`] clears it.
     pub proxy_loopback_required: bool,
+    /// Cgroup v2 resource limits carried from `[policy.limits]`.
+    pub limits: ResourceLimits,
 }
 
 impl Policy {
@@ -112,6 +114,7 @@ impl Policy {
     /// irreducible authoring patterns or unresolvable names. Target: < 50ms for ≤100 path + ≤50 net
     /// rules (SC-006).
     pub fn compile(&self, r: &dyn Resolver) -> Result<CompiledPolicy, CompileError> {
+        validate_limits(&self.limits)?;
         let fs = self.compile_filesystem(r)?;
 
         let mut exec = Vec::new();
@@ -147,7 +150,7 @@ impl Policy {
         let mut sensitive = Vec::new();
         for raw in &self.exfiltration.sensitive_paths {
             let resolved = resolve_tokens(raw, r);
-            sensitive.push(lower_pattern(&resolved, AccessMode::READ)?);
+            sensitive.push(lower_resolved_pattern(&resolved, AccessMode::READ)?);
         }
 
         Ok(CompiledPolicy {
@@ -159,6 +162,7 @@ impl Policy {
             sensitive,
             fs_write_default_deny: self.denies_unmatched_writes(),
             proxy_loopback_required: self.http.as_ref().is_some_and(|h| h.is_active()),
+            limits: self.limits,
         })
     }
 
@@ -173,16 +177,13 @@ impl Policy {
         // refused any child grant reaching into a protected region that the parent did not name
         // explicitly, so nothing untrusted gets here (see [`crate::attenuation`]).
         for (raw, access) in PROTECTED_DEFAULTS {
-            fs.push(FsPrimitive::Prefix {
-                path: resolve_tokens(raw, r).into_bytes(),
-                subtree: true,
-                mode: *access,
-            });
+            let resolved = resolve_tokens(raw, r);
+            fs.push(lower_resolved_pattern(&resolved, *access)?);
         }
 
         for (raw, access) in &self.filesystem {
             let resolved = resolve_tokens(raw, r);
-            let prim = lower_pattern(&resolved, access.to_bits())?;
+            let prim = lower_resolved_pattern(&resolved, access.to_bits())?;
             fs.push(prim);
         }
         Ok(fs)
@@ -321,6 +322,7 @@ impl Policy {
             sensitive: Vec::new(),
             fs_write_default_deny: true,
             proxy_loopback_required: false,
+            limits: ResourceLimits::default(),
         };
         Ok(CompiledHttp {
             proxy_scope,
@@ -519,29 +521,85 @@ pub const PROTECTED_DEFAULTS: &[(&str, AccessMode)] = &[
     ("~/.aws", AccessMode::DENY),
 ];
 
+fn validate_limits(limits: &ResourceLimits) -> Result<(), CompileError> {
+    if limits.pids_max == Some(0) {
+        return Err(CompileError::InvalidLimit(
+            "pids_max".into(),
+            "must be greater than zero".into(),
+        ));
+    }
+    if limits.memory_max == Some(0) {
+        return Err(CompileError::InvalidLimit(
+            "memory_max".into(),
+            "must be greater than zero".into(),
+        ));
+    }
+    if let Some(cpu) = limits.cpu_max {
+        if cpu.quota_us < 1000 || cpu.period_us < 1000 {
+            return Err(CompileError::InvalidLimit(
+                "cpu_max".into(),
+                format!(
+                    "quota_us ({}) and period_us ({}) must each be >= 1000 microseconds",
+                    cpu.quota_us, cpu.period_us
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_dotdot_component(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "..")
+}
+
 /// Resolve `:project_root` and a leading `~` to absolute paths. Other characters pass through.
 pub fn resolve_tokens(raw: &str, r: &dyn Resolver) -> String {
     if let Some(rest) = raw.strip_prefix(":project_root") {
-        return format!("{}{}", r.project_root(), rest);
+        if rest.is_empty() || rest.starts_with('/') {
+            return format!("{}{}", r.project_root(), rest);
+        }
     }
     if let Some(rest) = raw.strip_prefix('~') {
-        return format!("{}{}", r.home(), rest);
+        if rest.is_empty() || rest.starts_with('/') {
+            return format!("{}{}", r.home(), rest);
+        }
     }
     raw.to_string()
 }
 
-/// Classify a resolved pattern into a verifier-safe primitive, or fail closed.
+/// Lower a post-token-resolution pattern and guarantee every resulting `Prefix` path is absolute
+/// (starts with `/`) and free of `..` traversal components.
+fn lower_resolved_pattern(resolved: &str, mode: AccessMode) -> Result<FsPrimitive, CompileError> {
+    let prim = lower_pattern(resolved, mode)?;
+    if let FsPrimitive::Prefix { ref path, .. } = prim {
+        if !path.starts_with(b"/") {
+            return Err(CompileError::RelativePath(resolved.to_string()));
+        }
+    }
+    Ok(prim)
+}
+
+/// Classify a pattern into a verifier-safe primitive, or fail closed.
 ///
 /// Lowering rules (research R6):
-/// * no `*`                      → Prefix{subtree} (covers exact and subtree)
+/// * no `*` → Prefix{subtree} (covers exact and subtree; must start with `/`, `:project_root`,
+///   or `~`, and contain no `..` component)
 /// * `**/<name>` (name no `/`,`*`) → Segment(name)
-/// * `*<suffix>` (suffix no `/`,`*`) → Postfix(suffix)   (e.g. `*.log`)
+/// * `*<suffix>` (suffix no `/`,`*`) → Postfix(suffix) (e.g. `*.log`)
 /// * single segment with `*` (no `/`) → BoundedStar
 /// * anything else (mid-path `**`, dir-anchored glob) → UnsupportedGlob
 pub fn lower_pattern(resolved: &str, mode: AccessMode) -> Result<FsPrimitive, CompileError> {
     let b = resolved.as_bytes();
 
     if !resolved.contains('*') {
+        let valid_anchor = resolved.starts_with('/')
+            || resolved == ":project_root"
+            || resolved.starts_with(":project_root/")
+            || resolved == "~"
+            || resolved.starts_with("~/");
+        if !valid_anchor || has_dotdot_component(resolved) {
+            return Err(CompileError::RelativePath(resolved.to_string()));
+        }
         return Ok(FsPrimitive::Prefix {
             path: b.to_vec(),
             subtree: true,

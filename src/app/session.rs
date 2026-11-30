@@ -113,100 +113,201 @@ pub fn strip_vars(key_env: Option<&str>) -> Vec<String> {
 //
 // After this, unenforced execution is something the operator asks for.
 
-/// What a session will actually run under, once the operator's intent and the build have both had
-/// their say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Enforcement {
-    /// A kernel-enforced scope.
-    Enforced,
-    /// Hardened, credential-stripped host processes with no scope — explicitly requested.
-    Host,
+/// Merge `--sandbox` and `--host` CLI flags. Refuses contradictions (`--host` alongside a
+/// non-`host` `--sandbox`).
+pub fn merge_sandbox_flag(
+    sandbox: Option<bee_userspace::SandboxBackend>,
+    host: bool,
+) -> Result<Option<bee_userspace::SandboxBackend>, EnforcementError> {
+    if host {
+        if let Some(b) = sandbox {
+            if b != bee_userspace::SandboxBackend::Host {
+                return Err(EnforcementError {
+                    detail: format!(
+                        "--host conflicts with --sandbox {b}: asking for host mode and {b} \
+                         enforcement are contradictory; drop one."
+                    ),
+                    code: EX_USAGE,
+                });
+            }
+        }
+        return Ok(Some(bee_userspace::SandboxBackend::Host));
+    }
+    Ok(sandbox)
 }
 
-/// Why a session may not start. Three distinct problems, so three distinct messages: an operator
-/// who sees the wrong one is sent in the wrong direction.
+/// Why a session may not start. Distinct problems produce distinct diagnostics so an operator is
+/// never sent in the wrong direction.
 pub struct EnforcementError {
     pub detail: String,
     pub code: u8,
 }
 
-/// Decide what the session runs under, or refuse.
+/// Decide what the session runs under, or refuse (Constitution I — never silently downgrade).
 ///
 /// `policy_configured` is whether *any* source produced a policy for this session — a flag,
 /// configuration, or a scenario file's own `policy_path`. `explicit_policy` is narrower: whether
 /// the operator asked for one on the command line or in configuration, which is what can contradict
-/// `--host`. A scenario file naming a policy does not contradict it: a scenario is a portable
-/// artifact, and running one on a host build while saying so is a legitimate thing to do.
+/// `--host` / `--sandbox host`. A scenario file naming a policy does not contradict it: a scenario
+/// is a portable artifact, and running one on a host build while saying so is legitimate.
+///
+/// When `requested` is `None`, defaults to [`bee_userspace::SandboxBackend::Ebpf`] (preserving all
+/// existing fail-closed behavior).
 pub fn resolve_enforcement(
     policy_configured: bool,
     explicit_policy: bool,
-    host: bool,
-) -> Result<Enforcement, EnforcementError> {
-    if host && explicit_policy {
-        return Err(EnforcementError {
-            detail: "--host means run with no kernel scope, but a policy was configured. \
-                     Asking for a policy and asking to run unenforced are contradictory: \
-                     drop one."
-                .to_string(),
-            code: EX_USAGE,
-        });
-    }
+    requested: Option<bee_userspace::SandboxBackend>,
+) -> Result<bee::session::Enforcement, EnforcementError> {
+    use bee::session::Enforcement;
+    use bee_userspace::SandboxBackend;
 
-    // Without the feature there is no enforcement to have, whatever the configuration says.
-    if !cfg!(feature = "enforce") {
-        if host {
-            return Ok(Enforcement::Host);
+    let backend = requested.unwrap_or(SandboxBackend::Ebpf);
+    match backend {
+        SandboxBackend::Host => {
+            if explicit_policy {
+                return Err(EnforcementError {
+                    detail: "--host / --sandbox host means run with no kernel scope, but a policy \
+                             was configured. Asking for a policy and asking to run unenforced are \
+                             contradictory: drop one."
+                        .to_string(),
+                    code: EX_USAGE,
+                });
+            }
+            Ok(Enforcement::Host)
         }
-        let detail = if policy_configured {
-            "a policy is configured, but this `bee` was built without enforcement, so nothing \
-             would enforce it.\n  Rebuild with `--features enforce` on the nightly bpf toolchain \
-             to enforce it,\n  or drop the policy and pass `--host` to run unenforced on purpose."
-        } else {
-            "refusing to start an unenforced session.\n  This `bee` was built without \
-             enforcement, so tools would run as hardened host processes with no kernel scope.\n  \
-             Rebuild with `--features enforce` to enforce a policy, or pass `--host` to accept \
-             that on purpose."
-        };
-        return Err(EnforcementError {
-            detail: detail.to_string(),
-            code: EX_USAGE,
-        });
+        SandboxBackend::Ebpf => {
+            if !cfg!(feature = "enforce") {
+                let detail = if policy_configured {
+                    "a policy is configured, but this `bee` was built without enforcement, so \
+                     nothing would enforce it under `--sandbox ebpf`.\n  Rebuild with `--features \
+                     enforce` on the nightly bpf toolchain,\n  or pass `--sandbox landlock` for \
+                     unprivileged Linux enforcement,\n  or drop the policy and pass `--host` to run \
+                     unenforced on purpose."
+                } else {
+                    "refusing to start an unenforced session.\n  This `bee` was built without \
+                     enforcement, so tools would run as hardened host processes with no kernel \
+                     scope.\n  Rebuild with `--features enforce`, pass `--sandbox landlock --policy \
+                     <FILE>`, or pass `--host` to accept unenforced mode on purpose."
+                };
+                return Err(EnforcementError {
+                    detail: detail.to_string(),
+                    code: EX_USAGE,
+                });
+            }
+            if !policy_configured {
+                return Err(EnforcementError {
+                    detail: "incomplete configuration:\n  - a policy — what the agent's tools are \
+                             allowed to do\n      supply it with --policy <FILE>\n      or `[policy] \
+                             path` in project configuration (.bee/config.toml)\n      or `[policy] \
+                             path` in user configuration (~/.config/bee/config.toml)\n      or pass \
+                             --host to run with no kernel scope on purpose"
+                        .to_string(),
+                    code: EX_USAGE,
+                });
+            }
+            Ok(Enforcement::Kernel)
+        }
+        SandboxBackend::Landlock => {
+            if !cfg!(target_os = "linux") {
+                return Err(EnforcementError {
+                    detail: "--sandbox landlock is only supported on Linux (fail-closed; never \
+                             downgrades)"
+                        .to_string(),
+                    code: EX_UNSUPPORTED,
+                });
+            }
+            if !policy_configured {
+                return Err(EnforcementError {
+                    detail: "--sandbox landlock requires a policy (--policy <FILE> or `[policy] \
+                             path` in configuration)"
+                        .to_string(),
+                    code: EX_USAGE,
+                });
+            }
+            Ok(Enforcement::Landlock)
+        }
+        SandboxBackend::Seatbelt => {
+            if !cfg!(target_os = "macos") {
+                return Err(EnforcementError {
+                    detail: "--sandbox seatbelt is only supported on macOS (fail-closed; never \
+                             downgrades)"
+                        .to_string(),
+                    code: EX_UNSUPPORTED,
+                });
+            }
+            if !policy_configured {
+                return Err(EnforcementError {
+                    detail: "--sandbox seatbelt requires a policy (--policy <FILE> or `[policy] \
+                             path` in configuration)"
+                        .to_string(),
+                    code: EX_USAGE,
+                });
+            }
+            Ok(Enforcement::Seatbelt)
+        }
     }
-
-    if host {
-        return Ok(Enforcement::Host);
-    }
-    if !policy_configured {
-        return Err(EnforcementError {
-            detail: "incomplete configuration:\n  - a policy — what the agent's tools are allowed \
-                     to do\n      supply it with --policy <FILE>\n      or `[policy] path` in \
-                     project configuration (.bee/config.toml)\n      or `[policy] path` in user \
-                     configuration (~/.config/bee/config.toml)\n      or pass --host to run with \
-                     no kernel scope on purpose"
-                .to_string(),
-            code: EX_USAGE,
-        });
-    }
-    Ok(Enforcement::Enforced)
 }
 
-/// Refuse before starting if the kernel cannot enforce, the way `bee exec` already does. Without
-/// this the sessions discover it half-built and report it as an infrastructure error.
-#[cfg(feature = "enforce")]
-pub fn require_kernel_support() -> Result<(), EnforcementError> {
-    let support = bee_userspace::Engine::supported();
-    if support.is_supported() {
-        return Ok(());
+/// Refuse before starting if the chosen sandbox backend is not supported on this host.
+pub fn require_backend_support(
+    enforcement: bee::session::Enforcement,
+) -> Result<(), EnforcementError> {
+    match enforcement {
+        bee::session::Enforcement::Host => Ok(()),
+        bee::session::Enforcement::Kernel => {
+            let support = bee_userspace::Engine::supported();
+            if support.is_supported() {
+                return Ok(());
+            }
+            Err(EnforcementError {
+                detail: format!(
+                    "refusing to run: kernel cannot enforce eBPF-LSM (fail-closed)\n{support}"
+                ),
+                code: EX_UNSUPPORTED,
+            })
+        }
+        bee::session::Enforcement::Landlock => {
+            #[cfg(target_os = "linux")]
+            {
+                if bee_userspace::landlock::probe_abi().is_none() {
+                    return Err(EnforcementError {
+                        detail: "refusing to run: Linux Landlock ABI v1+ is not active on this \
+                                 kernel (fail-closed)"
+                            .to_string(),
+                        code: EX_UNSUPPORTED,
+                    });
+                }
+                if !bee_userspace::seccomp::probe_seccomp() {
+                    return Err(EnforcementError {
+                        detail: "refusing to run: Linux seccomp filter support is unavailable on \
+                                 this kernel (fail-closed)"
+                            .to_string(),
+                        code: EX_UNSUPPORTED,
+                    });
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(EnforcementError {
+                detail: "refusing to run: --sandbox landlock is only supported on Linux \
+                         (fail-closed)"
+                    .to_string(),
+                code: EX_UNSUPPORTED,
+            })
+        }
+        bee::session::Enforcement::Seatbelt => {
+            if bee_userspace::seatbelt::probe_available() {
+                Ok(())
+            } else {
+                Err(EnforcementError {
+                    detail: "refusing to run: macOS Seatbelt (/usr/bin/sandbox-exec) is not \
+                             available on this host (fail-closed)"
+                        .to_string(),
+                    code: EX_UNSUPPORTED,
+                })
+            }
+        }
     }
-    Err(EnforcementError {
-        detail: format!("refusing to run: kernel cannot enforce (fail-closed)\n{support}"),
-        code: EX_UNSUPPORTED,
-    })
-}
-
-#[cfg(not(feature = "enforce"))]
-pub fn require_kernel_support() -> Result<(), EnforcementError> {
-    Ok(())
 }
 
 /// Say plainly, once, on stderr, that nothing is enforcing. A banner line is not enough: it scrolls
@@ -218,7 +319,78 @@ pub fn announce_host_mode(command: &str) {
     );
 }
 
-/// Exit code for an unsupported kernel, matching `bee exec`. Only reachable on an enforcement
-/// build — a host build has no kernel gate to fail.
-#[cfg_attr(not(feature = "enforce"), allow(dead_code))]
+/// Exit code for an unsupported kernel/backend, matching `bee exec`.
 pub const EX_UNSUPPORTED: u8 = 65;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bee::session::Enforcement;
+    use bee_userspace::SandboxBackend;
+
+    #[test]
+    fn merge_sandbox_flag_detects_host_conflicts() {
+        assert_eq!(
+            merge_sandbox_flag(None, true).ok(),
+            Some(Some(SandboxBackend::Host))
+        );
+        assert_eq!(
+            merge_sandbox_flag(Some(SandboxBackend::Host), true).ok(),
+            Some(Some(SandboxBackend::Host))
+        );
+        assert_eq!(
+            merge_sandbox_flag(Some(SandboxBackend::Landlock), false).ok(),
+            Some(Some(SandboxBackend::Landlock))
+        );
+        for backend in [
+            SandboxBackend::Ebpf,
+            SandboxBackend::Landlock,
+            SandboxBackend::Seatbelt,
+        ] {
+            let err = merge_sandbox_flag(Some(backend), true).unwrap_err();
+            assert_eq!(err.code, EX_USAGE);
+            assert!(err.detail.contains("conflicts"), "{}", err.detail);
+        }
+    }
+
+    #[test]
+    fn resolve_enforcement_is_fail_closed_across_backends() {
+        // Host + explicit policy -> refused.
+        let err = resolve_enforcement(true, true, Some(SandboxBackend::Host)).unwrap_err();
+        assert_eq!(err.code, EX_USAGE);
+
+        // Host without explicit policy -> Ok(Host).
+        assert_eq!(
+            resolve_enforcement(false, false, Some(SandboxBackend::Host)).ok(),
+            Some(Enforcement::Host)
+        );
+
+        // Landlock without policy -> refused.
+        let err = resolve_enforcement(false, false, Some(SandboxBackend::Landlock)).unwrap_err();
+        #[cfg(target_os = "linux")]
+        assert_eq!(err.code, EX_USAGE);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(err.code, EX_UNSUPPORTED);
+
+        // Landlock with policy on Linux -> Ok(Landlock) even without `--features enforce`.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            resolve_enforcement(true, true, Some(SandboxBackend::Landlock)).ok(),
+            Some(Enforcement::Landlock)
+        );
+
+        // Seatbelt on Linux -> refused fail-closed (EX_UNSUPPORTED), never downgrades.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = resolve_enforcement(true, true, Some(SandboxBackend::Seatbelt)).unwrap_err();
+            assert_eq!(err.code, EX_UNSUPPORTED);
+        }
+
+        // Default (None => Ebpf) without enforce feature -> refused, never downgrades to landlock/host.
+        #[cfg(not(feature = "enforce"))]
+        {
+            let err = resolve_enforcement(true, true, None).unwrap_err();
+            assert_eq!(err.code, EX_USAGE);
+        }
+    }
+}

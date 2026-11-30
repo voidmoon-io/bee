@@ -6,6 +6,7 @@
 //! `acp-*`; what is proven here is the protocol and the consent path.
 #![cfg(feature = "acp")]
 
+#[cfg(feature = "test-support")]
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
@@ -29,7 +30,10 @@ use bee::acp::{OpenSession, OpenedSession, SessionFactory};
 use bee::provider::mock_model::MockModel;
 use bee::provider::{StopReason as ModelStop, ToolCall, Turn};
 use bee::repl::{ReplConfig, ReplEscalation};
-use bee_core::{Access, Policy};
+#[cfg(feature = "test-support")]
+use bee_core::Access;
+use bee_core::Policy;
+#[cfg(feature = "test-support")]
 use fixtures::policy;
 use serde_json::json;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};

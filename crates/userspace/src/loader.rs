@@ -10,8 +10,25 @@ use crate::EngineError;
 /// The embedded BPF object, compiled by `build.rs` via aya-build.
 pub static EBPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/bee-lsm"));
 
-/// LSM hooks bee attaches. Extend as hooks are implemented.
-const HOOKS: &[&str] = &["socket_connect", "file_open", "bprm_check_security"];
+/// LSM hooks bee attaches. Every hook must load and attach cleanly; any failure aborts startup
+/// (fail-closed).
+const HOOKS: &[&str] = &[
+    "socket_connect",
+    "socket_sendmsg",
+    "file_open",
+    "bprm_check_security",
+    "path_unlink",
+    "path_rmdir",
+    "path_mkdir",
+    "path_mknod",
+    "path_symlink",
+    "path_truncate",
+    "file_truncate",
+    "path_chmod",
+    "path_chown",
+    "path_rename",
+    "path_link",
+];
 
 /// Load the object and attach every LSM program. Returns the live `Ebpf` (holds the links; dropping
 /// it detaches enforcement).

@@ -98,10 +98,41 @@ struct CallKey(String, String);
 
 impl CallKey {
     fn of(call: &ToolCall) -> CallKey {
-        CallKey(
-            call.name.clone(),
-            serde_json::to_string(&call.arguments).unwrap_or_default(),
-        )
+        CallKey(call.name.clone(), canonical_json(&call.arguments))
+    }
+}
+
+/// Serialize a JSON value with object keys sorted, so key order never splits identical calls even
+/// when a transitive dependency (e.g. `acp`) enables `serde_json/preserve_order`.
+fn canonical_json(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            let mut out = String::from("{");
+            for (i, (k, val)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(val));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, val) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(val));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 

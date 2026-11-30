@@ -32,6 +32,18 @@ fn op_str(op: u8) -> &'static str {
         x if x == Op::Exec as u8 => "exec",
         x if x == Op::Connect as u8 => "connect",
         x if x == Op::Exfil as u8 => "exfil",
+        x if x == Op::SendMsg as u8 => "sendmsg",
+        x if x == Op::PathUnlink as u8 => "path_unlink",
+        x if x == Op::PathRmdir as u8 => "path_rmdir",
+        x if x == Op::PathMkdir as u8 => "path_mkdir",
+        x if x == Op::PathMknod as u8 => "path_mknod",
+        x if x == Op::PathSymlink as u8 => "path_symlink",
+        x if x == Op::PathTruncate as u8 => "path_truncate",
+        x if x == Op::FileTruncate as u8 => "file_truncate",
+        x if x == Op::PathChmod as u8 => "path_chmod",
+        x if x == Op::PathChown as u8 => "path_chown",
+        x if x == Op::PathRename as u8 => "path_rename",
+        x if x == Op::PathLink as u8 => "path_link",
         _ => "unknown",
     }
 }
@@ -88,7 +100,7 @@ impl AuditEvent {
     /// the record's monotonic `ts_ns` to (the monotonic→wall conversion is a loader concern).
     pub fn from_record(rec: &AuditRecord, scope_id: Option<String>, ts: OffsetDateTime) -> Self {
         let len = (rec.target_len as usize).min(rec.target.len());
-        let target = if rec.op == Op::Connect as u8 {
+        let target = if rec.op == Op::Connect as u8 || rec.op == Op::SendMsg as u8 {
             format_connect_target(&rec.target[..len])
         } else {
             String::from_utf8_lossy(&rec.target[..len]).into_owned()
@@ -229,5 +241,38 @@ mod tests {
     #[test]
     fn a_file_record_is_unchanged() {
         assert_eq!(target_of(&rec()), "/home/jg/.ssh/id_rsa");
+    }
+
+    #[test]
+    fn sendmsg_formats_binary_destination_like_connect() {
+        let mut r = connect_rec(2, 53, v4([8, 8, 8, 8]), 20);
+        r.op = Op::SendMsg as u8;
+        let ev = AuditEvent::from_record(&r, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev.op, "sendmsg");
+        assert_eq!(ev.target, "8.8.8.8:53");
+    }
+
+    #[test]
+    fn path_mutation_ops_map_to_expected_names() {
+        let cases = [
+            (Op::PathUnlink, "path_unlink"),
+            (Op::PathRmdir, "path_rmdir"),
+            (Op::PathMkdir, "path_mkdir"),
+            (Op::PathMknod, "path_mknod"),
+            (Op::PathSymlink, "path_symlink"),
+            (Op::PathTruncate, "path_truncate"),
+            (Op::FileTruncate, "file_truncate"),
+            (Op::PathChmod, "path_chmod"),
+            (Op::PathChown, "path_chown"),
+            (Op::PathRename, "path_rename"),
+            (Op::PathLink, "path_link"),
+        ];
+        for (op, expected) in cases {
+            let mut r = rec();
+            r.op = op as u8;
+            let ev = AuditEvent::from_record(&r, None, OffsetDateTime::UNIX_EPOCH);
+            assert_eq!(ev.op, expected);
+            assert_eq!(ev.target, "/home/jg/.ssh/id_rsa");
+        }
     }
 }

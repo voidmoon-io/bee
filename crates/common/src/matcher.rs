@@ -7,10 +7,13 @@
 
 /// Subtree (prefix) match: `path` is `dir` itself or lies beneath it.
 ///
-/// `/a/b` matches dir `/a` and `/a/b` but NOT `/ab`. A trailing slash on `dir` is ignored.
-/// `dir == "/"` matches every absolute path.
+/// `/a/b` matches dir `/a` and `/a/b` but NOT `/ab`. Trailing slashes on `dir` are ignored.
+/// `dir == "/"` matches every absolute path. An empty `dir` matches nothing.
 pub fn subtree_match(path: &[u8], dir: &[u8]) -> bool {
-    let dir = trim_trailing_slash(dir);
+    if dir.is_empty() {
+        return false;
+    }
+    let dir = trim_trailing_slashes(dir);
     if dir.is_empty() {
         // dir was "/" (root) — matches any absolute path.
         return path.first() == Some(&b'/');
@@ -34,38 +37,109 @@ pub fn postfix_match(path: &[u8], suffix: &[u8]) -> bool {
     &path[path.len() - suffix.len()..] == suffix
 }
 
-#[inline]
-fn trim_trailing_slash(p: &[u8]) -> &[u8] {
-    // Trim a single trailing '/'. Root ("/") becomes empty, which `subtree_match` treats as
-    // "matches any absolute path".
-    if !p.is_empty() && *p.last().unwrap() == b'/' {
-        &p[..p.len() - 1]
-    } else {
-        p
+/// Segment match, e.g. `target` compiled from `**/target`: true iff any `/`-delimited component
+/// of `path` equals `name`.
+pub fn segment_match(path: &[u8], name: &[u8]) -> bool {
+    if name.is_empty() || path.len() < name.len() {
+        return false;
     }
+    let mut i = 0;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        if i - start == name.len() && &path[start..i] == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-segment `*` glob matched against the basename (slice after the last `/`) of `path`,
+/// where each `*` matches zero or more non-`/` bytes. Uses a linear two-pointer scan (no recursion
+/// or exponential backtracking), mirrored identically by `match_bounded_star` in `bee-ebpf`.
+pub fn bounded_star_match(path: &[u8], pattern: &[u8]) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let mut base_start = 0;
+    let mut k = 0;
+    while k < path.len() {
+        if path[k] == b'/' {
+            base_start = k + 1;
+        }
+        k += 1;
+    }
+    let base = &path[base_start..];
+    if base.is_empty() {
+        return false;
+    }
+    let mut bi = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_bi = 0usize;
+    while bi < base.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_bi = bi;
+        } else if pi < pattern.len() && pattern[pi] == base[bi] {
+            pi += 1;
+            bi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_bi += 1;
+            bi = star_bi;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+#[inline]
+fn trim_trailing_slashes(mut p: &[u8]) -> &[u8] {
+    while !p.is_empty() && p[p.len() - 1] == b'/' {
+        p = &p[..p.len() - 1];
+    }
+    p
 }
 
 /// Does a rule of `kind` with pattern `bytes` match the resolved `path`?
-///
-/// Only the two in-kernel-enforceable kinds are consulted (`SUBTREE`, `POSTFIX`); segment and
-/// bounded-star rules never reach a scope's rule list (user space fails closed on them), so any
-/// other kind is treated as "no match".
 #[inline]
 fn rule_matches(path: &[u8], kind: u8, bytes: &[u8]) -> bool {
     match kind {
         crate::layout::FS_KIND_SUBTREE => subtree_match(path, bytes),
         crate::layout::FS_KIND_POSTFIX => postfix_match(path, bytes),
+        crate::layout::FS_KIND_SEGMENT => segment_match(path, bytes),
+        crate::layout::FS_KIND_BOUNDED_STAR => bounded_star_match(path, bytes),
         _ => false,
     }
 }
 
-/// Specificity of a matching rule; higher is more specific. Postfix (extension-targeted) rules rank
-/// above any subtree rule so an explicit `*.ext` mode governs the file even inside a broader granted
-/// directory; within a kind, a longer pattern is more specific.
+/// Specificity of a matching rule; higher is more specific.
+///
+/// Ordering tiers:
+/// - Basename globs (`POSTFIX` `*.ext`, `BOUNDED_STAR` `foo*bar`): `0x2_0000 + len` — most targeted
+///   to a file name, so e.g. `secret*.log` outranks `*.log`, and both outrank `**/target` and
+///   directory subtrees.
+/// - Segment globs (`SEGMENT` `**/name`): `0x1_0000 + len` — outranks directory subtrees so
+///   `**/target = "deny"` governs `/proj/target/...` even inside a broader `/proj = "write"`.
+/// - Subtree rules (`SUBTREE`): `len` — longer path prefix wins.
 #[inline]
 fn specificity(kind: u8, len: usize) -> u32 {
     match kind {
-        crate::layout::FS_KIND_POSTFIX => 0x1_0000 + len as u32,
+        crate::layout::FS_KIND_POSTFIX | crate::layout::FS_KIND_BOUNDED_STAR => {
+            0x2_0000 + len as u32
+        }
+        crate::layout::FS_KIND_SEGMENT => 0x1_0000 + len as u32,
         _ => len as u32,
     }
 }
@@ -181,14 +255,22 @@ mod tests {
         assert!(subtree_match(b"/a", b"/a"));
         assert!(subtree_match(b"/a/b/c", b"/a/b"));
         assert!(subtree_match(b"/a/b", b"/a/")); // trailing slash ignored
+        assert!(subtree_match(b"/a", b"/a/")); // exact match with trailing slash on rule
+        assert!(subtree_match(b"/a/b", b"/a//")); // multiple trailing slashes ignored
         assert!(!subtree_match(b"/ab", b"/a")); // not a path-boundary match
+        assert!(!subtree_match(b"/ab", b"/a/")); // trailing slash still respects boundary
         assert!(!subtree_match(b"/a", b"/a/b")); // parent is not under child
+        assert!(!subtree_match(b"/a", b"")); // empty rule matches nothing
     }
 
     #[test]
     fn subtree_root() {
         assert!(subtree_match(b"/anything/here", b"/"));
         assert!(subtree_match(b"/x", b"/"));
+        assert!(subtree_match(b"/", b"/"));
+        assert!(subtree_match(b"/x", b"//"));
+        assert!(!subtree_match(b"relative/path", b"/"));
+        assert!(!subtree_match(b"", b"/"));
     }
 
     #[test]
@@ -198,8 +280,43 @@ mod tests {
         assert!(!postfix_match(b".lo", b".log"));
     }
 
+    #[test]
+    fn segment() {
+        assert!(segment_match(b"/proj/target", b"target"));
+        assert!(segment_match(b"/proj/target/debug/x", b"target"));
+        assert!(segment_match(b"/target", b"target"));
+        assert!(segment_match(b"/target/a/b", b"target"));
+        assert!(segment_match(b"target", b"target"));
+        assert!(!segment_match(b"/proj/targets", b"target"));
+        assert!(!segment_match(b"/proj/my_target", b"target"));
+        assert!(!segment_match(b"/proj/my_target/debug/x", b"target"));
+        assert!(!segment_match(b"/proj/target_dir/x", b"target"));
+        assert!(!segment_match(b"/", b"target"));
+        assert!(!segment_match(b"/proj/target", b""));
+        assert!(!segment_match(b"/proj/a/b", b"a/b"));
+    }
+
+    #[test]
+    fn bounded_star() {
+        assert!(bounded_star_match(b"/tmp/foo_bar", b"foo*bar"));
+        assert!(bounded_star_match(b"/tmp/foobar", b"foo*bar"));
+        assert!(bounded_star_match(b"/tmp/foo_bar_bar", b"foo*bar"));
+        assert!(bounded_star_match(b"/a/b/foo123", b"foo*"));
+        assert!(bounded_star_match(b"/a/b/x_secret_y.txt", b"*secret*"));
+        assert!(bounded_star_match(b"/a/b/ababac", b"*abac"));
+        assert!(bounded_star_match(b"/a/b/foo.mid.bar.end", b"foo*mid*end"));
+        assert!(bounded_star_match(b"foobar", b"foo*bar"));
+        assert!(!bounded_star_match(b"/tmp/foo/bar", b"foo*bar")); // basename only
+        assert!(!bounded_star_match(b"/tmp/foo_baz", b"foo*bar"));
+        assert!(!bounded_star_match(b"/tmp/a", b"a*a"));
+        assert!(!bounded_star_match(b"/", b"*"));
+        assert!(!bounded_star_match(b"/tmp/foo", b""));
+    }
+
     // ---- fs_open_blocked (file_open access decision) --------------------------------------------
-    use crate::layout::{DenyList, DenyRule, FS_KIND_POSTFIX, FS_KIND_SUBTREE};
+    use crate::layout::{
+        DenyList, DenyRule, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+    };
     use crate::AccessMode;
 
     /// Build a `DenyList` from `(kind, mode, pattern)` triples, sorted most-specific-first exactly as
@@ -229,6 +346,8 @@ mod tests {
     const DN: AccessMode = AccessMode::DENY;
     const SUB: u8 = FS_KIND_SUBTREE;
     const PST: u8 = FS_KIND_POSTFIX;
+    const SEG: u8 = FS_KIND_SEGMENT;
+    const STR: u8 = FS_KIND_BOUNDED_STAR;
 
     #[test]
     fn deny_blocks_read_and_write() {
@@ -297,5 +416,39 @@ mod tests {
         let l = list(&[(SUB, RD, b"/proj"), (PST, WR, b".log")]);
         assert!(!fs_open_blocked(b"/proj/app.log", &l, true, true)); // write log ok
         assert!(fs_open_blocked(b"/proj/main.rs", &l, true, true)); // write non-log blocked (read-only)
+    }
+
+    #[test]
+    fn segment_outranks_subtree_and_respects_boundaries() {
+        let l = list(&[(SUB, WR, b"/proj"), (SEG, DN, b"target")]);
+        assert!(fs_open_blocked(b"/proj/target/debug/bin", &l, false, true));
+        assert!(fs_open_blocked(b"/proj/target", &l, true, true));
+        assert!(!fs_open_blocked(b"/proj/targets/a", &l, true, true));
+        assert!(!fs_open_blocked(b"/proj/my_target/a", &l, true, true));
+    }
+
+    #[test]
+    fn bounded_star_outranks_subtree_and_segment() {
+        let l = list(&[
+            (SUB, WR, b"/proj"),
+            (SEG, WR, b"target"),
+            (STR, DN, b"secret*.env"),
+        ]);
+        assert!(fs_open_blocked(
+            b"/proj/target/secret_prod.env",
+            &l,
+            false,
+            true
+        ));
+        assert!(fs_open_blocked(b"/proj/secret.env", &l, true, true));
+        assert!(!fs_open_blocked(b"/proj/target/public.env", &l, true, true));
+    }
+
+    #[test]
+    fn root_subtree_rule_is_outranked_by_specific_subtree() {
+        let l = list(&[(SUB, RD, b"/"), (SUB, WR, b"/tmp/work")]);
+        assert!(!fs_open_blocked(b"/tmp/work/out", &l, true, true));
+        assert!(fs_open_blocked(b"/etc/hosts", &l, true, true));
+        assert!(!fs_open_blocked(b"/etc/hosts", &l, false, true));
     }
 }

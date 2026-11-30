@@ -21,6 +21,7 @@ fn mk(mode: Mode, fs: BTreeMap<String, Access>, exec: Vec<String>, net: Vec<Stri
         defaults: Default::default(),
         exfiltration: ExfilPolicy::default(),
         http: None,
+        limits: Default::default(),
     }
 }
 

@@ -358,10 +358,12 @@ pub fn delta_from_denial(op: &str, target: &str) -> GrantDelta {
         return delta;
     }
     match op {
-        "file_open" => {
+        "file_open" | "path_unlink" | "path_rmdir" | "path_mkdir" | "path_mknod"
+        | "path_symlink" | "path_truncate" | "file_truncate" | "path_chmod" | "path_chown"
+        | "path_rename" | "path_link" => {
             delta.filesystem.insert(target.to_string(), Access::Write);
         }
-        "connect" => {
+        "connect" | "sendmsg" => {
             delta.net.push(target.to_string());
         }
         "exec" => {
@@ -461,6 +463,7 @@ mod tests {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            limits: Default::default(),
         };
         for (path, a) in fs {
             p.filesystem.insert(path.to_string(), *a);
@@ -601,6 +604,35 @@ mod tests {
     async fn disabled_denial_hook_does_not_observe() {
         let hook = DenialEscalationHook { enabled: false };
         assert!(!hook.observes(StepEventKind::KernelDenial));
+    }
+
+    #[test]
+    fn delta_from_denial_maps_path_ops_to_write_and_sendmsg_to_net() {
+        for op in [
+            "file_open",
+            "path_unlink",
+            "path_rmdir",
+            "path_mkdir",
+            "path_mknod",
+            "path_symlink",
+            "path_truncate",
+            "file_truncate",
+            "path_chmod",
+            "path_chown",
+            "path_rename",
+            "path_link",
+        ] {
+            let d = delta_from_denial(op, "/proj/file");
+            assert_eq!(
+                d.filesystem.get("/proj/file"),
+                Some(&Access::Write),
+                "op={op}"
+            );
+            assert!(d.net.is_empty());
+        }
+        let d = delta_from_denial("sendmsg", "8.8.8.8:53");
+        assert_eq!(d.net, vec!["8.8.8.8:53".to_string()]);
+        assert!(d.filesystem.is_empty());
     }
 
     #[cfg(feature = "vm-test")]

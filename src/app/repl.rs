@@ -98,9 +98,14 @@ pub struct ReplArgs {
     #[arg(long)]
     pub no_animation: bool,
     /// Run with no kernel scope: tools execute as hardened, credential-stripped host processes.
-    /// Required to start an unenforced session — bee will not fall back to one silently.
+    /// Shorthand for `--sandbox host`. Required to start an unenforced session — bee will not fall
+    /// back to one silently.
     #[arg(long, conflicts_with = "policy")]
     pub host: bool,
+    /// Sandbox enforcement backend: `ebpf` (default), `landlock`, `seatbelt`, or `host`.
+    /// Never silently downgrades if the requested backend is unavailable.
+    #[arg(long, value_name = "BACKEND")]
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
     /// Accept `[policy.http]` interception enforced by the proxy alone, when the kernel will not
     /// block (a policy in `mode = "observe"`). Without it such a session refuses to start.
     /// Deliberately not settable from any configuration file.
@@ -150,6 +155,11 @@ impl ReplArgs {
             theme: self.theme.clone(),
             visual_level: self.visual_level.clone(),
             no_animation: self.no_animation,
+            sandbox: if self.host {
+                Some(bee_userspace::SandboxBackend::Host)
+            } else {
+                self.sandbox
+            },
         }
     }
 }
@@ -233,6 +243,11 @@ async fn repl(args: ReplArgs) -> ExitCode {
         _ => None,
     };
 
+    if let Err(e) = session::merge_sandbox_flag(args.sandbox, args.host) {
+        eprintln!("{CMD}: {}", e.detail);
+        return ExitCode::from(e.code);
+    }
+
     let cfg = match config::resolve(&cwd, &args.flags()) {
         Ok(c) => c,
         Err(e) => {
@@ -248,19 +263,23 @@ async fn repl(args: ReplArgs) -> ExitCode {
     }
 
     // The enforcement invariant, before a provider is contacted or a tool runs.
-    match session::resolve_enforcement(cfg.policy.is_some(), cfg.policy.is_some(), args.host) {
-        Ok(session::Enforcement::Host) => session::announce_host_mode(CMD),
-        Ok(session::Enforcement::Enforced) => {
-            if let Err(e) = session::require_kernel_support() {
+    let enforcement =
+        match session::resolve_enforcement(cfg.policy.is_some(), cfg.policy.is_some(), cfg.sandbox)
+        {
+            Ok(e) => {
+                if e == bee::session::Enforcement::Host {
+                    session::announce_host_mode(CMD);
+                } else if let Err(err) = session::require_backend_support(e) {
+                    eprintln!("{CMD}: {}", err.detail);
+                    return ExitCode::from(err.code);
+                }
+                e
+            }
+            Err(e) => {
                 eprintln!("{CMD}: {}", e.detail);
                 return ExitCode::from(e.code);
             }
-        }
-        Err(e) => {
-            eprintln!("{CMD}: {}", e.detail);
-            return ExitCode::from(e.code);
-        }
-    }
+        };
 
     let session = match session::build(&cfg, CMD) {
         Ok(s) => s,
@@ -410,11 +429,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         label: "repl".into(),
         policy: cfg.policy.clone(),
         ceiling: cfg.ceiling.clone(),
-        enforcement: if args.host {
-            bee::session::Enforcement::Host
-        } else {
-            bee::session::Enforcement::Kernel
-        },
+        enforcement,
         tools: cfg.tools.clone(),
         ctf_flag: None,
         skill_roots: bee::SkillRegistry::default_roots(&cwd),
@@ -462,7 +477,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
             h.interceptor.enforcement().label()
         );
     }
-    let policy_label = policy_label(&cfg, args.host);
+    let policy_label = policy_label(&cfg, enforcement);
 
     let history = match finalize_history(
         ordinary_history_mode,
@@ -537,7 +552,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         ..ReplConfig::default()
     };
 
-    print_banner(&session, &cfg, &policy_label, &config);
+    print_banner(&session, &cfg, &policy_label, enforcement, &config);
 
     let session_out: Option<bee::repl::ReplSession> = {
         #[cfg(feature = "tui")]
@@ -591,8 +606,9 @@ async fn repl(args: ReplArgs) -> ExitCode {
         }
     };
 
-    // The record of `[policy.http]`, read before the Interceptor is shut down.
+    // The record of `[policy.http]` and the active sandbox backend, read before teardown.
     let http_header = built.http_header();
+    let active_backend = built.sandbox.backend().as_str().to_string();
     // The config holds clones of the refresh source; drop it so shutdown releases the MCP servers,
     // then tear down in the session's one order: MCP servers, the Interceptor, the scopes (FR-012).
     drop(config);
@@ -607,6 +623,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .cloned()
         {
             transcript.http_scope = http_header;
+            transcript.sandbox_backend = Some(active_backend);
             let transcript = &transcript;
             match std::fs::write(path, transcript.to_json()) {
                 Ok(()) => eprintln!("{CMD}: saved transcript to {}", path.display()),
@@ -622,11 +639,14 @@ async fn repl(args: ReplArgs) -> ExitCode {
 }
 
 /// The banner's policy line: what the session runs under.
-fn policy_label(cfg: &config::EffectiveConfig, host: bool) -> String {
-    match (&cfg.policy_path, host) {
-        (Some(p), false) => format!("{} (enforced)", p.display()),
-        (None, false) => "policy (enforced)".to_string(),
-        (_, true) => "none — host mode (no kernel scope)".to_string(),
+fn policy_label(cfg: &config::EffectiveConfig, enforcement: bee::session::Enforcement) -> String {
+    if enforcement == bee::session::Enforcement::Host {
+        return "none — host mode (no kernel scope)".to_string();
+    }
+    let backend = enforcement.as_str();
+    match &cfg.policy_path {
+        Some(p) => format!("{} (enforced: {backend})", p.display()),
+        None => format!("policy (enforced: {backend})"),
     }
 }
 
@@ -634,6 +654,7 @@ fn print_banner(
     session: &session::Session,
     cfg: &config::EffectiveConfig,
     policy_label: &str,
+    enforcement: bee::session::Enforcement,
     repl_config: &ReplConfig,
 ) {
     println!("bee repl");
@@ -641,6 +662,7 @@ fn print_banner(
     if let Some(hist) = &repl_config.history {
         println!("  session: {}", hist.id());
     }
+    println!("  sandbox: {}", enforcement.as_str());
     println!("  policy: {policy_label}");
     println!("  tools:  {}", cfg.tools.join(", "));
     println!("  theme:  {}", bee::viz::theme::active_theme().name);

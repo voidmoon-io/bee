@@ -28,6 +28,8 @@ fn fs_server(root: &str, denied: Option<Vec<String>>) -> McpServerConfig {
         env: Default::default(),
         url: None,
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: denied,
     }
@@ -137,6 +139,8 @@ async fn tools_list_changed_refreshes_registry() {
         env: Default::default(),
         url: None,
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     };
@@ -238,6 +242,8 @@ mod http_attribution {
             env: Default::default(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };
@@ -293,6 +299,8 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         env: Default::default(),
         url: None,
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     };
@@ -375,6 +383,8 @@ done
         env: Default::default(),
         url: None,
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     };

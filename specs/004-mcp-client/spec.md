@@ -104,7 +104,8 @@ from connecting to arbitrary endpoints.
   execution environment. The domain allowlist is the only lever.
 
 - **OAuth / credential management for remote MCP servers.** The initial implementation supports
-  Bearer tokens via configuration. Full OAuth 2.0 flows are a follow-on feature.
+  Bearer tokens via configuration. Full OAuth 2.0 flows are a follow-on feature. *(Since delivered
+  by MOON-333: `auth = "oauth"` plus `bee mcp login` — see quickstart Gate 8.)*
 
 ---
 
@@ -726,4 +727,4 @@ specs/004-mcp-client/
 - The rmcp client supports reconnection for transient failures (network blips). The harness does not
   add its own reconnection logic on top.
 - OAuth 2.0 authentication for remote MCP servers is a follow-on feature. The initial implementation
-  supports Bearer tokens via `token_env` only.
+  supports Bearer tokens via `token_env` only. *(MOON-333 adds OAuth 2.1; see quickstart Gate 8.)*

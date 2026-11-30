@@ -54,6 +54,8 @@ transport-appropriateness is validated.
 | `env` | `BTreeMap<String,String>` | stdio | Added atop the stripped env (never re-adds a secret to a real value silently — logged if it collides). |
 | `url` | `Option<String>` | remote | Required for remote; hostname is domain-gated. |
 | `token_env` | `Option<String>` | remote | **Name** of the Bearer-token env var (FR-041). Ignored (warned) for stdio. |
+| `auth` | `Option<McpAuth>` | remote | `"oauth"` opts into OAuth 2.1 (MOON-333). Mutually exclusive with `token_env`. Sign-in is `bee mcp login <name>`. |
+| `oauth` | `Option<McpOAuthConfig>` | remote, `auth = "oauth"` | `client_id` (skip dynamic registration) and `scopes` (default: what the server advertises). Unknown keys rejected. |
 | `allowed_tools` | `Option<Vec<String>>` | all | If `Some`, whitelist of bare tool names. |
 | `denied_tools` | `Option<Vec<String>>` | all | Blacklist; overrides `allowed_tools` on conflict. |
 
@@ -61,6 +63,9 @@ transport-appropriateness is validated.
 - `transport = stdio` ⇒ `command` required, `url`/`token_env` must be absent (warn if present).
 - `transport ∈ {sse, streamable_http}` ⇒ `url` required, `command`/`args`/`env` must be absent (warn).
 - `name` matches the naming-contract regex.
+- `auth = "oauth"` ⇒ remote transport only, `token_env` absent (hard error, not a warning), a non-empty
+  `oauth.client_id` if given, and each `oauth.scopes` entry a single scope. An `oauth` table without
+  `auth = "oauth"` is an error.
 
 ### `McpTransport` (enum)  — `mcp/config.rs`
 

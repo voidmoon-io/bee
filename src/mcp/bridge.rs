@@ -26,6 +26,7 @@
 //!   under the server.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +34,9 @@ use std::time::Duration;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::Tool as RmcpTool;
 use rmcp::service::{NotificationContext, Peer, RoleClient, RunningService};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ServiceExt;
 
@@ -264,6 +267,16 @@ impl McpBridge {
     /// Never fails the episode: a server that cannot connect is recorded as [`ServerStatus::Failed`]
     /// and simply contributes no tools (Constitution I, fail-closed capability absence).
     pub async fn connect(policy: McpPolicy, sandbox: &Sandbox) -> Self {
+        Self::connect_with_auth_dir(policy, sandbox, super::oauth::default_auth_dir()).await
+    }
+
+    /// [`McpBridge::connect`], reading `auth = "oauth"` sign-ins from `auth_dir` instead of bee's
+    /// state directory. Only loads stored credentials: a session never starts a sign-in.
+    pub async fn connect_with_auth_dir(
+        policy: McpPolicy,
+        sandbox: &Sandbox,
+        auth_dir: Option<PathBuf>,
+    ) -> Self {
         let dirty = Arc::new(AtomicBool::new(false));
         let mut servers = BTreeMap::new();
         if policy.enabled {
@@ -272,7 +285,7 @@ impl McpBridge {
                 let server = match cfg.transport {
                     McpTransport::Stdio => connect_stdio(cfg, sandbox, dirty.clone()).await,
                     McpTransport::Sse | McpTransport::StreamableHttp => {
-                        connect_remote(cfg, &policy, dirty.clone()).await
+                        connect_remote(cfg, &policy, auth_dir.as_deref(), dirty.clone()).await
                     }
                 };
                 servers.insert(cfg.name.clone(), server);
@@ -504,10 +517,13 @@ async fn connect_stdio(
 /// Connect one remote MCP server over Streamable HTTP. The domain gate is checked **first** — a
 /// refused domain yields a `Failed` server with **no transport opened** (SC-021), and every HTTP
 /// redirect hop is re-validated against `policy` (`TRIAGE f049`). The `token_env` value (if any)
-/// becomes the `Authorization: Bearer` header (FR-041); it is never logged.
+/// becomes the `Authorization: Bearer` header (FR-041); it is never logged. An `auth = "oauth"`
+/// server wraps the same hardened client in rmcp's `AuthClient` over its stored sign-in
+/// (MOON-333); without a usable sign-in it fails alone, with the `bee mcp login` hint.
 async fn connect_remote(
     cfg: &McpServerConfig,
     policy: &McpPolicy,
+    auth_dir: Option<&Path>,
     dirty: Arc<AtomicBool>,
 ) -> ConnectedServer {
     let url = match cfg.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
@@ -520,12 +536,13 @@ async fn connect_remote(
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty());
-    let has_bearer_auth = token_env_name.is_some();
+    // Either kind of credential makes a cross-origin redirect a leak, so both refuse one.
+    let has_credentials = token_env_name.is_some() || cfg.uses_oauth();
 
     // Deny-by-default domain gate + hardened redirect-revalidating HTTP client BEFORE any socket
     // is opened (Constitution I, SC-021, TRIAGE f049).
     let client =
-        match build_remote_http_client(policy, url, has_bearer_auth, REMOTE_STARTUP_TIMEOUT) {
+        match build_remote_http_client(policy, url, has_credentials, REMOTE_STARTUP_TIMEOUT) {
             Ok(c) => c,
             Err(reason) => return failed_server(cfg, reason),
         };
@@ -533,6 +550,30 @@ async fn connect_remote(
     // `transport = "sse"` is a deprecated alias for the Streamable-HTTP client (research R2); both
     // land here. (No logger to warn through; the deprecation is documented in the config contract.)
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
+    let deadline = tokio::time::Instant::now() + REMOTE_STARTUP_TIMEOUT;
+
+    if cfg.uses_oauth() {
+        let authorized = match tokio::time::timeout_at(
+            deadline,
+            super::oauth::session_client(cfg, policy, auth_dir, client),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(reason)) => return failed_server(cfg, reason),
+            Err(_) => {
+                return failed_server(
+                    cfg,
+                    format!(
+                        "OAuth token check timed out (>{}s)",
+                        REMOTE_STARTUP_TIMEOUT.as_secs()
+                    ),
+                )
+            }
+        };
+        return serve_remote(cfg, authorized, config, dirty, deadline, true).await;
+    }
+
     if let Some(name) = token_env_name {
         // rmcp applies this via `bearer_auth`, i.e. it prepends "Bearer " — pass the raw token.
         if let Ok(token) = std::env::var(name) {
@@ -541,12 +582,33 @@ async fn connect_remote(
             }
         }
     }
+    serve_remote(cfg, client, config, dirty, deadline, false).await
+}
 
-    let deadline = tokio::time::Instant::now() + REMOTE_STARTUP_TIMEOUT;
+/// Run the `initialize` handshake over a Streamable-HTTP client and finalize the connection. For an
+/// OAuth server, a handshake the server rejects as unauthorized (a revoked token) fails with the
+/// login hint.
+async fn serve_remote<C: StreamableHttpClient>(
+    cfg: &McpServerConfig,
+    client: C,
+    config: StreamableHttpClientTransportConfig,
+    dirty: Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
+    oauth: bool,
+) -> ConnectedServer {
     let transport = StreamableHttpClientTransport::with_client(client, config);
     let (handler, shared) = handler_for(cfg, dirty);
     let running = match tokio::time::timeout_at(deadline, handler.serve(transport)).await {
         Ok(Ok(r)) => r,
+        Ok(Err(e)) if oauth && super::oauth::is_auth_failure(&e) => {
+            return failed_server(
+                cfg,
+                format!(
+                    "the server rejected the stored sign-in — {}",
+                    super::oauth::login_hint(&cfg.name)
+                ),
+            )
+        }
         Ok(Err(e)) => return failed_server(cfg, format!("initialize failed: {e}")),
         Err(_) => {
             return failed_server(
@@ -705,6 +767,8 @@ mod tests {
             env: Default::default(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };

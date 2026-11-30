@@ -28,6 +28,8 @@ fn remote_server(name: &str, url: &str, token_env: Option<&str>) -> McpServerCon
         env: Default::default(),
         url: Some(url.into()),
         token_env: token_env.map(str::to_string),
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     }

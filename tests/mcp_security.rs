@@ -147,6 +147,8 @@ fn remote_server(name: &str, url: String, token_env: Option<&str>) -> McpServerC
         env: Default::default(),
         url: Some(url),
         token_env: token_env.map(str::to_string),
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     }
@@ -437,6 +439,8 @@ done
         env: Default::default(),
         url: None,
         token_env: None,
+        auth: None,
+        oauth: None,
         allowed_tools: None,
         denied_tools: None,
     };
@@ -624,6 +628,8 @@ done
                 env: Default::default(),
                 url: None,
                 token_env: None,
+                auth: None,
+                oauth: None,
                 allowed_tools: None,
                 denied_tools: None,
             }],

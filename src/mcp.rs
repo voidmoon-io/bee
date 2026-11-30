@@ -22,6 +22,10 @@ pub use policy::{DomainPattern, McpPolicy};
 // The runtime (depends on `rmcp`) is gated behind the `mcp` feature (NFR-004/SC-026).
 #[cfg(feature = "mcp")]
 pub mod bridge;
+// OAuth 2.1 for remote servers (MOON-333): the credential store, `bee mcp login`, and the
+// authorized client a session wraps around the hardened HTTP client.
+#[cfg(feature = "mcp")]
+pub mod oauth;
 #[cfg(feature = "mcp")]
 pub mod proxy;
 #[cfg(feature = "mcp")]

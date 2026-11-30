@@ -1391,6 +1391,8 @@ mod mcp_cgroup_spike {
             env: Default::default(),
             url: None,
             token_env: None,
+            auth: None,
+            oauth: None,
             allowed_tools: None,
             denied_tools: None,
         };

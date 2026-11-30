@@ -82,6 +82,11 @@ enum Cmd {
     #[cfg(feature = "intercept")]
     #[command(subcommand_required = true)]
     Http(app::http::HttpArgs),
+    /// Sign in to, sign out of, and list remote MCP servers (OAuth 2.1). Sign-in is always the
+    /// operator's action: a session only uses credentials stored here.
+    #[cfg(feature = "mcp")]
+    #[command(subcommand_required = true)]
+    Mcp(app::mcp::McpArgs),
     /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
     Check {
         /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
@@ -199,6 +204,8 @@ fn main() -> ExitCode {
         Cmd::Findings(args) => app::findings::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),
+        #[cfg(feature = "mcp")]
+        Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Validate { policy, parent } => cmd_validate(&policy, parent.as_deref()),
         Cmd::Exec {

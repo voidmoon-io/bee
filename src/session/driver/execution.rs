@@ -249,6 +249,9 @@ impl Driver {
         self.reconcile_batch_executors().await?;
         loop {
             sandbox.check_cleanup().map_err(DriverError::Refused)?;
+            // Before any model call or tool attempt, so nothing is in flight when the driver stops
+            // and the journal holds only committed work for the restart to resume.
+            crate::binary::check()?;
             self.consume_inputs(output, false).await?;
             self.recover_worker(registry, sandbox, output, hooks, active_policy)
                 .await?;

@@ -3,7 +3,7 @@
 use crate::sandbox::Sandbox;
 use crate::tools::{ToolOutputSink, ToolResult, ToolStream};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -399,29 +399,13 @@ async fn capture_with(
     Ok((status, out, err))
 }
 
-/// The `bee` binary that in-scope workers (`file-worker`, `python-worker`) are exec'd from. Under
-/// `cargo test` the current executable is a harness, so use the application binary in the profile
-/// directory — otherwise the worker subcommand would be handed to the test harness.
+/// The `bee` binary that in-scope workers (`file-worker`, `python-worker`) are exec'd from: the
+/// executable pinned at startup ([`crate::binary`]). Refused, with the restart message, once that
+/// file has been replaced or removed — a different build at the same path is not a safe worker.
 pub fn bee_executable() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok(match harness_profile_dir(&exe) {
-        Some(profile) => profile.join("bee"),
-        None => exe,
-    })
-}
-
-/// The cargo profile directory (`target/debug`) when `exe` is a test harness, in either layout:
-/// `<profile>/deps/<name>-<hash>`, or cargo 1.100's `<profile>/build/<pkg>/<hash>/out/<name>-<hash>`.
-fn harness_profile_dir(exe: &Path) -> Option<&Path> {
-    let dir = exe.parent()?;
-    if dir.ends_with("deps") {
-        return dir.parent();
-    }
-    if !dir.ends_with("out") {
-        return None;
-    }
-    let build = dir.parent()?.parent()?.parent()?;
-    build.ends_with("build").then(|| build.parent()).flatten()
+    let pinned = crate::binary::pinned()?;
+    pinned.check().map_err(|e| e.to_string())?;
+    Ok(pinned.path().to_path_buf())
 }
 
 /// `compiled`, a tool scope's policy, with the bee binary exec-allowed so the built-in file and
@@ -625,24 +609,6 @@ pub async fn run_child_timed(
 
 #[cfg(test)]
 mod harness_tests {
-    use super::harness_profile_dir;
-    use std::path::Path;
-
-    #[test]
-    fn a_test_harness_resolves_to_its_profile_directory_in_both_cargo_layouts() {
-        let profile = Some(Path::new("/t/debug"));
-        assert_eq!(
-            harness_profile_dir(Path::new("/t/debug/deps/glob-0a1b")),
-            profile
-        );
-        assert_eq!(
-            harness_profile_dir(Path::new("/t/debug/build/bee/0a1b/out/glob-0a1b")),
-            profile
-        );
-        assert_eq!(harness_profile_dir(Path::new("/usr/local/bin/bee")), None);
-        assert_eq!(harness_profile_dir(Path::new("/srv/out/bee")), None);
-    }
-
     #[tokio::test]
     async fn drain_streaming_matches_non_streaming_and_throttles_and_bounds() {
         use super::{drain_with_interval, ToolOutputSink, ToolStream, STREAM_LINE_MAX_BYTES};

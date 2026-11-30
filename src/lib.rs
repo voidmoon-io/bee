@@ -25,6 +25,7 @@
 #[cfg(feature = "astgrep")]
 pub mod astgrep;
 pub mod batch;
+pub mod binary;
 // One tool call, start to finish — the only copy of the call protocol (024 FR-017).
 pub mod call;
 #[cfg(feature = "concurrent")]

@@ -166,6 +166,9 @@ pub async fn run_episode(
     match result {
         Ok((report, _)) => transcript(report, &scenario.id, model.id(), sandbox, finish_offered),
         Err(error) => {
+            // Say why on the progress stream too: the status below reaches only whoever reads the
+            // transcript, and a replaced binary (src/binary.rs) needs the operator to act.
+            Progress(options).error(&format!("error: {error}"));
             // Committed, validated results that preceded the failure stay in the transcript.
             if let Ok(Some(mut report)) = binding
                 .session

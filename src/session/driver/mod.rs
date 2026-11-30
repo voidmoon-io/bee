@@ -72,6 +72,10 @@ pub enum DriverError {
     Unresolved(u64),
     #[error("{0}")]
     Refused(String),
+    /// Bee's executable changed under the session. Unlike a refusal this leaves the submission
+    /// active: nothing about the request is wrong, and it resumes once bee is restarted.
+    #[error(transparent)]
+    BinaryReplaced(#[from] crate::binary::Replaced),
 }
 
 pub fn now_ms() -> u64 {

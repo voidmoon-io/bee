@@ -886,6 +886,12 @@ pub async fn run_exchange_with_attachments(
         }
     }
     for _step in 0..config.agent_turn_budget {
+        // A replaced bee binary ends the exchange before another model call is spent on tools
+        // that can no longer run (src/binary.rs). Checked here, every exchange after it is refused
+        // the same way, so the session cannot continue without a restart.
+        if let Err(replaced) = crate::binary::check() {
+            terminate!(replaced.to_string());
+        }
         // Fold in any steering the user typed since the last model call — the agent catches it now.
         drain_steering(steering, conversation, output);
 
@@ -3124,6 +3130,52 @@ mod tests {
             dump.contains("hook stopped at after_tool"),
             "output: {dump}"
         );
+    }
+
+    // MOON-325: a replaced bee binary ends the exchange — the path the inline REPL, the TUI and
+    // `bee acp` all share — before a model call is spent on tools that cannot run.
+    #[tokio::test]
+    async fn a_replaced_binary_ends_the_exchange_before_any_model_call() {
+        let _guard = crate::binary::simulated::guard();
+        crate::binary::simulated::replace_now();
+        let model = MockModel::scripted(vec![Turn::text("never sent")]);
+        let (res, out) = exchange(&model, &ReplConfig::default()).await;
+        assert!(matches!(res.outcome, ExchangeOutcome::Terminated(_)));
+        assert_eq!(res.model_calls, 0);
+        let dump = out.dump();
+        assert_eq!(
+            dump.matches("ERROR exchange ended: The bee binary").count(),
+            1,
+            "output: {dump}"
+        );
+        assert!(dump.contains("Restart bee to continue"), "output: {dump}");
+        assert!(!dump.contains("never sent"), "output: {dump}");
+        let footer = exchange_footer(&res, Duration::from_millis(10), model.id());
+        assert!(footer.contains("terminated: The bee binary"), "{footer}");
+    }
+
+    #[tokio::test]
+    async fn a_binary_replaced_mid_turn_stops_the_call_without_running_it() {
+        let _guard = crate::binary::simulated::guard();
+        // The model has already asked for the call when the binary changes.
+        let model = MockModel::from_fn(|_| {
+            crate::binary::simulated::replace_now();
+            Turn::calls(vec![bash_call("1", "echo ran-it")])
+        });
+        let (res, out) = exchange(&model, &ReplConfig::default()).await;
+        assert!(matches!(res.outcome, ExchangeOutcome::Terminated(_)));
+        assert_eq!(res.model_calls, 1, "the model is not asked again");
+        let dump = out.dump();
+        assert!(
+            !dump.contains("ran-it\n") && !dump.contains("err=false"),
+            "output: {dump}"
+        );
+        let call = dump.find("CALL bash").expect("call line");
+        let result = dump
+            .find("RESULT err=true The bee binary")
+            .expect("result line closes the call");
+        let error = dump.find("ERROR exchange ended:").expect("error line");
+        assert!(call < result && result < error, "output: {dump}");
     }
 
     #[test]

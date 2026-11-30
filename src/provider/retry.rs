@@ -51,6 +51,7 @@ where
             Err(ModelError::Auth) => return Err("provider authentication failed".into()),
             Err(ModelError::Request(m)) => return Err(format!("provider rejected request: {m}")),
             Err(ModelError::Decode(m)) => return Err(format!("could not decode response: {m}")),
+            Err(e @ ModelError::ContextOverflow(_)) => return Err(e.to_string()),
         }
     }
     unreachable!("the last attempt always returns")

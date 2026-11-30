@@ -37,8 +37,10 @@ bee-userspace = { path = "crates/userspace" }
 aya = "0.14"
 aya-build = "0.2"
 
-# LLM provider abstraction (application package only). Async; tokio-required.
-rig-core = "0.40"
+# LLM provider abstraction (application package only). Async; tokio-required. No default features:
+# `derive` (rig-derive's macros) is unused, and the HTTP transport is the one bee already links —
+# reqwest 0.13 with rustls — through rig-reqwest.
+rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
 async-trait = "0.1"
 
@@ -77,10 +79,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 # NOT `rust-version.workspace = true` (which is 1.85, kept for the embeddable core crates).
-# Monty 1.4 (the bounded Python interpreter) requires Rust 1.96, above ast-grep's 1.88. Cargo cannot
-# express a per-feature floor, so embedders of bee-core/bee-common/bee-userspace keep 1.85 while
-# operators building this binary need 1.96.
-rust-version = "1.96"
+# rig-core 0.47.1 requires Rust 1.97.1, above Monty 1.4's 1.96 (the bounded Python interpreter) and
+# ast-grep's 1.88. Cargo cannot express a per-feature floor, so embedders of
+# bee-core/bee-common/bee-userspace keep 1.85 while operators building this binary need 1.97.1.
+rust-version = "1.97.1"
 description = "Kernel-enforced, capability-scoped sandboxing for AI coding agents."
 
 # The application package: the `bee` executable and the harness library it drives. They are one
@@ -504,7 +506,3 @@ name = "intercept_latency"
 harness = false
 required-features = ["intercept"]
 
-[[test]]
-name = "rig_runner_spike"
-path = "tests/rig_runner_spike.rs"
-required-features = ["test-support"]

@@ -1,8 +1,8 @@
 //! The provider seam (research H3): value types every backend speaks, plus the [`Model`] trait.
 //!
 //! All Rig types stay behind this seam — harness code and tests depend on these plain types, never
-//! on `rig-core`. Two impls ship in slice 1: [`mock_model::MockModel`] (offline, scripted) and
-//! `rig_model::RigModel` (T013, Anthropic + openai-compat).
+//! on `rig-core`. Two impls ship: [`mock_model::MockModel`] (offline, scripted) and
+//! `rig_model::RigModel` (Anthropic, OpenAI, Gemini and openai-compat).
 
 use std::time::Duration;
 
@@ -304,7 +304,15 @@ pub enum ModelError {
     /// The provider response could not be parsed into a [`Turn`].
     #[error("could not decode provider response: {0}")]
     Decode(String),
+    /// The request does not fit the model's context window, as the provider said (Rig's
+    /// `ErrorReport::is_context_overflow`). Not retried: it fails the same way every time. Its
+    /// message carries [`CONTEXT_OVERFLOW`], which is how the loops recognise it once it is text.
+    #[error("provider rejected the request: context window exceeded: {0}")]
+    ContextOverflow(String),
 }
+
+/// The words every [`ModelError::ContextOverflow`] message carries.
+pub const CONTEXT_OVERFLOW: &str = "context window exceeded";
 
 /// Build a boxed [`Model`] from a provider config (research H3/H4). `api_key` is the resolved key
 /// (may be empty for local OpenAI-compatible endpoints); it is ignored for `mock`.

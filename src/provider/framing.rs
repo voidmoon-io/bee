@@ -3,9 +3,9 @@
 //! Every provider adapter calls [`frame_tool_result`] for every tool result; it is the one place this
 //! happens, so the rules below hold for every tool and every provider.
 //!
-//! 1. **Error status.** rig-core 0.40's tool result has no error field, so an error would otherwise
-//!    reach the model indistinguishable from output. It is carried as a `[tool error] ` prefix. When
-//!    rig gains the field, bee sets it *and* keeps the prefix until every adapter honours it.
+//! 1. **Error status.** An error must not reach the model indistinguishable from output. The adapter
+//!    sets rig's `ToolResult::is_error`, which the Anthropic and Gemini wires send natively, *and*
+//!    carries a `[tool error] ` prefix, because OpenAI's tool outputs have no error field.
 //! 2. **Untrusted envelope.** [`Provenance::Child`] and [`Provenance::Remote`] content is wrapped as
 //!
 //!    ```text

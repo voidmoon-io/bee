@@ -448,18 +448,12 @@ fn _assert_send(m: &mut ContextManager, c: &mut Conversation, model: &dyn Model)
 }
 
 /// Whether a provider error (as the loops report it) is a refusal for exceeding the context window —
-/// the second line of defence when the estimate was low (plan risk 2).
+/// the second line of defence when the estimate was low (plan risk 2). The provider adapter decides
+/// (Rig's `ErrorReport::is_context_overflow`, which knows each provider's wording) and reports it as
+/// [`crate::provider::ModelError::ContextOverflow`], whose text carries
+/// [`crate::provider::CONTEXT_OVERFLOW`].
 pub fn is_context_overflow(detail: &str) -> bool {
-    let d = detail.to_ascii_lowercase();
-    [
-        "prompt is too long",
-        "context_length_exceeded",
-        "maximum context length",
-        "context window",
-        "too many tokens",
-    ]
-    .iter()
-    .any(|p| d.contains(p))
+    detail.contains(crate::provider::CONTEXT_OVERFLOW)
 }
 
 #[cfg(test)]
@@ -513,9 +507,10 @@ mod tests {
 
     #[test]
     fn context_overflow_errors_are_recognised() {
-        assert!(is_context_overflow(
-            "provider rejected request: prompt is too long: 210000 tokens > 200000 maximum"
-        ));
+        let overflow = crate::provider::ModelError::ContextOverflow(
+            "prompt is too long: 210000 tokens > 200000 maximum".into(),
+        );
+        assert!(is_context_overflow(&overflow.to_string()));
         assert!(!is_context_overflow("provider authentication failed"));
     }
 }

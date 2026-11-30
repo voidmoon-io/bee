@@ -1,8 +1,9 @@
 //! 019-http-intercept P1 (T007) — how tool results reach the model (contracts/model-framing.md).
 //!
 //! Two defects this closes, both independent of interception:
-//! - `is_error` never reached the provider: rig-core 0.40's `ToolResult` has no error field, so an
-//!   error was indistinguishable from output. It is now carried as a `[tool error] ` prefix.
+//! - `is_error` never reached the provider: rig-core 0.40's `ToolResult` had no error field, so an
+//!   error was indistinguishable from output. It is carried as a `[tool error] ` prefix (and, since
+//!   rig-core 0.47, also as the native flag where the provider has one).
 //! - Nothing marked tool output as untrusted. Output from a scoped child or a network peer is now
 //!   wrapped in an `<untrusted-data>` envelope whose closing tag carries a per-result nonce, so the
 //!   content cannot forge the end of the envelope.

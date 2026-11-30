@@ -1626,6 +1626,14 @@ with lock:
     out["updates"], out["permissions"], out["rc"] = updates, perms, rc
 print(json.dumps(out))
 PY
+  cat >"$WORK/acp-two-ceil.policy.toml" <<EOF
+[policy]
+name = "acp-two-ceil"
+mode = "enforce"
+[policy.filesystem]
+"$AC/pa" = "write"
+"$AC/pb" = "write"
+EOF
   cat >"$WORK/acp-a.policy.toml" <<EOF
 [policy]
 name = "acp-a"
@@ -1652,7 +1660,8 @@ args = { command = "pwd; echo hi > $AC/pb/from-\$(basename \$(pwd)); echo rc=\$?
 text = "Done."
 EOF
   cat >"$WORK/acp-two.plan.json" <<EOF
-{"log": "$WORK/acp-two.log", "args": ["--provider", "$WORK/acp-two.prov.toml", "--tools", "bash"],
+{"log": "$WORK/acp-two.log", "answers": ["reject"],
+ "args": ["--provider", "$WORK/acp-two.prov.toml", "--tools", "bash", "--ceiling-policy", "$WORK/acp-two-ceil.policy.toml"],
  "steps": [{"new": "A", "cwd": "$AC/pa"}, {"new": "B", "cwd": "$AC/pb"},
            {"prompt": "A", "text": "go"}, {"prompt": "B", "text": "go"}]}
 EOF

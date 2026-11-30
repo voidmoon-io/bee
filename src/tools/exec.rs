@@ -241,7 +241,15 @@ async fn drain(
     reject_overflow: bool,
     stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
 ) -> io::Result<Capture> {
-    drain_with_interval(pipe, cap, tail_cap, reject_overflow, stream, STREAM_MIN_INTERVAL).await
+    drain_with_interval(
+        pipe,
+        cap,
+        tail_cap,
+        reject_overflow,
+        stream,
+        STREAM_MIN_INTERVAL,
+    )
+    .await
 }
 
 async fn drain_with_interval(
@@ -326,6 +334,7 @@ async fn capture(
             parent_death: false,
             stream: None,
             keep_tail: false,
+            deadline: None,
         },
     )
     .await
@@ -340,6 +349,15 @@ struct CaptureOptions<'a, 'b> {
     stream: Option<&'a ToolOutputSink<'b>>,
     /// Keep each stream's ending as well as its start when it overflows (see [`drain`]).
     keep_tail: bool,
+    /// Kill the process group at this instant and return what was captured so far, rather than
+    /// letting an outer timeout cancel the whole capture (which discards it). See [`Deadline`].
+    deadline: Option<Deadline<'a>>,
+}
+
+/// A capture's own time limit. `fired` is set when the deadline, not the command, ended the run.
+struct Deadline<'a> {
+    at: Instant,
+    fired: &'a std::sync::atomic::AtomicBool,
 }
 
 async fn capture_with(
@@ -356,6 +374,7 @@ async fn capture_with(
         parent_death,
         stream,
         keep_tail,
+        deadline,
     } = options;
     let (command, cgroup) = sandbox
         .invocation_command(program, args)
@@ -419,7 +438,21 @@ async fn capture_with(
     let stderr = owner.child.stderr.take().expect("piped stderr");
     let stdin = owner.child.stdin.take();
     let wait = async {
-        let status = owner.child.wait().await?;
+        let status = match &deadline {
+            None => owner.child.wait().await?,
+            Some(limit) => {
+                tokio::select! {
+                    status = owner.child.wait() => status?,
+                    () = tokio::time::sleep_until(limit.at.into()) => {
+                        // Kill the whole group: the pipes then reach EOF, so both drains finish
+                        // and hand back the head and tail they already hold.
+                        limit.fired.store(true, std::sync::atomic::Ordering::Relaxed);
+                        owner.signal()?;
+                        owner.child.wait().await?
+                    }
+                }
+            }
+        };
         // Kill background writers before waiting for pipe EOF; they can inherit open pipes.
         owner.signal()?;
         Ok::<_, io::Error>(status)
@@ -508,6 +541,7 @@ pub async fn run_child_streaming(
                 parent_death: false,
                 stream: sink,
                 keep_tail: false,
+                deadline: None,
             },
         )
         .await,
@@ -527,6 +561,22 @@ pub async fn run_shell_streaming(
     cap: usize,
     sink: Option<&ToolOutputSink<'_>>,
 ) -> ToolResult {
+    run_shell_streaming_with_timeout(sandbox, program, args, cap, sink, None).await
+}
+
+/// [`run_shell_streaming`] with the command's own time limit. When `timeout` elapses the process
+/// group is killed and the result is what the command printed so far (head and tail), ending
+/// `[timed out after Ns; process killed]` — an error the model can act on, where a cancelled call
+/// would have returned nothing at all.
+pub async fn run_shell_streaming_with_timeout(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+    timeout: Option<Duration>,
+) -> ToolResult {
+    let fired = std::sync::atomic::AtomicBool::new(false);
     let captured = capture_with(
         sandbox,
         program,
@@ -539,9 +589,14 @@ pub async fn run_shell_streaming(
             parent_death: false,
             stream: sink,
             keep_tail: true,
+            deadline: timeout.map(|t| Deadline {
+                at: Instant::now() + t,
+                fired: &fired,
+            }),
         },
     )
     .await;
+    let timed_out = fired.load(std::sync::atomic::Ordering::Relaxed);
     let (status, out, err) = match captured {
         Ok(result) => result,
         Err(e) => return ToolResult::error(format!("{program}: {e}")),
@@ -554,7 +609,13 @@ pub async fn run_shell_streaming(
         text.push_str("[stderr]\n");
         text.push_str(&err.text());
     }
-    if let Some(line) = exit_line(status) {
+    let last = if timed_out {
+        // The SIGKILL is ours, so "killed by signal 9" would only mislead.
+        timeout.map(|t| format!("[timed out after {}s; process killed]", t.as_secs()))
+    } else {
+        exit_line(status)
+    };
+    if let Some(line) = last {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -562,8 +623,12 @@ pub async fn run_shell_streaming(
     }
     let omitted = out.omitted() + err.omitted();
     // Already bounded by the capture (stdout `cap`, stderr 64 KiB), so no second head-only cut.
-    let mut result =
-        crate::transcript::tool_result_from_output(text, status.code(), !status.success(), usize::MAX);
+    let mut result = crate::transcript::tool_result_from_output(
+        text,
+        status.code(),
+        timed_out || !status.success(),
+        usize::MAX,
+    );
     if omitted > 0 {
         result.truncated = true;
         result.original_len = Some(out.total.saturating_add(err.total));
@@ -610,6 +675,7 @@ pub(crate) async fn run_worker(
                 parent_death: true,
                 stream: None,
                 keep_tail: false,
+                deadline: None,
             },
         )
         .await,
@@ -702,6 +768,7 @@ pub async fn run_probe(
         parent_death: false,
         stream: None,
         keep_tail: false,
+        deadline: None,
     };
     match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
         Err(_) => Err(ChildError::TimedOut(budget)),

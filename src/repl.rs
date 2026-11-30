@@ -1217,6 +1217,13 @@ pub async fn run_exchange_with_attachments(
                             .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
                                 op.timeout().saturating_add(Duration::from_secs(extra))
                             })
+                    } else if tc.name == "bash" {
+                        // bash enforces its own `timeout_secs` and keeps the output; the call's
+                        // limit only has to outlast it.
+                        crate::tools::bash::outer_timeout(
+                            &tc.arguments,
+                            Duration::from_secs(config.tool_timeout_secs),
+                        )
                     } else {
                         Duration::from_secs(config.tool_timeout_secs)
                     };

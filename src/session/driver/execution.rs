@@ -557,9 +557,17 @@ impl Driver {
                     let operation = self.active().step.operation();
                     let parent_call_id =
                         self.active().scripts.last().map(|s| s.parent().to_string());
+                    let tool_timeout_ms = if call.name == "bash" {
+                        // bash keeps its output on its own timeout; outlast it (see bash.rs).
+                        let base =
+                            std::time::Duration::from_millis(self.active().limits.tool_timeout_ms);
+                        crate::tools::bash::outer_timeout(&call.arguments, base).as_millis() as u64
+                    } else {
+                        self.active().limits.tool_timeout_ms
+                    };
                     let deadline = self
                         .time()
-                        .saturating_add(self.active().limits.tool_timeout_ms)
+                        .saturating_add(tool_timeout_ms)
                         .min(self.active().deadline_ms);
                     let spec = if let Some(op) =
                         operation.and_then(|id| self.state.committed().operation(id))

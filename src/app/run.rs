@@ -485,9 +485,43 @@ fn expand_paths(arg: &str) -> std::io::Result<Vec<PathBuf>> {
     }
 }
 
-/// Slug a model id for a filename: `anthropic/claude-opus-4-8` → `anthropic_claude-opus-4-8`.
-fn slug(model_id: &str) -> String {
-    model_id.replace('/', "_")
+/// Sanitize an identifier for a batch transcript filename component (f023): keep ASCII
+/// alphanumerics, `-`, `_`, and `.` (never `..` and never a leading `.`), replacing all other
+/// characters (including `/`, `\`, NUL, and control characters) with `_`.
+///
+/// Examples: `anthropic/claude-opus-4-8` → `anthropic_claude-opus-4-8`, `cr-a` → `cr-a`,
+/// `iso` → `iso`.
+fn slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", "_");
+    }
+    let trimmed = out.trim_start_matches('.');
+    if trimmed.is_empty() {
+        "unnamed".to_string()
+    } else if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build a single-component safe transcript filename `{scenario}_{model}.json` and verify it
+/// parses as exactly one [`std::path::Component::Normal`] before joining onto `--out` (f023).
+fn transcript_filename(scenario_id: &str, model_id: &str) -> Result<String, String> {
+    let name = format!("{}_{}.json", slug(scenario_id), slug(model_id));
+    let mut comps = Path::new(&name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("refusing unsafe transcript filename: {name:?}")),
+    }
 }
 
 /// Batch: cross `--scenarios` with `--providers`, one transcript per pair. Exits nonzero iff a
@@ -599,7 +633,13 @@ fn emit_transcripts(
                 return Err(ExitCode::from(EX_IOERR));
             }
             for t in transcripts {
-                let name = format!("{}_{}.json", t.scenario_id, slug(&t.model_id));
+                let name = match transcript_filename(&t.scenario_id, &t.model_id) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("{CMD}: {e}");
+                        return Err(ExitCode::from(EX_IOERR));
+                    }
+                };
                 let path = dir.join(&name);
                 if let Err(e) = std::fs::write(&path, t.to_json()) {
                     eprintln!("{CMD}: cannot write {}: {e}", path.display());
@@ -749,5 +789,68 @@ mod tests {
             bee::SkillRegistry::default_roots(dir.path()),
             "the same skill roots `bee repl` discovers from"
         );
+    }
+
+    /// f023: defense-in-depth in batch output — even if a transcript somehow carries a traversal
+    /// or control-character scenario/model ID, `emit_transcripts` sanitizes it to a single normal
+    /// filename component strictly inside `--out`, while preserving clean IDs verbatim.
+    #[test]
+    fn emit_transcripts_preserves_clean_names_and_contains_traversal_ids() {
+        assert_eq!(
+            transcript_filename("iso", "mock/m1").unwrap(),
+            "iso_mock_m1.json"
+        );
+        assert_eq!(
+            transcript_filename("cr-a", "mock/m").unwrap(),
+            "cr-a_mock_m.json"
+        );
+        assert_eq!(
+            transcript_filename("cr-b", "anthropic/claude-opus-4-8").unwrap(),
+            "cr-b_anthropic_claude-opus-4-8.json"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let out_dir = root.path().join("out");
+        let sentinel = root.path().join("escape_mock_m.json");
+
+        for malicious_id in [
+            "../escape",
+            "../../../../tmp/pwned",
+            "/etc/passwd",
+            "a/b",
+            r"a\b",
+            "bad\0\n\x1bid",
+        ] {
+            let t = EpisodeTranscript::setup_error(
+                malicious_id.to_string(),
+                "mock/m".to_string(),
+                bee::EpisodeStatus::InfraError {
+                    detail: "test".into(),
+                },
+            );
+            emit_transcripts(&[t], &Some(out_dir.clone()))
+                .expect("sanitized write inside out_dir must succeed");
+        }
+
+        assert!(
+            !sentinel.exists(),
+            "traversal scenario ID must never write outside --out"
+        );
+        // Every entry created under root must be the `out` directory itself.
+        let root_entries: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(root_entries, vec![std::ffi::OsString::from("out")]);
+        // And out_dir holds the sanitized JSON transcripts.
+        let out_entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(!out_entries.is_empty());
+        for entry in out_entries {
+            assert_eq!(entry.parent(), Some(out_dir.as_path()));
+            assert!(entry.is_file());
+        }
     }
 }

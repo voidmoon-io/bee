@@ -193,6 +193,7 @@ mod tests {
             user_invocable: false,
             model_invocable: true,
             source: SkillSource::Project,
+            file_identity: None,
         }
     }
 

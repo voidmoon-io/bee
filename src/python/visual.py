@@ -73,7 +73,7 @@ class Widget:
     def bounce(self, value):
         self.data["spec"]["bounce"] = value
     def cycles(self, value):
-        self.data["spec"]["cycles"] = max(0, value)
+        self.data["spec"]["cycles"] = max(0, min(1000, value))
     def cell(self, row, col, widget):
         self.span(row, col, 1, 1, widget)
     def span(self, row, col, rows, cols, widget):

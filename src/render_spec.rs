@@ -241,6 +241,22 @@ impl SpriteSpec {
     }
 }
 
+/// Upper bound on finite animation playback cycles (`0` still means loop until interrupted, f041).
+pub const MAX_ANIMATION_CYCLES: u32 = 1_000;
+
+fn deserialize_cycles<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let cycles = u32::deserialize(deserializer)?;
+    if cycles > MAX_ANIMATION_CYCLES {
+        return Err(serde::de::Error::custom(format!(
+            "animation cycles {cycles} exceeds maximum of {MAX_ANIMATION_CYCLES}"
+        )));
+    }
+    Ok(cycles)
+}
+
 /// A frame animation (003-visual-render, Slice 2, FR-029): 1–16 same-dimensioned [`SpriteSpec`]
 /// frames plus playback parameters. Driven in place by `viz::animator` + `TerminalOutput`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,8 +267,40 @@ pub struct AnimationSpec {
     pub interval_ms: u64,
     /// Ping-pong playback (`0,1,…,k,…,1`).
     pub bounce: bool,
-    /// Full cycles then stop; `0` = loop until interrupted.
+    /// Full cycles then stop (`<= MAX_ANIMATION_CYCLES`); `0` = loop until interrupted.
+    #[serde(deserialize_with = "deserialize_cycles")]
     pub cycles: u32,
+}
+
+impl AnimationSpec {
+    /// Validate structural and resource bounds on this animation specification (f041).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.frames.is_empty()
+            || self.frames.len() > 16
+            || !(50..=1000).contains(&self.interval_ms)
+        {
+            return Err("animation requires 1..=16 frames and 50..=1000 ms".into());
+        }
+        if self.cycles > MAX_ANIMATION_CYCLES {
+            return Err(format!(
+                "animation cycles {} exceeds maximum of {MAX_ANIMATION_CYCLES}",
+                self.cycles
+            ));
+        }
+        let first = &self.frames[0];
+        for frame in &self.frames {
+            if !(1..=32).contains(&frame.width)
+                || !(1..=32).contains(&frame.height)
+                || frame.pixels.len() != usize::from(frame.width) * usize::from(frame.height)
+            {
+                return Err("sprite dimensions must be 1..=32 and match pixels".into());
+            }
+            if (frame.width, frame.height) != (first.width, first.height) {
+                return Err("animation frame dimensions differ".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The validated, renderable output of a Python render script. Variants mirror the Python drawing API
@@ -371,6 +419,26 @@ pub enum RenderSpec {
 }
 
 impl RenderSpec {
+    /// Validate structural and resource bounds on this spec and any nested children (f041).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            RenderSpec::Animation { spec } => spec.validate(),
+            RenderSpec::Layout { children, .. } => {
+                for child in children {
+                    child.validate()?;
+                }
+                Ok(())
+            }
+            RenderSpec::Grid { cells, .. } => {
+                for cell in cells {
+                    cell.content.validate()?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The number of drawable data elements this spec (and its children) carries — bars, table rows,
     /// and line-chart points summed. Used by the render API to enforce the 500-element structural cap
     /// (contracts/rhai-api.md Constraints).
@@ -610,6 +678,61 @@ mod tests {
             let json = serde_json::to_string(&t).expect("serialize");
             let back: RenderTarget = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(t, back);
+        }
+    }
+
+    /// f041: `RenderSpec::validate` and JSON deserialization both reject animation `cycles`
+    /// exceeding `MAX_ANIMATION_CYCLES` (including `u32::MAX`).
+    #[test]
+    fn animation_cycles_above_max_is_rejected() {
+        let frame = SpriteSpec {
+            width: 2,
+            height: 2,
+            pixels: vec![None; 4],
+        };
+        let huge = RenderSpec::Animation {
+            spec: AnimationSpec {
+                frames: vec![frame.clone()],
+                interval_ms: 150,
+                bounce: false,
+                cycles: u32::MAX,
+            },
+        };
+        let err = huge
+            .validate()
+            .expect_err("cycles = u32::MAX must fail validation");
+        assert!(err.contains("exceeds maximum"), "{err}");
+
+        let over_by_one = RenderSpec::Animation {
+            spec: AnimationSpec {
+                frames: vec![frame.clone()],
+                interval_ms: 150,
+                bounce: false,
+                cycles: MAX_ANIMATION_CYCLES + 1,
+            },
+        };
+        assert!(over_by_one.validate().is_err());
+
+        // Deserializing JSON with cycles > MAX_ANIMATION_CYCLES also fails closed.
+        let json = serde_json::to_string(&huge).unwrap();
+        let de_err = serde_json::from_str::<RenderSpec>(&json)
+            .expect_err("deserializing cycles = u32::MAX must fail closed");
+        assert!(de_err.to_string().contains("exceeds maximum"), "{de_err}");
+
+        // Boundary values: 0 (infinite loop) and MAX_ANIMATION_CYCLES are accepted.
+        for ok_cycles in [0, 1, MAX_ANIMATION_CYCLES] {
+            let valid = RenderSpec::Animation {
+                spec: AnimationSpec {
+                    frames: vec![frame.clone()],
+                    interval_ms: 150,
+                    bounce: false,
+                    cycles: ok_cycles,
+                },
+            };
+            valid.validate().expect("within-bound cycles must validate");
+            let json = serde_json::to_string(&valid).unwrap();
+            let back: RenderSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, valid);
         }
     }
 }

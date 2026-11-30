@@ -12,10 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bee_core::Policy;
-#[cfg(feature = "enforce")]
-use bee_userspace::spawn;
-use bee_userspace::{EnforcementPlan, Engine, EngineError, SystemResolver};
+use bee_userspace::{spawn, EnforcementPlan, Engine, EngineError, SandboxBackend, SystemResolver};
 use clap::{Parser, Subcommand};
+
+#[cfg(target_os = "linux")]
+const DEFAULT_CGROUP_PARENT: &str = bee_userspace::cgroup::DEFAULT_PARENT;
+#[cfg(not(target_os = "linux"))]
+const DEFAULT_CGROUP_PARENT: &str = "/sys/fs/cgroup/bee";
 
 // Monty enforces each Python worker's memory limit through this allocator.
 #[global_allocator]
@@ -24,7 +27,6 @@ static PYTHON_ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAll
 // Exit codes (contracts/cli.md).
 const EX_POLICY: u8 = 64;
 const EX_UNSUPPORTED: u8 = 65;
-#[cfg_attr(not(feature = "enforce"), allow(dead_code))]
 const EX_PRIVILEGED: u8 = 66;
 const EX_INTERNAL: u8 = 70;
 
@@ -69,8 +71,13 @@ enum Cmd {
     #[cfg(feature = "intercept")]
     #[command(subcommand_required = true)]
     Http(app::http::HttpArgs),
-    /// Print kernel support diagnostics and exit (never attaches).
-    Check,
+    /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
+    Check {
+        /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
+        /// backends and exits 0 iff eBPF-LSM is supported.
+        #[arg(long, value_name = "BACKEND")]
+        sandbox: Option<SandboxBackend>,
+    },
     /// Compile-check a policy, or check attenuation of a child against a parent.
     Validate {
         #[arg(long)]
@@ -83,7 +90,7 @@ enum Cmd {
     /// process, with no agent involved. The primary journeys are `bee run` and `bee repl`.
     Exec {
         #[arg(long)]
-        policy: PathBuf,
+        policy: Option<PathBuf>,
         /// Parent policy to attenuate against (subagent mode): the effective policy is
         /// `parent.derive(policy)`. Refuses to run if `policy` exceeds `parent` (FR-005).
         #[arg(long)]
@@ -91,7 +98,11 @@ enum Cmd {
         /// Override the policy's `mode` (enforce|observe). Defaults to the policy file's mode.
         #[arg(long)]
         mode: Option<String>,
-        #[arg(long, default_value = bee_userspace::cgroup::DEFAULT_PARENT)]
+        /// Sandbox enforcement backend: `ebpf` (default), `landlock`, `seatbelt`, or `host`.
+        /// Never silently downgrades if the requested backend is unavailable.
+        #[arg(long, value_name = "BACKEND", default_value = "ebpf")]
+        sandbox: SandboxBackend,
+        #[arg(long, default_value = DEFAULT_CGROUP_PARENT)]
         parent_cgroup: String,
         /// Command and args after `--`.
         #[arg(last = true, required = true)]
@@ -173,18 +184,20 @@ fn main() -> ExitCode {
         Cmd::Findings(args) => app::findings::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),
-        Cmd::Check => cmd_check(),
+        Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Validate { policy, parent } => cmd_validate(&policy, parent.as_deref()),
         Cmd::Exec {
             policy,
             parent,
             mode,
+            sandbox,
             parent_cgroup,
             command,
         } => cmd_exec(
-            &policy,
+            policy.as_deref(),
             parent.as_deref(),
             mode.as_deref(),
+            sandbox,
             &parent_cgroup,
             &command,
         ),
@@ -288,14 +301,26 @@ fn cmd_search_worker(args: &bee::search::SearchArgs) -> ExitCode {
     }
 }
 
-fn cmd_check() -> ExitCode {
-    let support = Engine::supported();
+fn cmd_check(sandbox: Option<SandboxBackend>) -> ExitCode {
+    let support = bee_userspace::detect_all();
     println!("{support}");
-    if support.is_supported() {
-        println!("=> enforcement available");
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(EX_UNSUPPORTED)
+    match sandbox {
+        Some(backend) => {
+            if support.is_backend_supported(backend) {
+                println!("=> {backend} backend available");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EX_UNSUPPORTED)
+            }
+        }
+        None => {
+            if support.ebpf.is_supported() {
+                println!("=> enforcement available");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EX_UNSUPPORTED)
+            }
+        }
     }
 }
 
@@ -377,12 +402,57 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
 /// session, no provider. The enforcement path it exercises is the same one the sessions use, which
 /// is what makes it worth keeping as a harness-free way to prove a policy enforces.
 fn cmd_exec(
-    policy: &Path,
+    policy: Option<&Path>,
     parent: Option<&Path>,
     mode: Option<&str>,
+    sandbox: SandboxBackend,
     parent_cgroup: &str,
     command: &[String],
 ) -> ExitCode {
+    if sandbox == SandboxBackend::Host {
+        if policy.is_some() || parent.is_some() {
+            eprintln!(
+                "refusing to run: --sandbox host cannot be combined with --policy or --parent"
+            );
+            return ExitCode::from(EX_POLICY);
+        }
+        app::session::announce_host_mode("bee exec");
+        let (program, args) = command.split_first().expect("clap requires >=1 arg");
+        let mut cmd =
+            match spawn::hardened_command::<fn() -> std::io::Result<()>>(program, args, None) {
+                Ok(c) => c,
+                Err(spawn::SpawnError::PrivilegedTarget(t)) => {
+                    eprintln!("refusing to sandbox privileged target: {t}");
+                    return ExitCode::from(EX_PRIVILEGED);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(EX_INTERNAL);
+                }
+            };
+        return match cmd.status() {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(e) => {
+                eprintln!("spawn failed: {e}");
+                ExitCode::from(EX_INTERNAL)
+            }
+        };
+    }
+
+    let Some(policy) = policy else {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let sub = cmd.find_subcommand_mut("exec").expect("exec subcommand");
+        let err = sub.error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            format!(
+                "the following required arguments were not provided:\n  --policy <POLICY> (required for --sandbox {sandbox})"
+            ),
+        );
+        let _ = err.print();
+        return ExitCode::from(EX_POLICY);
+    };
+
     if let Some(m) = mode {
         if m != "enforce" && m != "observe" {
             eprintln!("invalid --mode '{m}' (expected enforce|observe)");
@@ -417,64 +487,177 @@ fn cmd_exec(
         }
     };
     // The policy's `mode` field is the source of truth; `--mode` overrides it if given.
-    let mode: &str = mode.unwrap_or(match policy.mode {
+    let mode_str: &str = mode.unwrap_or(match policy.mode {
         bee_core::Mode::Enforce => "enforce",
         bee_core::Mode::Observe => "observe",
     });
-    // Compile and plan before touching the kernel so every unsupported capability fails early.
-    let compiled = match policy.compile(&SystemResolver::current()) {
+    // Compile before touching the kernel so every unsupported capability fails early.
+    let mut compiled = match policy.compile(&SystemResolver::current()) {
         Ok(compiled) => compiled,
         Err(e) => {
             eprintln!("compile error: {e}");
             return ExitCode::from(EX_POLICY);
         }
     };
-    let scope_mode = if mode == "observe" {
-        bee_userspace::ScopeMode::Observe
+    compiled.mode = if mode_str == "observe" {
+        bee_core::Mode::Observe
     } else {
-        bee_userspace::ScopeMode::Enforce
+        bee_core::Mode::Enforce
     };
-    let plan = match EnforcementPlan::prepare(&compiled, scope_mode) {
-        Ok(plan) => plan,
+
+    match sandbox {
+        SandboxBackend::Host => unreachable!("handled above"),
+        SandboxBackend::Landlock => exec_landlock(&compiled, command),
+        SandboxBackend::Seatbelt => exec_seatbelt(&compiled, command),
+        SandboxBackend::Ebpf => {
+            let scope_mode = if mode_str == "observe" {
+                bee_userspace::ScopeMode::Observe
+            } else {
+                bee_userspace::ScopeMode::Enforce
+            };
+            let plan = match EnforcementPlan::prepare(&compiled, scope_mode) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    eprintln!("enforcement plan error: {e}");
+                    return ExitCode::from(EX_POLICY);
+                }
+            };
+            #[cfg(not(feature = "enforce"))]
+            let _ = &plan;
+
+            // Fail-closed: refuse to run if the kernel cannot enforce (SC-007).
+            match Engine::init() {
+                Ok(engine) => {
+                    #[cfg(feature = "enforce")]
+                    {
+                        enforce_exec(
+                            engine,
+                            &policy.name,
+                            mode_str,
+                            parent_cgroup,
+                            command,
+                            &plan,
+                        )
+                    }
+                    #[cfg(not(feature = "enforce"))]
+                    {
+                        let _ = (engine, parent_cgroup, command, mode_str);
+                        unreachable!("init() cannot return Ok without the enforce feature")
+                    }
+                }
+                Err(EngineError::Unsupported(diag)) => {
+                    eprintln!("refusing to run: kernel cannot enforce (fail-closed)\n{diag}");
+                    ExitCode::from(EX_UNSUPPORTED)
+                }
+                Err(EngineError::EnforceFeatureDisabled) => {
+                    eprintln!(
+                        "kernel supports BPF-LSM but this `bee` was built without enforcement.\n\
+                         Rebuild with `--features enforce` on the nightly bpf toolchain to attach \
+                         policies, or pass `--sandbox landlock` for unprivileged Linux enforcement."
+                    );
+                    ExitCode::from(EX_INTERNAL)
+                }
+                Err(EngineError::Load(d)) => {
+                    eprintln!("failed to load/attach enforcement: {d}");
+                    ExitCode::from(EX_INTERNAL)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exec_landlock(compiled: &bee_core::CompiledPolicy, command: &[String]) -> ExitCode {
+    let plan = match bee_userspace::LandlockPlan::prepare_host(compiled) {
+        Ok(p) => p,
+        Err(e @ bee_userspace::LandlockPlanError::UnsupportedAbi { .. }) => {
+            eprintln!("refusing to run: {e}");
+            return ExitCode::from(EX_UNSUPPORTED);
+        }
         Err(e) => {
-            eprintln!("enforcement plan error: {e}");
+            eprintln!("landlock plan error: {e}");
             return ExitCode::from(EX_POLICY);
         }
     };
-    #[cfg(not(feature = "enforce"))]
-    let _ = &plan;
-
-    // Fail-closed: refuse to run if the kernel cannot enforce (SC-007).
-    // `bee exec` keeps the engine and its sync audit reader to itself rather than going through a
-    // Supervisor (018): one process, one scope, no async runtime, nothing created beside it.
-    match Engine::init() {
-        Ok(engine) => {
-            #[cfg(feature = "enforce")]
-            {
-                enforce_exec(engine, &policy.name, mode, parent_cgroup, command, &plan)
-            }
-            #[cfg(not(feature = "enforce"))]
-            {
-                let _ = (engine, parent_cgroup, command, mode);
-                unreachable!("init() cannot return Ok without the enforce feature")
-            }
+    let (program, args) = command.split_first().expect("clap requires >=1 arg");
+    let mut cmd = match plan.command(program, args) {
+        Ok(c) => c,
+        Err(spawn::SpawnError::PrivilegedTarget(t)) => {
+            eprintln!("refusing to sandbox privileged target: {t}");
+            return ExitCode::from(EX_PRIVILEGED);
         }
-        Err(EngineError::Unsupported(diag)) => {
-            eprintln!("refusing to run: kernel cannot enforce (fail-closed)\n{diag}");
-            ExitCode::from(EX_UNSUPPORTED)
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(EX_INTERNAL);
         }
-        Err(EngineError::EnforceFeatureDisabled) => {
-            eprintln!(
-                "kernel supports BPF-LSM but this `bee` was built without enforcement.\n\
-                 Rebuild with `--features enforce` on the nightly bpf toolchain to attach policies."
-            );
-            ExitCode::from(EX_INTERNAL)
+    };
+    eprintln!(
+        "bee: sandbox landlock (ABI v{} + seccomp{}) — enforce mode",
+        plan.abi,
+        if plan.network_enforced() {
+            ", TCP port-level network filter"
+        } else {
+            ""
         }
-        Err(EngineError::Load(d)) => {
-            eprintln!("failed to load/attach enforcement: {d}");
+    );
+    match cmd.status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("spawn failed: {e}");
             ExitCode::from(EX_INTERNAL)
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exec_landlock(_compiled: &bee_core::CompiledPolicy, _command: &[String]) -> ExitCode {
+    eprintln!("refusing to run: --sandbox landlock is only supported on Linux (fail-closed)");
+    ExitCode::from(EX_UNSUPPORTED)
+}
+
+#[cfg(target_os = "macos")]
+fn exec_seatbelt(compiled: &bee_core::CompiledPolicy, command: &[String]) -> ExitCode {
+    if !bee_userspace::seatbelt::probe_available() {
+        eprintln!(
+            "refusing to run: macOS Seatbelt (/usr/bin/sandbox-exec) is not available (fail-closed)"
+        );
+        return ExitCode::from(EX_UNSUPPORTED);
+    }
+    let plan = match bee_userspace::SeatbeltPlan::prepare(compiled) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("seatbelt plan error: {e}");
+            return ExitCode::from(EX_POLICY);
+        }
+    };
+    let (program, args) = command.split_first().expect("clap requires >=1 arg");
+    let mut cmd = match plan.command(program, args) {
+        Ok(c) => c,
+        Err(spawn::SpawnError::PrivilegedTarget(t)) => {
+            eprintln!("refusing to sandbox privileged target: {t}");
+            return ExitCode::from(EX_PRIVILEGED);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(EX_INTERNAL);
+        }
+    };
+    eprintln!("bee: sandbox seatbelt (experimental) — enforce mode");
+    match cmd.status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("spawn failed: {e}");
+            ExitCode::from(EX_INTERNAL)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exec_seatbelt(_compiled: &bee_core::CompiledPolicy, _command: &[String]) -> ExitCode {
+    eprintln!(
+        "refusing to run: --sandbox seatbelt is only supported on macOS (fail-closed; never downgrades)"
+    );
+    ExitCode::from(EX_UNSUPPORTED)
 }
 
 /// Full enforce path: create a scope cgroup, register it for enforcement, spawn the hardened command

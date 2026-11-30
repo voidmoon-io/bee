@@ -40,10 +40,16 @@ pub fn exec_path_warnings(policy: &bee_core::CompiledPolicy) -> Vec<String> {
 /// reads out of `super_block`. Comparing the two directly would silently never match, which for a
 /// pin means an exec the operator granted is denied — fail-closed, but for a reason no one could
 /// diagnose.
-fn kernel_dev(st_dev: u64) -> u32 {
+#[cfg(target_os = "linux")]
+pub(crate) fn kernel_dev(st_dev: u64) -> u32 {
     let major = libc::major(st_dev);
     let minor = libc::minor(st_dev);
     ((major & 0xfff) << 20) | (minor & 0xf_ffff)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kernel_dev(st_dev: u64) -> u32 {
+    st_dev as u32
 }
 
 /// Resolver backed by the real host environment (cwd, `$HOME`, `PATH`, system DNS).

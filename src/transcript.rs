@@ -428,6 +428,10 @@ pub struct EpisodeTranscript {
     /// (FR-013).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_usage: Option<Usage>,
+    /// Active sandbox backend (`ebpf`, `landlock`, `seatbelt`, `host`). Absent on older
+    /// transcripts or when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
 }
 
 /// Which compaction ran (025 FR-017).
@@ -578,6 +582,7 @@ impl EpisodeTranscript {
             finish_offered: false,
             compactions: Vec::new(),
             summary_usage: None,
+            sandbox_backend: None,
             http_scope: None,
             scenario_id,
             model_id,

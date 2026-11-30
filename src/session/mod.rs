@@ -414,7 +414,7 @@ async fn build_from(
     let base_prompt = if spec.project_guidance {
         let guidance = crate::guidance::load_guidance(&spec.workdir, &sandbox).await;
         #[cfg(feature = "enforce")]
-        if !matches!(sandbox, Sandbox::Host(_)) {
+        if matches!(sandbox, Sandbox::Enforced(_)) {
             sandbox.settle().await;
             let _ = sandbox.drain_audit(None);
         }

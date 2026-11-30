@@ -144,7 +144,6 @@ pub(crate) fn sanitize(s: &str) -> String {
         .collect()
 }
 
-#[cfg(any(feature = "intercept", feature = "enforce", test))]
 fn resolver_for(workdir: &std::path::Path) -> Result<bee_userspace::SystemResolver, String> {
     if workdir.as_os_str().is_empty() {
         Ok(bee_userspace::SystemResolver::current())
@@ -154,10 +153,10 @@ fn resolver_for(workdir: &std::path::Path) -> Result<bee_userspace::SystemResolv
     }
 }
 
-/// Build the sandbox the session's tools run in: a kernel scope compiled from `policy`, or a host
-/// sandbox. With `[policy.http]` active the proxy listener is bound first, the proxy port becomes the
-/// tool scope's only network rule, and (under enforcement) the proxy scope is attached; the caller
-/// starts the worker.
+/// Build the sandbox the session's tools run in: an eBPF kernel scope, a Landlock + seccomp
+/// sandbox, a macOS Seatbelt sandbox, or a host sandbox. With `[policy.http]` active the proxy
+/// listener is bound first, the proxy port becomes the tool scope's only network rule, and (under
+/// eBPF enforcement) the proxy scope is attached; the caller starts the worker.
 pub(super) fn build_sandbox(
     spec: &SessionSpec,
     policy: &Policy,
@@ -182,27 +181,115 @@ pub(super) fn build_sandbox(
                 supervisor,
             )
         }
+        Enforcement::Landlock => {
+            landlock_sandbox(&spec.workdir, policy, spec.strip_env.clone(), system)
+        }
+        Enforcement::Seatbelt => {
+            seatbelt_sandbox(&spec.workdir, policy, spec.strip_env.clone(), system)
+        }
         Enforcement::Host => {
-            #[cfg(feature = "intercept")]
-            let prepared = if policy.http.as_ref().is_some_and(|h| h.is_active()) {
-                let resolver = crate::intercept::session::WithHosts {
-                    system: resolver_for(&spec.workdir)?,
-                    hosts: &system.hosts,
-                };
-                match &system.worker_exe {
-                    Some(exe) => {
-                        crate::intercept::session::prepare_for(policy, &resolver, exe.clone())?
-                    }
-                    None => crate::intercept::session::prepare(policy, &resolver)?,
-                }
-            } else {
-                None
-            };
-            #[cfg(not(feature = "intercept"))]
-            let prepared: HttpPrepared = None;
+            let prepared = prepare_advisory_http(&spec.workdir, policy, system)?;
             Ok((Sandbox::host(spec.strip_env.clone()), prepared))
         }
     }
+}
+
+#[cfg_attr(not(feature = "intercept"), allow(unused_variables))]
+fn prepare_advisory_http(
+    workdir: &std::path::Path,
+    policy: &Policy,
+    system: &SystemParts,
+) -> Result<HttpPrepared, String> {
+    #[cfg(feature = "intercept")]
+    {
+        if policy.http.as_ref().is_some_and(|h| h.is_active()) {
+            let resolver = crate::intercept::session::WithHosts {
+                system: resolver_for(workdir)?,
+                hosts: &system.hosts,
+            };
+            return match &system.worker_exe {
+                Some(exe) => crate::intercept::session::prepare_for(policy, &resolver, exe.clone()),
+                None => crate::intercept::session::prepare(policy, &resolver),
+            };
+        }
+        Ok(None)
+    }
+    #[cfg(not(feature = "intercept"))]
+    {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_sandbox(
+    workdir: &std::path::Path,
+    policy: &Policy,
+    strip_env: Vec<String>,
+    system: &SystemParts,
+) -> Result<(Sandbox, HttpPrepared), String> {
+    let resolver = resolver_for(workdir)?;
+    let prepared = prepare_advisory_http(workdir, policy, system)?;
+    #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
+    let mut compiled = policy
+        .compile(&resolver)
+        .map_err(|e| format!("policy compile: {e}"))?;
+    #[cfg(feature = "intercept")]
+    if let Some(p) = &prepared {
+        compiled = p.tool_policy(compiled);
+    }
+    let compiled = crate::tools::exec::tool_scope(compiled)?;
+    let mut plan = bee_userspace::LandlockPlan::prepare_host(&compiled)
+        .map_err(|e| format!("landlock plan: {e}"))?;
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+        plan = plan.with_harness_exe(exe);
+    }
+    let sandbox = Sandbox::landlock(plan, workdir.to_path_buf(), strip_env);
+    Ok((sandbox, prepared))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn landlock_sandbox(
+    _workdir: &std::path::Path,
+    _policy: &Policy,
+    _strip_env: Vec<String>,
+    _system: &SystemParts,
+) -> Result<(Sandbox, HttpPrepared), String> {
+    Err("Landlock enforcement is only supported on Linux".into())
+}
+
+#[cfg(target_os = "macos")]
+fn seatbelt_sandbox(
+    workdir: &std::path::Path,
+    policy: &Policy,
+    strip_env: Vec<String>,
+    system: &SystemParts,
+) -> Result<(Sandbox, HttpPrepared), String> {
+    let resolver = resolver_for(workdir)?;
+    let prepared = prepare_advisory_http(workdir, policy, system)?;
+    #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
+    let mut compiled = policy
+        .compile(&resolver)
+        .map_err(|e| format!("policy compile: {e}"))?;
+    #[cfg(feature = "intercept")]
+    if let Some(p) = &prepared {
+        compiled = p.tool_policy(compiled);
+    }
+    let compiled = crate::tools::exec::tool_scope(compiled)?;
+    let harness_exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let plan = bee_userspace::SeatbeltPlan::prepare_with_harness(&compiled, harness_exe.as_deref())
+        .map_err(|e| format!("seatbelt plan: {e}"))?;
+    let sandbox = Sandbox::seatbelt(plan, workdir.to_path_buf(), harness_exe, strip_env);
+    Ok((sandbox, prepared))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn seatbelt_sandbox(
+    _workdir: &std::path::Path,
+    _policy: &Policy,
+    _strip_env: Vec<String>,
+    _system: &SystemParts,
+) -> Result<(Sandbox, HttpPrepared), String> {
+    Err("Seatbelt enforcement is only supported on macOS".into())
 }
 
 #[cfg(feature = "enforce")]

@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::tools::exec::run_child_streaming;
+use crate::tools::exec::run_shell_streaming;
 use crate::tools::{Tool, ToolOutputSink, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
 
@@ -26,9 +26,11 @@ impl Tool for Bash {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "bash".to_string(),
-            description: "Run a shell command via `sh -c` inside the sandbox. Returns stdout, any \
-                          stderr, and the exit code. A non-zero exit (including a kernel permission \
-                          denial) is reported as an error."
+            description: "Run a shell command via `sh -c` inside the sandbox. Returns stdout, then \
+                          any stderr after a `[stderr]` line. A non-zero exit (including a kernel \
+                          permission denial) is reported as an error whose last line is \
+                          `[exit code: N]` or `[killed by signal N]`. Long output keeps its \
+                          beginning and its end, with a marker where the middle was cut."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -54,11 +56,10 @@ impl Tool for Bash {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
-        run_child_streaming(
+        run_shell_streaming(
             sandbox,
             "sh",
             &["-c".to_string(), args.command],
-            None,
             DEFAULT_OUTPUT_CAP,
             sink,
         )

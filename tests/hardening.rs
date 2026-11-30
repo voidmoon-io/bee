@@ -264,6 +264,59 @@ fn grant_preserves_inherited_executable_pin() {
 }
 
 #[tokio::test]
+async fn shell_output_keeps_its_ending_stderr_and_exit_code() {
+    // The probe that found the bug: 100k lines of stdout, one stderr line, `exit 3`. A head-only
+    // cut showed lines 1..5015 and lost the stderr line and the exit status entirely.
+    let sandbox = Sandbox::host(vec![]);
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &[
+            "-c".into(),
+            "seq 1 100000; echo boom >&2; exit 3".into(),
+        ],
+        4096,
+        None,
+    )
+    .await;
+    assert!(result.is_error);
+    assert_eq!(result.exit_code, Some(3));
+    assert!(result.truncated);
+    let c = &result.content;
+    assert!(c.starts_with("1\n2\n3\n"), "{c}");
+    assert!(c.contains("\n100000\n[stderr]\nboom\n"), "{c}");
+    assert!(c.ends_with("[exit code: 3]"), "{c}");
+    assert!(c.contains("bytes cut from the middle of"), "{c}");
+    assert!(c.len() < 4096 + 256, "{}", c.len());
+
+    // Short output is untouched apart from the exit line; success adds nothing.
+    let result =
+        bee::tools::exec::run_shell_streaming(&sandbox, "sh", &["-c".into(), "echo hi".into()], 4096, None)
+            .await;
+    assert!(!result.is_error && !result.truncated);
+    assert_eq!(result.content, "hi\n");
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "echo out; echo err >&2; exit 3".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert_eq!(result.content, "out\n[stderr]\nerr\n[exit code: 3]");
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "kill -9 $$".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert_eq!(result.content, "[killed by signal 9]");
+    assert!(sandbox.check_cleanup().is_ok());
+}
+
+#[tokio::test]
 async fn noisy_both_pipes_are_drained_and_bounded() {
     let result = bee::tools::exec::run_child(
         &Sandbox::host(vec![]),

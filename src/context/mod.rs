@@ -145,20 +145,21 @@ impl ContextManager {
     }
 
     /// `content` as the model should see it (FR-020, FR-021). A result within the cap is returned
-    /// unchanged; a longer one is cut on a char boundary and marked with its original size —
-    /// `original_len` when the tool had already cut it. The record keeps the tool's result (FR-022).
+    /// unchanged; a longer one keeps its start and its end and loses the middle, marked with how much
+    /// went and the original size — `original_len` when the tool had already cut it. The end is kept
+    /// because that is where a command's error, exit status, or a tool's "continue with" note lives.
+    /// The record keeps the tool's result (FR-022).
     pub fn cap(&self, content: &str, original_len: Option<usize>) -> String {
         let cap = self.result_cap();
-        if content.len() <= cap {
-            return content.to_string();
-        }
-        let end = crate::transcript::char_floor(content, cap);
         let original = original_len.unwrap_or(content.len()).max(content.len());
-        format!(
-            "{}\n[bee: showing {end} of {original} bytes — request a narrower range (line offset, \
-             filter, smaller search) to see more]",
-            &content[..end]
-        )
+        crate::transcript::elide_middle(content, cap, |bytes, lines| {
+            format!(
+                "[bee: {bytes} bytes ({lines} lines) cut from the middle; result was {original} \
+                 bytes — request a narrower range (line offset, filter, smaller search, tail) to \
+                 see more]"
+            )
+        })
+        .unwrap_or_else(|| content.to_string())
     }
 
     /// Record what `call_id`'s stub would say, when its result is pushed (R5).
@@ -493,14 +494,14 @@ mod tests {
         let s = "é".repeat(20_000); // 40,000 bytes
         let out = m.cap(&s, None);
         assert!(
-            out.contains("of 40000 bytes"),
+            out.contains("result was 40000 bytes"),
             "{}",
             &out[out.len() - 120..]
         );
-        assert!(out.starts_with('é'));
+        assert!(out.starts_with('é') && out.ends_with('é'));
         let out = m.cap(&s, Some(100_000));
         assert!(
-            out.contains("of 100000 bytes"),
+            out.contains("result was 100000 bytes"),
             "the tool's own original size wins"
         );
     }

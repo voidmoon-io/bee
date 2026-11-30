@@ -186,18 +186,19 @@ fn cap_marker_states_original_size() {
         .unwrap()
         .0;
     let out = m.cap(&"y".repeat(30_000), None);
-    assert!(out.starts_with(&"y".repeat(24_000)));
+    assert!(out.starts_with(&"y".repeat(12_000)));
+    assert!(out.ends_with(&"y".repeat(12_000)));
     assert!(
-        out.ends_with(
-            "[bee: showing 24000 of 30000 bytes — request a narrower range (line offset, filter, \
-             smaller search) to see more]"
+        out.contains(
+            "\n[bee: 6000 bytes (0 lines) cut from the middle; result was 30000 bytes — request a \
+             narrower range (line offset, filter, smaller search, tail) to see more]\n"
         ),
         "{}",
-        &out[24_000..]
+        &out[12_000..out.len() - 12_000]
     );
     // A result the tool already cut reports the tool's original size.
     let out = m.cap(&"y".repeat(30_000), Some(250_000));
-    assert!(out.contains("showing 24000 of 250000 bytes"));
+    assert!(out.contains("result was 250000 bytes"));
 }
 
 #[tokio::test]

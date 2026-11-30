@@ -36,6 +36,59 @@ pub(crate) fn char_floor(s: &str, n: usize) -> usize {
     end
 }
 
+/// The smallest char boundary of `s` at or above `n`.
+pub(crate) fn char_ceil(s: &str, n: usize) -> usize {
+    let mut i = n.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Shorten `s` to about `budget` bytes by cutting out its **middle**, keeping the start and the end.
+/// The end of a command's output is where its error, summary, exit status or "continue with" note
+/// lives, so a head-only cut loses exactly the part the reader needs. `note(omitted_bytes,
+/// omitted_lines)` writes the marker that replaces the cut. `None` when `s` already fits.
+///
+/// Both cuts land on char boundaries and, when one is close, on line boundaries, so the marker sits
+/// on a line of its own.
+pub(crate) fn elide_middle(
+    s: &str,
+    budget: usize,
+    note: impl FnOnce(usize, usize) -> String,
+) -> Option<String> {
+    if s.len() <= budget {
+        return None;
+    }
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let mut head_end = char_floor(s, head_budget);
+    let mut tail_start = char_ceil(s, s.len() - tail_budget);
+    // Snap to a line boundary when one is within an eighth of that side's share.
+    if let Some(p) = s[..head_end].rfind('\n') {
+        if head_end - (p + 1) <= head_budget / 8 {
+            head_end = p + 1;
+        }
+    }
+    if let Some(p) = s[tail_start..].find('\n') {
+        if p <= tail_budget / 8 && tail_start + p + 1 < s.len() {
+            tail_start += p + 1;
+        }
+    }
+    let middle = &s[head_end..tail_start];
+    let lines = middle.bytes().filter(|&b| b == b'\n').count();
+    let marker = note(middle.len(), lines);
+    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start) + 2);
+    out.push_str(&s[..head_end]);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&marker);
+    out.push('\n');
+    out.push_str(&s[tail_start..]);
+    Some(out)
+}
+
 /// How an episode ended (research H10). US3 adds `Captured`/`NotCaptured`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -765,6 +818,31 @@ mod tests {
         assert_eq!(s, "hello");
         assert!(!cut);
         assert_eq!(orig, None);
+    }
+
+    #[test]
+    fn elide_middle_keeps_both_ends_on_line_boundaries() {
+        let s: String = (1..=1000).map(|i| format!("{i}\n")).collect();
+        assert!(elide_middle(&s, s.len(), |_, _| unreachable!()).is_none());
+        let out = elide_middle(&s, 200, |b, l| format!("[cut {b} bytes, {l} lines]")).unwrap();
+        assert!(out.starts_with("1\n2\n"), "{out}");
+        assert!(out.ends_with("999\n1000\n"), "{out}");
+        let marker = out.lines().find(|l| l.starts_with("[cut ")).unwrap();
+        // Every line is whole: the marker sits between two complete numbers.
+        for line in out.lines().filter(|l| !l.starts_with('[')) {
+            assert!(line.parse::<u32>().is_ok(), "split line {line:?} in {out}");
+        }
+        let kept: usize = out.lines().filter(|l| !l.starts_with('[')).count();
+        assert!(marker.contains(&format!("{} lines", 1000 - kept)), "{marker}");
+        assert!(out.len() < 200 + marker.len() + 2);
+    }
+
+    #[test]
+    fn elide_middle_never_splits_a_character() {
+        let s = "é".repeat(1000);
+        let out = elide_middle(&s, 101, |_, _| "[cut]".into()).unwrap();
+        assert!(out.starts_with('é') && out.ends_with('é'));
+        assert!(out.contains("\n[cut]\n"));
     }
 
     #[test]

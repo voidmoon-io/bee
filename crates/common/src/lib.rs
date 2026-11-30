@@ -48,6 +48,24 @@ pub mod offsets {
     /// `offsetof(struct super_block, s_dev)` — `dev_t` (u32), the kernel's device encoding.
     pub const SUPER_BLOCK_S_DEV: usize = 16;
 
+    /// `offsetof(struct msghdr, msg_name)` — optional destination `struct sockaddr *` for
+    /// unconnected `sendmsg`/`sendto` (f003).
+    pub const MSGHDR_MSG_NAME: usize = 0;
+    /// `offsetof(struct msghdr, msg_namelen)` — byte length of `msg_name` (`int`, i32).
+    pub const MSGHDR_MSG_NAMELEN: usize = 8;
+
+    /// `offsetof(struct path, mnt)` — `struct vfsmount *`.
+    pub const PATH_MNT: usize = 0;
+    /// `offsetof(struct path, dentry)` — `struct dentry *`.
+    pub const PATH_DENTRY: usize = 8;
+
+    /// `offsetof(struct dentry, d_parent)` — `struct dentry *` of the parent directory.
+    pub const DENTRY_D_PARENT: usize = 24;
+    /// `offsetof(struct dentry, d_name)` — embedded `struct qstr` holding this dentry's name.
+    pub const DENTRY_D_NAME: usize = 32;
+    /// `offsetof(struct qstr, name)` — `const unsigned char *` (NUL-terminated component name).
+    pub const QSTR_NAME: usize = 8;
+
     /// `(struct, member, compiled_offset)` triples the loader validates against the running kernel's
     /// BTF at startup. If any disagrees, bee refuses to enforce (fail-closed).
     pub const VALIDATED: &[(&str, &str, usize)] = &[
@@ -58,6 +76,13 @@ pub mod offsets {
         ("inode", "i_ino", INODE_I_INO),
         ("inode", "i_sb", INODE_I_SB),
         ("super_block", "s_dev", SUPER_BLOCK_S_DEV),
+        ("msghdr", "msg_name", MSGHDR_MSG_NAME),
+        ("msghdr", "msg_namelen", MSGHDR_MSG_NAMELEN),
+        ("path", "mnt", PATH_MNT),
+        ("path", "dentry", PATH_DENTRY),
+        ("dentry", "d_parent", DENTRY_D_PARENT),
+        ("dentry", "d_name", DENTRY_D_NAME),
+        ("qstr", "name", QSTR_NAME),
     ];
 }
 
@@ -117,6 +142,18 @@ pub enum Op {
     Exec = 1,
     Connect = 2,
     Exfil = 3,
+    SendMsg = 4,
+    PathUnlink = 5,
+    PathRmdir = 6,
+    PathMkdir = 7,
+    PathMknod = 8,
+    PathSymlink = 9,
+    PathTruncate = 10,
+    FileTruncate = 11,
+    PathChmod = 12,
+    PathChown = 13,
+    PathRename = 14,
+    PathLink = 15,
 }
 
 /// Outcome recorded in an audit event.

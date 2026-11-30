@@ -334,13 +334,14 @@ never runs with silently-absent enforcement.
 * **Policy preparation has two stages.** `bee-core` compiles author intent into a backend-neutral
   `CompiledPolicy`; `bee-userspace` must then produce an eBPF `EnforcementPlan` before any kernel state
   is touched. `bee validate` runs both stages, so success means the policy is runnable by this backend.
-* **Current eBPF glob support** is exact/subtree plus postfix (`*.ext`). Segment (`**/name`) and
-  bounded-star patterns are normalized by the core but rejected during enforcement planning, as are
-  inode-pinned executables and enabled exfiltration detection. Nothing is silently weakened.
-* **Path matching sees resolved paths.** LSM hooks fire after path resolution, so enforcement is
-  TOCTOU-resistant, but a rule written against a *symlink's* name won't match its target, and name-based
-  rules don't catch hard links / alternate bind mounts to the same inode. Inode-pinned rules are not
-  yet implemented and are rejected during enforcement planning.
+* **Current eBPF glob support** covers exact/subtree, postfix (`*.ext`), segment (`**/name`), and
+  single-segment bounded-star (`*`) patterns, as well as inode-pinned executables (`!path`). Enabled
+  exfiltration detection is still rejected during enforcement planning. Nothing is silently weakened.
+* **Path matching sees resolved paths.** LSM hooks mediate opens and path mutations (unlink, rename,
+  hard link, mkdir/rmdir, mknod, symlink, truncate, chmod, chown) after path resolution, so
+  enforcement is TOCTOU-resistant, though a rule written against a *symlink's* name won't match its
+  target, and name-based file rules don't catch alternate bind mounts to the same inode. Inode-pinned
+  executable rules (`!path`) are matched on `(i_ino, s_dev)` identity rather than path.
 * **Capabilities** to load LSM programs: `CAP_BPF + CAP_PERFMON` (possibly `+ CAP_MAC_ADMIN`) or
   `CAP_SYS_ADMIN`. The exact minimal set is kernel-version-dependent — verify empirically per target.
 

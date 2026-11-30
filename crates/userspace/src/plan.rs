@@ -7,7 +7,7 @@
 use bee_common::layout::{DenyList, NetKey, ScopeMeta};
 use bee_common::{
     AccessMode, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, FLAG_FS_WRITE_DEFAULT_DENY,
-    FLAG_NET_ENFORCED, FS_KIND_POSTFIX, FS_KIND_SUBTREE,
+    FLAG_NET_ENFORCED, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,
 };
 use bee_core::{CompiledPolicy, FsPrimitive};
 use thiserror::Error;
@@ -161,17 +161,9 @@ fn plan_filesystem(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
         let (kind, mode, bytes) = match rule {
             FsPrimitive::Prefix { path, mode, .. } => (FS_KIND_SUBTREE, mode.0, path.as_slice()),
             FsPrimitive::Postfix { suffix, mode } => (FS_KIND_POSTFIX, mode.0, suffix.as_slice()),
-            FsPrimitive::Segment { name, .. } => {
-                return Err(PlanError::UnsupportedFilesystem {
-                    kind: "segment",
-                    target: display_bytes(name),
-                })
-            }
-            FsPrimitive::BoundedStar { pattern, .. } => {
-                return Err(PlanError::UnsupportedFilesystem {
-                    kind: "bounded-star",
-                    target: display_bytes(pattern),
-                })
+            FsPrimitive::Segment { name, mode } => (FS_KIND_SEGMENT, mode.0, name.as_slice()),
+            FsPrimitive::BoundedStar { pattern, mode } => {
+                (FS_KIND_BOUNDED_STAR, mode.0, pattern.as_slice())
             }
         };
         if bytes.len() > DENY_PREFIX_MAX {
@@ -454,33 +446,57 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_filesystem_kinds_fail_closed() {
-        let segment = CompiledPolicy {
+    fn segment_and_bounded_star_filesystem_kinds_install_and_enforce_limits() {
+        let compiled = CompiledPolicy {
+            fs: vec![
+                prefix(b"/project", AccessMode::READ.union(AccessMode::WRITE)),
+                FsPrimitive::Segment {
+                    name: b"target".to_vec(),
+                    mode: AccessMode::DENY,
+                },
+                FsPrimitive::BoundedStar {
+                    pattern: b"foo*bar".to_vec(),
+                    mode: AccessMode::DENY,
+                },
+            ],
+            ..CompiledPolicy::default()
+        };
+        let plan = EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap();
+        assert_eq!(plan.filesystem_rule_count(), 3);
+        // Basename glob outranks segment glob, which outranks directory subtree.
+        assert_eq!(plan.fs_rules.rules[0].kind, FS_KIND_BOUNDED_STAR);
+        assert_eq!(&plan.fs_rules.rules[0].bytes[..7], b"foo*bar");
+        assert_eq!(plan.fs_rules.rules[1].kind, FS_KIND_SEGMENT);
+        assert_eq!(&plan.fs_rules.rules[1].bytes[..6], b"target");
+        assert_eq!(plan.fs_rules.rules[2].kind, FS_KIND_SUBTREE);
+
+        // Length limits still fail closed for segment and bounded-star rules.
+        let long_seg = CompiledPolicy {
             fs: vec![FsPrimitive::Segment {
-                name: b"target".to_vec(),
-                mode: AccessMode::READ,
+                name: vec![b'a'; DENY_PREFIX_MAX + 1],
+                mode: AccessMode::DENY,
             }],
             ..CompiledPolicy::default()
         };
         assert!(matches!(
-            EnforcementPlan::prepare(&segment, ScopeMode::Enforce),
-            Err(PlanError::UnsupportedFilesystem {
-                kind: "segment",
+            EnforcementPlan::prepare(&long_seg, ScopeMode::Enforce),
+            Err(PlanError::RuleTooLong {
+                capability: "filesystem",
                 ..
             })
         ));
 
-        let star = CompiledPolicy {
+        let long_star = CompiledPolicy {
             fs: vec![FsPrimitive::BoundedStar {
-                pattern: b"foo*bar".to_vec(),
-                mode: AccessMode::READ,
+                pattern: vec![b'*'; DENY_PREFIX_MAX + 1],
+                mode: AccessMode::DENY,
             }],
             ..CompiledPolicy::default()
         };
         assert!(matches!(
-            EnforcementPlan::prepare(&star, ScopeMode::Enforce),
-            Err(PlanError::UnsupportedFilesystem {
-                kind: "bounded-star",
+            EnforcementPlan::prepare(&long_star, ScopeMode::Enforce),
+            Err(PlanError::RuleTooLong {
+                capability: "filesystem",
                 ..
             })
         ));

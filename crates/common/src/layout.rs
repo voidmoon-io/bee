@@ -30,6 +30,8 @@ pub const DENY_MAX_RULES: usize = 8;
 // Filesystem rule kinds installed by the current eBPF backend.
 pub const FS_KIND_SUBTREE: u8 = 0; // exact path or directory subtree (prefix + boundary)
 pub const FS_KIND_POSTFIX: u8 = 1; // path ends with `bytes` (from `*.ext`)
+pub const FS_KIND_SEGMENT: u8 = 2; // any `/`-delimited path component equals `bytes` (from `**/name`)
+pub const FS_KIND_BOUNDED_STAR: u8 = 3; // basename matches single-segment `*` glob `bytes` (no `/`)
 
 /// A single file rule (matched against a resolved path by `kind`), consulted by `file_open`.
 ///

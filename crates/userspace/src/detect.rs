@@ -73,6 +73,13 @@ pub struct BackendSupport {
     pub seccomp_filter: bool,
     /// Whether macOS Seatbelt (`/usr/bin/sandbox-exec`) is available.
     pub seatbelt_available: bool,
+    /// Detected container runtime, if running inside a container (e.g. `"docker"`, `"kubernetes"`).
+    pub container: Option<String>,
+    /// Resolved default cgroup v2 parent directory for eBPF scopes.
+    pub parent_cgroup: String,
+    /// Whether `parent_cgroup` (or its nearest existing ancestor) is writable by the current user.
+    /// Informational only: `bee check` may run unprivileged while `bee exec`/`run` runs as root.
+    pub parent_cgroup_writable: bool,
 }
 
 impl BackendSupport {
@@ -112,7 +119,7 @@ impl fmt::Display for BackendSupport {
             "seccomp filter   [{}]",
             if self.seccomp_filter { "PASS" } else { "FAIL" }
         )?;
-        write!(
+        writeln!(
             f,
             "macos seatbelt   [{}]{}",
             if self.seatbelt_available {
@@ -125,6 +132,17 @@ impl fmt::Display for BackendSupport {
             } else {
                 " macOS only"
             }
+        )?;
+        write!(
+            f,
+            "cgroup parent    [INFO] {} (writable: {}; container: {})",
+            self.parent_cgroup,
+            if self.parent_cgroup_writable {
+                "yes"
+            } else {
+                "no"
+            },
+            self.container.as_deref().unwrap_or("none"),
         )
     }
 }
@@ -141,6 +159,20 @@ pub fn detect_all() -> BackendSupport {
     #[cfg(not(target_os = "linux"))]
     let (landlock_abi, landlock_userns, seccomp_filter) = (None, false, false);
 
+    #[cfg(target_os = "linux")]
+    let (container, parent_cgroup, parent_cgroup_writable) = {
+        let resolved = crate::cgroup::resolve_default_parent();
+        let status = crate::cgroup::probe_parent_status(&resolved);
+        (
+            status.container.map(|c| c.as_str().to_string()),
+            status.path.display().to_string(),
+            status.writable,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (container, parent_cgroup, parent_cgroup_writable) =
+        (None, "/sys/fs/cgroup/bee".to_string(), false);
+
     let seatbelt_available = crate::seatbelt::probe_available();
 
     BackendSupport {
@@ -149,6 +181,9 @@ pub fn detect_all() -> BackendSupport {
         landlock_userns,
         seccomp_filter,
         seatbelt_available,
+        container,
+        parent_cgroup,
+        parent_cgroup_writable,
     }
 }
 
@@ -355,6 +390,9 @@ mod tests {
             landlock_userns: false,
             seccomp_filter: true,
             seatbelt_available: false,
+            container: Some("docker".into()),
+            parent_cgroup: "/sys/fs/cgroup/bee".into(),
+            parent_cgroup_writable: false,
         };
         assert!(!bs.is_backend_supported(SandboxBackend::Ebpf));
         assert!(bs.is_backend_supported(SandboxBackend::Landlock));
@@ -364,5 +402,35 @@ mod tests {
         assert!(rendered.contains("landlock         [PASS] ABI v4"));
         assert!(rendered.contains("seccomp filter   [PASS]"));
         assert!(rendered.contains("macos seatbelt   [FAIL]"));
+        assert!(rendered.contains(
+            "cgroup parent    [INFO] /sys/fs/cgroup/bee (writable: no; container: docker)"
+        ));
+    }
+
+    #[test]
+    fn unwritable_parent_cgroup_is_informational_and_does_not_fail_ebpf_support() {
+        let ebpf = Support {
+            kernel_ok: true,
+            bpf_lsm_active: true,
+            cgroup_v2: true,
+            offsets_ok: true,
+            kernel_version: Some((6, 8)),
+            reason: None,
+        };
+        let bs = BackendSupport {
+            ebpf,
+            landlock_abi: Some(4),
+            landlock_userns: true,
+            seccomp_filter: true,
+            seatbelt_available: false,
+            container: None,
+            parent_cgroup: "/sys/fs/cgroup/bee".into(),
+            parent_cgroup_writable: false,
+        };
+        assert!(bs.ebpf.is_supported());
+        assert!(bs.is_backend_supported(SandboxBackend::Ebpf));
+        assert!(bs.to_string().contains(
+            "cgroup parent    [INFO] /sys/fs/cgroup/bee (writable: no; container: none)"
+        ));
     }
 }

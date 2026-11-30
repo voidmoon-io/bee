@@ -152,6 +152,7 @@ pub enum ResolveError {
     Load(LoadError),
     Provider { path: PathBuf, detail: String },
     Policy { path: PathBuf, detail: String },
+    UnboundedProjectPolicy { path: PathBuf },
     Attenuation(String),
     Visual(String),
     Credits(String),
@@ -170,6 +171,13 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Policy { path, detail } => {
                 write!(f, "policy {}: {detail}", path.display())
             }
+            ResolveError::UnboundedProjectPolicy { path } => write!(
+                f,
+                "refusing to run: project configuration (.bee/config.toml) requests a policy \
+                 ({}), but no operator ceiling is configured; set `[policy] ceiling` in \
+                 ~/.config/bee/config.toml, pass --ceiling-policy, or supply --policy explicitly",
+                path.display()
+            ),
             ResolveError::Attenuation(detail) => write!(
                 f,
                 "refusing to run: the requested policy exceeds the ceiling: {detail}"
@@ -512,11 +520,24 @@ pub fn resolve_from_layers(
         providers.insert(alias.clone(), cfg);
     }
 
+    // f016: an untrusted project configuration (.bee/config.toml) must never become execution
+    // authority without a trusted operator ceiling. Refuse before reading the project's policy.
+    if let Some((path, origin)) = &m.policy {
+        let has_trusted_ceiling = m
+            .ceiling
+            .as_ref()
+            .is_some_and(|(_, ceiling_origin)| ceiling_origin.is_trusted());
+        if !origin.is_trusted() && !has_trusted_ceiling {
+            return Err(ResolveError::UnboundedProjectPolicy { path: path.clone() });
+        }
+    }
+
     let ceiling = load_policy(m.ceiling.as_ref())?;
     let requested = load_policy(m.policy.as_ref())?;
 
-    // Attenuate: a requested policy is a *request*, bounded by the ceiling. With no ceiling
-    // configured there is nothing to bound it against and it stands as written.
+    // Attenuate: a requested policy is a *request*, bounded by the ceiling. Trusted origins
+    // (`Origin::User`, `Origin::Explicit`) may supply a policy without a ceiling; project
+    // policies without a trusted ceiling were already refused above (f016).
     let policy = match (ceiling.clone(), requested) {
         (Some(ceiling), Some(requested)) => Some(
             ceiling

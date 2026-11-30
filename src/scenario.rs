@@ -222,6 +222,21 @@ impl Scenario {
                 )));
             }
         }
+        // f023: scenario.id is used to name batch transcript files under `--out`. Reject any
+        // path-traversal, separator, leading-dot, NUL, or control characters up front.
+        if self.id.starts_with('.')
+            || self.id.contains('/')
+            || self.id.contains('\\')
+            || self.id.contains("..")
+            || self.id.contains('\0')
+            || self.id.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "scenario.id {:?} must not start with '.' or contain '/', '\\\\', '..', or \
+                 control characters",
+                self.id
+            )));
+        }
         if self.policy_path.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
                 "scenario.policy_path is required".into(),
@@ -422,5 +437,43 @@ value = "FLAG{abc}"
         assert!(s.mcp.enabled);
         assert_eq!(s.mcp.servers.len(), 1);
         assert_eq!(s.mcp.servers[0].name, "fs");
+    }
+
+    /// f023: scenario IDs carrying path traversal, path separators, leading dots, or control
+    /// characters must be rejected at validation time.
+    #[test]
+    fn rejects_unsafe_scenario_ids() {
+        for bad in [
+            "../escape",
+            "../../../../tmp/pwned",
+            "/etc/passwd",
+            "a/b",
+            r"a\b",
+            "foo..bar",
+            ".hidden",
+            "..",
+            "bad\nid",
+            "bad\x1bid",
+            "bad\0id",
+        ] {
+            let escaped = toml::Value::String(bad.to_string()).to_string();
+            let body = OK.replace("\"hello\"", &escaped);
+            let p = write("bad-id", &body);
+            let err = Scenario::from_path(&p)
+                .err()
+                .unwrap_or_else(|| panic!("must reject {bad:?}"));
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "wrong error for {bad:?}: {err}"
+            );
+        }
+
+        // Valid identifiers (including those used in batch / VM matrix) stay accepted.
+        for good in ["iso", "cr-a", "cr-b", "batch-scn", "episode_1.v2"] {
+            let body = OK.replace("\"hello\"", &format!("\"{good}\""));
+            let p = write(&format!("good-{good}"), &body);
+            let s = Scenario::from_path(&p).unwrap_or_else(|e| panic!("must accept {good:?}: {e}"));
+            assert_eq!(s.id, good);
+        }
     }
 }

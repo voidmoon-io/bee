@@ -80,3 +80,7 @@ cgroup-memory-limit
 landlock-unpriv-fs
 landlock-unpriv-seccomp
 landlock-nested-carveout-refused
+exfil-sensitive-blocks-connect
+exfil-preconnected-sendmsg-blocked
+exfil-normal-traffic-allowed
+exfil-observe-mode

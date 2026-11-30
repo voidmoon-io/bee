@@ -327,6 +327,14 @@ pub async fn run_loop(
             break;
         }
 
+        // A replaced bee binary ends the run before another model call is spent on tools that
+        // can no longer run (src/binary.rs).
+        if let Err(replaced) = crate::binary::check() {
+            status = EpisodeStatus::Terminated {
+                detail: replaced.to_string(),
+            };
+            break;
+        }
         // The top of the model turn (024): hooks may release leases, leases whose lifetime ran out
         // expire, the scope narrows if either happened, and the MCP tools refresh if they changed.
         // Then a fresh schema snapshot for this turn.

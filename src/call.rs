@@ -232,6 +232,11 @@ pub async fn run_call_with_sink(
     delegator: Option<&crate::delegate::Delegator<'_>>,
     sink: Option<&ToolOutputSink<'_>>,
 ) -> CallOutcome {
+    // No call runs once bee's own executable is gone: its workers cannot be exec'd, and the model
+    // would only retry the failure. Terminal, so the loop ends instead of reporting an error.
+    if let Err(replaced) = crate::binary::check() {
+        return stopped(replaced.to_string(), false, true);
+    }
     let deadline = match input.timeout {
         TimeoutPolicy::Deadline(d) => d,
         TimeoutPolicy::PerCall(t) => Instant::now() + t,
@@ -337,6 +342,10 @@ pub async fn run_parallel_batch(
         }
         if let Err(err) = sandbox.check_cleanup() {
             entries.push(Entry::Done(stopped(err, false, true)));
+            break;
+        }
+        if let Err(replaced) = crate::binary::check() {
+            entries.push(Entry::Done(stopped(replaced.to_string(), false, true)));
             break;
         }
 

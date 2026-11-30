@@ -185,6 +185,8 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // Before anything can replace it: every later worker spawn is checked against this file.
+    bee::binary::pin();
     match Cli::parse().cmd {
         Cmd::PythonWorker { parent } => bee::python::worker_main(parent),
         Cmd::Run(args) => app::run::main(*args),

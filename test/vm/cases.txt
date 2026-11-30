@@ -75,3 +75,8 @@ subagent-intercept-attributed
 harness-contained
 harness-credentials
 harness-egress-by-name
+cgroup-pids-limit
+cgroup-memory-limit
+landlock-unpriv-fs
+landlock-unpriv-seccomp
+landlock-nested-carveout-refused

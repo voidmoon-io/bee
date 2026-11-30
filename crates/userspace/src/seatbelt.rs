@@ -42,6 +42,11 @@ pub enum SeatbeltPlanError {
     )]
     ProxyLoopbackUnsupported,
     #[error(
+        "Seatbelt backend cannot enforce [policy.limits] cgroup v2 resource limits \
+         (use --sandbox ebpf on Linux)"
+    )]
+    UnsupportedLimits,
+    #[error(
         "Seatbelt backend cannot enforce inode-pinned executable '{target}' \
          (Seatbelt matches paths, not inodes)"
     )]
@@ -84,6 +89,9 @@ impl SeatbeltPlan {
         }
         if compiled.proxy_loopback_required {
             return Err(SeatbeltPlanError::ProxyLoopbackUnsupported);
+        }
+        if !compiled.limits.is_empty() {
+            return Err(SeatbeltPlanError::UnsupportedLimits);
         }
 
         // Validate and collect exec rules (refuse inode pins fail-closed).
@@ -471,6 +479,18 @@ mod tests {
             })
             .unwrap_err(),
             SeatbeltPlanError::ProxyLoopbackUnsupported
+        );
+
+        assert_eq!(
+            SeatbeltPlan::prepare(&CompiledPolicy {
+                limits: bee_core::ResourceLimits {
+                    pids_max: Some(16),
+                    ..Default::default()
+                },
+                ..CompiledPolicy::default()
+            })
+            .unwrap_err(),
+            SeatbeltPlanError::UnsupportedLimits
         );
 
         assert!(matches!(

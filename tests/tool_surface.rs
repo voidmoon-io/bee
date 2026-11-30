@@ -38,6 +38,7 @@ fn policy(fs: &[(&str, Access)]) -> Policy {
     p
 }
 
+#[allow(dead_code)]
 fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
     ToolCall {
         id: "c1".into(),

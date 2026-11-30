@@ -184,6 +184,11 @@ pub enum LandlockPlanError {
     )]
     ProxyLoopbackUnsupported,
     #[error(
+        "Landlock backend cannot enforce [policy.limits] cgroup v2 resource limits \
+         (use --sandbox ebpf)"
+    )]
+    UnsupportedLimits,
+    #[error(
         "Landlock backend cannot enforce filesystem {kind} rule '{target}' \
          (only prefix rules are supported)"
     )]
@@ -250,6 +255,9 @@ impl LandlockPlan {
         }
         if compiled.proxy_loopback_required {
             return Err(LandlockPlanError::ProxyLoopbackUnsupported);
+        }
+        if !compiled.limits.is_empty() {
+            return Err(LandlockPlanError::UnsupportedLimits);
         }
         if !compiled.net.is_empty() && abi < 4 {
             return Err(LandlockPlanError::NetworkRequiresAbiV4 { abi });
@@ -1394,5 +1402,24 @@ mod tests {
         assert!(bad_plan.build_ruleset_fd().is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_resource_limits_fail_closed() {
+        let compiled = CompiledPolicy {
+            fs: vec![prefix(
+                b"/tmp/work",
+                AccessMode::READ.union(AccessMode::WRITE),
+            )],
+            limits: bee_core::ResourceLimits {
+                pids_max: Some(16),
+                ..Default::default()
+            },
+            ..CompiledPolicy::default()
+        };
+        assert_eq!(
+            LandlockPlan::prepare(&compiled, 4, false),
+            Err(LandlockPlanError::UnsupportedLimits)
+        );
     }
 }

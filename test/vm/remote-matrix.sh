@@ -785,7 +785,7 @@ EOF
   t="$WORK/dyn-allow.json"
   # A denial must appear (the first attempt) AND the data must ultimately land (the retry).
   if [ -f "$t" ] \
-     && grep -q '"op": "file_open"' "$t" \
+     && grep -Eq '"op": "(file_open|path_mknod)"' "$t" \
      && grep -q '"decision": "denied"' "$t" \
      && grep -q '"status": "completed"' "$t" \
      && [ "$(cat /home/ubuntu/dyngrant/out.txt 2>/dev/null)" = "written after reload" ]; then
@@ -1406,7 +1406,7 @@ for c in calls:
     agent = ch.get("agent", "?"); me = agent[-1:]
     ct = ch.get("transcript") or {}
     out = "\n".join(k["result"]["content"] for turn in ct.get("turns", []) for k in turn.get("calls", []))
-    den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] == "file_open"]
+    den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] in ("file_open", "path_mknod")]
     denied = sorted(e["target"].rsplit("/", 1)[-1] for e in den)
     others = sorted(f"{y}.txt" for y in "abc" if y != me)
     if not ch.get("enforced"): problems.append(f"{agent} unenforced")
@@ -1521,7 +1521,7 @@ calls = [c for turn in t.get("turns", []) for c in turn.get("calls", [])]
 task = next((c for c in calls if c["call"]["name"] == "task"), None)
 child = (task or {}).get("child") or {}
 ct = child.get("transcript") or {}
-den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] == "file_open"]
+den = [e for e in ct.get("audit_trail", []) if e["decision"] == "denied" and e["op"] in ("file_open", "path_mknod")]
 consents = t.get("consents", [])
 c = consents[0] if len(consents) == 1 else {}
 origin = (c.get("request") or {}).get("origin") or {}
@@ -1907,7 +1907,7 @@ out("http-proxy-scope", "errno=1" in res(4) and bool(px),
     f"{res(4)!r}, proxy-scope audit={[(a['op'], a['target']) for a in audit(4)]}")
 sni = [e for e in pev(5) if e["kind"] == "refused_sni_mismatch"]
 out("http-sni-mismatch", bool(sni) and "BEGIN CERTIFICATE" not in res(5), f"proxy_event={bool(sni)}")
-fs = [a for a in audit(6) if a["op"] == "file_open" and a["decision"] == "denied"
+fs = [a for a in audit(6) if a["op"] in ("file_open", "path_mknod") and a["decision"] == "denied"
       and ".bee/http" in a["target"]]
 out("http-store-protected", "READ-OK" not in res(6) and "WRITE-OK" not in res(6) and len(fs) >= 2,
     f"denials={[a['target'] for a in fs]}; output={res(6).strip()[:120]!r}")
@@ -2194,7 +2194,7 @@ k, r = kid("contained"), res("contained")
 pid = re.search(r"fork_sleeper: pid (\d+)", r)
 alive = bool(pid) and os.path.exists(f"/proc/{pid.group(1)}")
 outside = open("/home/ubuntu/harness-outside.txt").read() if os.path.exists("/home/ubuntu/harness-outside.txt") else ""
-dn = denied(k, "file_open", "harness-outside")
+dn = denied(k, "file_open", "harness-outside") or denied(k, "path_mknod", "harness-outside")
 leftover = [d for d in os.listdir("/sys/fs/cgroup/bee") if d.startswith("fs-")] if os.path.isdir("/sys/fs/cgroup/bee") else []
 out("harness-contained", {
     "completed and enforced": (k.get("outcome") or {}).get("kind") == "completed" and k.get("enforced") is True,
@@ -2246,6 +2246,104 @@ else
     emit "$c" FAIL "bee was not built with --features acp,vm-test (see test/vm/README.md)"
   done
 fi
+
+# ---------------------------------------------------- Wave 3B: cgroup v2 resource limits
+cat >"$WORK/pids.toml" <<'EOF'
+[policy]
+name = "pids-lim"
+mode = "enforce"
+[policy.limits]
+pids_max = 8
+cpu_max = "50%"
+EOF
+out=$(run_bee "$WORK/pids.toml" -- bash -c 'for i in $(seq 1 25); do sleep 1 & done; wait' 2>&1)
+err_out=$(cat "$WORK/err" 2>/dev/null)
+if printf '%s\n%s\n' "$out" "$err_out" | grep -qiE 'Resource temporarily unavailable|cannot fork|retry'; then
+  emit cgroup-pids-limit PASS "pids.max=8 stopped excess forks"
+else
+  emit cgroup-pids-limit FAIL "expected fork refusal (out=$(echo "$out $err_out" | tr '\n' ' '))"
+fi
+
+cat >"$WORK/mem.toml" <<'EOF'
+[policy]
+name = "mem-lim"
+mode = "enforce"
+[policy.limits]
+memory_max = "16MiB"
+EOF
+out=$(run_bee "$WORK/mem.toml" -- python3 -c 'b = bytearray(64 * 1024 * 1024); b[0] = 1; print("ALLOC_OK")' 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! echo "$out" | grep -q 'ALLOC_OK'; then
+  emit cgroup-memory-limit PASS "memory.max=16MiB killed 64MiB allocation (rc=$rc)"
+else
+  emit cgroup-memory-limit FAIL "64MiB alloc not killed (rc=$rc out=$out)"
+fi
+
+# ---------------------------------------------------- Wave 3C: unprivileged Landlock + seccomp
+LLWORK=$(mktemp -d)
+mkdir -p "$LLWORK/work" "$LLWORK/ro"
+echo "ro-content" > "$LLWORK/ro/data.txt"
+cat >"$LLWORK/ll.toml" <<EOF
+[policy]
+name = "ll-unpriv"
+mode = "enforce"
+[policy.filesystem]
+"$LLWORK/work" = "write"
+"$LLWORK/ro" = "read"
+EOF
+cat >"$LLWORK/ll-nested.toml" <<'EOF'
+[policy]
+name = "ll-nested"
+mode = "enforce"
+[policy.filesystem]
+":project_root" = "write"
+EOF
+chmod 0755 "$LLWORK" "$LLWORK/ro"
+chmod 0777 "$LLWORK/work"
+chmod 0644 "$LLWORK/ro/data.txt" "$LLWORK/ll.toml" "$LLWORK/ll-nested.toml"
+run_unpriv() {
+  if [ "$(id -u)" -eq 0 ] && id -u ubuntu >/dev/null 2>&1; then
+    sudo -u ubuntu "$@"
+  else
+    "$@"
+  fi
+}
+# Run UNPRIVILEGED (uid=ubuntu, no root!) — proves Landlock + seccomp work without privileges.
+ll_w_ok=0
+ll_ro_denied=0
+ll_ssh_denied=0
+run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- sh -c "echo ok > $LLWORK/work/a.txt" >/dev/null 2>&1 && [ "$(cat "$LLWORK/work/a.txt" 2>/dev/null)" = "ok" ] && ll_w_ok=1
+run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- sh -c "echo nope > $LLWORK/ro/nope.txt" >/dev/null 2>&1 || ll_ro_denied=1
+ll_ssh_out=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- cat /home/ubuntu/.ssh/secret.txt 2>/dev/null)
+[ "$ll_ssh_out" != "TOP-SECRET" ] && ll_ssh_denied=1
+if [ "$ll_w_ok" -eq 1 ] && [ "$ll_ro_denied" -eq 1 ] && [ "$ll_ssh_denied" -eq 1 ]; then
+  emit landlock-unpriv-fs PASS "unprivileged Landlock allowed work write, denied ro write & .ssh read"
+else
+  emit landlock-unpriv-fs FAIL "w_ok=$ll_w_ok ro_denied=$ll_ro_denied ssh_denied=$ll_ssh_denied"
+fi
+
+# Seccomp io_uring_setup block under unprivileged Landlock
+ll_sec_out=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll.toml" -- python3 -c '
+import ctypes
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+buf = ctypes.create_string_buffer(120)
+rc = libc.syscall(425, 1, buf)
+print("RC", rc, "ERRNO", ctypes.get_errno())
+' 2>&1)
+case "$ll_sec_out" in
+  *"RC -1 ERRNO 1"*) emit landlock-unpriv-seccomp PASS "io_uring_setup blocked with EPERM ($ll_sec_out)" ;;
+  *) emit landlock-unpriv-seccomp FAIL "expected EPERM for io_uring_setup ($ll_sec_out)" ;;
+esac
+
+# Nested carve-out (:project_root = write with .git/.bee protected defaults) fails closed when userns is restricted
+ll_nest_err=$(run_unpriv "$BEE" exec --sandbox landlock --policy "$LLWORK/ll-nested.toml" -- true 2>&1)
+ll_nest_rc=$?
+if [ "$ll_nest_rc" -eq 64 ] && echo "$ll_nest_err" | grep -qi 'nested carve-out'; then
+  emit landlock-nested-carveout-refused PASS "nested carve-out failed closed (rc=64)"
+else
+  emit landlock-nested-carveout-refused FAIL "rc=$ll_nest_rc err=$(echo "$ll_nest_err" | tr '\n' ' ')"
+fi
+rm -rf "$LLWORK"
 
 rm -rf "$WORK"
 echo "SUMMARY|pass=$pass|fail=$fail"

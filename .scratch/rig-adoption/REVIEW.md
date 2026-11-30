@@ -54,3 +54,13 @@ Passed:
 
 No live-provider or kernel-enforcement run was performed. Durable-session code was linted/compiled;
 this experiment does not claim durable runtime parity.
+
+## Comments
+
+**2026-11-30 — spike retired with the rig-core 0.47.1 migration (MOON-288).** Rig 0.47 replaced
+`AgentRun` with the separate `rig-agent` crate. Bee keeps its own loop, which owns lease narrowing,
+escalation and audit drains, operator consent, compaction and durable journals, so it does not adopt
+`rig-agent`, and `tests/rig_runner_spike.rs` is deleted. Adoption gates 1 and 2 above are now met in
+the provider adapter instead: signed and encrypted reasoning replays through Rig 0.47's provider
+items, and a streamed reply reports its finish reason, usage and cut-off tool calls through the same
+`CompletionResponse` a buffered call returns.

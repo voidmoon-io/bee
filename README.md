@@ -92,13 +92,20 @@ fails closed on an ordinary host. `bee metrics` reports recorded usage, cost, an
 
 ### Full-screen TUI
 
-`bee repl` opens a full-screen chat surface with model-owned live panels (008-grid-tui). Pass
-`--no-tui` for the classic inline REPL:
+`bee repl` opens a full-screen chat surface with model-owned live panels (008-grid-tui). It is the
+only interactive front-end; `bee run` is the headless one and `bee acp` serves editor clients:
 
 ```bash
 ./target/release/bee repl --provider <provider.toml>              # full screen
-./target/release/bee repl --provider <provider.toml> --no-tui     # inline
+./target/release/bee repl --resume                                 # the latest session here
+./target/release/bee repl --fork <session-id>                      # a copy of a saved session
 ```
+
+`--resume` and `--fork` show the saved conversation and carry on from it; each turn is saved as it
+finishes. A durable session (`--session-dir`, `--session-id`) resumes an unfinished submission before
+it takes new input, and shows its conversation size against the 64 MiB limit in the header — durable
+sessions are not compacted, so one that reaches the limit takes no new submissions and says to start
+a new session.
 
 Durable sessions expose `codemode`: bounded Python composes registered tools with `call_tool`, admits up to four calls together with `call_tools`, and can nest scripts four levels deep. Every call keeps the normal consent, budget, receipt and recovery rules. See [implementation and limits](specs/023-codemode/implementation.md).
 
@@ -106,9 +113,10 @@ Visual scripts use **Python via Monty**, with bounded execution in a disposable 
 
 The agent can address a rendered widget to a named side panel with `render_to("metrics", widget)`
 (and `render_to_ttl` / `remove_panel` / `clear_panels` to manage them); an untargeted `render(widget)`
-still flows inline. Piped output, `TERM=dumb`, or a terminal below 40×10 fall back to the inline REPL
-(with a one-line note if you passed `--tui` explicitly). The TUI is the `tui` cargo feature, on by
-default; `--no-default-features` builds without a terminal backend.
+still flows inline. `bee repl` needs a terminal: when stdin or stdout is not one (a pipe, CI),
+`TERM=dumb`, or the window is below 40×10, it exits with an error naming `bee run` and `bee acp`. Plain
+SSH with a TTY is fine. The TUI is the `tui` cargo feature, on by default; `--no-default-features`
+builds without a terminal backend and so without `bee repl`.
 
 Assistant replies render as **markdown** once the message finishes streaming — headings, emphasis,
 lists, links and code, styled through the active theme's semantic roles rather than a second palette.

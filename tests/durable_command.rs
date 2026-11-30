@@ -105,7 +105,8 @@ fn run(root: &Path, args: &[&str], input: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 #[test]
-fn headless_request_replays_in_inline_repl_and_keeps_the_same_receipt() {
+fn a_repeated_headless_request_replays_and_keeps_the_same_receipt() {
+    // Resuming a durable request in `bee repl` is the TUI's (`tui::tests`); it needs a terminal.
     if cfg!(feature = "enforce") {
         return;
     }
@@ -156,47 +157,6 @@ fn headless_request_replays_in_inline_repl_and_keeps_the_same_receipt() {
     assert_eq!(
         serde_json::to_value(&transcript.turns).unwrap(),
         serde_json::to_value(repeated.turns).unwrap()
-    );
-    let saved = root.path().join("repl.json");
-    let repl = run(
-        root.path(),
-        &[
-            "repl",
-            "--host",
-            "--no-bee",
-            "--no-tui",
-            "--system",
-            "system",
-            "--tools",
-            "bash",
-            "--provider",
-            provider,
-            "--session-dir",
-            state,
-            "--session-id",
-            "fixture",
-            "--resume",
-            "request",
-            "--save",
-            saved.to_str().unwrap(),
-        ],
-        "",
-    );
-    assert!(
-        repl.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&repl.stderr),
-        String::from_utf8_lossy(&repl.stdout)
-    );
-    let resumed: bee::EpisodeTranscript =
-        serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
-    assert_eq!(resumed.durable_budget, transcript.durable_budget);
-    assert_eq!(
-        serde_json::to_value(transcript.turns).unwrap(),
-        serde_json::to_value(resumed.turns).unwrap(),
-        "{}\n{}",
-        String::from_utf8_lossy(&repl.stdout),
-        String::from_utf8_lossy(&repl.stderr)
     );
     assert_eq!(std::fs::read(root.path().join("count")).unwrap(), b"effect");
 }

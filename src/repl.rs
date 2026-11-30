@@ -1,4 +1,8 @@
-//! Interactive REPL (US5): a human chats with a sandboxed coding agent in real time.
+//! The interactive exchange loop (US5): a human chats with a sandboxed coding agent in real time.
+//!
+//! The front-end is the full-screen TUI ([`crate::tui`]); the inline line-editor REPL that used to
+//! live here was removed (MOON-336). What remains is shared by the TUI, the durable driver and ACP:
+//! the exchange loop, the session configuration, meta-commands, and the call presentation model.
 //!
 //! Where [`crate::episode`] drives a *scripted* task to completion and stops, the REPL replaces that
 //! outer driver with an interactive loop — the user types a message, the agent responds (making any
@@ -11,25 +15,18 @@
 //! same low-level building blocks: [`Model::stream`], [`ToolRegistry::execute`],
 //! [`Sandbox::drain_audit`]. `episode.rs` is deliberately left untouched.
 //!
-//! ## Live IO model
+//! ## Steering
 //!
-//! The session keeps exactly one `readline` outstanding at all times, on a blocking thread. When the
-//! user is idle its result is the next message/command; while an exchange is running the same
-//! outstanding line becomes a *steering* message — queued and injected before the agent's next model
-//! call, so the user can redirect the agent mid-task without interrupting and cold-starting. All
-//! agent output flows through a rustyline [`ExternalPrinter`](rustyline::ExternalPrinter) so it
-//! scrolls above the live input line rather than corrupting it, and assistant prose streams in a
-//! line at a time as the model generates it.
+//! A line the user submits while an exchange runs is a *steering* message — queued and injected
+//! before the agent's next model call, so the user can redirect the agent mid-task without
+//! interrupting and cold-starting.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bee_core::AuditEvent;
 use futures_util::StreamExt;
-use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
 use time::OffsetDateTime;
 
 use crate::provider::{
@@ -42,12 +39,12 @@ use crate::transcript::{
     EpisodeStatus, EpisodeTranscript, HarnessNote, NoteKind, RecordedCall, Timing, TranscriptTurn,
 };
 
-pub mod consent_input;
 pub mod presentation;
 pub mod summary;
-pub mod terminal;
 
-pub use terminal::TerminalOutput;
+/// What to use where `bee repl` cannot run: on a pipe, in CI, or in an editor.
+pub const ALTERNATIVES: &str =
+    "use `bee run` for headless and scripted sessions, or `bee acp` for editor clients";
 
 /// A shared queue of user "steering" messages typed while an exchange is running. The main loop
 /// pushes to it; [`run_exchange`] drains it before each model call and injects the lines as user
@@ -262,9 +259,9 @@ impl Default for ReplConfig {
     }
 }
 
-/// How the REPL renders to the user. The default impl ([`TerminalOutput`]) writes through a
-/// rustyline external printer with ANSI color; a `Vec<String>` collector makes the agent-turn loop
-/// testable without a terminal.
+/// How a session renders to the user. The TUI's [`SessionSink`](crate::tui::events::SessionSink)
+/// turns it into events; a `Vec<String>` collector makes the agent-turn loop testable without a
+/// terminal.
 pub trait ReplOutput: Send + Sync {
     /// A chunk of streaming assistant prose (no trailing newline implied).
     fn assistant_delta(&self, chunk: &str);
@@ -337,7 +334,7 @@ pub trait ReplOutput: Send + Sync {
     fn busy_stop(&self) {}
     /// Render a visualization produced by the `render` tool (003-visual-render, FR-024). The default
     /// emits a plain-text ASCII fallback through [`ReplOutput::info`] — a text table, never a blank
-    /// (US6 AS-5). `TerminalOutput` overrides this to draw the widget as ANSI art.
+    /// (US6 AS-5). The TUI overrides this to draw the widget.
     fn render_widget(&self, spec: &RenderSpec, _effect: Option<&EffectSpec>) {
         for line in spec.to_ascii().lines() {
             self.info(line);
@@ -399,7 +396,7 @@ pub const TURN_CANCELLED: &str = "turn cancelled — it was not added to the con
 /// The longest a summary call made while preparing a REPL request may take (025).
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The result of running one user→agent exchange (used by [`run_repl`] and by tests).
+/// The result of running one user→agent exchange (used by the TUI, ACP and tests).
 pub struct ExchangeResult {
     #[cfg(feature = "durable-sessions")]
     pub durable_budget: Option<crate::session::driver::Budget>,
@@ -778,7 +775,8 @@ fn report_escalation(
 /// message the user typed mid-exchange reaches the agent on its next turn. The conversation is
 /// mutated in place and persists across exchanges.
 ///
-/// This is the testable core of the REPL — [`run_repl`] wraps it with readline and meta-commands.
+/// This is the testable core of an interactive session — the TUI wraps it with input and
+/// meta-commands.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_exchange(
     user_message: &str,
@@ -1544,6 +1542,7 @@ fn reasoning_summary(usage: Option<Usage>, reasoning_chars: u64) -> Option<Strin
 }
 
 /// How an exchange ended, as the footer's leading word(s).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the TUI
 fn outcome_label(outcome: &ExchangeOutcome) -> String {
     match outcome {
         ExchangeOutcome::Responded => "responded".to_string(),
@@ -1565,6 +1564,7 @@ fn outcome_label(outcome: &ExchangeOutcome) -> String {
 }
 
 /// Whether the exchange put any assistant prose on screen.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the TUI
 fn exchange_had_text(result: &ExchangeResult) -> bool {
     result.turns.iter().any(|t| {
         t.assistant_text
@@ -1574,12 +1574,14 @@ fn exchange_had_text(result: &ExchangeResult) -> bool {
 }
 
 /// Whether the exchange's footer is an alert: it did not end in a visible reply.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the TUI
 pub(crate) fn footer_is_alert(result: &ExchangeResult) -> bool {
     result.outcome != ExchangeOutcome::Responded || !exchange_had_text(result)
 }
 
 /// The one-line summary printed after each exchange: how it ended, then counts, tokens, derived cost
 /// for priced models, and time. The stop reason appears only when it is not the ordinary one.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the TUI
 pub(crate) fn exchange_footer(
     result: &ExchangeResult,
     elapsed: Duration,
@@ -1750,180 +1752,15 @@ pub(crate) fn history_summary(log: &[String]) -> String {
 
 /// The path the input history is persisted to: `$XDG_STATE_HOME/bee/repl_history`, falling back to
 /// `~/.local/state/bee/repl_history`. Creates the parent directory. `None` if neither var is set.
-pub(crate) fn history_path() -> Option<PathBuf> {
+#[cfg(feature = "tui")]
+pub(crate) fn history_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
     let dir = base.join("bee");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("repl_history"))
-}
-
-/// The inline REPL's terminal: its one line reader, the printer that writes above it, and the end of
-/// the operator's consent channel it answers (024 R3). Opened before the session is built, so the
-/// start-up consent questions are asked through the same reader the session then uses — never a raw
-/// `stdin` read, never a second reader.
-pub struct ReplTerminal {
-    /// The editor, when no read is outstanding.
-    editor: Option<DefaultEditor>,
-    /// A read still outstanding when start-up ended, handed to the session as its first read.
-    pending: Option<ReadHandle>,
-    hist_path: Option<PathBuf>,
-    output: Arc<TerminalOutput>,
-    consent_rx: Option<crate::operator::ConsentReceiver>,
-    question_rx: Option<crate::operator::QuestionReceiver>,
-}
-
-impl ReplTerminal {
-    /// Open the terminal: the line editor with its history, and its printer.
-    pub fn open() -> Result<Self, String> {
-        Self::open_inner(false)
-    }
-
-    #[cfg(feature = "durable-sessions")]
-    pub fn open_durable() -> Result<Self, String> {
-        Self::open_inner(true)
-    }
-
-    fn open_inner(#[allow(unused_variables)] allow_pipe: bool) -> Result<Self, String> {
-        let mut editor =
-            DefaultEditor::new().map_err(|e| format!("could not initialize readline: {e}"))?;
-        let hist_path = history_path();
-        if let Some(p) = &hist_path {
-            let _ = editor.load_history(p);
-        }
-        let printer = editor
-            .create_external_printer()
-            .map(|p| Box::new(p) as Box<dyn rustyline::ExternalPrinter + Send>);
-        #[cfg(feature = "durable-sessions")]
-        let printer = printer.or_else(|e| {
-            if allow_pipe {
-                Ok(Box::new(terminal::PipePrinter) as Box<dyn rustyline::ExternalPrinter + Send>)
-            } else {
-                Err(e)
-            }
-        });
-        let printer = printer.map_err(|e| format!("could not initialize terminal output: {e}"))?;
-        Ok(ReplTerminal {
-            editor: Some(editor),
-            pending: None,
-            hist_path,
-            output: Arc::new(TerminalOutput::new(printer)),
-            consent_rx: None,
-            question_rx: None,
-        })
-    }
-
-    /// Answer consent from `rx`: the operator's questions come here, start-up and in-loop alike.
-    pub fn with_consent(mut self, rx: crate::operator::ConsentReceiver) -> Self {
-        self.consent_rx = Some(rx);
-        self
-    }
-
-    /// Answer `ask_user` questions from `rx` on the same single terminal reader.
-    pub fn with_questions(mut self, rx: crate::operator::QuestionReceiver) -> Self {
-        self.question_rx = Some(rx);
-        self
-    }
-
-    /// Where the session's lines go before the session runs.
-    pub fn output(&self) -> Arc<dyn crate::operator::SessionOutput> {
-        self.output.clone()
-    }
-
-    /// Drive `fut` — the session being built — to completion, answering the start-up consent
-    /// questions it asks from this terminal's reader. An answer that is not `y`/`n` repeats the
-    /// question; end of input or Ctrl-C refuses. A read still open when `fut` finishes (the operator
-    /// stopped waiting) becomes the session's first read.
-    pub async fn serve_startup<F: std::future::Future>(&mut self, fut: F) -> F::Output {
-        tokio::pin!(fut);
-        let mut asking: Option<consent_input::Pending> = None;
-        let mut rx = self.consent_rx.take();
-        let output = self.output.clone();
-        let result = loop {
-            if asking.is_some() && self.pending.is_none() {
-                if let Some(editor) = self.editor.take() {
-                    self.pending = Some(issue_read(editor, "> ".to_string()));
-                }
-            }
-            tokio::select! {
-                r = &mut fut => break r,
-                Some(ask) = next_ask(&mut rx) => {
-                    let question = consent_input::Pending::new(ask);
-                    question.show(&*output);
-                    asking = Some(question);
-                }
-                joined = async { self.pending.as_mut().expect("guarded").await },
-                    if self.pending.is_some() =>
-                {
-                    self.pending = None;
-                    let (editor, line) = joined.expect("readline task panicked");
-                    self.editor = Some(editor);
-                    match line {
-                        Ok(line) => match consent_input::route(&mut asking, &line) {
-                            consent_input::Routed::Answered => {}
-                            consent_input::Routed::TooLate => output.info(consent_input::TOO_LATE),
-                            consent_input::Routed::Steering => {
-                                if let Some(q) = &asking {
-                                    q.show(&*output);
-                                }
-                            }
-                        },
-                        // End of input or Ctrl-C: refuse what is being asked.
-                        Err(_) => {
-                            if let Some(q) = asking.take() {
-                                q.refuse();
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        self.consent_rx = rx;
-        result
-    }
-}
-
-/// The next consent question, or never when there is no channel.
-async fn next_ask(
-    rx: &mut Option<crate::operator::ConsentReceiver>,
-) -> Option<crate::operator::ConsentAsk> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The next `ask_user` question, or never when there is no channel.
-async fn next_question(
-    rx: &mut Option<crate::operator::QuestionReceiver>,
-) -> Option<crate::operator::QuestionAsk> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The type of the outstanding readline: an editor moved onto a blocking thread that returns it (so
-/// its history survives) alongside the line it read.
-type ReadHandle = tokio::task::JoinHandle<(DefaultEditor, Result<String, ReadlineError>)>;
-
-/// Issue one `readline` on a blocking thread so the tokio runtime is never blocked. The editor is
-/// moved in and returned so its history persists across reads.
-fn issue_read(mut editor: DefaultEditor, prompt: String) -> ReadHandle {
-    tokio::task::spawn_blocking(move || {
-        let line = editor.readline(&prompt);
-        (editor, line)
-    })
-}
-
-/// Record a line in the editor's history and persist it, so history survives across sessions and
-/// even an abrupt exit. Errors are swallowed — history is a convenience, never load-bearing.
-fn remember(editor: &mut DefaultEditor, path: &Option<PathBuf>, line: &str) {
-    let _ = editor.add_history_entry(line);
-    if let Some(p) = path {
-        let _ = editor.save_history(p);
-    }
 }
 
 /// The system prompt actually sent to the model: the configured base, plus a short primer on the
@@ -2044,343 +1881,6 @@ pub(crate) fn apply_undo(
         }
         None => ("nothing to undo.".to_string(), true),
     }
-}
-
-/// Drive an interactive REPL session over a ready sandbox: read a user message, run the agent turn
-/// loop (streaming every assistant message, tool call, tool result, and audit denial), then return
-/// to the prompt. While the agent works, whatever the user types is queued as a steering message and
-/// injected on the agent's next turn. Meta-commands (`/help`, `/tools`, `/policy`, `/system`,
-/// `/history`, `/retry`, `/undo`, `/save`, `/audit`, `/clear`, `/quit`) are handled inline. Returns
-/// the [`ReplSession`] record when the user quits or EOF is reached.
-pub async fn run_repl(
-    terminal: Result<ReplTerminal, String>,
-    model: &dyn Model,
-    registry: &mut ToolRegistry,
-    sandbox: &mut Sandbox,
-    config: &ReplConfig,
-) -> ReplSession {
-    let initial_messages = config
-        .history
-        .as_ref()
-        .map(|h| h.initial_messages.clone())
-        .unwrap_or_default();
-    let mut conversation = Conversation {
-        system: effective_system_prompt(&config.system_prompt, registry),
-        messages: initial_messages,
-    };
-    let mut ledger = presentation::SessionLedger::new();
-    ledger.seed(&conversation.messages);
-
-    let terminal = match terminal {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("bee: {e}");
-            let transcript = ledger.snapshot_transcript(model.id(), config, sandbox);
-            return ReplSession {
-                conversation,
-                exchanges: ledger.exchanges,
-                total_tool_calls: ledger.total_tool_calls,
-                total_denials: ledger.total_denials,
-                transcript: Some(transcript),
-            };
-        }
-    };
-    let ReplTerminal {
-        editor,
-        pending: startup_read,
-        hist_path,
-        output: output_arc,
-        consent_rx,
-        question_rx,
-    } = terminal;
-    let mut consent_rx = consent_rx;
-    let mut question_rx = question_rx;
-    let output: &TerminalOutput = &output_arc;
-    {
-        let st = lock_state(config);
-        output.attach_shared(st.calls.clone(), st.verbosity.clone());
-    }
-    // The operator's own lines (each consent decision) go to this terminal too.
-    let operator = config.escalation.as_ref().map(|e| &e.config.operator);
-    if let Some(op) = operator {
-        op.set_output(output_arc.clone());
-    }
-
-    // Publish the drawable width so the render tool can reject widgets this terminal can't show
-    // (008-grid-tui). Height is unbounded here — the inline REPL scrolls — and off a tty (piped
-    // output) nothing is known, so the viewport stays unconstrained and no fit check fires.
-    {
-        let (cols, is_tty) = crate::viz::terminal_dims();
-        crate::viz::viewport::set(crate::viz::viewport::Viewport {
-            cols,
-            inline_cols: cols,
-            full_screen: false,
-            constrained: is_tty,
-            ..crate::viz::viewport::Viewport::unconstrained()
-        });
-    }
-
-    // Bee mascot (on by default; `--no-bee` / `BEE_MASCOT=0` to suppress): a static sprite banner in
-    // the resting pose. (It was a fire-and-forget wing-flap, but the animation's deferred row-reclaim
-    // fought the info line + prompt printed immediately below it, leaving two stray black antenna rows
-    // after the first message. A static block has no reclaim, so no artifact. The flap belongs in the
-    // upcoming full-screen TUI, where a tick-driven redraw needs no cursor-reclaim hack — see
-    // docs/grid-tui-plan.md §5.)
-    if config.mascot {
-        output.render_widget(
-            &RenderSpec::Sprite {
-                spec: crate::viz::bee::sprite(),
-            },
-            None,
-        );
-    }
-
-    output.info(&format!(
-        "interactive session — {} — type /help for commands",
-        model.id()
-    ));
-    if let Some(hist) = &config.history {
-        output.info(&format!("session id: {}", hist.id()));
-        for notice in &hist.startup_notices {
-            output.info(notice);
-        }
-    }
-
-    // One metrics recorder for the whole session (None if no metrics path is resolvable).
-    let recorder = crate::metrics::Recorder::new("repl", format!("repl:{}", std::process::id()));
-
-    let steering: SteeringQueue = Arc::new(Mutex::new(VecDeque::new()));
-    #[cfg(feature = "durable-sessions")]
-    let mut resume_pending = config
-        .durable
-        .as_ref()
-        .is_some_and(|s| s.resume_request().is_some());
-    #[cfg(not(feature = "durable-sessions"))]
-    let mut resume_pending = false;
-    let prompt = "bee> ".to_string();
-    // Exactly one readline is outstanding at all times. A read left over from start-up consent is
-    // that read: the operator stopped waiting while it was open, so an answer typed into it is late.
-    // The last Ctrl-C, so a second one close behind it quits.
-    let mut last_interrupt: Option<Instant> = None;
-    let mut late_startup_answer = startup_read.is_some();
-    let mut pending = match (startup_read, editor) {
-        (Some(read), _) => read,
-        (None, Some(editor)) => issue_read(editor, prompt.clone()),
-        (None, None) => unreachable!("a terminal always holds its editor or its read"),
-    };
-
-    loop {
-        let msg = if std::mem::take(&mut resume_pending) {
-            String::new()
-        } else {
-            // Idle: wait for the next full line.
-            let (mut editor, line_res) = pending.await.expect("readline task panicked");
-            let line = match line_res {
-                Ok(l) => l,
-                // Ctrl-D (EOF) ends the session; Ctrl-C cancels the current line and re-prompts, and
-                // a second one straight after it quits.
-                Err(ReadlineError::Eof) => break,
-                Err(ReadlineError::Interrupted) => {
-                    if second_interrupt(&mut last_interrupt) {
-                        break;
-                    }
-                    output.info("(Ctrl-C again to quit)");
-                    pending = issue_read(editor, prompt.clone());
-                    continue;
-                }
-                Err(e) => {
-                    output.error(&format!("input error: {e}"));
-                    break;
-                }
-            };
-            let line = line.trim().to_string();
-            if std::mem::take(&mut late_startup_answer) && consent_input::parse(&line).is_ok() {
-                output.info(consent_input::TOO_LATE);
-                pending = issue_read(editor, prompt.clone());
-                continue;
-            }
-            if line.is_empty() {
-                pending = issue_read(editor, prompt.clone());
-                continue;
-            }
-            remember(&mut editor, &hist_path, &line);
-
-            // Decide what (if anything) to send to the agent this iteration.
-            let mut to_run: Option<String> = None;
-            let mut quit = false;
-            if let Some(cmd) = parse_meta_command(&line) {
-                match presentation::execute_meta_command(
-                    cmd,
-                    &mut conversation,
-                    &mut ledger,
-                    registry,
-                    sandbox,
-                    config,
-                    model.id(),
-                    output,
-                ) {
-                    presentation::CommandAction::Quit => quit = true,
-                    presentation::CommandAction::Handled => {}
-                    presentation::CommandAction::Send(prompt) => to_run = Some(prompt),
-                }
-            } else {
-                ledger.record_user_message(&line);
-                to_run = Some(line);
-            }
-
-            if quit {
-                break;
-            }
-
-            // Re-issue exactly one outstanding read now. While the exchange runs it feeds steering; when
-            // idle it is the next prompt.
-            pending = issue_read(editor, prompt.clone());
-
-            let Some(msg) = to_run else {
-                continue;
-            };
-            msg
-        };
-
-        // Run the exchange, folding in any line the user submits mid-flight as a steering message.
-        let ex_start = Instant::now();
-        let mut quit_after = false;
-        // A cancelled turn leaves the conversation as it found it, so no half-finished tool call
-        // reaches the next request.
-        let before = conversation.messages.len();
-        let finished = {
-            let fut = run_exchange(
-                &msg,
-                model,
-                &mut conversation,
-                registry,
-                sandbox,
-                config,
-                output,
-                &steering,
-                recorder.as_ref(),
-            );
-            tokio::pin!(fut);
-            // Consent and `ask_user` prompts serialized on this terminal's one reader.
-            let mut prompts = consent_input::PromptQueue::new();
-            loop {
-                tokio::select! {
-                    r = &mut fut => break Some(r),
-                    Some(ask) = next_ask(&mut consent_rx) => {
-                        prompts.push_consent(ask, output);
-                    }
-                    Some(q) = next_question(&mut question_rx) => {
-                        prompts.push_question(q, output);
-                    }
-                    joined = &mut pending, if !quit_after => {
-                        let (mut editor, line_res) = joined.expect("readline task panicked");
-                        // `/cancel` or Ctrl-C: cancel the turn. Never sent to the model.
-                        let mut cancel = false;
-                        match line_res {
-                            Ok(l) if l.trim() == "/cancel" => {
-                                prompts.dismiss_all();
-                                cancel = true;
-                            }
-                            Ok(l) => {
-                                let l = l.trim().to_string();
-                                match prompts.route(&l, output) {
-                                    consent_input::QueueRouted::Answered
-                                    | consent_input::QueueRouted::TooLate
-                                    | consent_input::QueueRouted::Reprompt => {}
-                                    consent_input::QueueRouted::Steering => {
-                                        if !l.is_empty() {
-                                            remember(&mut editor, &hist_path, &l);
-                                            output.steering(&format!("↳ queued: {l}"));
-                                            #[cfg(feature = "durable-sessions")]
-                                            if let Some(session) = &config.durable {
-                                                if let Err(error) = session.steer(l) { output.error(&error.to_string()); }
-                                                pending = issue_read(editor, prompt.clone());
-                                                continue;
-                                            }
-                                            steering.lock().expect("steering queue").push_back(l);
-                                        }
-                                        prompts.reshow(output);
-                                    }
-                                }
-                            }
-                            // Ctrl-D mid-exchange: quit once this exchange finishes.
-                            Err(ReadlineError::Eof) => {
-                                prompts.dismiss_all();
-                                quit_after = true;
-                            }
-                            // Ctrl-C mid-exchange cancels the turn; a second one close behind it
-                            // also quits.
-                            Err(ReadlineError::Interrupted) => {
-                                prompts.dismiss_all();
-                                quit_after |= second_interrupt(&mut last_interrupt);
-                                cancel = true;
-                            }
-                            Err(e) => output.error(&format!("input error: {e}")),
-                        }
-                        pending = issue_read(editor, prompt.clone());
-                        if cancel {
-                            // A durable session commits its own cancellation and the exchange then
-                            // returns; any other is cancelled by dropping it, which kills its
-                            // running call.
-                            #[cfg(feature = "durable-sessions")]
-                            if let Some(session) = &config.durable {
-                                if let Err(error) = session.cancel() {
-                                    output.error(&error.to_string());
-                                }
-                                continue;
-                            }
-                            break None;
-                        }
-                    }
-                }
-            }
-        };
-        let completed = finished.is_some();
-        let result = match finished {
-            Some(result) => result,
-            None => {
-                output.busy_stop();
-                output.assistant_end();
-                conversation.messages.truncate(before);
-                output.info(TURN_CANCELLED);
-                ExchangeResult::cancelled()
-            }
-        };
-        if completed {
-            if conversation.messages.len() > before {
-                ledger.exchange_starts.push(before);
-            }
-            if let Some(hist) = &config.history {
-                let ctx = session_context(model.id(), &conversation.system, registry);
-                if let Err(e) = hist.save_messages(&conversation.messages, &ctx) {
-                    output.error(&format!("session record: {e}"));
-                }
-            }
-        }
-
-        let footer = exchange_footer(&result, ex_start.elapsed(), model.id());
-        if footer_is_alert(&result) {
-            output.footer_alert(&footer);
-        } else {
-            output.footer(&footer);
-        }
-        ledger.record_exchange(result);
-
-        if quit_after {
-            break;
-        }
-    }
-
-    output.info(&format!(
-        "session ended ({}, {}, {})",
-        plural(ledger.exchanges, "exchange"),
-        plural(ledger.total_tool_calls, "tool call"),
-        plural(ledger.total_denials, "denial")
-    ));
-
-    ledger
-        .into_session(conversation, model.id(), config, sandbox)
-        .await
 }
 
 #[cfg(test)]
@@ -3316,84 +2816,6 @@ mod tests {
         );
         assert!(is_err3);
         assert!(msg3.contains("nothing to undo"), "{msg3}");
-    }
-}
-
-#[cfg(all(test, feature = "durable-sessions"))]
-mod durable_resume_tests {
-    use super::*;
-    struct WaitingModel(Arc<tokio::sync::Notify>);
-    #[async_trait::async_trait]
-    impl Model for WaitingModel {
-        fn id(&self) -> &str {
-            "waiting"
-        }
-        async fn complete(
-            &self,
-            _: &Conversation,
-            _: &[ToolSchema],
-        ) -> Result<Turn, crate::provider::ModelError> {
-            self.0.notify_one();
-            std::future::pending().await
-        }
-    }
-    #[tokio::test]
-    async fn resumed_inline_exchange_services_cancellation_while_provider_is_pending() {
-        use crate::session::{driver, durable};
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("session");
-        let id = durable::SessionId("resume-input".into());
-        let mut store = durable::store::Store::open(&path, id.clone()).unwrap();
-        store.admit("request", &serde_json::json!({"kind":"Submission", "text":"work", "started_ms":driver::now_ms(), "limits":{"turns":5,"tool_calls":5,"timeout_ms":30000,"tool_timeout_ms":10000,"model_attempts":2}})).unwrap();
-        drop(store);
-        let session = driver::Session::open(path, id, "fixture".into(), Some("request".into()))
-            .await
-            .unwrap();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let editor = DefaultEditor::new().unwrap();
-        let input_ready = started.clone();
-        let terminal = ReplTerminal {
-            editor: None,
-            pending: Some(tokio::spawn(async move {
-                input_ready.notified().await;
-                (editor, Ok("/cancel".into()))
-            })),
-            hist_path: None,
-            question_rx: None,
-            output: Arc::new(TerminalOutput::new(Box::new(terminal::PipePrinter))),
-            consent_rx: None,
-        };
-        let config = ReplConfig {
-            durable: Some(session.clone()),
-            system_prompt: "system".into(),
-            mascot: false,
-            ..Default::default()
-        };
-        let mut registry = ToolRegistry::new();
-        registry.enable_evidence(session.evidence());
-        let mut sandbox = Sandbox::host(vec![]);
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_repl(
-                Ok(terminal),
-                &WaitingModel(started),
-                &mut registry,
-                &mut sandbox,
-                &config,
-            ),
-        )
-        .await
-        .expect("resume did not service /cancel");
-        assert_eq!(result.exchanges, 1);
-        assert_eq!(
-            result
-                .transcript
-                .unwrap()
-                .durable_budget
-                .unwrap()
-                .unresolved(),
-            1
-        );
     }
 }
 

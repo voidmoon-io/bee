@@ -253,9 +253,9 @@ Here `--host` selects the existing unconfined execution posture. Choose the usua
 enforcement configuration when isolation is required. `bee run --resume inspect-1`
 also resumes without `--task`; provide the same session, system, tool, and provider
 settings. Repeating the original request ID and text resumes unfinished work or
-returns its saved report. Changed text under that ID is refused. A REPL with an
-unfinished submission resumes it before accepting another; new interactive inputs
-receive generated request IDs printed after durable admission.
+returns its saved report. Changed text under that ID is refused. A REPL (the
+full-screen TUI) with an unfinished submission resumes it before accepting another;
+new interactive inputs receive generated request IDs printed after durable admission.
 
 The driver persists admission, conversation, active submission, operation IDs,
 completed reports, original limits/deadlines, charged provider calls, known usage,
@@ -274,7 +274,9 @@ The conversation is never compacted: every request still sends all of it, and
 context compaction (025) is not wired into durable sessions, because its summaries
 call the model and its state would need its own durable recording. Instead, a
 session whose conversation reaches 64 MiB (`Retention::conversation_bytes`) takes
-no new submission and says so; resuming or replaying admitted ones still works.
+no new submission and says so, naming a new session as the way on; resuming or
+replaying admitted ones still works. The TUI's header shows a durable session's
+conversation size against that limit (`durable 3.2/64 MiB`, `durable full …`).
 A provider whose context window is smaller fails the request first, ending that
 submission as `Terminated`.
 
@@ -347,11 +349,11 @@ usage and attempt accounting are retained in session reports and exported transc
 Original deadlines, call limits, and retry wake deadlines survive reopen.
 
 Run `bash test/durable-driver.sh`. It exercises both TUI build configurations,
-headless/REPL replay, committed streaming and steering, transient provider retries,
+headless replay, TUI resume, committed streaming and steering, transient provider retries,
 storage failure after execution, receipt/configuration refusal, native cancellation,
 and deadline/call-count preservation. Real subprocess SIGKILL tests cover committed
 result recovery, unrecorded effects, and interrupted streams. Command-level tests
-cover run-to-REPL receipt replay and Ctrl-C cleanup. Existing session, transcript,
+cover headless receipt replay and Ctrl-C cleanup. Existing session, transcript,
 denial, evidence, research-tool, and cleanup regressions plus Clippy also run.
 These tests establish host process behavior. The new cgroup reconciliation path
 still requires an enforced VM run; host cleanup is not kernel-isolation proof.

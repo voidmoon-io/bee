@@ -21,9 +21,8 @@ use bee::session::{build, BuildError, Enforcement, EntryPoint, SessionSpec};
 use bee_core::Access;
 use fixtures::{http_policy, policy};
 
-const ENTRIES: [EntryPoint; 4] = [
+const ENTRIES: [EntryPoint; 3] = [
     EntryPoint::Headless,
-    EntryPoint::Repl,
     EntryPoint::Tui,
     EntryPoint::Batch { concurrent: false },
 ];
@@ -101,9 +100,9 @@ async fn the_system_prompt_names_the_render_tool_everywhere() {
 // decides a grant, and how long they have.
 #[tokio::test]
 async fn interactive_and_autonomous_differ_only_in_the_operator() {
-    let autonomous = snapshot(EntryPoint::Repl).await;
+    let autonomous = snapshot(EntryPoint::Tui).await;
     let (consent, _rx) = ChannelConsent::new();
-    let mut interactive_spec = spec(EntryPoint::Repl);
+    let mut interactive_spec = spec(EntryPoint::Tui);
     interactive_spec.operator = Operator::interactive(consent, Arc::new(NullOutput));
     let mut session = build(interactive_spec, &|_| {}).await.expect("builds");
     let interactive = serde_json::to_value(session.snapshot()).unwrap();

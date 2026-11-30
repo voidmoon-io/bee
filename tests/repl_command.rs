@@ -3,13 +3,10 @@
 //! These began as parity tests against `bee-repl`, which issue 06 retired. What survives is what
 //! the parity was protecting.
 //!
-//! An interactive session is harder to pin than a headless one: it reads stdin, and its output is
-//! meant for a person. What these assert is the part a script or a person can check without a
-//! terminal — the startup banner's content, the refusals, and that closed stdin ends the session
-//! cleanly rather than hanging or panicking. The `mock` provider keeps every case offline.
-//!
-//! Feeding stdin and reading the banner is exactly how the front-end fallback is meant to behave:
-//! a piped session is not a terminal, so it runs inline. That makes it testable at all.
+//! An interactive session needs a terminal: `bee repl` runs only the full-screen TUI, and a pipe is
+//! refused (`tests/tui_fallback.rs`). What these assert is the part checked before the terminal is —
+//! the refusals of bad flags and configuration, which a script sees on a pipe like anyone else. The
+//! `mock` provider keeps every case offline.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,73 +56,10 @@ fn run_with_stdin(bin: &Path, args: &[&str], input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// Sessions here run unenforced via `--host`. On an enforcement build that path needs a BPF-LSM
-/// kernel, so these are covered by the live VM matrix instead.
-fn skip_on_enforcement_build() -> bool {
-    if cfg!(feature = "enforce") {
-        eprintln!("[skip] host-mode session: covered by test/vm/matrix.sh on an enforcing kernel.");
-        return true;
-    }
-    false
-}
-
 fn bee_repl(args: &[&str], input: &str) -> Output {
     let mut a = vec!["repl"];
     a.extend_from_slice(args);
     run_with_stdin(Path::new(env!("CARGO_BIN_EXE_bee")), &a, input)
-}
-
-#[test]
-fn the_banner_reports_the_session() {
-    if skip_on_enforcement_build() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let provider = mock_provider(dir.path(), "p.toml", "hi");
-    let args = [
-        "--provider",
-        provider.to_str().unwrap(),
-        "--no-bee",
-        "--host",
-        "--tools",
-        "bash,read_file",
-    ];
-
-    let mine = bee_repl(&args, "");
-    assert!(
-        mine.status.success(),
-        "{}",
-        String::from_utf8_lossy(&mine.stderr)
-    );
-    let mine_out = String::from_utf8_lossy(&mine.stdout);
-    assert!(mine_out.starts_with("bee repl"), "{mine_out}");
-    assert!(mine_out.contains("model:  mock/scripted"), "{mine_out}");
-    assert!(mine_out.contains("tools:  bash, read_file"), "{mine_out}");
-    // Host mode is announced on stderr now, not buried in the banner (issue 05).
-    assert!(
-        String::from_utf8_lossy(&mine.stderr).contains("HOST MODE"),
-        "{}",
-        String::from_utf8_lossy(&mine.stderr)
-    );
-}
-
-#[test]
-fn closed_stdin_ends_the_session_cleanly() {
-    if skip_on_enforcement_build() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let provider = mock_provider(dir.path(), "p.toml", "hi");
-    let out = bee_repl(
-        &[
-            "--provider",
-            provider.to_str().unwrap(),
-            "--no-bee",
-            "--host",
-        ],
-        "",
-    );
-    assert!(out.status.success());
 }
 
 #[test]
@@ -147,75 +81,13 @@ fn no_provider_at_all_reports_what_is_missing() {
     // without it a non-`enforce` build refuses the unenforced session first and this assertion
     // never reaches the resolver — and an `enforce` build reports the *policy* as the missing
     // piece. Settling enforcement is what lets the completeness failure be about the provider.
-    // No `skip_on_enforcement_build()` guard for the same reason its neighbours have one: this
-    // case exits at configuration and never starts a session, so no kernel is involved either way.
+    // This case exits at configuration and never starts a session, so no kernel is involved on
+    // either kind of build.
     let out = bee_repl(&["--no-bee", "--host"], "");
     assert_eq!(out.status.code(), Some(64));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("incomplete configuration"), "{stderr}");
     assert!(stderr.contains("--provider"), "{stderr}");
-}
-
-#[test]
-fn a_transcript_is_saved_on_exit() {
-    if skip_on_enforcement_build() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let provider = mock_provider(dir.path(), "p.toml", "Hello there.");
-    let save = dir.path().join("session.json");
-
-    let out = bee_repl(
-        &[
-            "--provider",
-            provider.to_str().unwrap(),
-            "--no-bee",
-            "--host",
-            "--save",
-            save.to_str().unwrap(),
-        ],
-        "hello\n",
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let written = std::fs::read_to_string(&save)
-        .unwrap_or_else(|e| panic!("no transcript at {}: {e}", save.display()));
-    serde_json::from_str::<serde_json::Value>(&written)
-        .unwrap_or_else(|e| panic!("transcript is not JSON: {e}\n{written}"));
-}
-
-#[test]
-fn a_full_screen_request_falls_back_when_piped() {
-    if skip_on_enforcement_build() {
-        return;
-    }
-    // Piped output is not a terminal, so `--tui` degrades to inline with a note rather than
-    // silently doing nothing — or worse, driving escape sequences into a pipe.
-    let dir = tempfile::tempdir().unwrap();
-    let provider = mock_provider(dir.path(), "p.toml", "hi");
-    let out = bee_repl(
-        &[
-            "--provider",
-            provider.to_str().unwrap(),
-            "--no-bee",
-            "--host",
-            "--tui",
-        ],
-        "",
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.is_empty(),
-        "a --tui request that cannot be honoured must say so"
-    );
 }
 
 #[test]

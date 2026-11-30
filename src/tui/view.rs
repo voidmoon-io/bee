@@ -232,6 +232,12 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
             role_style(ThemeRole::Info),
         ));
     }
+    if let Some((bytes, limit)) = app.durable_size {
+        right.push(Span::styled(
+            format!("{} ", durable_size_label(bytes, limit)),
+            role_style(durable_size_role(bytes, limit)),
+        ));
+    }
     if app.turn == TurnState::Idle && app.mascot_mood != crate::viz::bee::Mood::Idle {
         let role = if app.mascot_mood == crate::viz::bee::Mood::Concerned {
             ThemeRole::Error
@@ -253,6 +259,29 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(status_width)]).areas(area);
     frame.render_widget(Paragraph::new(Line::from(left)), context);
     frame.render_widget(Paragraph::new(right), status);
+}
+
+/// A durable session's conversation size against its limit, for the header: `durable 3.2/64 MiB`,
+/// or `durable full 64/64 MiB` once it takes no new submissions. Durable sessions are not compacted,
+/// so this is how close the session is to its end.
+pub(crate) fn durable_size_label(bytes: u64, limit: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let limit_mib = limit as f64 / MIB;
+    if bytes >= limit {
+        return format!("durable full {limit_mib:.0}/{limit_mib:.0} MiB");
+    }
+    format!("durable {:.1}/{limit_mib:.0} MiB", bytes as f64 / MIB)
+}
+
+/// Dim while there is room, the accent from 80%, an error once full.
+fn durable_size_role(bytes: u64, limit: u64) -> ThemeRole {
+    if bytes >= limit {
+        ThemeRole::Error
+    } else if bytes.saturating_mul(5) >= limit.saturating_mul(4) {
+        ThemeRole::Accent
+    } else {
+        ThemeRole::Dim
+    }
 }
 
 fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
@@ -1146,6 +1175,27 @@ mod tests {
         assert!(out.contains("hi there"), "assistant line missing:\n{out}");
         assert!(out.contains("╭"), "input border missing:\n{out}");
         assert!(out.contains("q quit"), "footer hint missing:\n{out}");
+    }
+
+    #[test]
+    fn a_durable_session_shows_its_conversation_size_against_the_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let mut app = App::new(100, 20);
+        let out = render(&mut app, 100, 20);
+        assert!(
+            !out.contains("durable"),
+            "only durable sessions show it:\n{out}"
+        );
+
+        app.durable_size = Some((3 * MIB + MIB / 5, 64 * MIB));
+        let out = render(&mut app, 100, 20);
+        let header = out.lines().next().unwrap_or_default();
+        assert!(header.contains("durable 3.2/64 MiB"), "{header}");
+
+        app.durable_size = Some((64 * MIB, 64 * MIB));
+        let out = render(&mut app, 100, 20);
+        let header = out.lines().next().unwrap_or_default();
+        assert!(header.contains("durable full 64/64 MiB"), "{header}");
     }
 
     #[test]

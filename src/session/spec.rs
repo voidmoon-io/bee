@@ -15,9 +15,7 @@ use crate::operator::Operator;
 pub enum EntryPoint {
     /// `bee run`: one headless episode.
     Headless,
-    /// The inline REPL.
-    Repl,
-    /// The full-screen TUI.
+    /// `bee repl`: the full-screen TUI.
     Tui,
     /// `bee run --batch`. `concurrent` batches share one engine and cannot run every part (FR-008).
     Batch { concurrent: bool },

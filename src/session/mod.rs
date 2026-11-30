@@ -327,7 +327,7 @@ async fn build_from(
     // 7. The sandbox, and with `[policy.http]` the proxy listener and proxy scope.
     let label = parts::sanitize(&spec.label);
     let scope_id = match spec.entry {
-        EntryPoint::Repl | EntryPoint::Tui => format!("bee-session-{}", std::process::id()),
+        EntryPoint::Tui => format!("bee-session-{}", std::process::id()),
         // Several to a process: the session id, not the pid, keeps them apart.
         EntryPoint::Acp => format!("bee-acp-{label}"),
         EntryPoint::Headless | EntryPoint::Batch { .. } => {

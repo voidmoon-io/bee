@@ -2,12 +2,9 @@
 //!
 //! **Key realization (T005/T006):** the turn loop [`crate::repl::run_exchange`] already writes
 //! *exclusively* through the [`crate::repl::ReplOutput`] trait — so it is already the shared engine,
-//! decoupled from any terminal. Both front-ends drive it:
-//!
-//! * the **inline REPL** passes its `TerminalOutput` (a `ReplOutput`) — unchanged, so its output is
-//!   byte-for-byte identical (**T006 parity, by construction**);
-//! * the **full-screen TUI** passes a [`SessionSink`], which forwards each callback as a
-//!   [`SessionEvent`] on a channel the event loop consumes (**T005**).
+//! decoupled from any terminal. The full-screen TUI passes a [`SessionSink`], which forwards each
+//! callback as a [`SessionEvent`] on a channel the event loop consumes (**T005**); ACP and the
+//! durable driver pass their own `ReplOutput`s.
 //!
 //! No rewrite of the working turn loop was needed — the seam already existed.
 

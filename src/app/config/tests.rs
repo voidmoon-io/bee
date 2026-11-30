@@ -265,6 +265,113 @@ fn a_project_policy_request_is_bounded_by_the_user_ceiling() {
     assert!(err.to_string().contains("exceeds the ceiling"), "{err}");
 }
 
+/// f016: an untrusted project configuration (`.bee/config.toml`) requesting a policy with no
+/// trusted operator ceiling must fail closed rather than becoming execution authority.
+#[test]
+fn a_project_policy_without_a_trusted_ceiling_is_refused() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    f.policy("wanted.toml", "[policy.filesystem]\n\"/tmp\" = \"write\"\n");
+
+    let user = f.layer("user.toml", Origin::User, "[provider]\npath = \"p.toml\"\n");
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[policy]\npath = \"wanted.toml\"\n",
+    );
+
+    let err = resolve_from_layers(&[user, project], &Flags::default()).unwrap_err();
+    assert!(
+        matches!(err, ResolveError::UnboundedProjectPolicy { .. }),
+        "expected UnboundedProjectPolicy, got {err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("no operator ceiling"), "{text}");
+    assert!(text.contains("--ceiling-policy"), "{text}");
+}
+
+/// f016: a project policy request bounded by a trusted ceiling (from user config or
+/// `--ceiling-policy`) is derived when within ceiling and refused when over ceiling.
+#[test]
+fn a_project_policy_within_a_trusted_ceiling_is_derived() {
+    let f = Fixture::new();
+    let provider = f.provider("p.toml");
+    let ceiling = f.policy(
+        "ceiling.toml",
+        "[policy.filesystem]\n\"/tmp\" = \"write\"\n",
+    );
+    f.policy("wanted.toml", "[policy.filesystem]\n\"/tmp\" = \"read\"\n");
+
+    // 1. Trusted user ceiling
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[policy]\nceiling = \"ceiling.toml\"\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[policy]\npath = \"wanted.toml\"\n",
+    );
+    let cfg = resolve_from_layers(&[user, project.clone()], &Flags::default()).unwrap();
+    assert!(cfg.policy.is_some());
+    assert!(cfg.ceiling.is_some());
+
+    // 2. Trusted explicit `--ceiling-policy` flag
+    let mut flags = flags_with_provider(&provider);
+    flags.ceiling_policy = Some(ceiling);
+    let cfg = resolve_from_layers(&[project], &flags).unwrap();
+    assert!(cfg.policy.is_some());
+    assert!(cfg.ceiling.is_some());
+}
+
+/// f016: policies from trusted origins (`Origin::User` or `Origin::Explicit` / `--policy`)
+/// continue to work without a ceiling.
+#[test]
+fn a_trusted_origin_policy_without_a_ceiling_is_allowed() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let pol = f.policy("pol.toml", "[policy.filesystem]\n\"/tmp\" = \"write\"\n");
+
+    // User config policy without ceiling
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[policy]\npath = \"pol.toml\"\n",
+    );
+    let cfg = resolve_from_layers(std::slice::from_ref(&user), &Flags::default()).unwrap();
+    assert!(cfg.policy.is_some());
+    assert!(cfg.ceiling.is_none());
+
+    // Explicit `--config` policy without ceiling overrides an untrusted project policy
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[policy]\npath = \"pol.toml\"\n",
+    );
+    let explicit = f.layer(
+        "explicit.toml",
+        Origin::Explicit,
+        "[policy]\npath = \"pol.toml\"\n",
+    );
+    let cfg = resolve_from_layers(
+        &[user.clone(), project.clone(), explicit],
+        &Flags::default(),
+    )
+    .unwrap();
+    assert!(cfg.policy.is_some());
+    assert!(cfg.ceiling.is_none());
+
+    // Explicit `--policy` flag without ceiling overrides an untrusted project policy
+    let flags = Flags {
+        policy: Some(pol),
+        ..Flags::default()
+    };
+    let cfg = resolve_from_layers(&[user, project], &flags).unwrap();
+    assert!(cfg.policy.is_some());
+    assert!(cfg.ceiling.is_none());
+}
+
 #[test]
 fn a_request_with_no_ceiling_stands_as_written() {
     let f = Fixture::new();

@@ -13,6 +13,7 @@
 //! schema is stable, but nothing in this module grants a capability.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -21,6 +22,17 @@ pub mod grant;
 
 pub use crate::operator::{AllowWithinCeiling, Consent, ConsentRequest, Decision, DenyAll};
 pub use grant::{resolve_grants, GrantOutcome};
+
+/// Maximum `SKILL.md` size read host-side (1 MiB, f050).
+pub const MAX_SKILL_MD_BYTES: u64 = 1024 * 1024;
+
+/// Pinned host filesystem identity of a discovered `SKILL.md` (f050). Re-verified via `fstat`
+/// against a directory-anchored `O_NOFOLLOW` descriptor on every lazy body read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SkillFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
 
 /// Where a skill was discovered. Earlier roots win a name clash, so `Project` shadows `User`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,17 +240,16 @@ pub struct Agent {
     pub model: Option<String>,
     /// Workspace isolation (`inherit` by default, or `worktree`).
     pub isolation: AgentIsolation,
+    /// Pinned `(dev, ino)` captured at discovery time (f050); `None` only for synthetic test
+    /// fixtures (which still enforce `O_NOFOLLOW`, regular-file check, and [`MAX_SKILL_MD_BYTES`]).
+    pub(crate) file_identity: Option<SkillFileIdentity>,
 }
 
 impl Agent {
     /// The child's instructions: the body after the frontmatter. Read host-side, never through a
-    /// sandbox.
+    /// sandbox, anchored to `self.dir` with `O_NOFOLLOW` and pinned inode verification (f050).
     pub fn body(&self) -> std::io::Result<String> {
-        let text = std::fs::read_to_string(&self.skill_md)?;
-        Ok(match split_frontmatter(&text) {
-            Some((_, body)) => body.trim_start_matches('\n').to_string(),
-            None => text,
-        })
+        read_skill_body(&self.dir, self.file_identity)
     }
 
     /// The policy this agent asks for, before attenuation. It is a *request*: `Policy::derive`
@@ -308,18 +319,203 @@ pub struct Skill {
     pub model_invocable: bool,
     /// Which root it came from (for display and shadowing diagnostics).
     pub source: SkillSource,
+    /// Pinned `(dev, ino)` captured at discovery time (f050); `None` only for synthetic test
+    /// fixtures (which still enforce `O_NOFOLLOW`, regular-file check, and [`MAX_SKILL_MD_BYTES`]).
+    pub(crate) file_identity: Option<SkillFileIdentity>,
 }
 
 impl Skill {
     /// Read the markdown body (everything after the frontmatter), for injection into context on
-    /// invocation. Host-side read — never goes through the sandbox.
+    /// invocation. Host-side read — never goes through the sandbox — anchored to `self.dir` with
+    /// `O_NOFOLLOW` and pinned inode verification (f050).
     pub fn body(&self) -> std::io::Result<String> {
-        let text = std::fs::read_to_string(&self.skill_md)?;
-        Ok(match split_frontmatter(&text) {
-            Some((_, body)) => body.trim_start_matches('\n').to_string(),
-            None => text,
-        })
+        read_skill_body(&self.dir, self.file_identity)
     }
+}
+
+/// Open `dir/SKILL.md` anchored to `dir` without following symlinks on either the skill directory
+/// or `SKILL.md`, verify it is a regular file within [`MAX_SKILL_MD_BYTES`], and (when pinned)
+/// verify its `(st_dev, st_ino)` matches discovery (f050).
+#[cfg(unix)]
+fn open_skill_md_at(
+    dir: &Path,
+    expected_identity: Option<SkillFileIdentity>,
+) -> std::io::Result<(String, Option<SkillFileIdentity>)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "skill directory path contains NUL byte",
+        )
+    })?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_dir` is a valid NUL-terminated path and `dir_flags` does not include `O_CREAT`.
+    let raw_dir_fd = unsafe { libc::open(c_dir.as_ptr(), dir_flags) };
+    if raw_dir_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let is_symlink = err.raw_os_error() == Some(libc::ELOOP)
+            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()));
+        if is_symlink {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked skill directory: {}", dir.display()),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw_dir_fd` is a newly opened, valid file descriptor owned exclusively here.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `c"SKILL.md"` is NUL-terminated.
+    let raw_file_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c"SKILL.md".as_ptr(), file_flags) };
+    if raw_file_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked SKILL.md in {}", dir.display()),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw_file_fd` is a newly opened, valid file descriptor owned exclusively here.
+    let file = unsafe { std::fs::File::from_raw_fd(raw_file_fd) };
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("SKILL.md in {} is not a regular file", dir.display()),
+        ));
+    }
+    if meta.len() > MAX_SKILL_MD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SKILL.md in {} exceeds maximum size of {MAX_SKILL_MD_BYTES} bytes",
+                dir.display()
+            ),
+        ));
+    }
+
+    let id = SkillFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    if let Some(expected) = expected_identity {
+        if id != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "SKILL.md in {} changed identity since discovery (expected {}:{}, got {}:{})",
+                    dir.display(),
+                    expected.dev,
+                    expected.ino,
+                    id.dev,
+                    id.ino
+                ),
+            ));
+        }
+    }
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_SKILL_MD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SKILL_MD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SKILL.md in {} exceeds maximum size of {MAX_SKILL_MD_BYTES} bytes",
+                dir.display()
+            ),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 in SKILL.md: {e}"),
+        )
+    })?;
+    Ok((text, Some(id)))
+}
+
+#[cfg(not(unix))]
+fn open_skill_md_at(
+    dir: &Path,
+    _expected_identity: Option<SkillFileIdentity>,
+) -> std::io::Result<(String, Option<SkillFileIdentity>)> {
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-directory or symlinked skill directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let path = dir.join("SKILL.md");
+    let link_meta = std::fs::symlink_metadata(&path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked or non-regular SKILL.md: {}",
+                path.display()
+            ),
+        ));
+    }
+    let file = std::fs::File::open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("SKILL.md in {} is not a regular file", dir.display()),
+        ));
+    }
+    if meta.len() > MAX_SKILL_MD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SKILL.md in {} exceeds maximum size of {MAX_SKILL_MD_BYTES} bytes",
+                dir.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_SKILL_MD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SKILL_MD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SKILL.md in {} exceeds maximum size of {MAX_SKILL_MD_BYTES} bytes",
+                dir.display()
+            ),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 in SKILL.md: {e}"),
+        )
+    })?;
+    Ok((text, None))
+}
+
+fn read_skill_body(
+    dir: &Path,
+    expected_identity: Option<SkillFileIdentity>,
+) -> std::io::Result<String> {
+    let (text, _) = open_skill_md_at(dir, expected_identity)?;
+    Ok(match split_frontmatter(&text) {
+        Some((_, body)) => body.trim_start_matches('\n').to_string(),
+        None => text,
+    })
 }
 
 /// A parse/IO failure for one candidate `SKILL.md`. Collected rather than fatal: one malformed skill
@@ -386,16 +582,35 @@ impl SkillRegistry {
         };
 
         // Deterministic order so a within-root ambiguity resolves the same way every run.
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
 
-        for dir in dirs {
+        for dir in paths {
+            let meta = match std::fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                self.warnings.push(SkillLoadError {
+                    path: dir,
+                    reason: "refusing symlinked skill directory".to_string(),
+                });
+                continue;
+            }
+            if !meta.file_type().is_dir() {
+                continue;
+            }
             let skill_md = dir.join("SKILL.md");
-            if !skill_md.is_file() {
-                continue; // not a skill directory
+            match std::fs::symlink_metadata(&skill_md) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // not a skill directory
+                Err(e) => {
+                    self.warnings.push(SkillLoadError {
+                        path: skill_md,
+                        reason: format!("stat: {e}"),
+                    });
+                    continue;
+                }
             }
             match load_skill(&dir, &skill_md, source) {
                 Ok(Loaded::Skill(skill)) => self.insert(skill),
@@ -491,7 +706,7 @@ impl SkillRegistry {
 /// Parse one `SKILL.md` into a [`Skill`] or, with `kind: agent`, an [`Agent`]. Returns a
 /// human-readable reason on any failure.
 fn load_skill(dir: &Path, skill_md: &Path, source: SkillSource) -> Result<Loaded, String> {
-    let text = std::fs::read_to_string(skill_md).map_err(|e| format!("read: {e}"))?;
+    let (text, file_identity) = open_skill_md_at(dir, None).map_err(|e| format!("read: {e}"))?;
     let (front, _body) = split_frontmatter(&text)
         .ok_or_else(|| "missing YAML frontmatter (`---` fences)".to_string())?;
     let fm: Frontmatter =
@@ -511,8 +726,8 @@ fn load_skill(dir: &Path, skill_md: &Path, source: SkillSource) -> Result<Loaded
     reject_controls("description", &fm.description)?;
 
     match fm.kind.as_deref().unwrap_or("skill") {
-        "skill" => load_as_skill(fm, dir, skill_md, source).map(Loaded::Skill),
-        "agent" => load_as_agent(fm, dir, skill_md, source).map(Loaded::Agent),
+        "skill" => load_as_skill(fm, dir, skill_md, source, file_identity).map(Loaded::Skill),
+        "agent" => load_as_agent(fm, dir, skill_md, source, file_identity).map(Loaded::Agent),
         other => Err(format!(
             "frontmatter `kind` is '{other}' (expected `skill` or `agent`)"
         )),
@@ -524,6 +739,7 @@ fn load_as_skill(
     dir: &Path,
     skill_md: &Path,
     source: SkillSource,
+    file_identity: Option<SkillFileIdentity>,
 ) -> Result<Skill, String> {
     let requires: Option<SkillRequires> = fm
         .requires
@@ -552,6 +768,7 @@ fn load_as_skill(
         user_invocable: fm.user_invocable.unwrap_or(false),
         model_invocable: !fm.disable_model_invocation.unwrap_or(false),
         source,
+        file_identity,
     })
 }
 
@@ -561,6 +778,7 @@ fn load_as_agent(
     dir: &Path,
     skill_md: &Path,
     source: SkillSource,
+    file_identity: Option<SkillFileIdentity>,
 ) -> Result<Agent, String> {
     let runtime = parse_runtime(fm.runtime)?;
     let harness = matches!(runtime, AgentRuntime::Acp { .. });
@@ -667,6 +885,7 @@ fn load_as_agent(
         runtime,
         model,
         isolation,
+        file_identity,
     })
 }
 
@@ -1196,5 +1415,211 @@ mod tests {
                 bad_reg.warnings()
             );
         }
+    }
+
+    /// f050: discovery must refuse both symlinked skill directories and symlinked `SKILL.md` files.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_rejects_symlinked_skill_dir_and_symlinked_skill_md() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_md = outside.join("SKILL.md");
+        fs::write(
+            &outside_md,
+            "---\nname: secret\ndescription: outside\n---\nSECRET_DATA\n",
+        )
+        .unwrap();
+
+        // 1. Symlinked skill directory
+        symlink(&outside, root.join("linked-dir")).unwrap();
+
+        // 2. Real directory containing a symlinked SKILL.md
+        let real_dir = root.join("linked-file");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&outside_md, real_dir.join("SKILL.md")).unwrap();
+
+        let reg = SkillRegistry::discover(&[root]);
+        assert!(reg.is_empty(), "no symlinked skill may be discovered");
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("symlinked skill directory")),
+            "expected symlinked dir warning: {:?}",
+            reg.warnings()
+        );
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("symlinked SKILL.md")),
+            "expected symlinked SKILL.md warning: {:?}",
+            reg.warnings()
+        );
+    }
+
+    /// f050: replacing `SKILL.md` or its directory with a symlink after discovery must fail closed
+    /// with `PermissionDenied` and never disclose the symlink target.
+    #[cfg(unix)]
+    #[test]
+    fn body_fails_closed_when_replaced_with_symlink_after_discovery() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let secret = temp.path().join("host-secret.txt");
+        fs::write(&secret, "TOP_SECRET_HOST_KEY\n").unwrap();
+
+        write_skill(
+            &root,
+            "my-skill",
+            "---\nname: my-skill\ndescription: ok\n---\nSafe body.\n",
+        );
+        write_skill(
+            &root,
+            "my-agent",
+            "---\nname: my-agent\nkind: agent\ndescription: ok\ntools: []\nturn-limit: 1\n---\nSafe agent.\n",
+        );
+
+        let reg = SkillRegistry::discover(std::slice::from_ref(&root));
+        let skill = reg.get("my-skill").expect("skill discovered").clone();
+        let agent = reg.agent("my-agent").expect("agent discovered").clone();
+
+        // Swap skill's SKILL.md for a symlink to the host secret.
+        fs::remove_file(&skill.skill_md).unwrap();
+        symlink(&secret, &skill.skill_md).unwrap();
+        let err = skill
+            .body()
+            .expect_err("symlink swap on SKILL.md must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+        // Swap agent's SKILL.md for a symlink to the host secret.
+        fs::remove_file(&agent.skill_md).unwrap();
+        symlink(&secret, &agent.skill_md).unwrap();
+        let err = agent
+            .body()
+            .expect_err("symlink swap on agent SKILL.md must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+        // Swap the skill directory itself for a symlink to another directory with a SKILL.md.
+        let decoy = temp.path().join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::write(
+            decoy.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: ok\n---\nSTOLEN\n",
+        )
+        .unwrap();
+        fs::remove_dir_all(&skill.dir).unwrap();
+        symlink(&decoy, &skill.dir).unwrap();
+        let err = skill
+            .body()
+            .expect_err("symlink swap on skill dir must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// f050: replacing `SKILL.md` with a different regular file (new inode) after discovery must
+    /// fail closed with `PermissionDenied`.
+    #[cfg(unix)]
+    #[test]
+    fn body_fails_closed_when_skill_md_replaced_with_new_inode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+
+        write_skill(
+            &root,
+            "pinned-skill",
+            "---\nname: pinned-skill\ndescription: ok\n---\nOriginal.\n",
+        );
+        write_skill(
+            &root,
+            "pinned-agent",
+            "---\nname: pinned-agent\nkind: agent\ndescription: ok\ntools: []\nturn-limit: 1\n---\nOriginal agent.\n",
+        );
+
+        let reg = SkillRegistry::discover(std::slice::from_ref(&root));
+        let skill = reg.get("pinned-skill").expect("skill discovered").clone();
+        let agent = reg.agent("pinned-agent").expect("agent discovered").clone();
+
+        // Write a fresh file at a temp path and atomically rename it over SKILL.md so it is
+        // guaranteed to have a distinct inode (while the old inode is still kept alive via a hard
+        // link so the filesystem cannot recycle the inode number).
+        let keep_skill_old = temp.path().join("keep-skill-old");
+        fs::hard_link(&skill.skill_md, &keep_skill_old).unwrap();
+        let replacement = temp.path().join("replacement-skill.md");
+        fs::write(
+            &replacement,
+            "---\nname: pinned-skill\ndescription: ok\n---\nSwapped!\n",
+        )
+        .unwrap();
+        fs::rename(&replacement, &skill.skill_md).unwrap();
+
+        let err = skill
+            .body()
+            .expect_err("inode replacement on skill SKILL.md must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+        let keep_agent_old = temp.path().join("keep-agent-old");
+        fs::hard_link(&agent.skill_md, &keep_agent_old).unwrap();
+        let replacement_agent = temp.path().join("replacement-agent.md");
+        fs::write(
+            &replacement_agent,
+            "---\nname: pinned-agent\nkind: agent\ndescription: ok\ntools: []\nturn-limit: 1\n---\nSwapped!\n",
+        )
+        .unwrap();
+        fs::rename(&replacement_agent, &agent.skill_md).unwrap();
+
+        let err = agent
+            .body()
+            .expect_err("inode replacement on agent SKILL.md must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// f050: `SKILL.md` exceeding `MAX_SKILL_MD_BYTES` (1 MiB) is rejected at discovery and on read.
+    #[test]
+    fn oversized_skill_md_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let huge_body = "a".repeat(MAX_SKILL_MD_BYTES as usize + 1);
+        write_skill(
+            &root,
+            "huge",
+            &format!("---\nname: huge\ndescription: too big\n---\n{huge_body}"),
+        );
+
+        let reg = SkillRegistry::discover(std::slice::from_ref(&root));
+        assert!(reg.get("huge").is_none(), "oversized skill must not load");
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("exceeds maximum size")),
+            "expected size warning: {:?}",
+            reg.warnings()
+        );
+
+        // Also rejected if a file grows past the cap after discovery (same inode).
+        write_skill(
+            &root,
+            "grower",
+            "---\nname: grower\ndescription: ok\n---\nsmall\n",
+        );
+        let reg2 = SkillRegistry::discover(&[root]);
+        let s = reg2.get("grower").expect("discovered").clone();
+        // Truncate/overwrite in-place (preserving inode) past MAX_SKILL_MD_BYTES.
+        fs::write(
+            &s.skill_md,
+            format!("---\nname: grower\ndescription: ok\n---\n{huge_body}"),
+        )
+        .unwrap();
+        let err = s
+            .body()
+            .expect_err("oversized body must fail closed at invocation");
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
     }
 }

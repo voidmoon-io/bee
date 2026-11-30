@@ -10,35 +10,51 @@
 //!   embeds the eBPF programs, attaches the LSM hooks ([`loader`]), populates per-scope maps, and
 //!   streams audit events ([`events`]).
 
+#[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod detect;
+#[cfg(target_os = "linux")]
 pub mod events;
 // Pre-exec / pre-main process hardening (FR-011). Was its own package until consolidation issue
 // 07: one source file, one consumer (`spawn`), and none of the runtime, kernel, `no_std`, or
 // BPF-target constraints that earn the other crates their separation.
 pub mod hardening;
+#[cfg(target_os = "linux")]
 pub mod kbtf;
+#[cfg(target_os = "linux")]
+pub mod landlock;
+#[cfg(target_os = "linux")]
 pub mod loader;
 pub mod plan;
+#[cfg(target_os = "linux")]
 pub mod reload;
 pub mod resolve;
+pub mod seatbelt;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
 pub mod spawn;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub mod async_events;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub mod audit_demux;
 
 pub use bee_common::ScopeMode;
-pub use detect::{detect, Support};
+pub use detect::{detect, detect_all, BackendSupport, SandboxBackend, Support};
+#[cfg(target_os = "linux")]
+pub use landlock::{LandlockPlan, LandlockPlanError};
 pub use plan::{filesystem_allows_write, EnforcementPlan, PlanError};
+#[cfg(target_os = "linux")]
 pub use reload::ReloadError;
 pub use resolve::SystemResolver;
-pub use spawn::{hardened_command, SpawnError};
+pub use seatbelt::{SeatbeltPlan, SeatbeltPlanError};
+#[cfg(target_os = "linux")]
+pub use seccomp::SeccompFilter;
+pub use spawn::{hardened_command, hardened_command_with_hooks, SpawnError};
 
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub use async_events::AsyncAuditStream;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub use audit_demux::{AuditDemux, AuditSubscription};
 
 use thiserror::Error;

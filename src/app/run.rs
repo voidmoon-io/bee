@@ -109,9 +109,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_animation: bool,
     /// Run with no kernel scope: tools execute as hardened, credential-stripped host processes.
-    /// Required to start an unenforced session — bee will not fall back to one silently.
+    /// Shorthand for `--sandbox host`. Required to start an unenforced session — bee will not fall
+    /// back to one silently.
     #[arg(long, conflicts_with = "policy")]
     pub host: bool,
+    /// Sandbox enforcement backend: `ebpf` (default), `landlock`, `seatbelt`, or `host`.
+    /// Never silently downgrades if the requested backend is unavailable.
+    #[arg(long, value_name = "BACKEND")]
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
     /// Accept `[policy.http]` interception enforced by the proxy alone, when the kernel will not
     /// block: host mode, a build without `enforce`, or a policy in `mode = "observe"`. Without it
     /// such a session refuses to start. Deliberately not settable from any configuration file.
@@ -136,6 +141,11 @@ impl RunArgs {
             theme: self.theme.clone(),
             visual_level: self.visual_level.clone(),
             no_animation: self.no_animation,
+            sandbox: if self.host {
+                Some(bee_userspace::SandboxBackend::Host)
+            } else {
+                self.sandbox
+            },
         }
     }
 
@@ -231,6 +241,11 @@ async fn run(args: RunArgs) -> ExitCode {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    if let Err(e) = session::merge_sandbox_flag(args.sandbox, args.host) {
+        eprintln!("{CMD}: {}", e.detail);
+        return ExitCode::from(e.code);
+    }
+
     // Batch mode carries its own providers, so it resolves configuration only for presentation.
     // Everything else needs a complete configuration before anything is contacted.
     if args.batch {
@@ -257,30 +272,30 @@ async fn run(args: RunArgs) -> ExitCode {
     // `policy_path` counts as a configured policy — `/dev/null` is the long-standing "no policy"
     // placeholder and does not.
     let scenario_has_policy = scenario.policy_path != Path::new("/dev/null");
-    match session::resolve_enforcement(
+    let enforcement = match session::resolve_enforcement(
         scenario_has_policy || cfg.policy_path.is_some(),
         cfg.policy_path.is_some(),
-        args.host,
+        cfg.sandbox,
     ) {
-        // The episode's session is built by the library builder, which can run either way, so
-        // `--host` means host on every build.
-        Ok(session::Enforcement::Host) => session::announce_host_mode(CMD),
-        Ok(session::Enforcement::Enforced) => {
-            if let Err(e) = session::require_kernel_support() {
-                eprintln!("{CMD}: {}", e.detail);
-                return ExitCode::from(e.code);
+        Ok(e) => {
+            if e == bee::session::Enforcement::Host {
+                session::announce_host_mode(CMD);
+            } else if let Err(err) = session::require_backend_support(e) {
+                eprintln!("{CMD}: {}", err.detail);
+                return ExitCode::from(err.code);
             }
+            e
         }
         Err(e) => {
             eprintln!("{CMD}: {}", e.detail);
             return ExitCode::from(e.code);
         }
-    }
+    };
 
     // `[policy.http]` (019): refuse before a provider is contacted when nothing would enforce it
     // as written — the build lacks interception, or the kernel will not block and the operator
     // has not said `--http-scope-advisory`.
-    if let Err(detail) = check_http_scope(&scenario, args.host, args.http_scope_advisory) {
+    if let Err(detail) = check_http_scope(&scenario, enforcement, args.http_scope_advisory) {
         eprintln!("{CMD}: {detail}");
         return ExitCode::from(EX_USAGE);
     }
@@ -292,7 +307,7 @@ async fn run(args: RunArgs) -> ExitCode {
 
     let episode_options = EpisodeOptions {
         http_scope_advisory: args.http_scope_advisory,
-        enforcement: args.host.then_some(bee::session::Enforcement::Host),
+        enforcement: Some(enforcement),
         context: bee::context::ContextInputs {
             config: cfg.context,
             provider_window: cfg.provider.context_window,
@@ -302,24 +317,26 @@ async fn run(args: RunArgs) -> ExitCode {
         delegation: cfg.delegation,
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
-    // to. `--host` runs them unscoped whatever the scenario says.
+    // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.
     #[cfg(feature = "durable-sessions")]
-    let durable_policies =
-        if args.host || !scenario_has_policy || args.durable.session_dir.is_none() {
-            vec![]
-        } else {
-            let paths = std::iter::once(&scenario.policy_path).chain(&scenario.ceiling_policy_path);
-            match paths
-                .map(|p| bee_core::Policy::from_path(p))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(policies) => policies,
-                Err(error) => {
-                    eprintln!("{CMD}: {error}");
-                    return ExitCode::from(EX_USAGE);
-                }
+    let durable_policies = if enforcement == bee::session::Enforcement::Host
+        || !scenario_has_policy
+        || args.durable.session_dir.is_none()
+    {
+        vec![]
+    } else {
+        let paths = std::iter::once(&scenario.policy_path).chain(&scenario.ceiling_policy_path);
+        match paths
+            .map(|p| bee_core::Policy::from_path(p))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(policies) => policies,
+            Err(error) => {
+                eprintln!("{CMD}: {error}");
+                return ExitCode::from(EX_USAGE);
             }
-        };
+        }
+    };
     #[cfg(feature = "durable-sessions")]
     let durable = match args
         .durable
@@ -416,7 +433,11 @@ async fn run(args: RunArgs) -> ExitCode {
 
 /// The `[policy.http]` gate for a single episode (019 T043/T044). The episode path re-checks; this
 /// copy exists so the refusal is a usage error before anything is contacted.
-fn check_http_scope(scenario: &Scenario, host: bool, advisory_ack: bool) -> Result<(), String> {
+fn check_http_scope(
+    scenario: &Scenario,
+    enforcement: bee::session::Enforcement,
+    advisory_ack: bool,
+) -> Result<(), String> {
     let policy = match bee_core::Policy::from_path(&scenario.policy_path) {
         Ok(p) => p,
         // An unreadable policy is reported where it always was: when the episode loads it.
@@ -425,13 +446,6 @@ fn check_http_scope(scenario: &Scenario, host: bool, advisory_ack: bool) -> Resu
     if !policy.http.as_ref().is_some_and(|h| h.is_active()) {
         return Ok(());
     }
-    // The one copy of the advisory rule (024 FR-011); here only so the refusal is a usage error before
-    // a provider is contacted. The builder applies the same rule again.
-    let enforcement = if cfg!(feature = "enforce") && !host {
-        bee::session::Enforcement::Kernel
-    } else {
-        bee::session::Enforcement::Host
-    };
     match bee::session::http_advisory(&policy, enforcement, advisory_ack) {
         Ok(_) => Ok(()),
         Err(e) => Err(e.to_string()),

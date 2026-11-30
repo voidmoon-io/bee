@@ -98,6 +98,20 @@ pub struct FileConfig {
     /// is **operator-only** — see [`FileConfig::user_only_sections`]).
     #[serde(default)]
     pub hooks: Option<HooksSection>,
+    /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`). **Operator-only** —
+    /// see [`FileConfig::user_only_sections`]: an untrusted repository may never weaken the
+    /// sandbox backend.
+    #[serde(default)]
+    pub sandbox: Option<SandboxSection>,
+}
+
+/// The `[sandbox]` table: operator-chosen enforcement backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSection {
+    /// Enforcement backend: `ebpf` | `landlock` | `seatbelt` | `host`.
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 /// The `[acp]` table (026 data-model): what an ACP client may bring into a session, how many sessions
@@ -286,6 +300,12 @@ impl FileConfig {
                 "a repository may not make bee execute arbitrary host commands",
             ));
         }
+        if self.sandbox.is_some() {
+            found.push((
+                "[sandbox]",
+                "a repository may not choose or weaken the sandbox enforcement backend",
+            ));
+        }
         found
     }
 }
@@ -405,6 +425,13 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
             detail,
         })?;
     }
+    if let Some(raw) = config.sandbox.as_ref().and_then(|s| s.backend.as_deref()) {
+        raw.parse::<bee_userspace::SandboxBackend>()
+            .map_err(|detail| LoadError::Invalid {
+                path: path.to_path_buf(),
+                detail,
+            })?;
+    }
 
     Ok(Some(Layer {
         origin,
@@ -517,6 +544,7 @@ mod tests {
             ("[acp]\nclient_mcp = true\n", "[acp]"),
             ("[[credits.anthropic.grant]]\namount_usd = 200\ngranted = \"2026-10-27\"\nexpires = \"2026-11-30\"\n", "[credits]"),
             ("[[hooks.commands]]\nevents = [\"before_tool_call\"]\nprogram = \"/bin/true\"\n", "[[hooks.commands]]"),
+            ("[sandbox]\nbackend = \"host\"\n", "[sandbox]"),
         ] {
             let path = write(dir.path(), "config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();

@@ -481,20 +481,114 @@ fn cleanup_slot_cgroup(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A tool child confined by Linux Landlock + seccomp (unprivileged, no BPF-LSM or root required).
+#[cfg(target_os = "linux")]
+pub struct LandlockSandbox {
+    plan: bee_userspace::LandlockPlan,
+    workdir: std::path::PathBuf,
+    env: ChildEnv,
+    proxy_port: Option<u16>,
+    ca_bundle: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl LandlockSandbox {
+    /// Recompile `policy` into a fresh [`bee_userspace::LandlockPlan`]. Fail-closed: if compilation
+    /// or planning fails, the prior plan remains active unchanged.
+    fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
+        let resolver = if self.workdir.as_os_str().is_empty() {
+            bee_userspace::SystemResolver::current()
+        } else {
+            bee_userspace::SystemResolver::with_root(&self.workdir)
+                .map_err(|e| format!("reload compile: {e}"))?
+        };
+        let mut compiled = policy
+            .compile(&resolver)
+            .map_err(|e| format!("reload compile: {e}"))?;
+        if let Some(port) = self.proxy_port {
+            compiled = bee_core::compiler::with_proxy_loopback(compiled, port);
+        }
+        if let Some(b) = &self.ca_bundle {
+            compiled.fs.push(bee_core::FsPrimitive::read_grant(b));
+        }
+        let compiled = crate::tools::exec::tool_scope(compiled)?;
+        let mut plan = bee_userspace::LandlockPlan::prepare_host(&compiled)
+            .map_err(|e| format!("reload landlock plan: {e}"))?;
+        if let Some(exe) = &self.plan.harness_exe {
+            plan = plan.with_harness_exe(exe.clone());
+        }
+        self.plan = plan;
+        Ok(())
+    }
+}
+
+/// A tool child confined by experimental macOS Seatbelt (`/usr/bin/sandbox-exec`).
+#[cfg(target_os = "macos")]
+pub struct SeatbeltSandbox {
+    plan: bee_userspace::SeatbeltPlan,
+    workdir: std::path::PathBuf,
+    harness_exe: Option<std::path::PathBuf>,
+    env: ChildEnv,
+}
+
+#[cfg(target_os = "macos")]
+impl SeatbeltSandbox {
+    fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
+        let resolver = if self.workdir.as_os_str().is_empty() {
+            bee_userspace::SystemResolver::current()
+        } else {
+            bee_userspace::SystemResolver::with_root(&self.workdir)
+                .map_err(|e| format!("reload compile: {e}"))?
+        };
+        let compiled = policy
+            .compile(&resolver)
+            .map_err(|e| format!("reload compile: {e}"))?;
+        let compiled = crate::tools::exec::tool_scope(compiled)?;
+        let plan = bee_userspace::SeatbeltPlan::prepare_with_harness(
+            &compiled,
+            self.harness_exe.as_deref(),
+        )
+        .map_err(|e| format!("reload seatbelt plan: {e}"))?;
+        self.plan = plan;
+        Ok(())
+    }
+}
+
 /// The execution environment handed to every [`crate::tools::Tool`].
 pub enum Sandbox {
     #[cfg(feature = "enforce")]
     Batch(Box<BatchSandbox>),
     Host(Box<HostSandbox>),
+    #[cfg(target_os = "linux")]
+    Landlock(Box<LandlockSandbox>),
+    #[cfg(target_os = "macos")]
+    Seatbelt(Box<SeatbeltSandbox>),
     #[cfg(feature = "enforce")]
     Enforced(Box<EnforcedSandbox>),
 }
 
 impl Sandbox {
+    /// Which sandbox backend is active for this sandbox.
+    pub fn backend(&self) -> bee_userspace::SandboxBackend {
+        match self {
+            Sandbox::Host(_) => bee_userspace::SandboxBackend::Host,
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(_) => bee_userspace::SandboxBackend::Landlock,
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(_) => bee_userspace::SandboxBackend::Seatbelt,
+            #[cfg(feature = "enforce")]
+            Sandbox::Enforced(_) | Sandbox::Batch(_) => bee_userspace::SandboxBackend::Ebpf,
+        }
+    }
+
+    /// Whether a kernel/OS sandbox backend (eBPF, Landlock, or Seatbelt) is actively enforcing.
+    pub fn is_enforced(&self) -> bool {
+        !matches!(self, Sandbox::Host(_))
+    }
+
     /// Recompile `policy` and re-populate the live scope's rule maps (007-dynamic-grants). Host is a
     /// no-op (no kernel scope). Every enforced scope reloads through its supervisor, including a
     /// concurrent episode's (018 SC-007).
-    #[cfg_attr(not(feature = "enforce"), allow(unused_variables))]
     pub fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
         self.check_cleanup()?;
         #[cfg(feature = "enforce")]
@@ -509,6 +603,10 @@ impl Sandbox {
             #[cfg(feature = "enforce")]
             Sandbox::Batch(_) => Err("batch policy is owned by its parent".into()),
             Sandbox::Host(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) => l.reload(policy),
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(s) => s.reload(policy),
             #[cfg(feature = "enforce")]
             Sandbox::Enforced(e) => e.reload(policy),
         }
@@ -697,11 +795,47 @@ impl Sandbox {
         }))
     }
 
+    /// A sandbox confined by unprivileged Linux Landlock + seccomp.
+    #[cfg(target_os = "linux")]
+    pub fn landlock(
+        plan: bee_userspace::LandlockPlan,
+        workdir: std::path::PathBuf,
+        strip_env: Vec<String>,
+    ) -> Self {
+        Sandbox::Landlock(Box::new(LandlockSandbox {
+            plan,
+            workdir,
+            env: ChildEnv::new(strip_env),
+            proxy_port: None,
+            ca_bundle: None,
+        }))
+    }
+
+    /// A sandbox confined by experimental macOS Seatbelt (`/usr/bin/sandbox-exec`).
+    #[cfg(target_os = "macos")]
+    pub fn seatbelt(
+        plan: bee_userspace::SeatbeltPlan,
+        workdir: std::path::PathBuf,
+        harness_exe: Option<std::path::PathBuf>,
+        strip_env: Vec<String>,
+    ) -> Self {
+        Sandbox::Seatbelt(Box::new(SeatbeltSandbox {
+            plan,
+            workdir,
+            harness_exe,
+            env: ChildEnv::new(strip_env),
+        }))
+    }
+
     fn child_env(&self) -> &ChildEnv {
         match self {
             #[cfg(feature = "enforce")]
             Sandbox::Batch(b) => &b.env,
             Sandbox::Host(h) => &h.env,
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) => &l.env,
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(s) => &s.env,
             #[cfg(feature = "enforce")]
             Sandbox::Enforced(e) => &e.env,
         }
@@ -712,6 +846,10 @@ impl Sandbox {
             #[cfg(feature = "enforce")]
             Sandbox::Batch(b) => &mut b.env,
             Sandbox::Host(h) => &mut h.env,
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) => &mut l.env,
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(s) => &mut s.env,
             #[cfg(feature = "enforce")]
             Sandbox::Enforced(e) => &mut e.env,
         }
@@ -926,7 +1064,8 @@ impl Sandbox {
     }
 
     /// Whether this sandbox can host a sidecar scope (019 P4). Only an [`EnforcedSandbox`] can: a host
-    /// sandbox has no kernel scope to give it, and a batch slot's policy belongs to its parent.
+    /// sandbox has no kernel scope to give it, Landlock/Seatbelt lack eBPF sidecar scopes, and a
+    /// batch slot's policy belongs to its parent.
     pub fn sidecar_supported(&self) -> Result<(), SidecarUnsupported> {
         match self {
             #[cfg(feature = "enforce")]
@@ -935,6 +1074,14 @@ impl Sandbox {
             }),
             Sandbox::Host(_) => Err(SidecarUnsupported {
                 reason: "host sandbox has no kernel scope",
+            }),
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(_) => Err(SidecarUnsupported {
+                reason: "landlock sandbox does not support eBPF sidecar scopes",
+            }),
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(_) => Err(SidecarUnsupported {
+                reason: "seatbelt sandbox does not support eBPF sidecar scopes",
             }),
             #[cfg(feature = "enforce")]
             Sandbox::Enforced(_) => Ok(()),
@@ -969,15 +1116,21 @@ impl Sandbox {
 
     /// Record the session proxy's loopback port so a reload of the tool scope keeps it as the only
     /// network rule (019). A no-op on a sandbox with no kernel scope.
-    #[cfg_attr(not(feature = "enforce"), allow(unused_variables))]
+    #[allow(unused_variables)]
     pub fn set_proxy_loopback(&mut self, port: u16, ca_bundle: Option<std::path::PathBuf>) {
-        #[cfg(feature = "enforce")]
-        if let Sandbox::Enforced(e) = self {
-            e.proxy_port = Some(port);
-            e.ca_bundle = ca_bundle;
+        match self {
+            #[cfg(feature = "enforce")]
+            Sandbox::Enforced(e) => {
+                e.proxy_port = Some(port);
+                e.ca_bundle = ca_bundle;
+            }
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) => {
+                l.proxy_port = Some(port);
+                l.ca_bundle = ca_bundle;
+            }
+            _ => {}
         }
-        #[cfg(not(feature = "enforce"))]
-        let _ = ca_bundle;
     }
 
     /// The sidecar's cgroup id, when one is attached.
@@ -1057,6 +1210,10 @@ impl Sandbox {
                 self.retain_audit(&mut events);
                 events
             }
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(_) => Vec::new(),
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(_) => Vec::new(),
             #[cfg(feature = "enforce")]
             Sandbox::Batch(_) => Vec::new(),
         }
@@ -1130,6 +1287,18 @@ impl Sandbox {
                 // No cgroup join; hardening + env strip only.
                 let mut cmd = hardened_command::<fn() -> io::Result<()>>(program, args, None)?;
                 h.env.apply(&mut cmd, call)?;
+                Ok(cmd)
+            }
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) => {
+                let mut cmd = l.plan.command(program, args)?;
+                l.env.apply(&mut cmd, call)?;
+                Ok(cmd)
+            }
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(s) => {
+                let mut cmd = s.plan.command(program, args)?;
+                s.env.apply(&mut cmd, call)?;
                 Ok(cmd)
             }
             #[cfg(feature = "enforce")]
@@ -1243,6 +1412,10 @@ impl Sandbox {
             Self::Host(h) => h.executor_cgroup_id,
             #[cfg(not(feature = "test-support"))]
             Self::Host(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Landlock(_) => None,
+            #[cfg(target_os = "macos")]
+            Self::Seatbelt(_) => None,
             #[cfg(feature = "enforce")]
             Self::Enforced(_) => None,
         }
@@ -1253,6 +1426,10 @@ impl Sandbox {
         match self {
             Self::Batch(b) => Some(&b.path),
             Self::Host(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Landlock(_) => None,
+            #[cfg(target_os = "macos")]
+            Self::Seatbelt(_) => None,
             Self::Enforced(e) => Some(&e.scope.path),
         }
     }
@@ -1312,13 +1489,30 @@ impl Sandbox {
         env.cwd = self.child_env().cwd.clone();
         env.provider = self.child_env().provider.clone();
         env.call = Some(call);
-        let sandbox = Sandbox::Host(Box::new(HostSandbox {
-            env,
-            #[cfg(feature = "test-support")]
-            scripted: None,
-            #[cfg(feature = "test-support")]
-            executor_cgroup_id: slot_id,
-        }));
+        let sandbox = match self {
+            #[cfg(target_os = "linux")]
+            Self::Landlock(l) => Sandbox::Landlock(Box::new(LandlockSandbox {
+                plan: l.plan.clone(),
+                workdir: l.workdir.clone(),
+                env,
+                proxy_port: l.proxy_port,
+                ca_bundle: l.ca_bundle.clone(),
+            })),
+            #[cfg(target_os = "macos")]
+            Self::Seatbelt(s) => Sandbox::Seatbelt(Box::new(SeatbeltSandbox {
+                plan: s.plan.clone(),
+                workdir: s.workdir.clone(),
+                harness_exe: s.harness_exe.clone(),
+                env,
+            })),
+            _ => Sandbox::Host(Box::new(HostSandbox {
+                env,
+                #[cfg(feature = "test-support")]
+                scripted: None,
+                #[cfg(feature = "test-support")]
+                executor_cgroup_id: slot_id,
+            })),
+        };
         Ok(ParallelSlot {
             sandbox,
             executor_cgroup_id: slot_id,
@@ -1364,7 +1558,24 @@ impl Sandbox {
                 env,
             })));
         }
-        let mut slot = Self::host(self.child_env().strip_env.to_vec());
+        let mut slot = match self {
+            #[cfg(target_os = "linux")]
+            Self::Landlock(l) => Self::Landlock(Box::new(LandlockSandbox {
+                plan: l.plan.clone(),
+                workdir: l.workdir.clone(),
+                env: ChildEnv::new(self.child_env().strip_env.to_vec()),
+                proxy_port: l.proxy_port,
+                ca_bundle: l.ca_bundle.clone(),
+            })),
+            #[cfg(target_os = "macos")]
+            Self::Seatbelt(s) => Self::Seatbelt(Box::new(SeatbeltSandbox {
+                plan: s.plan.clone(),
+                workdir: s.workdir.clone(),
+                harness_exe: s.harness_exe.clone(),
+                env: ChildEnv::new(self.child_env().strip_env.to_vec()),
+            })),
+            _ => Self::host(self.child_env().strip_env.to_vec()),
+        };
         slot.child_env_mut().cleanup_error = self.child_env().cleanup_error.clone();
         slot.child_env_mut().cwd = self.child_env().cwd.clone();
         Ok(slot)
@@ -1482,6 +1693,10 @@ impl Sandbox {
             #[cfg(feature = "enforce")]
             Sandbox::Batch(_) => Vec::new(),
             Sandbox::Host(h) => h.next_scripted(false),
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(_) => Vec::new(),
+            #[cfg(target_os = "macos")]
+            Sandbox::Seatbelt(_) => Vec::new(),
             #[cfg(feature = "enforce")]
             // Retained inside the drain, with the scope's own health counters.
             Sandbox::Enforced(e) => return e.drain_handle(&e.scope),
@@ -1588,10 +1803,90 @@ mod tests {
     #[test]
     fn a_host_sandbox_refuses_a_sidecar_scope() {
         let sb = Sandbox::host(Vec::new());
+        assert_eq!(sb.backend(), bee_userspace::SandboxBackend::Host);
+        assert!(!sb.is_enforced());
         assert!(matches!(
             sb.sidecar_supported(),
             Err(SidecarUnsupported { .. })
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_sandbox_enforces_preserves_parallel_slot_and_fails_closed_on_bad_reload() {
+        let Some(abi) = bee_userspace::landlock::probe_abi() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let ro = dir.path().join("ro");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&ro).unwrap();
+
+        let compiled = bee_core::CompiledPolicy {
+            fs: vec![
+                bee_core::FsPrimitive::Prefix {
+                    path: work.as_os_str().as_encoded_bytes().to_vec(),
+                    subtree: true,
+                    mode: bee_common::AccessMode::READ.union(bee_common::AccessMode::WRITE),
+                },
+                bee_core::FsPrimitive::Prefix {
+                    path: ro.as_os_str().as_encoded_bytes().to_vec(),
+                    subtree: true,
+                    mode: bee_common::AccessMode::READ,
+                },
+            ],
+            ..Default::default()
+        };
+        let plan = bee_userspace::LandlockPlan::prepare(&compiled, abi, false).unwrap();
+        let mut sb = Sandbox::landlock(plan, dir.path().to_path_buf(), Vec::new());
+
+        assert_eq!(sb.backend(), bee_userspace::SandboxBackend::Landlock);
+        assert!(sb.is_enforced());
+        assert!(sb.sidecar_supported().is_err());
+
+        // parallel_slot must stay Landlock, never silently downgrading to Host.
+        let slot = sb
+            .parallel_slot(CallContext {
+                call_id: "c1".into(),
+                turn: 0,
+                origin: CallOrigin::Tool,
+            })
+            .unwrap();
+        assert_eq!(
+            slot.sandbox.backend(),
+            bee_userspace::SandboxBackend::Landlock
+        );
+
+        // Reloading with an observe-mode policy fails closed and keeps the prior plan active.
+        let observe_policy = bee_core::Policy::from_toml(
+            "[policy]\nname = \"obs\"\nmode = \"observe\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        )
+        .unwrap();
+        assert!(sb.reload(&observe_policy).is_err());
+
+        // Prior plan still works: write inside work succeeds, write inside ro fails.
+        let ok_out = work.join("ok.txt");
+        let status = sb
+            .tool_command(
+                "/bin/sh",
+                &["-c".into(), format!("echo hi > {}", ok_out.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let denied_out = ro.join("nope.txt");
+        let status = sb
+            .tool_command(
+                "/bin/sh",
+                &["-c".into(), format!("echo hi > {}", denied_out.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(!status.success());
     }
 
     fn env_of(cmd: &Command) -> Vec<(String, Option<String>)> {

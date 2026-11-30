@@ -45,9 +45,13 @@ pub struct AcpArgs {
     pub budget: Option<u32>,
     #[arg(long)]
     pub mcp_config: Option<PathBuf>,
-    /// Run every session with no kernel scope, on purpose.
+    /// Run every session with no kernel scope, on purpose. Shorthand for `--sandbox host`.
     #[arg(long, conflicts_with = "policy")]
     pub host: bool,
+    /// Sandbox enforcement backend: `ebpf` (default), `landlock`, `seatbelt`, or `host`.
+    /// Never silently downgrades if the requested backend is unavailable.
+    #[arg(long, value_name = "BACKEND")]
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
     /// Accept `[policy.http]` interception the kernel does not back.
     #[arg(long)]
     pub http_scope_advisory: bool,
@@ -69,6 +73,11 @@ impl AcpArgs {
             theme: None,
             visual_level: None,
             no_animation: true,
+            sandbox: if self.host {
+                Some(bee_userspace::SandboxBackend::Host)
+            } else {
+                self.sandbox
+            },
         }
     }
 }
@@ -88,17 +97,49 @@ pub fn main(args: AcpArgs) -> ExitCode {
 }
 
 async fn acp(args: AcpArgs) -> ExitCode {
-    if args.host {
-        session::announce_host_mode(CMD);
-    } else if let Err(e) = session::require_kernel_support() {
-        eprintln!("{CMD}: {}", e.detail);
-        return ExitCode::from(e.code);
+    let cli_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{CMD}: {}", e.detail);
+            return ExitCode::from(e.code);
+        }
+    };
+    // `[acp] max_sessions` and any default `[sandbox] backend` come from config where bee started.
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let resolved_here = config::resolve(&here, &args.flags()).ok();
+    let max_sessions = resolved_here
+        .as_ref()
+        .map(|c| c.acp.max_sessions())
+        .unwrap_or(config::file::AcpSection::DEFAULT_MAX_SESSIONS as usize);
+    let process_backend = cli_sandbox
+        .or_else(|| resolved_here.as_ref().and_then(|c| c.sandbox))
+        .unwrap_or(bee_userspace::SandboxBackend::Ebpf);
+
+    match process_backend {
+        bee_userspace::SandboxBackend::Host => session::announce_host_mode(CMD),
+        bee_userspace::SandboxBackend::Ebpf => {
+            #[cfg(feature = "enforce")]
+            if let Err(e) = session::require_backend_support(bee::session::Enforcement::Kernel) {
+                eprintln!("{CMD}: {}", e.detail);
+                return ExitCode::from(e.code);
+            }
+        }
+        bee_userspace::SandboxBackend::Landlock => {
+            if let Err(e) = session::require_backend_support(bee::session::Enforcement::Landlock) {
+                eprintln!("{CMD}: {}", e.detail);
+                return ExitCode::from(e.code);
+            }
+        }
+        bee_userspace::SandboxBackend::Seatbelt => {
+            if let Err(e) = session::require_backend_support(bee::session::Enforcement::Seatbelt) {
+                eprintln!("{CMD}: {}", e.detail);
+                return ExitCode::from(e.code);
+            }
+        }
     }
-    // One engine for the process: every session's scope is created on it (026 R3).
+    // One engine for the process: every eBPF session's scope is created on it (026 R3).
     #[cfg(feature = "enforce")]
-    let supervisor = if args.host {
-        None
-    } else {
+    let supervisor = if process_backend == bee_userspace::SandboxBackend::Ebpf {
         match bee::supervisor::Supervisor::start() {
             Ok(s) => Some(s),
             Err(e) => {
@@ -106,12 +147,9 @@ async fn acp(args: AcpArgs) -> ExitCode {
                 return ExitCode::from(EX_SOFTWARE);
             }
         }
+    } else {
+        None
     };
-    // `[acp] max_sessions` is the process's, from the configuration where bee was started.
-    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let max_sessions = config::resolve(&here, &args.flags())
-        .map(|c| c.acp.max_sessions())
-        .unwrap_or(config::file::AcpSection::DEFAULT_MAX_SESSIONS as usize);
 
     let factory = Arc::new(Factory {
         args,
@@ -144,12 +182,10 @@ struct Factory {
 impl SessionFactory for Factory {
     async fn open(&self, req: OpenSession) -> Result<OpenedSession, String> {
         let cfg = config::resolve(&req.cwd, &self.args.flags()).map_err(|e| e.to_string())?;
-        let enforcement = session::resolve_enforcement(
-            cfg.policy.is_some(),
-            cfg.policy.is_some(),
-            self.args.host,
-        )
-        .map_err(|e| e.detail)?;
+        let enforcement =
+            session::resolve_enforcement(cfg.policy.is_some(), cfg.policy.is_some(), cfg.sandbox)
+                .map_err(|e| e.detail)?;
+        session::require_backend_support(enforcement).map_err(|e| e.detail)?;
         let model = session::build(&cfg, CMD).map_err(|e| e.detail)?;
 
         let mut notices = Vec::new();
@@ -182,10 +218,7 @@ impl SessionFactory for Factory {
             label: req.id.clone(),
             policy: cfg.policy.clone(),
             ceiling: cfg.ceiling.clone(),
-            enforcement: match enforcement {
-                session::Enforcement::Host => bee::session::Enforcement::Host,
-                session::Enforcement::Enforced => bee::session::Enforcement::Kernel,
-            },
+            enforcement,
             tools: cfg.tools.clone(),
             ctf_flag: None,
             skill_roots: bee::SkillRegistry::default_roots(&req.cwd),
@@ -236,7 +269,7 @@ impl SessionFactory for Factory {
         let config = ReplConfig {
             system_prompt: built.system_prompt.clone(),
             agent_turn_budget: cfg.budget,
-            policy_label: policy_label(cfg.policy_path.as_deref(), self.args.host),
+            policy_label: policy_label(cfg.policy_path.as_deref(), enforcement),
             mascot: false,
             #[cfg(feature = "mcp")]
             mcp_summary: built.mcp.as_ref().map(|b| b.summary()),
@@ -325,11 +358,14 @@ fn add_client_mcp(
     }
 }
 
-fn policy_label(path: Option<&Path>, host: bool) -> String {
-    match (path, host) {
-        (_, true) => "host (unenforced)".to_string(),
-        (Some(p), false) => format!("{} (enforced)", p.display()),
-        (None, false) => "policy (enforced)".to_string(),
+fn policy_label(path: Option<&Path>, enforcement: bee::session::Enforcement) -> String {
+    if enforcement == bee::session::Enforcement::Host {
+        return "host (unenforced)".to_string();
+    }
+    let backend = enforcement.as_str();
+    match path {
+        Some(p) => format!("{} (enforced: {backend})", p.display()),
+        None => format!("policy (enforced: {backend})"),
     }
 }
 

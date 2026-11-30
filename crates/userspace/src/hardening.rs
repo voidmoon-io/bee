@@ -27,6 +27,7 @@ use std::io;
 /// before the policy is ever consulted — the operator's rule is never evaluated and no audit record
 /// is produced. Keeping DAC override lets root traverse and read/write as before; the LSM then makes
 /// the actual allow/deny/observe decision and records it.
+#[cfg(target_os = "linux")]
 const KEEP_CAPS: [i32; 2] = [
     1, /* CAP_DAC_OVERRIDE */
     2, /* CAP_DAC_READ_SEARCH */
@@ -74,6 +75,7 @@ pub fn pre_exec_hardening() -> io::Result<()> {
 /// Step 2 is best-effort: an unprivileged launcher (the default host build) has no `CAP_SETPCAP`,
 /// so the `PR_CAPBSET_DROP`s are no-ops and there is nothing to drop anyway. Step 1 is always
 /// permitted by the kernel, so a failure there is real and fails the spawn closed.
+#[cfg(target_os = "linux")]
 pub fn drop_privileges() -> io::Result<()> {
     // 1. No exec may ever gain privilege from here on. Always permitted; a failure is real.
     // SAFETY: PR_SET_NO_NEW_PRIVS takes one integer argument; the rest are ignored.
@@ -93,6 +95,11 @@ pub fn drop_privileges() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn drop_privileges() -> io::Result<()> {
+    Ok(())
+}
+
 /// `setrlimit(RLIMIT_CORE, 0, 0)`.
 pub fn disable_core_dumps() -> io::Result<()> {
     let lim = libc::rlimit {
@@ -107,13 +114,19 @@ pub fn disable_core_dumps() -> io::Result<()> {
     Ok(())
 }
 
-/// `prctl(PR_SET_DUMPABLE, 0)`.
+/// `prctl(PR_SET_DUMPABLE, 0)` on Linux; no-op on other Unix platforms.
+#[cfg(target_os = "linux")]
 pub fn set_non_dumpable() -> io::Result<()> {
     // SAFETY: PR_SET_DUMPABLE takes a single integer argument; remaining args are ignored.
     let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_non_dumpable() -> io::Result<()> {
     Ok(())
 }
 

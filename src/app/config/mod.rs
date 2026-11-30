@@ -76,6 +76,8 @@ pub struct Flags {
     pub visual_level: Option<String>,
     /// A flag, so it can only turn motion off, never back on.
     pub no_animation: bool,
+    /// Explicit sandbox backend (`--sandbox` / `--host`).
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
 }
 
 /// The validated, complete result of resolving operator intent, user configuration, and project
@@ -122,6 +124,8 @@ pub struct EffectiveConfig {
     /// `[hooks]`: `[[hooks.deny]]` accumulated across all layers; `[[hooks.commands]]` from
     /// trusted layers only.
     pub hooks: file::HooksSection,
+    /// Operator-chosen sandbox backend (`[sandbox] backend` or `--sandbox` / `--host`), if any.
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -152,6 +156,7 @@ pub enum ResolveError {
     Visual(String),
     Credits(String),
     Hooks(String),
+    Sandbox(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -172,6 +177,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Visual(detail) => write!(f, "{detail}"),
             ResolveError::Credits(detail) => write!(f, "{detail}"),
             ResolveError::Hooks(detail) => write!(f, "invalid [hooks]: {detail}"),
+            ResolveError::Sandbox(detail) => write!(f, "invalid [sandbox]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -218,6 +224,7 @@ struct Merged {
     acp: file::AcpSection,
     credits: file::CreditsSection,
     hooks: file::HooksSection,
+    sandbox: Option<String>,
 }
 
 impl Merged {
@@ -320,6 +327,10 @@ impl Merged {
             if let Some(h) = &c.hooks {
                 m.hooks = std::mem::take(&mut m.hooks).merge(h.clone());
             }
+            // Operator-only: a project layer carrying `[sandbox]` was refused before this point.
+            if let Some(b) = c.sandbox.as_ref().and_then(|s| s.backend.as_deref()) {
+                m.sandbox = Some(b.to_string());
+            }
         }
 
         // Flags win over every file. Their paths are relative to the working directory, which is
@@ -350,6 +361,9 @@ impl Merged {
         }
         if let Some(v) = flags.timeout_secs {
             m.timeout_secs = Some(v);
+        }
+        if let Some(b) = flags.sandbox {
+            m.sandbox = Some(b.as_str().to_string());
         }
         m
     }
@@ -518,6 +532,13 @@ pub fn resolve_from_layers(
     let visual = resolve_visual(flags, &m)?;
     m.credits.validate().map_err(ResolveError::Credits)?;
     m.hooks.validate().map_err(ResolveError::Hooks)?;
+    let sandbox = match &m.sandbox {
+        Some(raw) => Some(
+            raw.parse::<bee_userspace::SandboxBackend>()
+                .map_err(ResolveError::Sandbox)?,
+        ),
+        None => None,
+    };
 
     Ok(EffectiveConfig {
         provider,
@@ -546,6 +567,7 @@ pub fn resolve_from_layers(
         acp: m.acp,
         credits: m.credits,
         hooks: m.hooks,
+        sandbox,
     })
 }
 

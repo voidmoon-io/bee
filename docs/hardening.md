@@ -58,6 +58,16 @@ invocations and persistent MCP services in the parent scope have separate lifeti
 provide `cgroup.kill`; Bee refuses invocation setup without it. Host mode kills the process group and
 reaps the direct child, but cannot guarantee cleanup of descendants that deliberately escape the group.
 
+Parent cgroup resolution prefers an explicit `--parent-cgroup` flag (`bee exec`) or `BEE_PARENT_CGROUP`
+environment variable, then `/sys/fs/cgroup/bee` when cgroupfs root is writable, and finally
+`/sys/fs/cgroup/<self_cgroup>/bee` inside containers or delegated systemd user slices where root
+cgroupfs is read-only. If nothing is writable, Bee falls back to `/sys/fs/cgroup/bee` and fails closed
+at scope creation. Under cgroup v2's no-internal-processes rule, enabling controllers (`pids`, `memory`,
+`cpu`) on a parent or ancestor that still contains live processes (such as PID 1 in a container root
+cgroup) returns `EBUSY`; move container processes into a leaf cgroup or delegate an empty subtree via
+`BEE_PARENT_CGROUP` / `--parent-cgroup`. `bee check` reports the resolved parent cgroup, writability,
+and detected container runtime without modifying cgroupfs.
+
 Cancellation initiates cleanup synchronously. Cleanup can block the executor for up to one second
 while waiting for exit; nested cgroup removal is limited to 256 directories. Unconfirmed cleanup
 poisons the sandbox. Scope teardown failure is an infrastructure error. The engine attempts final

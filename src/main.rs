@@ -15,10 +15,21 @@ use bee_core::Policy;
 use bee_userspace::{spawn, EnforcementPlan, Engine, EngineError, SandboxBackend, SystemResolver};
 use clap::{Parser, Subcommand};
 
-#[cfg(target_os = "linux")]
-const DEFAULT_CGROUP_PARENT: &str = bee_userspace::cgroup::DEFAULT_PARENT;
-#[cfg(not(target_os = "linux"))]
-const DEFAULT_CGROUP_PARENT: &str = "/sys/fs/cgroup/bee";
+fn resolve_exec_parent_cgroup(explicit: Option<&str>) -> String {
+    if let Some(p) = explicit {
+        return p.to_string();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        bee_userspace::cgroup::resolve_default_parent()
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "/sys/fs/cgroup/bee".to_string()
+    }
+}
 
 // Monty enforces each Python worker's memory limit through this allocator.
 #[global_allocator]
@@ -102,8 +113,10 @@ enum Cmd {
         /// Never silently downgrades if the requested backend is unavailable.
         #[arg(long, value_name = "BACKEND", default_value = "ebpf")]
         sandbox: SandboxBackend,
-        #[arg(long, default_value = DEFAULT_CGROUP_PARENT)]
-        parent_cgroup: String,
+        /// Parent cgroup v2 directory for the scope (defaults to `BEE_PARENT_CGROUP`,
+        /// `/sys/fs/cgroup/bee`, or a delegated container/slice subtree).
+        #[arg(long)]
+        parent_cgroup: Option<String>,
         /// Command and args after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -198,7 +211,7 @@ fn main() -> ExitCode {
             parent.as_deref(),
             mode.as_deref(),
             sandbox,
-            &parent_cgroup,
+            parent_cgroup.as_deref(),
             &command,
         ),
         Cmd::SearchWorker(args) => cmd_search_worker(&args),
@@ -406,7 +419,7 @@ fn cmd_exec(
     parent: Option<&Path>,
     mode: Option<&str>,
     sandbox: SandboxBackend,
-    parent_cgroup: &str,
+    parent_cgroup: Option<&str>,
     command: &[String],
 ) -> ExitCode {
     if sandbox == SandboxBackend::Host {
@@ -526,6 +539,7 @@ fn cmd_exec(
             let _ = &plan;
 
             // Fail-closed: refuse to run if the kernel cannot enforce (SC-007).
+            let resolved_parent = resolve_exec_parent_cgroup(parent_cgroup);
             match Engine::init() {
                 Ok(engine) => {
                     #[cfg(feature = "enforce")]
@@ -534,14 +548,14 @@ fn cmd_exec(
                             engine,
                             &policy.name,
                             mode_str,
-                            parent_cgroup,
+                            &resolved_parent,
                             command,
                             &plan,
                         )
                     }
                     #[cfg(not(feature = "enforce"))]
                     {
-                        let _ = (engine, parent_cgroup, command, mode_str);
+                        let _ = (engine, resolved_parent, command, mode_str);
                         unreachable!("init() cannot return Ok without the enforce feature")
                     }
                 }

@@ -21,8 +21,8 @@
 //!
 //! # Scopes are flat
 //!
-//! Every cgroup is created directly under [`cgroup::DEFAULT_PARENT`], whatever the userspace
-//! parent. **Do not nest a child scope inside its parent's cgroup.** The kernel resolves a process
+//! Every cgroup is created directly under the supervisor's resolved parent cgroup
+//! (`cgroup::resolve_default_parent()`), whatever the userspace parent. **Do not nest a child scope inside its parent's cgroup.** The kernel resolves a process
 //! to a scope by trying its own cgroup, then walking ancestors from the root down and taking the
 //! *shallowest* registered one. A subagent nested in its parent that creates a sub-cgroup and moves
 //! into it would resolve to the **parent** — broader rules, enforced and audited as if correct.
@@ -81,6 +81,7 @@ mod enforce {
         // Fields drop in declaration order. The engine is last: by the time it drops nothing else
         // refers to a scope, and its own `Drop` kills every scope cgroup it created before it
         // detaches — or keeps the programs attached if one will not empty.
+        parent_cgroup: PathBuf,
         scopes: Mutex<BTreeMap<String, Record>>,
         audit: Mutex<Router>,
         engine: Mutex<Engine>,
@@ -126,6 +127,7 @@ mod enforce {
     impl Supervisor {
         /// Attach the engine and take the audit ring. Fails closed on a kernel that cannot enforce.
         pub fn start() -> Result<Supervisor, String> {
+            let parent_cgroup = cgroup::resolve_default_parent();
             let mut engine = Engine::init().map_err(|e| format!("engine init: {e}"))?;
             // The reader's own scope id is never seen: every event is restamped with the label of
             // the scope it is routed to.
@@ -134,6 +136,7 @@ mod enforce {
                 .map_err(|e| format!("audit reader: {e}"))?;
             Ok(Supervisor {
                 inner: Arc::new(Inner {
+                    parent_cgroup,
                     scopes: Mutex::new(BTreeMap::new()),
                     audit: Mutex::new(Router {
                         reader,
@@ -168,17 +171,21 @@ mod enforce {
                     return Err(format!("create scope: parent '{p}' is not live"));
                 }
             }
+            let parent_str =
+                self.inner.parent_cgroup.to_str().ok_or_else(|| {
+                    "create scope: parent cgroup path is not valid UTF-8".to_string()
+                })?;
             let created = self
                 .inner
                 .engine
                 .lock()
                 .expect("supervisor engine")
-                .create_scope(id, cgroup::DEFAULT_PARENT, plan);
+                .create_scope(id, parent_str, plan);
             let scope = match created {
                 Ok(s) => s,
                 Err(e) => {
                     // The cgroup may exist even though registering it failed.
-                    let path = PathBuf::from(cgroup::DEFAULT_PARENT).join(id);
+                    let path = self.inner.parent_cgroup.join(id);
                     if path.exists() {
                         let cg = cgroup::cgroup_id(&path).ok();
                         let _ = cgroup::kill_scope_cgroup(&path);

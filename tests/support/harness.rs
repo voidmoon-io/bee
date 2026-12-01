@@ -109,6 +109,7 @@ impl Session {
             lease_turns: None,
             operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
             prebuilt_sandbox: None,
+            models: Default::default(),
         };
         edit(&mut spec);
         let hosts = names

@@ -4,11 +4,43 @@
 //! fills one of these in and hands it to [`super::build`]. Nothing about *how* a session is assembled
 //! lives in an entry point any more; what differs between them is only what they put here.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bee_core::Policy;
 
 use crate::operator::Operator;
+use crate::provider::Model;
+
+/// The operator's secondary models (`[providers.<alias>]`), built before the session starts.
+#[derive(Clone, Default)]
+pub struct Models {
+    /// Every configured profile, by alias. A subagent selects one with `model: <alias>`.
+    pub profiles: BTreeMap<String, Arc<dyn Model>>,
+    /// The aliases `ask_model` may send evidence excerpts to (`[ask_model] models`). Each must name a
+    /// profile; an alias without one is dropped, never asked.
+    pub ask: Vec<String>,
+}
+
+impl std::fmt::Debug for Models {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Models")
+            .field("profiles", &self.profiles.keys().collect::<Vec<_>>())
+            .field("ask", &self.ask)
+            .finish()
+    }
+}
+
+impl Models {
+    /// The profiles `ask_model` may ask, in the operator's order.
+    pub fn askable(&self) -> Vec<(String, Arc<dyn Model>)> {
+        self.ask
+            .iter()
+            .filter_map(|a| self.profiles.get(a).map(|m| (a.clone(), m.clone())))
+            .collect()
+    }
+}
 
 /// Which entry point a session serves. It selects refusals and labels, never behaviour (FR-007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +125,8 @@ pub struct SessionSpec {
     /// A sandbox the entry point built itself — the concurrent runner's scopes share one engine and one
     /// audit ring, which the builder cannot create per session. `None`: the builder builds it.
     pub prebuilt_sandbox: Option<crate::sandbox::Sandbox>,
+    /// The operator's secondary models: subagent `model:` profiles and `ask_model`'s allowlist.
+    pub models: Models,
 }
 
 /// What the builder otherwise takes from the running system. Every entry point uses the defaults;

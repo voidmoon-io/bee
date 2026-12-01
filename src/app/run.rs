@@ -315,6 +315,7 @@ async fn run(args: RunArgs) -> ExitCode {
         },
         stuck: cfg.stuck,
         delegation: cfg.delegation,
+        models: session.models.clone(),
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
     // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.

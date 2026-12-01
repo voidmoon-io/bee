@@ -682,3 +682,51 @@ fn credits_rejects_unknown_fields_and_unsafe_admin_key_env() {
     );
     assert!(load(&half_anchor, Origin::User).is_err());
 }
+
+// --- [ask_model] (impact-pivot issue 01) ---------------------------------------------------------
+
+#[test]
+fn ask_model_lists_configured_profiles() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    f.provider("deepseek.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[providers.deepseek]\npath = \"deepseek.toml\"\n\
+         [ask_model]\nmodels = [\"deepseek\"]\n",
+    );
+    let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
+    assert_eq!(cfg.ask_models, vec!["deepseek".to_string()]);
+    assert!(cfg.providers.contains_key("deepseek"));
+}
+
+#[test]
+fn ask_model_naming_an_unconfigured_profile_is_refused() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[ask_model]\nmodels = [\"glm\"]\n",
+    );
+    let err = resolve_from_layers(&[user], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("[providers.glm]"), "{err}");
+}
+
+#[test]
+fn project_configuration_setting_ask_model_is_refused() {
+    let f = Fixture::new();
+    let proj = f.write(".bee/config.toml", "[ask_model]\nmodels = [\"deepseek\"]\n");
+    let err = load(&proj, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[ask_model]"), "{err}");
+}
+
+#[test]
+fn no_ask_model_section_asks_no_one() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer("user.toml", Origin::User, "[provider]\npath = \"p.toml\"\n");
+    let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
+    assert!(cfg.ask_models.is_empty());
+}

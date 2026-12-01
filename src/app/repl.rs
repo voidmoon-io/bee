@@ -415,6 +415,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         lease_turns: None,
         operator,
         prebuilt_sandbox: None,
+        models: session.models.clone(),
     };
     let report = |line: &str| eprintln!("{CMD}: {line}");
     let building = bee::session::build(spec, &report);

@@ -58,6 +58,10 @@ pub struct FileConfig {
     /// definitions (`model: fast`). **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub providers: Option<std::collections::BTreeMap<String, ProviderSection>>,
+    /// Which `[providers.<alias>]` profiles the `ask_model` tool may send evidence excerpts to.
+    /// **Operator-only** — see [`FileConfig::user_only_sections`].
+    #[serde(default)]
+    pub ask_model: Option<AskModelSection>,
     #[serde(default)]
     pub policy: Option<PolicySection>,
     #[serde(default)]
@@ -151,6 +155,15 @@ impl AcpSection {
             .unwrap_or(Self::DEFAULT_MAX_SESSIONS)
             .clamp(1, Self::HARD_MAX_SESSIONS) as usize
     }
+}
+
+/// The `[ask_model]` table: the `[providers.<alias>]` profiles `ask_model` may ask. Listing one is
+/// consent to send it bounded evidence excerpts — target source or response bytes — so it is a
+/// separate decision from configuring the profile for subagents.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskModelSection {
+    pub models: Vec<String>,
 }
 
 /// The `[delegation]` table (018): `max_depth`, `max_concurrent`.
@@ -286,6 +299,12 @@ impl FileConfig {
                 "[acp]",
                 "it decides what an ACP client may add to a session and which credentials a harness \
                  receives",
+            ));
+        }
+        if self.ask_model.is_some() {
+            found.push((
+                "[ask_model]",
+                "it decides which third-party models receive evidence excerpts",
             ));
         }
         if self.credits.is_some() {

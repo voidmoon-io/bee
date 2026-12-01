@@ -89,6 +89,9 @@ pub struct EffectiveConfig {
     pub provider_path: PathBuf,
     /// Named secondary provider profiles from operator configuration (`[providers.<alias>]`).
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
+    /// `[ask_model] models`: aliases of `providers` that `ask_model` may ask. Every one is checked
+    /// to name a configured profile.
+    pub ask_models: Vec<String>,
     /// The session's policy, already derived against the ceiling.
     pub policy: Option<Policy>,
     pub policy_path: Option<PathBuf>,
@@ -158,6 +161,7 @@ pub enum ResolveError {
     Credits(String),
     Hooks(String),
     Sandbox(String),
+    AskModel(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -186,6 +190,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Credits(detail) => write!(f, "{detail}"),
             ResolveError::Hooks(detail) => write!(f, "invalid [hooks]: {detail}"),
             ResolveError::Sandbox(detail) => write!(f, "invalid [sandbox]: {detail}"),
+            ResolveError::AskModel(detail) => write!(f, "invalid [ask_model]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -213,6 +218,7 @@ type Sourced = (PathBuf, Origin);
 struct Merged {
     provider: Option<Sourced>,
     providers: std::collections::BTreeMap<String, Sourced>,
+    ask_models: Option<Vec<String>>,
     policy: Option<Sourced>,
     ceiling: Option<Sourced>,
     mcp_config: Option<Sourced>,
@@ -250,6 +256,10 @@ impl Merged {
                     m.providers
                         .insert(alias.clone(), (layer.resolve_path(&sec.path), layer.origin));
                 }
+            }
+            // Operator-only: a project layer carrying `[ask_model]` was refused before this point.
+            if let Some(a) = &c.ask_model {
+                m.ask_models = Some(a.models.clone());
             }
             if let Some(p) = &c.policy {
                 if let Some(path) = &p.path {
@@ -527,6 +537,14 @@ pub fn resolve_from_layers(
         })?;
         providers.insert(alias.clone(), cfg);
     }
+    let ask_models = m.ask_models.clone().unwrap_or_default();
+    for alias in &ask_models {
+        if !providers.contains_key(alias) {
+            return Err(ResolveError::AskModel(format!(
+                "'{alias}' is not a configured [providers.{alias}] profile"
+            )));
+        }
+    }
 
     // f016: an untrusted project configuration (.bee/config.toml) must never become execution
     // authority without a trusted operator ceiling. Refuse before reading the project's policy.
@@ -573,6 +591,7 @@ pub fn resolve_from_layers(
         provider,
         provider_path,
         providers,
+        ask_models,
         policy,
         policy_path: m.policy.map(|(p, _)| p),
         ceiling,

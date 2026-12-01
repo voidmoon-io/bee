@@ -242,6 +242,7 @@ async fn a_start_up_grant_carries_the_whole_request() {
         lease_turns: None,
         operator: operator.clone(),
         prebuilt_sandbox: None,
+        models: Default::default(),
     };
     let mut session = bee::session::build(spec, &|_| {}).await.expect("builds");
     let log = session.operator.take_log();

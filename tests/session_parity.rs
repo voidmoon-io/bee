@@ -47,6 +47,7 @@ fn spec(entry: EntryPoint) -> SessionSpec {
         lease_turns: Some(3),
         operator: Operator::autonomous(Arc::new(NullOutput)),
         prebuilt_sandbox: None,
+        models: Default::default(),
     }
 }
 
@@ -398,4 +399,40 @@ async fn a_servers_events_after_the_last_call_are_still_recorded() {
     let record = session.sandbox.finish_mcp_audit().await;
     session.shutdown().await.unwrap();
     assert_eq!(record["fs"], [late]);
+}
+
+/// `ask_model` is on the surface exactly when the operator listed a model to ask, and the profiles
+/// reach subagent delegation either way (impact-pivot issue 01).
+#[cfg(feature = "findings")]
+#[tokio::test]
+async fn ask_model_is_offered_only_when_the_operator_lists_a_model() {
+    use bee::provider::mock_model::MockModel;
+    use bee::session::Models;
+
+    let deepseek: Arc<dyn bee::Model> = Arc::new(MockModel::scripted(vec![]));
+    let profiles = std::collections::BTreeMap::from([("deepseek".to_string(), deepseek)]);
+
+    let mut with_ask = spec(EntryPoint::Headless);
+    with_ask.tools.push("task".into());
+    with_ask.models = Models {
+        profiles: profiles.clone(),
+        ask: vec!["deepseek".into()],
+    };
+    let mut session = build(with_ask, &|_| {}).await.expect("builds");
+    assert!(session.registry.contains("ask_model"));
+    assert!(
+        session.registry.contains("receipt_get"),
+        "ask_model cites receipts, so receipts are readable"
+    );
+    assert!(session.models.profiles.contains_key("deepseek"));
+    session.shutdown().await.unwrap();
+
+    let mut profiles_only = spec(EntryPoint::Headless);
+    profiles_only.models = Models {
+        profiles,
+        ask: Vec::new(),
+    };
+    let mut session = build(profiles_only, &|_| {}).await.expect("builds");
+    assert!(!session.registry.contains("ask_model"));
+    session.shutdown().await.unwrap();
 }

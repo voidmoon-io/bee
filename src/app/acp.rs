@@ -232,6 +232,7 @@ impl SessionFactory for Factory {
             lease_turns: None,
             operator: req.operator,
             prebuilt_sandbox: None,
+            models: model.models.clone(),
         };
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let report = |line: &str| {

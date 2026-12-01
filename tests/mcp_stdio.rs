@@ -323,6 +323,7 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         lease_turns: None,
         operator: Operator::autonomous(std::sync::Arc::new(NullOutput)),
         prebuilt_sandbox: None,
+        models: Default::default(),
     };
     let mut session = build(spec, &|_| {}).await.expect("builds");
     let bridge = session.mcp.clone().expect("an MCP bridge");

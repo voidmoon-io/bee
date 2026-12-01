@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::provider::{ToolCall, ToolSchema};
 use crate::sandbox::Sandbox;
 
+#[cfg(feature = "findings")]
+pub mod ask_model;
 pub mod ask_user;
 pub mod bash;
 #[cfg(feature = "consult")]
@@ -105,6 +107,23 @@ pub const SKILL_TOOLS: &[&str] = &["skill"];
 /// it registers only when at least one agent definition was discovered.
 pub const TASK_TOOLS: &[&str] = &["task"];
 
+/// Asking the operator's other models a specific question over cited evidence. **Not** in
+/// `DEFAULT_TOOLS`: a session offers it exactly when `[ask_model] models` names a profile.
+pub const ASK_TOOLS: &[&str] = &["ask_model"];
+
+/// The tools whose presence makes every call in the session leave a citable receipt: each either
+/// cites receipts or produces evidence that is cited.
+#[cfg(feature = "findings")]
+const EVIDENCE_TOOLS: &[&str] = &[
+    "receipt_get",
+    "source_pin",
+    "source_read",
+    "hunt_checkpoint",
+    "hunt_resume",
+    "repro_run",
+    "ask_model",
+];
+
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
 /// the REPL config opts in by listing them, exactly as it does for `render`.
 ///
@@ -164,6 +183,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || RENDER_TOOLS.contains(&name)
         || SKILL_TOOLS.contains(&name)
         || TASK_TOOLS.contains(&name)
+        || ASK_TOOLS.contains(&name)
         || SEC_TOOLS.contains(&name)
         || SCANNER_TOOLS.contains(&name)
         || HTTP_TOOLS.contains(&name)
@@ -181,7 +201,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "ast_grep" | "symbols" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
-        "record_finding" | "list_findings" | "receipt_get" => Some("findings"),
+        "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
         "repro_run" => Some("repro"),
@@ -454,6 +474,9 @@ pub struct ToolDeps {
     /// ledger under the working directory.
     #[cfg(feature = "findings")]
     pub ledger: Option<crate::findings::Ledger>,
+    /// The models `ask_model` may ask, by alias (`[ask_model] models`). Empty: no `ask_model`.
+    #[cfg(feature = "findings")]
+    pub ask_models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
     /// The run id findings are recorded under. `None` is each tool's own default.
     #[cfg(feature = "findings")]
     pub run_id: Option<String>,
@@ -685,12 +708,7 @@ impl ToolRegistry {
         self.tools.insert(key, tool);
         self.built.insert(key);
         #[cfg(feature = "findings")]
-        if self.deps.evidence.is_some()
-            && matches!(
-                key,
-                "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" | "repro_run"
-            )
-        {
+        if self.deps.evidence.is_some() && key != "receipt_get" && EVIDENCE_TOOLS.contains(&key) {
             self.register("receipt_get")?;
         }
         Ok(())
@@ -770,18 +788,12 @@ impl ToolRegistry {
     ) -> ToolResult {
         let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
-        if let Some(store) = self.deps.evidence.as_ref().filter(|_| {
-            [
-                "receipt_get",
-                "source_pin",
-                "source_read",
-                "hunt_checkpoint",
-                "hunt_resume",
-                "repro_run",
-            ]
-            .iter()
-            .any(|name| self.contains(name))
-        }) {
+        if let Some(store) = self
+            .deps
+            .evidence
+            .as_ref()
+            .filter(|_| EVIDENCE_TOOLS.iter().any(|name| self.contains(name)))
+        {
             let store = store.clone();
             let call = call.clone();
             let observed = result.clone();
@@ -912,6 +924,13 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             Some(agents) => Box::new(task::TaskTool::new(agents.clone())),
             None => return Ok(None),
         },
+        #[cfg(feature = "findings")]
+        "ask_model" if deps.ask_models.is_empty() => return Ok(None),
+        #[cfg(feature = "findings")]
+        "ask_model" => Box::new(ask_model::AskModel::new(
+            deps.ask_models.clone(),
+            deps.evidence.clone(),
+        )),
 
         // ── 016-native-tools ───────────────────────────────────────────────────────────────────
         // Each arm builds the real tool when its family is compiled in, and the arm below the match

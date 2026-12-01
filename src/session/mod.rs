@@ -27,7 +27,7 @@ pub mod parts;
 pub mod spec;
 
 pub use parts::http_advisory;
-pub use spec::{refuse_unsupported, BuildError, Enforcement, EntryPoint, SessionSpec};
+pub use spec::{refuse_unsupported, BuildError, Enforcement, EntryPoint, Models, SessionSpec};
 
 use spec::SystemParts;
 
@@ -66,6 +66,8 @@ pub struct Session {
     /// The session's one operator (FR-001). Its log is the session's consent record.
     pub operator: crate::operator::Operator,
     pub skills: Arc<SkillRegistry>,
+    /// The operator's secondary models, offered to subagents that name one.
+    pub models: Models,
     /// The base prompt plus the notes for the tools the session holds — the same for every entry point.
     pub system_prompt: String,
     /// Why `[policy.http]` is enforced by the proxy alone, when it is.
@@ -110,9 +112,10 @@ impl Session {
         &self,
         progress: Option<crate::delegate::SharedProgress>,
     ) -> Option<crate::delegate::Delegation> {
-        self.registry
-            .contains("task")
-            .then(|| crate::delegate::Delegation::new(self.skills.clone(), progress))
+        self.registry.contains("task").then(|| {
+            crate::delegate::Delegation::new(self.skills.clone(), progress)
+                .with_models(self.models.profiles.clone())
+        })
     }
 
     /// What every entry point's session must agree on (SC-001): the tools and their dependencies, the
@@ -311,6 +314,8 @@ async fn build_from(
         // 018: `task` is offered only when there is an agent to delegate to.
         agents: skills.agents().next().is_some().then(|| skills.clone()),
         operator: Some(spec.operator.clone()),
+        #[cfg(feature = "findings")]
+        ask_models: spec.models.askable(),
         ..ToolDeps::default()
     }
     .with_security(&spec.security, Some(&grants.policy), &run_id);
@@ -320,6 +325,11 @@ async fn build_from(
         let _ = registry.register(tool);
     }
     let _ = registry.register("skill");
+    // Offered when the operator listed a model to ask (a build without `findings` registers its
+    // refusing stub, so the operator learns why it is missing).
+    if !spec.models.ask.is_empty() {
+        let _ = registry.register("ask_model");
+    }
 
     // 6. The escalation floor is the grant-widened policy, before it moves into the scope.
     let escalation = escalation(&spec, &grants.policy, &skills);
@@ -430,6 +440,7 @@ async fn build_from(
         escalation: Some(escalation),
         operator: spec.operator.clone(),
         skills,
+        models: spec.models.clone(),
         system_prompt,
         http_advisory,
         tool_refresh,

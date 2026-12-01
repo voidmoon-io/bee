@@ -115,6 +115,7 @@ impl SessionFactory for TestFactory {
             lease_turns: None,
             operator: req.operator,
             prebuilt_sandbox: prebuilt,
+            models: Default::default(),
         };
         let mut session = bee::session::build(spec, &|_| {})
             .await
@@ -620,6 +621,7 @@ async fn load_session_replays_history_before_response_and_continues_conversation
                 lease_turns: None,
                 operator: req.operator,
                 prebuilt_sandbox: None,
+                models: Default::default(),
             };
             let mut session = bee::session::build(spec, &|_| {})
                 .await

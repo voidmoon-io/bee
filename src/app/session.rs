@@ -28,6 +28,8 @@ pub const EX_IOERR: u8 = 74;
 /// key, which tool children must not inherit.
 pub struct Session {
     pub model: Box<dyn Model>,
+    /// The operator's `[providers.<alias>]` models, and which of them `ask_model` may ask.
+    pub models: bee::session::Models,
     /// The provider's `api_key_env`, or `None` for a keyless provider (`mock`, a local endpoint).
     /// Carried separately because stripping it from tool children is a security property, not a
     /// detail of the model.
@@ -83,8 +85,35 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
 
     let model = model_from_config(&cfg.provider, &api_key)
         .map_err(|e| SessionError::new(format!("model error: {e}"), EX_SOFTWARE))?;
+    let models = secondary_models(cfg)?;
 
-    Ok(Session { model, key_env })
+    Ok(Session {
+        model,
+        models,
+        key_env,
+    })
+}
+
+/// Build every `[providers.<alias>]` profile, each with the key from its own named variable. They
+/// are offered to subagents that name one (`model: <alias>`) and, for the aliases `[ask_model]`
+/// lists, to `ask_model`. A profile that cannot be built refuses the session: the operator named it.
+pub fn secondary_models(cfg: &EffectiveConfig) -> Result<bee::session::Models, SessionError> {
+    let mut profiles = std::collections::BTreeMap::new();
+    for (alias, provider) in &cfg.providers {
+        let key = if provider.api_key_env.is_empty() {
+            String::new()
+        } else {
+            std::env::var(&provider.api_key_env).unwrap_or_default()
+        };
+        let model = model_from_config(provider, &key).map_err(|e| {
+            SessionError::new(format!("[providers.{alias}] model error: {e}"), EX_SOFTWARE)
+        })?;
+        profiles.insert(alias.clone(), std::sync::Arc::from(model));
+    }
+    Ok(bee::session::Models {
+        profiles,
+        ask: cfg.ask_models.clone(),
+    })
 }
 
 /// Print a session error the way every command should and turn it into an exit code.

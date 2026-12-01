@@ -23,6 +23,9 @@ use crate::operator::{
 use crate::safe_text::{safe_block, safe_line};
 use crate::viz::theme::Role as ThemeRole;
 
+/// What the operator sees when a question answer arrived too late.
+const QUESTION_TOO_LATE: &str = "question already timed out — answer dropped";
+
 /// State of an active `ask_user` modal in the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionModal {
@@ -394,7 +397,7 @@ impl QuestionQueue {
         if let Some(outcome) = app.take_question_answer() {
             let sent = self.asking.take().map(|reply| reply.send(outcome).is_ok());
             if sent != Some(true) {
-                app.system_line(crate::repl::consent_input::QUESTION_TOO_LATE);
+                app.system_line(QUESTION_TOO_LATE);
             }
         }
         if self.asking.as_ref().is_some_and(|r| r.is_closed()) {

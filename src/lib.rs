@@ -120,7 +120,7 @@ pub use provider::{
     model_from_config, Conversation, Message, Model, ModelError, ToolCall, ToolSchema, Turn,
 };
 pub use render_spec::RenderSpec;
-pub use repl::{run_repl, ReplConfig, ReplOutput, ReplSession};
+pub use repl::{ReplConfig, ReplOutput, ReplSession};
 
 /// Mark the current process **non-dumpable** (FR-018, research H7): `/proc/<pid>/environ`, `mem`,
 /// and `maps` become root-only, so a **same-uid** sandboxed tool child cannot read the still-in-

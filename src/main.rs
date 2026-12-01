@@ -62,7 +62,8 @@ enum Cmd {
     // an unboxed variant would make every `Cmd` the size of the biggest one.
     #[command(after_long_help = app::run::EXIT_CODES)]
     Run(Box<app::run::RunArgs>),
-    /// Chat interactively with a sandboxed coding agent, inline or full-screen.
+    /// Chat interactively with a sandboxed coding agent in the full-screen TUI. Needs a terminal;
+    /// use `bee run` for headless sessions and `bee acp` for editor clients.
     Repl(Box<app::repl::ReplArgs>),
     /// Serve the Agent Client Protocol on stdin/stdout, so an ACP client (t3code, Zed) can run bee
     /// sessions — each in its own kernel scope.

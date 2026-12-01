@@ -57,7 +57,7 @@ The session's HTTP(S) interception proxy as a whole — the confined `bee proxy-
 _Avoid_: MITM, Burp, proxy server
 
 **Operator**:
-The one seam where autonomous and interactive Bee differ: it decides consent requests and receives session output. The **Interactive** operator asks a person through the REPL/TUI input path; the **Autonomous** operator never waits for one, granting within the ceiling and refusing beyond it, and records every decision.
+The one seam where autonomous and interactive Bee differ: it decides consent requests and receives session output. The **Interactive** operator asks a person through the TUI (`bee repl`); the **Autonomous** operator never waits for one, granting within the ceiling and refusing beyond it, and records every decision.
 _Avoid_: Mode, frontend, approver
 
 **Session builder**:

@@ -23,7 +23,7 @@ const BEE_BIN: &str = env!("CARGO_BIN_EXE_bee");
 
 fn make_spec(workdir: &Path, project_guidance: bool) -> SessionSpec {
     SessionSpec {
-        entry: EntryPoint::Repl,
+        entry: EntryPoint::Tui,
         label: "guidance-test".into(),
         policy: None,
         ceiling: None,

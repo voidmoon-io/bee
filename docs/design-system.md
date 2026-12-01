@@ -134,8 +134,8 @@ grid system live in [the grid TUI plan](./grid-tui-plan.md).
 
 ### Full-screen surface (008-grid-tui)
 
-`bee repl` opens a full-screen front-end by default (`--no-tui` for inline). It runs over the same
-conversation core the inline REPL uses, so both stay in lock-step.
+`bee repl` opens the full-screen front-end, its only one (the inline REPL was removed in MOON-336). It
+runs over the shared exchange loop that the durable driver and `bee acp` use too.
 
 | Element | Form | Used for |
 |---|---|---|

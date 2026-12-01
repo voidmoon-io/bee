@@ -8,6 +8,10 @@ grid panels the model can take over**. Extends the [design system](./design-syst
 > model-owned grid + input line. **Sequenced** so the grid *spec* ships inline first (zero I/O
 > rewrite) and the full-screen driver lands as an **opt-in mode**, leaving today's inline REPL intact
 > as the default and the non-tty fallback.
+>
+> **Since MOON-336** the full-screen TUI is the only interactive front-end: the inline REPL and its
+> fallback were removed, and a terminal that cannot host the TUI is refused with a pointer to
+> `bee run` / `bee acp`. The plan below is kept as the historical record.
 
 ---
 

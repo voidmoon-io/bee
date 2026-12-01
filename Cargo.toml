@@ -130,7 +130,7 @@ acp = ["dep:agent-client-protocol", "dep:tokio-util", "tokio/io-std", "tokio/io-
 # Full-screen TUI front-end (008-grid-tui, M3–M4), and `bee repl`'s default. On by default; build with
 # `--no-default-features` for a headless binary free of a terminal backend (Constitution V / SC-005).
 # It turns on ratatui's crossterm backend and pulls the optional terminal deps below. Without it,
-# `viz::buffer_render` keeps using the headless Buffer and `bee repl` runs the inline REPL only. 009 adds tachyonfx here too, so the effects pipeline is
+# `viz::buffer_render` keeps using the headless Buffer and `bee repl` is unavailable (use `bee run`). 009 adds tachyonfx here too, so the effects pipeline is
 # compiled only in full-screen builds.
 tui = [
     "dep:crossterm",
@@ -243,8 +243,6 @@ ripgrep-api = "0.2"
 ignore = "0.4"
 globset = "0.4"
 bstr = "1"
-# Keep the inline editor on the current release; ratatui 0.30 accepts its unicode-width version.
-rustyline = "19"
 
 # Visual rendering (003-visual-render, application package only — MUST NOT propagate to bee-core/bee-common,
 # NFR-002/SC-019). One bounded Python interpreter (Monty) runs visual scripts and durable codemode

@@ -3,15 +3,18 @@
 //! Built on the same session construction as `bee run`, so the enforcement path for a headless and
 //! an interactive session is one piece of code rather than two that happen to agree. What stays
 //! here is what genuinely belongs to an interactive session: its Operator — consent asked of the
-//! person at the terminal, through the front-end's own reader — the startup banner, the front-end
-//! choice, and the transcript on exit.
+//! person at the terminal, through the TUI's consent modal — the startup banner, the terminal check,
+//! and the transcript on exit. The full-screen TUI is the only interactive front-end; `bee run` is
+//! the headless one and `bee acp` serves editor clients. A build without the `tui` feature has no
+//! interactive front-end, so there `bee repl` checks its flags and configuration and then says which
+//! commands to use instead.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Args;
 
-use bee::repl::{run_repl, ReplConfig, ReplTerminal};
+use bee::repl::{ReplConfig, ALTERNATIVES};
 
 use crate::app::config::{self, Flags};
 use crate::app::session::{self, EX_IOERR, EX_SOFTWARE, EX_USAGE};
@@ -83,12 +86,11 @@ pub struct ReplArgs {
     /// `--features mcp`.
     #[arg(long)]
     pub mcp_config: Option<PathBuf>,
-    /// Ask for the full-screen TUI, and say why if the terminal cannot host it. The TUI is already
-    /// the default on a capable terminal; this only makes a fallback explain itself.
-    #[arg(long, conflicts_with = "no_tui")]
+    /// Accepted for compatibility and ignored: the full-screen TUI is the only front-end.
+    #[arg(long, hide = true)]
     pub tui: bool,
-    /// Run the inline REPL instead of the full-screen TUI.
-    #[arg(long)]
+    /// Removed with the inline REPL; refused with a pointer to `bee run` and `bee acp`.
+    #[arg(long, hide = true)]
     pub no_tui: bool,
     /// How much screen the agent may claim: `none`, `panels` (default), `panels-wide`, or
     /// `takeover`. A ceiling, not a mode — a request above it is downgraded, never refused.
@@ -179,6 +181,10 @@ pub fn main(args: ReplArgs) -> ExitCode {
 }
 
 async fn repl(args: ReplArgs) -> ExitCode {
+    if args.no_tui {
+        eprintln!("{CMD}: --no-tui: the inline REPL was removed; {ALTERNATIVES}");
+        return ExitCode::from(EX_USAGE);
+    }
     let durable_args = match args.durable_args() {
         Ok(d) => d,
         Err(error) => {
@@ -321,6 +327,13 @@ async fn repl(args: ReplArgs) -> ExitCode {
         eprintln!("{CMD}: durable sessions do not yet support persistent MCP transports");
         return ExitCode::from(EX_USAGE);
     }
+    // Everything the flags and configuration can get wrong is reported above; from here on the
+    // session needs the terminal it will run in, so a pipe or a dumb terminal ends here, before a
+    // durable session is opened or a scope is built.
+    if let Err(why) = check_terminal() {
+        eprintln!("{CMD}: {why}");
+        return ExitCode::from(EX_USAGE);
+    }
 
     #[cfg(feature = "durable-sessions")]
     let durable = match durable_args
@@ -368,64 +381,20 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
 
     // The operator is sitting in front of this session, so a capability asked for is a question, not
-    // a pre-authorization (024 FR-001). The inline REPL opens its terminal first: the questions asked
-    // while the session is built and those asked while it runs share its one line reader.
-    let mut use_tui = choose_frontend(&args);
-    if use_tui
-        && matches!(
-            ordinary_history_mode,
-            Some(HistoryLoadMode::Resume(_) | HistoryLoadMode::Fork(_))
-        )
-    {
-        eprintln!("{CMD}: --resume/--fork uses the inline REPL; switching off full-screen TUI");
-        use_tui = false;
-    }
-    let (consent, consent_rx) = bee::operator::ChannelConsent::new();
+    // a pre-authorization (024 FR-001). The TUI asks in a modal; the operator reports into each
+    // turn's chat once it runs.
+    #[cfg_attr(not(feature = "tui"), allow(unused_mut))]
+    let (consent, mut consent_rx) = bee::operator::ChannelConsent::new();
     let (questions, question_rx) = bee::operator::QuestionChannel::new();
-    #[cfg_attr(not(feature = "tui"), allow(unused_mut, unused_variables))]
-    let (operator, mut terminal, mut tui_consent, mut tui_questions) = if use_tui {
-        // The TUI asks in a modal; the operator reports into each turn's chat once it runs.
-        (
-            bee::operator::Operator::interactive(
-                consent,
-                std::sync::Arc::new(bee::operator::NullOutput),
-            )
-            .with_questions(questions),
-            None,
-            Some(consent_rx),
-            Some(question_rx),
-        )
-    } else {
-        // Off a terminal there is nobody to ask: the channel's far end is dropped, so every request
-        // is refused, and `run_repl` reports why the session cannot start.
-        #[cfg(feature = "durable-sessions")]
-        let terminal = if durable.is_some() {
-            ReplTerminal::open_durable()
-        } else {
-            ReplTerminal::open()
-        };
-        #[cfg(not(feature = "durable-sessions"))]
-        let terminal = ReplTerminal::open();
-        let terminal = terminal.map(|t| t.with_consent(consent_rx).with_questions(question_rx));
-        let output: std::sync::Arc<dyn bee::operator::SessionOutput> = match &terminal {
-            Ok(t) => t.output(),
-            Err(_) => std::sync::Arc::new(bee::operator::NullOutput),
-        };
-        (
-            bee::operator::Operator::interactive(consent, output).with_questions(questions),
-            Some(terminal),
-            None,
-            None,
-        )
-    };
+    let operator = bee::operator::Operator::interactive(
+        consent,
+        std::sync::Arc::new(bee::operator::NullOutput),
+    )
+    .with_questions(questions);
 
     // The session, built the one way every entry point builds it (024 FR-006).
     let spec = bee::session::SessionSpec {
-        entry: if use_tui {
-            bee::session::EntryPoint::Tui
-        } else {
-            bee::session::EntryPoint::Repl
-        },
+        entry: bee::session::EntryPoint::Tui,
         label: "repl".into(),
         policy: cfg.policy.clone(),
         ceiling: cfg.ceiling.clone(),
@@ -449,12 +418,11 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
     let report = |line: &str| eprintln!("{CMD}: {line}");
     let building = bee::session::build(spec, &report);
-    let built = match (terminal.as_mut(), tui_consent.as_mut()) {
-        (Some(Ok(t)), _) => t.serve_startup(building).await,
-        #[cfg(feature = "tui")]
-        (_, Some(rx)) => bee::tui::serve_startup(building, rx).await,
-        _ => building.await,
-    };
+    #[cfg(feature = "tui")]
+    let built = bee::tui::serve_startup(building, &mut consent_rx).await;
+    // Unreachable: a build without the TUI is refused at the terminal check.
+    #[cfg(not(feature = "tui"))]
+    let built = building.await;
     let mut built = match built {
         Ok(s) => s,
         Err(e) => {
@@ -496,7 +464,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
 
     let config = ReplConfig {
-        // The base prompt: `run_repl` adds the notes for the tools the session holds, as the builder
+        // The base prompt: the TUI adds the notes for the tools the session holds, as the builder
         // did for the snapshot.
         #[cfg(feature = "durable-sessions")]
         durable,
@@ -554,56 +522,27 @@ async fn repl(args: ReplArgs) -> ExitCode {
 
     print_banner(&session, &cfg, &policy_label, enforcement, &config);
 
+    #[cfg(feature = "tui")]
+    let session_out = match bee::tui::run(
+        session.model.as_ref(),
+        &mut built.registry,
+        &mut built.sandbox,
+        &config,
+        Some(consent_rx),
+        Some(question_rx),
+    )
+    .await
+    {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("{CMD}: tui error: {e}");
+            None
+        }
+    };
+    #[cfg(not(feature = "tui"))]
     let session_out: Option<bee::repl::ReplSession> = {
-        #[cfg(feature = "tui")]
-        {
-            if use_tui {
-                match bee::tui::run(
-                    session.model.as_ref(),
-                    &mut built.registry,
-                    &mut built.sandbox,
-                    &config,
-                    tui_consent.take(),
-                    tui_questions.take(),
-                )
-                .await
-                {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        eprintln!("{CMD}: tui error: {e}");
-                        None
-                    }
-                }
-            } else {
-                Some(
-                    run_repl(
-                        terminal
-                            .take()
-                            .expect("the inline REPL opened its terminal"),
-                        session.model.as_ref(),
-                        &mut built.registry,
-                        &mut built.sandbox,
-                        &config,
-                    )
-                    .await,
-                )
-            }
-        }
-        #[cfg(not(feature = "tui"))]
-        {
-            Some(
-                run_repl(
-                    terminal
-                        .take()
-                        .expect("the inline REPL opened its terminal"),
-                    session.model.as_ref(),
-                    &mut built.registry,
-                    &mut built.sandbox,
-                    &config,
-                )
-                .await,
-            )
-        }
+        drop((consent_rx, question_rx));
+        None
     };
 
     // The record of `[policy.http]` and the active sandbox backend, read before teardown.
@@ -685,58 +624,28 @@ fn print_banner(
     println!();
 }
 
-/// The full-screen TUI is the default. Piping, `TERM=dumb`, or a terminal below the hard floor fall
-/// back to the inline REPL — with a one-line note when `--tui` was asked for explicitly.
-fn choose_frontend(args: &ReplArgs) -> bool {
-    #[cfg(feature = "tui")]
-    {
-        use std::io::IsTerminal;
-        let (cols, is_tty) = bee::viz::terminal_dims();
-        let rows = terminal_rows().unwrap_or(24);
-        let choice = bee::tui::frontend::choose(
-            args.tui,
-            args.no_tui,
-            is_tty && std::io::stdout().is_terminal(),
-            std::env::var("TERM").ok().as_deref(),
-            (cols, rows),
-        );
-        if let Some(note) = &choice.note {
-            eprintln!("{CMD}: {note}");
-        }
-        choice.frontend == bee::tui::frontend::Frontend::FullScreen
-    }
-    #[cfg(not(feature = "tui"))]
-    {
-        if args.tui && !args.no_tui {
-            eprintln!("{CMD}: --tui requires building with --features tui; running inline");
-        }
-        false
-    }
+/// Whether this terminal can host the TUI: stdin and stdout both terminals, not `TERM=dumb`, and at
+/// least the hard floor in size. Plain SSH with a TTY qualifies.
+#[cfg(feature = "tui")]
+fn check_terminal() -> Result<(), String> {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin().is_terminal();
+    let stdout = std::io::stdout().is_terminal();
+    let size = if stdout {
+        crossterm::terminal::size().unwrap_or((80, 24))
+    } else {
+        (0, 0)
+    };
+    bee::tui::frontend::check(stdin, stdout, std::env::var("TERM").ok().as_deref(), size)
+        .map_err(|why| why.to_string())
 }
 
-/// The terminal's row count via `TIOCGWINSZ` — the companion to `viz::terminal_dims`, which only
-/// reports columns. The hard-floor check needs both. `None` off a tty.
-#[cfg(feature = "tui")]
-fn terminal_rows() -> Option<u16> {
-    use std::io::IsTerminal;
-    if !std::io::stdout().is_terminal() {
-        return None;
-    }
-    if let Some(rows) = std::env::var("LINES")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|r| *r > 0)
-    {
-        return Some(rows);
-    }
-    // SAFETY: `winsize` is POD; `ioctl(TIOCGWINSZ)` only writes into it and returns 0 on success.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_row > 0 {
-            return Some(ws.ws_row);
-        }
-    }
-    None
+/// A build without the `tui` feature has no interactive front-end.
+#[cfg(not(feature = "tui"))]
+fn check_terminal() -> Result<(), String> {
+    Err(format!(
+        "this build has no interactive front-end (the `tui` feature is off); {ALTERNATIVES}"
+    ))
 }
 
 enum HistoryLoadMode {

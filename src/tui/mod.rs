@@ -4,8 +4,8 @@
 //! loop, consuming [`crate::tui::events::SessionEvent`]s beside terminal input. The [`run`] event loop
 //! (T018) selects over crossterm's async [`EventStream`], the `SessionEvent` channel, and an
 //! on-demand tick, driving the shared [`crate::repl::run_exchange`] turn loop through a
-//! [`SessionSink`] — the same engine the inline REPL uses (T005/T006), so both front-ends stay in
-//! lock-step. `theme_bridge` (T007) is implemented; `--tui` launch wiring lands in T019.
+//! [`SessionSink`] — the same engine the durable driver and ACP use. It is `bee repl`'s only front-end:
+//! a terminal that cannot host it is refused ([`frontend::check`]), never given something else.
 
 pub mod app;
 pub mod chat;
@@ -51,15 +51,19 @@ use chat::{ChatMessage, Role};
 use message::Message;
 use term::{message_from_event, Tui};
 
+/// What the operator sees when a consent answer arrived too late.
+const CONSENT_TOO_LATE: &str = "consent already timed out — answer dropped";
+
 /// How often the "working…" indicator repaints during a turn. A turn always ticks at least this
 /// often even with no effects running, because the spinner has to move.
 const SPINNER_TICK: Duration = Duration::from_millis(120);
 
 /// Run the full-screen TUI front-end to completion (008-grid-tui, US1 T018).
 ///
-/// Owns the same conversation core as [`crate::repl::run_repl`] — a [`Conversation`], a steering
-/// queue, and a metrics recorder — minus the readline editor, since input arrives through
-/// crossterm instead. Each submitted line drives one [`run_exchange`] turn via a [`SessionSink`];
+/// Owns the session's conversation core — a [`Conversation`], a steering queue, and a metrics
+/// recorder — with input arriving through crossterm. A resumed or forked session starts from its
+/// saved conversation and saves each completed turn back ([`open_session`], [`record_exchange`]); an
+/// unfinished durable submission resumes before any new input is taken. Each submitted line drives one [`run_exchange`] turn via a [`SessionSink`];
 /// the loop pumps streaming tokens, tool results, and denials into the model as they arrive, so the
 /// screen stays live and Ctrl-C cancels the turn promptly (twice quits). Returns once the user
 /// quits (or the input stream closes), with the terminal already restored.
@@ -71,12 +75,6 @@ pub async fn run(
     mut consent: Option<ConsentReceiver>,
     mut questions: Option<QuestionReceiver>,
 ) -> io::Result<ReplSession> {
-    // Shared conversation core and ledger, identical to the inline REPL's setup.
-    let mut conversation = Conversation {
-        system: effective_system_prompt(&config.system_prompt, registry),
-        messages: Vec::new(),
-    };
-    let mut ledger = SessionLedger::new();
     let steering: SteeringQueue = Arc::new(Mutex::new(VecDeque::new()));
     // Lines submitted while a turn ran; each becomes its own turn, in order, once that one ends.
     let mut queued: VecDeque<String> = VecDeque::new();
@@ -113,25 +111,16 @@ pub async fn run(
     app.chrome_cues
         .extend([effects::Chrome::Header, effects::Chrome::Footer]);
 
-    // The host mascot has its own visible-only idle animation in the chat flow.
-    if config.mascot {
-        app.chat.push(ChatMessage::mascot());
-    }
-    app.chat.push(ChatMessage::text(
-        Role::System,
-        format!(
-            "interactive session — {} — type /help for commands, ? for keybindings, q to quit",
-            model.id()
-        ),
-    ));
+    let Opening {
+        mut conversation,
+        mut ledger,
+        resume_durable,
+    } = open_session(&mut app, model.id(), registry, config);
+    refresh_durable_size(&mut app, config).await;
 
     let mut events = EventStream::new();
-    #[cfg(feature = "durable-sessions")]
-    if config
-        .durable
-        .as_ref()
-        .is_some_and(|s| s.resume_request().is_some())
-    {
+    // An unfinished durable submission resumes before any new input is taken.
+    if resume_durable {
         let result = run_turn(
             &mut app,
             &mut terminal,
@@ -152,6 +141,7 @@ pub async fn run(
         )
         .await?;
         ledger.record_exchange(result);
+        refresh_durable_size(&mut app, config).await;
     }
 
     // The Elm loop: draw, then wait for the next thing that changes the model.
@@ -198,6 +188,7 @@ pub async fn run(
                 }
                 CommandAction::Send(prompt) => prompt,
             };
+            let before = conversation.messages.len();
             #[allow(clippy::too_many_arguments)]
             let result = run_turn(
                 &mut app,
@@ -218,7 +209,17 @@ pub async fn run(
                 &mut session_rx,
             )
             .await?;
+            record_exchange(
+                &mut app,
+                &conversation,
+                &mut ledger,
+                before,
+                registry,
+                config,
+                model.id(),
+            );
             ledger.record_exchange(result);
+            refresh_durable_size(&mut app, config).await;
             continue;
         }
 
@@ -269,6 +270,146 @@ pub async fn run(
     Ok(ledger
         .into_session(conversation, model.id(), config, sandbox)
         .await)
+}
+
+/// What a session starts with: its conversation, its ledger, and whether an unfinished durable
+/// submission must resume before any new input is taken.
+pub struct Opening {
+    pub conversation: Conversation,
+    pub ledger: SessionLedger,
+    pub resume_durable: bool,
+}
+
+/// Open the session in `app` before the first frame: the greeting, and for a resumed or forked
+/// session (`--resume`, `--fork`) its saved conversation, shown in the chat and seeded into the
+/// model's conversation, with the session's id and any drift notices.
+pub fn open_session(
+    app: &mut App,
+    model_id: &str,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+) -> Opening {
+    let conversation = Conversation {
+        system: effective_system_prompt(&config.system_prompt, registry),
+        messages: config
+            .history
+            .as_ref()
+            .map(|h| h.initial_messages.clone())
+            .unwrap_or_default(),
+    };
+    let mut ledger = SessionLedger::new();
+    ledger.seed(&conversation.messages);
+
+    // The host mascot has its own visible-only idle animation in the chat flow.
+    if config.mascot {
+        app.chat.push(ChatMessage::mascot());
+    }
+    app.chat.push(ChatMessage::text(
+        Role::System,
+        format!("interactive session — {model_id} — type /help for commands, ? for keybindings, q to quit"),
+    ));
+    replay_history(app, &conversation.messages);
+    if let Some(hist) = &config.history {
+        app.system_line(format!("session id: {}", hist.id()));
+        for notice in &hist.startup_notices {
+            app.system_line(notice.clone());
+        }
+    }
+    #[cfg(feature = "durable-sessions")]
+    let resume_durable = config
+        .durable
+        .as_ref()
+        .is_some_and(|s| s.resume_request().is_some());
+    #[cfg(not(feature = "durable-sessions"))]
+    let resume_durable = false;
+    Opening {
+        conversation,
+        ledger,
+        resume_durable,
+    }
+}
+
+/// Show a saved conversation in the chat: what the operator said and what the model answered. Tool
+/// calls are counted rather than replayed — their cards belonged to the session that ran them.
+fn replay_history(app: &mut App, messages: &[crate::provider::Message]) {
+    use crate::provider::Message as M;
+    use crate::safe_text::safe_block;
+    if messages.is_empty() {
+        return;
+    }
+    for message in messages {
+        match message {
+            M::User { text, .. } => app
+                .chat
+                .push(ChatMessage::text(Role::User, safe_block(text).into_owned())),
+            M::Assistant {
+                text, tool_calls, ..
+            } => {
+                if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let mut reply =
+                        ChatMessage::text(Role::Assistant, safe_block(text).into_owned());
+                    reply.mark_done();
+                    app.chat.push(reply);
+                }
+                if !tool_calls.is_empty() {
+                    let n = tool_calls.len();
+                    app.chat.push(ChatMessage::text(
+                        Role::Tool,
+                        format!(
+                            "({n} tool call{} in the saved session)",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    ));
+                }
+            }
+            M::ToolResult { .. } => {}
+        }
+    }
+    app.system_line(format!(
+        "— restored {} message{} —",
+        messages.len(),
+        if messages.len() == 1 { "" } else { "s" }
+    ));
+}
+
+/// After a turn: mark where it began for `/undo` and save the session record, as `--resume` reads
+/// it. A cancelled turn leaves the conversation as it found it, so there is nothing to record.
+#[allow(clippy::too_many_arguments)]
+pub fn record_exchange(
+    app: &mut App,
+    conversation: &Conversation,
+    ledger: &mut SessionLedger,
+    before: usize,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+    model_id: &str,
+) {
+    if conversation.messages.len() <= before {
+        return;
+    }
+    ledger.exchange_starts.push(before);
+    if let Some(hist) = &config.history {
+        let ctx = crate::repl::session_context(model_id, &conversation.system, registry);
+        if let Err(e) = hist.save_messages(&conversation.messages, &ctx) {
+            app.chat.push(ChatMessage::text(
+                Role::Alert,
+                format!("error: session record: {e}"),
+            ));
+        }
+    }
+}
+
+/// Read a durable session's conversation size into the header. Between turns only: the driver is
+/// busy during one.
+pub async fn refresh_durable_size(app: &mut App, config: &ReplConfig) {
+    #[cfg(feature = "durable-sessions")]
+    if let Some(session) = &config.durable {
+        if let Ok(size) = session.conversation_size().await {
+            app.durable_size = Some((size.bytes, size.limit));
+        }
+    }
+    #[cfg(not(feature = "durable-sessions"))]
+    let _ = (app, config);
 }
 
 /// Route a submitted TUI line through the shared slash-command router and fold all emitted
@@ -571,7 +712,7 @@ fn settle_consent(app: &mut App, asking: &mut Option<oneshot::Sender<Decision>>)
     if let Some(decision) = app.take_consent_answer() {
         let sent = asking.take().map(|reply| reply.send(decision).is_ok());
         if sent != Some(true) {
-            app.system_line(crate::repl::consent_input::TOO_LATE);
+            app.system_line(CONSENT_TOO_LATE);
         }
     }
     if asking.as_ref().is_some_and(|r| r.is_closed()) {
@@ -1211,5 +1352,324 @@ mod tests {
             &m.body,
             chat::Body::Text(t) if t.contains("granted /tmp/work = write")
         )));
+    }
+}
+
+/// Resume in the TUI (MOON-336): a saved conversation, an unfinished durable submission, and a
+/// durable session's size against its limit — driven through the same calls `run` makes, minus the
+/// terminal.
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::provider::mock_model::MockModel;
+    use crate::provider::{Message as M, Turn};
+    use crate::session::history::{
+        SessionContext, SessionHistoryHandle, SessionRecord, SessionStore,
+    };
+
+    /// Every prose line in the chat, joined — what the operator can read.
+    fn chat_text(app: &App) -> String {
+        app.chat
+            .iter()
+            .filter_map(|m| match &m.body {
+                chat::Body::Text(t) | chat::Body::Markdown(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One exchange through the shared loop, its events folded into `app` as `run_turn` folds them.
+    async fn exchange(
+        app: &mut App,
+        text: &str,
+        model: &dyn Model,
+        conversation: &mut Conversation,
+        registry: &mut ToolRegistry,
+        sandbox: &mut Sandbox,
+        config: &ReplConfig,
+    ) -> ExchangeResult {
+        let (sink, mut rx) = SessionSink::new();
+        let steering: SteeringQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let result = run_exchange(
+            text,
+            model,
+            conversation,
+            registry,
+            sandbox,
+            config,
+            &sink,
+            &steering,
+            None,
+        )
+        .await;
+        while let Ok(ev) = rx.try_recv() {
+            update(app, Message::session(ev));
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_shows_its_conversation_and_saves_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let ctx = SessionContext::new("mock/scripted", "sys", Vec::<String>::new());
+        let mut record = SessionRecord::new("repl-saved".into(), dir.path(), &ctx);
+        record.update(
+            vec![
+                M::User {
+                    text: "what is in src?".into(),
+                    attachments: Vec::new(),
+                },
+                M::Assistant {
+                    text: Some("a lib and a binary".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+            ],
+            &ctx,
+        );
+        store.save(&record).unwrap();
+        let history = SessionHistoryHandle::restored(
+            store.clone(),
+            store.load("repl-saved").unwrap(),
+            &ctx,
+            vec!["resumed session repl-saved (2 messages)".into()],
+        );
+        let config = ReplConfig {
+            system_prompt: "sys".into(),
+            mascot: false,
+            history: Some(history),
+            ..ReplConfig::default()
+        };
+        let mut registry = ToolRegistry::new();
+        let mut app = App::new(120, 40);
+
+        let mut opening = open_session(&mut app, "mock/scripted", &registry, &config);
+        assert!(!opening.resume_durable);
+        assert_eq!(opening.conversation.messages.len(), 2, "the model sees it");
+        let shown = chat_text(&app);
+        for needle in [
+            "what is in src?",
+            "a lib and a binary",
+            "session id: repl-saved",
+            "resumed session repl-saved (2 messages)",
+        ] {
+            assert!(shown.contains(needle), "{needle:?} missing:\n{shown}");
+        }
+        assert!(
+            app.chat.iter().all(|m| !m.is_open_assistant()),
+            "a restored reply is finished, so the next delta starts its own message"
+        );
+
+        // The next turn continues the conversation and is saved for the next --resume.
+        let model = MockModel::scripted(vec![Turn::text("and tests")]);
+        let mut sandbox = Sandbox::host(vec![]);
+        let before = opening.conversation.messages.len();
+        exchange(
+            &mut app,
+            "and tests?",
+            &model,
+            &mut opening.conversation,
+            &mut registry,
+            &mut sandbox,
+            &config,
+        )
+        .await;
+        record_exchange(
+            &mut app,
+            &opening.conversation,
+            &mut opening.ledger,
+            before,
+            &registry,
+            &config,
+            model.id(),
+        );
+        assert!(chat_text(&app).contains("and tests"));
+        assert_eq!(opening.ledger.exchange_starts, vec![before]);
+        assert_eq!(store.load("repl-saved").unwrap().messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_session_is_saved_so_it_can_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let ctx = SessionContext::new("mock/scripted", "sys", Vec::<String>::new());
+        let config = ReplConfig {
+            system_prompt: "sys".into(),
+            mascot: false,
+            history: Some(SessionHistoryHandle::fresh(
+                store.clone(),
+                "repl-new".into(),
+                dir.path(),
+                &ctx,
+            )),
+            ..ReplConfig::default()
+        };
+        let mut registry = ToolRegistry::new();
+        let mut app = App::new(120, 40);
+        let mut opening = open_session(&mut app, "mock/scripted", &registry, &config);
+        assert!(chat_text(&app).contains("session id: repl-new"));
+        let model = MockModel::scripted(vec![Turn::text("hi")]);
+        let mut sandbox = Sandbox::host(vec![]);
+        exchange(
+            &mut app,
+            "hello",
+            &model,
+            &mut opening.conversation,
+            &mut registry,
+            &mut sandbox,
+            &config,
+        )
+        .await;
+        record_exchange(
+            &mut app,
+            &opening.conversation,
+            &mut opening.ledger,
+            0,
+            &registry,
+            &config,
+            model.id(),
+        );
+        assert_eq!(store.load("repl-new").unwrap().messages.len(), 2);
+    }
+
+    #[cfg(feature = "durable-sessions")]
+    fn admit_unfinished(path: &std::path::Path, id: &crate::session::durable::SessionId) {
+        use crate::session::{driver, durable};
+        let mut store = durable::store::Store::open(path, id.clone()).unwrap();
+        store
+            .admit(
+                "request",
+                &serde_json::json!({"kind":"Submission", "text":"work", "started_ms":driver::now_ms(),
+                    "limits":{"turns":5,"tool_calls":5,"timeout_ms":30000,"tool_timeout_ms":10000,"model_attempts":2}}),
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "durable-sessions")]
+    #[tokio::test]
+    async fn an_unfinished_durable_submission_resumes_before_new_input() {
+        use crate::session::{driver, durable};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session");
+        let id = durable::SessionId("tui-resume".into());
+        admit_unfinished(&path, &id);
+        // No request named: the session finds its own unfinished submission, as on a plain reopen.
+        let session = driver::Session::open(path, id, "fixture".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(session.resume_request(), Some("request"));
+        let config = ReplConfig {
+            durable: Some(session.clone()),
+            system_prompt: "system".into(),
+            mascot: false,
+            ..ReplConfig::default()
+        };
+        let mut registry = ToolRegistry::new();
+        registry.enable_evidence(session.evidence());
+        let mut sandbox = Sandbox::host(vec![]);
+        let mut app = App::new(120, 40);
+
+        let mut opening = open_session(&mut app, "mock/scripted", &registry, &config);
+        assert!(
+            opening.resume_durable,
+            "the unfinished submission runs before the first prompt"
+        );
+        // `run` resumes with an empty line, exactly as here.
+        let model = MockModel::scripted(vec![Turn::text("picked up where it stopped")]);
+        let result = exchange(
+            &mut app,
+            "",
+            &model,
+            &mut opening.conversation,
+            &mut registry,
+            &mut sandbox,
+            &config,
+        )
+        .await;
+        assert_eq!(result.outcome, crate::repl::ExchangeOutcome::Responded);
+        assert!(
+            chat_text(&app).contains("picked up where it stopped"),
+            "{}",
+            chat_text(&app)
+        );
+        // The resumed conversation is the durable one: the submission's own text came with it.
+        assert!(opening
+            .conversation
+            .messages
+            .iter()
+            .any(|m| matches!(m, M::User { text, .. } if text == "work")));
+
+        refresh_durable_size(&mut app, &config).await;
+        let (bytes, limit) = app.durable_size.expect("a durable session shows its size");
+        assert!(bytes > 0);
+        assert_eq!(limit, 64 * 1024 * 1024);
+    }
+
+    #[cfg(feature = "durable-sessions")]
+    #[tokio::test]
+    async fn a_full_durable_session_says_why_it_refused_and_what_to_do() {
+        use crate::session::{driver, durable};
+        let root = tempfile::tempdir().unwrap();
+        let id = durable::SessionId("tui-full".into());
+        let session = driver::Session::open(root.path().join("s"), id, "fixture".into(), None)
+            .await
+            .unwrap();
+        session
+            .set_retention(driver::Retention {
+                conversation_bytes: 64,
+                ..driver::Retention::default()
+            })
+            .await
+            .unwrap();
+        let config = ReplConfig {
+            durable: Some(session.clone()),
+            system_prompt: "system".into(),
+            mascot: false,
+            ..ReplConfig::default()
+        };
+        let mut registry = ToolRegistry::new();
+        registry.enable_evidence(session.evidence());
+        let mut sandbox = Sandbox::host(vec![]);
+        let mut app = App::new(120, 40);
+        let mut opening = open_session(&mut app, "mock/scripted", &registry, &config);
+        refresh_durable_size(&mut app, &config).await;
+        assert_eq!(app.durable_size, Some((0, 64)));
+
+        let model = MockModel::scripted(vec![
+            Turn::text("a reply long enough to fill a tiny session"),
+            Turn::text("never sent"),
+        ]);
+        let first = exchange(
+            &mut app,
+            "first",
+            &model,
+            &mut opening.conversation,
+            &mut registry,
+            &mut sandbox,
+            &config,
+        )
+        .await;
+        assert_eq!(first.outcome, crate::repl::ExchangeOutcome::Responded);
+        refresh_durable_size(&mut app, &config).await;
+        let (bytes, limit) = app.durable_size.unwrap();
+        assert!(bytes >= limit, "{bytes} of {limit}");
+        assert!(view::durable_size_label(bytes, limit).contains("full"));
+
+        exchange(
+            &mut app,
+            "second",
+            &model,
+            &mut opening.conversation,
+            &mut registry,
+            &mut sandbox,
+            &config,
+        )
+        .await;
+        let shown = chat_text(&app);
+        assert!(shown.contains("conversation is full"), "{shown}");
+        assert!(shown.contains("start a new session"), "{shown}");
+        assert!(shown.contains("--session-dir"), "{shown}");
     }
 }

@@ -101,6 +101,31 @@ struct Control {
     input: Input,
 }
 
+/// A durable conversation's size against the limit past which it takes no new submissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationSize {
+    pub bytes: u64,
+    pub limit: u64,
+}
+
+impl ConversationSize {
+    /// Whether the session has stopped taking submissions.
+    pub fn is_full(&self) -> bool {
+        self.bytes >= self.limit
+    }
+}
+
+/// Why a full session refuses a submission, and what to do instead.
+fn conversation_full_reason(bytes: u64, limit: u64) -> String {
+    format!(
+        "this session's conversation is full ({} of {} MiB); it takes no new submissions. \
+         Durable sessions are not compacted yet, so start a new session (a new --session-dir \
+         and --session-id) to continue",
+        bytes / (1024 * 1024),
+        limit / (1024 * 1024)
+    )
+}
+
 /// Shared by the driver and UI. Sending a control queues it; only the driver's acknowledgement
 /// means it was durably admitted. The bounded queue rejects overload rather than dropping input.
 pub struct Session {
@@ -225,6 +250,20 @@ impl Session {
     }
     pub fn resume_request(&self) -> Option<&str> {
         self.resume.as_deref()
+    }
+    /// How much of the conversation limit the session has used. Durable sessions are not compacted
+    /// (docs/durable-sessions-plan.md), so a session that reaches the limit takes no new
+    /// submissions. Waits for a running submission to end; call it between submissions.
+    pub async fn conversation_size(&self) -> Result<ConversationSize, DriverError> {
+        let driver = self.driver.lock().await;
+        let bytes = match &driver.journal {
+            Some(journal) => journal.conversation.total_bytes()?,
+            None => 0,
+        };
+        Ok(ConversationSize {
+            bytes,
+            limit: driver.retention.conversation_bytes,
+        })
     }
     /// Read accounting from the last acknowledged checkpoint, including after a failed run.
     pub async fn budget(&self, request: &str) -> Result<Option<Budget>, DriverError> {
@@ -591,11 +630,9 @@ impl Driver {
             self.prune().await?;
             let bytes = self.journal().conversation.total_bytes()?;
             if bytes >= self.retention.conversation_bytes {
-                return Err(DriverError::Refused(format!(
-                    "this session's conversation is full ({} of {} MiB); it takes no new \
-                     submissions, so continue in a new session",
-                    bytes / (1024 * 1024),
-                    self.retention.conversation_bytes / (1024 * 1024)
+                return Err(DriverError::Refused(conversation_full_reason(
+                    bytes,
+                    self.retention.conversation_bytes,
                 )));
             }
             let started_ms = self.time();

@@ -160,6 +160,9 @@ pub struct App {
     pub question: Option<super::question::QuestionModal>,
     /// The operator's answer to [`App::question`], drained by the event loop.
     pub question_answer: Option<crate::operator::QuestionOutcome>,
+    /// A durable session's conversation size and the limit at which it stops taking submissions,
+    /// as `(bytes, limit)`. `None` outside a durable session, where nothing is shown.
+    pub durable_size: Option<(u64, u64)>,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -217,6 +220,7 @@ impl App {
             consent_answer: None,
             question: None,
             question_answer: None,
+            durable_size: None,
         }
     }
 
@@ -735,7 +739,7 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-/// The TUI's trust boundary for text, mirroring the inline REPL's (`repl::terminal`).
+/// The TUI's trust boundary for text.
 ///
 /// ratatui stores each grapheme as a cell symbol and flushes it to the terminal, so an ESC that
 /// reaches the chat model reaches the terminal's parser too — the alternate screen is no shield.

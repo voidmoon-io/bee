@@ -1,6 +1,6 @@
 # `ask_model`: ask a configured model a specific question
 
-Status: in-progress (feat/ask-model, ~/git/bee-ask-model)
+Status: done (#81)
 
 ## Problem
 

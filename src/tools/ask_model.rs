@@ -67,11 +67,22 @@ whether it works), \"expected_signal\" (string: what the test shows if it works)
 pub struct AskModel {
     models: Vec<(String, Arc<dyn Model>)>,
     evidence: Option<EvidenceStore>,
+    spend: Option<crate::spend::SpendCap>,
 }
 
 impl AskModel {
     pub fn new(models: Vec<(String, Arc<dyn Model>)>, evidence: Option<EvidenceStore>) -> Self {
-        AskModel { models, evidence }
+        AskModel {
+            models,
+            evidence,
+            spend: None,
+        }
+    }
+
+    /// This tool charging a delegation's spend cap, and refusing once it is reached.
+    pub fn with_spend(mut self, spend: Option<crate::spend::SpendCap>) -> Self {
+        self.spend = spend;
+        self
     }
 
     fn model(&self, alias: &str) -> Option<&Arc<dyn Model>> {
@@ -179,6 +190,9 @@ impl Tool for AskModel {
         };
 
         // Every cited receipt must resolve before anything leaves the process.
+        if let Some(why) = self.spend.as_ref().and_then(|c| c.exhausted()) {
+            return ToolResult::error(format!("ask_model: {why}; nothing was sent"));
+        }
         let excerpts = match self.excerpts(&args.evidence).await {
             Ok(e) => e,
             Err(why) => return ToolResult::error(format!("ask_model: {why}")),
@@ -217,6 +231,9 @@ impl Tool for AskModel {
                 ),
                 Ok(Ok(turn)) => (parse_answer(turn.text.as_deref().unwrap_or("")), turn.usage),
             };
+            if let (Some(cap), Some(u)) = (&self.spend, &usage) {
+                cap.record(&model_id, u);
+            }
             answers.push(answer_json(&alias, &model_id, &answer, usage.as_ref()));
             if let Answer::Ideas { ideas, .. } = answer {
                 per_model.push((alias, ideas));
@@ -702,5 +719,23 @@ mod tests {
         };
         assert!(ideas.is_empty());
         assert_eq!(dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn a_reached_spend_cap_refuses_before_sending() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let m: Arc<dyn Model> = Arc::new(MockModel::from_fn(move |_c: &Conversation| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Turn::text("[]")
+        }));
+        let t =
+            tool(vec![("deepseek", m)], None).with_spend(Some(crate::spend::SpendCap::new(0.0)));
+        let r = t
+            .call(json!({"models": ["deepseek"], "question": "q"}), &sandbox())
+            .await;
+        assert!(r.is_error);
+        assert!(r.content.contains("spend cap reached"), "{}", r.content);
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

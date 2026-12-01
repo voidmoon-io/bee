@@ -1,6 +1,6 @@
 # Checkpoint status `behavior-reproduced`
 
-Status: needs-triage
+Status: in-review (feat/impact-pivot)
 
 ## Problem
 
@@ -26,3 +26,16 @@ reliably prompts a pivot.
 `source_read` ranges. An HTTP-only pivot therefore can't save its branches. Make `snapshot`
 optional when the anchors are exchange ids, with roles mapped the same way (`entrypoint` =
 request, `effect` = response evidence).
+
+## Comments
+
+**2026-12-01, `feat/impact-pivot`:**
+- **`snapshot` is optional.** A checkpoint can now cite `observed` anchors: a `repro_run`
+  receipt, an `http_impact` receipt, or an exchange from `http_send`, `http_replay`, `http_get`
+  or `http_fuzz`.
+- **Schema:** checkpoints with no pin or with observed anchors are schema 2. Existing v1 records
+  still parse.
+- **`behavior-reproduced` needs an `effect` anchor** that shows the behavior but not the impact.
+  If the impact is already `supported`, the checkpoint is refused, because that's no longer a
+  pivot point.
+- **`source-supported` still requires its `effect` in source.**

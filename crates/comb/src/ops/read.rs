@@ -92,6 +92,52 @@ pub fn read_exchange(
     }))
 }
 
+/// The response of exchange `id` for a signal check: its head, its decoded body (capped), and
+/// whether that body is complete. Never returned to a model — only matched against.
+pub struct ResponseText {
+    pub head: Vec<u8>,
+    pub body: Vec<u8>,
+    /// False when the body was evicted, truncated in the store, or cut by the decode cap: a signal
+    /// absent from an incomplete body is not shown absent.
+    pub complete: bool,
+}
+
+/// Read the response of exchange `id` for matching (`http_impact`).
+pub fn response_text(icpt: &Interceptor, id: &str) -> Result<ResponseText, OpError> {
+    let e = icpt
+        .with_store(|s| s.get_exchange(id))
+        .map_err(|e| OpError::Failed(e.to_string()))?
+        .ok_or_else(|| OpError::Invalid(format!("no exchange `{id}`")))?;
+    let meta = match &e.resp_body {
+        Some(s) => icpt
+            .with_store(|st| st.blob_meta(s))
+            .map_err(|e| OpError::Failed(e.to_string()))?,
+        None => None,
+    };
+    let evicted = meta.as_ref().is_some_and(|m| m.evicted);
+    let stored_truncated = meta.as_ref().is_some_and(|m| m.truncated);
+    let encoding = meta
+        .as_ref()
+        .map(|m| m.encoding.clone())
+        .unwrap_or_else(|| "identity".into());
+    let (body, decoded_truncated) = match (&e.resp_body, evicted) {
+        (Some(sha), false) => {
+            let raw = icpt
+                .with_store(|st| st.read_blob(sha))
+                .map_err(|e| OpError::Failed(e.to_string()))?
+                .unwrap_or_default();
+            let d = slice::decode(&raw, &encoding, DECODE_CAP).map_err(OpError::Failed)?;
+            (d.bytes, d.decoded_truncated)
+        }
+        _ => (Vec::new(), false),
+    };
+    Ok(ResponseText {
+        head: e.resp_head.clone(),
+        body,
+        complete: !evicted && !stored_truncated && !decoded_truncated,
+    })
+}
+
 /// What may be tested, what is only reachable, and which layer enforces each rule (019 FR-010,
 /// FR-011; contracts/http-tools.md#http_scope).
 pub fn scope_view(icpt: &Interceptor) -> Value {

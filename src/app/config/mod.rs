@@ -326,6 +326,7 @@ impl Merged {
                     file::DelegationSection {
                         max_depth: d.max_depth.or(m.delegation.max_depth),
                         max_concurrent: d.max_concurrent.or(m.delegation.max_concurrent),
+                        max_spend_usd: d.max_spend_usd.or(m.delegation.max_spend_usd),
                     }
                 } else {
                     // An untrusted repository may ask for less delegation, never more.

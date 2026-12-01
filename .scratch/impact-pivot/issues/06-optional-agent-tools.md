@@ -1,6 +1,6 @@
 # Agent definitions: `optional-tools`, granted only if the session holds them
 
-Status: needs-triage
+Status: in-review (feat/impact-pivot)
 
 ## Problem
 
@@ -23,3 +23,11 @@ twice.
 - In a source-only session, a `pivot-entry` delegation gets the source tools and drops the HTTP
   tools, recorded in the delegation.
 - A required tool that isn't held is still refused.
+
+## Comments
+
+**2026-12-01, `feat/impact-pivot`:**
+- **Dropped tools** are reported on the delegation's progress line and in a note appended to
+  the child's instructions.
+- **Not recorded:** `DelegationRecord` doesn't store them. The child transcript's tool list
+  shows what it got.

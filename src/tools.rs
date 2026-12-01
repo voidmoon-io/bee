@@ -163,6 +163,7 @@ pub const HTTP_TOOLS: &[&str] = &[
     "http_fuzz",
     "http_intercept",
     "http_leads",
+    "http_impact",
 ];
 
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
@@ -477,6 +478,8 @@ pub struct ToolDeps {
     /// The models `ask_model` may ask, by alias (`[ask_model] models`). Empty: no `ask_model`.
     #[cfg(feature = "findings")]
     pub ask_models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
+    /// A delegation's spend cap (impact-pivot 07): `ask_model` checks and charges it. `None`: no cap.
+    pub spend: Option<crate::spend::SpendCap>,
     /// The run id findings are recorded under. `None` is each tool's own default.
     #[cfg(feature = "findings")]
     pub run_id: Option<String>,
@@ -927,10 +930,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         #[cfg(feature = "findings")]
         "ask_model" if deps.ask_models.is_empty() => return Ok(None),
         #[cfg(feature = "findings")]
-        "ask_model" => Box::new(ask_model::AskModel::new(
-            deps.ask_models.clone(),
-            deps.evidence.clone(),
-        )),
+        "ask_model" => Box::new(
+            ask_model::AskModel::new(deps.ask_models.clone(), deps.evidence.clone())
+                .with_spend(deps.spend.clone()),
+        ),
 
         // ── 016-native-tools ───────────────────────────────────────────────────────────────────
         // Each arm builds the real tool when its family is compiled in, and the arm below the match

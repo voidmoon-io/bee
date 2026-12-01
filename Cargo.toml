@@ -484,6 +484,11 @@ path = "tests/intercept_leads.rs"
 required-features = ["intercept", "test-support"]
 
 [[test]]
+name = "intercept_impact"
+path = "tests/intercept_impact.rs"
+required-features = ["intercept", "test-support"]
+
+[[test]]
 name = "intercept_escalation"
 path = "tests/intercept_escalation.rs"
 required-features = ["intercept", "test-support"]

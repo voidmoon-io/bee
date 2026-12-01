@@ -23,6 +23,7 @@ fn plan() -> Plan {
         control_input: "control\n".into(),
         stdout_contains: "SIGNAL".into(),
         repetitions: 3,
+        impact: None,
     }
 }
 
@@ -214,4 +215,51 @@ async fn native_tool_persists_the_plan_and_report_and_accepts_evidence_citations
                 .is_error
         );
     }
+}
+
+// --- impact signal (impact-pivot issue 02) --------------------------------------------------------
+
+fn with_impact() -> Plan {
+    Plan {
+        impact: Some(bee::reproduction::ImpactSignal {
+            stdout_contains: "CANARY".into(),
+        }),
+        ..plan()
+    }
+}
+
+#[tokio::test]
+async fn impact_is_supported_only_when_every_positive_shows_it_and_no_control_does() {
+    let both = "read -r value; if [ \"$value\" = positive ]; then printf 'SIGNAL CANARY'; fi";
+    let report = run(with_impact(), profile(both), &Sandbox::host(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(report.decision, Decision::Reproduced);
+    assert_eq!(report.impact_supported, "supported");
+
+    let behavior_only = "read -r value; if [ \"$value\" = positive ]; then printf SIGNAL; fi";
+    let report = run(
+        with_impact(),
+        profile(behavior_only),
+        &Sandbox::host(vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.decision, Decision::Reproduced);
+    assert_eq!(report.impact_supported, "not-supported");
+
+    let control_leaks =
+        "read -r value; printf CANARY; if [ \"$value\" = positive ]; then printf SIGNAL; fi";
+    let report = run(
+        with_impact(),
+        profile(control_leaks),
+        &Sandbox::host(vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.decision, Decision::Reproduced);
+    assert_eq!(
+        report.impact_supported, "not-supported",
+        "a control that shows the impact signal proves nothing"
+    );
 }

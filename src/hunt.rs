@@ -17,6 +17,10 @@ pub enum Status {
     SourceSupported,
     Rejected,
     Blocked,
+    /// The bug's behavior was reproduced, its impact was not: the hand-off point for pivoting to
+    /// another path to that impact. Requires an `effect` anchor on a reproduction whose impact is
+    /// unproven, or on a recorded HTTP exchange.
+    BehaviorReproduced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +44,10 @@ pub struct Anchor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckpointInput {
-    pub snapshot: String,
+    /// The `source_pin` receipt the source anchors are read at. `None` for an investigation with no
+    /// source — an HTTP target — whose anchors are exchanges and reproductions only.
+    #[serde(default)]
+    pub snapshot: Option<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
     pub title: String,
@@ -67,13 +74,38 @@ pub struct GroundedAnchor {
     pub range_sha256: String,
 }
 
+/// An anchor on something observed rather than read: a reproduction or an HTTP exchange.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedAnchor {
+    pub receipt_id: String,
+    pub role: Role,
+    /// The tool whose receipt this is: `repro_run` or one of the HTTP tools.
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_id: Option<String>,
+    /// A reproduction's decision (`reproduced`, `not-reproduced`, `unable-to-run`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// A reproduction's impact result (`supported`, `not-supported`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_supported: Option<String>,
+}
+
+/// The HTTP tools whose receipts name a recorded exchange.
+const EXCHANGE_TOOLS: &[&str] = &["http_send", "http_replay", "http_get", "http_fuzz"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {
+    /// 1: source-pinned with source anchors only. 2: may lack a pin and may carry `observed`.
     pub schema_version: u32,
-    pub pin: SourcePin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<SourcePin>,
     pub input: CheckpointInput,
     pub anchors: Vec<GroundedAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<ObservedAnchor>,
 }
 
 fn text(value: &str, field: &str, max: usize) -> Result<(), String> {
@@ -98,10 +130,91 @@ fn observed<T: DeserializeOwned>(store: &EvidenceStore, id: &str, tool: &str) ->
 
 fn checkpoint(store: &EvidenceStore, id: &str) -> Result<Checkpoint, String> {
     let value: Checkpoint = observed(store, id, "hunt_checkpoint")?;
-    if value.schema_version != 1 {
+    if !(1..=2).contains(&value.schema_version) {
         return Err("unsupported checkpoint version".into());
     }
     Ok(value)
+}
+
+/// Ground an anchor on a reproduction or HTTP receipt. The receipt must have succeeded; an HTTP
+/// receipt may be truncated (its body preview is bounded), a reproduction report may not.
+fn observed_anchor(
+    anchor: &Anchor,
+    tool: &str,
+    receipt: &crate::evidence::Receipt,
+) -> Result<ObservedAnchor, String> {
+    let id = &anchor.receipt_id;
+    if receipt.result.is_error {
+        return Err(format!("{id} must reference a successful {tool} receipt"));
+    }
+    let base = ObservedAnchor {
+        receipt_id: id.clone(),
+        role: anchor.role,
+        tool: tool.to_string(),
+        exchange_id: None,
+        decision: None,
+        impact_supported: None,
+    };
+    if tool == "repro_run" {
+        if receipt.result.truncated {
+            return Err(format!("{id} must reference a complete repro_run receipt"));
+        }
+        let report: serde_json::Value = serde_json::from_str(&receipt.result.content)
+            .map_err(|e| format!("invalid repro_run receipt: {e}"))?;
+        let field = |k: &str| report.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        return Ok(ObservedAnchor {
+            decision: field("decision"),
+            impact_supported: field("impact_supported"),
+            ..base
+        });
+    }
+    if tool == "http_impact" {
+        let v: serde_json::Value = serde_json::from_str(&receipt.result.content)
+            .map_err(|e| format!("invalid http_impact receipt: {e}"))?;
+        let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        return Ok(ObservedAnchor {
+            exchange_id: field("id"),
+            impact_supported: field("impact_supported"),
+            ..base
+        });
+    }
+    if EXCHANGE_TOOLS.contains(&tool) {
+        let exchange_id = match &receipt.result.provenance {
+            crate::provider::Provenance::Remote { source } => {
+                source.strip_prefix("http:").map(str::to_string)
+            }
+            _ => None,
+        }
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&receipt.result.content)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+        });
+        let Some(exchange_id) = exchange_id else {
+            return Err(format!("{id} names no recorded exchange"));
+        };
+        return Ok(ObservedAnchor {
+            exchange_id: Some(exchange_id),
+            ..base
+        });
+    }
+    Err(format!(
+        "{id} is a {tool} receipt; evidence must cite source_read, repro_run, http_impact, or HTTP exchange receipts"
+    ))
+}
+
+/// Whether an observed anchor shows the behavior without showing the impact.
+fn shows_behavior(a: &ObservedAnchor) -> bool {
+    match a.tool.as_str() {
+        "repro_run" => {
+            a.decision.as_deref() == Some("reproduced")
+                && a.impact_supported.as_deref() != Some("supported")
+        }
+        "http_impact" => {
+            a.exchange_id.is_some() && a.impact_supported.as_deref() != Some("supported")
+        }
+        _ => a.exchange_id.is_some(),
+    }
 }
 
 /// Validates and derives the checkpoint; the registry persists its successful result as a receipt.
@@ -123,43 +236,79 @@ pub fn prepare(store: &EvidenceStore, input: CheckpointInput) -> Result<Checkpoi
     for unknown in &input.unknowns {
         text(unknown, "unknown", 1024)?;
     }
-    let pin: SourcePin = observed(store, &input.snapshot, "source_pin")?;
+    let pin: Option<SourcePin> = match &input.snapshot {
+        Some(id) => Some(observed(store, id, "source_pin")?),
+        None => None,
+    };
     if let Some(parent) = &input.parent_id {
-        if checkpoint(store, parent)?.pin != pin {
-            return Err("checkpoint history cannot cross source pins; start a new root".into());
+        let parent_pin = checkpoint(store, parent)?.pin;
+        if let (Some(p), Some(own)) = (&parent_pin, &pin) {
+            if p != own {
+                return Err("checkpoint history cannot cross source pins; start a new root".into());
+            }
         }
     }
     let mut anchors = Vec::new();
+    let mut seen_observed = Vec::new();
     for anchor in &input.evidence {
-        let range: SourceRange = observed(store, &anchor.receipt_id, "source_read")?;
-        if range.pin != pin {
-            return Err("source evidence belongs to another pin".into());
+        let receipt = store
+            .get(&anchor.receipt_id)
+            .map_err(|e| format!("{}: {e}", anchor.receipt_id))?;
+        match receipt.tool.as_str() {
+            "source_read" => {
+                let Some(pin) = &pin else {
+                    return Err("source evidence needs a snapshot (a source_pin receipt)".into());
+                };
+                let range: SourceRange = observed(store, &anchor.receipt_id, "source_read")?;
+                if range.pin != *pin {
+                    return Err("source evidence belongs to another pin".into());
+                }
+                anchors.push(GroundedAnchor {
+                    receipt_id: anchor.receipt_id.clone(),
+                    role: anchor.role,
+                    path: range.path,
+                    start_line: range.start_line,
+                    end_line: range.end_line,
+                    file_sha256: range.file_sha256,
+                    range_sha256: range.range_sha256,
+                });
+            }
+            tool => seen_observed.push(observed_anchor(anchor, tool, &receipt)?),
         }
-        anchors.push(GroundedAnchor {
-            receipt_id: anchor.receipt_id.clone(),
-            role: anchor.role,
-            path: range.path,
-            start_line: range.start_line,
-            end_line: range.end_line,
-            file_sha256: range.file_sha256,
-            range_sha256: range.range_sha256,
-        });
     }
+    let has = |role: Role| {
+        anchors.iter().any(|a| a.role == role) || seen_observed.iter().any(|a| a.role == role)
+    };
     let required: &[Role] = match input.status {
         Status::SourceSupported => &[Role::Entrypoint, Role::Effect, Role::Countercheck],
         Status::Rejected => &[Role::Countercheck],
         _ => &[],
     };
     for role in required {
-        if !anchors.iter().any(|anchor| anchor.role == *role) {
+        if !has(*role) {
             return Err(format!("{:?} requires grounded {role:?} evidence; use exploring or blocked for incomplete work", input.status));
         }
     }
+    if input.status == Status::SourceSupported && !anchors.iter().any(|a| a.role == Role::Effect) {
+        return Err("SourceSupported requires its Effect in source; use behavior-reproduced for an observed effect".into());
+    }
+    if input.status == Status::BehaviorReproduced
+        && !seen_observed
+            .iter()
+            .any(|a| a.role == Role::Effect && shows_behavior(a))
+    {
+        return Err("BehaviorReproduced requires an Effect anchor on a reproduced repro_run whose impact is not supported, or on an HTTP exchange; a proven impact is not a pivot point".into());
+    }
     let result = Checkpoint {
-        schema_version: 1,
+        schema_version: if pin.is_some() && seen_observed.is_empty() {
+            1
+        } else {
+            2
+        },
         pin,
         input,
         anchors,
+        observed: seen_observed,
     };
     if serde_json::to_vec(&result)
         .map_err(|e| e.to_string())?
@@ -221,21 +370,39 @@ pub fn resume(store: &EvidenceStore, input: ResumeInput) -> Result<HistoryPage, 
             return Err("checkpoint history contains a cycle".into());
         }
         let record = checkpoint(store, &id)?;
-        if pin.as_ref().is_some_and(|pin| *pin != record.pin) {
-            return Err("checkpoint history crosses source pins".into());
+        if let (Some(seen), Some(own)) = (&pin, &record.pin) {
+            if seen != own {
+                return Err("checkpoint history crosses source pins".into());
+            }
         }
-        pin = Some(record.pin.clone());
+        if record.pin.is_some() {
+            pin = record.pin.clone();
+        }
         let mut problems = Vec::new();
-        for (reference, tool) in std::iter::once((&record.input.snapshot, "source_pin")).chain(
-            record
-                .anchors
-                .iter()
-                .map(|a| (&a.receipt_id, "source_read")),
-        ) {
+        for (reference, tool) in record
+            .input
+            .snapshot
+            .iter()
+            .map(|s| (s, "source_pin"))
+            .chain(
+                record
+                    .anchors
+                    .iter()
+                    .map(|a| (&a.receipt_id, "source_read")),
+            )
+        {
             if let Err(error) = observed::<serde_json::Value>(store, reference, tool) {
                 problems.push(EvidenceProblem {
                     receipt_id: reference.clone(),
                     reason: error.chars().take(256).collect(),
+                });
+            }
+        }
+        for anchor in &record.observed {
+            if let Err(error) = store.get(&anchor.receipt_id) {
+                problems.push(EvidenceProblem {
+                    receipt_id: anchor.receipt_id.clone(),
+                    reason: error.to_string().chars().take(256).collect(),
                 });
             }
         }

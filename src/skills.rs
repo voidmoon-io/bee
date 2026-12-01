@@ -94,6 +94,12 @@ struct Frontmatter {
     /// An agent's tool set (018). Required for an agent; meaningless for a skill.
     #[serde(default)]
     tools: Option<Vec<String>>,
+    /// Tools an agent uses when the delegating session holds them, and goes without otherwise.
+    #[serde(default)]
+    optional_tools: Option<Vec<String>>,
+    /// The most this agent may spend on model calls, in USD (impact-pivot 07).
+    #[serde(default)]
+    max_spend_usd: Option<f64>,
     /// An agent's own turn limit (018).
     #[serde(default)]
     turn_limit: Option<u32>,
@@ -227,6 +233,11 @@ pub struct Agent {
     pub description: String,
     /// Tools the child gets — each must be one the delegating session holds.
     pub tools: Vec<String>,
+    /// Tools the child gets only when the delegating session holds them; the rest are dropped, not
+    /// refused, so one definition serves a source session and an HTTP session alike.
+    pub optional_tools: Vec<String>,
+    /// Its spend cap in USD; it can only lower the operator's `[delegation] max_spend_usd`.
+    pub max_spend_usd: Option<f64>,
     pub turn_limit: u32,
     /// `None`: the child inherits the parent's policy unchanged.
     pub requires: Option<AgentRequires>,
@@ -796,6 +807,24 @@ fn load_as_agent(
     for t in &tools {
         reject_controls("tools entry", t)?;
     }
+    let optional_tools =
+        match (fm.optional_tools, harness) {
+            (Some(t), true) if !t.is_empty() => return Err(
+                "a harness agent (runtime.acp) takes no `optional-tools`: its tools are its own"
+                    .into(),
+            ),
+            (Some(t), false) => t,
+            _ => Vec::new(),
+        };
+    for t in &optional_tools {
+        reject_controls("optional-tools entry", t)?;
+    }
+    let max_spend_usd = match fm.max_spend_usd {
+        Some(c) if !c.is_finite() || c < 0.0 => {
+            return Err("`max-spend-usd` must be a non-negative number".into())
+        }
+        c => c,
+    };
     let turn_limit = match (fm.turn_limit, harness) {
         (Some(0), _) => return Err("`turn-limit` must be at least 1".into()),
         // Not observable over ACP: the harness counts its own turns (research R14).
@@ -877,6 +906,8 @@ fn load_as_agent(
         name: fm.name,
         description: fm.description,
         tools,
+        optional_tools,
+        max_spend_usd,
         turn_limit,
         requires,
         dir: dir.to_path_buf(),

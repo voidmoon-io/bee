@@ -103,7 +103,8 @@ jobs:
             --test operator --test stuck_detection --test finish_tool --test transcript_compat \
             --test context_compaction --test episode_progress_strings --test session_parity \
             --test intercept_tools --test intercept_replay --test intercept_fuzz \
-            --test intercept_rules --test intercept_leads --test intercept_escalation \
+            --test intercept_rules --test intercept_leads --test intercept_impact \
+            --test intercept_escalation \
             --test intercept_delegation \
             --test intercept_har --test intercept_tls --test intercept_ops
 

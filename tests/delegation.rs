@@ -385,6 +385,7 @@ async fn a_subagent_delegates_from_its_own_policy() {
     let d = delegation(&s).unwrap().with_limits(DelegationLimits {
         max_depth: Some(2),
         max_concurrent: None,
+        max_spend_usd: None,
     });
     let r = run(
         &s,
@@ -623,6 +624,7 @@ async fn max_concurrent_bounds_a_segment_and_every_call_still_runs() {
     let d = Delegation::new(s.agents.clone(), None).with_limits(DelegationLimits {
         max_depth: None,
         max_concurrent: Some(1),
+        max_spend_usd: None,
     });
     let r = run(
         &s,
@@ -657,15 +659,18 @@ fn delegation_limits_resolve_and_only_narrow() {
     let huge = DelegationLimits {
         max_depth: Some(99),
         max_concurrent: Some(999),
+        max_spend_usd: None,
     };
     assert_eq!(huge.resolve(), (4, 16), "hard caps");
     let operator = DelegationLimits {
         max_depth: Some(2),
         max_concurrent: Some(8),
+        max_spend_usd: None,
     };
     let wider = DelegationLimits {
         max_depth: Some(3),
         max_concurrent: Some(12),
+        max_spend_usd: None,
     };
     assert_eq!(
         operator.narrowed_by(wider),
@@ -675,6 +680,7 @@ fn delegation_limits_resolve_and_only_narrow() {
     let narrower = DelegationLimits {
         max_depth: Some(1),
         max_concurrent: None,
+        max_spend_usd: None,
     };
     assert_eq!(operator.narrowed_by(narrower).resolve(), (1, 8));
     // Over defaults the project still only lowers.

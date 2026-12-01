@@ -1,6 +1,6 @@
 # Spend cap per delegation (USD)
 
-Status: needs-triage
+Status: in-review (feat/impact-pivot)
 
 ## Problem
 
@@ -34,3 +34,19 @@ operator wants about **$10 per subagent**. Turns are a poor stand-in for that, b
   cap, and its partial report still comes back.
 - An unpriced model is reported as such and stopped at its token cap.
 - The parent's report lists the spend of each angle.
+
+## Comments
+
+**2026-12-01, `feat/impact-pivot`:**
+- **Config:** `[delegation] max_spend_usd` (a project layer can only lower it) and agent
+  `max-spend-usd`. The lower of the two applies.
+- **Enforcement:** the cap is a `SpendCap`, shared by the child's loop and its `ask_model`. When
+  it is reached, the loop stops before its next turn with
+  `EpisodeStatus::SpendCapReached`, which maps to `CutShort { Spend }`. The report always
+  includes a `spend:` line.
+- **Unpriced models** count tokens against a cap of 500k by default.
+- **One call can overshoot.** The check runs before each call, against what has already been
+  spent; there is no estimate of the next request's cost.
+- **Not done:**
+  - reading OpenRouter's reported cost;
+  - adding OpenRouter models to the pricing table. Until then they count as unpriced.

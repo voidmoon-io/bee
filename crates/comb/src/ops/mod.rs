@@ -13,7 +13,7 @@ pub mod send;
 pub mod sitemap;
 
 pub use fuzz_run::{fuzz, template_from, FuzzResult, FuzzSpec};
-pub use read::{read_exchange, scope_view, Part};
+pub use read::{read_exchange, response_text, scope_view, Part, ResponseText};
 pub use replay::{replay, side_of, stored_request, ReplayResult, ReplaySpec};
 pub use send::{build_request, send, Hop, Preview, SendResult, SendSpec, StructuredRequest};
 pub use sitemap::{sitemap, SitemapQuery};

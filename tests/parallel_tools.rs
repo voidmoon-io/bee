@@ -660,6 +660,7 @@ async fn repl_fans_out_consecutive_task_calls_concurrently_in_order() {
     let delegation = Delegation::new(agents, None).with_limits(DelegationLimits {
         max_depth: Some(1),
         max_concurrent: Some(4),
+        max_spend_usd: None,
     });
 
     let config = ReplConfig {

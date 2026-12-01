@@ -433,6 +433,9 @@ fn every_status() -> Vec<EpisodeStatus> {
             detail: "hook stop".into(),
         },
         EpisodeStatus::BudgetExhausted,
+        EpisodeStatus::SpendCapReached {
+            detail: "spend cap reached".into(),
+        },
     ];
     for s in &all {
         match s {
@@ -448,7 +451,8 @@ fn every_status() -> Vec<EpisodeStatus> {
             | EpisodeStatus::Stuck { .. }
             | EpisodeStatus::Finished { .. }
             | EpisodeStatus::EndedWithoutFinish
-            | EpisodeStatus::BudgetExhausted => {}
+            | EpisodeStatus::BudgetExhausted
+            | EpisodeStatus::SpendCapReached { .. } => {}
         }
     }
     all

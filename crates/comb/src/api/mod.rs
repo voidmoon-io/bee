@@ -22,6 +22,7 @@ mod debug;
 mod fuzz;
 mod get;
 mod history;
+mod impact;
 mod intercept;
 mod leads;
 mod replay;
@@ -40,6 +41,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "http_fuzz",
     "http_intercept",
     "http_leads",
+    "http_impact",
 ];
 
 /// A tool as a model sees it.
@@ -75,6 +77,7 @@ pub fn def(name: &str) -> Option<ToolDef> {
         "http_fuzz" => fuzz::def(),
         "http_intercept" => intercept::def(),
         "http_leads" => leads::def(),
+        "http_impact" => impact::def(),
         #[cfg(feature = "vm-test")]
         "http_debug" => debug::def(),
         _ => return None,
@@ -173,6 +176,7 @@ pub async fn call(
         "http_fuzz" => fuzz::call(icpt, ctx, &args, files).await,
         "http_intercept" => intercept::call(icpt, &args).await,
         "http_leads" => leads::call(icpt, &args),
+        "http_impact" => impact::call(icpt, &args),
         #[cfg(feature = "vm-test")]
         "http_debug" => debug::call(icpt, &args).await,
         other => Err(CallError::UnknownTool(other.to_string())),

@@ -1,6 +1,6 @@
 # Repro: prove impact separately from behavior
 
-Status: needs-triage
+Status: in-review (feat/impact-pivot)
 
 ## Problem
 
@@ -21,3 +21,14 @@ can only end in the model's say-so.
 - Positive run shows the impact signal and control run doesn't → `supported`.
 - Behavior reproduced but no impact signal → `not-supported`.
 - Existing plans with no impact block still parse and report `unknown`.
+
+## Comments
+
+**2026-12-01, `feat/impact-pivot`:**
+- **Local:** `Plan.impact.stdout_contains`. The result is `supported` only when the behavior
+  reproduced, every positive showed the signal, and no control or comparison did. It is
+  `not-supported` when the impact was looked for and not shown, and `unknown` without a signal.
+- **HTTP:** a new comb tool, `http_impact {id, control, contains, where}`, matches the signal
+  over the stored responses and returns no target bytes. The result is `unknown` when a body was
+  evicted or truncated and the signal wasn't found in it.
+- **Not done:** a file-written signal. The scratch workspace is deleted after each attempt.

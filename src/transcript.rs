@@ -77,6 +77,8 @@ pub enum EpisodeStatus {
     /// The session's shared turn budget ran out (018 FR-023): a subagent drew the last of it, or
     /// this loop is one.
     BudgetExhausted,
+    /// A delegation's spend cap was reached (impact-pivot 07): no further model call started.
+    SpendCapReached { detail: String },
 }
 
 /// One recorded tool call within a turn: the request, the result, and the audit events the kernel
@@ -253,6 +255,8 @@ pub enum CutShortReason {
     SharedTurns,
     /// The shared wall-clock deadline.
     Deadline,
+    /// The delegation's spend cap.
+    Spend,
 }
 
 /// Why a delegation was refused (contracts/task-tool.md). Each names its cause.

@@ -51,13 +51,18 @@ pub const HARD_MAX_CONCURRENT: u32 = 16;
 
 /// The `[delegation]` configuration table (018 US4): how deep and how wide a session may delegate.
 /// Every key is optional; [`DelegationLimits::resolve`] supplies defaults and the hard caps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationLimits {
     /// How many levels of subagent below the session (1: subagents do not delegate).
     pub max_depth: Option<u32>,
     /// How many subagents one turn may run at once.
     pub max_concurrent: Option<u32>,
+    /// The most one subagent may spend on model calls, in USD — its own turns and its `ask_model`
+    /// calls (impact-pivot 07). An agent definition's `max-spend-usd` may only lower it. `None`: no
+    /// cap unless the agent definition sets one.
+    #[serde(default)]
+    pub max_spend_usd: Option<f64>,
 }
 
 impl DelegationLimits {
@@ -76,6 +81,7 @@ impl DelegationLimits {
                 lower.max_concurrent,
                 DEFAULT_MAX_CONCURRENT,
             ),
+            max_spend_usd: lower_cap(self.max_spend_usd, lower.max_spend_usd),
         }
     }
 
@@ -89,6 +95,14 @@ impl DelegationLimits {
                 .unwrap_or(DEFAULT_MAX_CONCURRENT)
                 .clamp(1, HARD_MAX_CONCURRENT) as usize,
         )
+    }
+}
+
+/// The lower of two optional spend caps; a cap is never removed by a layer that sets none.
+pub fn lower_cap(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -155,6 +169,8 @@ pub struct Delegation {
     pub harness_env: Vec<String>,
     /// Named secondary models from operator `[providers.<alias>]`, selectable by `Agent::model`.
     pub models: BTreeMap<String, Arc<dyn Model>>,
+    /// The operator's cap on one subagent's spend (`[delegation] max_spend_usd`).
+    pub max_spend_usd: Option<f64>,
 }
 
 impl Delegation {
@@ -170,6 +186,7 @@ impl Delegation {
             progress,
             harness_env: Vec::new(),
             models: BTreeMap::new(),
+            max_spend_usd: None,
         }
     }
 
@@ -188,6 +205,7 @@ impl Delegation {
     /// These settings under `limits` (the `[delegation]` table).
     pub fn with_limits(mut self, limits: DelegationLimits) -> Self {
         (self.max_depth, self.max_concurrent) = limits.resolve();
+        self.max_spend_usd = limits.max_spend_usd.filter(|c| c.is_finite() && *c >= 0.0);
         self
     }
 
@@ -411,10 +429,13 @@ async fn run_inner(
     // The child's tools, built from the session's dependencies, recomputed for its policy. Never
     // the parent's proxy: a child that intercepts gets its own below, and until then (or without
     // one) its HTTP tools refuse rather than record as the parent (026 T058).
-    #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
+    // impact-pivot 07: the child's spend cap, shared by its loop and its `ask_model`. The agent
+    // definition may only lower the operator's.
+    let spend = lower_cap(cfg.max_spend_usd, agent.max_spend_usd).map(crate::spend::SpendCap::new);
     let mut deps = (**parent.registry.deps())
         .clone()
         .with_policy(&child_policy);
+    deps.spend = spend.clone();
     #[cfg(feature = "intercept")]
     let (proxies, parent_session) = (
         deps.child_proxies.clone(),
@@ -438,6 +459,26 @@ async fn run_inner(
             return refuse(RefusalReason::ToolNotHeld { tool: tool.clone() });
         }
         tools.push(tool.clone());
+    }
+    // Optional tools: granted when the session holds them, dropped (and said so) otherwise.
+    let mut dropped: Vec<&str> = Vec::new();
+    for tool in &agent.optional_tools {
+        if tools.contains(tool) || (tool == "task" && !child_may_delegate) {
+            continue;
+        }
+        let held = parent.registry.contains(tool) && parent.registry.mcp_server(tool).is_none();
+        if held && registry.register(tool).is_ok() && registry.contains(tool) {
+            tools.push(tool.clone());
+        } else {
+            dropped.push(tool);
+        }
+    }
+    if !dropped.is_empty() {
+        cfg.emit(&format!(
+            "[{}] optional tools not held by this session: {}",
+            req.agent,
+            dropped.join(", ")
+        ));
     }
     let _ = registry.register("finish");
     tools.push("finish".into());
@@ -530,7 +571,7 @@ async fn run_inner(
     let scenario = Scenario {
         id: format!("subagent-{}", req.agent),
         policy_path: Default::default(),
-        system_prompt: instructions,
+        system_prompt: optional_tools_note(instructions, &dropped),
         task: req.prompt.clone(),
         turn_limit: agent.turn_limit,
         // The child shares the parent's wall clock (FR-023); never a later deadline.
@@ -558,6 +599,7 @@ async fn run_inner(
             Box::new(move |line: &str| p(&format!("{prefix}{line}"))) as ProgressSink
         }),
         budget: cfg.budget.clone(),
+        spend: spend.clone(),
         delegation: child_may_delegate.then_some(child_cfg),
         escalation: d.escalation.map(|parent| {
             if worktree.is_some() {
@@ -608,6 +650,9 @@ async fn run_inner(
             "WARNING: this subagent ran with NO kernel scope. Its declared capability limits \
              were validated but NOT enforced.\n",
         );
+    }
+    if let Some(cap) = &spend {
+        content.push_str(&format!("spend: {}\n", cap.summary()));
     }
     content.push('\n');
     content.push_str(&body);
@@ -861,6 +906,18 @@ fn worktree_policy(
             .insert(format!("{root}/.bee"), bee_core::Access::Deny);
     }
     policy
+}
+
+/// The agent's instructions, with a note naming the optional tools this session could not give it,
+/// so it plans without them instead of discovering their absence mid-task.
+fn optional_tools_note(instructions: String, dropped: &[&str]) -> String {
+    if dropped.is_empty() {
+        return instructions;
+    }
+    format!(
+        "{instructions}\n\n[bee] Not available in this session: {}. Work with the tools you have.",
+        dropped.join(", ")
+    )
 }
 
 fn append_worktree_note(content: &mut String, kept_worktree: Option<&str>) {
@@ -1341,6 +1398,12 @@ fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) 
                  NOT completed."
             ),
         ),
+        EpisodeStatus::SpendCapReached { detail } => (
+            DelegationOutcome::CutShort {
+                reason: CutShortReason::Spend,
+            },
+            format!("CUT SHORT: {detail} after {turns}. The task was NOT completed."),
+        ),
         EpisodeStatus::Timeout => {
             let reason = if n as u32 >= turn_limit {
                 CutShortReason::Turns
@@ -1351,6 +1414,7 @@ fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) 
                 CutShortReason::Turns => "its turn limit was reached",
                 CutShortReason::SharedTurns => "the session's shared turn budget ran out",
                 CutShortReason::Deadline => "the shared deadline was reached",
+                CutShortReason::Spend => "its spend cap was reached",
             };
             (
                 DelegationOutcome::CutShort { reason },
@@ -1997,5 +2061,199 @@ mod tests {
                 reason: RefusalReason::Unavailable { .. }
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn optional_tools_are_granted_when_held_and_dropped_with_a_note_when_not() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "pivot",
+            "tools: [read_file]\noptional-tools: [bash, http_get]\nturn-limit: 2\n",
+        );
+        let agents = Arc::new(SkillRegistry::discover(&[temp.path().to_path_buf()]));
+        assert_eq!(
+            agents.agents().next().unwrap().optional_tools,
+            vec!["bash".to_string(), "http_get".to_string()]
+        );
+        let budget = Budget::new(5, Instant::now() + std::time::Duration::from_secs(30));
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let s = seen.clone();
+        let child = MockModel::from_fn(move |c| {
+            *s.lock().unwrap() = c.system.clone();
+            Turn::calls(vec![ToolCall {
+                id: "f1".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "done"}),
+            }])
+        });
+        let cfg = Delegation::new(agents, None).with_budget(budget.clone());
+        let delegator = Delegator::new(&cfg, &child);
+        let mut registry = ToolRegistry::new();
+        registry.register("read_file").unwrap();
+        registry.register("bash").unwrap();
+        let sb = Sandbox::host(Vec::new());
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+        let done = run(
+            &delegator,
+            &DelegationRequest {
+                agent: "pivot".into(),
+                prompt: "go".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: budget.deadline,
+                call_id: "t1",
+            },
+        )
+        .await;
+        assert!(!done.result.is_error, "{}", done.result.content);
+        assert_eq!(done.record.outcome, DelegationOutcome::Completed);
+        let system = seen.lock().unwrap().clone();
+        assert!(
+            system.contains("Not available in this session: http_get."),
+            "{system}"
+        );
+        assert!(
+            !system.contains("bash."),
+            "a held optional tool is granted, not noted"
+        );
+    }
+
+    #[test]
+    fn a_harness_agent_takes_no_optional_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "ext",
+            "runtime:\n  acp:\n    command: /bin/true\noptional-tools: [bash]\n",
+        );
+        let agents = SkillRegistry::discover(&[temp.path().to_path_buf()]);
+        assert!(agents.agents().next().is_none());
+        assert!(agents
+            .warnings()
+            .iter()
+            .any(|w| w.reason.contains("optional-tools")));
+    }
+
+    #[tokio::test]
+    async fn a_child_over_its_spend_cap_is_cut_short_before_its_next_turn() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn, Usage};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        // The agent asks for $5; the operator allows $10: the lower one applies.
+        write_agent_def(
+            temp.path(),
+            "spender",
+            "tools: [read_file]\nturn-limit: 5\nmax-spend-usd: 5\n",
+        );
+        let agents = Arc::new(SkillRegistry::discover(&[temp.path().to_path_buf()]));
+        assert_eq!(agents.agents().next().unwrap().max_spend_usd, Some(5.0));
+        let budget = Budget::new(10, Instant::now() + std::time::Duration::from_secs(30));
+        let expensive = Usage {
+            input_tokens: 4_000_000,
+            output_tokens: 0,
+            ..Default::default()
+        };
+        assert!(
+            crate::metrics::pricing::cost("anthropic/claude-sonnet-5-5", &expensive).unwrap() > 5.0
+        );
+        let child = MockModel::from_fn(move |c| {
+            let mut t = if c.messages.len() > 1 {
+                Turn::calls(vec![ToolCall {
+                    id: "f".into(),
+                    name: "finish".into(),
+                    arguments: json!({"outcome": "completed", "summary": "should not get here"}),
+                }])
+            } else {
+                Turn::calls(vec![ToolCall {
+                    id: "r".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "/nonexistent-bee-test"}),
+                }])
+            };
+            t.usage = Some(expensive);
+            t
+        })
+        .with_id("anthropic/claude-sonnet-5-5");
+        let cfg = Delegation::new(agents, None)
+            .with_budget(budget.clone())
+            .with_limits(DelegationLimits {
+                max_spend_usd: Some(10.0),
+                ..Default::default()
+            });
+        let delegator = Delegator::new(&cfg, &child);
+        let mut registry = ToolRegistry::new();
+        registry.register("read_file").unwrap();
+        let sb = Sandbox::host(Vec::new());
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+        let done = run(
+            &delegator,
+            &DelegationRequest {
+                agent: "spender".into(),
+                prompt: "go".into(),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: budget.deadline,
+                call_id: "t1",
+            },
+        )
+        .await;
+        assert_eq!(
+            done.record.outcome,
+            DelegationOutcome::CutShort {
+                reason: CutShortReason::Spend
+            }
+        );
+        assert!(
+            done.result.content.contains("spend cap reached"),
+            "{}",
+            done.result.content
+        );
+        assert!(
+            done.result.content.contains("of $5.00"),
+            "{}",
+            done.result.content
+        );
+        assert_eq!(
+            budget.turns_left(),
+            8,
+            "two turns drawn: one ran, one was stopped"
+        );
+    }
+
+    #[test]
+    fn a_project_can_lower_the_spend_cap_but_not_remove_it() {
+        let operator = DelegationLimits {
+            max_spend_usd: Some(10.0),
+            ..Default::default()
+        };
+        let lower = DelegationLimits {
+            max_spend_usd: Some(3.0),
+            ..Default::default()
+        };
+        assert_eq!(operator.narrowed_by(lower).max_spend_usd, Some(3.0));
+        let higher = DelegationLimits {
+            max_spend_usd: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(operator.narrowed_by(higher).max_spend_usd, Some(10.0));
+        assert_eq!(
+            operator
+                .narrowed_by(DelegationLimits::default())
+                .max_spend_usd,
+            Some(10.0)
+        );
     }
 }

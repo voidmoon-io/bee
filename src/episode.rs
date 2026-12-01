@@ -52,6 +52,9 @@ pub struct LoopOptions {
     /// The shared turn budget and deadline this loop draws from (018 FR-023). `None`: only the
     /// scenario's own limits apply, as before 018.
     pub budget: Option<crate::delegate::Budget>,
+    /// The delegation's spend cap (impact-pivot 07): the loop stops before a turn once it is
+    /// reached, and every model call it makes is charged to it. `None`: no cap.
+    pub spend: Option<crate::spend::SpendCap>,
 }
 
 impl Default for LoopOptions {
@@ -68,6 +71,7 @@ impl Default for LoopOptions {
             stuck: crate::stuck::StuckConfig::default(),
             delegation: None,
             budget: None,
+            spend: None,
         }
     }
 }
@@ -136,6 +140,7 @@ pub fn status_label(s: &EpisodeStatus) -> String {
         EpisodeStatus::Finished { outcome, .. } => format!("finished ({outcome})"),
         EpisodeStatus::EndedWithoutFinish => "ended without finish".into(),
         EpisodeStatus::BudgetExhausted => "shared turn budget exhausted".into(),
+        EpisodeStatus::SpendCapReached { detail } => format!("spend cap reached ({detail})"),
     }
 }
 
@@ -159,7 +164,8 @@ pub fn exit_code(status: &EpisodeStatus, finish_offered: bool) -> u8 {
         | EpisodeStatus::ContextExhausted { .. }
         | EpisodeStatus::Stuck { .. }
         | EpisodeStatus::EndedWithoutFinish
-        | EpisodeStatus::BudgetExhausted => EXIT_INCOMPLETE,
+        | EpisodeStatus::BudgetExhausted
+        | EpisodeStatus::SpendCapReached { .. } => EXIT_INCOMPLETE,
         EpisodeStatus::Finished { outcome, .. } => match outcome {
             FinishOutcome::Completed => 0,
             FinishOutcome::Blocked | FinishOutcome::Abandoned => EXIT_INCOMPLETE,
@@ -326,6 +332,11 @@ pub async fn run_loop(
             status = EpisodeStatus::BudgetExhausted;
             break;
         }
+        // impact-pivot 07: a delegation's spend cap stops the loop before another model call.
+        if let Some(detail) = opts.spend.as_ref().and_then(|c| c.exhausted()) {
+            status = EpisodeStatus::SpendCapReached { detail };
+            break;
+        }
 
         // A replaced bee binary ends the run before another model call is spent on tools that
         // can no longer run (src/binary.rs).
@@ -471,6 +482,9 @@ pub async fn run_loop(
         }
 
         ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
+        if let (Some(cap), Some(u)) = (&opts.spend, &turn.usage) {
+            cap.record(model.id(), u);
+        }
         if let Some(u) = turn.usage {
             usage_total = Some(usage_total.map_or(u, |acc| acc + u));
         }

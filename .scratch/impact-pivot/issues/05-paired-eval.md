@@ -1,6 +1,6 @@
 # Paired eval: does pivoting find impact the baseline misses?
 
-Status: needs-triage
+Status: in-review (feat/impact-pivot)
 
 ## Change
 
@@ -18,3 +18,10 @@ Use the software-factory evaluator (`.scratch/software-factory/`):
 - Invented impact on the controls must be zero.
 - Cost per proven impact, split between `ask_model` spend and turn spend.
 - How much each model contributed: the share of tested ideas that came from each alias.
+
+## Comments
+
+**2026-12-01:** the runner is in `../eval/`.
+- **Mock pipeline check passes on bee-build:** 12 runs, and the candidate delegates to
+  `pivot-blocker` through a real session.
+- **The live run is not done.** It needs the OpenRouter key and spend approval.

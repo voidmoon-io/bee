@@ -1,6 +1,6 @@
 # Impact pivot: when a bug reproduces but its impact doesn't
 
-Status: needs-triage
+Status: in-progress. 01 merged (#81); 02–07 on feat/impact-pivot
 
 ## Problem
 
@@ -88,7 +88,7 @@ higher, and an idea only one model proposes is still tested if it's cheap.
 | 01 | `ask_model` tool: one-shot, tool-less completion to `[providers.<alias>]` | code |
 | 02 | Repro impact check: `impact` signal sets `impact_supported` from evidence | code |
 | 03 | Checkpoint status `behavior-reproduced` + skill trigger; exchange-anchored checkpoints for HTTP | code (small) |
-| 04 | `impact-pivot` skill + six `pivot-*` agent definitions | content (drafts in `skills/`) |
+| 04 | `impact-pivot` skill + six `pivot-*` agent definitions | content (shipped in `/skills`) |
 | 05 | Paired eval: baseline vs. pivot on fixtures whose impact needs another path | eval |
 | 06 | Agent `optional-tools` (held ∩ requested), so one definition serves source and HTTP sessions | code (small) |
 | 07 | Spend cap in USD per delegation (default $10), covering turns + `ask_model`  | code |

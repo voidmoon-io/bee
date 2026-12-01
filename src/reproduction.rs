@@ -22,6 +22,17 @@ pub struct Plan {
     pub snapshot: Option<String>,
     #[serde(default)]
     pub comparison_snapshot: Option<String>,
+    /// A second signal that shows the bug's *impact*, not just its behavior: something only the
+    /// impact produces (a canary read back, a privileged id). Checked on every positive and every
+    /// control; without it, `impact_supported` stays `unknown`.
+    #[serde(default)]
+    pub impact: Option<ImpactSignal>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImpactSignal {
+    pub stdout_contains: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +51,9 @@ pub struct Attempt {
     pub index: u32,
     pub exit_code: Option<i32>,
     pub signal_fired: bool,
+    /// Whether the plan's impact signal appeared. `false` when the plan names none.
+    #[serde(default)]
+    pub impact_fired: bool,
     pub stdout_sha256: Option<String>,
     pub stderr_sha256: Option<String>,
     pub stdout_bytes: Option<usize>,
@@ -94,6 +108,11 @@ pub fn validate(plan: &Plan, profile: &ReproductionProfile) -> Result<(), String
     if plan.stdout_contains.is_empty() || plan.stdout_contains.len() > 1024 {
         return Err("stdout_contains must be nonempty and at most 1024 bytes".into());
     }
+    if let Some(impact) = &plan.impact {
+        if impact.stdout_contains.is_empty() || impact.stdout_contains.len() > 1024 {
+            return Err("impact.stdout_contains must be nonempty and at most 1024 bytes".into());
+        }
+    }
     if plan.input == plan.control_input {
         return Err("control input must differ from the positive input".into());
     }
@@ -115,6 +134,7 @@ fn hash(bytes: &[u8]) -> String {
 struct AttemptSpec<'a> {
     input: &'a str,
     signal: &'a str,
+    impact: Option<&'a str>,
     role: &'a str,
     index: u32,
     pin: Option<&'a SourcePin>,
@@ -167,6 +187,7 @@ async fn attempt(
     let AttemptSpec {
         input,
         signal,
+        impact,
         role,
         index,
         pin,
@@ -178,6 +199,7 @@ async fn attempt(
         index,
         exit_code: None,
         signal_fired: false,
+        impact_fired: false,
         stdout_sha256: None,
         stderr_sha256: None,
         stdout_bytes: None,
@@ -220,6 +242,12 @@ async fn attempt(
                     .stdout
                     .windows(signal.len())
                     .any(|window| window == signal.as_bytes());
+                attempt.impact_fired = impact.is_some_and(|i| {
+                    output
+                        .stdout
+                        .windows(i.len())
+                        .any(|window| window == i.as_bytes())
+                });
                 attempt.stdout_sha256 = Some(hash(&output.stdout));
                 attempt.stderr_sha256 = Some(hash(&output.stderr));
                 attempt.stdout_bytes = Some(output.stdout.len());
@@ -423,6 +451,7 @@ async fn run_inner(
                     AttemptSpec {
                         input,
                         signal: &plan.stdout_contains,
+                        impact: plan.impact.as_ref().map(|i| i.stdout_contains.as_str()),
                         role,
                         index,
                         pin,
@@ -509,5 +538,33 @@ async fn run_inner(
         Decision::NotReproduced
     };
     report.reason = if report.decision == Decision::Reproduced { "All positive attempts fired the signal; all controls and requested comparison probes exited successfully without it. This establishes behavior only." } else { "A positive missed the signal, a healthy control fired it, or the requested comparison failed." }.into();
+    if plan.impact.is_some() {
+        report.impact_supported = impact_supported(report.decision, &report.attempts).into();
+        if report.impact_supported == "supported" {
+            report.reason = "All positive attempts fired both the behavior and the impact signal; every control and comparison probe fired neither.".into();
+        }
+    }
     Ok(report)
+}
+
+/// `supported` only when the behavior reproduced, every positive showed the impact, and no control
+/// or comparison probe did. A reproduced behavior without that is `not-supported`: the impact was
+/// looked for and not shown.
+fn impact_supported(decision: Decision, attempts: &[Attempt]) -> &'static str {
+    if decision != Decision::Reproduced {
+        return "not-supported";
+    }
+    let positives_fired = attempts
+        .iter()
+        .filter(|a| a.role == "positive")
+        .all(|a| a.impact_fired);
+    let others_quiet = attempts
+        .iter()
+        .filter(|a| a.role != "positive")
+        .all(|a| !a.impact_fired);
+    if positives_fired && others_quiet {
+        "supported"
+    } else {
+        "not-supported"
+    }
 }

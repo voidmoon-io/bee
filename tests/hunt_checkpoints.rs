@@ -328,3 +328,132 @@ async fn normal_session_setup_enables_capture_for_hunt_tools() {
         .await;
     assert!(refused.is_error);
 }
+
+// --- behavior-reproduced and observed anchors (impact-pivot issue 03) ---------------------------
+
+fn repro_receipt(f: &Fixture, decision: &str, impact: &str) -> String {
+    f.store
+        .record(
+            &call("repro_run", json!({})),
+            &ToolResult::ok(json!({"decision": decision, "impact_supported": impact}).to_string()),
+        )
+        .unwrap()
+}
+
+fn exchange_receipt(f: &Fixture) -> String {
+    f.store
+        .record(
+            &call("http_send", json!({"url": "https://t.example/"})),
+            &ToolResult::ok(json!({"id": "E1a2b3c4-7", "status": 200}).to_string()),
+        )
+        .unwrap()
+}
+
+async fn try_save(f: &Fixture, input: Value) -> bee::tools::ToolResult {
+    f.registry
+        .execute(&call("hunt_checkpoint", input), &Sandbox::host(vec![]))
+        .await
+}
+
+#[tokio::test]
+async fn behavior_reproduced_needs_a_reproduction_with_unproven_impact() {
+    let f = Fixture::new();
+    let mut input = f.input();
+    input["status"] = json!("behavior-reproduced");
+
+    let unproven = repro_receipt(&f, "reproduced", "unknown");
+    input["evidence"] = json!([{"receipt_id": unproven, "role": "effect"}]);
+    let id = f.save(input.clone()).await;
+    let receipt = f.store.get(&id).unwrap();
+    let saved: bee::hunt::Checkpoint = serde_json::from_str(&receipt.result.content).unwrap();
+    assert_eq!(saved.schema_version, 2);
+    assert_eq!(saved.observed[0].decision.as_deref(), Some("reproduced"));
+
+    let proven = repro_receipt(&f, "reproduced", "supported");
+    input["evidence"] = json!([{"receipt_id": proven, "role": "effect"}]);
+    let refused = try_save(&f, input.clone()).await;
+    assert!(refused.is_error);
+    assert!(
+        refused
+            .content
+            .contains("proven impact is not a pivot point"),
+        "{}",
+        refused.content
+    );
+
+    let not_reproduced = repro_receipt(&f, "not-reproduced", "unknown");
+    input["evidence"] = json!([{"receipt_id": not_reproduced, "role": "effect"}]);
+    assert!(try_save(&f, input.clone()).await.is_error);
+
+    input["evidence"] = json!([{"receipt_id": f.source, "role": "effect"}]);
+    assert!(
+        try_save(&f, input).await.is_error,
+        "a source read is not a reproduction"
+    );
+}
+
+#[tokio::test]
+async fn an_http_investigation_checkpoints_without_a_snapshot_and_branches() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+    let mut input = f.input();
+    input.as_object_mut().unwrap().remove("snapshot");
+    input["status"] = json!("behavior-reproduced");
+    input["evidence"] = json!([{"receipt_id": exchange, "role": "effect"}]);
+    let gap = f.save(input.clone()).await;
+
+    let mut branch = input.clone();
+    branch["parent_id"] = json!(gap);
+    branch["status"] = json!("rejected");
+    branch["evidence"] = json!([{"receipt_id": exchange, "role": "countercheck"}]);
+    let child = f.save(branch).await;
+
+    let page = bee::hunt::resume(
+        &f.store,
+        bee::hunt::ResumeInput {
+            id: child,
+            limit: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.history.len(), 2);
+    assert!(page.history[0].checkpoint.pin.is_none());
+    assert_eq!(
+        page.history[0].checkpoint.observed[0]
+            .exchange_id
+            .as_deref(),
+        Some("E1a2b3c4-7")
+    );
+    assert!(page.history.iter().all(|h| h.evidence_problems.is_empty()));
+
+    // Without a snapshot there is no pin to read source at.
+    input["evidence"] = json!([{"receipt_id": f.source, "role": "guard"}]);
+    input["status"] = json!("exploring");
+    let refused = try_save(&f, input).await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("needs a snapshot"),
+        "{}",
+        refused.content
+    );
+}
+
+#[tokio::test]
+async fn source_supported_still_needs_its_effect_in_source() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+    let mut input = f.input();
+    input["status"] = json!("source-supported");
+    input["evidence"] = json!([
+        {"receipt_id": f.source, "role": "entrypoint"},
+        {"receipt_id": exchange, "role": "effect"},
+        {"receipt_id": f.source, "role": "countercheck"}
+    ]);
+    let refused = try_save(&f, input).await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("Effect in source"),
+        "{}",
+        refused.content
+    );
+}

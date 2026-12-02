@@ -332,7 +332,7 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
 }
 
 /// A compact token count: `840`, `12.3k`, `4.1M`.
-fn human(n: u64) -> String {
+pub(super) fn human(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {

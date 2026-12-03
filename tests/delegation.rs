@@ -414,6 +414,30 @@ async fn a_subagent_delegates_from_its_own_policy() {
     );
 }
 
+// FR-025 (R10): a child at the depth limit is not handed `task` at all, so its own `task` call is an
+// unknown tool, not a delegation the depth check then refuses. (Found untested by test/mutants.sh.)
+#[tokio::test]
+async fn a_child_at_the_depth_limit_is_not_given_the_task_tool() {
+    let s = setup("tools: [read_file, task]\nturn-limit: 4\n");
+    let r = run(
+        &s,
+        vec![
+            turn(vec![task("p1", "reader")]),
+            turn(vec![task("c1", "reader")]),
+            turn(vec![finish("c2", "done")]),
+            text("ok"),
+        ],
+        open_policy(),
+        delegation(&s),
+    )
+    .await;
+    let child = r.t.turns[0].calls[0].child.as_ref().unwrap();
+    assert_eq!(child.depth, 1);
+    let inner = &child.transcript.as_ref().unwrap().turns[0].calls[0];
+    assert!(inner.child.is_none(), "{}", inner.result.content);
+    assert!(inner.result.is_error, "{}", inner.result.content);
+}
+
 // A loop that lends no delegator refuses the call rather than answer it with an empty result.
 #[tokio::test]
 async fn without_delegation_a_task_call_is_refused_not_answered_empty() {

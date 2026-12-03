@@ -613,9 +613,9 @@ mod tests {
     }
 
     // Found untested by the first cargo-mutants run (test/mutants.sh): a grant of tools alone is
-    // new authority when the registry lacks the tool.
+    // new authority when the registry lacks the tool, and asking again for the leased tool is not.
     #[tokio::test]
-    async fn escalate_grants_a_tools_only_delta_for_an_unregistered_tool() {
+    async fn escalate_grants_a_tools_only_delta_for_an_unregistered_tool_once() {
         let mut ap = ActivePolicy::new(policy("base", &[]), policy("ceil", &[])).unwrap();
         let mut reg = ToolRegistry::new();
         let mut sb = host();
@@ -623,19 +623,26 @@ mod tests {
             tools: vec!["bash".into()],
             ..Default::default()
         };
-        let out = escalate(
-            &mut ap,
-            GrantOrigin::Explicit,
-            delta,
-            Ttl::Forever,
-            0,
-            &operator(AllowWithinCeiling),
-            &mut sb,
-            &mut reg,
-        )
-        .await;
-        assert!(out.is_granted(), "{out:?}");
+        for want_granted in [true, false] {
+            let out = escalate(
+                &mut ap,
+                GrantOrigin::Explicit,
+                delta.clone(),
+                Ttl::Forever,
+                0,
+                &operator(AllowWithinCeiling),
+                &mut sb,
+                &mut reg,
+            )
+            .await;
+            if want_granted {
+                assert!(out.is_granted(), "{out:?}");
+            } else {
+                assert_eq!(out, EscalateOutcome::AlreadyHeld);
+            }
+        }
         assert!(reg.contains("bash"));
+        assert_eq!(ap.leases().len(), 1, "no second lease for a held tool");
     }
 
     struct Fixed(Flow);

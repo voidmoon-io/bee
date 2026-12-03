@@ -1939,6 +1939,26 @@ mod tests {
         assert_eq!(budget.turns_left(), 4);
     }
 
+    // Found untested by the first cargo-mutants run (test/mutants.sh).
+    #[test]
+    fn worktree_policy_trims_a_trailing_slash_and_respects_a_denied_root() {
+        // No `.git` file here, so no common git dir is added.
+        let no_wt = Path::new("/nonexistent/bee-wt");
+        let base = policy(&[(":project_root", Access::Write)]);
+        let p = worktree_policy(&base, Path::new("/repo/"), no_wt);
+        assert_eq!(p.filesystem.get("/repo/.git"), Some(&Access::Read));
+        assert_eq!(p.filesystem.get("/repo/.bee"), Some(&Access::Deny));
+        // A policy that denies the whole parent root is not handed its `.git` back.
+        let denied = policy(&[(":project_root", Access::Write), ("/repo", Access::Deny)]);
+        let p = worktree_policy(&denied, Path::new("/repo"), no_wt);
+        assert!(
+            !p.filesystem.contains_key("/repo/.git"),
+            "{:?}",
+            p.filesystem
+        );
+        assert_eq!(p.filesystem.get("/repo/.bee"), Some(&Access::Deny));
+    }
+
     #[test]
     fn worktree_policy_grants_writes_only_to_worktree_and_protects_parent() {
         use std::os::unix::ffi::OsStrExt;

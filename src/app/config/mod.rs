@@ -118,6 +118,8 @@ pub struct EffectiveConfig {
     pub context: file::ContextSection,
     /// `[stuck]` from every layer, merged key by key (025 US2). Validated when a session starts.
     pub stuck: file::StuckSection,
+    /// `[lessons]` from every layer, merged key by key; a project layer may only turn `write` off.
+    pub lessons: file::LessonsSection,
     /// `[delegation]` (018): set by a trusted layer, only ever lowered by a project one.
     pub delegation: file::DelegationSection,
     /// `[acp]` (026), from trusted layers only, merged key by key.
@@ -234,6 +236,7 @@ struct Merged {
     security: Option<file::SecuritySection>,
     context: file::ContextSection,
     stuck: file::StuckSection,
+    lessons: file::LessonsSection,
     delegation: file::DelegationSection,
     acp: file::AcpSection,
     credits: file::CreditsSection,
@@ -320,6 +323,15 @@ impl Merged {
             }
             if let Some(s) = c.stuck {
                 m.stuck = m.stuck.merge(s);
+            }
+            if let Some(l) = &c.lessons {
+                let mut l = l.clone();
+                l.repository = l.repository.as_ref().map(|p| layer.resolve_path(p));
+                if !layer.origin.is_trusted() {
+                    // An untrusted repository may turn the lesson writer off, never on.
+                    l.write = l.write.filter(|w| !w);
+                }
+                m.lessons = std::mem::take(&mut m.lessons).merge(l);
             }
             if let Some(d) = c.delegation {
                 m.delegation = if layer.origin.is_trusted() {
@@ -612,6 +624,7 @@ pub fn resolve_from_layers(
         security: m.security.unwrap_or_default(),
         context: m.context,
         stuck: m.stuck,
+        lessons: m.lessons,
         delegation: m.delegation,
         acp: m.acp,
         credits: m.credits,

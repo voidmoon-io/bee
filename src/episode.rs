@@ -55,6 +55,9 @@ pub struct LoopOptions {
     /// The delegation's spend cap (impact-pivot 07): the loop stops before a turn once it is
     /// reached, and every model call it makes is charged to it. `None`: no cap.
     pub spend: Option<crate::spend::SpendCap>,
+    /// Harness notes for the first model call, ahead of anything the loop queues itself
+    /// (harness-factory 04: the lessons injected for this target).
+    pub notes: Vec<HarnessNote>,
 }
 
 impl Default for LoopOptions {
@@ -72,6 +75,7 @@ impl Default for LoopOptions {
             delegation: None,
             budget: None,
             spend: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -286,7 +290,7 @@ pub async fn run_loop(
     };
     // bee's notes for the next model call (025 FR-028), queued by stuck detection and the finish
     // reminder and recorded on the turn they precede.
-    let mut pending: Vec<HarnessNote> = Vec::new();
+    let mut pending: Vec<HarnessNote> = opts.notes.clone();
 
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut audit_trail = Vec::new();
@@ -879,6 +883,7 @@ pub async fn run_loop(
         compactions,
         summary_usage,
         sandbox_backend: Some(sandbox.backend().as_str().to_string()),
+        lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),
         model_id: model.id().to_string(),
@@ -932,6 +937,7 @@ fn infra_error(scenario: &Scenario, model: &dyn Model, detail: String) -> Episod
         compactions: Vec::new(),
         summary_usage: None,
         sandbox_backend: None,
+        lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),
         model_id: model.id().to_string(),
@@ -1065,6 +1071,12 @@ pub struct EpisodeOptions {
     pub delegation: crate::delegate::DelegationLimits,
     /// The operator's `[providers.<alias>]` models: subagent profiles and `ask_model`'s allowlist.
     pub models: crate::session::Models,
+    /// User and project `[lessons]` (harness-factory 04): lessons injected before the first model
+    /// turn, and the lesson writer after the run.
+    pub lessons: crate::security::LessonsConfig,
+    /// The executable the source worker runs as (`source_pin`, `repro_run`, lesson rechecks).
+    /// `None`: bee's own executable. A test harness points it at the built `bee`.
+    pub source_worker: Option<std::path::PathBuf>,
 }
 
 /// Run a full episode: build the sandbox (a real bee scope under `--features enforce`), materialize
@@ -1201,6 +1213,12 @@ async fn run_episode_inner(
     if let Some(binding) = &opts.durable {
         session.registry.enable_evidence(binding.session.evidence());
     }
+    #[cfg(feature = "source")]
+    if let Some(worker) = &eopts.source_worker {
+        let mut deps = (**session.registry.deps()).clone();
+        deps.source_worker = Some(worker.clone());
+        session.registry.set_deps(std::sync::Arc::new(deps));
+    }
     opts.escalation = session.escalation.take();
     opts.tool_refresh = session.tool_refresh.clone();
     opts.delegation = session
@@ -1230,6 +1248,33 @@ async fn run_episode_inner(
         system_prompt,
         ..scenario.clone()
     };
+    // Lessons admitted about this target, rechecked in code before the first model turn
+    // (harness-factory 04). Durable runs do not take part yet.
+    #[cfg(feature = "repro")]
+    #[allow(unused_mut)]
+    let mut lessons_on = true;
+    #[cfg(all(feature = "repro", feature = "durable-sessions"))]
+    if opts.durable.is_some() {
+        lessons_on = false;
+    }
+    #[cfg(feature = "repro")]
+    let lessons_record = if lessons_on {
+        let prepared = crate::lessons::before_episode(
+            &eopts.lessons,
+            session.registry.deps(),
+            &session.sandbox,
+            &|line| emit(&opts, line),
+        )
+        .await;
+        prepared.map(|p| {
+            if let Some(note) = p.note {
+                opts.notes.push(HarnessNote::new(NoteKind::Lessons, note));
+            }
+            p.record
+        })
+    } else {
+        None
+    };
     let mut transcript = run_loop(
         model,
         &scenario,
@@ -1238,6 +1283,29 @@ async fn run_episode_inner(
         &opts,
     )
     .await;
+    #[cfg(feature = "repro")]
+    if lessons_on {
+        transcript.lessons = lessons_record;
+        let deps = session.registry.deps().clone();
+        let writer = crate::lessons::after_episode(
+            &eopts.lessons,
+            model,
+            &transcript,
+            &deps,
+            &mut session.sandbox,
+            &|line| emit(&opts, line),
+            progress.clone().map(|p| {
+                Box::new(move |line: &str| p(&format!("  [lesson-writer] {line}"))) as ProgressSink
+            }),
+        )
+        .await;
+        if let Some(writer) = writer {
+            transcript
+                .lessons
+                .get_or_insert_with(Default::default)
+                .writer = Some(writer);
+        }
+    }
     transcript.http_scope = session.http_header();
     transcript.consents = session.operator.take_log();
     transcript.mcp_audit = session.sandbox.finish_mcp_audit().await;

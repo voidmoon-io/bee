@@ -579,6 +579,48 @@ fn an_unknown_delegation_key_is_refused() {
     assert!(load(&path, Origin::User).is_err());
 }
 
+// --- [lessons] (harness-factory 04) --------------------------------------------------------------
+
+#[test]
+fn lessons_merge_by_key_and_a_project_can_only_turn_the_writer_off() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[lessons]\nrecheck_max = 3\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[lessons]\nwrite = true\nrecheck_secs = 30\nrepository = \"target\"\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), project], &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.lessons.write, None,
+        "a project cannot turn the writer on"
+    );
+    assert_eq!(cfg.lessons.recheck_max, Some(3));
+    assert_eq!(cfg.lessons.recheck_secs, Some(30));
+    assert!(cfg.lessons.repository.unwrap().ends_with("target"));
+
+    let on = f.layer("user2.toml", Origin::User, "[lessons]\nwrite = true\n");
+    let off = f.layer(
+        "project2.toml",
+        Origin::Project,
+        "[lessons]\nwrite = false\n",
+    );
+    let cfg = resolve_from_layers(&[user, on, off], &Flags::default()).unwrap();
+    assert_eq!(cfg.lessons.write, Some(false), "but can turn it off");
+}
+
+#[test]
+fn an_unknown_lessons_key_is_refused() {
+    let f = Fixture::new();
+    let path = f.write("user.toml", "[lessons]\nstate = \"alive\"\n");
+    assert!(load(&path, Origin::User).is_err());
+}
+
 // --- [credits] (credit-pacing issue 02) ---------------------------------------------------------
 
 #[test]

@@ -85,14 +85,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Tear the session down in its one order (FR-012): MCP servers — whose children live in the tool
-    /// scope — then the Interceptor, whose proxy scope goes before the tool scope, then the scopes. A
-    /// scope that will not empty is returned, never swallowed: something outlived enforcement.
+    /// Tear the session down in its one order (FR-012): background jobs and MCP servers — whose
+    /// children live in the tool scope — then the Interceptor, whose proxy scope goes before the
+    /// tool scope, then the scopes. A scope that will not empty is returned, never swallowed:
+    /// something outlived enforcement.
     pub async fn shutdown(&mut self) -> Result<(), String> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
+        self.stage("jobs");
+        self.registry.deps().jobs.shutdown().await;
         self.stage("mcp");
         self.tool_refresh = None;
         #[cfg(feature = "mcp")]
@@ -163,13 +166,16 @@ impl Session {
 
 impl Drop for Session {
     /// A session dropped without [`Session::shutdown`] — an error path — still releases its parts in
-    /// the same order, as far as that can be done without awaiting: MCP servers, then the scopes. The
-    /// proxy worker is reaped when its handle drops; the CA bundle is deleted here.
+    /// the same order, as far as that can be done without awaiting: background jobs, MCP servers,
+    /// then the scopes. The proxy worker is reaped when its handle drops; the CA bundle is deleted
+    /// here.
     fn drop(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
+        self.stage("jobs");
+        self.registry.deps().jobs.kill_all();
         self.stage("mcp");
         self.tool_refresh = None;
         #[cfg(feature = "mcp")]

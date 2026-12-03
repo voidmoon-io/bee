@@ -1375,6 +1375,22 @@ impl Sandbox {
         *self.cleanup_error().lock().expect("cleanup state") = Some(error);
     }
 
+    /// The cleanup state a child's owner reports into ([`Sandbox::cleanup_failed`]), for an owner
+    /// that does not borrow the sandbox (a background job).
+    pub(crate) fn cleanup_report(&self) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+        self.child_env().cleanup_error.clone()
+    }
+
+    /// Whether this is a batch or parallel member's borrowed slot, which is torn down when its
+    /// call ends — nothing started in it may outlive the call.
+    pub(crate) fn is_batch_slot(&self) -> bool {
+        #[cfg(feature = "enforce")]
+        if matches!(self, Sandbox::Batch(_)) {
+            return true;
+        }
+        false
+    }
+
     /// The kernel scope this sandbox's tool children join, when it has its own (018: a subagent's
     /// scope is created beside it, on the same supervisor).
     #[cfg(feature = "enforce")]

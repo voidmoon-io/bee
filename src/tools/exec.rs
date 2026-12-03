@@ -3,11 +3,12 @@
 use crate::sandbox::Sandbox;
 use crate::tools::{ToolOutputSink, ToolResult, ToolStream};
 use std::io;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Minimum interval between forwarded live output updates per pipe (10 Hz cap).
@@ -19,13 +20,36 @@ pub const STREAM_LINE_MAX_BYTES: usize = 4096;
 #[cfg(any(feature = "scanners", feature = "gitlog"))]
 const SCANNER_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
+/// Where a child's cleanup failure is reported: the sandbox's cleanup state, which refuses every
+/// later spawn once set ([`Sandbox::check_cleanup`]).
+type CleanupReport = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 struct ChildOwner<'a> {
     child: Child,
     pgid: i32,
     cgroup: Option<PathBuf>,
-    sandbox: &'a Sandbox,
+    report: CleanupReport,
+    /// A foreground child borrows the sandbox until it has exited, which keeps the enforcement
+    /// engine alive for as long as the child can run. A background job's child is `'static`: the
+    /// session kills its jobs before it tears its scopes down ([`crate::tools::job::JobTable`]).
+    sandbox: PhantomData<&'a Sandbox>,
     signaled: bool,
     finished: bool,
+}
+
+/// SIGKILL the process group `pgid` leads, then everything in `cgroup`.
+fn kill_group(pgid: i32, cgroup: Option<&std::path::Path>) -> io::Result<()> {
+    // SAFETY: process_group(0) established a dedicated group led by this child.
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    if let Some(path) = cgroup {
+        std::fs::write(path.join("cgroup.kill"), "1")?;
+    }
+    Ok(())
 }
 
 impl ChildOwner<'_> {
@@ -33,16 +57,7 @@ impl ChildOwner<'_> {
         if self.signaled {
             return Ok(());
         }
-        // SAFETY: process_group(0) established a dedicated group led by this child.
-        if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
-        }
-        if let Some(path) = &self.cgroup {
-            std::fs::write(path.join("cgroup.kill"), "1")?;
-        }
+        kill_group(self.pgid, self.cgroup.as_deref())?;
         self.signaled = true;
         Ok(())
     }
@@ -108,7 +123,7 @@ fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
 impl Drop for ChildOwner<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
-            self.sandbox.cleanup_failed(error.to_string());
+            *self.report.lock().expect("cleanup state") = Some(error.to_string());
         }
     }
 }
@@ -289,19 +304,45 @@ struct CaptureOptions<'a, 'b> {
     stream: Option<&'a ToolOutputSink<'b>>,
 }
 
-async fn capture_with(
+/// What [`spawn_owned`] needs to start a child.
+struct SpawnOptions {
+    stdin: bool,
+    cwd: Option<PathBuf>,
+    parent_death: bool,
+}
+
+/// A started child, its owner and its pipes.
+struct Spawned<'a> {
+    owner: ChildOwner<'a>,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+/// The one spawn path for short-lived tool children, foreground and background alike: the
+/// sandbox's hardened invocation command (its own cgroup under the tool scope, when enforced), a
+/// dedicated process group, piped output, and an owner that kills and reaps the whole tree.
+fn spawn_owned<'a>(
+    sandbox: &'a Sandbox,
+    program: &str,
+    args: &[String],
+    options: SpawnOptions,
+) -> io::Result<Spawned<'a>> {
+    spawn_child(sandbox, program, args, options)
+}
+
+/// [`spawn_owned`] with an owner of any lifetime. Only a background job, whose owner the session
+/// kills before its scopes go, takes one that outlives the borrow.
+fn spawn_child<'a>(
     sandbox: &Sandbox,
     program: &str,
     args: &[String],
-    options: CaptureOptions<'_, '_>,
-) -> io::Result<(ExitStatus, Capture, Capture)> {
-    let CaptureOptions {
-        input,
-        cap,
-        protocol,
+    options: SpawnOptions,
+) -> io::Result<Spawned<'a>> {
+    let SpawnOptions {
+        stdin,
         cwd,
         parent_death,
-        stream,
     } = options;
     let (command, cgroup) = sandbox
         .invocation_command(program, args)
@@ -334,11 +375,7 @@ async fn capture_with(
             .env("PWD", &cwd);
     }
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -357,13 +394,51 @@ async fn capture_with(
         child,
         pgid,
         cgroup,
-        sandbox,
+        report: sandbox.cleanup_report(),
+        sandbox: PhantomData,
         signaled: false,
         finished: false,
     };
     let stdout = owner.child.stdout.take().expect("piped stdout");
     let stderr = owner.child.stderr.take().expect("piped stderr");
     let stdin = owner.child.stdin.take();
+    Ok(Spawned {
+        owner,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+async fn capture_with(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    options: CaptureOptions<'_, '_>,
+) -> io::Result<(ExitStatus, Capture, Capture)> {
+    let CaptureOptions {
+        input,
+        cap,
+        protocol,
+        cwd,
+        parent_death,
+        stream,
+    } = options;
+    let Spawned {
+        mut owner,
+        stdin,
+        stdout,
+        stderr,
+    } = spawn_owned(
+        sandbox,
+        program,
+        args,
+        SpawnOptions {
+            stdin: input.is_some(),
+            cwd,
+            parent_death,
+        },
+    )?;
     let wait = async {
         let status = owner.child.wait().await?;
         // Kill background writers before waiting for pipe EOF; they can inherit open pipes.
@@ -397,6 +472,113 @@ async fn capture_with(
     )?;
     owner.cleanup()?;
     Ok((status, out, err))
+}
+
+/// A child started for a background job (harness-factory 02). Spawned by [`spawn_owned`] exactly
+/// as a foreground call's child is, with a parent-death signal so it cannot outlive bee; it differs
+/// only in who owns it — the job's task instead of the call.
+pub(crate) struct BackgroundChild {
+    owner: ChildOwner<'static>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
+impl BackgroundChild {
+    /// A handle that kills this child's tree from outside the task running it.
+    pub(crate) fn killer(&self) -> GroupKiller {
+        GroupKiller {
+            pgid: self.owner.pgid,
+            cgroup: self.owner.cgroup.clone(),
+        }
+    }
+
+    /// Run the child to exit, handing every chunk of output to `sink` as it arrives. Its tree is
+    /// killed and reaped, and its cgroup removed, before this returns — or when the future is
+    /// dropped, as for a foreground child.
+    pub(crate) async fn run(
+        self,
+        sink: impl Fn(ToolStream, &[u8]) + Send + Sync,
+    ) -> io::Result<ExitStatus> {
+        let BackgroundChild {
+            mut owner,
+            stdout,
+            stderr,
+        } = self;
+        let wait = async {
+            let status = owner.child.wait().await?;
+            // As in the foreground: kill writers that inherited the pipes before awaiting EOF.
+            owner.signal()?;
+            Ok::<_, io::Error>(status)
+        };
+        let (status, (), ()) = tokio::try_join!(
+            wait,
+            pump(stdout, ToolStream::Stdout, &sink),
+            pump(stderr, ToolStream::Stderr, &sink),
+        )?;
+        owner.cleanup()?;
+        Ok(status)
+    }
+}
+
+async fn pump(
+    mut pipe: impl AsyncRead + Unpin,
+    kind: ToolStream,
+    sink: &(impl Fn(ToolStream, &[u8]) + Send + Sync),
+) -> io::Result<()> {
+    let mut chunk = [0; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        sink(kind, &chunk[..n]);
+    }
+}
+
+/// Kills a background child's process group and cgroup from outside its task.
+#[derive(Debug, Clone)]
+pub(crate) struct GroupKiller {
+    pgid: i32,
+    cgroup: Option<PathBuf>,
+}
+
+impl GroupKiller {
+    /// SIGKILL the job's tree. A cgroup already removed means the job already ended.
+    pub(crate) fn kill(&self) -> io::Result<()> {
+        match kill_group(self.pgid, self.cgroup.as_deref()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+/// Start `program` as a background child of `sandbox`, through the same spawn path as a foreground
+/// call ([`spawn_owned`]).
+pub(crate) fn spawn_background(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+) -> io::Result<BackgroundChild> {
+    let Spawned {
+        owner,
+        stdin: _,
+        stdout,
+        stderr,
+    } = spawn_child(
+        sandbox,
+        program,
+        args,
+        SpawnOptions {
+            stdin: false,
+            cwd: None,
+            parent_death: true,
+        },
+    )?;
+    Ok(BackgroundChild {
+        owner,
+        stdout,
+        stderr,
+    })
 }
 
 /// The `bee` binary that in-scope workers (`file-worker`, `python-worker`) are exec'd from: the

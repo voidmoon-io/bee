@@ -21,12 +21,13 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, CreateTerminalRequest, InitializeRequest, LoadSessionRequest,
     McpServer, McpServerHttp, McpServerStdio, NewSessionRequest, PromptRequest,
     ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolCallStatus, WriteTextFileRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, TextContent, ToolCallStatus, WriteTextFileRequest,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client, Error as AcpError};
-use bee::acp::{OpenSession, OpenedSession, SessionFactory};
+use bee::acp::{ModelChoice, OpenSession, OpenedSession, SessionFactory};
 use bee::provider::mock_model::MockModel;
 use bee::provider::{StopReason as ModelStop, ToolCall, Turn};
 use bee::repl::{ReplConfig, ReplEscalation};
@@ -78,6 +79,8 @@ struct TestFactory {
     seen_attachments: Arc<Mutex<Vec<bee::provider::Attachment>>>,
     #[cfg(feature = "test-support")]
     audit: Option<Arc<bee::sandbox::ScriptedAudit>>,
+    /// Offer a second model, `fast` (`mock/fast`), beside the session's own (`default`).
+    offer_fast: bool,
 }
 
 #[async_trait::async_trait]
@@ -149,11 +152,34 @@ impl SessionFactory for TestFactory {
                 .pop_front()
                 .unwrap_or_else(|| Turn::text("[mock] script exhausted"))
         });
+        let models = if self.offer_fast {
+            vec![
+                ModelChoice {
+                    id: "default".into(),
+                    name: "closure".into(),
+                    description: None,
+                    model: None,
+                    context: Default::default(),
+                },
+                ModelChoice {
+                    id: "fast".into(),
+                    name: "fast (mock)".into(),
+                    description: Some("mock/fast · [providers.fast]".into()),
+                    model: Some(Arc::new(
+                        MockModel::from_fn(|_| text_turn("answered by fast")).with_id("mock/fast"),
+                    )),
+                    context: Default::default(),
+                },
+            ]
+        } else {
+            Vec::new()
+        };
         Ok(OpenedSession {
             session,
             model: Box::new(model),
             config,
             notices: vec!["test session ready".into()],
+            models,
         })
     }
 }
@@ -637,6 +663,7 @@ async fn load_session_replays_history_before_response_and_continues_conversation
                     ..ReplConfig::default()
                 },
                 notices: Vec::new(),
+                models: Vec::new(),
             })
         }
     }
@@ -1018,4 +1045,211 @@ mod questions {
         assert!(updates_json.contains("declined"), "{updates_json}");
         assert!(updates_json.contains("unavailable"), "{updates_json}");
     }
+}
+
+// ── Model picker ────────────────────────────────────────────────────────────────────────────────
+
+/// The `model` option's current value and offered values.
+fn model_option(options: &[SessionConfigOption]) -> (String, Vec<String>) {
+    let opt = options
+        .iter()
+        .find(|o| &*o.id.0 == "model")
+        .expect("a model option");
+    assert_eq!(opt.category, Some(SessionConfigOptionCategory::Model));
+    let SessionConfigKind::Select(sel) = &opt.kind else {
+        panic!("model is a select: {opt:?}");
+    };
+    let SessionConfigSelectOptions::Ungrouped(values) = &sel.options else {
+        panic!("ungrouped: {sel:?}");
+    };
+    (
+        sel.current_value.0.to_string(),
+        values.iter().map(|v| v.value.0.to_string()).collect(),
+    )
+}
+
+fn picker_factory() -> TestFactory {
+    TestFactory {
+        offer_fast: true,
+        ..TestFactory::default()
+    }
+}
+
+// A new session advertises the `model` option with the session's model selected; a factory that
+// lists no models still offers the one the session has.
+#[tokio::test]
+async fn a_new_session_offers_the_model_option_with_its_current_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let picker = with_client(
+        Arc::new(picker_factory()),
+        Arc::new(Seen::default()),
+        async |cx| {
+            let r = cx
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?;
+            Ok(r.config_options.expect("config options"))
+        },
+    )
+    .await;
+    assert_eq!(
+        model_option(&picker),
+        ("default".into(), vec!["default".into(), "fast".into()])
+    );
+    let single = with_client(
+        Arc::new(factory(vec![])),
+        Arc::new(Seen::default()),
+        async |cx| {
+            let r = cx
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?;
+            Ok(r.config_options.expect("config options"))
+        },
+    )
+    .await;
+    assert_eq!(
+        model_option(&single),
+        ("mock/closure".into(), vec!["mock/closure".into()])
+    );
+}
+
+// Setting `model` to an offered id answers with the full option set, tells the client with a
+// `config_option_update`, and the next prompt goes to that model.
+#[tokio::test]
+async fn setting_the_model_switches_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let seen = Arc::new(Seen::default());
+    let set = with_client(Arc::new(picker_factory()), seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        let set = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                "model",
+                "fast",
+            ))
+            .block_task()
+            .await?;
+        cx.send_request(PromptRequest::new(id, text("hello")))
+            .block_task()
+            .await?;
+        Ok(set.config_options)
+    })
+    .await;
+    assert_eq!(
+        model_option(&set),
+        ("fast".into(), vec!["default".into(), "fast".into()])
+    );
+    let updates = seen.updates.lock().unwrap();
+    let pushed = updates
+        .iter()
+        .find_map(|u| match u {
+            SessionUpdate::ConfigOptionUpdate(c) => Some(c.config_options.clone()),
+            _ => None,
+        })
+        .expect("a config_option_update");
+    assert_eq!(model_option(&pushed).0, "fast");
+    drop(updates);
+    assert!(seen.text().contains("answered by fast"), "{}", seen.text());
+}
+
+// A model the session does not offer, and an option it does not have, are refused; the selection is
+// unchanged.
+#[tokio::test]
+async fn an_unknown_model_or_option_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let seen = Arc::new(Seen::default());
+    let (bad_model, bad_option) =
+        with_client(Arc::new(picker_factory()), seen.clone(), async |cx| {
+            let id = new_session(&cx, &cwd).await?;
+            let bad_model = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "model",
+                    "anthropic/claude-from-a-repo",
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            let bad_option = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    "mode",
+                    "fast",
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            cx.send_request(PromptRequest::new(id, text("hello")))
+                .block_task()
+                .await?;
+            Ok((bad_model, bad_option))
+        })
+        .await;
+    let detail = |e: &AcpError| format!("{e}");
+    assert!(
+        detail(&bad_model).contains("unknown model"),
+        "{bad_model:?}"
+    );
+    assert!(
+        detail(&bad_model).contains("default, fast"),
+        "{bad_model:?}"
+    );
+    assert!(
+        detail(&bad_option).contains("unknown config option"),
+        "{bad_option:?}"
+    );
+    assert!(!seen.text().contains("answered by fast"), "{}", seen.text());
+    assert!(
+        !seen
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::ConfigOptionUpdate(_))),
+        "nothing changed, so nothing is announced"
+    );
+}
+
+// The chosen model is saved with the session: loading it selects that model again.
+#[tokio::test]
+async fn a_loaded_session_keeps_the_model_it_was_switched_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = bee::session::history::SessionStore::new(store_dir.path().join("sessions"));
+    let id = with_client_and_store(
+        Arc::new(picker_factory()),
+        Arc::new(Seen::default()),
+        Some(store.clone()),
+        async |cx| {
+            let id = new_session(&cx, &cwd).await?;
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                "model",
+                "fast",
+            ))
+            .block_task()
+            .await?;
+            Ok(id)
+        },
+    )
+    .await;
+    let loaded = with_client_and_store(
+        Arc::new(picker_factory()),
+        Arc::new(Seen::default()),
+        Some(store),
+        async |cx| {
+            let r = cx
+                .send_request(LoadSessionRequest::new(id.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            Ok(r.config_options.expect("config options"))
+        },
+    )
+    .await;
+    assert_eq!(model_option(&loaded).0, "fast");
 }

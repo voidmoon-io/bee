@@ -127,6 +127,23 @@ impl ContextManager {
         ))
     }
 
+    /// Point the manager at another model mid-session (an ACP client switching the session's model):
+    /// the window, the limits resolved against it and the byte ratio's starting point become the new
+    /// model's; what the manager knows about the conversation — its summary, head and stubs — stays.
+    /// On an error the manager is unchanged. The `String` is as for [`for_session`](Self::for_session).
+    pub fn retarget(
+        &mut self,
+        inputs: &ContextInputs,
+        model_id: &str,
+    ) -> Result<Option<String>, ConfigError> {
+        let (fresh, notice) = Self::for_session(inputs, None, model_id)?;
+        self.cfg = fresh.cfg;
+        self.budget = fresh.budget;
+        self.ratio = fresh.ratio;
+        self.last_media_tokens = 0;
+        Ok(notice)
+    }
+
     pub fn budget(&self) -> &ContextBudget {
         &self.budget
     }
@@ -472,6 +489,22 @@ mod tests {
         ContextManager::for_session(&inputs, None, "mock/scripted")
             .unwrap()
             .0
+    }
+
+    // Switching a session's model recomputes the budget from the new model's window.
+    #[test]
+    fn retarget_takes_the_new_models_window() {
+        let mut ctx = manager(200_000);
+        let inputs = ContextInputs {
+            provider_window: Some(32_000),
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(ctx.retarget(&inputs, "mock/small").unwrap(), None);
+        assert_eq!(ctx.budget().window, 32_000);
+        let unknown = ContextInputs::default();
+        let notice = ctx.retarget(&unknown, "acme/unknown-model").unwrap();
+        assert!(notice.is_some_and(|n| n.contains("acme/unknown-model")));
     }
 
     #[test]

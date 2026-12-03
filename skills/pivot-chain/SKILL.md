@@ -39,8 +39,10 @@ Never ask "what did we miss" or "how could this be exploited". Ask for technique
   not the impact. Omit `snapshot` when there is no source.
 - Prove impact with a harness check, never by reading output yourself: `repro_run` with an
   `impact.stdout_contains` signal, or `http_impact` comparing the exploiting exchange with a
-  control that differs only by not exploiting. Report `impact-signal-seen` only when that check
-  returned `impact_supported: supported`.
+  control that differs only by not exploiting (same method, host and path; the query may
+  differ). The impact signal must be something only the impact produces, never a value you sent
+  in the input or request: both tools refuse a signal they find there. Report
+  `impact-signal-seen` only when that check returned `impact_supported: supported`.
 - Check preconditions before running the attack itself.
 - HTTP: stay inside target scope. Don't send state-changing requests unless consent is
   granted.

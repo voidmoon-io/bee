@@ -60,6 +60,7 @@ pub async fn handle(
     if let Err(r) = scope
         .check_testable(&host, port)
         .and_then(|_| scope.check_host_header(&hosts, &host, port))
+        .and_then(|_| scope.check_method(Some(req.method().as_str()), &host, port))
     {
         worker.refuse(&r, Some(&ctx.call_id));
         return refusal_response(&r);
@@ -104,6 +105,7 @@ pub async fn handle_inspected(
     if let Err(r) = scope
         .check_testable(&host, port)
         .and_then(|_| scope.check_host_header(&hosts, &host, port))
+        .and_then(|_| scope.check_method(Some(req.method().as_str()), &host, port))
     {
         worker.refuse(&r, Some(&ctx.call_id));
         return refusal_response(&r);
@@ -328,11 +330,20 @@ async fn relay(
         // A rewritten request is checked again: a rule cannot move traffic out of scope.
         let mut whole = h.clone();
         whole.extend_from_slice(&b);
-        if let Err(r) = worker.scope().check_host_header(
-            &super::raw::request_authorities(&whole),
-            &rec.host,
-            rec.port,
-        ) {
+        // So is its method: a rule that rewrites `GET` into `DELETE` is refused like the model
+        // sending `DELETE` itself.
+        let scope = worker.scope();
+        if let Err(r) = scope
+            .check_host_header(
+                &super::raw::request_authorities(&whole),
+                &rec.host,
+                rec.port,
+            )
+            .and_then(|_| {
+                let (method, _) = super::raw::request_line(&whole);
+                scope.check_method(method.as_deref(), &rec.host, rec.port)
+            })
+        {
             worker.refuse(&r, Some(&ctx.call_id));
             return refusal_response(&r);
         }

@@ -12,9 +12,16 @@ use serde_json::json;
 
 const TOOLS: &[&str] = &["http_send", "http_replay", "http_sitemap"];
 
+/// These tests send `POST`, which the default `[policy.http]` methods refuse (harness-factory 09).
 async fn session(http: std::net::SocketAddr) -> Session {
     Session::start(
-        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        scope(
+            &format!(
+                "targets = [\"127.0.0.1:{}\"]\nmethods = [\"GET\", \"HEAD\", \"POST\"]",
+                http.port()
+            ),
+            &[],
+        ),
         &[],
         TOOLS,
     )

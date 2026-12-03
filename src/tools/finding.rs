@@ -20,7 +20,8 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::findings::{
-    fold, record, Finding, FindingId, FindingSource, Ledger, LedgerError, Sighting, View,
+    fold, record, Finding, FindingId, FindingSource, Impact, Ledger, LedgerError, ReceiptSummary,
+    Sighting, View, IMPACT_TOOLS,
 };
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
@@ -111,6 +112,7 @@ impl RecordFinding {
             Ok(refs) => refs,
             Err(e) => return ToolResult::invalid_args("record_finding", e),
         };
+        let mut receipts = Vec::with_capacity(receipt_refs.len());
         if !receipt_refs.is_empty() {
             let Some(store) = &self.evidence else {
                 return failed(
@@ -118,14 +120,27 @@ impl RecordFinding {
                     "evidence capture is not enabled; enable receipt_get",
                 );
             };
+            // Refuses a receipt from any other session, a subagent's included: a child runs under
+            // its own evidence session, so the parent re-runs the proof rather than citing it.
             if let Err(error) = store.validate_citations(&receipt_refs) {
                 return failed(
                     "record_finding",
                     format!("invalid evidence citation: {error}"),
                 );
             }
+            for id in &receipt_refs {
+                match store.get(id) {
+                    Ok(receipt) => receipts.push(summarize(id, &receipt)),
+                    Err(error) => {
+                        return failed(
+                            "record_finding",
+                            format!("invalid evidence citation: {error}"),
+                        )
+                    }
+                }
+            }
         }
-        let corroborated = !receipt_refs.is_empty() || !refs.is_empty();
+        let impact = Impact::from_receipts(&receipts);
         let mut finding = Finding::new(
             args.path,
             args.class,
@@ -135,9 +150,11 @@ impl RecordFinding {
         );
         finding.reidentify();
         finding.evidence_refs = receipt_refs;
+        finding.receipts = receipts.clone();
+        finding.impact = impact;
 
         let sighting = Sighting {
-            evidence_refs: refs,
+            evidence_refs: refs.clone(),
             run_id: self.run_id.clone(),
             at: OffsetDateTime::now_utc(),
             line: args.line,
@@ -151,8 +168,14 @@ impl RecordFinding {
         };
 
         let mut body = format!("recorded finding {id}");
-        if !corroborated {
+        if receipts.is_empty() && refs.is_empty() {
             body.push_str("\nprose-only evidence: uncorroborated by a harness receipt");
+        }
+        for receipt in &receipts {
+            body.push_str(&format!("\nevidence receipt: {receipt}"));
+        }
+        for reference in &refs {
+            body.push_str(&format!("\nHTTP evidence: {reference}"));
         }
         if let Some(vector) = args.severity_vector {
             body.push_str(&score_and_attach(&self.ledger, &id, &vector));
@@ -161,6 +184,8 @@ impl RecordFinding {
         // sighting means an earlier run — or an earlier turn — already knew about this.
         if let Ok(view) = fold(&self.ledger) {
             if let Some(f) = view.get(&id) {
+                // The folded label, not this call's: an earlier sighting may already have proven it.
+                body.push_str(&format!("\n{}", f.impact));
                 if f.sightings.len() > 1 {
                     body.push_str(&format!(
                         "\nalready known: {} sightings, first seen in run {}",
@@ -255,6 +280,43 @@ impl Tool for RecordFinding {
             Err(error) => failed("record_finding", error),
         }
     }
+}
+
+/// The longest harness field value copied into the ledger. The real values are short enums
+/// (`reproduced`, `not-supported`); anything longer is not one of them and is dropped.
+const MAX_FIELD_BYTES: usize = 32;
+
+/// Read what a receipt is off the receipt itself. Only a successful result is read: an errored or
+/// truncated report has no trustworthy field to copy, so it records the tool alone and cannot
+/// prove impact.
+fn summarize(id: &str, receipt: &crate::evidence::Receipt) -> ReceiptSummary {
+    let mut summary = ReceiptSummary {
+        id: id.to_string(),
+        tool: receipt.tool.clone(),
+        decision: None,
+        impact_supported: None,
+    };
+    if !IMPACT_TOOLS.contains(&receipt.tool.as_str())
+        || receipt.result.is_error
+        || receipt.result.truncated
+    {
+        return summary;
+    }
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(&receipt.result.content) else {
+        return summary;
+    };
+    let field = |key: &str| {
+        report
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| v.len() <= MAX_FIELD_BYTES)
+            .map(str::to_string)
+    };
+    if receipt.tool == "repro_run" {
+        summary.decision = field("decision");
+    }
+    summary.impact_supported = field("impact_supported");
+    summary
 }
 
 /// Score `vector` and append a `Scored` event — the only path that may write a severity (FR-005).
@@ -423,6 +485,7 @@ fn render_list(findings: &[&Finding], view: &View) -> String {
         if let Some(sev) = &f.severity {
             out.push_str(&format!(" · {:.1} {}", sev.score, sev.band));
         }
+        out.push_str(&format!(" · {}", f.impact));
         if let Some(v) = &f.verdict {
             out.push_str(&format!(" · verdict: {}", v.state));
         }
@@ -440,11 +503,8 @@ fn render_list(findings: &[&Finding], view: &View) -> String {
         if f.evidence_refs.is_empty() && http_refs.is_empty() {
             out.push_str("  evidence: prose-only; uncorroborated by a harness receipt\n");
         }
-        if !f.evidence_refs.is_empty() {
-            out.push_str(&format!(
-                "  evidence receipts: {}\n",
-                f.evidence_refs.join(", ")
-            ));
+        for line in f.receipt_lines() {
+            out.push_str(&format!("  evidence receipt: {line}\n"));
         }
         for reference in http_refs {
             out.push_str(&format!("  HTTP evidence: {reference}\n"));
@@ -655,6 +715,223 @@ mod tests {
         assert!(filtered
             .content
             .contains(crate::tools::outcome::CLEAN_PREFIX));
+    }
+
+    fn receipt(store: &crate::evidence::EvidenceStore, tool: &str, content: &str) -> String {
+        let call = crate::provider::ToolCall {
+            id: "c1".into(),
+            name: tool.into(),
+            arguments: json!({}),
+        };
+        store.record(&call, &ToolResult::ok(content)).unwrap()
+    }
+
+    async fn record_citing(
+        tmp: &std::path::Path,
+        store: crate::evidence::EvidenceStore,
+        refs: Vec<String>,
+    ) -> ToolResult {
+        RecordFinding::new(tmp_ledger(tmp), "run-1")
+            .with_evidence(Some(store))
+            .call(
+                json!({
+                    "path": "src/a.rs", "class": "sqli", "title": "t", "evidence": "e",
+                    "evidence_refs": refs
+                }),
+                &sandbox(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_finding_citing_only_a_bash_receipt_is_impact_asserted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::evidence::EvidenceStore::new(tmp.path().join("evidence"), "t");
+        let id = receipt(&store, "bash", "file1\nfile2");
+        let result = record_citing(tmp.path(), store, vec![id.clone()]).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("impact: asserted"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains(&format!("bash {id}")),
+            "{}",
+            result.content
+        );
+
+        let view = fold(&tmp_ledger(tmp.path())).unwrap();
+        assert_eq!(view.findings[0].impact, Impact::Asserted);
+        let list = ListFindings::new(tmp_ledger(tmp.path()))
+            .call(json!({}), &sandbox())
+            .await;
+        assert!(
+            list.content.contains("impact: asserted"),
+            "{}",
+            list.content
+        );
+        assert!(
+            list.content
+                .contains(&format!("evidence receipt: bash {id}")),
+            "{}",
+            list.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finding_citing_a_supported_repro_run_is_impact_proven() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::evidence::EvidenceStore::new(tmp.path().join("evidence"), "t");
+        let id = receipt(
+            &store,
+            "repro_run",
+            r#"{"decision":"reproduced","impact_supported":"supported"}"#,
+        );
+        let result = record_citing(tmp.path(), store, vec![id.clone()]).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("impact: proven"),
+            "{}",
+            result.content
+        );
+
+        let view = fold(&tmp_ledger(tmp.path())).unwrap();
+        let f = &view.findings[0];
+        assert_eq!(f.impact, Impact::Proven);
+        assert_eq!(f.receipts[0].decision.as_deref(), Some("reproduced"));
+        let list = ListFindings::new(tmp_ledger(tmp.path()))
+            .call(json!({}), &sandbox())
+            .await;
+        assert!(list.content.contains("impact: proven"), "{}", list.content);
+        assert!(
+            list.content.contains(&format!(
+                "repro_run {id} decision: reproduced impact_supported: supported"
+            )),
+            "{}",
+            list.content
+        );
+    }
+
+    /// The same tool reporting anything but `supported`, or a different tool reporting it, is not
+    /// proof: the label reads the receipt's tool as well as its field.
+    #[tokio::test]
+    async fn only_a_supported_impact_tool_receipt_proves_impact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::evidence::EvidenceStore::new(tmp.path().join("evidence"), "t");
+        let refs = vec![
+            receipt(
+                &store,
+                "repro_run",
+                r#"{"decision":"reproduced","impact_supported":"not-supported"}"#,
+            ),
+            receipt(&store, "bash", r#"{"impact_supported":"supported"}"#),
+        ];
+        let result = record_citing(tmp.path(), store, refs).await;
+        assert!(
+            result.content.contains("impact: asserted"),
+            "{}",
+            result.content
+        );
+    }
+
+    /// The label is the harness's: there is no argument that sets it, under any spelling.
+    #[tokio::test]
+    async fn the_model_cannot_set_the_impact_label() {
+        for field in ["impact", "receipts"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut args =
+                json!({"path": "src/a.rs", "class": "sqli", "title": "t", "evidence": "e"});
+            args[field] = json!("proven");
+            let result = RecordFinding::new(tmp_ledger(tmp.path()), "run-1")
+                .call(args, &sandbox())
+                .await;
+            assert!(result.is_error, "{field}: {}", result.content);
+            assert!(!tmp_ledger(tmp.path()).log_path().exists());
+        }
+        let schema = RecordFinding::default().schema().parameters;
+        let props = schema["properties"].as_object().unwrap();
+        assert!(!props.contains_key("impact") && !props.contains_key("receipts"));
+    }
+
+    /// A receipt from another session (a subagent runs under its own) is refused, not labeled.
+    #[tokio::test]
+    async fn a_receipt_from_another_session_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("evidence");
+        let child = crate::evidence::EvidenceStore::new(&root, "child");
+        let id = receipt(
+            &child,
+            "repro_run",
+            r#"{"decision":"reproduced","impact_supported":"supported"}"#,
+        );
+        let parent = crate::evidence::EvidenceStore::new(&root, "parent");
+        let result = record_citing(tmp.path(), parent, vec![id]).await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("different session"),
+            "{}",
+            result.content
+        );
+        assert!(!tmp_ledger(tmp.path()).log_path().exists());
+    }
+
+    /// An entry written before per-receipt detail existed: receipt ids, no `receipts`, no `impact`.
+    /// It still folds, reads as asserted, and lists its ids as lacking detail.
+    #[tokio::test]
+    async fn an_entry_without_receipt_detail_still_folds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp_ledger(tmp.path());
+        ledger.ensure_dir().unwrap();
+        let id = FindingId::derive("src/a.rs", "sqli", "t");
+        let receipt_id = format!("sha256:{}", "a".repeat(64));
+        let old = json!({
+            "event": "observed", "id": id, "run_id": "r", "at": "2026-11-01T00:00:00Z",
+            "sighting": {"run_id": "r", "at": "2026-11-01T00:00:00Z"},
+            "finding": {
+                "id": id, "path": "src/a.rs", "class": "sqli", "title": "t", "evidence": "e",
+                "evidence_refs": [receipt_id],
+                "source": {"kind": "tool", "name": "model"}
+            }
+        });
+        std::fs::write(ledger.log_path(), format!("{old}\n")).unwrap();
+
+        let view = fold(&ledger).unwrap();
+        assert_eq!(view.skipped, 0);
+        let f = &view.findings[0];
+        assert_eq!(f.impact, Impact::Asserted);
+        assert!(f.receipts.is_empty());
+        let list = ListFindings::new(ledger).call(json!({}), &sandbox()).await;
+        assert!(
+            list.content.contains("impact: asserted"),
+            "{}",
+            list.content
+        );
+        assert!(
+            list.content
+                .contains(&format!("{receipt_id} (receipt detail not recorded)")),
+            "{}",
+            list.content
+        );
+    }
+
+    /// A later sighting citing proof upgrades the label; a later unproven one does not downgrade it.
+    #[tokio::test]
+    async fn proof_on_any_sighting_labels_the_finding_proven() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::evidence::EvidenceStore::new(tmp.path().join("evidence"), "t");
+        let bash = receipt(&store, "bash", "ls");
+        let proof = receipt(
+            &store,
+            "http_impact",
+            r#"{"id":"E1","impact_supported":"supported"}"#,
+        );
+        record_citing(tmp.path(), store.clone(), vec![bash.clone()]).await;
+        record_citing(tmp.path(), store.clone(), vec![proof]).await;
+        record_citing(tmp.path(), store, vec![bash]).await;
+        let view = fold(&tmp_ledger(tmp.path())).unwrap();
+        assert_eq!(view.findings[0].impact, Impact::Proven);
+        assert_eq!(view.findings[0].receipts.len(), 2);
     }
 
     #[cfg(feature = "cvss")]

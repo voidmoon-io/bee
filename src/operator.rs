@@ -61,6 +61,9 @@ pub struct ConsentRequest {
     /// Interception targets to add to the session's target scope (019 US3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_targets: Vec<String>,
+    /// Request methods to allow to the session's targets (harness-factory 09).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_methods: Vec<String>,
     /// The model turn the request was made on; 0 at start-up.
     pub turn: u32,
 }
@@ -75,6 +78,7 @@ impl ConsentRequest {
             exec: delta.exec.clone(),
             net: delta.net.clone(),
             http_targets: delta.http_targets.clone(),
+            http_methods: delta.http_methods.clone(),
             turn,
         }
     }
@@ -87,7 +91,9 @@ impl ConsentRequest {
                 GrantOrigin::SkillRequires { skill } | GrantOrigin::Startup { skill } => skill,
                 GrantOrigin::ReactiveDenial { .. } => "reactive-denial",
                 GrantOrigin::Explicit => "explicit",
-                GrantOrigin::ProxyRefusal { .. } => "proxy-refusal",
+                GrantOrigin::ProxyRefusal { .. } | GrantOrigin::ProxyMethodRefusal { .. } => {
+                    "proxy-refusal"
+                }
                 GrantOrigin::Subagent { inner, .. } => of(inner),
             }
         }
@@ -146,6 +152,12 @@ impl ConsentRequest {
             lines.push(format!(
                 "  http target: {} (testable through the proxy)",
                 safe(target)
+            ));
+        }
+        for method in &self.http_methods {
+            lines.push(format!(
+                "  http method: {} (may be sent to every http target; it can change state there)",
+                safe(method)
             ));
         }
         lines
@@ -236,6 +248,9 @@ fn origin_text(origin: &GrantOrigin) -> String {
         GrantOrigin::ProxyRefusal { host, port, .. } => {
             format!("proxy refusal {}:{port}", safe(host))
         }
+        GrantOrigin::ProxyMethodRefusal {
+            method, host, port, ..
+        } => format!("proxy refusal of {} {}:{port}", safe(method), safe(host)),
         GrantOrigin::Explicit => "explicit request".to_string(),
         GrantOrigin::Subagent { agent, inner } => {
             format!("subagent '{}' — {}", safe(agent), origin_text(inner))
@@ -741,6 +756,7 @@ mod tests {
             exec: vec!["/bin/true".into()],
             net: vec!["10.0.0.1:443".into()],
             http_targets: vec!["app.test:443".into()],
+            http_methods: vec!["POST".into()],
             turn: 3,
         }
     }
@@ -755,6 +771,7 @@ mod tests {
             "network: connect 10.0.0.1:443",
             "exec: /bin/true",
             "http target: app.test:443",
+            "http method: POST",
         ] {
             assert!(lines.contains(needle), "{needle} missing from:\n{lines}");
         }

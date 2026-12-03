@@ -12,7 +12,6 @@
 
 use crate::call::CallOutcome;
 use crate::provider::{Conversation, Message, Provenance, ToolCall};
-use crate::proxy_event::ProxyEventKind;
 
 use super::budget;
 
@@ -67,8 +66,11 @@ impl CallNote {
             outcome
                 .proxy_events
                 .iter()
-                .filter(|e| e.kind == ProxyEventKind::RefusedOutOfScope)
-                .map(|e| format!("proxy refused {}:{} (out of scope)", e.host, e.port)),
+                .filter(|e| e.is_widenable_refusal())
+                .map(|e| match e.refused_method() {
+                    Some(m) => format!("proxy refused {m} to {}:{} (method)", e.host, e.port),
+                    None => format!("proxy refused {}:{} (out of scope)", e.host, e.port),
+                }),
         );
         let result = &outcome.result;
         let state = if outcome.refused_by_hook.is_some() {

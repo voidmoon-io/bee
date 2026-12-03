@@ -15,6 +15,7 @@ acp-two-sessions-isolated
 acp-cancel
 acp-consent
 episode-allow
+job-scope
 episode-file-deny
 exec-allow
 exec-deny

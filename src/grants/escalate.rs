@@ -109,6 +109,7 @@ pub async fn escalate(
         || !delta.exec.is_empty()
         || !delta.net.is_empty()
         || !delta.http_targets.is_empty()
+        || !delta.http_methods.is_empty()
         || delta.tools.iter().any(|t| !registry.contains(t));
     if !has_new_authority {
         return EscalateOutcome::AlreadyHeld;
@@ -139,7 +140,6 @@ pub async fn escalate(
 
     // 3. Apply the lease (re-validates ⊆ ceiling and recomputes `active`).
     let tools = delta.tools.clone();
-    let http_targets = delta.http_targets.clone();
     let mut candidate = active.clone();
     let id = match candidate.try_apply(origin, delta, ttl, turn) {
         Ok(id) => id,
@@ -152,7 +152,8 @@ pub async fn escalate(
             return EscalateOutcome::Refused(format!("reload failed: {e}"));
         }
     }
-    if !http_targets.is_empty() {
+    // A target or a method widening changes what the proxy enforces, not only the kernel.
+    if candidate.active().http != active.active().http {
         let guard = sandbox.policy_update_guard();
         let updated = sandbox.apply_http_scope(candidate.active()).await;
         guard.finish();
@@ -261,8 +262,9 @@ pub(crate) async fn lifecycle_step(
 // call protocol (024 FR-017). What stays here is the widen cycle itself and the hooks that propose
 // grants.
 
-/// Proposes exactly the refused `host:port` as a target-scope widening (019 US3). Gated like the
-/// kernel-denial hook: on only where a ceiling authorises widening at all.
+/// Proposes exactly what the proxy refused: the `host:port` as a target-scope widening (019 US3), or
+/// for a `refused_method` the method (harness-factory 09). Gated like the kernel-denial hook: on
+/// only where a ceiling authorises widening at all.
 pub struct ProxyRefusalHook {
     pub enabled: bool,
 }
@@ -274,6 +276,16 @@ impl LoopHook for ProxyRefusalHook {
     }
 
     async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+        if let StepEvent::ProxyRefusal {
+            method: Some(method),
+            ..
+        } = ev
+        {
+            return Flow::Escalate(GrantDelta {
+                http_methods: vec![(*method).to_string()],
+                ..Default::default()
+            });
+        }
         if let StepEvent::ProxyRefusal { host, port, .. } = ev {
             let hp = bee_core::HostPort {
                 host: (*host).to_string(),

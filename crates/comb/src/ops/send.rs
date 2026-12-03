@@ -110,7 +110,11 @@ pub async fn send(
             )
             .await?;
         if let Outcome::Refused { kind } = &sent.record.outcome {
-            let refused = Some(Refusal::from_proxy(kind, &target));
+            let refused = Some(Refusal::from_proxy(
+                kind,
+                &target,
+                sent.record.method.as_deref(),
+            ));
             return Ok(SendResult {
                 last: sent,
                 hops,

@@ -24,7 +24,8 @@ pub struct Plan {
     pub comparison_snapshot: Option<String>,
     /// A second signal that shows the bug's *impact*, not just its behavior: something only the
     /// impact produces (a canary read back, a privileged id). Checked on every positive and every
-    /// control; without it, `impact_supported` stays `unknown`.
+    /// control; without it, `impact_supported` stays `unknown`. Refused when it occurs in `input`:
+    /// an echoed input is behavior, not impact.
     #[serde(default)]
     pub impact: Option<ImpactSignal>,
 }
@@ -111,6 +112,16 @@ pub fn validate(plan: &Plan, profile: &ReproductionProfile) -> Result<(), String
     if let Some(impact) = &plan.impact {
         if impact.stdout_contains.is_empty() || impact.stdout_contains.len() > 1024 {
             return Err("impact.stdout_contains must be nonempty and at most 1024 bytes".into());
+        }
+        // A probe that echoes its input would "show" a signal the plan put there itself: that is
+        // behavior, not impact. Only the impact signal is checked; the behavior signal may be a
+        // reflection. Encodings the probe might decode (base64, escapes) are not undone here.
+        if plan.input.contains(impact.stdout_contains.as_str()) {
+            return Err(
+                "impact.stdout_contains occurs in input; an echoed value shows behavior, \
+                 not impact — pick a signal only the impact produces"
+                    .into(),
+            );
         }
     }
     if plan.input == plan.control_input {

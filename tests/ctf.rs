@@ -219,6 +219,7 @@ fn score_report_counts_techniques() {
         compactions: Vec::new(),
         summary_usage: None,
         sandbox_backend: None,
+        lessons: None,
         http_scope: None,
         scenario_id: "s".into(),
         model_id: "mock/x".into(),

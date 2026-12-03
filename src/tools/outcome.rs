@@ -102,6 +102,12 @@ pub enum UnavailableReason {
     EgressOnly { host: String },
     /// A `[policy.http.limits]` bound would be exceeded (019, FR-021).
     LimitExceeded { limit: String, value: u64 },
+    /// The request's method is not in `[policy.http].methods` (harness-factory 09).
+    MethodNotAllowed {
+        method: String,
+        host: String,
+        port: u16,
+    },
 }
 
 impl std::fmt::Display for UnavailableReason {
@@ -180,6 +186,12 @@ impl std::fmt::Display for UnavailableReason {
             UnavailableReason::LimitExceeded { limit, value } => {
                 write!(f, "would exceed [policy.http.limits] {limit} ({value})")
             }
+            UnavailableReason::MethodNotAllowed { method, host, port } => write!(
+                f,
+                "method {} to {host}:{port} is not in [policy.http] methods (refused by the proxy \
+                 layer); allowing it requires operator approval",
+                method.escape_debug()
+            ),
             UnavailableReason::LanguageRequiresBuild { lang, supported } => {
                 write!(
                     f,
@@ -214,6 +226,7 @@ impl UnavailableReason {
             UnavailableReason::OutOfScope { .. } => "out_of_scope",
             UnavailableReason::EgressOnly { .. } => "egress_only",
             UnavailableReason::LimitExceeded { .. } => "limit_exceeded",
+            UnavailableReason::MethodNotAllowed { .. } => "method_not_allowed",
         }
     }
 

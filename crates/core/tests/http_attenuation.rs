@@ -5,7 +5,7 @@
 //! insecure_upstream or limits. Completeness: a child built as a subset by construction is accepted.
 //! Silence inherits: a child that omits `[policy.http]` gets the parent's, never "no limits".
 
-use bee_core::policy::{HostPattern, HostPort, HttpLimits, HttpPolicy};
+use bee_core::policy::{HostPattern, HostPort, HttpLimits, HttpMethod, HttpPolicy};
 use bee_core::Policy;
 use proptest::prelude::*;
 
@@ -36,6 +36,7 @@ fn parent_http() -> HttpPolicy {
         egress: vec![hp("crates.io", 443)],
         inspect: vec![pat("*.app.test"), pat("a.test")],
         insecure_upstream: vec![pat("*.app.test")],
+        methods: None,
         limits: HttpLimits {
             rps: 10,
             concurrency: 4,
@@ -203,6 +204,7 @@ fn parent_of(targets: Vec<HostPort>, egress: Vec<HostPort>) -> HttpPolicy {
         egress,
         inspect: vec![],
         insecure_upstream: vec![],
+        methods: None,
         limits: HttpLimits::default(),
     }
 }
@@ -272,4 +274,92 @@ proptest! {
             prop_assert!(c.max_body_bytes <= p.max_body_bytes && c.store_cap_bytes <= p.store_cap_bytes);
         }
     }
+}
+
+// ── harness-factory 09: request methods ─────────────────────────────────────────────────────────
+
+fn methods(ms: &[&str]) -> Option<Vec<HttpMethod>> {
+    Some(
+        ms.iter()
+            .map(|m| HttpMethod::try_from(m.to_string()).unwrap())
+            .collect(),
+    )
+}
+
+fn with_methods(ms: Option<Vec<HttpMethod>>) -> HttpPolicy {
+    HttpPolicy {
+        methods: ms,
+        ..parent_http()
+    }
+}
+
+#[test]
+fn methods_default_to_the_safe_ones_and_parse_upper_cased() {
+    let p =
+        Policy::from_toml("[policy]\nname = \"p\"\n[policy.http]\ntargets = [\"a.test:443\"]\n")
+            .unwrap();
+    let h = p.http.unwrap();
+    assert_eq!(h.methods, None, "absent stays absent");
+    assert_eq!(Some(h.methods()), methods(&["GET", "HEAD", "OPTIONS"]));
+
+    let p = Policy::from_toml(
+        "[policy]\nname = \"p\"\n[policy.http]\ntargets = [\"a.test:443\"]\nmethods = [\"get\", \"POST\"]\n",
+    )
+    .unwrap();
+    assert_eq!(p.http.unwrap().methods, methods(&["GET", "POST"]));
+
+    for bad in ["\"\"", "\"GE T\"", "\"POST\\r\\n\""] {
+        let toml = format!(
+            "[policy]\nname = \"p\"\n[policy.http]\ntargets = [\"a.test:443\"]\nmethods = [{bad}]\n"
+        );
+        assert!(Policy::from_toml(&toml).is_err(), "{bad} must not parse");
+    }
+}
+
+#[test]
+fn a_child_cannot_list_a_method_its_parent_does_not_allow() {
+    // The parent lists none, so it allows the default: POST is a widening.
+    let parent = policy(Some(parent_http()));
+    let err = parent
+        .derive(policy(Some(with_methods(methods(&["GET", "POST"])))))
+        .unwrap_err();
+    assert!(err.to_string().contains("http.methods:POST"), "{err}");
+
+    // A narrower list is a subset.
+    let child = parent
+        .derive(policy(Some(with_methods(methods(&["GET"])))))
+        .unwrap();
+    assert_eq!(child.http.unwrap().methods, methods(&["GET"]));
+
+    // Under a parent that allows POST, a child may ask for it.
+    let parent = policy(Some(with_methods(methods(&["GET", "HEAD", "POST"]))));
+    let child = parent
+        .derive(policy(Some(with_methods(methods(&["POST"])))))
+        .unwrap();
+    assert_eq!(child.http.unwrap().methods, methods(&["POST"]));
+}
+
+#[test]
+fn a_child_section_without_methods_gets_the_default_never_the_parents_wider_list() {
+    // The operator's ceiling allows DELETE; a project policy that names its own `[policy.http]` but
+    // no methods gets the default — DELETE stays a grant to be consented to.
+    let parent = policy(Some(with_methods(methods(&[
+        "GET", "HEAD", "OPTIONS", "DELETE",
+    ]))));
+    let child = parent.derive(policy(Some(parent_http()))).unwrap();
+    let h = child.http.unwrap();
+    assert_eq!(h.methods, None);
+    assert!(!h.methods().iter().any(|m| m.as_str() == "DELETE"));
+
+    // A parent narrower than the default narrows the child's default too.
+    let parent = policy(Some(with_methods(methods(&["GET"]))));
+    let child = parent.derive(policy(Some(parent_http()))).unwrap();
+    assert_eq!(child.http.unwrap().methods, methods(&["GET"]));
+}
+
+#[test]
+fn an_absent_child_section_inherits_the_parents_methods() {
+    let parent = policy(Some(with_methods(methods(&["GET", "POST"]))));
+    let child = parent.derive(policy(None)).unwrap();
+    assert_eq!(child.http.unwrap().methods, methods(&["GET", "POST"]));
 }

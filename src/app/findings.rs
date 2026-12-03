@@ -147,11 +147,14 @@ fn render(
         ));
         if let Some(sev) = &f.severity {
             out.push_str(&format!(
-                "    severity {:.1} ({}) — {}\n",
+                "    severity {:.1} ({}) — {} — {}\n",
                 sev.score,
                 sev.band,
-                safe_line(&sev.vector)
+                safe_line(&sev.vector),
+                f.impact
             ));
+        } else {
+            out.push_str(&format!("    {}\n", f.impact));
         }
         if let Some(level) = &f.advisory_level {
             out.push_str(&format!(
@@ -180,11 +183,8 @@ fn render(
             safe_line(&f.source.to_string())
         ));
         out.push_str(&format!("    {}\n", safe_line(&f.evidence)));
-        if !f.evidence_refs.is_empty() {
-            out.push_str(&format!(
-                "    evidence receipts: {}\n",
-                safe_line(&f.evidence_refs.join(", "))
-            ));
+        for line in f.receipt_lines() {
+            out.push_str(&format!("    evidence receipt: {}\n", safe_line(&line)));
         }
         // Cited exchanges (019 US8), resolved now: one evicted or gone since reads as `missing`.
         let mut refs: Vec<&String> = f.sightings.iter().flat_map(|s| &s.evidence_refs).collect();

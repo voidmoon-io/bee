@@ -233,6 +233,9 @@ fn call_error(id: Value, e: CallError) -> Value {
                 Refusal::LimitExceeded { limit, value } => {
                     json!({ "kind": "limit_exceeded", "limit": limit, "value": value })
                 }
+                Refusal::Method { method, host, port } => {
+                    json!({ "kind": "method_not_allowed", "method": method, "host": host, "port": port })
+                }
             };
             json!({ "id": id, "ok": false, "error": {
                 "code": "refused", "message": note.unwrap_or_default(), "refusal": refusal } })

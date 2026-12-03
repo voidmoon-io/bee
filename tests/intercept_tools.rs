@@ -20,6 +20,9 @@ const TOOLS: &[&str] = &[
     "bash",
 ];
 
+/// `extra` for a test that sends `POST`, which the default methods refuse (harness-factory 09).
+const ALLOW_POST: &str = "methods = [\"GET\", \"HEAD\", \"POST\"]";
+
 async fn session_for(http: std::net::SocketAddr, extra: &str) -> Session {
     Session::start(
         scope(
@@ -37,7 +40,7 @@ async fn session_for(http: std::net::SocketAddr, extra: &str) -> Session {
 #[tokio::test]
 async fn a_structured_post_returns_a_bounded_summary() {
     let (http, _, _fx) = vuln_target::start_with(false);
-    let mut s = session_for(http, "").await;
+    let mut s = session_for(http, ALLOW_POST).await;
     let (r, _) = s
         .call(
             "http_send",
@@ -202,7 +205,7 @@ async fn an_out_of_scope_send_is_refused_naming_the_layer() {
 #[tokio::test]
 async fn history_filters_and_attributes() {
     let (http, _, _fx) = vuln_target::start_with(false);
-    let mut s = session_for(http, "").await;
+    let mut s = session_for(http, ALLOW_POST).await;
     let base = format!("http://127.0.0.1:{}", http.port());
     for i in 0..14 {
         let path = match i % 3 {

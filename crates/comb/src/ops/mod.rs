@@ -13,7 +13,9 @@ pub mod send;
 pub mod sitemap;
 
 pub use fuzz_run::{fuzz, template_from, FuzzResult, FuzzSpec};
-pub use read::{read_exchange, response_text, scope_view, Part, ResponseText};
+pub use read::{
+    read_exchange, request_text, response_text, scope_view, Part, RequestText, ResponseText,
+};
 pub use replay::{replay, side_of, stored_request, ReplayResult, ReplaySpec};
 pub use send::{build_request, send, Hop, Preview, SendResult, SendSpec, StructuredRequest};
 pub use sitemap::{sitemap, SitemapQuery};
@@ -76,12 +78,24 @@ pub enum Refusal {
         limit: String,
         value: u64,
     },
+    /// The request's method is not in `[policy.http].methods` (harness-factory 09).
+    Method {
+        method: String,
+        host: String,
+        port: u16,
+    },
 }
 
 impl Refusal {
-    /// The refusal a proxy event of `kind` on `target` stands for.
-    pub fn from_proxy(kind: &ProxyEventKind, target: &RawTarget) -> Refusal {
+    /// The refusal a proxy event of `kind` on `target` stands for; `method` is the refused
+    /// request's.
+    pub fn from_proxy(kind: &ProxyEventKind, target: &RawTarget, method: Option<&str>) -> Refusal {
         match kind {
+            ProxyEventKind::RefusedMethod => Refusal::Method {
+                method: method.unwrap_or("").to_string(),
+                host: target.host.clone(),
+                port: target.port,
+            },
             ProxyEventKind::RefusedEgressOnly => Refusal::EgressOnly {
                 host: target.host.clone(),
             },

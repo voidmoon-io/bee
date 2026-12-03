@@ -146,6 +146,11 @@ impl Budget {
     }
 }
 
+/// The operator's `[accounts]` table (harness-factory 05): named credential sets, each a path the
+/// operator keeps its sign-in material under. An agent that declares `account: <name>` is denied
+/// every other entry's path, so a replayer using the second account cannot read the first's.
+pub type Accounts = BTreeMap<String, PathBuf>;
+
 /// A progress sink that can be shared with a child loop.
 pub type SharedProgress = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -171,6 +176,8 @@ pub struct Delegation {
     pub models: BTreeMap<String, Arc<dyn Model>>,
     /// The operator's cap on one subagent's spend (`[delegation] max_spend_usd`).
     pub max_spend_usd: Option<f64>,
+    /// The operator's `[accounts]`: what an agent's `account:` names, and what the others deny.
+    pub accounts: Accounts,
 }
 
 impl Delegation {
@@ -187,7 +194,14 @@ impl Delegation {
             harness_env: Vec::new(),
             models: BTreeMap::new(),
             max_spend_usd: None,
+            accounts: Accounts::new(),
         }
+    }
+
+    /// These settings offering the operator's `[accounts]` to agents that declare one.
+    pub fn with_accounts(mut self, accounts: Accounts) -> Self {
+        self.accounts = accounts;
+        self
     }
 
     /// These settings passing `keys` to every harness subagent, valued from bee's environment.
@@ -352,6 +366,16 @@ async fn run_inner(
             name: req.agent.clone(),
         });
     };
+    // harness-factory 05: a reviewer's task is a path and evidence ids. A longer prompt is where the
+    // delegating model's own instructions would ride in, so it is refused, never cut.
+    if let Some(max_bytes) = agent.max_task_bytes {
+        if req.prompt.len() > max_bytes {
+            return refuse(RefusalReason::TaskTooLong {
+                bytes: req.prompt.len(),
+                max_bytes,
+            });
+        }
+    }
     // FR-025, the loop's half: the tool is also left out of a child at the limit (R10).
     if cfg.depth >= cfg.max_depth {
         return refuse(RefusalReason::DepthExceeded {
@@ -394,13 +418,22 @@ async fn run_inner(
         }
     }
     // FR-009/FR-010: the child's policy is proven ⊆ the parent's before any scope exists.
-    let derived = match parent_policy.derive(agent.requested_policy()) {
+    let mut derived = match parent_policy.derive(agent.requested_policy()) {
         Ok(p) => p,
         Err(e) => {
             return refuse(RefusalReason::OverGrant {
                 detail: e.to_string(),
             })
         }
+    };
+    // harness-factory 05: an agent on its own account is denied every other one — in its policy,
+    // and in the ceiling it may widen to, so no denial can be escalated back into the first account.
+    let mut escalation_ceiling = parent_policy.clone();
+    let account_path = match apply_account(&cfg.accounts, agent, &mut derived)
+        .and_then(|p| apply_account(&cfg.accounts, agent, &mut escalation_ceiling).map(|_| p))
+    {
+        Ok(p) => p,
+        Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
     };
     let instructions = match agent.body() {
         Ok(b) => b,
@@ -436,6 +469,8 @@ async fn run_inner(
         .clone()
         .with_policy(&child_policy);
     deps.spend = spend.clone();
+    // The child's background jobs are its own, killed before its scope goes.
+    deps.jobs = Arc::default();
     // hf-12: the pivot-test cap, counted by the child's `hunt_checkpoint`. An inherited cap is kept,
     // so a child cannot reset its own count by delegating again with a fresh one.
     #[cfg(feature = "source")]
@@ -584,7 +619,11 @@ async fn run_inner(
     let scenario = Scenario {
         id: format!("subagent-{}", req.agent),
         policy_path: Default::default(),
-        system_prompt: optional_tools_note(instructions, &dropped),
+        system_prompt: account_note(
+            optional_tools_note(instructions, &dropped),
+            agent.account.as_deref(),
+            account_path.as_deref(),
+        ),
         task,
         turn_limit: agent.turn_limit,
         // The child shares the parent's wall clock (FR-023); never a later deadline.
@@ -618,12 +657,13 @@ async fn run_inner(
             if worktree.is_some() {
                 child_escalation_isolated(parent, &req.agent, &child_policy)
             } else {
-                child_escalation(parent, &req.agent, parent_policy, &derived)
+                child_escalation(parent, &req.agent, &escalation_ceiling, &derived)
             }
         }),
         ..LoopOptions::default()
     };
     let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
+    registry.deps().jobs.shutdown().await;
 
     // The worker stops before its proxy scope goes, as a session's does.
     #[cfg(feature = "intercept")]
@@ -945,6 +985,69 @@ fn optional_tools_note(instructions: String, dropped: &[&str]) -> String {
         "{instructions}\n\n[bee] Not available in this session: {}. Work with the tools you have.",
         dropped.join(", ")
     )
+}
+
+/// Apply `agent`'s `account:` to `policy`: deny every other `[accounts]` entry's path, and return
+/// the agent's own. An agent that declares none is left as it is. `Err` names why the accounts
+/// cannot be kept apart: the account is not configured, a path is not absolute, or two overlap.
+fn apply_account(
+    accounts: &Accounts,
+    agent: &crate::skills::Agent,
+    policy: &mut bee_core::Policy,
+) -> Result<Option<PathBuf>, String> {
+    let Some(name) = agent.account.as_deref() else {
+        return Ok(None);
+    };
+    let Some(own) = accounts.get(name) else {
+        return Err(format!(
+            "agent '{}' uses account '{name}', which [accounts] does not configure (configured: \
+             {})",
+            agent.name,
+            if accounts.is_empty() {
+                "none".to_string()
+            } else {
+                accounts.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        ));
+    };
+    for (other, path) in accounts {
+        if !path.is_absolute() {
+            return Err(format!(
+                "[accounts] {other} = '{}' is not an absolute path",
+                path.display()
+            ));
+        }
+        if other == name {
+            continue;
+        }
+        if path.starts_with(own) || own.starts_with(path) {
+            return Err(format!(
+                "[accounts] '{name}' and '{other}' overlap ('{}', '{}'): one cannot be denied \
+                 without the other",
+                own.display(),
+                path.display()
+            ));
+        }
+        let Some(key) = path.to_str() else {
+            return Err(format!("[accounts] {other}: the path is not UTF-8"));
+        };
+        policy
+            .filesystem
+            .insert(key.to_string(), bee_core::Access::Deny);
+    }
+    Ok(Some(own.clone()))
+}
+
+/// Tell an agent on its own account where that account is, since its task names none.
+fn account_note(instructions: String, name: Option<&str>, path: Option<&Path>) -> String {
+    match (name, path) {
+        (Some(name), Some(path)) => format!(
+            "{instructions}\n\n[bee] Your account is '{name}': its credentials are under {}. Every \
+             other account is denied to you.",
+            path.display()
+        ),
+        _ => instructions,
+    }
 }
 
 fn append_worktree_note(content: &mut String, kept_worktree: Option<&str>) {
@@ -1500,6 +1603,10 @@ fn refused(agent: &str, depth: u32, reason: RefusalReason) -> Delegated {
             format!("delegation depth limit ({max_depth}) reached")
         }
         RefusalReason::Unavailable { detail } => detail.clone(),
+        RefusalReason::TaskTooLong { bytes, max_bytes } => format!(
+            "the task prompt is {bytes} bytes and this agent takes at most {max_bytes}: pass \
+             paths and evidence ids, not instructions"
+        ),
     };
     Delegated {
         result: ToolResult::error(format!("subagent '{agent}' — REFUSED: {why}. Nothing ran.")),
@@ -2362,6 +2469,93 @@ mod tests {
             8,
             "two turns drawn: one ran, one was stopped"
         );
+    }
+
+    /// harness-factory 05: an agent on the second account is denied the first, in its policy and
+    /// in the ceiling it may widen to; it keeps the second.
+    #[test]
+    fn an_agent_on_the_second_account_cannot_reach_the_first() {
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "replayer",
+            "tools: [read_file]\nturn-limit: 2\naccount: second\n",
+        );
+        write_agent_def(temp.path(), "reader", "tools: [read_file]\nturn-limit: 2\n");
+        let agents = SkillRegistry::discover(&[temp.path().to_path_buf()]);
+        let replayer = agents.agent("replayer").unwrap();
+        let accounts = Accounts::from([
+            ("first".to_string(), PathBuf::from("/accounts/first")),
+            ("second".to_string(), PathBuf::from("/accounts/second")),
+        ]);
+        let parent = policy(&[
+            ("/accounts", Access::Read),
+            (":project_root", Access::Write),
+        ]);
+
+        let mut child = parent.derive(replayer.requested_policy()).unwrap();
+        let own = apply_account(&accounts, replayer, &mut child).unwrap();
+        assert_eq!(own, Some(PathBuf::from("/accounts/second")));
+        assert_eq!(child.filesystem.get("/accounts/first"), Some(&Access::Deny));
+        assert_eq!(child.filesystem.get("/accounts/second"), None);
+        // Its own account is still readable: asking for it derives; asking for the first does not.
+        assert!(child
+            .derive(policy(&[("/accounts/second", Access::Read)]))
+            .is_ok());
+        let err = child
+            .derive(policy(&[("/accounts/first", Access::Read)]))
+            .unwrap_err();
+        assert!(err.to_string().contains("denies"), "{err}");
+
+        // The widening ceiling carries the same deny, so a denial cannot be escalated back into it.
+        let mut ceiling = parent.clone();
+        apply_account(&accounts, replayer, &mut ceiling).unwrap();
+        assert!(ceiling
+            .derive(policy(&[("/accounts/first", Access::Read)]))
+            .is_err());
+
+        // An agent that declares no account is left as it was.
+        let reader = agents.agent("reader").unwrap();
+        let mut plain = parent.clone();
+        assert_eq!(apply_account(&accounts, reader, &mut plain).unwrap(), None);
+        assert_eq!(plain.filesystem, parent.filesystem);
+    }
+
+    #[test]
+    fn accounts_that_cannot_be_kept_apart_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "replayer",
+            "tools: [read_file]\nturn-limit: 2\naccount: second\n",
+        );
+        let agents = SkillRegistry::discover(&[temp.path().to_path_buf()]);
+        let replayer = agents.agent("replayer").unwrap();
+        let parent = policy(&[("/accounts", Access::Read)]);
+        for (accounts, why) in [
+            (
+                Accounts::from([("first".to_string(), PathBuf::from("/accounts/first"))]),
+                "does not configure",
+            ),
+            (
+                Accounts::from([
+                    ("first".to_string(), PathBuf::from("/accounts")),
+                    ("second".to_string(), PathBuf::from("/accounts/second")),
+                ]),
+                "overlap",
+            ),
+            (
+                Accounts::from([
+                    ("first".to_string(), PathBuf::from("accounts/first")),
+                    ("second".to_string(), PathBuf::from("/accounts/second")),
+                ]),
+                "absolute",
+            ),
+        ] {
+            let mut p = parent.clone();
+            let err = apply_account(&accounts, replayer, &mut p).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
     }
 
     #[test]

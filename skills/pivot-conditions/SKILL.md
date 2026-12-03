@@ -37,14 +37,21 @@ Never ask "what did we miss" or "how could this be exploited". Ask for technique
   next. List the ideas you did not reach under `untested`.
 - Save each test as a `hunt_checkpoint` with `parent_id` = the gap id, ending as `rejected`,
   `blocked`, `source-supported`, or `behavior-reproduced` if it shows the behavior again but
-  not the impact. Omit `snapshot` when there is no source.
+  not the impact. Omit `snapshot` when there is no source. A `behavior-reproduced` checkpoint
+  needs an `effect` anchor (best: `repro_run`, or `http_impact` with `check: "behavior"`
+  against a sibling control; a bare exchange is recorded as `behavior: asserted`) and a
+  `countercheck` anchor whose receipt contains the `countercheck` text verbatim — the blocker
+  quoted exactly, no prose.
 - Prove impact with a harness check, never by reading output yourself: `repro_run` with an
   `impact.stdout_contains` signal, or `http_impact` comparing the exploiting exchange with a
-  control that differs only by not exploiting. Report `impact-signal-seen` only when that check
-  returned `impact_supported: supported`.
+  control that differs only by not exploiting (same method, host and path; the query may
+  differ). The impact signal must be something only the impact produces, never a value you sent
+  in the input or request: both tools refuse a signal they find there. Report
+  `impact-signal-seen` only when that check returned `impact_supported: supported`.
 - Check preconditions before running the attack itself.
-- HTTP: stay inside target scope. Don't send state-changing requests unless consent is
-  granted.
+- HTTP: the target scope and the allowed request methods are policy (`http_scope` shows both;
+  by default `GET`, `HEAD`, `OPTIONS`). The proxy refuses anything else, and only the
+  operator can widen either; don't route around a refusal.
 
 ## Return
 

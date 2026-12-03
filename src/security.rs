@@ -47,6 +47,52 @@ pub struct SecurityConfig {
     pub reproductions: BTreeMap<String, ReproductionProfile>,
 }
 
+/// The `[lessons]` table (harness-factory 04): whether an episode is shown the lessons code has
+/// admitted about its target, and whether a lesson writer runs after it. Plain data here so a
+/// configuration file keeps parsing on a build without `repro`; [`crate::lessons`] applies it.
+/// Every key is optional, and layers merge key by key.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LessonsConfig {
+    /// Run the lesson writer after an autonomous episode. Default off: it spends model turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<bool>,
+    /// Inject surviving lessons into an episode on the same target. Default on; costs nothing
+    /// until a lesson has been admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<bool>,
+    /// Lessons injected at most (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// Lessons rechecked before the first model turn at most (default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_max: Option<u32>,
+    /// Seconds those rechecks may take together (default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_secs: Option<u64>,
+    /// The lesson writer's turn limit (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_turns: Option<u32>,
+    /// The episode's source target. Default: the working directory's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<PathBuf>,
+}
+
+impl LessonsConfig {
+    /// `self` with every key `over` sets replaced by `over`'s value.
+    pub fn merge(self, over: LessonsConfig) -> LessonsConfig {
+        LessonsConfig {
+            write: over.write.or(self.write),
+            inject: over.inject.or(self.inject),
+            max: over.max.or(self.max),
+            recheck_max: over.recheck_max.or(self.recheck_max),
+            recheck_secs: over.recheck_secs.or(self.recheck_secs),
+            writer_turns: over.writer_turns.or(self.writer_turns),
+            repository: over.repository.or(self.repository),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReproductionProfile {

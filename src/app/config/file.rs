@@ -87,6 +87,10 @@ pub struct FileConfig {
     /// end a run sooner or remind the model, never widen what it may do.
     #[serde(default)]
     pub stuck: Option<StuckSection>,
+    /// The lessons ledger (harness-factory 04). Not operator-only, but a project layer can only turn
+    /// the lesson writer **off**: the writer spends model turns.
+    #[serde(default)]
+    pub lessons: Option<LessonsSection>,
     /// Delegation limits (018 US4). Not operator-only, but a project layer can only **lower** them:
     /// they bound how many scopes and how much spend one session can multiply into.
     #[serde(default)]
@@ -180,6 +184,9 @@ pub use bee::context::ContextConfig as ContextSection;
 
 /// The `[stuck]` table (025 contracts/config.md), shared with scenario files like `[context]`.
 pub use bee::stuck::StuckConfig as StuckSection;
+
+/// The `[lessons]` table (harness-factory 04).
+pub use bee::security::LessonsConfig as LessonsSection;
 
 /// The `[security]` table — where findings are recorded and how a granted scanner is configured.
 ///

@@ -169,7 +169,57 @@ impl Storage {
         result
     }
 
-    pub(super) fn reader(&self) -> io::Result<Option<File>> {
+    /// Read `ledger.jsonl` one bounded record at a time. Each complete line of at most `max` bytes
+    /// is handed to `visit` as JSON; a line `visit` cannot decode, or one over `max`, or a torn
+    /// trailing record is counted as skipped. Oversized records are drained in fixed chunks rather
+    /// than growing the line buffer.
+    pub(crate) fn visit_records<E: serde::de::DeserializeOwned>(
+        &self,
+        max: usize,
+        mut visit: impl FnMut(E),
+    ) -> io::Result<usize> {
+        use std::io::{BufRead, Read};
+        let Some(file) = self.reader()? else {
+            return Ok(0);
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut skipped = 0;
+        loop {
+            let mut line = Vec::new();
+            let n = reader
+                .by_ref()
+                .take((max + 1) as u64)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.last() != Some(&b'\n') {
+                while !line.ends_with(b"\n") {
+                    line.clear();
+                    if reader
+                        .by_ref()
+                        .take((max + 1) as u64)
+                        .read_until(b'\n', &mut line)?
+                        == 0
+                    {
+                        break;
+                    }
+                }
+                skipped += 1;
+                continue;
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice(&line) {
+                Ok(event) if n <= max => visit(event),
+                _ => skipped += 1,
+            }
+        }
+        Ok(skipped)
+    }
+
+    pub(crate) fn reader(&self) -> io::Result<Option<File>> {
         match regular(&self.dir, c"ledger.jsonl", libc::O_RDONLY) {
             Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -177,7 +227,7 @@ impl Storage {
         }
     }
 
-    pub(super) fn append(&self, line: &str) -> io::Result<()> {
+    pub(crate) fn append(&self, line: &str) -> io::Result<()> {
         let mut file = regular(
             &self.dir,
             c"ledger.jsonl",
@@ -197,7 +247,7 @@ impl Storage {
         file.write_all(line.as_bytes())
     }
 
-    pub(super) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let mut temp = None;
         for _ in 0..32 {

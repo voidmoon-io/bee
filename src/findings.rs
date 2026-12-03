@@ -31,7 +31,6 @@
 //! transcript, which the harness has always written directly.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Read};
 
 pub(crate) mod storage;
 use std::path::{Path, PathBuf};
@@ -607,49 +606,11 @@ impl Ledger {
     fn visit(
         &self,
         storage: &Storage,
-        mut visit: impl FnMut(LedgerEvent),
+        visit: impl FnMut(LedgerEvent),
     ) -> Result<usize, LedgerError> {
-        let Some(file) = storage.reader().map_err(|e| self.io_error(e))? else {
-            return Ok(0);
-        };
-        let mut reader = std::io::BufReader::new(file);
-        let mut skipped = 0;
-        loop {
-            let mut line = Vec::new();
-            let n = reader
-                .by_ref()
-                .take((MAX_EVENT_BYTES + 1) as u64)
-                .read_until(b'\n', &mut line)
-                .map_err(|e| self.io_error(e))?;
-            if n == 0 {
-                break;
-            }
-            if line.last() != Some(&b'\n') {
-                // Drain oversized records in fixed chunks rather than growing the line buffer.
-                while !line.ends_with(b"\n") {
-                    line.clear();
-                    if reader
-                        .by_ref()
-                        .take((MAX_EVENT_BYTES + 1) as u64)
-                        .read_until(b'\n', &mut line)
-                        .map_err(|e| self.io_error(e))?
-                        == 0
-                    {
-                        break;
-                    }
-                }
-                skipped += 1;
-                continue;
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match serde_json::from_slice(&line) {
-                Ok(event) if n <= MAX_EVENT_BYTES => visit(event),
-                _ => skipped += 1,
-            }
-        }
-        Ok(skipped)
+        storage
+            .visit_records(MAX_EVENT_BYTES, visit)
+            .map_err(|e| self.io_error(e))
     }
 
     pub fn events(&self) -> Result<(Vec<LedgerEvent>, usize), LedgerError> {

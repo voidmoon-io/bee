@@ -59,6 +59,9 @@ pub mod hooks;
 pub mod hunt;
 #[cfg(feature = "intercept")]
 pub mod intercept;
+// The lessons ledger (harness-factory 03): admitted and killed by reproduction, never by the model.
+#[cfg(feature = "repro")]
+pub mod lessons;
 pub mod mcp;
 pub mod metrics;
 pub mod operator;

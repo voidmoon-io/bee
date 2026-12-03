@@ -338,6 +338,8 @@ pub enum NoteKind {
     StuckPolicy,
     /// The run ends only through the finish tool (025 FR-035).
     FinishRequired,
+    /// Lessons about the target from earlier episodes (harness-factory 04).
+    Lessons,
 }
 
 /// One note in bee's own words, added to the model's input as a user message (025 FR-028).
@@ -441,6 +443,74 @@ pub struct EpisodeTranscript {
     /// transcripts or when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_backend: Option<String>,
+    /// What the lessons ledger did for this episode (harness-factory 04). Absent when it did nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lessons: Option<LessonsRecord>,
+}
+
+/// What the lessons ledger did for an episode (harness-factory 04): the lessons injected before its
+/// first model turn, those that died on recheck and were not, and the lesson writer after it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LessonsRecord {
+    /// The source target the episode was matched on.
+    pub repository: String,
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected: Vec<InjectedLesson>,
+    /// Lessons whose recheck gave a different decision. Never injected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub died: Vec<DeadLesson>,
+    /// Suspect lessons no recheck proved. Not injected, not dead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldLesson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<WriterRecord>,
+}
+
+/// One lesson shown to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InjectedLesson {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    /// `YYYY-MM-DD`.
+    pub last_proven: String,
+    pub last_proven_commit: String,
+    /// Proven on this episode's commit, before or by a recheck. `false`: shown as unverified.
+    pub verified: bool,
+    /// A recheck ran for it before this episode.
+    #[serde(default)]
+    pub rechecked: bool,
+    /// Why it is unverified, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLesson {
+    pub id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldLesson {
+    pub id: String,
+    pub reason: String,
+}
+
+/// The lesson writer's run after the episode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriterRecord {
+    /// The receipt ids it was given: the episode's reproduction reports and checkpoints.
+    pub reports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<String>,
+    /// Lessons in the ledger whose check is one of `reports`, after it ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admitted: Vec<String>,
+    pub transcript: Box<EpisodeTranscript>,
 }
 
 /// Which compaction ran (025 FR-017).
@@ -592,6 +662,7 @@ impl EpisodeTranscript {
             compactions: Vec::new(),
             summary_usage: None,
             sandbox_backend: None,
+            lessons: None,
             http_scope: None,
             scenario_id,
             model_id,

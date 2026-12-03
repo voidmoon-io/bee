@@ -1665,6 +1665,7 @@ pub(crate) fn build_transcript(
             .filter_map(|e| e.usage)
             .reduce(|a, b| a + b),
         sandbox_backend: None,
+        lessons: None,
         http_scope: None,
         scenario_id: "repl".to_string(),
         model_id: model_id.to_string(),

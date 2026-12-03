@@ -30,6 +30,8 @@ pub mod finish;
 #[cfg(feature = "source")]
 pub mod hunt;
 pub mod job;
+#[cfg(feature = "repro")]
+pub mod lesson;
 pub mod outcome;
 pub mod render;
 #[cfg(feature = "repro")]
@@ -125,6 +127,9 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "hunt_resume",
     "repro_run",
     "ask_model",
+    "lesson_propose",
+    "lesson_recheck",
+    "lesson_contradict",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -146,6 +151,9 @@ pub const SEC_TOOLS: &[&str] = &[
     "hunt_checkpoint",
     "hunt_resume",
     "repro_run",
+    "lesson_propose",
+    "lesson_recheck",
+    "lesson_contradict",
 ];
 
 /// The external scanner tier (016-native-tools). Listing `scan` is necessary but **not sufficient**
@@ -209,7 +217,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
-        "repro_run" => Some("repro"),
+        "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
         _ => None,
     }
@@ -469,6 +477,13 @@ pub struct ToolDeps {
     pub evidence: Option<crate::evidence::EvidenceStore>,
     #[cfg(feature = "repro")]
     pub reproductions: std::collections::BTreeMap<String, crate::security::ReproductionProfile>,
+    /// The lessons ledger (harness-factory 03), beside the finding ledger. `None`: the lesson
+    /// tools refuse.
+    #[cfg(feature = "repro")]
+    pub lessons: Option<crate::lessons::Ledger>,
+    /// The executable the source worker runs as. `None`: bee's own executable.
+    #[cfg(feature = "source")]
+    pub source_worker: Option<std::path::PathBuf>,
     /// Discovered skills (006). `skill` is registered only when they are set.
     pub skills: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The registry holding agent definitions (018). `task` is registered only when it is set.
@@ -555,6 +570,9 @@ impl ToolDeps {
         #[cfg(feature = "repro")]
         {
             self.reproductions = security.reproductions.clone();
+            self.lessons = Some(crate::lessons::Ledger::resolve(
+                security.findings_dir.as_deref(),
+            ));
         }
         #[cfg(feature = "fetch")]
         {
@@ -986,12 +1004,18 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => receipt::ReceiptGet::unconfigured(),
         }),
         #[cfg(feature = "source")]
-        "source_pin" => Box::new(source::SourceTool::new("source_pin", deps.evidence.clone())),
-        #[cfg(feature = "source")]
-        "source_read" => Box::new(source::SourceTool::new(
-            "source_read",
-            deps.evidence.clone(),
-        )),
+        n @ ("source_pin" | "source_read") => {
+            let name = if n == "source_pin" {
+                "source_pin"
+            } else {
+                "source_read"
+            };
+            let tool = source::SourceTool::new(name, deps.evidence.clone());
+            Box::new(match &deps.source_worker {
+                Some(worker) => tool.with_executable(worker.clone()),
+                None => tool,
+            })
+        }
         #[cfg(feature = "source")]
         "hunt_checkpoint" => Box::new(hunt::HuntTool::new(
             "hunt_checkpoint",
@@ -1003,8 +1027,23 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "repro_run" => Box::new(repro::ReproRun {
             profiles: deps.reproductions.clone(),
             evidence: deps.evidence.clone(),
-            source_worker: None,
+            source_worker: deps.source_worker.clone(),
         }),
+        #[cfg(feature = "repro")]
+        n @ ("lesson_propose" | "lesson_recheck" | "lesson_contradict") => {
+            let name = match n {
+                "lesson_propose" => "lesson_propose",
+                "lesson_recheck" => "lesson_recheck",
+                _ => "lesson_contradict",
+            };
+            Box::new(lesson::LessonTool::new(
+                name,
+                deps.lessons.clone(),
+                deps.evidence.clone(),
+                deps.reproductions.clone(),
+                deps.source_worker.clone(),
+            ))
+        }
         #[cfg(feature = "findings")]
         "list_findings" => match &deps.ledger {
             Some(ledger) => Box::new(finding::ListFindings::new(ledger.clone())),

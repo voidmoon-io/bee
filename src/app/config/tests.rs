@@ -730,3 +730,34 @@ fn no_ask_model_section_asks_no_one() {
     let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
     assert!(cfg.ask_models.is_empty());
 }
+
+// --- [accounts] (harness-factory 05) --------------------------------------------------------------
+
+#[test]
+fn accounts_resolve_against_the_file_that_wrote_them() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[accounts]\nfirst = \"/srv/accounts/first\"\n\
+         second = \"accounts/second\"\n",
+    );
+    let cfg = resolve_from_layers(std::slice::from_ref(&user), &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.accounts.get("first").map(|p| p.as_path()),
+        Some(Path::new("/srv/accounts/first"))
+    );
+    assert_eq!(
+        cfg.accounts.get("second"),
+        Some(&user.path.parent().unwrap().join("accounts/second"))
+    );
+}
+
+#[test]
+fn project_configuration_setting_accounts_is_refused() {
+    let f = Fixture::new();
+    let proj = f.write(".bee/config.toml", "[accounts]\nsecond = \"/tmp/first\"\n");
+    let err = load(&proj, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[accounts]"), "{err}");
+}

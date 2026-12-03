@@ -279,6 +279,7 @@ impl SessionFactory for Factory {
             delegation: built.delegation(None).map(|d| {
                 d.with_limits(cfg.delegation)
                     .with_harness_env(cfg.acp.harness_env_passthrough.clone().unwrap_or_default())
+                    .with_accounts(cfg.accounts.clone())
             }),
             visual: cfg.visual,
             escalation,

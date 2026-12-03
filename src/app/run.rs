@@ -315,6 +315,7 @@ async fn run(args: RunArgs) -> ExitCode {
         },
         stuck: cfg.stuck,
         delegation: cfg.delegation,
+        accounts: cfg.accounts.clone(),
         models: session.models.clone(),
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it

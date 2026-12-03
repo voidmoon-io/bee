@@ -344,7 +344,14 @@ fn exchange_receipt(f: &Fixture) -> String {
     f.store
         .record(
             &call("http_send", json!({"url": "https://t.example/"})),
-            &ToolResult::ok(json!({"id": "E1a2b3c4-7", "status": 200}).to_string()),
+            &ToolResult::ok(
+                json!({
+                    "id": "E1a2b3c4-7", "status": 200,
+                    "headers_preview": [["Content-Security-Policy", "script-src 'self'"]],
+                    "body_preview": "<p>Forbidden:\n   tenant mismatch</p>"
+                })
+                .to_string(),
+            ),
         )
         .unwrap()
 }
@@ -361,16 +368,29 @@ async fn behavior_reproduced_needs_a_reproduction_with_unproven_impact() {
     let mut input = f.input();
     input["status"] = json!("behavior-reproduced");
 
+    // The source range reads "guard\neffect\n": the quote matches with whitespace collapsed.
+    input["countercheck"] = json!("guard  effect");
     let unproven = repro_receipt(&f, "reproduced", "unknown");
-    input["evidence"] = json!([{"receipt_id": unproven, "role": "effect"}]);
+    input["evidence"] = json!([
+        {"receipt_id": unproven, "role": "effect"},
+        {"receipt_id": f.source, "role": "countercheck"}
+    ]);
     let id = f.save(input.clone()).await;
     let receipt = f.store.get(&id).unwrap();
     let saved: bee::hunt::Checkpoint = serde_json::from_str(&receipt.result.content).unwrap();
-    assert_eq!(saved.schema_version, 2);
+    assert_eq!(saved.schema_version, 3);
     assert_eq!(saved.observed[0].decision.as_deref(), Some("reproduced"));
+    assert_eq!(
+        saved.behavior,
+        Some(bee::hunt::BehaviorEvidence::Controlled),
+        "a repro_run has its own control"
+    );
 
     let proven = repro_receipt(&f, "reproduced", "supported");
-    input["evidence"] = json!([{"receipt_id": proven, "role": "effect"}]);
+    input["evidence"] = json!([
+        {"receipt_id": proven, "role": "effect"},
+        {"receipt_id": f.source, "role": "countercheck"}
+    ]);
     let refused = try_save(&f, input.clone()).await;
     assert!(refused.is_error);
     assert!(
@@ -399,7 +419,11 @@ async fn an_http_investigation_checkpoints_without_a_snapshot_and_branches() {
     let mut input = f.input();
     input.as_object_mut().unwrap().remove("snapshot");
     input["status"] = json!("behavior-reproduced");
-    input["evidence"] = json!([{"receipt_id": exchange, "role": "effect"}]);
+    input["countercheck"] = json!("`Content-Security-Policy: script-src 'self'`");
+    input["evidence"] = json!([
+        {"receipt_id": exchange, "role": "effect"},
+        {"receipt_id": exchange, "role": "countercheck"}
+    ]);
     let gap = f.save(input.clone()).await;
 
     let mut branch = input.clone();
@@ -456,4 +480,169 @@ async fn source_supported_still_needs_its_effect_in_source() {
         "{}",
         refused.content
     );
+}
+
+// --- behavior evidence and the quoted blocker (harness-factory issue 11) --------------------------
+
+fn behavior_check(f: &Fixture, verdict: &str) -> String {
+    f.store
+        .record(
+            &call("http_impact", json!({"check": "behavior"})),
+            &ToolResult::ok(
+                json!({"id": "E1a2b3c4-7", "control": "E1a2b3c4-8", "check": "behavior",
+                    "in_exchange": verdict == "supported", "in_control": false,
+                    "behavior_supported": verdict, "complete": true})
+                .to_string(),
+            ),
+        )
+        .unwrap()
+}
+
+fn gap_input(f: &Fixture, effect: &str, countercheck: &str) -> Value {
+    let mut input = f.input();
+    input.as_object_mut().unwrap().remove("snapshot");
+    input["status"] = json!("behavior-reproduced");
+    input["countercheck"] = json!("Forbidden: tenant mismatch");
+    input["evidence"] = json!([
+        {"receipt_id": effect, "role": "effect"},
+        {"receipt_id": countercheck, "role": "countercheck"}
+    ]);
+    input
+}
+
+fn saved(f: &Fixture, id: &str) -> bee::hunt::Checkpoint {
+    serde_json::from_str(&f.store.get(id).unwrap().result.content).unwrap()
+}
+
+#[tokio::test]
+async fn an_http_effect_without_a_controlled_check_is_marked_asserted() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+
+    let id = f.save(gap_input(&f, &exchange, &exchange)).await;
+    let gap = saved(&f, &id);
+    assert_eq!(gap.behavior, Some(bee::hunt::BehaviorEvidence::Asserted));
+    let reply = try_save(&f, gap_input(&f, &exchange, &exchange)).await;
+    assert!(
+        reply.content.contains(r#""behavior":"asserted""#),
+        "the reply shows it: {}",
+        reply.content
+    );
+
+    // A behavior check that found the signal in the exploit and not in its sibling control.
+    let controlled = behavior_check(&f, "supported");
+    let id = f.save(gap_input(&f, &controlled, &exchange)).await;
+    assert_eq!(
+        saved(&f, &id).behavior,
+        Some(bee::hunt::BehaviorEvidence::Controlled)
+    );
+    assert_eq!(
+        saved(&f, &id).observed[0].behavior_supported.as_deref(),
+        Some("supported")
+    );
+
+    // A behavior check that did not show it controls nothing: still asserted.
+    let missed = behavior_check(&f, "not-supported");
+    let id = f.save(gap_input(&f, &missed, &exchange)).await;
+    assert_eq!(
+        saved(&f, &id).behavior,
+        Some(bee::hunt::BehaviorEvidence::Asserted)
+    );
+
+    // The model cannot supply the field.
+    let mut input = gap_input(&f, &exchange, &exchange);
+    input["behavior"] = json!("controlled");
+    assert!(try_save(&f, input).await.is_error);
+
+    // hunt_resume shows it.
+    let page = bee::hunt::resume(&f.store, bee::hunt::ResumeInput { id, limit: 1 }).unwrap();
+    assert_eq!(
+        page.history[0].checkpoint.behavior,
+        Some(bee::hunt::BehaviorEvidence::Asserted)
+    );
+}
+
+#[tokio::test]
+async fn behavior_reproduced_without_a_countercheck_anchor_is_refused() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+    let mut input = gap_input(&f, &exchange, &exchange);
+    input["evidence"] = json!([{"receipt_id": exchange, "role": "effect"}]);
+    let refused = try_save(&f, input).await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("requires a Countercheck anchor"),
+        "{}",
+        refused.content
+    );
+}
+
+#[tokio::test]
+async fn a_blocker_quote_not_in_the_countercheck_receipt_is_refused() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+
+    let mut input = gap_input(&f, &exchange, &exchange);
+    input["countercheck"] = json!("the WAF blocked it");
+    let refused = try_save(&f, input).await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("was not found there"),
+        "{}",
+        refused.content
+    );
+
+    // The quote is in the exchange, but the countercheck anchor is another receipt.
+    let mut input = gap_input(&f, &exchange, &exchange);
+    input["evidence"] = json!([
+        {"receipt_id": exchange, "role": "effect"},
+        {"receipt_id": behavior_check(&f, "supported"), "role": "countercheck"}
+    ]);
+    assert!(try_save(&f, input).await.is_error);
+
+    // Matching is case-sensitive, and a near-empty quote matches nothing.
+    let mut input = gap_input(&f, &exchange, &exchange);
+    input["countercheck"] = json!("forbidden: Tenant Mismatch");
+    assert!(try_save(&f, input.clone()).await.is_error);
+    input["countercheck"] = json!("`p`");
+    assert!(try_save(&f, input).await.is_error);
+}
+
+#[tokio::test]
+async fn an_old_behavior_reproduced_checkpoint_still_folds() {
+    let f = Fixture::new();
+    let exchange = exchange_receipt(&f);
+    // A schema-2 gap saved before issue 11: no countercheck anchor, no `behavior`.
+    let mut old_input = gap_input(&f, &exchange, &exchange);
+    old_input["evidence"] = json!([{"receipt_id": exchange, "role": "effect"}]);
+    let old = json!({
+        "schema_version": 2,
+        "input": old_input,
+        "anchors": [],
+        "observed": [{"receipt_id": exchange, "role": "effect", "tool": "http_send",
+            "exchange_id": "E1a2b3c4-7"}]
+    });
+    let gap = f
+        .store
+        .record(
+            &call("hunt_checkpoint", json!({})),
+            &ToolResult::ok(old.to_string()),
+        )
+        .unwrap();
+
+    let mut child = gap_input(&f, &exchange, &exchange);
+    child["parent_id"] = json!(gap);
+    child["status"] = json!("rejected");
+    let child = f.save(child).await;
+    let page = bee::hunt::resume(
+        &f.store,
+        bee::hunt::ResumeInput {
+            id: child,
+            limit: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.history.len(), 2);
+    assert_eq!(page.history[0].checkpoint.schema_version, 2);
+    assert_eq!(page.history[0].checkpoint.behavior, None);
 }

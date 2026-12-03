@@ -9,18 +9,30 @@ attack. Change perspective.
 
 ## 1. State the gap (one checkpoint)
 
-Save a `hunt_checkpoint` with status `behavior-reproduced`. Its `effect` anchor is the receipt
-showing the behavior: a `repro_run` whose decision is `reproduced` and whose impact is not
-`supported`, or an HTTP exchange (`http_send`, `http_replay`). Omit `snapshot` when there is no
-source. Fill these fields exactly:
+Save a `hunt_checkpoint` with status `behavior-reproduced`. Omit `snapshot` when there is no
+source. It needs two anchors:
+
+- `effect`: the receipt showing the behavior. Best is a controlled one: a `repro_run` whose
+  decision is `reproduced` and whose impact is not `supported`, or for HTTP an `http_impact`
+  call with `check: "behavior"` comparing the exploiting exchange with a sibling control (same
+  method, host and path), where the behavior signal — the reflected value, the body a 403
+  should have hidden — returned `behavior_supported: supported`. A bare exchange (`http_send`,
+  `http_replay`) is accepted, but the harness marks the checkpoint `behavior: asserted`.
+- `countercheck`: the receipt that shows the blocker (a `source_read`, or the exchange whose
+  headers or body carry it).
+
+Fill these fields exactly:
 
 - `observation`: the capability you have, in one sentence, citing the receipt or exchange that
   shows it. Example: "query param `q` is reflected unencoded into an HTML attribute".
 - `hypothesis`: the impact you believe is reachable. Example: "script execution in the victim
   origin, leading to session theft".
-- `countercheck`: the exact mechanism that stopped the impact, quoted from evidence. Example:
-  "`Content-Security-Policy: script-src 'nonce-…' 'strict-dynamic'`". If you don't know what
-  stopped it, finding that out comes first. Don't pivot on a guess.
+- `countercheck`: only the exact text of the mechanism that stopped the impact, copied from the
+  `countercheck` anchor's receipt, with no prose around it. Example:
+  `Content-Security-Policy: script-src 'self' 'strict-dynamic'` (a header is matched as
+  `Name: value`). The harness refuses the checkpoint unless this text occurs in that receipt;
+  runs of whitespace count as one space, nothing else is forgiven (case, ellipses, paraphrase).
+  If you don't know what stopped it, finding that out comes first. Don't pivot on a guess.
 - `unknowns`: stack and versions you're unsure of, roles you haven't tried, and so on.
 
 Keep the returned receipt id. It is the **gap id**.

@@ -18,6 +18,13 @@
 //!   impact. Other encodings a target may decode (HTML entities, JSON `\u` escapes, base64, case
 //!   folding) are not undone here; a signal smuggled through one of them is not caught.
 //!
+//! `check: "behavior"` (harness-factory issue 11) runs the same comparison for a *behavior*
+//! signal — the reflected value, the 200 body where a 403 belongs — so a `behavior-reproduced`
+//! checkpoint on HTTP can rest on a controlled check rather than the model's word. The sibling
+//! check still applies; the reflection refusal does not, because reflection is a legitimate
+//! behavior. Its verdict is `behavior_supported`, never `impact_supported`, so a behavior check
+//! cannot label a finding's impact proven.
+//!
 //! The result carries no target bytes — only whether the signal matched where — so it is harness
 //! data, not `http:<id>` content.
 
@@ -42,7 +49,10 @@ pub(super) fn def() -> ToolDef {
                       request (raw or percent-decoded): a reflected value is behavior, not impact. \
                       `where` is `body` (default), `headers`, or `any`. impact_supported is \
                       `supported`, `not-supported`, or `unknown` when a body was evicted or \
-                      truncated. Returns no target content.",
+                      truncated. With `check: \"behavior\"` the signal is the bug's BEHAVIOR \
+                      instead (a reflected value is allowed): same sibling control, verdict in \
+                      `behavior_supported`; use it as the effect of a behavior-reproduced \
+                      checkpoint. Returns no target content.",
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -51,7 +61,8 @@ pub(super) fn def() -> ToolDef {
                 "id": { "type": "string", "description": "the exploiting exchange" },
                 "control": { "type": "string", "description": "the non-exploiting exchange" },
                 "contains": { "type": "string", "minLength": 1, "maxLength": MAX_SIGNAL_BYTES },
-                "where": { "type": "string", "enum": ["body", "headers", "any"] }
+                "where": { "type": "string", "enum": ["body", "headers", "any"] },
+                "check": { "type": "string", "enum": ["impact", "behavior"] }
             }
         }),
     }
@@ -152,7 +163,7 @@ fn holds(text: &ops::ResponseText, signal: &[u8], place: &str) -> bool {
 }
 
 pub(super) fn call(icpt: &Interceptor, args: &Value) -> Result<Reply, CallError> {
-    only_keys(args, &["id", "control", "contains", "where"])?;
+    only_keys(args, &["id", "control", "contains", "where", "check"])?;
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     let id = s("id").ok_or_else(|| invalid("`id` is required"))?;
     let control = s("control").ok_or_else(|| invalid("`control` is required"))?;
@@ -160,6 +171,10 @@ pub(super) fn call(icpt: &Interceptor, args: &Value) -> Result<Reply, CallError>
     let place = s("where").unwrap_or("body");
     if !matches!(place, "body" | "headers" | "any") {
         return Err(invalid("`where` is `body`, `headers`, or `any`"));
+    }
+    let check = s("check").unwrap_or("impact");
+    if !matches!(check, "impact" | "behavior") {
+        return Err(invalid("`check` is `impact` or `behavior`"));
     }
     if signal.is_empty() || signal.len() > MAX_SIGNAL_BYTES {
         return Err(invalid(format!(
@@ -174,13 +189,13 @@ pub(super) fn call(icpt: &Interceptor, args: &Value) -> Result<Reply, CallError>
     if let Some(why) = not_sibling(&exploit_req, &control_req) {
         return Err(invalid(why));
     }
-    if !exploit_req.complete {
+    if check == "impact" && !exploit_req.complete {
         return Err(invalid(
             "the exploit's request body is not fully stored (evicted, truncated, or in an \
              undecodable encoding), so the signal cannot be shown absent from what bee sent",
         ));
     }
-    if sent_contains(&exploit_req.sent, signal.as_bytes()) {
+    if check == "impact" && sent_contains(&exploit_req.sent, signal.as_bytes()) {
         return Err(invalid(
             "the impact signal occurs in the exploit's own request (raw or percent-decoded); a \
              reflected value shows behavior, not impact — pick a signal only the impact produces",
@@ -201,15 +216,21 @@ pub(super) fn call(icpt: &Interceptor, args: &Value) -> Result<Reply, CallError>
     } else {
         "not-supported"
     };
-    let v = json!({
+    let verdict_key = if check == "impact" {
+        "impact_supported"
+    } else {
+        "behavior_supported"
+    };
+    let mut v = json!({
         "id": id,
         "control": control,
+        "check": check,
         "where": place,
         "in_exchange": in_exchange,
         "in_control": in_control,
-        "impact_supported": verdict,
         "complete": exploit.complete && ctl.complete,
     });
+    v[verdict_key] = json!(verdict);
     Ok(Reply::json(&v, BOUND, None))
 }
 

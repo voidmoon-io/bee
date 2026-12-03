@@ -764,12 +764,28 @@ mod tests {
         let ev = StepEvent::ProxyRefusal {
             host: "api.app.test",
             port: 8443,
+            method: None,
             call: &call,
         };
         match hook.on_event(&ev).await {
             Flow::Escalate(d) => {
                 assert_eq!(d.http_targets, vec!["api.app.test:8443".to_string()]);
+                assert!(d.http_methods.is_empty());
                 assert!(d.filesystem.is_empty() && d.net.is_empty());
+            }
+            other => panic!("expected Escalate, got {other:?}"),
+        }
+        // A refused method proposes the method, not the target.
+        let ev = StepEvent::ProxyRefusal {
+            host: "api.app.test",
+            port: 8443,
+            method: Some("DELETE"),
+            call: &call,
+        };
+        match hook.on_event(&ev).await {
+            Flow::Escalate(d) => {
+                assert_eq!(d.http_methods, vec!["DELETE".to_string()]);
+                assert!(d.http_targets.is_empty());
             }
             other => panic!("expected Escalate, got {other:?}"),
         }

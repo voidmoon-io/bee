@@ -26,10 +26,13 @@
 #                                                 lifecycle_step; the vm-test-only VmReleaseHook
 #                                                 is excluded (tests: bee --lib, dynamic_grants,
 #                                                 hooks_leases)
-#   delegate     src/delegate.rs                  the policy side of delegation: the FR-012 tool
-#                                                 check in run_inner, child_sandbox,
-#                                                 worktree_policy, child_escalation*, limits
-#                                                 (tests: bee --lib, delegation)
+#   delegate     src/delegate.rs                  the policy side of delegation: run_inner (depth
+#                                                 limit, FR-012 tool check, derive-or-refuse),
+#                                                 child_sandbox, worktree_policy,
+#                                                 child_escalation*, limits
+#                                                 (tests: bee --lib, delegation). child_sandbox's
+#                                                 `intercept`/`enforce` branches are compiled out
+#                                                 here, so their mutants always survive.
 #
 # The bee-crate groups build with --no-default-features (no TUI): about 1 min per mutant instead of
 # about 4.5 with the default features, and none of the code in scope depends on the TUI.
@@ -113,7 +116,7 @@ group_args() {
         ;;
     delegate)
         args=(-f src/delegate.rs
-            -F 'delegate\.rs:(387|389|392):' -F 'child_sandbox' -F 'worktree_policy'
+            -F ' in run_inner$' -F 'child_sandbox' -F 'worktree_policy'
             -F 'child_escalation' -F 'DelegationLimits::' -F 'lower_cap'
             --no-default-features --cargo-test-arg=--lib --cargo-test-arg=--test=delegation)
         ;;

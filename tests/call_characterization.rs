@@ -337,6 +337,46 @@ async fn s2_kernel_denial_granted_and_retried() {
     assert_eq!(r.trail, e.trail);
 }
 
+// ── 2b. A read denial asks for read, not write (hf-12) ───────────────────────────────────────────
+
+/// A denied open that the kernel says was a read (`access`), or did not say (`None`).
+fn read_denial(target: &str, access: Option<&str>) -> AuditEvent {
+    AuditEvent {
+        access: access.map(str::to_string),
+        ..denial(target)
+    }
+}
+
+#[tokio::test]
+async fn s2b_a_read_denial_is_granted_read_under_a_read_only_ceiling() {
+    let mut case = Case::new(vec![
+        Attempt::error("EACCES").with_audit(vec![read_denial("/data/r", Some("read"))]),
+        Attempt::ok("read it"),
+    ]);
+    // The base denies the path; the ceiling allows reading it, not writing.
+    case.base = policy(&[("/data/r", Access::Deny)]);
+    case.ceiling = policy(&[("/data/r", Access::Read)]);
+    let (e, r) = (episode(&case).await, repl(&case).await);
+    assert_same_calls(&e, &r);
+    // The proposal is `Read`, which the ceiling covers: asked, granted, retried.
+    assert_eq!(e.calls, vec![call("read it", false, &[])]);
+    assert_eq!((e.asked, e.attempts), (1, 2));
+}
+
+#[tokio::test]
+async fn s2c_a_denial_of_unknown_mode_still_proposes_write() {
+    let mut case = Case::new(vec![
+        Attempt::error("EACCES").with_audit(vec![read_denial("/data/r", None)])
+    ]);
+    // The base denies the path; the ceiling allows reading it, not writing.
+    case.base = policy(&[("/data/r", Access::Deny)]);
+    case.ceiling = policy(&[("/data/r", Access::Read)]);
+    let (e, r) = (episode(&case).await, repl(&case).await);
+    assert_same_calls(&e, &r);
+    // Without the mode the proposal stays `Write`, beyond this ceiling: refused unasked.
+    assert_eq!((e.asked, e.attempts), (0, 1));
+}
+
 // ── 3. Kernel denial → beyond the ceiling → refused ─────────────────────────────────────────────
 
 #[tokio::test]

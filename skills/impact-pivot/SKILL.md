@@ -52,16 +52,18 @@ Pick 2–4 angles. Skip angles that can't apply:
 
 ## 3. Delegate each angle
 
-Call `task` once per angle. Each prompt must be self-contained, because the subagent does not
-see this conversation. Include:
+Call `task` once per angle, with `gap_id` set to the gap id and `max_tests` set to how many ideas
+the angle may test (3 unless you have a reason). bee enforces that cap: the subagent's
+`hunt_checkpoint` refuses any checkpoint with `parent_id` = the gap id past `max_tests`. Each
+prompt must be self-contained, because the subagent does not see this conversation. Include:
 
 - the gap id, plus the observation, hypothesis and countercheck verbatim;
 - the stack and versions, and the target (source snapshot id, or host plus exchange ids);
 - the impact signal that would count as proof (what `repro_run`'s impact check or an HTTP
   response must show) — never a value the exploit itself sends, which the checks refuse;
-- the budget: test at most 3 ideas and stop. Each angle agent is also capped at its
-  `max-spend-usd` (lowered by the operator's `[delegation] max_spend_usd`); a cut-short report
-  is still a report.
+- the budget: the test cap is set on the `task` call, not in the prompt. Each angle agent is
+  also capped at its `max-spend-usd` (lowered by the operator's `[delegation] max_spend_usd`);
+  a cut-short report is still a report.
 
 ## 4. Merge
 

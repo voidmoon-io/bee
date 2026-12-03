@@ -377,6 +377,7 @@ mod tests {
             decision: "denied".into(),
             errno: 13,
             target: "/etc/shadow".into(),
+            access: None,
         });
         o
     }

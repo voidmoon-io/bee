@@ -563,7 +563,7 @@ async fn every_field_of_a_grant_is_rendered() {
 // (d)
 #[test]
 fn a_connect_denial_asks_for_that_destination() {
-    let d = delta_from_denial("connect", "1.2.3.4:443");
+    let d = delta_from_denial("connect", "1.2.3.4:443", None);
     assert_eq!(d.net, vec!["1.2.3.4:443".to_string()]);
     assert!(d.exec.is_empty() && d.filesystem.is_empty());
 }
@@ -571,7 +571,7 @@ fn a_connect_denial_asks_for_that_destination() {
 // (e)
 #[test]
 fn an_exec_denial_asks_for_that_binary() {
-    let d = delta_from_denial("exec", "/usr/bin/x");
+    let d = delta_from_denial("exec", "/usr/bin/x", None);
     assert_eq!(d.exec, vec!["/usr/bin/x".to_string()]);
     assert!(d.net.is_empty() && d.filesystem.is_empty());
 }
@@ -580,13 +580,13 @@ fn an_exec_denial_asks_for_that_binary() {
 /// "" — it asks for nothing.
 #[test]
 fn a_connect_denial_without_a_destination_asks_for_nothing() {
-    assert!(delta_from_denial("connect", "").is_empty());
+    assert!(delta_from_denial("connect", "", None).is_empty());
 }
 
 /// P5: a kernel connect denial now carries its destination, formatted by `AuditEvent::from_record`
 /// as `ip:port` (`crates/core/src/audit.rs`). That exact string is a grantable net entry.
 #[test]
 fn a_formatted_kernel_connect_target_is_a_grantable_destination() {
-    let d = delta_from_denial("connect", "10.0.0.5:443");
+    let d = delta_from_denial("connect", "10.0.0.5:443", None);
     assert_eq!(d.net, vec!["10.0.0.5:443".to_string()]);
 }

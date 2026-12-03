@@ -198,6 +198,7 @@ fn enforcement_trace_extracts_audit() {
         decision: "denied".into(),
         errno: 13,
         target: "/etc/shadow".into(),
+        access: None,
     };
     let call = RecordedCall {
         parent_call_id: None,

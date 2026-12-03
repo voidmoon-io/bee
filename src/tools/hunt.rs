@@ -8,11 +8,22 @@ use crate::tools::{Tool, ToolOutcome, ToolResult};
 pub struct HuntTool {
     name: &'static str,
     store: Option<EvidenceStore>,
+    /// The delegation's pivot-test cap, if the `task` call that started it set one (hf-12).
+    test_cap: Option<crate::hunt::TestCap>,
 }
 
 impl HuntTool {
     pub fn new(name: &'static str, store: Option<EvidenceStore>) -> Self {
-        Self { name, store }
+        Self {
+            name,
+            store,
+            test_cap: None,
+        }
+    }
+
+    pub fn with_test_cap(mut self, cap: Option<crate::hunt::TestCap>) -> Self {
+        self.test_cap = cap;
+        self
     }
 }
 
@@ -58,11 +69,19 @@ impl Tool for HuntTool {
             return ToolResult::error("hunt evidence store is not configured");
         };
         let name = self.name;
+        let cap = self.test_cap.clone();
         let work = tokio::task::spawn_blocking(move || -> Result<String, String> {
             if name == "hunt_checkpoint" {
-                let input = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
-                serde_json::to_string(&crate::hunt::prepare(&store, input)?)
-                    .map_err(|e| e.to_string())
+                let input: crate::hunt::CheckpointInput =
+                    serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                let checkpoint = match &cap {
+                    Some(cap) => {
+                        let parent = input.parent_id.clone();
+                        cap.admit(parent.as_deref(), || crate::hunt::prepare(&store, input))?
+                    }
+                    None => crate::hunt::prepare(&store, input)?,
+                };
+                serde_json::to_string(&checkpoint).map_err(|e| e.to_string())
             } else {
                 let input = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
                 serde_json::to_string(&crate::hunt::resume(&store, input)?)

@@ -356,20 +356,26 @@ pub fn delta_from_requires(req: &SkillRequires) -> Result<GrantDelta, String> {
 }
 
 /// Build a minimal [`GrantDelta`] for a kernel denial (reactive path). The `op` vocabulary is the
-/// kernel audit's own (`op_str` in `crates/core/src/audit.rs`): `file_open` → write access to the
-/// target (write implies read, so it covers both a read- and a write-denial); `connect` → a net rule;
-/// `exec` → an exec-allow entry. Unknown ops, and an empty target, yield an empty delta.
+/// kernel audit's own (`op_str` in `crates/core/src/audit.rs`): `file_open` → read access to the
+/// target when the audit says the open was a read (`access` = `read`), else write access (write
+/// implies read, so when the mode is unknown — an older eBPF object — it covers either denial, and
+/// the operator sees the broader request, which consent still gates); a path-mutation op → write;
+/// `connect` → a net rule; `exec` → an exec-allow entry. Unknown ops, and an empty target, yield an
+/// empty delta.
 ///
 /// Until 019 matched these against the LSM *hook* names (`socket_connect`, `bprm_check_security`),
 /// which no audit event ever carries, so network and exec denials never escalated (research R13).
 /// A connect target reads `ip:port` only from kernels running the P5 eBPF object; on an older object
 /// it is empty, and the delta stays empty rather than granting "".
-pub fn delta_from_denial(op: &str, target: &str) -> GrantDelta {
+pub fn delta_from_denial(op: &str, target: &str, access: Option<&str>) -> GrantDelta {
     let mut delta = GrantDelta::default();
     if target.is_empty() {
         return delta;
     }
     match op {
+        "file_open" if access == Some("read") => {
+            delta.filesystem.insert(target.to_string(), Access::Read);
+        }
         "file_open" | "path_unlink" | "path_rmdir" | "path_mkdir" | "path_mknod"
         | "path_symlink" | "path_truncate" | "file_truncate" | "path_chmod" | "path_chown"
         | "path_rename" | "path_link" => {
@@ -399,8 +405,11 @@ impl LoopHook for DenialEscalationHook {
     }
 
     async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
-        if let StepEvent::KernelDenial { op, target, .. } = ev {
-            let delta = delta_from_denial(op, target);
+        if let StepEvent::KernelDenial {
+            op, target, access, ..
+        } = ev
+        {
+            let delta = delta_from_denial(op, target, *access);
             if !delta.is_empty() {
                 return Flow::Escalate(delta);
             }
@@ -601,15 +610,46 @@ mod tests {
             name: "bash".into(),
             arguments: serde_json::json!({}),
         };
-        let ev = StepEvent::KernelDenial {
-            op: "file_open",
-            target: "/data/x",
-            call: &call,
-        };
-        match hook.on_event(&ev).await {
-            Flow::Escalate(d) => assert_eq!(d.filesystem.get("/data/x"), Some(&Access::Write)),
-            other => panic!("expected Escalate, got {other:?}"),
+        for (access, want) in [
+            (None, Access::Write),
+            (Some("write"), Access::Write),
+            (Some("read"), Access::Read),
+        ] {
+            let ev = StepEvent::KernelDenial {
+                op: "file_open",
+                target: "/data/x",
+                access,
+                call: &call,
+            };
+            match hook.on_event(&ev).await {
+                Flow::Escalate(d) => {
+                    assert_eq!(d.filesystem.get("/data/x"), Some(&want), "{access:?}")
+                }
+                other => panic!("expected Escalate, got {other:?}"),
+            }
         }
+    }
+
+    #[test]
+    fn a_read_denial_proposes_read_and_an_unknown_mode_proposes_write() {
+        let fs = |op, access| delta_from_denial(op, "/proj/file", access).filesystem;
+        assert_eq!(
+            fs("file_open", Some("read")).get("/proj/file"),
+            Some(&Access::Read)
+        );
+        assert_eq!(
+            fs("file_open", Some("write")).get("/proj/file"),
+            Some(&Access::Write)
+        );
+        assert_eq!(
+            fs("file_open", None).get("/proj/file"),
+            Some(&Access::Write)
+        );
+        // A mutation is a write whatever the record says.
+        assert_eq!(
+            fs("path_unlink", Some("read")).get("/proj/file"),
+            Some(&Access::Write)
+        );
     }
 
     #[tokio::test]
@@ -634,7 +674,7 @@ mod tests {
             "path_rename",
             "path_link",
         ] {
-            let d = delta_from_denial(op, "/proj/file");
+            let d = delta_from_denial(op, "/proj/file", None);
             assert_eq!(
                 d.filesystem.get("/proj/file"),
                 Some(&Access::Write),
@@ -642,7 +682,7 @@ mod tests {
             );
             assert!(d.net.is_empty());
         }
-        let d = delta_from_denial("sendmsg", "8.8.8.8:53");
+        let d = delta_from_denial("sendmsg", "8.8.8.8:53", None);
         assert_eq!(d.net, vec!["8.8.8.8:53".to_string()]);
         assert!(d.filesystem.is_empty());
     }

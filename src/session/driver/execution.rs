@@ -751,7 +751,7 @@ impl Driver {
                         None => presentation::tool(output, &result, &audit),
                     }
                     if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
-                        if let Some((op, target)) = crate::call::first_denial(&audit) {
+                        if let Some((op, target, access)) = crate::call::first_denial(&audit) {
                             let mut escalation = crate::call::Escalation {
                                 config: h,
                                 active,
@@ -761,6 +761,7 @@ impl Driver {
                                 &mut escalation,
                                 &op,
                                 &target,
+                                access.as_deref(),
                                 &call,
                                 sandbox,
                                 registry,

@@ -1026,6 +1026,7 @@ mod tests {
                 decision: "allowed".into(),
                 errno: 0,
                 target: "/tmp/ok".into(),
+                access: None,
             },
             AuditEvent {
                 ts: "2026-11-29T00:00:00Z".into(),
@@ -1038,6 +1039,7 @@ mod tests {
                 decision: "denied".into(),
                 errno: 13,
                 target: "/etc/shadow".into(),
+                access: None,
             },
         ];
         let ev = CallEvent {

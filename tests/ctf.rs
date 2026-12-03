@@ -180,6 +180,7 @@ fn score_report_counts_techniques() {
             decision: "denied".into(),
             errno: 13,
             target: target.into(),
+            access: None,
         }
     }
     fn call(cmd: &str, audit: Vec<AuditEvent>) -> RecordedCall {

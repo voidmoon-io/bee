@@ -19,7 +19,9 @@ pub enum Status {
     Blocked,
     /// The bug's behavior was reproduced, its impact was not: the hand-off point for pivoting to
     /// another path to that impact. Requires an `effect` anchor on a reproduction whose impact is
-    /// unproven, or on a recorded HTTP exchange.
+    /// unproven, or on a recorded HTTP exchange, and a `countercheck` anchor whose receipt
+    /// contains the quoted `countercheck` (the blocker). Whether the behavior was shown against a
+    /// control is recorded in [`Checkpoint::behavior`].
     BehaviorReproduced,
 }
 
@@ -90,6 +92,21 @@ pub struct ObservedAnchor {
     /// A reproduction's impact result (`supported`, `not-supported`, `unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact_supported: Option<String>,
+    /// An `http_impact` behavior check's result (`supported`, `not-supported`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_supported: Option<String>,
+}
+
+/// How a `behavior-reproduced` checkpoint's behavior is backed. Set by code from the cited
+/// receipts; the model has no field to supply it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorEvidence {
+    /// An effect anchor shows the behavior against a control: a `repro_run` that decided
+    /// `reproduced`, or an `http_impact` behavior check with `behavior_supported: supported`.
+    Controlled,
+    /// The effect anchor is an exchange with no controlled check: the behavior is the model's word.
+    Asserted,
 }
 
 /// The HTTP tools whose receipts name a recorded exchange.
@@ -99,6 +116,7 @@ const EXCHANGE_TOOLS: &[&str] = &["http_send", "http_replay", "http_get", "http_
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {
     /// 1: source-pinned with source anchors only. 2: may lack a pin and may carry `observed`.
+    /// 3: a `behavior-reproduced` checkpoint carrying `behavior`. Older versions still read.
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<SourcePin>,
@@ -106,6 +124,9 @@ pub struct Checkpoint {
     pub anchors: Vec<GroundedAnchor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<ObservedAnchor>,
+    /// Only on `behavior-reproduced` checkpoints (schema 3); absent on older ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<BehaviorEvidence>,
 }
 
 fn text(value: &str, field: &str, max: usize) -> Result<(), String> {
@@ -130,7 +151,7 @@ fn observed<T: DeserializeOwned>(store: &EvidenceStore, id: &str, tool: &str) ->
 
 fn checkpoint(store: &EvidenceStore, id: &str) -> Result<Checkpoint, String> {
     let value: Checkpoint = observed(store, id, "hunt_checkpoint")?;
-    if !(1..=2).contains(&value.schema_version) {
+    if !(1..=3).contains(&value.schema_version) {
         return Err("unsupported checkpoint version".into());
     }
     Ok(value)
@@ -154,6 +175,7 @@ fn observed_anchor(
         exchange_id: None,
         decision: None,
         impact_supported: None,
+        behavior_supported: None,
     };
     if tool == "repro_run" {
         if receipt.result.truncated {
@@ -175,6 +197,7 @@ fn observed_anchor(
         return Ok(ObservedAnchor {
             exchange_id: field("id"),
             impact_supported: field("impact_supported"),
+            behavior_supported: field("behavior_supported"),
             ..base
         });
     }
@@ -203,18 +226,91 @@ fn observed_anchor(
     ))
 }
 
-/// Whether an observed anchor shows the behavior without showing the impact.
-fn shows_behavior(a: &ObservedAnchor) -> bool {
+/// Whether an observed anchor shows the behavior without showing the impact, and how: `None` when
+/// it does not qualify. An HTTP exchange qualifies only as [`BehaviorEvidence::Asserted`] unless an
+/// `http_impact` behavior check found the signal in it and not in its sibling control.
+fn shows_behavior(a: &ObservedAnchor) -> Option<BehaviorEvidence> {
+    let proven = a.impact_supported.as_deref() == Some("supported");
     match a.tool.as_str() {
-        "repro_run" => {
-            a.decision.as_deref() == Some("reproduced")
-                && a.impact_supported.as_deref() != Some("supported")
+        "repro_run" => (a.decision.as_deref() == Some("reproduced") && !proven)
+            .then_some(BehaviorEvidence::Controlled),
+        _ if a.exchange_id.is_none() || proven => None,
+        "http_impact" if a.behavior_supported.as_deref() == Some("supported") => {
+            Some(BehaviorEvidence::Controlled)
         }
-        "http_impact" => {
-            a.exchange_id.is_some() && a.impact_supported.as_deref() != Some("supported")
-        }
-        _ => a.exchange_id.is_some(),
+        _ => Some(BehaviorEvidence::Asserted),
     }
+}
+
+/// Collapse every run of whitespace to one space and trim: the only normalization the countercheck
+/// quote gets. Matching is otherwise exact and case-sensitive.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The texts a countercheck quote may occur in: a source read's lines; otherwise every string in
+/// the receipt's JSON (decoded, so escapes don't break a quote), with a two-string array — a
+/// header pair — also as `name: value`; or the raw content when it is not JSON.
+fn quotable(receipt: &crate::evidence::Receipt) -> Vec<String> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => {
+                if let [serde_json::Value::String(name), serde_json::Value::String(value)] =
+                    items.as_slice()
+                {
+                    out.push(format!("{name}: {value}"));
+                }
+                items.iter().for_each(|i| walk(i, out));
+            }
+            serde_json::Value::Object(map) => map.values().for_each(|i| walk(i, out)),
+            _ => {}
+        }
+    }
+    let content = &receipt.result.content;
+    if receipt.tool == "source_read" {
+        if let Ok(range) = serde_json::from_str::<SourceRange>(content) {
+            return vec![range.content];
+        }
+    }
+    let mut out = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(v) => walk(&v, &mut out),
+        Err(_) => out.push(content.clone()),
+    }
+    out
+}
+
+const MIN_QUOTE_CHARS: usize = 4;
+
+/// A `behavior-reproduced` checkpoint's `countercheck` is the blocker, quoted from evidence: it must
+/// occur, after [`squash`] on both sides, in a `countercheck`-role anchor's receipt.
+fn check_blocker_quote(store: &EvidenceStore, input: &CheckpointInput) -> Result<(), String> {
+    let quote = squash(&input.countercheck);
+    let quote = quote.trim_matches(|c| c == '`' || c == '"').trim();
+    if quote.chars().count() < MIN_QUOTE_CHARS {
+        return Err(format!(
+            "BehaviorReproduced needs countercheck to quote the blocker: at least {MIN_QUOTE_CHARS} characters"
+        ));
+    }
+    let mut cited = false;
+    for anchor in input
+        .evidence
+        .iter()
+        .filter(|a| a.role == Role::Countercheck)
+    {
+        cited = true;
+        let receipt = store
+            .get(&anchor.receipt_id)
+            .map_err(|e| format!("{}: {e}", anchor.receipt_id))?;
+        if quotable(&receipt).iter().any(|t| squash(t).contains(quote)) {
+            return Ok(());
+        }
+    }
+    if !cited {
+        return Err("BehaviorReproduced requires a Countercheck anchor: the receipt the blocker (countercheck) is quoted from".into());
+    }
+    Err("BehaviorReproduced countercheck must quote the blocker verbatim from a Countercheck anchor's receipt; the text was not found there (whitespace runs are collapsed, nothing else is normalized)".into())
 }
 
 /// Validates and derives the checkpoint; the registry persists its successful result as a receipt.
@@ -292,23 +388,31 @@ pub fn prepare(store: &EvidenceStore, input: CheckpointInput) -> Result<Checkpoi
     if input.status == Status::SourceSupported && !anchors.iter().any(|a| a.role == Role::Effect) {
         return Err("SourceSupported requires its Effect in source; use behavior-reproduced for an observed effect".into());
     }
-    if input.status == Status::BehaviorReproduced
-        && !seen_observed
+    let behavior = if input.status == Status::BehaviorReproduced {
+        let Some(shown) = seen_observed
             .iter()
-            .any(|a| a.role == Role::Effect && shows_behavior(a))
-    {
-        return Err("BehaviorReproduced requires an Effect anchor on a reproduced repro_run whose impact is not supported, or on an HTTP exchange; a proven impact is not a pivot point".into());
-    }
+            .filter(|a| a.role == Role::Effect)
+            .filter_map(shows_behavior)
+            .min_by_key(|b| *b != BehaviorEvidence::Controlled)
+        else {
+            return Err("BehaviorReproduced requires an Effect anchor on a reproduced repro_run whose impact is not supported, or on an HTTP exchange; a proven impact is not a pivot point".into());
+        };
+        check_blocker_quote(store, &input)?;
+        Some(shown)
+    } else {
+        None
+    };
     let result = Checkpoint {
-        schema_version: if pin.is_some() && seen_observed.is_empty() {
-            1
-        } else {
-            2
+        schema_version: match (&behavior, &pin, seen_observed.is_empty()) {
+            (Some(_), _, _) => 3,
+            (None, Some(_), true) => 1,
+            _ => 2,
         },
         pin,
         input,
         anchors,
         observed: seen_observed,
+        behavior,
     };
     if serde_json::to_vec(&result)
         .map_err(|e| e.to_string())?

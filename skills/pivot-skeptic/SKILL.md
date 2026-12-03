@@ -36,7 +36,11 @@ Never ask "what did we miss" or "how could this be exploited". Ask for technique
 - Test at most the number of ideas the prompt allows.
 - Save each test as a `hunt_checkpoint` with `parent_id` = the gap id, ending as `rejected`,
   `blocked`, `source-supported`, or `behavior-reproduced` if it shows the behavior again but
-  not the impact. Omit `snapshot` when there is no source.
+  not the impact. Omit `snapshot` when there is no source. A `behavior-reproduced` checkpoint
+  needs an `effect` anchor (best: `repro_run`, or `http_impact` with `check: "behavior"`
+  against a sibling control; a bare exchange is recorded as `behavior: asserted`) and a
+  `countercheck` anchor whose receipt contains the `countercheck` text verbatim — the blocker
+  quoted exactly, no prose.
 - Prove impact with a harness check, never by reading output yourself: `repro_run` with an
   `impact.stdout_contains` signal, or `http_impact` comparing the exploiting exchange with a
   control that differs only by not exploiting (same method, host and path; the query may

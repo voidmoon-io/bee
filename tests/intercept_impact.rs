@@ -189,3 +189,56 @@ async fn the_control_must_be_a_sibling_and_the_signal_must_not_be_reflected() {
         .await;
     assert!(r.is_error, "{}", r.content);
 }
+
+// --- behavior checks (harness-factory issue 11) --------------------------------------------------
+
+#[tokio::test]
+async fn a_behavior_check_allows_reflection_and_never_reports_impact() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let mut s = Session::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        &[],
+        &["http_send", "http_impact"],
+    )
+    .await;
+    let base = format!("http://127.0.0.1:{}", http.port());
+    let reflected = send(&mut s, &format!("{base}/search?q=probe-7731"), json!([])).await;
+    let control = send(&mut s, &format!("{base}/search?q=beta"), json!([])).await;
+
+    // Reflection is the behavior: the check runs and reports it under its own verdict.
+    let (r, _) = s
+        .call(
+            "http_impact",
+            json!({ "id": reflected, "control": control, "contains": "probe-7731",
+                    "check": "behavior" }),
+        )
+        .await;
+    assert!(!r.is_error, "{}", r.content);
+    let v = Session::json(&r);
+    assert_eq!(v["check"], "behavior", "{v}");
+    assert_eq!(v["behavior_supported"], "supported", "{v}");
+    assert!(v.get("impact_supported").is_none(), "{v}");
+
+    // The control must still be a sibling.
+    let unrelated = send(&mut s, &format!("{base}/admin"), json!([])).await;
+    let (r, _) = s
+        .call(
+            "http_impact",
+            json!({ "id": reflected, "control": unrelated, "contains": "probe-7731",
+                    "check": "behavior" }),
+        )
+        .await;
+    assert!(
+        r.is_error && r.content.contains("not a sibling"),
+        "{}",
+        r.content
+    );
+
+    let (r, _) = s
+        .call(
+            "http_impact",
+            json!({ "id": reflected, "control": control, "contains": "x", "check": "both" }),
+        )
+        .await;
+    assert!(r.is_error, "{}", r.content);
+}

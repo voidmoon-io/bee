@@ -34,6 +34,9 @@ pub struct GrantDelta {
     /// `host:port` entries to add to the interception **target** scope (019 US3). Folded into
     /// `[policy.http].targets`; the ceiling's `[policy.http]` bounds them like any other grant.
     pub http_targets: Vec<String>,
+    /// Request methods to add to `[policy.http].methods` (harness-factory 09), e.g. `POST`. Bounded
+    /// by the ceiling's methods like a target by its targets.
+    pub http_methods: Vec<String>,
 }
 
 impl GrantDelta {
@@ -44,6 +47,7 @@ impl GrantDelta {
             && self.exec.is_empty()
             && self.net.is_empty()
             && self.http_targets.is_empty()
+            && self.http_methods.is_empty()
     }
 
     /// Fold `other` into this delta: the union of both, a path asked for twice taking the more
@@ -60,6 +64,7 @@ impl GrantDelta {
         union(&mut self.exec, other.exec);
         union(&mut self.net, other.net);
         union(&mut self.http_targets, other.http_targets);
+        union(&mut self.http_methods, other.http_methods);
         for (path, access) in other.filesystem {
             let merged = match self.filesystem.get(&path) {
                 Some(&mine) => more_permissive(mine, access),
@@ -84,6 +89,14 @@ pub enum GrantOrigin {
     Explicit,
     /// The interception proxy refused a call's request to `host:port` (019 US3).
     ProxyRefusal {
+        host: String,
+        port: u16,
+        call: String,
+    },
+    /// The interception proxy refused a call's `method` request to an in-scope `host:port`: the
+    /// method is not in `[policy.http].methods` (harness-factory 09).
+    ProxyMethodRefusal {
+        method: String,
         host: String,
         port: u16,
         call: String,
@@ -163,6 +176,20 @@ fn fold_delta(policy: &mut Policy, delta: &GrantDelta) {
         if !http.targets.contains(&hp) {
             http.targets.push(hp);
         }
+    }
+    // Method additions (harness-factory 09), onto the methods in force — the default when none are
+    // listed — so granting `POST` keeps `GET`. Malformed entries are dropped and cannot widen; with
+    // no `[policy.http]` section the ceiling check refuses, as for a target.
+    for m in &delta.http_methods {
+        let Ok(m) = bee_core::HttpMethod::try_from(m.clone()) else {
+            continue;
+        };
+        let http = policy.http.get_or_insert_with(Default::default);
+        let mut methods = http.methods();
+        if !methods.contains(&m) {
+            methods.push(m);
+        }
+        http.methods = Some(methods);
     }
 }
 
@@ -332,6 +359,17 @@ impl ActivePolicy {
                 out.http_targets.push(t.clone());
             }
         }
+        for m in &delta.http_methods {
+            let held = bee_core::HttpMethod::try_from(m.clone()).is_ok_and(|m| {
+                self.active
+                    .http
+                    .as_ref()
+                    .is_some_and(|h| h.methods().contains(&m))
+            });
+            if !held {
+                out.http_methods.push(m.clone());
+            }
+        }
         out
     }
 
@@ -457,6 +495,67 @@ mod tests {
         assert!(ap
             .try_apply(GrantOrigin::Explicit, d, Ttl::Forever, 0)
             .is_err());
+    }
+
+    // ── harness-factory 09: method grants ──────────────────────────────────────────────────────
+
+    fn http_policy(name: &str, methods: Option<&[&str]>) -> Policy {
+        let mut p = policy(name, &[]);
+        p.http = Some(bee_core::policy::HttpPolicy {
+            targets: vec![bee_core::HostPort::try_from("app.test:443".to_string()).unwrap()],
+            methods: methods.map(|ms| {
+                ms.iter()
+                    .map(|m| bee_core::HttpMethod::try_from(m.to_string()).unwrap())
+                    .collect()
+            }),
+            ..Default::default()
+        });
+        p
+    }
+
+    fn methods_of(ap: &ActivePolicy) -> Vec<String> {
+        ap.active()
+            .http
+            .as_ref()
+            .unwrap()
+            .methods()
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn a_method_grant_adds_to_the_default_within_the_ceiling() {
+        let base = http_policy("base", None);
+        let ceiling = http_policy("ceiling", Some(&["GET", "HEAD", "OPTIONS", "POST"]));
+        let mut ap = ActivePolicy::new(base, ceiling).unwrap();
+        let post = GrantDelta {
+            http_methods: vec!["POST".into()],
+            ..Default::default()
+        };
+        assert_eq!(ap.unmet(&post), post);
+        ap.try_apply(GrantOrigin::Explicit, post.clone(), Ttl::Forever, 0)
+            .unwrap();
+        assert_eq!(methods_of(&ap), ["GET", "HEAD", "OPTIONS", "POST"]);
+        assert!(ap.unmet(&post).is_empty(), "held now");
+        // A held default method is never re-asked for.
+        let get = GrantDelta {
+            http_methods: vec!["GET".into()],
+            ..Default::default()
+        };
+        assert!(ap.unmet(&get).is_empty());
+    }
+
+    #[test]
+    fn a_method_beyond_the_ceiling_is_refused() {
+        let base = http_policy("base", None);
+        let ap = ActivePolicy::new(base.clone(), base).unwrap();
+        let delete = GrantDelta {
+            http_methods: vec!["DELETE".into()],
+            ..Default::default()
+        };
+        let err = ap.check_widen(&delete).unwrap_err();
+        assert!(err.contains("http.methods:DELETE"), "{err}");
     }
 
     // ── `unmet` — what is left of a delta once what is already held is taken out ────────────────

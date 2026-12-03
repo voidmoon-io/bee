@@ -543,6 +543,7 @@ async fn every_field_of_a_grant_is_rendered() {
         exec: vec!["/bin/true".into()],
         net: vec!["10.0.0.5:443".into()],
         http_targets: vec!["app.test:443".into()],
+        http_methods: vec!["POST".into()],
     };
     let shown = ConsentRequest::from_delta(GrantOrigin::Explicit, &delta, 0)
         .render_lines()
@@ -553,6 +554,7 @@ async fn every_field_of_a_grant_is_rendered() {
         "/bin/true",
         "10.0.0.5:443",
         "http target: app.test:443",
+        "http method: POST",
     ] {
         assert!(shown.contains(needle), "missing {needle}: {shown}");
     }

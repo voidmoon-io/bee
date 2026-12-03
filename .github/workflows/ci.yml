@@ -106,7 +106,8 @@ jobs:
             --test intercept_rules --test intercept_leads --test intercept_impact \
             --test intercept_escalation \
             --test intercept_delegation \
-            --test intercept_har --test intercept_tls --test intercept_ops
+            --test intercept_har --test intercept_tls --test intercept_ops \
+            --test intercept_methods
 
   durable:
     name: durable investigation recovery

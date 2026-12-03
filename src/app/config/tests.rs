@@ -265,6 +265,60 @@ fn a_project_policy_request_is_bounded_by_the_user_ceiling() {
     assert!(err.to_string().contains("exceeds the ceiling"), "{err}");
 }
 
+/// harness-factory 09: `[policy.http] methods` follows `targets` through the layers. A project policy
+/// cannot list a method the operator's ceiling does not, and a project section that names no methods
+/// gets the default — never the ceiling's wider list, which stays a grant to be consented to.
+#[test]
+fn a_project_policy_cannot_widen_http_methods_past_the_ceiling() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let http = "[policy.http]\ntargets = [\"app.test:443\"]\n";
+    f.policy(
+        "ceiling.toml",
+        &format!("{http}methods = [\"GET\", \"HEAD\", \"OPTIONS\", \"POST\"]\n"),
+    );
+    f.policy(
+        "wants-delete.toml",
+        &format!("{http}methods = [\"GET\", \"DELETE\"]\n"),
+    );
+    f.policy("silent.toml", http);
+    let user = || {
+        f.layer(
+            "user.toml",
+            Origin::User,
+            "[provider]\npath = \"p.toml\"\n[policy]\nceiling = \"ceiling.toml\"\n",
+        )
+    };
+    let project = |path: &str| {
+        f.layer(
+            "project.toml",
+            Origin::Project,
+            &format!("[policy]\npath = \"{path}\"\n"),
+        )
+    };
+
+    let err = resolve_from_layers(&[user(), project("wants-delete.toml")], &Flags::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds the ceiling"), "{err}");
+    assert!(err.to_string().contains("http.methods:DELETE"), "{err}");
+
+    let cfg = resolve_from_layers(&[user(), project("silent.toml")], &Flags::default()).unwrap();
+    let methods: Vec<String> = cfg
+        .policy
+        .unwrap()
+        .http
+        .unwrap()
+        .methods()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        methods,
+        ["GET", "HEAD", "OPTIONS"],
+        "POST is grantable, not granted"
+    );
+}
+
 /// f016: an untrusted project configuration (`.bee/config.toml`) requesting a policy with no
 /// trusted operator ceiling must fail closed rather than becoming execution authority.
 #[test]

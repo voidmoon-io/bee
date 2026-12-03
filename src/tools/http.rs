@@ -146,6 +146,9 @@ fn op_error(tool: &str, e: OpError) -> ToolResult {
                 Refusal::LimitExceeded { limit, value } => {
                     UnavailableReason::LimitExceeded { limit, value }
                 }
+                Refusal::Method { method, host, port } => {
+                    UnavailableReason::MethodNotAllowed { method, host, port }
+                }
             };
             let mut r = ToolOutcome::<()>::unavailable(reason).into_tool_result(|_| String::new());
             if let Some(n) = note {

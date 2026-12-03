@@ -45,8 +45,14 @@ impl Refusal {
 
     /// A one-line body for the client: bee's own words, naming the layer (FR-011).
     pub fn message(&self) -> String {
+        let method = match self.detail.get("method").and_then(|m| m.as_str()) {
+            Some(m) if self.kind == ProxyEventKind::RefusedMethod => {
+                format!(", method {} not in [policy.http] methods", m.escape_debug())
+            }
+            _ => String::new(),
+        };
         format!(
-            "refused by proxy (user-space check): {}:{} ({})\n",
+            "refused by proxy (user-space check): {}:{} ({}{method})\n",
             self.host,
             self.port,
             self.kind.as_str()
@@ -166,6 +172,26 @@ impl ScopeChecker {
         Ok(())
     }
 
+    /// The request's method must be in `[policy.http].methods` (harness-factory 09). Checked on
+    /// every request the proxy can read — model-originated sends, plain-HTTP forwards, requests
+    /// decrypted on an inspected tunnel, and a request an intercept rule rewrote — after the host
+    /// checks, so an out-of-scope host is still reported as that. A request with no readable method
+    /// is refused: there is nothing to match. An uninspected TLS tunnel carries no method the proxy
+    /// can see; that limit is the tunnel's, and `http_scope` states it.
+    pub fn check_method(&self, method: Option<&str>, host: &str, port: u16) -> Result<(), Refusal> {
+        match method {
+            Some(m) if self.scope.allows_method(m) => Ok(()),
+            m => {
+                let mut r = Refusal::new(ProxyEventKind::RefusedMethod, host, port);
+                r.detail = serde_json::json!({
+                    "method": m.unwrap_or(""),
+                    "allowed": self.scope.methods,
+                });
+                Err(r)
+            }
+        }
+    }
+
     /// Whether a tunnel to `host:port` is decrypted: it matches `inspect` **and** is a testable
     /// target. An `inspect` wildcard can also match an egress host (`*.corp.com` over
     /// `pkg.corp.com`); egress stays an opaque tunnel, since every request decrypted on it would be
@@ -271,8 +297,34 @@ mod tests {
             egress: vec![entry("crates.io", 443, &["127.0.0.9"], Role::Egress)],
             inspect: vec![],
             insecure_upstream: vec![],
+            methods: bee_core::policy::default_http_methods(),
             limits: HttpLimits::default(),
         })
+    }
+
+    #[test]
+    fn only_a_listed_method_passes_and_the_refusal_names_it() {
+        let c = checker();
+        for m in ["GET", "HEAD", "OPTIONS"] {
+            assert!(c.check_method(Some(m), "app.test", 443).is_ok(), "{m}");
+        }
+        for m in [Some("POST"), Some("get"), Some(""), None] {
+            let r = c.check_method(m, "app.test", 443).unwrap_err();
+            assert_eq!(r.kind, ProxyEventKind::RefusedMethod);
+            assert_eq!(r.status(), 403);
+            assert_eq!(r.detail["method"], m.unwrap_or(""));
+            assert_eq!(
+                r.detail["allowed"],
+                serde_json::json!(["GET", "HEAD", "OPTIONS"])
+            );
+        }
+        let r = c.check_method(Some("DELETE"), "app.test", 443).unwrap_err();
+        assert!(
+            r.message()
+                .contains("method DELETE not in [policy.http] methods"),
+            "{}",
+            r.message()
+        );
     }
 
     struct Fixed(Vec<IpAddr>);

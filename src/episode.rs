@@ -705,7 +705,8 @@ pub async fn run_loop(
                     let kind = match rec.trigger {
                         crate::call::Trigger::Proactive => "proactive",
                         crate::call::Trigger::KernelDenial { .. } => "reactive",
-                        crate::call::Trigger::ProxyRefusal { .. } => "proxy",
+                        crate::call::Trigger::ProxyRefusal { .. }
+                        | crate::call::Trigger::ProxyMethodRefusal { .. } => "proxy",
                     };
                     emit(opts, format!("  escalate({kind}): {:?}", rec.outcome));
                 }

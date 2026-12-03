@@ -501,6 +501,7 @@ mod tests {
             egress: vec![],
             inspect: vec![],
             insecure_upstream: vec![],
+            methods: bee_core::policy::default_http_methods(),
             limits: HttpLimits::default(),
         }
     }

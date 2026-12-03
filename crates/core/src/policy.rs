@@ -405,6 +405,11 @@ pub struct HttpPolicy {
     /// Hosts (⊆ `inspect`) whose upstream certificate is not verified.
     #[serde(default)]
     pub insecure_upstream: Vec<HostPattern>,
+    /// Request methods the proxy forwards to a target (harness-factory 09). Absent ⇒
+    /// [`DEFAULT_HTTP_METHODS`]: a state-changing method is a capability the operator grants, not a
+    /// restraint the model is asked to show. Widened only through consent, bounded by the ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<HttpMethod>>,
     #[serde(default)]
     pub limits: HttpLimits,
 }
@@ -413,6 +418,65 @@ impl HttpPolicy {
     /// Whether interception is active: there is something to test.
     pub fn is_active(&self) -> bool {
         !self.targets.is_empty()
+    }
+
+    /// The methods in force: the listed ones, or [`DEFAULT_HTTP_METHODS`] when `methods` is absent.
+    pub fn methods(&self) -> Vec<HttpMethod> {
+        match &self.methods {
+            Some(m) => m.clone(),
+            None => default_http_methods(),
+        }
+    }
+}
+
+/// The methods a `[policy.http]` without `methods` allows: the ones RFC 9110 §9.2.1 calls safe and
+/// that carry no request content by convention. `TRACE` is safe too, but it reflects the request
+/// (credentials included) and is left out.
+pub const DEFAULT_HTTP_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+
+/// [`DEFAULT_HTTP_METHODS`] as policy values.
+pub fn default_http_methods() -> Vec<HttpMethod> {
+    DEFAULT_HTTP_METHODS
+        .iter()
+        .map(|m| HttpMethod((*m).to_string()))
+        .collect()
+}
+
+/// One request method in `[policy.http].methods`: an RFC 9110 token, upper-cased when parsed. A
+/// request's method is compared byte for byte, so `get` on the wire is not `GET` and is refused —
+/// the comparison can only refuse more than the policy names, never less.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HttpMethod(String);
+
+impl HttpMethod {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for HttpMethod {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        // RFC 9110 §5.6.2 tchar.
+        let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if s.is_empty() || !s.bytes().all(tchar) {
+            return Err(format!("'{s}' is not an HTTP method token"));
+        }
+        Ok(HttpMethod(s.to_ascii_uppercase()))
+    }
+}
+
+impl From<HttpMethod> for String {
+    fn from(m: HttpMethod) -> String {
+        m.0
+    }
+}
+
+impl std::fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

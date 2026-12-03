@@ -251,6 +251,7 @@ impl HttpScopeHook for FakeHttpScope {
                 egress: Vec::new(),
                 inspect: Vec::new(),
                 insecure_upstream: Vec::new(),
+                methods: bee_core::policy::default_http_methods(),
                 limits: Default::default(),
             },
         ))

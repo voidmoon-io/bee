@@ -604,6 +604,7 @@ impl Tool for ConsultTool {
             exec: vec![format!("!{}", grant.path.display())],
             net: Vec::new(),
             http_targets: Vec::new(),
+            http_methods: Vec::new(),
             turn: 0,
         };
         let record = operator.consent(consent_req).await;

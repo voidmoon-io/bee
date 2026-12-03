@@ -207,6 +207,7 @@ async fn native_tool_persists_the_plan_and_report_and_accepts_evidence_citations
     for args in [
         json!({"profile":"fixture","input":"positive","stdout_contains":"SIGNAL","repetitions":3}),
         json!({"profile":"unknown","input":"positive","control_input":"negative","stdout_contains":"SIGNAL","repetitions":3}),
+        json!({"profile":"fixture","input":"positive CANARY","control_input":"negative","stdout_contains":"SIGNAL","repetitions":3,"impact":{"stdout_contains":"CANARY"}}),
     ] {
         assert!(
             registry
@@ -262,4 +263,51 @@ async fn impact_is_supported_only_when_every_positive_shows_it_and_no_control_do
         report.impact_supported, "not-supported",
         "a control that shows the impact signal proves nothing"
     );
+}
+
+// --- signal reflection (harness-factory issue 08) -------------------------------------------------
+
+#[tokio::test]
+async fn an_impact_signal_copied_from_the_input_is_refused_before_execution() {
+    // An echoing probe "shows" whatever the plan sent it.
+    let echo = "read -r value; printf '%s' \"$value\"";
+    let reflected = Plan {
+        input: "positive SIGNAL CANARY\n".into(),
+        ..with_impact()
+    };
+    let err = bee::reproduction::validate(&reflected, &profile(echo)).unwrap_err();
+    assert!(
+        err.contains("impact.stdout_contains occurs in input"),
+        "{err}"
+    );
+    let err = run(reflected, profile(echo), &Sandbox::host(vec![]))
+        .await
+        .unwrap_err();
+    assert!(err.contains("behavior, not impact"), "{err}");
+
+    // The behavior signal may be reflected: reflection is a legitimate behavior.
+    let behavior_reflected = Plan {
+        input: "positive SIGNAL\n".into(),
+        ..plan()
+    };
+    let report = run(behavior_reflected, profile(echo), &Sandbox::host(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(report.decision, Decision::Reproduced);
+    assert_eq!(report.impact_supported, "unknown");
+
+    // With an impact signal the input does not carry, a reflected behavior is still accepted and
+    // the impact is judged on what the probe produced.
+    let report = run(
+        Plan {
+            input: "positive SIGNAL\n".into(),
+            ..with_impact()
+        },
+        profile(echo),
+        &Sandbox::host(vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.decision, Decision::Reproduced);
+    assert_eq!(report.impact_supported, "not-supported");
 }

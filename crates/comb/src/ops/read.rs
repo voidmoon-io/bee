@@ -138,6 +138,68 @@ pub fn response_text(icpt: &Interceptor, id: &str) -> Result<ResponseText, OpErr
     })
 }
 
+/// The request of exchange `id` for `http_impact`: where it went, and every byte bee sent in it.
+/// Never returned to a model — only compared and matched against.
+pub struct RequestText {
+    pub scheme: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub method: Option<String>,
+    /// The request-target's path, without query or fragment.
+    pub path: Option<String>,
+    /// The heads and bodies sent: the request as forwarded, and the original when a rule rewrote
+    /// it. Bodies appear both as stored and as decoded per the head's `Content-Encoding`.
+    pub sent: Vec<Vec<u8>>,
+    /// False when a request body was evicted, truncated, cut by the decode cap, or in an encoding
+    /// this cannot decode: bytes not seen cannot be shown free of a signal.
+    pub complete: bool,
+}
+
+/// Read the request of exchange `id` (`http_impact`).
+pub fn request_text(icpt: &Interceptor, id: &str) -> Result<RequestText, OpError> {
+    let e = icpt
+        .with_store(|s| s.get_exchange(id))
+        .map_err(|e| OpError::Failed(e.to_string()))?
+        .ok_or_else(|| OpError::Invalid(format!("no exchange `{id}`")))?;
+    let mut sent = Vec::new();
+    let mut complete = true;
+    let halves = [
+        (Some(e.req_head.clone()), e.req_body.clone()),
+        (e.req_original_head.clone(), e.req_original_body.clone()),
+    ];
+    for (head, sha) in halves {
+        let head = head.unwrap_or_default();
+        if let Some(sha) = sha {
+            let meta = icpt
+                .with_store(|st| st.blob_meta(&sha))
+                .map_err(|e| OpError::Failed(e.to_string()))?;
+            let raw = icpt
+                .with_store(|st| st.read_blob(&sha))
+                .map_err(|e| OpError::Failed(e.to_string()))?;
+            complete &= meta.is_some_and(|m| !m.evicted && !m.truncated) && raw.is_some();
+            let raw = raw.unwrap_or_default();
+            match slice::decode(&raw, &crate::store::content_encoding(&head), DECODE_CAP) {
+                Ok(d) => {
+                    complete &= !d.decoded_truncated;
+                    sent.push(d.bytes);
+                }
+                Err(_) => complete = false,
+            }
+            sent.push(raw);
+        }
+        sent.push(head);
+    }
+    Ok(RequestText {
+        scheme: e.scheme,
+        host: e.host,
+        port: e.port,
+        method: e.method,
+        path: e.path,
+        sent,
+        complete,
+    })
+}
+
 /// What may be tested, what is only reachable, and which layer enforces each rule (019 FR-010,
 /// FR-011; contracts/http-tools.md#http_scope).
 pub fn scope_view(icpt: &Interceptor) -> Value {
@@ -182,6 +244,14 @@ pub fn scope_view(icpt: &Interceptor) -> Value {
         "enforcement": enforcement.label(),
         "entries": entries,
         "limits": scope.limits,
+        "methods": {
+            "allowed": scope.methods,
+            "enforced_by": "proxy",
+            "covers": "every request the proxy can read: http_send, http_replay, http_fuzz, \
+                       plain-HTTP and inspected-TLS traffic from other tools, and requests an \
+                       intercept rule rewrites. An uninspected TLS tunnel carries no method the \
+                       proxy can see.",
+        },
         "widening": "requires operator approval",
     });
     if let Enforcement::Advisory { reason } = enforcement {

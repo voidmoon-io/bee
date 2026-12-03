@@ -223,6 +223,26 @@ share. `--json` prints:
 }
 ```
 
+**Lessons.** With `repro`, a session can keep lessons about a source target across episodes in
+`.bee/lessons` (beside the finding ledger). A lesson is one line plus the `repro_run` report that
+proved it. Code admits it only when that report ran on a pinned snapshot, every positive fired and
+no control did (`lesson_propose`), and kills it when the check, re-run on a newer commit, gives a
+different decision (`lesson_recheck`; `lesson_contradict` only marks it suspect). At the start of an
+episode, bee rechecks the lessons on the target's current commit before the first model turn and
+injects the survivors as a harness note. After it, a separate lesson writer, which sees only the
+episode's report and checkpoint receipt ids, can propose new ones:
+
+```toml
+[lessons]
+write        = true   # run the lesson writer after an episode (default false; a project
+                      #   config may only turn it off)
+inject       = true   # inject lessons into an episode on the same repository (default)
+max          = 10     # lessons injected at most
+recheck_max  = 5      # rechecks before the first turn; the rest are marked "unverified since"
+recheck_secs = 60     # time budget for those rechecks
+repository   = "."    # the source target (default: the working directory)
+```
+
 ## Durable sessions (opt-in)
 
 Agents can call `feedback({"category":"confusion","message":"..."})` to leave

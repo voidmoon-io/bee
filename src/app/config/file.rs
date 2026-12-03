@@ -87,6 +87,10 @@ pub struct FileConfig {
     /// end a run sooner or remind the model, never widen what it may do.
     #[serde(default)]
     pub stuck: Option<StuckSection>,
+    /// The lessons ledger (harness-factory 04). Not operator-only, but a project layer can only turn
+    /// the lesson writer **off**: the writer spends model turns.
+    #[serde(default)]
+    pub lessons: Option<LessonsSection>,
     /// Delegation limits (018 US4). Not operator-only, but a project layer can only **lower** them:
     /// they bound how many scopes and how much spend one session can multiply into.
     #[serde(default)]
@@ -94,6 +98,11 @@ pub struct FileConfig {
     /// `bee acp` (026). **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub acp: Option<AcpSection>,
+    /// Named credential sets, `name = "<path>"` (harness-factory 05). An agent declaring
+    /// `account: <name>` is denied every other entry's path. **Operator-only** — see
+    /// [`FileConfig::user_only_sections`].
+    #[serde(default)]
+    pub accounts: Option<std::collections::BTreeMap<String, PathBuf>>,
     /// Credit grants and organization cost API credentials. **Operator-only** — see
     /// [`FileConfig::user_only_sections`].
     #[serde(default)]
@@ -175,6 +184,9 @@ pub use bee::context::ContextConfig as ContextSection;
 
 /// The `[stuck]` table (025 contracts/config.md), shared with scenario files like `[context]`.
 pub use bee::stuck::StuckConfig as StuckSection;
+
+/// The `[lessons]` table (harness-factory 04).
+pub use bee::security::LessonsConfig as LessonsSection;
 
 /// The `[security]` table — where findings are recorded and how a granted scanner is configured.
 ///
@@ -299,6 +311,12 @@ impl FileConfig {
                 "[acp]",
                 "it decides what an ACP client may add to a session and which credentials a harness \
                  receives",
+            ));
+        }
+        if self.accounts.is_some() {
+            found.push((
+                "[accounts]",
+                "it decides which credentials each subagent may read",
             ));
         }
         if self.ask_model.is_some() {

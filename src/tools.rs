@@ -29,6 +29,9 @@ pub mod files;
 pub mod finish;
 #[cfg(feature = "source")]
 pub mod hunt;
+pub mod job;
+#[cfg(feature = "repro")]
+pub mod lesson;
 pub mod outcome;
 pub mod render;
 #[cfg(feature = "repro")]
@@ -77,6 +80,8 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "search",
 ];
 
+pub use job::JOB_TOOLS;
+
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
 pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
 
@@ -122,6 +127,9 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "hunt_resume",
     "repro_run",
     "ask_model",
+    "lesson_propose",
+    "lesson_recheck",
+    "lesson_contradict",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -143,6 +151,9 @@ pub const SEC_TOOLS: &[&str] = &[
     "hunt_checkpoint",
     "hunt_resume",
     "repro_run",
+    "lesson_propose",
+    "lesson_recheck",
+    "lesson_contradict",
 ];
 
 /// The external scanner tier (016-native-tools). Listing `scan` is necessary but **not sufficient**
@@ -175,6 +186,7 @@ pub const HTTP_TOOLS: &[&str] = &[
 /// never looks like a tool that ran and found nothing (spec Edge Case "the build was slimmed down").
 pub fn is_known_tool(name: &str) -> bool {
     DEFAULT_TOOLS.contains(&name)
+        || JOB_TOOLS.contains(&name)
         || CTF_TOOLS.contains(&name)
         || name == "decision_evaluate"
         || name == "web_fetch"
@@ -205,7 +217,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
-        "repro_run" => Some("repro"),
+        "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
         _ => None,
     }
@@ -458,10 +470,20 @@ pub trait Tool: Send + Sync {
 pub struct ToolDeps {
     /// The planted CTF flag (US3). `submit_flag` is registered only when it is set.
     pub ctf_flag: Option<String>,
+    /// The session's background jobs (harness-factory 02), shared by `bash` and the job tools. The
+    /// session kills them before its scopes go; a subagent gets a table of its own.
+    pub jobs: std::sync::Arc<job::JobTable>,
     #[cfg(feature = "findings")]
     pub evidence: Option<crate::evidence::EvidenceStore>,
     #[cfg(feature = "repro")]
     pub reproductions: std::collections::BTreeMap<String, crate::security::ReproductionProfile>,
+    /// The lessons ledger (harness-factory 03), beside the finding ledger. `None`: the lesson
+    /// tools refuse.
+    #[cfg(feature = "repro")]
+    pub lessons: Option<crate::lessons::Ledger>,
+    /// The executable the source worker runs as. `None`: bee's own executable.
+    #[cfg(feature = "source")]
+    pub source_worker: Option<std::path::PathBuf>,
     /// Discovered skills (006). `skill` is registered only when they are set.
     pub skills: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The registry holding agent definitions (018). `task` is registered only when it is set.
@@ -548,6 +570,9 @@ impl ToolDeps {
         #[cfg(feature = "repro")]
         {
             self.reproductions = security.reproductions.clone();
+            self.lessons = Some(crate::lessons::Ledger::resolve(
+                security.findings_dir.as_deref(),
+            ));
         }
         #[cfg(feature = "fetch")]
         {
@@ -710,6 +735,12 @@ impl ToolRegistry {
         let key = tool.name();
         self.tools.insert(key, tool);
         self.built.insert(key);
+        // A background job is only reachable through the job tools, so they come with `bash`.
+        if key == "bash" {
+            for name in JOB_TOOLS {
+                self.register(name)?;
+            }
+        }
         #[cfg(feature = "findings")]
         if self.deps.evidence.is_some() && key != "receipt_get" && EVIDENCE_TOOLS.contains(&key) {
             self.register("receipt_get")?;
@@ -897,7 +928,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "web_fetch" => Box::new(fetch::WebFetchTool::new(
             deps.fetch_allowed_non_public.clone(),
         )),
-        "bash" => Box::new(bash::Bash),
+        "bash" => Box::new(bash::Bash::new(deps.jobs.clone())),
+        "job_wait" => Box::new(job::JobWait(deps.jobs.clone())),
+        "job_read" => Box::new(job::JobRead(deps.jobs.clone(), job_evidence(deps))),
+        "job_kill" => Box::new(job::JobKill(deps.jobs.clone())),
         "read_file" => Box::new(files::ReadFile),
         "write_file" => Box::new(files::WriteFile),
         "edit_file" => Box::new(files::EditFile),
@@ -970,12 +1004,18 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => receipt::ReceiptGet::unconfigured(),
         }),
         #[cfg(feature = "source")]
-        "source_pin" => Box::new(source::SourceTool::new("source_pin", deps.evidence.clone())),
-        #[cfg(feature = "source")]
-        "source_read" => Box::new(source::SourceTool::new(
-            "source_read",
-            deps.evidence.clone(),
-        )),
+        n @ ("source_pin" | "source_read") => {
+            let name = if n == "source_pin" {
+                "source_pin"
+            } else {
+                "source_read"
+            };
+            let tool = source::SourceTool::new(name, deps.evidence.clone());
+            Box::new(match &deps.source_worker {
+                Some(worker) => tool.with_executable(worker.clone()),
+                None => tool,
+            })
+        }
         #[cfg(feature = "source")]
         "hunt_checkpoint" => Box::new(hunt::HuntTool::new(
             "hunt_checkpoint",
@@ -987,8 +1027,23 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "repro_run" => Box::new(repro::ReproRun {
             profiles: deps.reproductions.clone(),
             evidence: deps.evidence.clone(),
-            source_worker: None,
+            source_worker: deps.source_worker.clone(),
         }),
+        #[cfg(feature = "repro")]
+        n @ ("lesson_propose" | "lesson_recheck" | "lesson_contradict") => {
+            let name = match n {
+                "lesson_propose" => "lesson_propose",
+                "lesson_recheck" => "lesson_recheck",
+                _ => "lesson_contradict",
+            };
+            Box::new(lesson::LessonTool::new(
+                name,
+                deps.lessons.clone(),
+                deps.evidence.clone(),
+                deps.reproductions.clone(),
+                deps.source_worker.clone(),
+            ))
+        }
         #[cfg(feature = "findings")]
         "list_findings" => match &deps.ledger {
             Some(ledger) => Box::new(finding::ListFindings::new(ledger.clone())),
@@ -1027,6 +1082,17 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         },
     };
     Ok(Some(tool))
+}
+
+/// Where `job_read` records an ended job's full output.
+#[cfg(feature = "findings")]
+fn job_evidence(deps: &ToolDeps) -> job::Evidence {
+    deps.evidence.clone()
+}
+
+#[cfg(not(feature = "findings"))]
+fn job_evidence(_deps: &ToolDeps) -> job::Evidence {
+    None
 }
 
 /// The dependencies the built-in tool `name` uses, and whether `deps` supplies them.

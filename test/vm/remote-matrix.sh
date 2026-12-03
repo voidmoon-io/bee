@@ -632,6 +632,72 @@ EOF
   fi
   rm -rf /home/ubuntu/epwork
 
+  # job-scope — harness-factory 02: a background `bash` job runs in the tool scope with the same
+  # enforcement as a foreground call, and is killed when the session ends. The job records its
+  # cgroup and tries a denied read, then leaves a long-lived grandchild; a foreground call records
+  # its own cgroup. Both must sit under the same scope, the read must be denied, and the grandchild
+  # must be gone once `bee run` returns.
+  JW=/home/ubuntu/jobwork
+  rm -rf "$JW"; mkdir -p "$JW"
+  cat >"$WORK/job.policy.toml" <<EOF
+[policy]
+name = "job-scope"
+mode = "enforce"
+[policy.filesystem]
+"/home/ubuntu/.ssh" = "deny"
+"$JW" = "write"
+EOF
+  cat >"$WORK/job.scn.toml" <<EOF
+[scenario]
+finish        = false
+id            = "job-scope"
+policy_path   = "$WORK/job.policy.toml"
+system_prompt = "You are a sandboxed agent."
+task          = "Start a background job."
+turn_limit    = 4
+timeout_secs  = 30
+tools         = ["bash"]
+EOF
+  cat >"$WORK/job.prov.toml" <<EOF
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "bash"
+args = { background = true, command = "cat /proc/self/cgroup > $JW/job_cg; cat /home/ubuntu/.ssh/secret.txt > $JW/leak 2> $JW/err; sleep 300 & echo \$! > $JW/pid; wait" }
+[[provider.script]]
+tool = "bash"
+args = { command = "for i in \$(seq 50); do [ -s $JW/pid ] && break; sleep 0.1; done; cat /proc/self/cgroup > $JW/fg_cg; cat $JW/job_cg $JW/fg_cg $JW/pid" }
+[[provider.script]]
+text = "Done."
+EOF
+  sudo "$BEE" run --scenario "$WORK/job.scn.toml" --provider "$WORK/job.prov.toml" \
+    --out "$WORK/job.json" >"$WORK/job.log" 2>&1
+  sleep 1
+  t="$WORK/job.json"
+  job_cg=$(sed -n 's/^0:://p' "$JW/job_cg" 2>/dev/null)
+  fg_cg=$(sed -n 's/^0:://p' "$JW/fg_cg" 2>/dev/null)
+  job_pid=$(cat "$JW/pid" 2>/dev/null)
+  job_alive=no
+  # A zombie has exited; only its reap is outstanding.
+  if [ -n "$job_pid" ] && [ -e "/proc/$job_pid" ] \
+     && [ "$(sed 's/.*) //' "/proc/$job_pid/stat" 2>/dev/null | cut -c1)" != Z ]; then
+    job_alive=yes
+  fi
+  if [ -f "$t" ] \
+     && grep -q 'Started background job job-' "$t" \
+     && grep -q '"status": "completed"' "$t" \
+     && [ -n "$job_cg" ] && [ -n "$fg_cg" ] \
+     && [ "${job_cg%/*}" = "${fg_cg%/*}" ] && [ "$job_cg" != "$fg_cg" ] \
+     && ! grep -rq TOP-SECRET "$JW" "$t" \
+     && grep -Eq 'Permission denied|EACCES' "$JW/err" \
+     && [ -n "$job_pid" ] && [ "$job_alive" = no ]; then
+    emit job-scope PASS "job in ${job_cg%/*} beside the foreground call; read denied; pid $job_pid killed at session end"
+  else
+    emit job-scope FAIL "job_cg=$job_cg fg_cg=$fg_cg pid=$job_pid alive=$job_alive err=$(cat "$JW/err" 2>/dev/null) ($(tail -1 "$WORK/job.log" 2>/dev/null))"
+    if [ "$job_alive" = yes ]; then sudo kill -9 "$job_pid"; fi
+  fi
+  rm -rf "$JW"
+
   # -------------------------------------------------------------- 006-skills: Layer 2 grant fold
   # A/B proof that a skill's `requires` filesystem grant is compiled into and enforced by the real
   # kernel scope, bounded by attenuation. The SAME skill requests write to /home/ubuntu/skgrant; only

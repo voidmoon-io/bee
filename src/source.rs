@@ -27,6 +27,11 @@ pub enum Request {
         repository: String,
         commit: String,
     },
+    /// Pin whatever commit the repository's `HEAD` names now. Resolved in the worker, like every
+    /// other read of a target repository.
+    PinHead {
+        repository: String,
+    },
     Read {
         pin: SourcePin,
         path: String,
@@ -77,6 +82,21 @@ fn commit_id(commit: &str) -> Result<gix::ObjectId, String> {
     gix::ObjectId::from_hex(commit.as_bytes()).map_err(err)
 }
 
+fn pin(
+    repo: &gix::Repository,
+    path: &std::path::Path,
+    id: gix::ObjectId,
+) -> Result<SourcePin, String> {
+    let commit = object(repo, id)?.try_into_commit().map_err(err)?;
+    let tree_id = commit.tree_id().map_err(err)?.detach();
+    object(repo, tree_id)?.try_into_tree().map_err(err)?;
+    Ok(SourcePin {
+        repository: path.to_str().ok_or("repository path is not UTF-8")?.into(),
+        commit: id.to_string(),
+        tree: tree_id.to_string(),
+    })
+}
+
 pub fn query(request: Request) -> Result<serde_json::Value, String> {
     match request {
         Request::Materialize { pin, destination } => {
@@ -86,15 +106,13 @@ pub fn query(request: Request) -> Result<serde_json::Value, String> {
             let id = commit_id(&commit)?;
             let path = std::fs::canonicalize(repository).map_err(err)?;
             let repo = gix::open(&path).map_err(err)?;
-            let commit = object(&repo, id)?.try_into_commit().map_err(err)?;
-            let tree_id = commit.tree_id().map_err(err)?.detach();
-            object(&repo, tree_id)?.try_into_tree().map_err(err)?;
-            serde_json::to_value(SourcePin {
-                repository: path.to_str().ok_or("repository path is not UTF-8")?.into(),
-                commit: id.to_string(),
-                tree: tree_id.to_string(),
-            })
-            .map_err(err)
+            serde_json::to_value(pin(&repo, &path, id)?).map_err(err)
+        }
+        Request::PinHead { repository } => {
+            let path = std::fs::canonicalize(repository).map_err(err)?;
+            let repo = gix::open(&path).map_err(err)?;
+            let id = repo.head_id().map_err(err)?.detach();
+            serde_json::to_value(pin(&repo, &path, id)?).map_err(err)
         }
         Request::Read {
             pin,

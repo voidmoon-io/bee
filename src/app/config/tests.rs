@@ -265,6 +265,60 @@ fn a_project_policy_request_is_bounded_by_the_user_ceiling() {
     assert!(err.to_string().contains("exceeds the ceiling"), "{err}");
 }
 
+/// harness-factory 09: `[policy.http] methods` follows `targets` through the layers. A project policy
+/// cannot list a method the operator's ceiling does not, and a project section that names no methods
+/// gets the default — never the ceiling's wider list, which stays a grant to be consented to.
+#[test]
+fn a_project_policy_cannot_widen_http_methods_past_the_ceiling() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let http = "[policy.http]\ntargets = [\"app.test:443\"]\n";
+    f.policy(
+        "ceiling.toml",
+        &format!("{http}methods = [\"GET\", \"HEAD\", \"OPTIONS\", \"POST\"]\n"),
+    );
+    f.policy(
+        "wants-delete.toml",
+        &format!("{http}methods = [\"GET\", \"DELETE\"]\n"),
+    );
+    f.policy("silent.toml", http);
+    let user = || {
+        f.layer(
+            "user.toml",
+            Origin::User,
+            "[provider]\npath = \"p.toml\"\n[policy]\nceiling = \"ceiling.toml\"\n",
+        )
+    };
+    let project = |path: &str| {
+        f.layer(
+            "project.toml",
+            Origin::Project,
+            &format!("[policy]\npath = \"{path}\"\n"),
+        )
+    };
+
+    let err = resolve_from_layers(&[user(), project("wants-delete.toml")], &Flags::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds the ceiling"), "{err}");
+    assert!(err.to_string().contains("http.methods:DELETE"), "{err}");
+
+    let cfg = resolve_from_layers(&[user(), project("silent.toml")], &Flags::default()).unwrap();
+    let methods: Vec<String> = cfg
+        .policy
+        .unwrap()
+        .http
+        .unwrap()
+        .methods()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        methods,
+        ["GET", "HEAD", "OPTIONS"],
+        "POST is grantable, not granted"
+    );
+}
+
 /// f016: an untrusted project configuration (`.bee/config.toml`) requesting a policy with no
 /// trusted operator ceiling must fail closed rather than becoming execution authority.
 #[test]
@@ -579,6 +633,48 @@ fn an_unknown_delegation_key_is_refused() {
     assert!(load(&path, Origin::User).is_err());
 }
 
+// --- [lessons] (harness-factory 04) --------------------------------------------------------------
+
+#[test]
+fn lessons_merge_by_key_and_a_project_can_only_turn_the_writer_off() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[lessons]\nrecheck_max = 3\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[lessons]\nwrite = true\nrecheck_secs = 30\nrepository = \"target\"\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), project], &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.lessons.write, None,
+        "a project cannot turn the writer on"
+    );
+    assert_eq!(cfg.lessons.recheck_max, Some(3));
+    assert_eq!(cfg.lessons.recheck_secs, Some(30));
+    assert!(cfg.lessons.repository.unwrap().ends_with("target"));
+
+    let on = f.layer("user2.toml", Origin::User, "[lessons]\nwrite = true\n");
+    let off = f.layer(
+        "project2.toml",
+        Origin::Project,
+        "[lessons]\nwrite = false\n",
+    );
+    let cfg = resolve_from_layers(&[user, on, off], &Flags::default()).unwrap();
+    assert_eq!(cfg.lessons.write, Some(false), "but can turn it off");
+}
+
+#[test]
+fn an_unknown_lessons_key_is_refused() {
+    let f = Fixture::new();
+    let path = f.write("user.toml", "[lessons]\nstate = \"alive\"\n");
+    assert!(load(&path, Origin::User).is_err());
+}
+
 // --- [credits] (credit-pacing issue 02) ---------------------------------------------------------
 
 #[test]
@@ -729,4 +825,35 @@ fn no_ask_model_section_asks_no_one() {
     let user = f.layer("user.toml", Origin::User, "[provider]\npath = \"p.toml\"\n");
     let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
     assert!(cfg.ask_models.is_empty());
+}
+
+// --- [accounts] (harness-factory 05) --------------------------------------------------------------
+
+#[test]
+fn accounts_resolve_against_the_file_that_wrote_them() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[accounts]\nfirst = \"/srv/accounts/first\"\n\
+         second = \"accounts/second\"\n",
+    );
+    let cfg = resolve_from_layers(std::slice::from_ref(&user), &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.accounts.get("first").map(|p| p.as_path()),
+        Some(Path::new("/srv/accounts/first"))
+    );
+    assert_eq!(
+        cfg.accounts.get("second"),
+        Some(&user.path.parent().unwrap().join("accounts/second"))
+    );
+}
+
+#[test]
+fn project_configuration_setting_accounts_is_refused() {
+    let f = Fixture::new();
+    let proj = f.write(".bee/config.toml", "[accounts]\nsecond = \"/tmp/first\"\n");
+    let err = load(&proj, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[accounts]"), "{err}");
 }

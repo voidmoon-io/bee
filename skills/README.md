@@ -5,7 +5,7 @@ bee reads skills from `<project>/.claude/skills/` and `~/.claude/skills/`. It re
 skill directories, so install by copying:
 
 ```sh
-cp -r skills/impact-pivot skills/pivot-* ~/.claude/skills/
+cp -r skills/impact-pivot skills/pivot-* skills/reader-* skills/replayer ~/.claude/skills/
 ```
 
 ## impact-pivot
@@ -32,3 +32,34 @@ models = ["deepseek", "glm", "muse"]   # consent to send these models evidence e
 - **Optional tools:** each agent receives an optional tool only if the session holds it, so one
   definition serves source sessions and HTTP sessions.
 - **Different model for the skeptic:** add `model: <alias>` to `pivot-skeptic/SKILL.md`.
+
+## Cold readers
+
+Three reviewer agents read a report without the writer's instructions. A delegated agent already
+starts with only its own instructions and no skills. These definitions also hold no tool that can
+edit the report.
+
+- `reader-triager` reads it as the program's triager: accept, needs-info or reject, each with the
+  sentence that drove it.
+- `reader-owner` reads it as the team that owns the component: is the root cause right, is the fix
+  right, what is missing.
+- `replayer` replays the steps from the report alone, on a second account, and keeps receipts:
+  reproduced or not, with the step that diverged.
+
+Each sets `max-task-bytes: 1024`. bee refuses a `task` prompt longer than that before anything
+runs, so the writer can pass a report path and evidence ids but not its own instructions.
+
+The `replayer` sets `account: second`. The operator names each account's credential directory in
+`~/.config/bee/config.toml` (operator-only; a project config carrying `[accounts]` is refused):
+
+```toml
+[accounts]
+first = "/home/me/bounty/accounts/first"    # the writer's: denied to the replayer
+second = "/home/me/bounty/accounts/second"  # the replayer's
+```
+
+An agent with `account: <name>` is denied every other account's path, in its policy and in the
+ceiling it may widen to, and is told where its own is. Its delegation is refused if `[accounts]`
+does not configure that name, or two accounts' paths overlap. Use directories: the Landlock backend
+masks a denied directory under a readable one. Without a kernel scope (host mode) the deny is not
+enforced, and the delegation report says so.

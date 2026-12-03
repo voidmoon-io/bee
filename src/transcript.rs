@@ -281,6 +281,11 @@ pub enum RefusalReason {
     Unavailable {
         detail: String,
     },
+    /// The `task` prompt is longer than the agent's `max-task-bytes` (harness-factory 05).
+    TaskTooLong {
+        bytes: usize,
+        max_bytes: usize,
+    },
 }
 
 /// The interception session a transcript was recorded under (019 T044): how `[policy.http]` was

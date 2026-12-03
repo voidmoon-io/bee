@@ -94,6 +94,11 @@ pub struct FileConfig {
     /// `bee acp` (026). **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub acp: Option<AcpSection>,
+    /// Named credential sets, `name = "<path>"` (harness-factory 05). An agent declaring
+    /// `account: <name>` is denied every other entry's path. **Operator-only** — see
+    /// [`FileConfig::user_only_sections`].
+    #[serde(default)]
+    pub accounts: Option<std::collections::BTreeMap<String, PathBuf>>,
     /// Credit grants and organization cost API credentials. **Operator-only** — see
     /// [`FileConfig::user_only_sections`].
     #[serde(default)]
@@ -299,6 +304,12 @@ impl FileConfig {
                 "[acp]",
                 "it decides what an ACP client may add to a session and which credentials a harness \
                  receives",
+            ));
+        }
+        if self.accounts.is_some() {
+            found.push((
+                "[accounts]",
+                "it decides which credentials each subagent may read",
             ));
         }
         if self.ask_model.is_some() {

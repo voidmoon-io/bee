@@ -313,6 +313,83 @@ mod tests {
         assert!(!bounded_star_match(b"/tmp/foo", b""));
     }
 
+    // ---- edges the first cargo-mutants run (test/mutants.sh) showed were untested ----------------
+
+    #[test]
+    fn postfix_matches_a_path_that_is_exactly_the_suffix() {
+        assert!(postfix_match(b".log", b".log"));
+    }
+
+    #[test]
+    fn segment_with_an_empty_name_matches_nothing_even_after_a_trailing_slash() {
+        // The empty segment after a trailing `/` must not match an empty name.
+        assert!(!segment_match(b"/", b""));
+        assert!(!segment_match(b"/proj/", b""));
+    }
+
+    #[test]
+    fn segment_scan_survives_a_trailing_slash() {
+        assert!(!segment_match(b"/a/b/", b"x"));
+        assert!(segment_match(b"/a/target/", b"target"));
+    }
+
+    #[test]
+    fn segment_of_the_same_length_but_different_bytes_does_not_match() {
+        assert!(!segment_match(b"/proj/tarket", b"target"));
+        assert!(!segment_match(b"/proj/tarket/x", b"target"));
+    }
+
+    #[test]
+    fn bounded_star_trailing_stars_match_an_empty_rest() {
+        // The basename ends before the pattern's trailing `*`s: they match zero bytes.
+        assert!(bounded_star_match(b"/a/foo", b"foo*"));
+        assert!(bounded_star_match(b"/a/foo", b"foo**"));
+        assert!(!bounded_star_match(b"/a/foo", b"foo*x"));
+    }
+
+    #[test]
+    fn rule_sort_key_ranks_longer_patterns_first_within_each_tier() {
+        for kind in [
+            FS_KIND_POSTFIX,
+            FS_KIND_BOUNDED_STAR,
+            FS_KIND_SEGMENT,
+            FS_KIND_SUBTREE,
+        ] {
+            assert!(
+                rule_sort_key(kind, RD.0, 11) > rule_sort_key(kind, RD.0, 4),
+                "kind {kind}"
+            );
+        }
+        // Tiers: basename globs > segment globs > subtrees, whatever the lengths.
+        assert!(rule_sort_key(PST, RD.0, 1) > rule_sort_key(SEG, RD.0, 200));
+        assert!(rule_sort_key(SEG, RD.0, 1) > rule_sort_key(SUB, RD.0, 200));
+    }
+
+    #[test]
+    fn rule_sort_key_deny_breaks_only_exact_ties() {
+        // Deny wins at equal specificity…
+        assert!(rule_sort_key(SUB, DN.0, 4) > rule_sort_key(SUB, WR.0, 4));
+        // …but a grant one byte more specific still outranks it.
+        assert!(rule_sort_key(SUB, WR.0, 5) > rule_sort_key(SUB, DN.0, 4));
+        assert!(rule_sort_key(PST, WR.0, 6) > rule_sort_key(PST, DN.0, 5));
+    }
+
+    #[test]
+    fn longer_basename_glob_governs_a_shorter_one() {
+        // `secret*.log` (deny) is more specific than `*.log` (write) whichever order they arrive in.
+        let l = list(&[(PST, WR, b".log"), (STR, DN, b"secret*.log")]);
+        assert!(fs_open_blocked(b"/x/secret1.log", &l, true, true));
+        assert!(!fs_open_blocked(b"/x/app.log", &l, true, true));
+    }
+
+    #[test]
+    fn longer_segment_glob_governs_a_shorter_one() {
+        let l = list(&[(SEG, WR, b"a"), (SEG, DN, b"target")]);
+        assert!(fs_open_blocked(b"/target/a/f", &l, false, true));
+        let l = list(&[(SEG, DN, b"a"), (SEG, WR, b"target")]);
+        assert!(!fs_open_blocked(b"/target/a/f", &l, true, true));
+    }
+
     // ---- fs_open_blocked (file_open access decision) --------------------------------------------
     use crate::layout::{
         DenyList, DenyRule, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,

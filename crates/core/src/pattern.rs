@@ -142,4 +142,21 @@ mod tests {
         assert_eq!(p("*.x.a.b").covers(&p("*.a.b")), Some(false));
         assert_eq!(p("*.a.b").covers(&p("*.xa.b")), Some(false));
     }
+
+    #[test]
+    fn a_wildcard_needs_a_non_empty_label_before_the_suffix() {
+        // `.a.b` has an empty first label: the prefix left after the suffix is just the dot.
+        assert!(!p("*.a.b").matches(".a.b"));
+        assert!(p("*.a.b").matches("x.a.b"));
+    }
+
+    #[test]
+    fn patterns_display_and_serialize_as_written() {
+        assert_eq!(p("*.Example.com.").to_string(), "*.example.com");
+        assert_eq!(String::from(p("Example.com")), "example.com");
+        assert_eq!(
+            serde_json::to_string(&p("*.a.b")).unwrap(),
+            "\"*.a.b\"".to_string()
+        );
+    }
 }

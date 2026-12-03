@@ -367,3 +367,71 @@ sensitive_paths = ["/secrets/token"]
         vec!["/secrets/token".to_string()]
     );
 }
+
+// A parent glob restriction inside a child's prefix grant must be replicated by the child — the glob
+// arm of `check_prefix_grant` (found untested by the first cargo-mutants run, test/mutants.sh).
+
+const GLOB_PARENT: &str = r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/proj" = "write"
+"*.log" = "deny"
+"#;
+
+#[test]
+fn parent_glob_deny_inside_grant_must_be_replicated() {
+    let parent = p(GLOB_PARENT);
+    let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
+    let err = parent.derive(child).unwrap_err();
+    assert_eq!(err.capability, "filesystem:/proj");
+}
+
+#[test]
+fn replicating_the_parent_glob_deny_is_accepted() {
+    let parent = p(GLOB_PARENT);
+    let child = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/proj" = "write"
+"*.log" = "deny"
+"#);
+    let derived = parent.derive(child).expect("replicated glob deny");
+    assert_eq!(derived.filesystem.get("*.log"), Some(&Access::Deny));
+}
+
+#[test]
+fn a_different_glob_deny_does_not_replicate_the_parents() {
+    let parent = p(GLOB_PARENT);
+    let child = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/proj" = "write"
+"*.txt" = "deny"
+"#);
+    let err = parent.derive(child).unwrap_err();
+    assert_eq!(err.capability, "filesystem:/proj");
+}
+
+#[test]
+fn a_parent_read_glob_is_replicated_by_an_equal_or_narrower_child_glob() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/proj" = "write"
+"*.log" = "read"
+"#);
+    let read = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/proj" = "write"
+"*.log" = "read"
+"#);
+    assert!(parent.derive(read).is_ok());
+    let silent = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
+    assert!(parent.derive(silent).is_err());
+}

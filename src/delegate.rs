@@ -436,6 +436,8 @@ async fn run_inner(
         .clone()
         .with_policy(&child_policy);
     deps.spend = spend.clone();
+    // The child's background jobs are its own, killed before its scope goes.
+    deps.jobs = Arc::default();
     #[cfg(feature = "intercept")]
     let (proxies, parent_session) = (
         deps.child_proxies.clone(),
@@ -611,6 +613,7 @@ async fn run_inner(
         ..LoopOptions::default()
     };
     let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
+    registry.deps().jobs.shutdown().await;
 
     // The worker stops before its proxy scope goes, as a session's does.
     #[cfg(feature = "intercept")]

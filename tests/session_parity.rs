@@ -79,7 +79,18 @@ async fn every_entry_point_builds_the_same_session() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools, ["bash", "read_file", "render"]);
+    // The job tools come with `bash` (harness-factory 02).
+    assert_eq!(
+        tools,
+        [
+            "bash",
+            "job_kill",
+            "job_read",
+            "job_wait",
+            "read_file",
+            "render"
+        ]
+    );
     assert_eq!(headless["policy_fs"], serde_json::json!(["/tmp/work"]));
     assert_eq!(headless["ceiling_fs"], serde_json::json!(["/tmp"]));
     assert_eq!(headless["lease_turns"], 3);
@@ -166,8 +177,8 @@ async fn a_concurrent_batch_refuses_what_it_cannot_provide() {
     s.shutdown().await.unwrap();
 }
 
-// FR-012: one teardown order — MCP servers, the Interceptor, the scopes — whether the session is
-// shut down or dropped.
+// FR-012: one teardown order — background jobs, MCP servers, the Interceptor, the scopes — whether
+// the session is shut down or dropped.
 #[tokio::test]
 async fn teardown_has_one_order_shut_down_or_dropped() {
     for entry in ENTRIES {
@@ -176,7 +187,7 @@ async fn teardown_has_one_order_shut_down_or_dropped() {
         s.shutdown().await.unwrap();
         assert_eq!(
             *log.lock().unwrap(),
-            ["mcp", "interceptor", "scopes"],
+            ["jobs", "mcp", "interceptor", "scopes"],
             "{entry:?}"
         );
 
@@ -185,7 +196,7 @@ async fn teardown_has_one_order_shut_down_or_dropped() {
         drop(s);
         assert_eq!(
             *log.lock().unwrap(),
-            ["mcp", "interceptor", "scopes"],
+            ["jobs", "mcp", "interceptor", "scopes"],
             "{entry:?} dropped"
         );
     }

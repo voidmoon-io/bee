@@ -612,6 +612,185 @@ mod tests {
         }
     }
 
+    // Found untested by the first cargo-mutants run (test/mutants.sh): a grant of tools alone is
+    // new authority when the registry lacks the tool, and asking again for the leased tool is not.
+    #[tokio::test]
+    async fn escalate_grants_a_tools_only_delta_for_an_unregistered_tool_once() {
+        let mut ap = ActivePolicy::new(policy("base", &[]), policy("ceil", &[])).unwrap();
+        let mut reg = ToolRegistry::new();
+        let mut sb = host();
+        let delta = GrantDelta {
+            tools: vec!["bash".into()],
+            ..Default::default()
+        };
+        for want_granted in [true, false] {
+            let out = escalate(
+                &mut ap,
+                GrantOrigin::Explicit,
+                delta.clone(),
+                Ttl::Forever,
+                0,
+                &operator(AllowWithinCeiling),
+                &mut sb,
+                &mut reg,
+            )
+            .await;
+            if want_granted {
+                assert!(out.is_granted(), "{out:?}");
+            } else {
+                assert_eq!(out, EscalateOutcome::AlreadyHeld);
+            }
+        }
+        assert!(reg.contains("bash"));
+        assert_eq!(ap.leases().len(), 1, "no second lease for a held tool");
+    }
+
+    struct Fixed(Flow);
+
+    #[async_trait::async_trait]
+    impl LoopHook for Fixed {
+        async fn on_event(&self, _: &StepEvent<'_>) -> Flow {
+            self.0.clone()
+        }
+    }
+
+    fn loop_with(flow: Flow) -> (LoopEscalation, ActivePolicy) {
+        let ceiling = policy("ceil", &[("/tmp", Access::Write)]);
+        let mut ap = ActivePolicy::new(policy("base", &[]), ceiling.clone()).unwrap();
+        ap.try_apply(
+            GrantOrigin::Explicit,
+            fs_delta("/tmp/w", Access::Write),
+            Ttl::Forever,
+            0,
+        )
+        .unwrap();
+        let cfg = LoopEscalation {
+            base: policy("base", &[]),
+            ceiling,
+            hooks: vec![Box::new(Fixed(flow))],
+            operator: operator(AllowWithinCeiling),
+            default_ttl: Ttl::Forever,
+        };
+        (cfg, ap)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_step_refuses_each_hook_action_it_cannot_apply() {
+        for flow in [
+            Flow::Deny("no".into()),
+            Flow::Escalate(fs_delta("/tmp/x", Access::Read)),
+            Flow::RefreshTools,
+        ] {
+            let (cfg, mut ap) = loop_with(flow.clone());
+            let err = lifecycle_step(
+                &cfg,
+                &mut ap,
+                StepEvent::TurnStart { turn: 1 },
+                &mut host(),
+                &mut ToolRegistry::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("unsupported hook action"), "{flow:?}: {err}");
+        }
+        // A release is applied at a turn start, never before a model call.
+        let (cfg, mut ap) = loop_with(Flow::Deescalate("g0".into()));
+        let convo = crate::provider::Conversation::default();
+        let err = lifecycle_step(
+            &cfg,
+            &mut ap,
+            StepEvent::BeforeModelCall {
+                convo: &convo,
+                schemas: &[],
+            },
+            &mut host(),
+            &mut ToolRegistry::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unsupported hook action"), "{err}");
+        assert_eq!(ap.leases().len(), 1, "nothing released");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_step_releases_a_lease_at_turn_start() {
+        let (cfg, mut ap) = loop_with(Flow::Deescalate("g0".into()));
+        lifecycle_step(
+            &cfg,
+            &mut ap,
+            StepEvent::TurnStart { turn: 1 },
+            &mut host(),
+            &mut ToolRegistry::new(),
+        )
+        .await
+        .unwrap();
+        assert!(ap.leases().is_empty());
+        assert!(!ap.active().filesystem.contains_key("/tmp/w"));
+    }
+
+    #[tokio::test]
+    async fn release_leases_narrows_and_refuses_an_unknown_id() {
+        let (_, mut ap) = loop_with(Flow::Continue);
+        let err = release_leases(
+            &["nope".into()],
+            &mut ap,
+            &mut host(),
+            &mut ToolRegistry::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unknown grant"), "{err}");
+        assert_eq!(ap.leases().len(), 1);
+        release_leases(
+            &["g0".into()],
+            &mut ap,
+            &mut host(),
+            &mut ToolRegistry::new(),
+        )
+        .await
+        .unwrap();
+        assert!(ap.leases().is_empty());
+        assert!(!ap.active().filesystem.contains_key("/tmp/w"));
+    }
+
+    #[tokio::test]
+    async fn proxy_refusal_hook_proposes_exactly_the_refused_target() {
+        let hook = ProxyRefusalHook { enabled: true };
+        let call = crate::provider::ToolCall {
+            id: "1".into(),
+            name: "http_request".into(),
+            arguments: serde_json::json!({}),
+        };
+        let ev = StepEvent::ProxyRefusal {
+            host: "api.app.test",
+            port: 8443,
+            method: None,
+            call: &call,
+        };
+        match hook.on_event(&ev).await {
+            Flow::Escalate(d) => {
+                assert_eq!(d.http_targets, vec!["api.app.test:8443".to_string()]);
+                assert!(d.http_methods.is_empty());
+                assert!(d.filesystem.is_empty() && d.net.is_empty());
+            }
+            other => panic!("expected Escalate, got {other:?}"),
+        }
+        // A refused method proposes the method, not the target.
+        let ev = StepEvent::ProxyRefusal {
+            host: "api.app.test",
+            port: 8443,
+            method: Some("DELETE"),
+            call: &call,
+        };
+        match hook.on_event(&ev).await {
+            Flow::Escalate(d) => {
+                assert_eq!(d.http_methods, vec!["DELETE".to_string()]);
+                assert!(d.http_targets.is_empty());
+            }
+            other => panic!("expected Escalate, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn disabled_denial_hook_does_not_observe() {
         let hook = DenialEscalationHook { enabled: false };

@@ -731,6 +731,116 @@ mod tests {
         assert!(tools.contains("bash") && tools.contains("read_file"));
     }
 
+    // ---- found untested by the first cargo-mutants run (test/mutants.sh) ------------------------
+
+    #[test]
+    fn exec_and_net_grants_reach_the_active_policy() {
+        let mut base = policy("base", &[]);
+        base.exec.allow = vec!["ls".into()];
+        base.network.allow = vec!["1.1.1.1:53".into()];
+        let mut ceiling = base.clone();
+        ceiling.exec.allow.push("cargo".into());
+        ceiling.network.allow.push("2.2.2.2:443".into());
+        let mut ap = ActivePolicy::new(base, ceiling).unwrap();
+        let delta = GrantDelta {
+            exec: vec!["cargo".into()],
+            net: vec!["2.2.2.2:443".into()],
+            ..Default::default()
+        };
+        ap.try_apply(GrantOrigin::Explicit, delta, Ttl::Forever, 0)
+            .unwrap();
+        assert_eq!(ap.active().exec.allow, vec!["ls", "cargo"]);
+        assert_eq!(ap.active().network.allow, vec!["1.1.1.1:53", "2.2.2.2:443"]);
+    }
+
+    fn http(targets: &[&str]) -> bee_core::HttpPolicy {
+        bee_core::HttpPolicy {
+            targets: targets
+                .iter()
+                .map(|t| bee_core::HostPort::try_from(t.to_string()).unwrap())
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_http_target_grant_reaches_the_active_policy_and_unmet_sees_it() {
+        let mut base = policy("base", &[]);
+        base.http = Some(http(&["a.test:443"]));
+        let mut ceiling = policy("ceiling", &[]);
+        ceiling.http = Some(http(&["a.test:443", "b.test:443"]));
+        let mut ap = ActivePolicy::new(base, ceiling).unwrap();
+        let delta = GrantDelta {
+            http_targets: vec!["a.test:443".into(), "b.test:443".into()],
+            ..Default::default()
+        };
+        // Only the target not already held is unmet.
+        assert_eq!(ap.unmet(&delta).http_targets, vec!["b.test:443"]);
+        ap.try_apply(GrantOrigin::Explicit, delta.clone(), Ttl::Forever, 0)
+            .unwrap();
+        assert_eq!(ap.active().http, Some(http(&["a.test:443", "b.test:443"])));
+        assert!(ap.unmet(&delta).http_targets.is_empty());
+    }
+
+    #[test]
+    fn every_lease_gets_its_own_id() {
+        let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
+        let mut ap = ActivePolicy::new(policy("base", &[]), ceiling).unwrap();
+        let a = ap
+            .try_apply(
+                GrantOrigin::Explicit,
+                fs_delta("/tmp/a", Access::Write),
+                Ttl::Forever,
+                0,
+            )
+            .unwrap();
+        let b = ap
+            .try_apply(
+                GrantOrigin::Explicit,
+                fs_delta("/tmp/b", Access::Write),
+                Ttl::Forever,
+                0,
+            )
+            .unwrap();
+        assert_ne!(a, b);
+        // Releasing one lease leaves the other.
+        assert!(ap.release(&a).unwrap());
+        assert_eq!(ap.leases().len(), 1);
+        assert!(ap.active().filesystem.contains_key("/tmp/b"));
+    }
+
+    #[test]
+    fn a_zero_turn_lease_is_refused() {
+        let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
+        let mut ap = ActivePolicy::new(policy("base", &[]), ceiling).unwrap();
+        let err = ap
+            .try_apply(
+                GrantOrigin::Explicit,
+                fs_delta("/tmp/w", Access::Write),
+                Ttl::Turns(0),
+                0,
+            )
+            .unwrap_err();
+        assert!(err.contains("invalid finite lease duration"), "{err}");
+        assert!(ap.leases().is_empty());
+    }
+
+    #[test]
+    fn merge_unions_lists_without_duplicates() {
+        let mut d = GrantDelta {
+            tools: vec!["a".into()],
+            exec: vec!["ls".into()],
+            ..Default::default()
+        };
+        d.merge(GrantDelta {
+            tools: vec!["a".into(), "b".into()],
+            exec: vec!["ls".into(), "cargo".into()],
+            ..Default::default()
+        });
+        assert_eq!(d.tools, vec!["a", "b"]);
+        assert_eq!(d.exec, vec!["ls", "cargo"]);
+    }
+
     // T028 — attenuation property test (Constitution II gate): no sequence of apply/expire/release
     // ever yields an active policy outside [base, ceiling], and active always reconstructs from
     // base + live leases.

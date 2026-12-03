@@ -2006,6 +2006,7 @@ mod hardening_tests {
             decision: "denied".into(),
             errno: 13,
             target: "/denied".into(),
+            access: None,
         }
     }
 

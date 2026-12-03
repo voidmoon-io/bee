@@ -123,7 +123,10 @@ pub struct AuditRecord {
     pub op: u8,
     /// `Decision` as `u8`.
     pub decision: u8,
-    pub _pad: [u8; 2],
+    /// `OpenAccess` as `u8`: whether a denied open asked to read or write. Was padding, so an older
+    /// eBPF object reports `Unknown`.
+    pub access: u8,
+    pub _pad: u8,
     /// Negated errno returned on deny (e.g. -13). 0 in observe mode.
     pub errno: i32,
     /// Number of valid bytes in `target`.

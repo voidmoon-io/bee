@@ -189,6 +189,7 @@ mod tests {
             decision: "denied".into(),
             errno: 13,
             target: target.into(),
+            access: None,
         }
     }
 

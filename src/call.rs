@@ -613,8 +613,8 @@ async fn sequential_escalation_fallback(
     deadline: Instant,
     timeout_message: &str,
 ) {
-    if let Some((op, target)) = first_denial(&outcome.audit) {
-        let decision = reactive(e, &op, &target, tc, sandbox, registry).await;
+    if let Some((op, target, access)) = first_denial(&outcome.audit) {
+        let decision = reactive(e, &op, &target, access.as_deref(), tc, sandbox, registry).await;
         if let Err(reason) = &decision {
             outcome.terminated = Some(reason.clone());
         }
@@ -733,8 +733,8 @@ async fn run_call_inner(
 
     // 4. A kernel denial may be escalated — a grant scoped to the denied resource — and the call
     //    retried once, inside the same open call.
-    if let (Some(e), Some((op, target))) = (esc.as_mut(), first_denial(&outcome.audit)) {
-        let decision = reactive(e, &op, &target, tc, sandbox, registry).await;
+    if let (Some(e), Some((op, target, access))) = (esc.as_mut(), first_denial(&outcome.audit)) {
+        let decision = reactive(e, &op, &target, access.as_deref(), tc, sandbox, registry).await;
         if let Err(reason) = &decision {
             outcome.terminated = Some(reason.clone());
         }
@@ -895,12 +895,13 @@ async fn attempt(
     }
 }
 
-/// The first denial in a drained tool-scope audit, as `(op, target)`.
-pub(crate) fn first_denial(audit: &[AuditEvent]) -> Option<(String, String)> {
+/// The first denial in a drained tool-scope audit, as `(op, target, access)`; `access` is what a
+/// denied open asked for (`read`/`write`), `None` when the kernel did not say.
+pub(crate) fn first_denial(audit: &[AuditEvent]) -> Option<(String, String, Option<String>)> {
     audit
         .iter()
         .find(|e| e.decision == "denied")
-        .map(|e| (e.op.clone(), e.target.clone()))
+        .map(|e| (e.op.clone(), e.target.clone(), e.access.clone()))
 }
 
 /// Run the widen cycle for `delta` from `origin`, recording it under `trigger`.
@@ -988,10 +989,12 @@ pub(crate) async fn before_call(
 
 /// The reactive step (007 US1): dispatch `KernelDenial` for the first denial; on a proposed grant
 /// scoped to the denied resource, widen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reactive(
     e: &mut Escalation<'_>,
     op: &str,
     target: &str,
+    access: Option<&str>,
     tc: &ToolCall,
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
@@ -999,6 +1002,7 @@ pub(crate) async fn reactive(
     let ev = StepEvent::KernelDenial {
         op,
         target,
+        access,
         call: tc,
     };
     let d = crate::hooks::dispatch_bounded(&e.config.hooks, &ev, e.config.operator.timeout()).await;

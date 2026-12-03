@@ -45,6 +45,8 @@ pub enum StepEvent<'a> {
     KernelDenial {
         op: &'a str,
         target: &'a str,
+        /// What a denied `file_open` asked for (`read`/`write`); `None` when the kernel did not say.
+        access: Option<&'a str>,
         call: &'a ToolCall,
     },
     /// The interception proxy refused this call's request to an out-of-scope `host:port` (019 US3) —

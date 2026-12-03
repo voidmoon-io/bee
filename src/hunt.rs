@@ -1,6 +1,7 @@
 //! Immutable investigation checkpoints over harness evidence. No finding verdicts are written.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -318,6 +319,60 @@ pub fn prepare(store: &EvidenceStore, input: CheckpointInput) -> Result<Checkpoi
         return Err("checkpoint exceeds 16 KiB; shorten observations or unknowns".into());
     }
     Ok(result)
+}
+
+/// A delegation's cap on pivot tests (hf-12): at most `max` checkpoints may name `gap_id` as their
+/// parent. The delegating `task` call sets it; the child's `hunt_checkpoint` counts against it, so
+/// "test at most N ideas" is counted by code, not by the model. Clones share one count.
+#[derive(Debug, Clone)]
+pub struct TestCap {
+    gap_id: String,
+    max: u32,
+    saved: Arc<Mutex<u32>>,
+}
+
+impl TestCap {
+    pub fn new(gap_id: impl Into<String>, max: u32) -> Self {
+        TestCap {
+            gap_id: gap_id.into(),
+            max,
+            saved: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    pub fn gap_id(&self) -> &str {
+        &self.gap_id
+    }
+
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
+    /// Run `save` for a checkpoint whose parent is `parent_id`. A child of the gap counts against
+    /// the cap once `save` succeeds; the one past the cap is refused without running `save`. Any
+    /// other checkpoint is not counted.
+    pub fn admit<T>(
+        &self,
+        parent_id: Option<&str>,
+        save: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if parent_id != Some(self.gap_id.as_str()) {
+            return save();
+        }
+        // Held across `save`, so two concurrent calls cannot both take the last slot.
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved >= self.max {
+            return Err(format!(
+                "pivot test cap reached: this delegation may save at most {} checkpoints with \
+                 parent_id = {} and has saved {}. Do not test more ideas; list the rest under \
+                 `untested` and finish.",
+                self.max, self.gap_id, *saved
+            ));
+        }
+        let out = save()?;
+        *saved += 1;
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Deserialize)]

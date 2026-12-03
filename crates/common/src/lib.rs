@@ -168,3 +168,16 @@ pub enum Decision {
     /// Would-deny but allowed (observe / dry-run mode).
     Observed = 1,
 }
+
+/// The access a denied `file_open` asked for, carried in [`AuditRecord::access`]. `Unknown` is what
+/// every other op, a hook that could not read the mode, and an eBPF object older than this field
+/// record (the byte was padding, always zero).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenAccess {
+    Unknown = 0,
+    /// Opened without `FMODE_WRITE`.
+    Read = 1,
+    /// Opened with `FMODE_WRITE`, or a path-mutation hook.
+    Write = 2,
+}

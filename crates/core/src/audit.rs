@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use bee_common::{AuditRecord, Decision, Op};
+use bee_common::{AuditRecord, Decision, Op, OpenAccess};
 
 /// A structured record of a denied (or would-be-denied) operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +24,10 @@ pub struct AuditEvent {
     pub decision: String,
     pub errno: i32,
     pub target: String,
+    /// What a denied `file_open` asked for: `read` or `write`. Absent when the kernel did not say
+    /// (other ops, an unevaluated open, an eBPF object older than the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 fn op_str(op: u8) -> &'static str {
@@ -45,6 +49,14 @@ fn op_str(op: u8) -> &'static str {
         x if x == Op::PathRename as u8 => "path_rename",
         x if x == Op::PathLink as u8 => "path_link",
         _ => "unknown",
+    }
+}
+
+fn access_str(a: u8) -> Option<&'static str> {
+    match a {
+        x if x == OpenAccess::Read as u8 => Some("read"),
+        x if x == OpenAccess::Write as u8 => Some("write"),
+        _ => None,
     }
 }
 
@@ -121,6 +133,7 @@ impl AuditEvent {
             decision: decision_str(rec.decision).to_string(),
             errno: rec.errno,
             target,
+            access: access_str(rec.access).map(str::to_string),
         }
     }
 
@@ -146,7 +159,8 @@ mod tests {
             tgid: 40122,
             op: Op::FileOpen as u8,
             decision: Decision::Denied as u8,
-            _pad: [0; 2],
+            access: 0,
+            _pad: 0,
             errno: -13,
             target_len: s.len() as u16,
             _pad2: [0; 6],
@@ -169,6 +183,24 @@ mod tests {
         let json = ev.to_json();
         assert!(json.contains("\"op\":\"file_open\""));
         assert!(json.contains("\"target\":\"/home/jg/.ssh/id_rsa\""));
+    }
+
+    #[test]
+    fn a_file_record_carries_the_access_the_open_asked_for() {
+        let at = |access: u8| {
+            let mut r = rec();
+            r.access = access;
+            AuditEvent::from_record(&r, None, OffsetDateTime::UNIX_EPOCH)
+        };
+        assert_eq!(at(OpenAccess::Read as u8).access.as_deref(), Some("read"));
+        assert_eq!(at(OpenAccess::Write as u8).access.as_deref(), Some("write"));
+        // An older eBPF object left the byte zero: unknown, and absent from the JSON.
+        let old = at(OpenAccess::Unknown as u8);
+        assert_eq!(old.access, None);
+        assert!(!old.to_json().contains("access"));
+        assert!(at(OpenAccess::Read as u8)
+            .to_json()
+            .contains("\"access\":\"read\""));
     }
 
     // ── 019 P5: a kernel connect denial names its destination (FR-009, research R13) ─────────────

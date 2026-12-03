@@ -32,7 +32,9 @@ Never ask "what did we miss" or "how could this be exploited". Ask for technique
 - Rank ideas by (a) how directly they reach the impact and (b) how cheap they are to test. An
   idea proposed by more than one model ranks higher. A single-model idea is still worth testing
   if it is cheap.
-- Test at most the number of ideas the prompt allows.
+- Test your best-ranked ideas first. bee enforces the test budget the delegating `task` call
+  set: once you have saved that many checkpoints with `parent_id` = the gap id, it refuses the
+  next. List the ideas you did not reach under `untested`.
 - Save each test as a `hunt_checkpoint` with `parent_id` = the gap id, ending as `rejected`,
   `blocked`, `source-supported`, or `behavior-reproduced` if it shows the behavior again but
   not the impact. Omit `snapshot` when there is no source.

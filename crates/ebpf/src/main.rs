@@ -44,8 +44,8 @@ use bee_common::{
         DenyList, DenyRule, NetKey, ScopeMeta, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
         FS_KIND_SEGMENT, FS_KIND_SUBTREE,
     },
-    AccessMode, AuditRecord, Decision, Op, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, PATH_MAX,
-    TARGET_MAX,
+    AccessMode, AuditRecord, Decision, Op, OpenAccess, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX,
+    PATH_MAX, TARGET_MAX,
 };
 
 const EPERM: i32 = 1;
@@ -205,7 +205,7 @@ fn deny_unevaluated(cgid: u64, op: u8, errno: i32) -> i32 {
         Some(m) => m.mode == ScopeMode::Observe as u8,
         None => false,
     };
-    emit_audit(cgid, op, observe, errno, false);
+    emit_audit(cgid, op, observe, errno, OpenAccess::Unknown as u8);
     if observe {
         0
     } else {
@@ -287,7 +287,13 @@ fn block_exfil_net(cgid: u64, addr: *const u8, addr_len: i32) -> i32 {
     if parse_ip_sockaddr(addr, addr_len, &mut key) {
         emit_audit_net(cgid, Op::Exfil as u8, observe, -EPERM, &key);
     } else {
-        emit_audit(cgid, Op::Exfil as u8, observe, -EPERM, false);
+        emit_audit(
+            cgid,
+            Op::Exfil as u8,
+            observe,
+            -EPERM,
+            OpenAccess::Unknown as u8,
+        );
     }
     if observe {
         0
@@ -513,7 +519,13 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
         Some(m) => m.mode == ScopeMode::Observe as u8,
         None => false,
     };
-    emit_audit(cgid, Op::Exec as u8, observe, -EACCES, true);
+    emit_audit(
+        cgid,
+        Op::Exec as u8,
+        observe,
+        -EACCES,
+        AUDIT_WITH_PATH | OpenAccess::Unknown as u8,
+    );
     if observe {
         0
     } else {
@@ -698,7 +710,12 @@ fn check_pathbuf(cgid: u64, op: u8, is_write_raw: u32, plen: usize) -> i32 {
         return 0;
     }
     let observe = meta.mode == ScopeMode::Observe as u8;
-    emit_audit(cgid, op, observe, -EACCES, true);
+    let access = if is_write {
+        OpenAccess::Write
+    } else {
+        OpenAccess::Read
+    };
+    emit_audit(cgid, op, observe, -EACCES, AUDIT_WITH_PATH | access as u8);
     if observe {
         0
     } else {
@@ -1451,8 +1468,14 @@ fn executor_cgroup_id(scope: u64) -> u64 {
     scope
 }
 
+/// `emit_audit`'s `detail` bit: copy the resolved path in `PATHBUF` into the record's target. The
+/// low bits carry the `OpenAccess` (a BPF subprogram takes at most five arguments).
+const AUDIT_WITH_PATH: u8 = 0x80;
+
 #[inline(never)]
-fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, has_path: bool) {
+fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, detail: u8) {
+    let has_path = detail & AUDIT_WITH_PATH != 0;
+    let access = detail & !AUDIT_WITH_PATH;
     if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {
         let pidtgid = bpf_get_current_pid_tgid();
         let ptr = slot.as_mut_ptr();
@@ -1471,6 +1494,7 @@ fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, has_path: bool) {
                 Decision::Denied as u8
             });
             core::ptr::addr_of_mut!((*ptr).errno).write_unaligned(if observe { 0 } else { errno });
+            core::ptr::addr_of_mut!((*ptr).access).write_unaligned(access);
             let mut tlen = 0u16;
             if has_path {
                 if let Some(p_ptr) = PATHBUF.get_ptr(0) {

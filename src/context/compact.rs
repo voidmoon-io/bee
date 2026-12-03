@@ -496,6 +496,7 @@ mod tests {
             decision: "denied".into(),
             errno: 13,
             target: "/etc/shadow".into(),
+            access: None,
         });
         assert_eq!(
             CallNote::from_outcome(&r, &o).stub(),

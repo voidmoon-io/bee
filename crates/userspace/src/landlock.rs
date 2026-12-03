@@ -669,6 +669,11 @@ pub fn probe_abi() -> Option<u32> {
 ///
 /// Runs inside a short-lived forked child using only async-signal-safe syscalls so the calling
 /// process's namespaces are never mutated and multithreaded callers remain safe.
+///
+/// The child first makes itself non-dumpable, because every session command does that to the
+/// harness before it prepares a sandbox (and forked tool children inherit it). Probing from that
+/// state keeps `bee check` honest: it answers whether a session can set up mount masks, not
+/// whether a fresh dumpable process could.
 pub fn probe_userns() -> bool {
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
@@ -681,6 +686,10 @@ pub fn probe_userns() -> bool {
         return false;
     }
     if pid == 0 {
+        // SAFETY: PR_SET_DUMPABLE takes one integer argument; the rest are ignored.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            unsafe { libc::_exit(1) };
+        }
         let code = match setup_userns_raw(uid_map.as_bytes(), gid_map.as_bytes()) {
             Ok(()) => 0,
             Err(_) => 1,
@@ -807,11 +816,46 @@ fn apply_mount_masks(masks: &PreparedMasks) -> io::Result<()> {
 }
 
 /// Fork-safe `unshare(CLONE_NEWUSER | CLONE_NEWNS)` + `setgroups` + `uid_map`/`gid_map` writes.
+///
+/// Must run in a forked child, never in the harness itself: it briefly makes the calling process
+/// dumpable (see [`write_id_maps_dumpable`]).
 fn setup_userns_raw(uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
     // SAFETY: standard Linux unshare flags.
     if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    write_id_maps_dumpable(uid_map, gid_map)
+}
+
+/// Write `setgroups`, `uid_map` and `gid_map` for the calling process, which must already be in
+/// its new user namespace.
+///
+/// The kernel owns a non-dumpable process's `/proc/<pid>` files as root (`task_dump_owner`). Every
+/// session command makes the harness non-dumpable, and a forked child inherits that, so an
+/// unprivileged child's open of its own `/proc/self/uid_map` fails with `EACCES`. A parent can't
+/// write the maps for it either: the child's files are root-owned to the parent too. So the
+/// child becomes dumpable for just these three writes and goes back to non-dumpable before
+/// anything else runs, failing closed if it can't. During that window a same-uid process outside
+/// any Landlock domain could ptrace the child (Yama permitting); a Landlock-sandboxed sibling
+/// can't, because Landlock forbids ptrace of a process outside its domain.
+fn write_id_maps_dumpable(uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
+    // SAFETY: PR_GET_DUMPABLE takes no arguments and only reads a process attribute.
+    let was_dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 1;
+    if !was_dumpable {
+        // SAFETY: PR_SET_DUMPABLE takes one integer argument; the rest are ignored.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let written = write_id_maps(uid_map, gid_map);
+    // SAFETY: as above; restoring the inherited non-dumpable state.
+    if !was_dumpable && unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    written
+}
+
+fn write_id_maps(uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
     // Writing "deny" to /proc/self/setgroups is required before writing gid_map unprivileged.
     if let Err(e) = raw_write_file(c"/proc/self/setgroups", b"deny") {
         if e.raw_os_error() != Some(libc::ENOENT) {

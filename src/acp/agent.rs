@@ -9,6 +9,10 @@
 //! One prompt runs at a time per session, as its own task. `session/cancel` aborts that task:
 //! dropping the exchange kills the tool processes it started (`tools/exec.rs`, `ChildOwner`) and any
 //! subagent scope it opened, and the conversation is put back as it was before the prompt.
+//!
+//! A session offers one config option, `model` (category `model`): the models the factory lists
+//! ([`ModelChoice`]). `session/set_config_option` switches it for the next prompt — never during one,
+//! which it refuses — and the history is made safe for the new model the way a load makes it safe.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,11 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionUpdate, StopReason, TextContent,
+    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk,
+    EmbeddedResourceResource, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
     ToolCall as AcpToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     ToolKind,
 };
@@ -30,18 +36,23 @@ use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::output::{agent_text, kind_of, AcpOutput, ConnectionSink, UpdateSink};
-use super::{ClientMcpServer, OpenSession, OpenedSession, SessionFactory};
+use super::{ClientMcpServer, ModelChoice, OpenSession, OpenedSession, SessionFactory};
+use crate::context::{ContextInputs, ContextManager};
 use crate::operator::{
     ChannelConsent, ConsentReceiver, Decision, NullOutput, Operator, QuestionAnswer,
     QuestionChannel, QuestionOutcome, QuestionReceiver,
 };
-use crate::provider::{Conversation, Message};
-use crate::repl::{ExchangeOutcome, SteeringQueue};
+use crate::provider::{Conversation, Message, Model};
+use crate::repl::{ExchangeOutcome, ReplConfig, SteeringQueue};
 use crate::safe_text::safe_line;
 use crate::session::history::{
     check_compatibility, generate_session_id, sanitize_for_model, validate_session_id,
     workdir_matches, HistoryError, SessionContext, SessionRecord, SessionStore,
 };
+use crate::session::Session;
+
+/// The id of the session config option that picks the model.
+pub const MODEL_CONFIG_ID: &str = "model";
 
 /// A response, sent whenever the work behind it ends.
 type Reply<T> = Box<dyn FnOnce(Result<T, AcpError>) + Send>;
@@ -63,11 +74,29 @@ enum Msg {
     },
     Prompt(PromptRequest, Reply<PromptResponse>),
     Cancel(CancelNotification),
+    SetConfig(
+        SetSessionConfigOptionRequest,
+        Reply<SetSessionConfigOptionResponse>,
+    ),
+}
+
+/// A model the session may switch to, built.
+struct Choice {
+    id: String,
+    name: String,
+    description: Option<String>,
+    model: Arc<dyn Model>,
+    context: ContextInputs,
 }
 
 /// One session between prompts: what an exchange borrows.
 struct Live {
-    opened: OpenedSession,
+    session: Session,
+    /// The selected model: `models[selected]`'s.
+    model: Arc<dyn Model>,
+    config: ReplConfig,
+    models: Vec<Choice>,
+    selected: usize,
     conversation: Conversation,
     steering: SteeringQueue,
     /// The conversation's length when the running prompt began, so a cancel can put it back.
@@ -117,8 +146,14 @@ where
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel::<Msg>();
-    let (t_new, t_load, t_prompt, t_cancel, t_loop) =
-        (tx.clone(), tx.clone(), tx.clone(), tx.clone(), tx);
+    let (t_new, t_load, t_prompt, t_cancel, t_config, t_loop) = (
+        tx.clone(),
+        tx.clone(),
+        tx.clone(),
+        tx.clone(),
+        tx.clone(),
+        tx,
+    );
     let transport = ByteStreams::new(output.compat_write(), input.compat());
     Agent
         .v1()
@@ -155,6 +190,16 @@ where
                     let _ = responder.respond_with_result(r);
                 });
                 let _ = t_prompt.send(Msg::Prompt(req, reply));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                let reply: Reply<SetSessionConfigOptionResponse> = Box::new(move |r| {
+                    let _ = responder.respond_with_result(r);
+                });
+                let _ = t_config.send(Msg::SetConfig(req, reply));
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -259,34 +304,12 @@ async fn run(
                     Err(why) => reply(Err(AcpError::internal_error().data(why))),
                     Ok(mut opened) => {
                         let notices = std::mem::take(&mut opened.notices);
-                        let system = crate::repl::effective_system_prompt(
-                            &opened.config.system_prompt,
-                            &opened.session.registry,
-                        );
-                        let ctx = SessionContext::new(
-                            opened.model.id(),
-                            &system,
-                            opened
-                                .session
-                                .registry
-                                .schemas()
-                                .into_iter()
-                                .map(|s| s.name),
-                        );
-                        let record = store
+                        let mut live = Live::new(*opened);
+                        let ctx = live.context();
+                        live.record = store
                             .as_ref()
                             .map(|_| SessionRecord::new(id.clone(), &cwd, &ctx));
-                        let conversation = Conversation {
-                            system,
-                            messages: Vec::new(),
-                        };
-                        let live = Live {
-                            opened: *opened,
-                            conversation,
-                            steering: Default::default(),
-                            turn_start: 0,
-                            record,
-                        };
+                        let options = vec![model_option(&live)];
                         sessions.insert(
                             id.clone(),
                             Arc::new(Slot {
@@ -294,7 +317,9 @@ async fn run(
                                 running: Mutex::new(None),
                             }),
                         );
-                        reply(Ok(NewSessionResponse::new(id.clone())));
+                        reply(Ok(
+                            NewSessionResponse::new(id.clone()).config_options(options)
+                        ));
                         let sink = ConnectionSink {
                             cx: cx.clone(),
                             session_id: id,
@@ -394,25 +419,23 @@ async fn run(
                     Err(why) => reply(Err(AcpError::internal_error().data(why))),
                     Ok(mut opened) => {
                         let mut notices = std::mem::take(&mut opened.notices);
-                        let system = crate::repl::effective_system_prompt(
-                            &opened.config.system_prompt,
-                            &opened.session.registry,
-                        );
-                        let ctx = SessionContext::new(
-                            opened.model.id(),
-                            &system,
-                            opened
-                                .session
-                                .registry
-                                .schemas()
-                                .into_iter()
-                                .map(|s| s.name),
-                        );
+                        let mut live = Live::new(*opened);
+                        // The session goes on with the model it was saved with, when it is offered.
+                        if let Some(idx) = live.saved_choice(&record.model_id) {
+                            match live.switch(idx) {
+                                Ok(n) => notices.extend(n),
+                                Err(e) => notices.push(format!(
+                                    "session notice: model '{}' not restored: {e}",
+                                    live.models[idx].id
+                                )),
+                            }
+                        }
+                        let ctx = live.context();
                         let compat = check_compatibility(&record, &ctx);
                         notices.extend(compat.notices());
                         let mut messages = record.messages.clone();
                         let stripped =
-                            sanitize_for_model(&mut messages, &record.model_id, opened.model.id());
+                            sanitize_for_model(&mut messages, &record.model_id, live.model.id());
                         if stripped > 0 {
                             notices.push(format!(
                                 "session notice: stripped {stripped} foreign-provider reasoning block(s) for replay"
@@ -428,14 +451,9 @@ async fn run(
                         };
                         replay_history(&messages, &sink);
 
-                        let conversation = Conversation { system, messages };
-                        let live = Live {
-                            opened: *opened,
-                            conversation,
-                            steering: Default::default(),
-                            turn_start: 0,
-                            record: Some(*record),
-                        };
+                        live.conversation.messages = messages;
+                        live.record = Some(*record);
+                        let options = vec![model_option(&live)];
                         sessions.insert(
                             id.clone(),
                             Arc::new(Slot {
@@ -443,7 +461,7 @@ async fn run(
                                 running: Mutex::new(None),
                             }),
                         );
-                        reply(Ok(LoadSessionResponse::new()));
+                        reply(Ok(LoadSessionResponse::new().config_options(options)));
                         for n in notices {
                             sink.send(agent_text(&format!("bee: {n}\n")));
                         }
@@ -475,6 +493,33 @@ async fn run(
                     reply,
                 );
             }
+            Msg::SetConfig(req, reply) => {
+                let id = req.session_id.to_string();
+                let Some(slot) = sessions.get(&id).cloned() else {
+                    reply(Err(
+                        AcpError::invalid_params().data(format!("unknown session {id}"))
+                    ));
+                    continue;
+                };
+                match set_config(&slot, &req, store.as_ref()) {
+                    Err(why) => reply(Err(AcpError::invalid_params().data(why))),
+                    Ok(set) => {
+                        reply(Ok(SetSessionConfigOptionResponse::new(set.options.clone())));
+                        let sink = ConnectionSink {
+                            cx: cx.clone(),
+                            session_id: id,
+                        };
+                        if set.changed {
+                            sink.send(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                set.options,
+                            )));
+                        }
+                        for n in set.notices {
+                            sink.send(agent_text(&format!("bee: {n}\n")));
+                        }
+                    }
+                }
+            }
             Msg::Cancel(n) => {
                 if let Some(slot) = sessions.get(&n.session_id.to_string()) {
                     if let Some(h) = slot.running.lock().expect("running").take() {
@@ -485,6 +530,200 @@ async fn run(
         }
     }
     shutdown(sessions).await
+}
+
+impl Live {
+    /// A session with an empty conversation, its starting model selected.
+    fn new(opened: OpenedSession) -> Live {
+        let OpenedSession {
+            session,
+            model,
+            config,
+            models,
+            ..
+        } = opened;
+        let model: Arc<dyn Model> = Arc::from(model);
+        let mut selected = None;
+        let mut choices = Vec::with_capacity(models.len() + 1);
+        for c in models {
+            let ModelChoice {
+                id,
+                name,
+                description,
+                model: own,
+                context,
+            } = c;
+            if own.is_none() && selected.is_none() {
+                selected = Some(choices.len());
+            }
+            choices.push(Choice {
+                id,
+                name,
+                description,
+                model: own.unwrap_or_else(|| model.clone()),
+                context,
+            });
+        }
+        let selected = selected.unwrap_or_else(|| {
+            choices.insert(
+                0,
+                Choice {
+                    id: model.id().to_string(),
+                    name: model.id().to_string(),
+                    description: None,
+                    model: model.clone(),
+                    context: config.context,
+                },
+            );
+            0
+        });
+        let system = crate::repl::effective_system_prompt(&config.system_prompt, &session.registry);
+        Live {
+            session,
+            model,
+            config,
+            models: choices,
+            selected,
+            conversation: Conversation {
+                system,
+                messages: Vec::new(),
+            },
+            steering: Default::default(),
+            turn_start: 0,
+            record: None,
+        }
+    }
+
+    /// The session's configuration fingerprint, as a record stores it.
+    fn context(&self) -> SessionContext {
+        SessionContext::new(
+            self.model.id(),
+            &self.conversation.system,
+            self.session.registry.schemas().into_iter().map(|s| s.name),
+        )
+    }
+
+    /// The offered model a record saved under `model_id` was using, when it is not the selected one.
+    fn saved_choice(&self, model_id: &str) -> Option<usize> {
+        if self.model.id() == model_id {
+            return None;
+        }
+        self.models.iter().position(|c| c.model.id() == model_id)
+    }
+
+    /// Select `models[idx]` for the next prompt: the context budget is recomputed for its window, and
+    /// reasoning blocks another provider signed are stripped from the history (as a load does). On
+    /// an error nothing changes. Returns the lines the client should see.
+    fn switch(&mut self, idx: usize) -> Result<Vec<String>, String> {
+        let choice = &self.models[idx];
+        let (from, to) = (self.model.id().to_string(), choice.model.id().to_string());
+        let mut notices = Vec::new();
+        {
+            let mut state = self.config.state.lock().unwrap_or_else(|e| e.into_inner());
+            let notice = match state.context.as_mut() {
+                Some(ctx) => ctx.retarget(&choice.context, &to),
+                None => ContextManager::for_session(&choice.context, None, &to).map(|(_, n)| n),
+            }
+            .map_err(|e| format!("invalid [context] for {to}: {e}"))?;
+            notices.extend(notice);
+        }
+        self.config.context = choice.context;
+        self.model = choice.model.clone();
+        self.selected = idx;
+        let stripped = sanitize_for_model(&mut self.conversation.messages, &from, &to);
+        if stripped > 0 {
+            notices.push(format!(
+                "session notice: stripped {stripped} foreign-provider reasoning block(s) for {to}"
+            ));
+        }
+        Ok(notices)
+    }
+}
+
+/// The session's `model` option: every offered model, the selected one current.
+fn model_option(live: &Live) -> SessionConfigOption {
+    let options: Vec<SessionConfigSelectOption> = live
+        .models
+        .iter()
+        .map(|c| {
+            SessionConfigSelectOption::new(c.id.clone(), c.name.clone())
+                .description(c.description.clone())
+        })
+        .collect();
+    SessionConfigOption::select(
+        MODEL_CONFIG_ID,
+        "Model",
+        live.models[live.selected].id.clone(),
+        options,
+    )
+    .category(SessionConfigOptionCategory::Model)
+    .description("The model this session's next prompt goes to")
+}
+
+/// What a `session/set_config_option` did.
+struct ConfigSet {
+    options: Vec<SessionConfigOption>,
+    notices: Vec<String>,
+    changed: bool,
+}
+
+/// Apply `session/set_config_option`. Only `model` exists; its value must be one the session offers,
+/// and it is refused while a prompt runs (the client sets it again once the prompt ends). A switch is
+/// saved with the session at once, so a load continues on it.
+fn set_config(
+    slot: &Slot,
+    req: &SetSessionConfigOptionRequest,
+    store: Option<&SessionStore>,
+) -> Result<ConfigSet, String> {
+    if &*req.config_id.0 != MODEL_CONFIG_ID {
+        return Err(format!(
+            "unknown config option '{}': this session has only '{MODEL_CONFIG_ID}'",
+            safe_line(&req.config_id.0)
+        ));
+    }
+    let Some(value) = req.value.as_value_id() else {
+        return Err(format!("'{MODEL_CONFIG_ID}' takes a model id"));
+    };
+    let busy = || "a prompt is running in this session; change the model once it ends".to_string();
+    let running = slot.running.lock().expect("running");
+    if running.is_some() {
+        return Err(busy());
+    }
+    let Ok(mut live) = slot.live.try_lock() else {
+        return Err(busy());
+    };
+    drop(running);
+    let Some(idx) = live.models.iter().position(|c| *c.id == *value.0) else {
+        let offered: Vec<&str> = live.models.iter().map(|c| c.id.as_str()).collect();
+        return Err(format!(
+            "unknown model '{}': this session offers {}",
+            safe_line(&value.0),
+            offered.join(", ")
+        ));
+    };
+    if idx == live.selected {
+        return Ok(ConfigSet {
+            options: vec![model_option(&live)],
+            notices: Vec::new(),
+            changed: false,
+        });
+    }
+    let mut notices = live.switch(idx)?;
+    if let Some(store) = store {
+        let ctx = live.context();
+        let messages = live.conversation.messages.clone();
+        if let Some(rec) = live.record.as_mut() {
+            rec.update(messages, &ctx);
+            if let Err(e) = store.save(rec) {
+                notices.push(format!("session record: {e}"));
+            }
+        }
+    }
+    Ok(ConfigSet {
+        options: vec![model_option(&live)],
+        notices,
+        changed: true,
+    })
 }
 
 /// Start `text` (and any multimodal `attachments`) as the session's prompt, unless one is already
@@ -509,23 +748,20 @@ fn prompt(
     let exchange = tokio::spawn(async move {
         let mut guard = live.lock_owned().await;
         let Live {
-            opened,
+            session,
+            model,
+            config,
             conversation,
             steering,
             turn_start,
             record,
+            ..
         } = &mut *guard;
         *turn_start = conversation.messages.len();
         let output = AcpOutput::new(ConnectionSink {
             cx: cx.clone(),
             session_id: id.clone(),
         });
-        let OpenedSession {
-            session,
-            model,
-            config,
-            ..
-        } = opened;
         let result = crate::repl::run_exchange_with_attachments(
             &text,
             attachments,
@@ -920,8 +1156,8 @@ async fn shutdown(sessions: HashMap<String, Arc<Slot>>) -> Result<(), String> {
         let mut live = slot.live.lock().await;
         // The config holds clones of the MCP refresh source; drop it first so shutdown releases the
         // servers (as `bee repl` does).
-        live.opened.config = crate::repl::ReplConfig::default();
-        if let Err(e) = live.opened.session.shutdown().await {
+        live.config = ReplConfig::default();
+        if let Err(e) = live.session.shutdown().await {
             failures.push(format!("{id}: {e}"));
         }
     }

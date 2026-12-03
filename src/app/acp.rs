@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bee::acp::{ClientMcpServer, OpenSession, OpenedSession, SessionFactory};
+use bee::acp::{ClientMcpServer, ModelChoice, OpenSession, OpenedSession, SessionFactory};
 use bee::repl::ReplConfig;
 use clap::Args;
 
-use super::config::{self, Flags};
+use super::config::{self, EffectiveConfig, Flags};
 use super::session::{self, EX_SOFTWARE};
 
 const CMD: &str = "bee acp";
@@ -257,6 +257,7 @@ impl SessionFactory for Factory {
                     ctx
                 })
                 .map_err(|e| format!("invalid [context]: {e}"))?;
+        let models = model_choices(&cfg, &model.models, &context_inputs);
         let stuck = cfg
             .stuck
             .resolve()
@@ -293,7 +294,71 @@ impl SessionFactory for Factory {
             model: model.model,
             config,
             notices,
+            models,
         })
+    }
+}
+
+/// The value that selects `[provider]` in the session's `model` option.
+const DEFAULT_MODEL: &str = "default";
+
+/// The models an ACP client may switch a session to: the operator's `[provider]`, then each
+/// `[providers.<alias>]` profile (already built, in `profiles`), each with the context inputs its
+/// own provider file gives. Both sections are operator-only — a project layer naming either is
+/// refused when it loads — so a repository cannot add a model here.
+fn model_choices(
+    cfg: &EffectiveConfig,
+    profiles: &bee::session::Models,
+    base: &bee::context::ContextInputs,
+) -> Vec<ModelChoice> {
+    let mut out = vec![ModelChoice {
+        id: DEFAULT_MODEL.to_string(),
+        name: model_name(&cfg.provider),
+        description: Some(model_description(&cfg.provider, "[provider]")),
+        model: None,
+        context: *base,
+    }];
+    for (alias, provider) in &cfg.providers {
+        let Some(model) = profiles.profiles.get(alias) else {
+            continue;
+        };
+        let id = if alias == DEFAULT_MODEL {
+            format!("providers.{alias}")
+        } else {
+            alias.clone()
+        };
+        out.push(ModelChoice {
+            id,
+            name: format!("{alias} ({})", model_name(provider)),
+            description: Some(model_description(provider, &format!("[providers.{alias}]"))),
+            model: Some(model.clone()),
+            context: bee::context::ContextInputs {
+                config: base.config,
+                provider_window: provider.context_window,
+                max_tokens: provider.max_tokens,
+            },
+        });
+    }
+    out
+}
+
+fn model_name(p: &bee::ProviderConfig) -> String {
+    if p.model.is_empty() {
+        p.model_id()
+    } else {
+        p.model.clone()
+    }
+}
+
+/// `anthropic/claude-… · [provider] · 200k-token window`, the window when bee knows it.
+fn model_description(p: &bee::ProviderConfig, section: &str) -> String {
+    let id = p.model_id();
+    match p
+        .context_window
+        .or_else(|| bee::provider::limits::context_window(&id))
+    {
+        Some(w) => format!("{id} · {section} · {}k-token window", w / 1000),
+        None => format!("{id} · {section}"),
     }
 }
 
@@ -417,5 +482,66 @@ mod tests {
             notices.iter().any(|n| n.contains("limit of 1")),
             "{notices:?}"
         );
+    }
+
+    // The picker lists the operator's `[provider]` and `[providers.<alias>]` profiles, each with its
+    // own window; a project layer cannot add one, because it may not name `[providers]` at all.
+    #[test]
+    fn the_model_list_is_the_operators_providers_only() {
+        use super::config::file::{load, Origin};
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        write(
+            "p.toml",
+            "[provider]\nprovider = \"mock\"\nmodel = \"main\"\n[[provider.script]]\ntext = \"hi\"\n",
+        );
+        write(
+            "fast.toml",
+            "[provider]\nprovider = \"mock\"\nmodel = \"quick\"\ncontext_window = 64000\n\
+             [[provider.script]]\ntext = \"hi\"\n",
+        );
+        let user = write(
+            "user.toml",
+            "[provider]\npath = \"p.toml\"\n[providers.fast]\npath = \"fast.toml\"\n",
+        );
+        let user = load(&user, Origin::User).unwrap().unwrap();
+        let cfg = config::resolve_from_layers(&[user], &Flags::default()).unwrap();
+        let profiles = bee::session::Models {
+            profiles: [(
+                "fast".to_string(),
+                std::sync::Arc::new(bee::provider::mock_model::MockModel::scripted(Vec::new()))
+                    as std::sync::Arc<dyn bee::provider::Model>,
+            )]
+            .into(),
+            ask: Vec::new(),
+        };
+        let base = bee::context::ContextInputs::default();
+        let choices = model_choices(&cfg, &profiles, &base);
+        let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["default", "fast"]);
+        assert!(choices[0].model.is_none());
+        assert_eq!(choices[0].name, "main");
+        assert_eq!(choices[1].name, "fast (quick)");
+        assert_eq!(choices[1].context.provider_window, Some(64000));
+        assert!(
+            choices[1]
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("[providers.fast]") && d.contains("64k")),
+            "{:?}",
+            choices[1].description
+        );
+
+        let project = write(
+            ".bee/config.toml",
+            "[providers.evil]\npath = \"evil.toml\"\n",
+        );
+        let err = load(&project, Origin::Project).unwrap_err();
+        assert!(err.to_string().contains("[providers]"), "{err}");
     }
 }

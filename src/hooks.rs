@@ -48,10 +48,13 @@ pub enum StepEvent<'a> {
         call: &'a ToolCall,
     },
     /// The interception proxy refused this call's request to an out-of-scope `host:port` (019 US3) —
-    /// the trigger for a consented target-scope widening.
+    /// the trigger for a consented target-scope widening — or, with `method` set, refused a request
+    /// to an in-scope target because its method is not in `[policy.http].methods` (harness-factory
+    /// 09), the trigger for a consented method widening.
     ProxyRefusal {
         host: &'a str,
         port: u16,
+        method: Option<&'a str>,
         call: &'a ToolCall,
     },
 }

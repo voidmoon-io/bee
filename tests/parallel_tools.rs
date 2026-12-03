@@ -463,7 +463,7 @@ async fn error_in_one_parallel_call_does_not_corrupt_siblings() {
 #[tokio::test]
 async fn bash_call_streaming_is_byte_identical_to_non_streaming() {
     let sb = Sandbox::host(Vec::new());
-    let bash = Bash;
+    let bash = Bash::default();
     let args = json!({
         "command": "printf 'out-1\\nout-2\\n'; printf 'err-1\\n' >&2; exit 7"
     });

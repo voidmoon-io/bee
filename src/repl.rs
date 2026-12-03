@@ -1316,6 +1316,9 @@ pub async fn run_exchange_with_attachments(
                         crate::call::Trigger::ProxyRefusal { host, port } => {
                             format!("http target {host}:{port}")
                         }
+                        crate::call::Trigger::ProxyMethodRefusal { method, host, port } => {
+                            format!("http method {method} (refused to {host}:{port})")
+                        }
                     };
                     report_escalation(output, &subject, &rec.outcome);
                 }
@@ -1778,8 +1781,12 @@ pub fn render_proxy_event(ev: &crate::proxy_event::ProxyEvent) -> String {
     } else {
         "proxy"
     };
+    let method = ev
+        .refused_method()
+        .map(|m| format!(", method {}", crate::safe_text::safe_line(m)))
+        .unwrap_or_default();
     format!(
-        "{what}: {}:{} ({})",
+        "{what}: {}:{} ({}{method})",
         crate::safe_text::safe_line(&ev.host),
         ev.port,
         ev.kind.as_str()

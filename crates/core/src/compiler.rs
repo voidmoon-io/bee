@@ -331,6 +331,7 @@ impl Policy {
                 egress,
                 inspect: http.inspect.clone(),
                 insecure_upstream: http.insecure_upstream.clone(),
+                methods: http.methods(),
                 limits: http.limits,
             },
         })
@@ -461,7 +462,18 @@ pub struct HttpScope {
     pub egress: Vec<ScopeEntry>,
     pub inspect: Vec<crate::pattern::HostPattern>,
     pub insecure_upstream: Vec<crate::pattern::HostPattern>,
+    /// Request methods the proxy forwards to a target; any other is `refused_method`. Always the
+    /// resolved list (the default filled in), so the worker never decides what "absent" means.
+    #[serde(default = "crate::policy::default_http_methods")]
+    pub methods: Vec<crate::policy::HttpMethod>,
     pub limits: crate::policy::HttpLimits,
+}
+
+impl HttpScope {
+    /// Whether the proxy forwards a request with this method. Exact, case-sensitive match.
+    pub fn allows_method(&self, method: &str) -> bool {
+        self.methods.iter().any(|m| m.as_str() == method)
+    }
 }
 
 /// One scope host, its compiled addresses, and the layers that enforce it (FR-011).

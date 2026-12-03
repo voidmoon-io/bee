@@ -103,6 +103,12 @@ struct Frontmatter {
     /// An agent's own turn limit (018).
     #[serde(default)]
     turn_limit: Option<u32>,
+    /// The longest `task` prompt the agent accepts, in bytes (harness-factory 05).
+    #[serde(default)]
+    max_task_bytes: Option<usize>,
+    /// The operator `[accounts]` entry the agent uses; every other account is denied to it.
+    #[serde(default)]
+    account: Option<String>,
     /// Parsed per kind: a skill's [`SkillRequires`], an agent's [`AgentRequires`].
     #[serde(default)]
     requires: Option<serde_yaml_ng::Value>,
@@ -239,6 +245,13 @@ pub struct Agent {
     /// Its spend cap in USD; it can only lower the operator's `[delegation] max_spend_usd`.
     pub max_spend_usd: Option<f64>,
     pub turn_limit: u32,
+    /// The longest `task` prompt bee hands it, in bytes; a longer one is refused before anything
+    /// runs. A reviewer sets it so the delegating model can pass a path and evidence ids, and not
+    /// its own instructions (harness-factory 05).
+    pub max_task_bytes: Option<usize>,
+    /// The operator `[accounts]` entry this agent uses: the child is denied every other account's
+    /// path, and told where its own is.
+    pub account: Option<String>,
     /// `None`: the child inherits the parent's policy unchanged.
     pub requires: Option<AgentRequires>,
     pub dir: PathBuf,
@@ -306,7 +319,7 @@ fn parse_access(s: &str) -> Option<bee_core::Access> {
 #[derive(Debug)]
 enum Loaded {
     Skill(Skill),
-    Agent(Agent),
+    Agent(Box<Agent>),
 }
 
 /// One discovered skill: its metadata plus the on-disk location of its body (read lazily, so a large
@@ -625,7 +638,7 @@ impl SkillRegistry {
             }
             match load_skill(&dir, &skill_md, source) {
                 Ok(Loaded::Skill(skill)) => self.insert(skill),
-                Ok(Loaded::Agent(agent)) => self.insert_agent(agent),
+                Ok(Loaded::Agent(agent)) => self.insert_agent(*agent),
                 Err(reason) => self.warnings.push(SkillLoadError {
                     path: skill_md,
                     reason,
@@ -738,7 +751,8 @@ fn load_skill(dir: &Path, skill_md: &Path, source: SkillSource) -> Result<Loaded
 
     match fm.kind.as_deref().unwrap_or("skill") {
         "skill" => load_as_skill(fm, dir, skill_md, source, file_identity).map(Loaded::Skill),
-        "agent" => load_as_agent(fm, dir, skill_md, source, file_identity).map(Loaded::Agent),
+        "agent" => load_as_agent(fm, dir, skill_md, source, file_identity)
+            .map(|a| Loaded::Agent(Box::new(a))),
         other => Err(format!(
             "frontmatter `kind` is '{other}' (expected `skill` or `agent`)"
         )),
@@ -832,6 +846,29 @@ fn load_as_agent(
         (None, false) => return Err("an agent needs `turn-limit`".into()),
         (Some(n), false) => n,
     };
+    let max_task_bytes = match fm.max_task_bytes {
+        Some(0) => return Err("`max-task-bytes` must be at least 1".into()),
+        n => n,
+    };
+    let account =
+        match (fm.account, harness) {
+            (Some(_), true) => return Err(
+                "a harness agent (runtime.acp) takes no `account`: bee cannot narrow a harness's \
+                 files per account"
+                    .into(),
+            ),
+            (None, _) => None,
+            (Some(name), false) => {
+                reject_controls("account", &name)?;
+                if !is_account_name(&name) {
+                    return Err(format!(
+                        "frontmatter `account` '{name}' must name an `[accounts]` entry: letters, \
+                     digits, `-` and `_`"
+                    ));
+                }
+                Some(name)
+            }
+        };
     let model =
         match (fm.model, harness) {
             (Some(_), true) => return Err(
@@ -909,6 +946,8 @@ fn load_as_agent(
         optional_tools,
         max_spend_usd,
         turn_limit,
+        max_task_bytes,
+        account,
         requires,
         dir: dir.to_path_buf(),
         skill_md: skill_md.to_path_buf(),
@@ -918,6 +957,14 @@ fn load_as_agent(
         isolation,
         file_identity,
     })
+}
+
+/// Whether `name` can be an `[accounts]` key: non-empty ASCII letters, digits, `-` and `_`.
+pub fn is_account_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Refuse a metadata field carrying a terminal control or bidi-override character (FR-046).
@@ -1154,6 +1201,29 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_declares_its_task_size_limit_and_account() {
+        let temp = tempfile::tempdir().unwrap();
+        write_skill(
+            temp.path(),
+            "reader",
+            "---\nname: reader\nkind: agent\ndescription: d\ntools: []\nturn-limit: 1\n\
+             max-task-bytes: 1024\naccount: second\n---\nb\n",
+        );
+        let reg = SkillRegistry::discover(&[temp.path().to_path_buf()]);
+        let a = reg.agent("reader").expect("loads");
+        assert_eq!(a.max_task_bytes, Some(1024));
+        assert_eq!(a.account.as_deref(), Some("second"));
+        write_skill(
+            temp.path(),
+            "plain",
+            "---\nname: plain\nkind: agent\ndescription: d\ntools: []\nturn-limit: 1\n---\nb\n",
+        );
+        let reg = SkillRegistry::discover(&[temp.path().to_path_buf()]);
+        let p = reg.agent("plain").unwrap();
+        assert_eq!((p.max_task_bytes, p.account.as_deref()), (None, None));
+    }
+
+    #[test]
     fn a_malformed_agent_warns_and_is_not_offered() {
         for (front, why) in [
             ("tools: []\nturn-limit: 0", "turn-limit"),
@@ -1177,6 +1247,19 @@ mod tests {
                 "cannot enforce",
             ),
             ("tools: []\nturn-limit: 2\nkind2: x", ""),
+            (
+                "tools: []\nturn-limit: 2\nmax-task-bytes: 0",
+                "max-task-bytes",
+            ),
+            (
+                "tools: []\nturn-limit: 2\naccount: \"../first\"",
+                "`account`",
+            ),
+            ("tools: []\nturn-limit: 2\naccount: \"\"", "`account`"),
+            (
+                "runtime:\n  acp:\n    command: /bin/true\naccount: second",
+                "takes no `account`",
+            ),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().to_path_buf();

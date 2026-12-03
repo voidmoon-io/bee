@@ -709,7 +709,8 @@ pub async fn run_loop(
                     let kind = match rec.trigger {
                         crate::call::Trigger::Proactive => "proactive",
                         crate::call::Trigger::KernelDenial { .. } => "reactive",
-                        crate::call::Trigger::ProxyRefusal { .. } => "proxy",
+                        crate::call::Trigger::ProxyRefusal { .. }
+                        | crate::call::Trigger::ProxyMethodRefusal { .. } => "proxy",
                     };
                     emit(opts, format!("  escalate({kind}): {:?}", rec.outcome));
                 }
@@ -1069,6 +1070,8 @@ pub struct EpisodeOptions {
     pub enforcement: Option<crate::session::Enforcement>,
     /// User and project `[delegation]` (018 US4): how deep and how wide the session may delegate.
     pub delegation: crate::delegate::DelegationLimits,
+    /// The operator's `[accounts]` (harness-factory 05): what an agent's `account:` may name.
+    pub accounts: crate::delegate::Accounts,
     /// The operator's `[providers.<alias>]` models: subagent profiles and `ask_model`'s allowlist.
     pub models: crate::session::Models,
     /// User and project `[lessons]` (harness-factory 04): lessons injected before the first model
@@ -1225,7 +1228,10 @@ async fn run_episode_inner(
         .delegation(progress.clone().map(|p| {
             std::sync::Arc::new(move |line: &str| p(line)) as crate::delegate::SharedProgress
         }))
-        .map(|d| d.with_limits(eopts.delegation));
+        .map(|d| {
+            d.with_limits(eopts.delegation)
+                .with_accounts(eopts.accounts.clone())
+        });
     // A delegating episode draws every turn — its own and its subagents' — from one pool the size
     // of its turn limit, so delegating cannot buy it more (SC-005). A run that cannot delegate
     // keeps exactly the limits it had.

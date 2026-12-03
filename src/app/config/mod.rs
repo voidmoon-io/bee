@@ -124,6 +124,9 @@ pub struct EffectiveConfig {
     pub delegation: file::DelegationSection,
     /// `[acp]` (026), from trusted layers only, merged key by key.
     pub acp: file::AcpSection,
+    /// `[accounts]` (harness-factory 05), from trusted layers only, merged name by name; paths are
+    /// resolved against the file that wrote them.
+    pub accounts: bee::delegate::Accounts,
     /// `[credits]`, from trusted layers only, merged provider by provider.
     pub credits: file::CreditsSection,
     /// `[hooks]`: `[[hooks.deny]]` accumulated across all layers; `[[hooks.commands]]` from
@@ -239,6 +242,7 @@ struct Merged {
     lessons: file::LessonsSection,
     delegation: file::DelegationSection,
     acp: file::AcpSection,
+    accounts: bee::delegate::Accounts,
     credits: file::CreditsSection,
     hooks: file::HooksSection,
     sandbox: Option<String>,
@@ -348,6 +352,12 @@ impl Merged {
             // Operator-only: a project layer carrying `[acp]` was refused before this point.
             if let Some(a) = &c.acp {
                 m.acp = std::mem::take(&mut m.acp).merge(a.clone());
+            }
+            // Operator-only: a project layer carrying `[accounts]` was refused before this point.
+            if let Some(a) = &c.accounts {
+                for (name, path) in a {
+                    m.accounts.insert(name.clone(), layer.resolve_path(path));
+                }
             }
             // Operator-only: a project layer carrying `[credits]` was refused before this point.
             if let Some(cr) = &c.credits {
@@ -627,6 +637,7 @@ pub fn resolve_from_layers(
         lessons: m.lessons,
         delegation: m.delegation,
         acp: m.acp,
+        accounts: m.accounts,
         credits: m.credits,
         hooks: m.hooks,
         sandbox,

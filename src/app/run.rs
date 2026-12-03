@@ -315,6 +315,7 @@ async fn run(args: RunArgs) -> ExitCode {
         },
         stuck: cfg.stuck,
         delegation: cfg.delegation,
+        accounts: cfg.accounts.clone(),
         models: session.models.clone(),
         lessons: cfg.lessons.clone(),
         source_worker: None,

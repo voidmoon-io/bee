@@ -46,7 +46,7 @@ see this conversation. Include:
 - the gap id, plus the observation, hypothesis and countercheck verbatim;
 - the stack and versions, and the target (source snapshot id, or host plus exchange ids);
 - the impact signal that would count as proof (what `repro_run`'s impact check or an HTTP
-  response must show);
+  response must show) — never a value the exploit itself sends, which the checks refuse;
 - the budget: test at most 3 ideas and stop. Each angle agent is also capped at its
   `max-spend-usd` (lowered by the operator's `[delegation] max_spend_usd`); a cut-short report
   is still a report.
@@ -57,7 +57,8 @@ From the angle reports:
 
 - Discard ideas whose test was never run. An untested idea is not a result.
 - For each idea marked `impact-signal-seen`, re-run the proof yourself: `repro_run` with
-  `impact.stdout_contains`, or `http_impact` against a control exchange. Only
+  `impact.stdout_contains`, or `http_impact` against a sibling control exchange (same method,
+  host and path). Only
   `impact_supported: supported` counts.
 - Run `pivot-skeptic` on the survivors.
 

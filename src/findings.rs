@@ -286,6 +286,83 @@ pub struct Verdict {
     pub at: OffsetDateTime,
 }
 
+/// What one cited receipt is, read off the receipt by the harness when the finding was recorded.
+///
+/// Receipts are immutable (their id is the digest of their bytes), so this summary cannot drift
+/// from the receipt it describes. Every field is harness-set: `record_finding` has no argument
+/// that reaches it, and `decision`/`impact_supported` are copied from the tool's own report, never
+/// from the model's account of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptSummary {
+    /// The receipt id, `sha256:<hex>`.
+    pub id: String,
+    /// The tool whose result the receipt holds.
+    pub tool: String,
+    /// A `repro_run` report's `decision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// A `repro_run` or `http_impact` report's `impact_supported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_supported: Option<String>,
+}
+
+/// The tools whose `impact_supported: supported` the harness accepts as proof of impact.
+pub const IMPACT_TOOLS: &[&str] = &["repro_run", "http_impact"];
+
+impl ReceiptSummary {
+    /// Whether this receipt, by itself, proves impact.
+    pub fn proves_impact(&self) -> bool {
+        IMPACT_TOOLS.contains(&self.tool.as_str())
+            && self.impact_supported.as_deref() == Some("supported")
+    }
+}
+
+impl std::fmt::Display for ReceiptSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.tool, self.id)?;
+        if let Some(d) = &self.decision {
+            write!(f, " decision: {d}")?;
+        }
+        if let Some(i) = &self.impact_supported {
+            write!(f, " impact_supported: {i}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a finding's cited evidence shows about its impact. Computed by the harness from
+/// [`ReceiptSummary`]s; the model's severity vector is a claim about impact, and this label says
+/// whether a receipt backs the claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Impact {
+    /// No cited receipt proves impact. The default, so a ledger entry written before the label
+    /// existed reads as asserted rather than being promoted on no evidence.
+    #[default]
+    Asserted,
+    /// A cited `repro_run` or `http_impact` receipt reported `impact_supported: supported`.
+    Proven,
+}
+
+impl Impact {
+    pub fn from_receipts(receipts: &[ReceiptSummary]) -> Impact {
+        if receipts.iter().any(ReceiptSummary::proves_impact) {
+            Impact::Proven
+        } else {
+            Impact::Asserted
+        }
+    }
+}
+
+impl std::fmt::Display for Impact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Impact::Asserted => "impact: asserted",
+            Impact::Proven => "impact: proven",
+        })
+    }
+}
+
 /// A reviewable observation about the code — the unit of work for this whole feature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
@@ -298,9 +375,19 @@ pub struct Finding {
     pub title: String,
     /// What makes it real. **Untrusted.**
     pub evidence: String,
-    /// Harness-issued receipts. These establish provenance, not verification or impact.
+    /// Harness-issued receipt ids. These establish provenance, not verification or impact. A
+    /// ledger entry may carry ids here with no matching [`Finding::receipts`] entry: it was written
+    /// before per-receipt detail was recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
+    /// Harness-set: what each cited receipt is, read off the receipt when the finding was
+    /// recorded. Absent from entries written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<ReceiptSummary>,
+    /// Harness-set: whether a cited receipt proves impact. Computed from `receipts` when the
+    /// finding is recorded and stored beside them; an older entry without it reads as asserted.
+    #[serde(default)]
+    pub impact: Impact,
     pub source: FindingSource,
     /// Computed only, never asserted (FR-005).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,12 +421,26 @@ impl Finding {
             title,
             evidence,
             evidence_refs: Vec::new(),
+            receipts: Vec::new(),
+            impact: Impact::Asserted,
             source,
             severity: None,
             advisory_level: None,
             sightings: Vec::new(),
             verdict: None,
         }
+    }
+
+    /// The cited receipts, one line each: the receipt's tool and harness-set fields when they were
+    /// recorded, or the bare id for an entry written before they were.
+    pub fn receipt_lines(&self) -> Vec<String> {
+        self.evidence_refs
+            .iter()
+            .map(|id| match self.receipts.iter().find(|r| &r.id == id) {
+                Some(r) => r.to_string(),
+                None => format!("{id} (receipt detail not recorded)"),
+            })
+            .collect()
     }
 
     /// Re-derive the identity after a field that feeds it was changed.
@@ -803,6 +904,14 @@ fn fold_locked(ledger: &Ledger, storage: &Storage) -> Result<View, LedgerError> 
                                 existing.evidence_refs.push(reference);
                             }
                         }
+                        for receipt in finding.receipts {
+                            if !existing.receipts.iter().any(|r| r.id == receipt.id) {
+                                existing.receipts.push(receipt);
+                            }
+                        }
+                        // A later sighting that cites proof upgrades the label; an unproven one
+                        // never downgrades a proven finding.
+                        existing.impact = existing.impact.max(finding.impact);
                     }
                     // The record is deliberately *not* re-applied. The first sight is the canonical
                     // description; letting a later one rewrite it would be the overwrite this whole

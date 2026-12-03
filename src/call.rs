@@ -98,6 +98,13 @@ pub enum Trigger {
     KernelDenial { op: String, target: String },
     /// The interception proxy refused `host:port` as outside the target scope.
     ProxyRefusal { host: String, port: u16 },
+    /// The interception proxy refused a `method` request to `host:port`: the method is outside
+    /// `[policy.http].methods` (harness-factory 09).
+    ProxyMethodRefusal {
+        method: String,
+        host: String,
+        port: u16,
+    },
 }
 
 /// One widen cycle run during a call, and how it ended.
@@ -522,7 +529,7 @@ pub async fn run_parallel_batch(
                     && outcome
                         .proxy_events
                         .iter()
-                        .any(|e| e.kind == crate::proxy_event::ProxyEventKind::RefusedOutOfScope);
+                        .any(|e| e.is_widenable_refusal());
                 #[cfg(not(feature = "intercept"))]
                 let needs_proxy_esc = false;
 
@@ -1031,8 +1038,9 @@ pub(crate) async fn reactive(
     ))
 }
 
-/// The proxy-refusal step (019 US3): dispatch `ProxyRefusal` for the first out-of-scope refusal; on a
-/// proposed grant, widen the target scope by exactly that `host:port`.
+/// The proxy-refusal step (019 US3): dispatch `ProxyRefusal` for the first out-of-scope or
+/// method refusal; on a proposed grant, widen by exactly that `host:port` or that method
+/// (harness-factory 09).
 #[cfg(feature = "intercept")]
 async fn proxy_refusal(
     e: &mut Escalation<'_>,
@@ -1041,15 +1049,24 @@ async fn proxy_refusal(
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
 ) -> Result<Option<EscalationRecord>, String> {
-    let Some(ev) = events
-        .iter()
-        .find(|e| e.kind == crate::proxy_event::ProxyEventKind::RefusedOutOfScope)
-    else {
+    let Some(ev) = events.iter().find(|e| e.is_widenable_refusal()) else {
         return Ok(None);
     };
+    let method = ev.refused_method();
+    // Only a method the policy could hold exactly as it went on the wire is put to the operator: a
+    // non-token or a lower-case spelling (`get` is not `GET`) has nothing grantable — granting its
+    // upper-case form would not let it through — so it stays refused without a prompt.
+    if ev.kind == crate::proxy_event::ProxyEventKind::RefusedMethod
+        && !method.is_some_and(|m| {
+            bee_core::HttpMethod::try_from(m.to_string()).is_ok_and(|h| h.as_str() == m)
+        })
+    {
+        return Ok(None);
+    }
     let step = StepEvent::ProxyRefusal {
         host: &ev.host,
         port: ev.port,
+        method,
         call: tc,
     };
     let d =
@@ -1064,9 +1081,21 @@ async fn proxy_refusal(
     let Some(delta) = d.escalate else {
         return Ok(None);
     };
-    Ok(Some(
-        widen(
-            e,
+    let (trigger, origin) = match method {
+        Some(m) => (
+            Trigger::ProxyMethodRefusal {
+                method: m.to_string(),
+                host: ev.host.clone(),
+                port: ev.port,
+            },
+            GrantOrigin::ProxyMethodRefusal {
+                method: m.to_string(),
+                host: ev.host.clone(),
+                port: ev.port,
+                call: tc.id.clone(),
+            },
+        ),
+        None => (
             Trigger::ProxyRefusal {
                 host: ev.host.clone(),
                 port: ev.port,
@@ -1076,11 +1105,10 @@ async fn proxy_refusal(
                 port: ev.port,
                 call: tc.id.clone(),
             },
-            delta,
-            sandbox,
-            registry,
-        )
-        .await,
+        ),
+    };
+    Ok(Some(
+        widen(e, trigger, origin, delta, sandbox, registry).await,
     ))
 }
 

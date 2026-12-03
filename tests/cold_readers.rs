@@ -110,6 +110,7 @@ async fn delegate(
         &DelegationRequest {
             agent: agent.into(),
             prompt: prompt.into(),
+            test_cap: None,
         },
         ParentView {
             policy: Some(&parent),

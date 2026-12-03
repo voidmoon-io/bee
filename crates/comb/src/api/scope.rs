@@ -14,9 +14,10 @@ pub(super) fn def() -> ToolDef {
         name: "http_scope",
         description: "Show the HTTP target scope for this session: which hosts may be tested \
                       (targets), which are only reachable as tunnels (egress), which are \
-                      TLS-inspected, the pacing limits, and which layer enforces each rule — \
-                      the kernel (by address) or the proxy (by name). Read-only: the scope can \
-                      only be widened by the operator.",
+                      TLS-inspected, which request methods may be sent, the pacing limits, and \
+                      which layer enforces each rule — the kernel (by address) or the proxy (by \
+                      name). Read-only: the scope and the methods can only be widened by the \
+                      operator.",
         parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
     }
 }

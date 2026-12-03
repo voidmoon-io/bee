@@ -81,7 +81,7 @@ pub async fn replay(
         .await?;
     if let Outcome::Refused { kind } = &sent.record.outcome {
         return Err(OpError::Refused {
-            reason: Refusal::from_proxy(kind, &target),
+            reason: Refusal::from_proxy(kind, &target, sent.record.method.as_deref()),
             note: None,
         });
     }

@@ -354,6 +354,7 @@ mod tests {
             egress: vec![entry("prov.test", 8443, &["127.0.0.5"], Role::Egress)],
             inspect: vec![],
             insecure_upstream: vec![],
+            methods: bee_core::policy::default_http_methods(),
             limits: HttpLimits::default(),
         }
     }

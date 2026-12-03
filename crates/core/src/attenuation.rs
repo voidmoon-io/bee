@@ -214,6 +214,23 @@ impl Policy {
         if child.http.is_none() {
             child.http = self.http.clone();
         }
+        // A child section that lists no methods means the default — but only as far as the parent
+        // allows: a parent narrower than the default narrows the child too. Left absent when the
+        // parent covers the whole default, so the common case serialises as written.
+        if let (Some(parent), Some(http)) = (&self.http, child.http.as_mut()) {
+            if http.methods.is_none() {
+                let allowed = parent.methods();
+                let defaults = crate::policy::default_http_methods();
+                if !defaults.iter().all(|m| allowed.contains(m)) {
+                    http.methods = Some(
+                        defaults
+                            .into_iter()
+                            .filter(|m| allowed.contains(m))
+                            .collect(),
+                    );
+                }
+            }
+        }
 
         // Resource limits (`[policy.limits]`): any limit omitted by the child inherits the parent's
         // cap so silence can never remove a cgroup resource bound.
@@ -353,6 +370,20 @@ impl Policy {
                     return Err(AttenuationError::new(
                         format!("http.{field}:{c}"),
                         "pattern not provably covered by the parent's",
+                    ));
+                }
+            }
+        }
+        // Methods (harness-factory 09): a child names a subset of what the parent allows — the
+        // parent's default when it lists none. An absent child list is resolved in
+        // `inherit_restrictions`, never read here as "anything".
+        if let Some(methods) = &child.methods {
+            let allowed = parent.methods();
+            for m in methods {
+                if !allowed.contains(m) {
+                    return Err(AttenuationError::new(
+                        format!("http.methods:{m}"),
+                        "method not in parent's [policy.http] methods",
                     ));
                 }
             }

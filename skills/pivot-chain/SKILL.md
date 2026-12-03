@@ -42,8 +42,9 @@ Never ask "what did we miss" or "how could this be exploited". Ask for technique
   control that differs only by not exploiting. Report `impact-signal-seen` only when that check
   returned `impact_supported: supported`.
 - Check preconditions before running the attack itself.
-- HTTP: stay inside target scope. Don't send state-changing requests unless consent is
-  granted.
+- HTTP: the target scope and the allowed request methods are policy (`http_scope` shows both;
+  by default `GET`, `HEAD`, `OPTIONS`). The proxy refuses anything else, and only the
+  operator can widen either; don't route around a refusal.
 
 ## Return
 

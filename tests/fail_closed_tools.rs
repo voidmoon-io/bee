@@ -57,6 +57,11 @@ fn every_reason() -> Vec<UnavailableReason> {
             limit: "max_requests_per_run".into(),
             value: 5000,
         },
+        UnavailableReason::MethodNotAllowed {
+            method: "DELETE".into(),
+            host: "app.test".into(),
+            port: 443,
+        },
     ]
 }
 

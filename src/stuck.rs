@@ -12,7 +12,6 @@ use crate::call::CallOutcome;
 use crate::context::ConfigError;
 use crate::grants::escalate::EscalateOutcome;
 use crate::provider::ToolCall;
-use crate::proxy_event::ProxyEventKind;
 use crate::transcript::{HarnessNote, NoteKind};
 
 /// Default identical calls before the general reminder.
@@ -283,12 +282,16 @@ fn denial_of(outcome: &CallOutcome) -> Option<String> {
     outcome
         .proxy_events
         .iter()
-        .find(|e| e.kind == ProxyEventKind::RefusedOutOfScope)
-        .map(|e| {
-            format!(
+        .find(|e| e.is_widenable_refusal())
+        .map(|e| match e.refused_method() {
+            Some(m) => format!(
+                "a {m} request to {}:{}, a method outside [policy.http] methods",
+                e.host, e.port
+            ),
+            None => format!(
                 "a request to {}:{} outside the target scope",
                 e.host, e.port
-            )
+            ),
         })
 }
 

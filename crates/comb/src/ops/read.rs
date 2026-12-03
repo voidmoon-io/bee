@@ -182,6 +182,14 @@ pub fn scope_view(icpt: &Interceptor) -> Value {
         "enforcement": enforcement.label(),
         "entries": entries,
         "limits": scope.limits,
+        "methods": {
+            "allowed": scope.methods,
+            "enforced_by": "proxy",
+            "covers": "every request the proxy can read: http_send, http_replay, http_fuzz, \
+                       plain-HTTP and inspected-TLS traffic from other tools, and requests an \
+                       intercept rule rewrites. An uninspected TLS tunnel carries no method the \
+                       proxy can see.",
+        },
         "widening": "requires operator approval",
     });
     if let Enforcement::Advisory { reason } = enforcement {

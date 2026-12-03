@@ -612,6 +612,32 @@ mod tests {
         }
     }
 
+    // Found untested by the first cargo-mutants run (test/mutants.sh): a grant of tools alone is
+    // new authority when the registry lacks the tool.
+    #[tokio::test]
+    async fn escalate_grants_a_tools_only_delta_for_an_unregistered_tool() {
+        let mut ap = ActivePolicy::new(policy("base", &[]), policy("ceil", &[])).unwrap();
+        let mut reg = ToolRegistry::new();
+        let mut sb = host();
+        let delta = GrantDelta {
+            tools: vec!["bash".into()],
+            ..Default::default()
+        };
+        let out = escalate(
+            &mut ap,
+            GrantOrigin::Explicit,
+            delta,
+            Ttl::Forever,
+            0,
+            &operator(AllowWithinCeiling),
+            &mut sb,
+            &mut reg,
+        )
+        .await;
+        assert!(out.is_granted(), "{out:?}");
+        assert!(reg.contains("bash"));
+    }
+
     #[tokio::test]
     async fn disabled_denial_hook_does_not_observe() {
         let hook = DenialEscalationHook { enabled: false };

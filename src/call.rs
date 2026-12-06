@@ -703,6 +703,13 @@ async fn run_call_inner(
     outcome: &mut CallOutcome,
 ) {
     let tc = input.call;
+    if registry.is_codemode_only(&tc.name) {
+        outcome.result = ToolResult::error(format!(
+            "tool '{}' is configured as codemode-only; call it inside a codemode script",
+            tc.name
+        ));
+        return;
+    }
     let ctx = CallContext {
         call_id: tc.id.clone(),
         turn: input.turn,

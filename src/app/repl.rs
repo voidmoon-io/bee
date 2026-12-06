@@ -323,10 +323,6 @@ async fn repl(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_USAGE);
         }
     };
-    if durable_args.session_dir.is_some() && cfg.mcp_config.is_some() {
-        eprintln!("{CMD}: durable sessions do not yet support persistent MCP transports");
-        return ExitCode::from(EX_USAGE);
-    }
     // Everything the flags and configuration can get wrong is reported above; from here on the
     // session needs the terminal it will run in, so a pipe or a dumb terminal ends here, before a
     // durable session is opened or a scope is built.

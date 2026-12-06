@@ -1,0 +1,333 @@
+//! Zero-LLM deterministic Monty `codemode` probe runner (MOON-344).
+//!
+//! **Compile-time guarantee:** This module imports NO [`crate::provider::Model`] and constructs
+//! NO LLM provider client. Every probe tick runs strictly deterministic bounded Python in
+//! `bee python-worker` against read-only + registered MCP tools, returning a structured
+//! [`ProbeVerdict`] or an honest [`ProbeError`] (never silent success on error).
+
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::provider::{Provenance, ToolCall};
+use crate::python::{self, Request, Response};
+use crate::sandbox::Sandbox;
+use crate::tools::{ToolRegistry, MCP_DISCOVERY_TOOLS};
+
+use super::spec::{MAX_VERDICT_JSON_BYTES, PROBE_ALLOWED_TOOLS};
+
+/// Bounds and inputs for one zero-LLM probe execution.
+#[derive(Debug, Clone)]
+pub struct ProbeRunConfig {
+    pub trigger_name: String,
+    pub source: String,
+    pub state: Value,
+    pub event: Option<Value>,
+    pub now_unix: i64,
+    pub max_calls: u32,
+    pub max_runs: u32,
+    pub timeout_secs: u64,
+}
+
+/// Structured verdict returned by a deterministic probe script.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeVerdict {
+    /// Whether the deterministic condition was met and the target agent should be woken.
+    pub wake: bool,
+    /// Optional short human-readable summary of why the probe decided `wake` or no-wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional deduplication key for cooldown suppression across ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    /// Optional structured payload passed (wrapped in `<untrusted-data>`) to the woken agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    /// Optional updated JSON object persisted as `inputs["state"]` for the next tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_state: Option<Value>,
+}
+
+/// Record of one tool call executed by the probe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    pub provenance: Provenance,
+}
+
+/// Successful probe execution result (before wake admission).
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub verdict: ProbeVerdict,
+    pub calls: Vec<ProbeToolCall>,
+    pub invocations: u32,
+    pub duration_ms: u64,
+    pub audit: Vec<bee_core::AuditEvent>,
+}
+
+/// Honest probe failure: never disguised as `wake = false`.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ProbeError {
+    #[error("probe script failed: {0}")]
+    Script(String),
+    #[error("probe timed out after {0}s")]
+    Timeout(u64),
+    #[error("probe exceeded call budget ({0})")]
+    CallBudget(u32),
+    #[error("probe exceeded interpreter invocation budget ({0})")]
+    InvocationBudget(u32),
+    #[error("probe requested disallowed or unavailable tool '{0}'")]
+    DisallowedTool(String),
+    #[error("probe returned invalid verdict: {0}")]
+    InvalidVerdict(String),
+}
+
+/// Returns true iff `name` is permitted inside a deterministic probe script.
+pub fn is_probe_tool_allowed(name: &str, registry: &ToolRegistry) -> bool {
+    if !registry.contains(name) {
+        return false;
+    }
+    PROBE_ALLOWED_TOOLS.contains(&name)
+        || MCP_DISCOVERY_TOOLS.contains(&name)
+        || registry.mcp_server(name).is_some()
+}
+
+/// Execute one deterministic probe script with **strictly zero LLM calls**.
+pub async fn run_probe(
+    cfg: &ProbeRunConfig,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+) -> Result<ProbeResult, ProbeError> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(cfg.timeout_secs);
+    let inputs = json!({
+        "state": cfg.state,
+        "event": cfg.event,
+        "trigger": cfg.trigger_name,
+        "now_unix": cfg.now_unix,
+    });
+    let mut request = Request::Start {
+        source: cfg.source.clone(),
+        inputs,
+        visual: false,
+    };
+    let mut calls = Vec::new();
+    let mut audit = Vec::new();
+    let mut invocations: u32 = 0;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ProbeError::Timeout(cfg.timeout_secs));
+        }
+        if invocations >= cfg.max_runs {
+            return Err(ProbeError::InvocationBudget(cfg.max_runs));
+        }
+        invocations += 1;
+        let remaining = deadline.saturating_duration_since(now);
+        let resp = match tokio::time::timeout(remaining, python::execute(request, sandbox)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(msg)) => return Err(ProbeError::Script(msg)),
+            Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
+        };
+        sandbox.settle().await;
+        audit.extend(sandbox.drain_audit(None));
+
+        match resp {
+            Response::Complete { value } => {
+                let verdict = parse_verdict(value)?;
+                return Ok(ProbeResult {
+                    verdict,
+                    calls,
+                    invocations,
+                    duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                    audit,
+                });
+            }
+            Response::Error { message } => {
+                return Err(ProbeError::Script(message));
+            }
+            Response::Call {
+                name,
+                arguments,
+                snapshot,
+            } => {
+                let result = execute_probe_call(
+                    &name, arguments, cfg, deadline, registry, sandbox, &mut calls, &mut audit,
+                )
+                .await?;
+                request = Request::Resume { snapshot, result };
+            }
+            Response::Batch {
+                calls: batch_calls,
+                snapshot,
+            } => {
+                // Execute batch calls deterministically in input order (also preserving MCP
+                // sequentiality and stdio server tgid audit attribution).
+                let mut results = Vec::with_capacity(batch_calls.len());
+                for proposed in batch_calls {
+                    let result = execute_probe_call(
+                        &proposed.name,
+                        proposed.arguments,
+                        cfg,
+                        deadline,
+                        registry,
+                        sandbox,
+                        &mut calls,
+                        &mut audit,
+                    )
+                    .await?;
+                    results.push(result);
+                }
+                request = Request::Resume {
+                    snapshot,
+                    result: Value::Array(results),
+                };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_probe_call(
+    name: &str,
+    arguments: Value,
+    cfg: &ProbeRunConfig,
+    deadline: Instant,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+    calls: &mut Vec<ProbeToolCall>,
+    audit: &mut Vec<bee_core::AuditEvent>,
+) -> Result<Value, ProbeError> {
+    if calls.len() as u32 >= cfg.max_calls {
+        return Err(ProbeError::CallBudget(cfg.max_calls));
+    }
+    if !is_probe_tool_allowed(name, registry) {
+        return Err(ProbeError::DisallowedTool(name.to_string()));
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ProbeError::Timeout(cfg.timeout_secs));
+    }
+    let call_id = format!("probe:{}:{}", cfg.trigger_name, calls.len() + 1);
+    let call = ToolCall {
+        id: call_id.clone(),
+        name: name.to_string(),
+        arguments,
+    };
+    let mcp_server = registry.mcp_server(name).map(str::to_string);
+    let remaining = deadline.saturating_duration_since(now);
+    let tool_result = match tokio::time::timeout(remaining, registry.execute(&call, sandbox)).await
+    {
+        Ok(res) => res,
+        Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
+    };
+    sandbox.settle().await;
+    audit.extend(sandbox.drain_audit(mcp_server.as_deref()));
+
+    calls.push(ProbeToolCall {
+        call_id,
+        name: name.to_string(),
+        is_error: tool_result.is_error,
+        receipt_id: tool_result.receipt_id.clone(),
+        provenance: tool_result.provenance.clone(),
+    });
+    serde_json::to_value(&tool_result).map_err(|e| ProbeError::Script(e.to_string()))
+}
+
+/// Strictly parse and validate the Monty script's final dict into a [`ProbeVerdict`].
+pub fn parse_verdict(value: Value) -> Result<ProbeVerdict, ProbeError> {
+    if value.is_null() {
+        return Err(ProbeError::InvalidVerdict(
+            "probe returned None; end the script with a dict expression (e.g. `verdict` after an if/else block)"
+                .into(),
+        ));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(ProbeError::InvalidVerdict(
+            "probe must return a dict with boolean key `wake`".into(),
+        ));
+    };
+    // Reject unknown keys so typos like `nextState` or `dedupKey` fail loudly instead of silently
+    // losing state or bypassing cooldowns.
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "wake" | "reason" | "dedup_key" | "payload" | "next_state"
+        ) {
+            return Err(ProbeError::InvalidVerdict(format!(
+                "unknown verdict key '{key}' (allowed: wake, reason, dedup_key, payload, next_state)"
+            )));
+        }
+    }
+    let wake = obj
+        .get("wake")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ProbeError::InvalidVerdict("missing boolean key `wake`".into()))?;
+    let reason = match obj.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(ProbeError::InvalidVerdict(
+                "`reason` must be a string or null".into(),
+            ))
+        }
+    };
+    let dedup_key = match obj.get("dedup_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+        Some(Value::String(_)) => {
+            return Err(ProbeError::InvalidVerdict(
+                "`dedup_key` must be 1..=256 bytes".into(),
+            ))
+        }
+        Some(_) => {
+            return Err(ProbeError::InvalidVerdict(
+                "`dedup_key` must be a string or null".into(),
+            ))
+        }
+    };
+    let payload = match obj.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let bytes =
+                serde_json::to_vec(v).map_err(|e| ProbeError::InvalidVerdict(e.to_string()))?;
+            if bytes.len() > MAX_VERDICT_JSON_BYTES {
+                return Err(ProbeError::InvalidVerdict(format!(
+                    "`payload` exceeds {MAX_VERDICT_JSON_BYTES} bytes"
+                )));
+            }
+            Some(v.clone())
+        }
+    };
+    let next_state = match obj.get("next_state") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => {
+            let bytes =
+                serde_json::to_vec(v).map_err(|e| ProbeError::InvalidVerdict(e.to_string()))?;
+            if bytes.len() > MAX_VERDICT_JSON_BYTES {
+                return Err(ProbeError::InvalidVerdict(format!(
+                    "`next_state` exceeds {MAX_VERDICT_JSON_BYTES} bytes"
+                )));
+            }
+            Some(v.clone())
+        }
+        Some(_) => {
+            return Err(ProbeError::InvalidVerdict(
+                "`next_state` must be a dict (JSON object) or null".into(),
+            ))
+        }
+    };
+    Ok(ProbeVerdict {
+        wake,
+        reason,
+        dedup_key,
+        payload,
+        next_state,
+    })
+}

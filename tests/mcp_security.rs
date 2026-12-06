@@ -151,6 +151,7 @@ fn remote_server(name: &str, url: String, token_env: Option<&str>) -> McpServerC
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     }
 }
 
@@ -443,6 +444,7 @@ done
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     };
     let pol = McpPolicy {
         enabled: true,
@@ -637,6 +639,7 @@ done
                 oauth: None,
                 allowed_tools: None,
                 denied_tools: None,
+                codemode: false,
             }],
             ..Default::default()
         },

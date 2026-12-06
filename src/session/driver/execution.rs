@@ -18,12 +18,11 @@ impl Driver {
             || registry
                 .schemas()
                 .iter()
-                .any(|s| s.name.starts_with("http_") || registry.mcp_server(&s.name).is_some())
+                .any(|s| s.name.starts_with("http_"))
             || hooks.is_some_and(|h| h.base.http.is_some())
         {
             return Err(DriverError::Refused(
-                "durable sessions do not support HTTP interception or persistent MCP transports"
-                    .into(),
+                "durable sessions do not support HTTP interception".into(),
             ));
         }
         let enforced = !matches!(sandbox, Sandbox::Host(_));
@@ -573,34 +572,51 @@ impl Driver {
                     let phase = self.state.committed().operation(id).unwrap().phase.clone();
 
                     if matches!(phase, Phase::Ready) {
-                        let mut refusal = None;
-                        if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
-                            let mut escalation = crate::call::Escalation {
-                                config: h,
-                                active,
-                                lease_turn: self.active().model_calls.saturating_sub(1),
-                            };
-                            let future =
-                                crate::call::before_call(&mut escalation, &call, sandbox, registry);
-                            match self.wait(future, deadline, output).await? {
-                                crate::call::Before::Refused(reason) => {
-                                    refusal = Some(ToolResult::refused_by_hook(&reason))
+                        let mut refusal = if parent_call_id.is_none()
+                            && registry.is_codemode_only(&call.name)
+                        {
+                            Some(ToolResult::error(format!(
+                                "tool '{}' is configured as codemode-only; call it inside a codemode script",
+                                call.name
+                            )))
+                        } else {
+                            None
+                        };
+                        if refusal.is_none() {
+                            if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
+                                let mut escalation = crate::call::Escalation {
+                                    config: h,
+                                    active,
+                                    lease_turn: self.active().model_calls.saturating_sub(1),
+                                };
+                                let future = crate::call::before_call(
+                                    &mut escalation,
+                                    &call,
+                                    sandbox,
+                                    registry,
+                                );
+                                match self.wait(future, deadline, output).await? {
+                                    crate::call::Before::Refused(reason) => {
+                                        refusal = Some(ToolResult::refused_by_hook(&reason))
+                                    }
+                                    crate::call::Before::Stopped(reason) => {
+                                        return Err(DriverError::Refused(reason))
+                                    }
+                                    crate::call::Before::Run(_) => {}
                                 }
-                                crate::call::Before::Stopped(reason) => {
-                                    return Err(DriverError::Refused(reason))
-                                }
-                                crate::call::Before::Run(_) => {}
                             }
                         }
                         let activation = self.state.activation().0.to_string();
-                        if let Step::Tools {
-                            executor,
-                            executor_activation,
-                            ..
-                        } = &mut self.active_mut().step
-                        {
-                            *executor = executor::Executor::capture(sandbox)?;
-                            *executor_activation = Some(activation);
+                        if registry.mcp_server(&call.name).is_none() {
+                            if let Step::Tools {
+                                executor,
+                                executor_activation,
+                                ..
+                            } = &mut self.active_mut().step
+                            {
+                                *executor = executor::Executor::capture(sandbox)?;
+                                *executor_activation = Some(activation);
+                            }
                         }
                         registry.check_durable_compatibility(
                             &self.state.committed().operation(id).unwrap().spec,
@@ -654,7 +670,8 @@ impl Driver {
                             self.wait(future, limit, output).await??
                         };
                         sandbox.settle().await;
-                        let mut audit = sandbox.drain_audit(None);
+                        let mcp_server = registry.mcp_server(&call.name).map(str::to_string);
+                        let mut audit = sandbox.drain_audit(mcp_server.as_deref());
                         sandbox.retain_audit(&mut audit);
                         if !journaled {
                             result.duration_ms = elapsed_ms(started);
@@ -737,6 +754,7 @@ impl Driver {
                         executor_activation: None,
                     };
                     if let Some(script) = self.active_mut().scripts.last_mut() {
+                        script.record_child_provenance(&result.provenance);
                         script.child_delivered();
                     }
                     self.save().await?;

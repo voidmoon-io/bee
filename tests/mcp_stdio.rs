@@ -32,6 +32,7 @@ fn fs_server(root: &str, denied: Option<Vec<String>>) -> McpServerConfig {
         oauth: None,
         allowed_tools: None,
         denied_tools: denied,
+        codemode: false,
     }
 }
 
@@ -144,6 +145,7 @@ async fn tools_list_changed_refreshes_registry() {
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     };
     let sandbox = Sandbox::host(vec![]);
     let bridge = McpBridge::connect(policy(cfg), &sandbox).await;
@@ -247,6 +249,7 @@ mod http_attribution {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
         // The handshake fails (the shell is no MCP server); the bridge reports that and moves on.
         let _bridge = McpBridge::connect(policy(server), &s.session.sandbox).await;
@@ -304,6 +307,7 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     };
     let spec = SessionSpec {
         entry: EntryPoint::Headless,
@@ -389,6 +393,7 @@ done
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     };
     let mut sandbox = Sandbox::host(vec![]);
     let bridge = McpBridge::connect(policy(cfg), &sandbox).await;

@@ -482,6 +482,7 @@ mod tests {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
         let p = McpPolicy {
             enabled: true,

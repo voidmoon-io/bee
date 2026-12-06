@@ -172,7 +172,12 @@ impl Driver {
         }
         let mut ready = Vec::with_capacity(MAX_BATCH);
         for (id, call) in last.children.iter().zip(&cursor.pending).skip(start) {
-            if call.name == "codemode" || registry.supports_journal(call) {
+            // Nested scripts, journaled tools, and MCP tools always run sequentially:
+            // stdio MCP servers share one server tgid/cgroup and cannot overlap per-call slots.
+            if call.name == "codemode"
+                || registry.supports_journal(call)
+                || registry.mcp_server(&call.name).is_some()
+            {
                 return Ok(vec![]);
             }
             if matches!(

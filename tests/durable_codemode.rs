@@ -1857,3 +1857,300 @@ async fn feedback_is_logged_inside_codemode_and_survives_reopen() {
         }
     }
 }
+
+struct MockMcpTool {
+    name: &'static str,
+    server: &'static str,
+    description: &'static str,
+    in_flight: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+    delay_ms: u64,
+}
+
+#[async_trait::async_trait]
+impl Tool for MockMcpTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn mcp_server(&self) -> Option<&str> {
+        Some(self.server)
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name.into(),
+            description: self.description.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "team": {"type": "string"},
+                    "secret_param_marker": {"type": "string"}
+                },
+                "required": ["team"]
+            }),
+        }
+    }
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+        if self.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let team = arguments["team"].as_str().unwrap_or("none");
+        ToolResult::ok(format!("issues-for-{team}")).with_provenance(
+            bee::provider::Provenance::Remote {
+                source: format!("mcp:{}", self.server),
+            },
+        )
+    }
+}
+
+struct McpCatalogCheckModel {
+    inner: MockModel,
+}
+
+#[async_trait::async_trait]
+impl bee::Model for McpCatalogCheckModel {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    async fn complete(
+        &self,
+        conversation: &bee::Conversation,
+        tools: &[ToolSchema],
+    ) -> Result<Turn, bee::provider::ModelError> {
+        // codemode-only MCP tool and discovery helpers must NOT appear in top-level schemas.
+        assert!(!tools.iter().any(|t| t.name == "mcp__linear__list_issues"));
+        assert!(!tools.iter().any(|t| t.name == "mcp_list_tools"));
+        assert!(!tools.iter().any(|t| t.name == "mcp_describe_tool"));
+        // Non-codemode MCP tool still appears directly.
+        assert!(tools.iter().any(|t| t.name == "mcp__github__get_pr"));
+        // codemode schema advertises MCP servers concisely without dumping full MCP parameter schemas.
+        let cm = tools
+            .iter()
+            .find(|t| t.name == "codemode")
+            .expect("codemode tool");
+        assert!(cm.description.contains("mcp_list_tools"));
+        assert!(cm.description.contains("linear"));
+        assert!(
+            !cm.description.contains("secret_param_marker"),
+            "codemode description must not dump full MCP parameter schemas: {}",
+            cm.description
+        );
+        self.inner.complete(conversation, tools).await
+    }
+}
+
+#[tokio::test]
+async fn codemode_mcp_discovery_and_invocation_preserves_remote_provenance() {
+    let root = tempfile::tempdir().unwrap();
+    let session = open(root.path(), None).await;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+    let mut tools = ToolRegistry::new();
+    tools.register("read_file").unwrap();
+    tools.insert_codemode_only(Box::new(MockMcpTool {
+        name: "mcp__linear__list_issues",
+        server: "linear",
+        description: "List Linear issues.\nExtended multi-line docs.",
+        in_flight: in_flight.clone(),
+        max_concurrent: max_concurrent.clone(),
+        delay_ms: 0,
+    }));
+    tools.insert(Box::new(MockMcpTool {
+        name: "mcp__github__get_pr",
+        server: "github",
+        description: "Get GitHub PR.",
+        in_flight: in_flight.clone(),
+        max_concurrent: max_concurrent.clone(),
+        delay_ms: 0,
+    }));
+    tools.enable_evidence(session.evidence());
+
+    let source = "\
+listed = call_tool('mcp_list_tools', {'server': 'linear'})
+described = call_tool('mcp_describe_tool', {'name': 'mcp__linear__list_issues'})
+res = call_tool('mcp__linear__list_issues', {'team': 'MOON'})
+{'listed': 'mcp__linear__list_issues' in listed['content'], 'described': 'secret_param_marker' in described['content'], 'res': 'issues-for-MOON' in res['content'], 'err': res['is_error']}
+";
+    let (report, conv) = session
+        .run(
+            "mcp-codemode-discover",
+            Some("discover and query linear"),
+            "system",
+            limits(),
+            &McpCatalogCheckModel {
+                inner: model(source),
+            },
+            &mut tools,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(report.status, bee::EpisodeStatus::Completed),
+        "{:?}",
+        report.status
+    );
+    let calls = &report.turns[0].calls;
+    // 3 inner calls (mcp_list_tools, mcp_describe_tool, mcp__linear__list_issues) + outer codemode.
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].call.name, "mcp_list_tools");
+    assert_eq!(
+        calls[0].result.provenance,
+        bee::provider::Provenance::Harness
+    );
+    assert_eq!(calls[1].call.name, "mcp_describe_tool");
+    assert_eq!(
+        calls[1].result.provenance,
+        bee::provider::Provenance::Harness
+    );
+    assert_eq!(calls[2].call.name, "mcp__linear__list_issues");
+    assert!(calls[2].result.receipt_id.is_some());
+    assert_eq!(
+        calls[2].result.provenance,
+        bee::provider::Provenance::Remote {
+            source: "mcp:linear".into()
+        }
+    );
+    // Outer codemode result MUST inherit Remote provenance so untrusted MCP data stays framed.
+    let outer = &calls[3];
+    assert_eq!(outer.call.name, "codemode");
+    assert!(!outer.result.is_error, "{}", outer.result.content);
+    assert_eq!(
+        outer.result.provenance,
+        bee::provider::Provenance::Remote {
+            source: "mcp:linear".into()
+        }
+    );
+    let body: serde_json::Value = serde_json::from_str(&outer.result.content).unwrap();
+    assert_eq!(body["value"]["listed"], true);
+    assert_eq!(body["value"]["described"], true);
+    assert_eq!(body["value"]["res"], true);
+    assert_eq!(body["value"]["err"], false);
+
+    // Conversation ToolResult also carries Remote provenance for provider framing.
+    let conv_result = conv
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            bee::provider::Message::ToolResult {
+                name, provenance, ..
+            } if name == "codemode" => Some(provenance.clone()),
+            _ => None,
+        })
+        .expect("codemode conversation result");
+    assert_eq!(
+        conv_result,
+        bee::provider::Provenance::Remote {
+            source: "mcp:linear".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn codemode_mcp_batch_runs_sequentially_and_direct_codemode_only_call_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let session = open(root.path(), None).await;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+    let mut tools = ToolRegistry::new();
+    tools.insert_codemode_only(Box::new(MockMcpTool {
+        name: "mcp__linear__list_issues",
+        server: "linear",
+        description: "List Linear issues.",
+        in_flight: in_flight.clone(),
+        max_concurrent: max_concurrent.clone(),
+        delay_ms: 40,
+    }));
+    tools.insert_codemode_only(Box::new(MockMcpTool {
+        name: "mcp__github__get_pr",
+        server: "github",
+        description: "Get GitHub PR.",
+        in_flight: in_flight.clone(),
+        max_concurrent: max_concurrent.clone(),
+        delay_ms: 40,
+    }));
+    tools.enable_evidence(session.evidence());
+
+    // Batch two MCP calls across two servers: must execute sequentially (max_concurrent == 1)
+    // and merge multi-server provenance into `codemode:remote`.
+    let source = "\
+out = call_tools([
+    {'name': 'mcp__linear__list_issues', 'arguments': {'team': 'A'}},
+    {'name': 'mcp__github__get_pr', 'arguments': {'team': 'B'}}
+])
+[len(out), 'issues-for-A' in out[0]['content'], 'issues-for-B' in out[1]['content']]
+";
+    let (report, _) = session
+        .run(
+            "mcp-batch-seq",
+            Some("batch mcp"),
+            "system",
+            limits(),
+            &model(source),
+            &mut tools,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(report.status, bee::EpisodeStatus::Completed));
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "MCP calls inside call_tools must run sequentially"
+    );
+    let outer = report.turns[0].calls.last().unwrap();
+    assert_eq!(
+        outer.result.provenance,
+        bee::provider::Provenance::Remote {
+            source: "codemode:remote".into()
+        }
+    );
+
+    // Direct top-level call to a codemode-only MCP tool must be refused without running the tool.
+    let direct_model = MockModel::scripted(vec![
+        Turn::calls(vec![ToolCall {
+            id: "direct-1".into(),
+            name: "mcp__linear__list_issues".into(),
+            arguments: json!({"team": "MOON"}),
+        }]),
+        Turn::text("refused"),
+    ])
+    .with_id("codemode-fixture");
+    let (direct_report, _) = session
+        .run(
+            "mcp-direct-refuse",
+            Some("try direct"),
+            "system",
+            limits(),
+            &direct_model,
+            &mut tools,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        direct_report.status,
+        bee::EpisodeStatus::Completed
+    ));
+    let refused_call = &direct_report.turns[0].calls[0];
+    assert!(refused_call.result.is_error);
+    assert!(
+        refused_call
+            .result
+            .content
+            .contains("configured as codemode-only"),
+        "{}",
+        refused_call.result.content
+    );
+}

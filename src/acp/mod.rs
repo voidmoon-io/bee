@@ -21,7 +21,9 @@ pub mod harness;
 pub mod output;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::context::ContextInputs;
 use crate::operator::Operator;
 use crate::provider::Model;
 use crate::repl::ReplConfig;
@@ -58,6 +60,24 @@ pub struct OpenedSession {
     pub config: ReplConfig,
     /// Lines the client should see once the session exists (dropped MCP servers, advisories).
     pub notices: Vec<String>,
+    /// The models the client may switch this session to: the session config option `model`. Empty
+    /// offers only `model`. The one without a model of its own is `model`, and is selected first.
+    pub models: Vec<ModelChoice>,
+}
+
+/// A model an ACP client may pick for a session (`session/set_config_option`, config id
+/// [`agent::MODEL_CONFIG_ID`]). `bee acp` offers the operator's `[provider]` and its
+/// `[providers.<alias>]` profiles — never a model a project's configuration names.
+pub struct ModelChoice {
+    /// The value the client sends to select it.
+    pub id: String,
+    /// What the client shows.
+    pub name: String,
+    pub description: Option<String>,
+    /// `None`: the session's own [`OpenedSession::model`].
+    pub model: Option<Arc<dyn Model>>,
+    /// What the context budget is computed from while this model is selected.
+    pub context: ContextInputs,
 }
 
 /// Builds sessions. `bee acp` resolves configuration in the session's directory the way `bee repl`

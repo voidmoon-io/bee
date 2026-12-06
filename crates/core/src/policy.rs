@@ -82,6 +82,11 @@ pub struct ExecPolicy {
     /// Names (resolved via PATH) or absolute paths. A leading `!` pins the binary inode (TOCTOU-hard).
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Explicitly allow entries that resolve to a multicall binary (e.g. `busybox`, `uutils`
+    /// `coreutils`), acknowledging that kernel exec matching permits every applet in that binary
+    /// regardless of `argv[0]` (MOON-326). Default: `false` (fail closed).
+    #[serde(default)]
+    pub allow_multicall: bool,
 }
 
 /// Network egress allowlist.

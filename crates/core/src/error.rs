@@ -21,6 +21,17 @@ pub enum CompileError {
     UnsupportedGlob(String, String),
     #[error("cannot resolve executable '{0}': {1}")]
     UnresolvableExec(String, String),
+    #[error(
+        "executable '{entry}' resolves to multicall binary '{resolved}' shared with other commands \
+         ({aliases}); kernel exec allowlists match the resolved binary/inode rather than argv[0], \
+         so allowing '{entry}' permits executing those commands too. Set `[policy.exec] \
+         allow_multicall = true` to acknowledge this explicitly"
+    )]
+    MulticallExec {
+        entry: String,
+        resolved: String,
+        aliases: String,
+    },
     #[error("cannot resolve network host '{0}': {1}")]
     UnresolvableHost(String, String),
     #[error("malformed network rule '{0}': {1}")]

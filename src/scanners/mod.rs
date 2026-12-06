@@ -307,7 +307,10 @@ mod tests {
             description: None,
             mode: Default::default(),
             filesystem: Default::default(),
-            exec: bee_core::ExecPolicy { allow },
+            exec: bee_core::ExecPolicy {
+                allow,
+                allow_multicall: false,
+            },
             network: Default::default(),
             defaults: Default::default(),
             exfiltration: Default::default(),

@@ -116,6 +116,20 @@ pub struct FileConfig {
     /// sandbox backend.
     #[serde(default)]
     pub sandbox: Option<SandboxSection>,
+    /// Interactive REPL options (`[repl] snapshots = false`, MOON-350). An untrusted project may
+    /// turn `snapshots` off, never silently turn disk snapshot writes on.
+    #[serde(default)]
+    pub repl: Option<ReplSection>,
+}
+
+/// The `[repl]` table: interactive REPL opt-ins (MOON-350).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplSection {
+    /// Capture isolated shadow workspace snapshots under `.bee/snapshots/<session-id>/` for
+    /// `/diff`, `/undo`, and `/redo`. Default: `false`.
+    #[serde(default)]
+    pub snapshots: Option<bool>,
 }
 
 /// The `[sandbox]` table: operator-chosen enforcement backend.

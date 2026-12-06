@@ -923,3 +923,46 @@ fn project_configuration_setting_provider_failover_or_quota_park_is_refused() {
     let err = load(&proj_park, Origin::Project).unwrap_err();
     assert!(err.to_string().contains("[provider]"), "{err}");
 }
+
+// --- [repl] snapshots (MOON-350) ------------------------------------------------------------------
+
+#[test]
+fn repl_snapshots_opt_in_and_untrusted_project_cannot_enable() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+
+    // Defaults to false.
+    let user_default = f.layer(
+        "user-default.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n",
+    );
+    let cfg = resolve_from_layers(std::slice::from_ref(&user_default), &Flags::default()).unwrap();
+    assert!(!cfg.snapshots);
+
+    // Untrusted project cannot silently turn snapshots on.
+    let proj_on = f.layer(
+        "proj-on.toml",
+        Origin::Project,
+        "[repl]\nsnapshots = true\n",
+    );
+    let cfg = resolve_from_layers(&[user_default, proj_on], &Flags::default()).unwrap();
+    assert!(!cfg.snapshots);
+
+    // Operator user config enables snapshots, and project config may turn them off.
+    let user_on = f.layer(
+        "user-on.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[repl]\nsnapshots = true\n",
+    );
+    let cfg = resolve_from_layers(std::slice::from_ref(&user_on), &Flags::default()).unwrap();
+    assert!(cfg.snapshots);
+
+    let proj_off = f.layer(
+        "proj-off.toml",
+        Origin::Project,
+        "[repl]\nsnapshots = false\n",
+    );
+    let cfg = resolve_from_layers(&[user_on, proj_off], &Flags::default()).unwrap();
+    assert!(!cfg.snapshots);
+}

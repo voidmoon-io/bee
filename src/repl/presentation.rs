@@ -820,7 +820,7 @@ pub fn execute_meta_command(
             output.info("system prompt updated.");
             CommandAction::Handled
         }
-        MetaCommand::Undo => {
+        MetaCommand::Undo(turn_arg) => {
             let (msg, is_err) = crate::repl::apply_undo(
                 conversation,
                 &mut ledger.exchange_starts,
@@ -829,7 +829,26 @@ pub fn execute_meta_command(
                 model_id,
                 registry,
                 config,
+                turn_arg.as_deref(),
             );
+            if is_err {
+                output.error(&msg);
+            } else {
+                output.info(&msg);
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Redo => {
+            let (msg, is_err) = crate::repl::apply_redo(config);
+            if is_err {
+                output.error(&msg);
+            } else {
+                output.info(&msg);
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Diff(turn_arg) => {
+            let (msg, is_err) = crate::repl::apply_diff(turn_arg.as_deref(), config);
             if is_err {
                 output.error(&msg);
             } else {
@@ -870,6 +889,9 @@ pub fn execute_meta_command(
             ledger.message_log.clear();
             ledger.last_user_message = None;
             lock_state(config).reset();
+            if let Some(store_arc) = &config.snapshots {
+                let _ = store_arc.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             save_history(conversation, registry, config, model_id, output);
             output.clear_history();
             output.info("conversation history cleared (system prompt kept).");

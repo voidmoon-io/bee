@@ -48,6 +48,7 @@ fn tool_turn(id: &str, name: &str, args: serde_json::Value) -> Turn {
             id: id.into(),
             name: name.into(),
             arguments: args,
+            signature: None,
         }],
         reasoning: Vec::new(),
         stop: ModelStop::ToolUse,

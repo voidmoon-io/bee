@@ -208,6 +208,7 @@ async fn sends_authenticated_json_and_returns_remote_tool_result() {
             id: "decision-fixture".into(),
             name: "decision_evaluate".into(),
             arguments: request(backend),
+            signature: None,
         };
         let outcome = crate::call::run_call(
             crate::call::CallInput {
@@ -322,6 +323,7 @@ async fn main_model_receives_the_decision_and_continues() {
                 id: "decision".into(),
                 name: "decision_evaluate".into(),
                 arguments: request(Backend::Jev),
+                signature: None,
             }])
         }
     });

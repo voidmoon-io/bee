@@ -281,6 +281,7 @@ async fn an_http_tool_without_a_proxy_refuses() {
             id: "c".into(),
             name: name.to_string(),
             arguments: serde_json::json!({}),
+            signature: None,
         };
         let r = registry.execute(&call, &sandbox).await;
         assert!(r.is_error, "{name} did not refuse: {}", r.content);

@@ -77,6 +77,7 @@ fn model() -> MockModel {
                 id: "call".into(),
                 name: "mutation".into(),
                 arguments: json!({}),
+                signature: None,
             }])
         }
     })
@@ -358,6 +359,7 @@ async fn steering_left_unread_by_a_terminal_tool_is_reported() {
             id: "end".into(),
             name: "ending".into(),
             arguments: json!({}),
+            signature: None,
         }])
     })
     .with_id("fixture-model");
@@ -909,6 +911,7 @@ async fn cancellation_intent_is_durable_before_the_tool_future_is_dropped() {
             id: "call".into(),
             name: "cancel_probe".into(),
             arguments: json!({}),
+            signature: None,
         }])
     });
     let cancelling = session.clone();
@@ -963,6 +966,7 @@ async fn cancellation_cleans_up_a_native_tool_child() {
             id: "child".into(),
             name: "bash".into(),
             arguments: json!({"command":command}),
+            signature: None,
         }])
     });
     let cancelling = session.clone();
@@ -1499,6 +1503,7 @@ async fn durable_submission_releases_granted_tools_before_reusing_the_sandbox() 
                 id: "call".into(),
                 name: "mutation".into(),
                 arguments: json!({}),
+                signature: None,
             }])
         }
     });
@@ -1624,6 +1629,7 @@ fn per_request_model() -> MockModel {
                 id: "call".into(),
                 name: "mutation".into(),
                 arguments: json!({}),
+                signature: None,
             }])
         } else {
             Turn::text("finished")

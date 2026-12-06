@@ -193,6 +193,7 @@ async fn a_harness_is_refused_without_a_kernel_scope() {
                     id: "t1".into(),
                     name: "task".into(),
                     arguments: json!({"agent": "fake", "prompt": "write"}),
+                    signature: None,
                 }],
                 reasoning: Vec::new(),
                 stop: StopReason::ToolUse,

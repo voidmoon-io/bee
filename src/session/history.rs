@@ -947,6 +947,7 @@ mod tests {
                     id: "tc1".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({"command": "ls"}),
+                    signature: None,
                 }],
                 reasoning: vec![ReasoningBlock {
                     id: Some("r1".into()),

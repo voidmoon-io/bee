@@ -529,17 +529,20 @@ mod finish_tests {
                 id: "c0".into(),
                 name: "work".into(),
                 arguments: json!({}),
+                signature: None,
             }]),
             Turn::calls(vec![
                 ToolCall {
                     id: "c1".into(),
                     name: "finish".into(),
                     arguments: json!({"outcome": "completed", "summary": "shipped it"}),
+                    signature: None,
                 },
                 ToolCall {
                     id: "c2".into(),
                     name: "work".into(),
                     arguments: json!({}),
+                    signature: None,
                 },
             ]),
         ]);
@@ -613,11 +616,13 @@ mod finish_tests {
                 id: "bad".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "nope", "summary": "x"}),
+                signature: None,
             }]),
             Turn::calls(vec![ToolCall {
                 id: "ok".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "blocked", "summary": "missing credentials"}),
+                signature: None,
             }]),
         ]);
         let t1 = run_episode(
@@ -653,6 +658,7 @@ mod finish_tests {
                 id: "w1".into(),
                 name: "work".into(),
                 arguments: json!({}),
+                signature: None,
             }]),
             Turn::text("done without calling finish."),
         ]);

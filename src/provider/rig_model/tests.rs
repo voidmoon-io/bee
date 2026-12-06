@@ -146,6 +146,7 @@ fn sample_convo() -> Conversation {
                     id: "call-1".to_string(),
                     name: "read_file".to_string(),
                     arguments: serde_json::json!({ "path": "/etc/hostname" }),
+                    signature: None,
                 }],
                 reasoning: Vec::new(),
             },
@@ -345,6 +346,7 @@ async fn tool_errors_reach_the_wire_flagged_and_framed() {
             id: "call-2".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "cmd": "cat /root/x" }),
+            signature: None,
         }],
         reasoning: Vec::new(),
     });
@@ -1141,6 +1143,7 @@ async fn reasoning_replays_before_text_and_tool_calls_and_handles_reasoning_only
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({ "path": "/tmp/a" }),
+                    signature: None,
                 }],
                 reasoning: vec![ReasoningBlock {
                     id: None,
@@ -1313,6 +1316,7 @@ async fn multimodal_attachments_map_for_supported_providers_and_degrade_for_unsu
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({ "path": "spec.pdf" }),
+                    signature: None,
                 }],
                 reasoning: Vec::new(),
             },
@@ -1373,4 +1377,99 @@ async fn multimodal_attachments_map_for_supported_providers_and_degrade_for_unsu
     assert!(!compat.contains("JVBERi0xLjQ="), "{compat}");
     assert!(compat.contains("attachment omitted"), "{compat}");
     assert!(compat.contains("spec.pdf"), "{compat}");
+}
+
+#[tokio::test]
+async fn gemini_tool_call_thought_signature_round_trips_and_never_leaks_cross_provider() {
+    // Valid base64 signature (Gemini rejects non-base64 signatures).
+    let sig = "c2lnLWdlbWluaS0x";
+    let reply = serde_json::json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": { "name": "read_file", "args": { "path": "Cargo.toml" } },
+                    "thoughtSignature": sig
+                }]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15 }
+    });
+    let http = Scripted::json(reply);
+    let gemini_cfg = cfg(ProviderType::Gemini, "gemini-3-pro");
+    let model = connect(&gemini_cfg, &http);
+
+    // Turn 1: decode Gemini's functionCall part and keep its thoughtSignature on ToolCall.
+    let turn = model
+        .complete(&sample_convo(), &sample_tools())
+        .await
+        .expect("turn 1 succeeds");
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "read_file");
+    assert_eq!(turn.tool_calls[0].signature.as_deref(), Some(sig));
+
+    // Serialization preserves signature when present and omits it when absent.
+    let signed_json = serde_json::to_value(&turn.tool_calls[0]).unwrap();
+    assert_eq!(signed_json["signature"], sig);
+    let unsigned = ToolCall {
+        id: "c0".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({}),
+        signature: None,
+    };
+    assert!(serde_json::to_value(&unsigned)
+        .unwrap()
+        .get("signature")
+        .is_none());
+
+    // Turn 2: replay the signed ToolCall back to Gemini and verify thoughtSignature rides on the
+    // functionCall part.
+    let mut convo = sample_convo();
+    convo.push(HMessage::Assistant {
+        text: turn.text,
+        tool_calls: turn.tool_calls.clone(),
+        reasoning: turn.reasoning,
+    });
+    convo.push(HMessage::ToolResult {
+        call_id: turn.tool_calls[0].id.clone(),
+        name: "read_file".into(),
+        content: "[package]\nname = \"bee\"".into(),
+        is_error: false,
+        provenance: Provenance::Child,
+        attachments: Vec::new(),
+    });
+    let _ = model
+        .complete(&convo, &sample_tools())
+        .await
+        .expect("turn 2 succeeds");
+    let bodies = http.bodies();
+    let replay_body = &bodies[1];
+    let model_parts = replay_body["contents"]
+        .as_array()
+        .expect("contents array")
+        .iter()
+        .rfind(|c| c["role"] == "model")
+        .and_then(|c| c["parts"].as_array())
+        .expect("model parts");
+    assert!(
+        model_parts
+            .iter()
+            .any(|p| p["functionCall"]["name"] == "read_file" && p["thoughtSignature"] == sig),
+        "expected replayed functionCall to carry thoughtSignature={sig}, got: {replay_body}"
+    );
+
+    // Cross-provider safety: Anthropic and OpenAI never receive Gemini's thoughtSignature.
+    let anth = request_body(
+        &cfg(ProviderType::Anthropic, "claude-opus-4-8"),
+        &convo,
+        &sample_tools(),
+    )
+    .await
+    .to_string();
+    assert!(!anth.contains(sig), "{anth}");
+    let oai = request_body(&cfg(ProviderType::OpenAi, "gpt-5"), &convo, &sample_tools())
+        .await
+        .to_string();
+    assert!(!oai.contains(sig), "{oai}");
 }

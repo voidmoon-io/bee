@@ -400,6 +400,7 @@ async fn symbols_tool_executes_through_registry_in_sandbox() {
                     "action": "file_outline",
                     "path": sample,
                 }),
+                signature: None,
             },
             &sandbox,
         )

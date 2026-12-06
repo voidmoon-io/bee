@@ -335,6 +335,7 @@ mod tests {
             id: "c".into(),
             name: "bash".into(),
             arguments: args,
+            signature: None,
         }
     }
 

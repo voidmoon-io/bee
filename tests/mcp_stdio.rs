@@ -105,6 +105,7 @@ async fn call_read_returns_content() {
         id: "c1".into(),
         name: "mcp__fs__read_text_file".into(),
         arguments: serde_json::json!({ "path": file.display().to_string() }),
+        signature: None,
     };
     let result = reg.execute(&call, &sandbox).await;
     eprintln!(
@@ -419,6 +420,7 @@ done
                 id: "r1".into(),
                 name: "mcp__docs__list_resources".into(),
                 arguments: serde_json::json!({}),
+                signature: None,
             },
             &sandbox,
         )
@@ -438,6 +440,7 @@ done
                 id: "r2".into(),
                 name: "mcp__docs__read_resource".into(),
                 arguments: serde_json::json!({ "uri": "memo://hello" }),
+                signature: None,
             },
             &sandbox,
         )

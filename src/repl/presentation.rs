@@ -249,6 +249,7 @@ impl CallLedger {
                 id: call_id,
                 name: name.to_string(),
                 arguments: arguments.clone(),
+                signature: None,
             },
             outcome: CallOutcome::Running,
         };
@@ -285,6 +286,7 @@ impl CallLedger {
                 id: context.invocation.call.clone(),
                 name: name.to_string(),
                 arguments: arguments.clone(),
+                signature: None,
             },
             context,
             outcome: CallOutcome::Completed {
@@ -968,6 +970,7 @@ mod tests {
                 id: format!("call-{idx}"),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "path": path }),
+                signature: None,
             },
             outcome: CallOutcome::Completed {
                 result: Box::new(ToolResult::ok(lines.to_string())),
@@ -985,6 +988,7 @@ mod tests {
                 id: "parent".into(),
                 name: "codemode".into(),
                 arguments: serde_json::json!({ "source": "# inspect five files\nfor f in files: read_file(f)\n" }),
+                signature: None,
             },
             outcome: CallOutcome::Completed {
                 result: Box::new(ToolResult::ok("done")),
@@ -1048,6 +1052,7 @@ mod tests {
                 id: "c1".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "path": "src/a.rs" }),
+                signature: None,
             },
             outcome: CallOutcome::Completed {
                 result: Box::new(ToolResult::ok("line 1\nline 2\n".to_string())),

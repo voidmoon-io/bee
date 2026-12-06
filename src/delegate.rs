@@ -1891,6 +1891,7 @@ mod tests {
                 id: "f1".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "completed", "summary": "ran on fast profile"}),
+                signature: None,
             }])])
             .with_id("fast-profile-model"),
         );
@@ -2102,11 +2103,13 @@ mod tests {
                 id: "b1".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "git status --porcelain && cat tracked.txt"}),
+                signature: None,
             }]),
             Turn::calls(vec![ToolCall {
                 id: "f1".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "completed", "summary": "inspected cleanly"}),
+                signature: None,
             }]),
         ]);
         let clean_del = Delegator::new(&cfg, &clean_model);
@@ -2151,11 +2154,13 @@ mod tests {
                 id: "b2".into(),
                 name: "bash".into(),
                 arguments: json!({"command": "printf 'patched\\n' > tracked.txt && printf 'new\\n' > added.txt"}),
+                signature: None,
             }]),
             Turn::calls(vec![ToolCall {
                 id: "f2".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "completed", "summary": "wrote fix"}),
+                signature: None,
             }]),
         ]);
         let dirty_del = Delegator::new(&cfg, &dirty_model);
@@ -2268,6 +2273,7 @@ mod tests {
                 id: "f1".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "completed", "summary": "done"}),
+                signature: None,
             }])
         });
         let cfg = Delegation::new(agents, None).with_budget(budget.clone());
@@ -2342,6 +2348,7 @@ mod tests {
                 id: format!("h{n}"),
                 name: "hunt_checkpoint".into(),
                 arguments: v,
+                signature: None,
             }
         };
         let gap = registry.execute(&checkpoint(None, 0), &sb).await;
@@ -2356,6 +2363,7 @@ mod tests {
                 id: "f".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "completed", "summary": "done"}),
+                signature: None,
             }]),
         ]);
         let budget = Budget::new(10, Instant::now() + std::time::Duration::from_secs(30));
@@ -2449,12 +2457,14 @@ mod tests {
                     id: "f".into(),
                     name: "finish".into(),
                     arguments: json!({"outcome": "completed", "summary": "should not get here"}),
+                    signature: None,
                 }])
             } else {
                 Turn::calls(vec![ToolCall {
                     id: "r".into(),
                     name: "read_file".into(),
                     arguments: json!({"path": "/nonexistent-bee-test"}),
+                    signature: None,
                 }])
             };
             t.usage = Some(expensive);

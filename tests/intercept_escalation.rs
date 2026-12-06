@@ -64,6 +64,7 @@ fn send_call(hostport: &str) -> ToolCall {
         id: "c1".into(),
         name: "http_send".into(),
         arguments: json!({ "request": { "url": format!("http://{hostport}/search?q=x") } }),
+        signature: None,
     }
 }
 

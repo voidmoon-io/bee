@@ -202,6 +202,7 @@ fn par_call(id: &str, delay_ms: u64, fail: bool) -> ToolCall {
         id: id.into(),
         name: "par_read".into(),
         arguments: json!({"id": id, "delay_ms": delay_ms, "fail": fail}),
+        signature: None,
     }
 }
 
@@ -210,6 +211,7 @@ fn barrier_call(id: &str) -> ToolCall {
         id: id.into(),
         name: "barrier_write".into(),
         arguments: json!({"id": id}),
+        signature: None,
     }
 }
 
@@ -498,6 +500,7 @@ async fn repl_streams_live_bash_stdout_and_stderr_to_tool_output() {
             arguments: json!({
                 "command": "echo first-out; sleep 0.15; echo second-err >&2; sleep 0.15; echo final-out"
             }),
+            signature: None,
         }]),
         done_turn("done"),
     ]);
@@ -581,6 +584,7 @@ impl Model for FanOutModel {
                     "outcome": "completed",
                     "summary": format!("child-done:{prompt}")
                 }),
+                signature: None,
             }],
             reasoning: Vec::new(),
             stop: StopReason::ToolUse,
@@ -600,16 +604,19 @@ impl Model for FanOutModel {
                     id: "t0".into(),
                     name: "task".into(),
                     arguments: json!({"agent": "worker", "prompt": "slow-0"}),
+                    signature: None,
                 },
                 ToolCall {
                     id: "t1".into(),
                     name: "task".into(),
                     arguments: json!({"agent": "worker", "prompt": "fast-1"}),
+                    signature: None,
                 },
                 ToolCall {
                     id: "t2".into(),
                     name: "task".into(),
                     arguments: json!({"agent": "worker", "prompt": "fast-2"}),
+                    signature: None,
                 },
             ])
         } else {

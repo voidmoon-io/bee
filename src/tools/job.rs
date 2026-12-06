@@ -329,6 +329,7 @@ impl JobTable {
                 .map_or_else(|| id.clone(), |c| c.call_id.clone()),
             name: "bash".into(),
             arguments,
+            signature: None,
         };
         inner.jobs.push_back(Arc::new(Job {
             id: id.clone(),

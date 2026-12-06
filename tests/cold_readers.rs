@@ -70,6 +70,7 @@ impl Model for Capture {
             id: "f".into(),
             name: "finish".into(),
             arguments: json!({"outcome": "completed", "summary": "verdict: needs-info"}),
+            signature: None,
         }]))
     }
 }

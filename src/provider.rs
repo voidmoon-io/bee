@@ -201,6 +201,10 @@ pub struct ToolCall {
     pub name: String,
     /// Raw arguments; validated per-tool (may be malformed → FR-016).
     pub arguments: serde_json::Value,
+    /// Provider-issued thought signature attached to a function-call part (Gemini).
+    /// Serialized only when present so transcripts without signatures stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Why a model turn stopped.
@@ -346,6 +350,7 @@ pub fn model_from_config(
                         id: format!("call-{i}"),
                         name: name.clone(),
                         arguments: step.args.clone().unwrap_or(serde_json::Value::Null),
+                        signature: None,
                     }]),
                     None if !step.calls.is_empty() => Turn::calls(
                         step.calls
@@ -355,6 +360,7 @@ pub fn model_from_config(
                                 id: format!("call-{i}-{j}"),
                                 name: c.tool.clone(),
                                 arguments: c.args.clone().unwrap_or(serde_json::Value::Null),
+                                signature: None,
                             })
                             .collect(),
                     ),

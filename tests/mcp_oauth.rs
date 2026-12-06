@@ -653,6 +653,7 @@ async fn oauth_login_connect_refresh_revoke_and_secrecy() {
                 id: "c1".into(),
                 name: "mcp__remote__echo".into(),
                 arguments: serde_json::json!({}),
+                signature: None,
             },
             &sandbox,
         )

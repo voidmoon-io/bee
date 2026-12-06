@@ -609,6 +609,7 @@ mod tests {
             id: "1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         };
         for (access, want) in [
             (None, Access::Write),
@@ -800,6 +801,7 @@ mod tests {
             id: "1".into(),
             name: "http_request".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         };
         let ev = StepEvent::ProxyRefusal {
             host: "api.app.test",

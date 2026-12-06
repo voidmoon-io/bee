@@ -39,6 +39,7 @@ fn call(id: &str) -> ToolCall {
         id: id.into(),
         name: "bash".into(),
         arguments: serde_json::json!({"command": "printf audit-probe"}),
+        signature: None,
     }
 }
 
@@ -533,6 +534,7 @@ mod kernel {
             id: id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({"command": format!("printf data > '{path}/{id}'")}),
+            signature: None,
         };
         let model = MockModel::scripted(vec![
             Turn::calls(vec![make_call("1")]),
@@ -643,6 +645,7 @@ mod kernel {
             id: id.into(),
             name: "read_file".into(),
             arguments: serde_json::json!({ "path": path }),
+            signature: None,
         };
         let calls = [
             read("a", &open),

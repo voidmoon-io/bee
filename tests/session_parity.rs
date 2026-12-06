@@ -280,6 +280,7 @@ async fn an_mcp_servers_own_events_are_its_not_the_open_calls() {
                 id: "c1".into(),
                 name: SCRIPTED.into(),
                 arguments: serde_json::json!({}),
+                signature: None,
             };
             let out = run_call(
                 CallInput {
@@ -359,6 +360,7 @@ async fn an_mcp_calls_own_server_denial_is_the_calls_and_escalates() {
         id: "c1".into(),
         name: "mcp__fs__read_file".into(),
         arguments: serde_json::json!({}),
+        signature: None,
     };
     let out = run_call(
         CallInput {

@@ -610,6 +610,21 @@ fn responses_call(call: &ToolCall) -> serde_json::Value {
     })
 }
 
+/// The Gemini `functionCall` part for `call` carrying its preserved `thoughtSignature`.
+fn gemini_call(call: &ToolCall, signature: &str) -> serde_json::Value {
+    let mut fc = serde_json::json!({
+        "name": call.name,
+        "args": call.arguments,
+    });
+    if !call.id.is_empty() {
+        fc["id"] = serde_json::Value::String(call.id.clone());
+    }
+    serde_json::json!({
+        "functionCall": fc,
+        "thoughtSignature": signature,
+    })
+}
+
 /// The harness [`ReasoningBlock`] for a Rig reasoning block, stamped with `provider`. Its
 /// credential is read from the provider item Rig decoded it from: the Anthropic `signature` or
 /// `redacted_thinking` data, the Gemini `thoughtSignature`, the OpenAI `rs_...` id and
@@ -718,9 +733,15 @@ fn to_completion_request(
                         tool_name(&tc.name)?,
                         tc.arguments.clone(),
                     );
-                    content.push(match paired {
-                        true => block.with_native(responses_call(tc)),
-                        false => block,
+                    content.push(if paired {
+                        block.with_native(responses_call(tc))
+                    } else if target_provider == ProviderType::Gemini {
+                        match tc.signature.as_deref().filter(|s| !s.is_empty()) {
+                            Some(sig) => block.with_native(gemini_call(tc, sig)),
+                            None => block,
+                        }
+                    } else {
+                        block
                     });
                 }
                 if !content.is_empty() {
@@ -848,10 +869,21 @@ fn to_turn(resp: &CompletionResponse, provider: ProviderType) -> Turn {
                 if cut.contains(&id) {
                     continue;
                 }
+                let signature = (provider == ProviderType::Gemini)
+                    .then(|| {
+                        call.native
+                            .as_ref()
+                            .and_then(|native| native.item.get("thoughtSignature"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .flatten();
                 tool_calls.push(ToolCall {
                     id,
                     name: call.function.name.to_string(),
                     arguments: tool_arguments(&call.function),
+                    signature,
                 });
             }
             AssistantContent::Reasoning(r) => reasoning.extend(reasoning_from_rig(r, provider)),

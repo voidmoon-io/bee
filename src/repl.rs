@@ -1968,6 +1968,7 @@ mod tests {
             id: id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": command }),
+            signature: None,
         }
     }
 
@@ -2067,6 +2068,7 @@ mod tests {
                 id: "1".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "path": "/etc/shadow" }),
+                signature: None,
             }]),
             Turn::text("I attempted to read the file."),
         ]);

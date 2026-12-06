@@ -47,6 +47,7 @@ async fn tool_child_cannot_read_provider_key() {
             arguments: serde_json::json!({
                 "command": "echo KEY=[$FAKE_PROVIDER_KEY] AMB=[$AWS_SECRET_ACCESS_KEY] PATH_SET=[${PATH:+yes}]"
             }),
+            signature: None,
         }]),
         Turn::text("done"),
     ]);

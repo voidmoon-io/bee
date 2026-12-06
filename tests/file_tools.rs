@@ -220,6 +220,7 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
                 id: "e".into(),
                 name: "edit_file".into(),
                 arguments: serde_json::json!({"path": p, "old_string": "beta", "new_string": "BETA"}),
+                signature: None,
             },
             &sb,
         )
@@ -239,6 +240,7 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
                 id: "e2".into(),
                 name: "edit_file".into(),
                 arguments: serde_json::json!({"path": p, "old_string": "beta", "new_string": "BETA"}),
+                signature: None,
             },
             &sb,
         )
@@ -252,6 +254,7 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
                 id: "r".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({"path": p, "offset": 2, "limit": 1}),
+                signature: None,
             },
             &sb,
         )
@@ -268,6 +271,7 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
                 id: "x".into(),
                 name: "edit_file".into(),
                 arguments: serde_json::json!({"path": p, "old_string": "nope", "new_string": "x"}),
+                signature: None,
             },
             &sb,
         )
@@ -289,6 +293,7 @@ async fn write_and_list_run_the_worker_too() {
         id: name.into(),
         name: name.into(),
         arguments,
+        signature: None,
     };
     let n_path = dir.join("n.txt");
     let wrote = registry
@@ -362,6 +367,7 @@ async fn glob_runs_the_worker_through_the_sandbox() {
         id: "g".into(),
         name: "glob".into(),
         arguments,
+        signature: None,
     };
 
     let rs = registry
@@ -491,6 +497,7 @@ mod codemode {
                     id: "outer".into(),
                     name: "codemode".into(),
                     arguments: json!({ "source": source }),
+                    signature: None,
                 }])
             }
         })

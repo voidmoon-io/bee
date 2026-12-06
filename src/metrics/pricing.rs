@@ -29,6 +29,9 @@ pub struct Rates {
     /// Multiplier on `input` for `cache_write_tokens` (`1.25` for Anthropic 5m TTL, `0.0` for
     /// OpenAI / Gemini implicit caching where writes carry no separate surcharge).
     pub cache_write_mult: f64,
+    /// Multiplier on `input` for `cache_write_1h_tokens` (`2.0` for Anthropic 1h TTL, `0.0` for
+    /// providers without separate 1-hour cache-write billing).
+    pub cache_write_1h_mult: f64,
 }
 
 /// Match `base` either exact or followed by `-` / `.` version or date suffixes (e.g.
@@ -54,13 +57,14 @@ pub fn rates_for(model_id: &str, usage: &Usage) -> Option<Rates> {
     let m = bare_model(model_id);
     let prompt_tokens = usage.input_tokens as u64
         + usage.cache_read_tokens as u64
-        + usage.cache_write_tokens as u64;
+        + usage.total_cache_write_tokens();
     let r = |input, output, cache_read_mult, cache_write_mult| {
         Some(Rates {
             input,
             output,
             cache_read_mult,
             cache_write_mult,
+            cache_write_1h_mult: if cache_write_mult > 0.0 { 2.0 } else { 0.0 },
         })
     };
 
@@ -186,7 +190,8 @@ pub fn cost(model_id: &str, usage: &Usage) -> Option<f64> {
             + per(usage.output_tokens, r.output)
             + per(usage.reasoning_tokens, r.output)
             + per(usage.cache_read_tokens, r.input * r.cache_read_mult)
-            + per(usage.cache_write_tokens, r.input * r.cache_write_mult),
+            + per(usage.cache_write_tokens, r.input * r.cache_write_mult)
+            + per(usage.cache_write_1h_tokens, r.input * r.cache_write_1h_mult),
     )
 }
 
@@ -198,12 +203,17 @@ pub fn cache_savings_usd(model_id: &str, usage: &Usage) -> Option<f64> {
     let r = rates_for(model_id, usage)?;
     let read_saved =
         usage.cache_read_tokens as f64 * r.input * (1.0 - r.cache_read_mult) / 1_000_000.0;
-    let write_surcharge = if r.cache_write_mult > 0.0 {
+    let write_5m_surcharge = if r.cache_write_mult > 0.0 {
         usage.cache_write_tokens as f64 * r.input * (r.cache_write_mult - 1.0) / 1_000_000.0
     } else {
         0.0
     };
-    Some(read_saved - write_surcharge)
+    let write_1h_surcharge = if r.cache_write_1h_mult > 0.0 {
+        usage.cache_write_1h_tokens as f64 * r.input * (r.cache_write_1h_mult - 1.0) / 1_000_000.0
+    } else {
+        0.0
+    };
+    Some(read_saved - write_5m_surcharge - write_1h_surcharge)
 }
 
 /// Whether a model id is priced (in the table). Handy for reports that separate priced vs unpriced.
@@ -277,7 +287,8 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 1_000_000,  // 0.1 × $5 = $0.50
             cache_write_tokens: 1_000_000, // 1.25 × $5 = $6.25
-            reasoning_tokens: 1_000_000,   // billed as output: $25
+            reasoning_tokens: 1_000_000,   // billed as output: $25,
+            cache_write_1h_tokens: 0,
         };
         let c = cost("claude-opus-4-8", &u).unwrap();
         assert!((c - (0.5 + 6.25 + 25.0)).abs() < 1e-9, "{c}");
@@ -291,6 +302,7 @@ mod tests {
             cache_read_tokens: 1_000_000,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            cache_write_1h_tokens: 0,
         };
         // Opus 5.5: $5/M input, 0.05× cache read = $0.25/M.
         assert!((cost("anthropic/claude-opus-5-5", &u_cache).unwrap() - 0.25).abs() < 1e-9);
@@ -323,6 +335,7 @@ mod tests {
             cache_read_tokens: 500_000,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            cache_write_1h_tokens: 0,
         };
         let c = cost("openai/gpt-4o-2024-11-20", &u).unwrap();
         assert!((c - 1.875).abs() < 1e-9, "{c}");
@@ -354,9 +367,29 @@ mod tests {
             cache_read_tokens: 1_000_000, // saves 0.9 × $5 = $4.50
             cache_write_tokens: 200_000,  // costs 0.25 × $5 × 0.2 = $0.25 extra
             reasoning_tokens: 0,
+            cache_write_1h_tokens: 0,
         };
         let saved = cache_savings_usd("anthropic/claude-opus-4-8", &u).unwrap();
         assert!((saved - 4.25).abs() < 1e-9, "{saved}");
+    }
+
+    #[test]
+    fn one_hour_cache_writes_are_priced_at_twice_input_separately_from_five_minute_writes() {
+        let u = Usage {
+            input_tokens: 100_000, // $5 × 0.1 = $0.50
+            output_tokens: 0,
+            cache_read_tokens: 500_000,     // 0.1 × $5 × 0.5 = $0.25
+            cache_write_tokens: 200_000,    // 1.25 × $5 × 0.2 = $1.25
+            cache_write_1h_tokens: 300_000, // 2.0 × $5 × 0.3 = $3.00
+            reasoning_tokens: 0,
+        };
+        let c = cost("anthropic/claude-opus-4-8", &u).unwrap();
+        assert!((c - 5.0).abs() < 1e-9, "expected $5.00, got {c}");
+
+        // Savings: read saves 0.9×$5×0.5 = $2.25; 5m surcharge = 0.25×$5×0.2 = $0.25;
+        // 1h surcharge = 1.0×$5×0.3 = $1.50 => net savings $0.50.
+        let saved = cache_savings_usd("anthropic/claude-opus-4-8", &u).unwrap();
+        assert!((saved - 0.50).abs() < 1e-9, "expected $0.50, got {saved}");
     }
 
     #[test]

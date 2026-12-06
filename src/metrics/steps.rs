@@ -323,11 +323,11 @@ pub fn token_share(
         let mut ids: Vec<String> = rows.iter().map(|r| r.session_id.clone()).collect();
         ids.sort();
         ids.dedup();
-        let sum = |f: fn(&CallRecord) -> u32| rows.iter().map(|r| f(r) as u64).sum::<u64>();
+        let sum = |f: fn(&CallRecord) -> u64| rows.iter().map(|r| f(r)).sum::<u64>();
         let counts = (
-            sum(|r| r.input_tokens),
-            sum(|r| r.cache_read_tokens),
-            sum(|r| r.cache_write_tokens),
+            sum(|r| r.input_tokens as u64),
+            sum(|r| r.cache_read_tokens as u64),
+            sum(|r| r.usage().total_cache_write_tokens()),
         );
         return Some(TokenShare::new(
             TokenSource::Metrics,
@@ -341,7 +341,7 @@ pub fn token_share(
     let counts = (
         u.input_tokens as u64,
         u.cache_read_tokens as u64,
-        u.cache_write_tokens as u64,
+        u.total_cache_write_tokens(),
     );
     Some(TokenShare::new(
         TokenSource::Transcript,
@@ -691,6 +691,7 @@ mod tests {
             outcome: "ok".to_string(),
             cost_usd: None,
             pricing_version: "x".to_string(),
+            cache_write_1h_tokens: 0,
         }
     }
 

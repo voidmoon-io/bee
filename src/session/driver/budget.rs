@@ -108,6 +108,10 @@ impl Budget {
                         .cache_write_tokens
                         .checked_add(usage.cache_write_tokens)
                         .ok_or(Error::Limit)?,
+                    cache_write_1h_tokens: previous
+                        .cache_write_1h_tokens
+                        .checked_add(usage.cache_write_1h_tokens)
+                        .ok_or(Error::Limit)?,
                     reasoning_tokens: previous
                         .reasoning_tokens
                         .checked_add(usage.reasoning_tokens)

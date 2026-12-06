@@ -31,6 +31,7 @@ use rig_core::message::{
     ToolFunction, ToolName, ToolResult as RigToolResult, ToolResultContent, UserContent,
 };
 use rig_core::operation::Completion;
+use rig_core::providers::anthropic::completion::CacheTtl;
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::openai::OpenAIConfig;
@@ -252,12 +253,15 @@ impl RigModel {
             ProviderType::Anthropic => {
                 let mut model = client!(AnthropicConfig::new(api_key), http).completion(&cfg.model);
                 // Prompt caching on by default (opt out via `prompt_caching = false`): breakpoints
-                // on the tool schemas and system prompt (stable for the session) and on the last
-                // message block (moving with the conversation), so every turn re-reads the
-                // tools+system+history prefix at cache-read rates. The static prefix keeps the
-                // default 5-minute TTL: bee prices every cache write at the 5-minute rate.
+                // on the tool schemas and system prompt (stable for the session, 1-hour TTL so
+                // idle gaps >5m don't rewrite the static prefix) and on the last message block
+                // (moving with the conversation, 5-minute TTL). Each write bucket is priced
+                // separately in `metrics::pricing`.
                 if cfg.prompt_caching {
-                    model.wire = model.wire.with_prompt_caching();
+                    model.wire = model
+                        .wire
+                        .with_prompt_caching()
+                        .with_static_prefix_cache_ttl(CacheTtl::OneHour);
                 }
                 erase(model)
             }
@@ -908,7 +912,35 @@ fn to_turn(resp: &CompletionResponse, provider: ProviderType) -> Turn {
         tool_calls,
         reasoning,
         stop,
-        usage: Some(usage_from_rig(&resp.usage)),
+        usage: Some(usage_from_rig(&resp.usage, &resp.raw)),
+    }
+}
+
+/// Extract `(5m_writes, 1h_writes)` from a provider's raw response document when it reports
+/// Anthropic's `usage.cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` split.
+/// Falls back to attributing all `total_cache_write` tokens to the 5-minute bucket when no valid
+/// breakdown is present.
+fn split_cache_writes(total_cache_write: u64, raw: &serde_json::Value) -> (u64, u64) {
+    if total_cache_write == 0 {
+        return (0, 0);
+    }
+    let Some(split) = raw
+        .get("usage")
+        .and_then(|u| u.get("cache_creation"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return (total_cache_write, 0);
+    };
+    let short = split
+        .get("ephemeral_5m_input_tokens")
+        .and_then(serde_json::Value::as_u64);
+    let long = split
+        .get("ephemeral_1h_input_tokens")
+        .and_then(serde_json::Value::as_u64);
+    match (short, long) {
+        (Some(s), Some(l)) if s.checked_add(l) == Some(total_cache_write) => (s, l),
+        (None, Some(l)) if l <= total_cache_write => (total_cache_write - l, l),
+        _ => (total_cache_write, 0),
     }
 }
 
@@ -918,11 +950,12 @@ fn to_turn(resp: &CompletionResponse, provider: ProviderType) -> Turn {
 /// reasoning included. Bee's `input_tokens` is the uncached remainder and its `output_tokens` the
 /// non-reasoning remainder, so both parts are subtracted for every provider alike. Malformed
 /// telemetry (a part larger than its whole) saturates at zero.
-fn usage_from_rig(u: &RigUsage) -> Usage {
+fn usage_from_rig(u: &RigUsage, raw: &serde_json::Value) -> Usage {
     let count = |n: Option<u64>| n.unwrap_or(0);
     let clamp = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
     let cache_read = count(u.cached_input_tokens);
     let cache_write = count(u.cache_creation_input_tokens);
+    let (cache_write_5m, cache_write_1h) = split_cache_writes(cache_write, raw);
     let reasoning = count(u.reasoning_tokens);
     Usage {
         input_tokens: clamp(
@@ -932,7 +965,8 @@ fn usage_from_rig(u: &RigUsage) -> Usage {
         ),
         output_tokens: clamp(count(u.output_tokens).saturating_sub(reasoning)),
         cache_read_tokens: clamp(cache_read),
-        cache_write_tokens: clamp(cache_write),
+        cache_write_tokens: clamp(cache_write_5m),
+        cache_write_1h_tokens: clamp(cache_write_1h),
         reasoning_tokens: clamp(reasoning),
     }
 }

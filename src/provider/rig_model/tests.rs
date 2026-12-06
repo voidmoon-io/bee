@@ -471,7 +471,7 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
         .cache_creation_input_tokens(50)
         .output_tokens(500)
         .reasoning_tokens(300);
-    let usage = usage_from_rig(&raw);
+    let usage = usage_from_rig(&raw, &serde_json::Value::Null);
     assert_eq!(
         usage,
         Usage {
@@ -480,6 +480,7 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
             cache_read_tokens: 700,
             cache_write_tokens: 50,
             reasoning_tokens: 300,
+            cache_write_1h_tokens: 0,
         }
     );
 
@@ -489,11 +490,14 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
         .cached_input_tokens(400)
         .output_tokens(50)
         .reasoning_tokens(200);
-    let clamped = usage_from_rig(&malformed);
+    let clamped = usage_from_rig(&malformed, &serde_json::Value::Null);
     assert_eq!((clamped.input_tokens, clamped.output_tokens), (0, 0));
 
     // A provider that reported nothing is all zeros.
-    assert_eq!(usage_from_rig(&RigUsage::new()), Usage::default());
+    assert_eq!(
+        usage_from_rig(&RigUsage::new(), &serde_json::Value::Null),
+        Usage::default()
+    );
 }
 
 /// An Anthropic turn that read 1000 tokens from the cache and wrote 200 to it: Anthropic reports
@@ -528,6 +532,7 @@ async fn cached_anthropic_turn_is_priced_once() {
             cache_read_tokens: 1000,
             cache_write_tokens: 200,
             reasoning_tokens: 0,
+            cache_write_1h_tokens: 0,
         }
     );
     let cost = crate::metrics::pricing::cost(model.id(), &usage).expect("priced");
@@ -603,6 +608,7 @@ async fn reasoning_openai_turn_is_priced_once() {
             cache_read_tokens: 800,
             cache_write_tokens: 0,
             reasoning_tokens: 300,
+            cache_write_1h_tokens: 0,
         }
     );
     let cost = crate::metrics::pricing::cost(model.id(), &usage).expect("priced");
@@ -1472,4 +1478,70 @@ async fn gemini_tool_call_thought_signature_round_trips_and_never_leaks_cross_pr
         .await
         .to_string();
     assert!(!oai.contains(sig), "{oai}");
+}
+
+#[tokio::test]
+async fn anthropic_static_prefix_uses_one_hour_ttl_and_splits_cache_write_pricing() {
+    let reply = serde_json::json!({
+        "id": "msg_1h",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-8",
+        "content": [{ "type": "text", "text": "ok" }],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 500,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 200,
+                "ephemeral_1h_input_tokens": 300
+            },
+            "cache_read_input_tokens": 1000,
+            "output_tokens": 50
+        }
+    });
+    let http = Scripted::json(reply);
+    let anth_cfg = cfg(ProviderType::Anthropic, "claude-opus-4-8");
+    let model = connect(&anth_cfg, &http);
+    let turn = model
+        .complete(&sample_convo(), &sample_tools())
+        .await
+        .expect("anthropic turn succeeds");
+
+    // Static prefix (tools / system) must advertise 1-hour cache_control TTL.
+    let sent = &http.bodies()[0];
+    let system_ttl = sent["system"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|block| block.get("cache_control"))
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(
+        system_ttl,
+        Some("1h"),
+        "expected 1h static prefix TTL: {sent}"
+    );
+
+    // Usage keeps 5m and 1h cache writes separate and uncached input as the remainder.
+    let u = turn.usage.expect("usage present");
+    assert_eq!(
+        u,
+        Usage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 1000,
+            cache_write_tokens: 200,
+            cache_write_1h_tokens: 300,
+            reasoning_tokens: 0,
+        }
+    );
+
+    // Pricing bills 5m writes at 1.25× and 1h writes at 2.0× input ($5/M on Opus 4.8).
+    let expected_cost =
+        (100.0 * 5.0 + 50.0 * 25.0 + 1000.0 * 0.5 + 200.0 * 6.25 + 300.0 * 10.0) / 1_000_000.0;
+    let actual_cost = crate::metrics::pricing::cost("anthropic/claude-opus-4-8", &u).unwrap();
+    assert!(
+        (actual_cost - expected_cost).abs() < 1e-12,
+        "expected {expected_cost}, got {actual_cost}"
+    );
 }

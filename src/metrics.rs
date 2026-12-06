@@ -45,6 +45,8 @@ pub struct CallRecord {
     pub cache_read_tokens: u32,
     #[serde(default)]
     pub cache_write_tokens: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_write_1h_tokens: u32,
     #[serde(default)]
     pub reasoning_tokens: u32,
     /// Time to first streamed event, in ms — `None` for non-streaming (episode) calls.
@@ -64,6 +66,10 @@ pub struct CallRecord {
     pub cost_usd: Option<f64>,
     /// The pricing table version the cost was computed against.
     pub pricing_version: String,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Split a model id into `(provider, model)` on the first `/`. `anthropic/claude-opus-4-8` →
@@ -114,6 +120,7 @@ impl CallRecord {
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
+            cache_write_1h_tokens: usage.cache_write_1h_tokens,
             reasoning_tokens: usage.reasoning_tokens,
             ttft_ms,
             latency_ms,
@@ -132,6 +139,7 @@ impl CallRecord {
             output_tokens: self.output_tokens,
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
+            cache_write_1h_tokens: self.cache_write_1h_tokens,
             reasoning_tokens: self.reasoning_tokens,
         }
     }
@@ -257,6 +265,7 @@ mod tests {
             cache_read_tokens: 4000,
             cache_write_tokens: 200,
             reasoning_tokens: 100,
+            cache_write_1h_tokens: 0,
         }
     }
 

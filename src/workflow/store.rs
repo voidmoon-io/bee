@@ -1,0 +1,190 @@
+//! Durable JSON checkpoint store for multi-stage workflows (MOON-351).
+//!
+//! Writes an atomic checkpoint after every completed stage (and after completed `foreach` items)
+//! so multi-hour workflows resume cleanly at the exact next stage across crashes or restarts.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use bee_core::workflow::{StageKind, StageStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use time::OffsetDateTime;
+
+use crate::session::history::validate_session_id;
+
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum CheckpointError {
+    #[error("invalid workflow run id '{0}': {1}")]
+    InvalidRunId(String, String),
+    #[error("workflow checkpoint '{0}' not found")]
+    NotFound(String),
+    #[error("checkpoint I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("checkpoint JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Overall workflow run status persisted in the checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowRunStatus {
+    Running,
+    Completed,
+    Blocked,
+    Failed,
+}
+
+/// Persisted execution record for one completed stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageRecord {
+    pub stage_id: String,
+    pub kind: StageKind,
+    pub status: StageStatus,
+    pub output: Value,
+    pub next_target: String,
+    pub llm_calls: u32,
+    pub tool_calls: u32,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Persisted checkpoint for a single workflow run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowCheckpoint {
+    pub version: u32,
+    pub run_id: String,
+    pub workflow_name: String,
+    pub status: WorkflowRunStatus,
+    /// Next stage to execute on resume (or `None` once terminal).
+    pub next_stage: Option<String>,
+    /// Stage outputs keyed by stage ID (ordered, deterministic).
+    pub outputs: BTreeMap<String, Value>,
+    /// Ordered history of completed stage executions.
+    pub stages: Vec<StageRecord>,
+    /// Partial `foreach` item outputs keyed by `stage_id -> item_index -> Value`, allowing crash
+    /// recovery mid-fan-out without re-running completed items.
+    #[serde(default)]
+    pub foreach_partial: BTreeMap<String, BTreeMap<usize, Value>>,
+    pub total_llm_calls: u32,
+    pub total_tool_calls: u32,
+    pub updated_at: String,
+}
+
+impl WorkflowCheckpoint {
+    pub fn new(run_id: String, workflow_name: String, entry: String) -> Self {
+        Self {
+            version: CHECKPOINT_VERSION,
+            run_id,
+            workflow_name,
+            status: WorkflowRunStatus::Running,
+            next_stage: Some(entry),
+            outputs: BTreeMap::new(),
+            stages: Vec::new(),
+            foreach_partial: BTreeMap::new(),
+            total_llm_calls: 0,
+            total_tool_calls: 0,
+            updated_at: rfc3339_now(),
+        }
+    }
+
+    pub fn record_stage(&mut self, record: StageRecord, next_stage: Option<String>) {
+        self.total_llm_calls = self.total_llm_calls.saturating_add(record.llm_calls);
+        self.total_tool_calls = self.total_tool_calls.saturating_add(record.tool_calls);
+        self.outputs
+            .insert(record.stage_id.clone(), record.output.clone());
+        self.foreach_partial.remove(&record.stage_id);
+        self.stages.push(record);
+        self.next_stage = next_stage;
+        self.updated_at = rfc3339_now();
+    }
+
+    pub fn record_foreach_item(&mut self, stage_id: &str, index: usize, value: Value) {
+        self.foreach_partial
+            .entry(stage_id.to_string())
+            .or_default()
+            .insert(index, value);
+        self.updated_at = rfc3339_now();
+    }
+}
+
+/// Filesystem-backed atomic checkpoint store (`<root>/<run_id>.json`).
+#[derive(Debug, Clone)]
+pub struct WorkflowStore {
+    root: PathBuf,
+}
+
+impl WorkflowStore {
+    pub fn open(root: PathBuf) -> Result<Self, CheckpointError> {
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    /// Default checkpoint directory: `$XDG_STATE_HOME/bee/workflows` or
+    /// `$HOME/.local/state/bee/workflows`.
+    pub fn default_dir() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("bee").join("workflows"));
+        }
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("bee")
+                .join("workflows"),
+        )
+    }
+
+    pub fn path_for(&self, run_id: &str) -> Result<PathBuf, CheckpointError> {
+        validate_session_id(run_id)
+            .map_err(|e| CheckpointError::InvalidRunId(run_id.to_string(), e.to_string()))?;
+        Ok(self.root.join(format!("{run_id}.json")))
+    }
+
+    pub fn load(&self, run_id: &str) -> Result<WorkflowCheckpoint, CheckpointError> {
+        let path = self.path_for(run_id)?;
+        if !path.exists() {
+            return Err(CheckpointError::NotFound(run_id.to_string()));
+        }
+        let bytes = fs::read(&path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn save(&self, checkpoint: &WorkflowCheckpoint) -> Result<(), CheckpointError> {
+        let path = self.path_for(&checkpoint.run_id)?;
+        let bytes = serde_json::to_vec_pretty(checkpoint)?;
+        atomic_write(&path, &bytes)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "checkpoint".to_string());
+    let tmp = parent.join(format!(".{stem}.tmp-{}", std::process::id()));
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn rfc3339_now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}

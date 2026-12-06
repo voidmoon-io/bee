@@ -104,6 +104,7 @@ pub mod tools;
 pub mod transcript;
 // Deterministic cron & event workflows: zero-LLM Monty probes waking agents only on trigger (MOON-344).
 pub mod trigger;
+pub mod workflow;
 // The top of a model turn: lease expiry, release, MCP refresh (024 FR-028–FR-030).
 pub mod turn;
 // Full-screen TUI front-end (008-grid-tui, M3–M4). Only compiled with `--features tui`.

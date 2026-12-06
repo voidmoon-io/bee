@@ -161,21 +161,92 @@ impl ContextManager {
         (self.cfg.result_cap_bytes as usize).min(share as usize)
     }
 
-    /// `content` as the model should see it (FR-020, FR-021). A result within the cap is returned
-    /// unchanged; a longer one is cut on a char boundary and marked with its original size —
-    /// `original_len` when the tool had already cut it. The record keeps the tool's result (FR-022).
+    /// `content` as the model should see it (FR-020, FR-021, MOON-346). A result within the cap is
+    /// returned unchanged; a longer one keeps a UTF-8- and line-boundary-safe **head + tail**
+    /// preview (split by `result_head_share`, default 35% head / 65% tail) with an omission marker
+    /// stating omitted bytes/lines, shown vs original size, and (when active) the `receipt_id` to
+    /// slice via `receipt_get`. The record keeps the tool's full result (FR-022).
     pub fn cap(&self, content: &str, original_len: Option<usize>) -> String {
+        self.cap_with_receipt(content, original_len, None)
+    }
+
+    /// [`cap`](Self::cap), optionally naming the harness-issued `receipt_id` in the omission
+    /// marker so the model can inspect omitted bytes via `receipt_get` without re-running the tool.
+    pub fn cap_with_receipt(
+        &self,
+        content: &str,
+        original_len: Option<usize>,
+        receipt_id: Option<&str>,
+    ) -> String {
         let cap = self.result_cap();
         if content.len() <= cap {
             return content.to_string();
         }
-        let end = crate::transcript::char_floor(content, cap);
         let original = original_len.unwrap_or(content.len()).max(content.len());
-        format!(
-            "{}\n[bee: showing {end} of {original} bytes — request a narrower range (line offset, \
-             filter, smaller search) to see more]",
-            &content[..end]
-        )
+        let head_budget = ((cap as f64) * f64::from(self.cfg.result_head_share))
+            .round()
+            .clamp(0.0, cap as f64) as usize;
+        let tail_budget = cap.saturating_sub(head_budget);
+
+        let mut head_end = crate::transcript::char_floor(content, head_budget);
+        let mut tail_start =
+            crate::transcript::char_ceil(content, content.len().saturating_sub(tail_budget));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+
+        // Snap to clean line boundaries when newlines exist nearby (losing at most 20% of each
+        // half's budget) so multi-line logs and stack traces are never chopped mid-line.
+        if head_end > 0 {
+            let min_head = head_end.saturating_sub(head_budget / 5);
+            if let Some(nl) = content[..head_end].rfind('\n') {
+                if nl + 1 >= min_head {
+                    head_end = nl + 1;
+                }
+            }
+        }
+        if tail_start < content.len() {
+            let max_tail = (tail_start + tail_budget / 5).min(content.len());
+            if let Some(rel) = content[tail_start..max_tail].find('\n') {
+                let snapped = tail_start + rel + 1;
+                if snapped < content.len() {
+                    tail_start = snapped;
+                }
+            }
+        }
+
+        let head = &content[..head_end];
+        let tail = &content[tail_start..];
+        let shown_bytes = head.len() + tail.len();
+        let omitted_bytes = original.saturating_sub(shown_bytes);
+        let total_lines = count_lines(content);
+        let omitted_lines = count_lines(&content[head_end..tail_start]);
+
+        let guidance = match receipt_id {
+            Some(id) => format!(
+                "inspect omitted output via receipt_get(id=\"{id}\", offset/limit or grep)"
+            ),
+            None => "request a narrower range (line offset, filter, smaller search) to see more"
+                .to_string(),
+        };
+        let marker = format!(
+            "[bee: omitted {omitted_bytes} bytes ({omitted_lines} lines) — showing {shown_bytes} \
+             of {original} bytes ({total_lines} lines); {guidance}]"
+        );
+
+        let mut out = String::with_capacity(shown_bytes + marker.len() + 4);
+        out.push_str(head);
+        if !head.is_empty() && !head.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&marker);
+        if !tail.is_empty() {
+            if !tail.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(tail);
+        }
+        out
     }
 
     /// Record what `call_id`'s stub would say, when its result is pushed (R5).
@@ -432,6 +503,19 @@ impl ContextManager {
         self.turns_gone = 0;
         self.removed = 0;
         self.events.clear();
+    }
+}
+
+/// Count logical lines in `s` (`0` for empty, otherwise newline count plus trailing partial line).
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let newlines = s.bytes().filter(|&b| b == b'\n').count();
+    if s.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
     }
 }
 

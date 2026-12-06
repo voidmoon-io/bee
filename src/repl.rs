@@ -1369,7 +1369,11 @@ pub async fn run_exchange_with_attachments(
                             &tc.id,
                             crate::context::compact::CallNote::from_outcome(tc, &outcome),
                         );
-                        ctx.cap(&result.content, result.original_len)
+                        ctx.cap_with_receipt(
+                            &result.content,
+                            result.original_len,
+                            result.receipt_id.as_deref(),
+                        )
                     }
                     None => result.content.clone(),
                 };

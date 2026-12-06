@@ -186,18 +186,27 @@ fn cap_marker_states_original_size() {
         .unwrap()
         .0;
     let out = m.cap(&"y".repeat(30_000), None);
-    assert!(out.starts_with(&"y".repeat(24_000)));
+    // 35% head / 65% tail of 24,000 bytes = 8,400 head + marker + 15,600 tail.
+    assert!(out.starts_with(&"y".repeat(8_400)));
+    assert!(out.ends_with(&"y".repeat(15_600)));
     assert!(
-        out.ends_with(
-            "[bee: showing 24000 of 30000 bytes — request a narrower range (line offset, filter, \
-             smaller search) to see more]"
-        ),
+        out.contains("showing 24000 of 30000 bytes"),
         "{}",
-        &out[24_000..]
+        &out[8_400..8_700.min(out.len())]
     );
     // A result the tool already cut reports the tool's original size.
     let out = m.cap(&"y".repeat(30_000), Some(250_000));
     assert!(out.contains("showing 24000 of 250000 bytes"));
+
+    // Multi-line output keeps both head and tail lines intact and cites receipt_id when present.
+    let lines: String = (1..=1_000)
+        .map(|i| format!("line-{i:04}: payload payload payload payload payload\n"))
+        .collect();
+    let capped = m.cap_with_receipt(&lines, None, Some("sha256:deadbeef"));
+    assert!(capped.starts_with("line-0001:"));
+    assert!(capped.contains("line-1000:"), "tail must be preserved");
+    assert!(capped.contains("receipt_get(id=\"sha256:deadbeef\""));
+    assert!(capped.contains("1000 lines"));
 }
 
 #[tokio::test]
@@ -225,8 +234,8 @@ async fn record_keeps_uncapped_result() {
     let sent = seen.lock().unwrap();
     assert_eq!(sent.len(), 1, "the model saw the result once");
     assert!(
-        sent[0] > 24_000 && sent[0] < 24_200,
-        "the model saw 24,000 bytes plus the marker: {}",
+        sent[0] > 24_000 && sent[0] < 24_350,
+        "the model saw 24,000 bytes plus the head+tail omission marker: {}",
         sent[0]
     );
 }

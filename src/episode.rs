@@ -749,8 +749,12 @@ pub async fn run_loop(
                 convo.push(Message::ToolResult {
                     call_id: tc.id.clone(),
                     name: tc.name.clone(),
-                    // The model sees the capped result; the record keeps the tool's own (025 FR-022).
-                    content: ctx.cap(&result.content, result.original_len),
+                    // The model sees the capped head+tail preview; the record keeps the tool's own (025 FR-022, MOON-346).
+                    content: ctx.cap_with_receipt(
+                        &result.content,
+                        result.original_len,
+                        result.receipt_id.as_deref(),
+                    ),
                     is_error: result.is_error,
                     provenance: result.provenance.clone(),
                     attachments: result.attachments.clone(),

@@ -36,7 +36,8 @@ impl Status {
             | EpisodeStatus::Finished { .. }
             | EpisodeStatus::EndedWithoutFinish
             | EpisodeStatus::BudgetExhausted
-            | EpisodeStatus::SpendCapReached { .. } => Status::Fail,
+            | EpisodeStatus::SpendCapReached { .. }
+            | EpisodeStatus::Parked { .. } => Status::Fail,
         }
     }
 }

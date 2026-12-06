@@ -16,7 +16,7 @@ mod wake;
 pub use budget::{Budget, Charge, Reservation};
 pub use presentation::{exchange, run_episode, RunBinding};
 pub use retention::Retention;
-pub use types::{Limits, Report};
+pub use types::{Limits, ParkedState, Report};
 
 /// Optional diagnostics/fault-injection observer. Called on the storage owner thread;
 /// implementations must not wait on session APIs or acknowledge external work.
@@ -76,6 +76,17 @@ pub enum DriverError {
     /// active: nothing about the request is wrong, and it resumes once bee is restarted.
     #[error(transparent)]
     BinaryReplaced(#[from] crate::binary::Replaced),
+    /// Provider returned a long `429 Retry-After` window and the session parked durably in SQLite
+    /// (MOON-348). Like `BinaryReplaced`, this leaves the submission active so `--resume` resumes
+    /// from the uncommitted model turn once `now >= resume_after_ms`.
+    #[error(
+        "provider {provider} rate-limited; session parked until {resume_after_ms}ms ({reason})"
+    )]
+    Parked {
+        resume_after_ms: u64,
+        provider: String,
+        reason: String,
+    },
 }
 
 pub fn now_ms() -> u64 {
@@ -227,6 +238,8 @@ impl Session {
             clock_epoch_ms,
             clock_start: std::time::Instant::now(),
             retention: Retention::default(),
+            quota_park: crate::config::QuotaParkConfig::default(),
+            wait_on_park: false,
         };
         driver.apply(Event::Activate { now_ms: now_ms() }).await?;
         Ok(Arc::new(Self {
@@ -247,6 +260,22 @@ impl Session {
         }
         self.driver.lock().await.retention = retention;
         Ok(())
+    }
+    /// Configure durable quota-parking thresholds and whether the driver sleeps in-process
+    /// (`wait_on_park = true`) or returns [`DriverError::Parked`] immediately (`false`, default).
+    pub async fn set_quota_park(&self, config: crate::config::QuotaParkConfig, wait_on_park: bool) {
+        let mut driver = self.driver.lock().await;
+        driver.quota_park = config;
+        driver.wait_on_park = wait_on_park;
+    }
+    /// Read the active submission's persisted quota-park state, if any.
+    pub async fn parked_state(&self) -> Result<Option<ParkedState>, DriverError> {
+        let driver = self.driver.lock().await;
+        let Some(value) = driver.state.committed().driver() else {
+            return Ok(None);
+        };
+        let journal: Journal = serde_json::from_value(value.clone())?;
+        Ok(journal.active.and_then(|a| a.parked))
     }
     pub fn resume_request(&self) -> Option<&str> {
         self.resume.as_deref()
@@ -391,6 +420,7 @@ impl Session {
             && !matches!(
                 result,
                 Err(DriverError::Store(core::store::StoreError::Retired))
+                    | Err(DriverError::Parked { .. })
             );
         *self.current.lock().expect("current submission") = None;
         while driver.controls.try_recv().is_ok() {
@@ -455,6 +485,8 @@ struct Driver {
     clock_epoch_ms: u64,
     clock_start: std::time::Instant,
     retention: Retention,
+    quota_park: crate::config::QuotaParkConfig,
+    wait_on_park: bool,
 }
 impl Driver {
     fn journal(&self) -> &Journal {
@@ -684,6 +716,7 @@ impl Driver {
                 wake: None,
                 scripts: vec![],
                 batch_executors: Default::default(),
+                parked: None,
             });
             self.save().await?;
         }
@@ -715,6 +748,7 @@ impl Driver {
         self.active_mut().cancelling = true;
         self.active_mut().budget.interrupt();
         self.active_mut().wake = None;
+        self.active_mut().parked = None;
         self.save().await?;
         self.cancel_script().await?;
         if let Some(id) = self.active().step.operation() {

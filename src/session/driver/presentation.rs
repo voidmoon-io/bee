@@ -124,6 +124,15 @@ pub struct RunBinding {
 
 fn episode_error_status(error: &DriverError) -> EpisodeStatus {
     match error {
+        DriverError::Parked {
+            resume_after_ms,
+            provider,
+            reason,
+        } => EpisodeStatus::Parked {
+            resume_after_ms: *resume_after_ms,
+            provider: provider.clone(),
+            reason: reason.clone(),
+        },
         DriverError::Provider(crate::provider::ModelError::ContextOverflow(_)) => {
             EpisodeStatus::ContextExhausted {
                 detail: error.to_string(),
@@ -145,6 +154,7 @@ fn episode_error_status(error: &DriverError) -> EpisodeStatus {
 
 fn exchange_error_outcome(error: &DriverError) -> ExchangeOutcome {
     match error {
+        DriverError::Parked { .. } => ExchangeOutcome::ApiError(error.to_string()),
         DriverError::Provider(crate::provider::ModelError::ContextOverflow(_)) => {
             ExchangeOutcome::ContextExhausted(error.to_string())
         }

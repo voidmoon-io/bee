@@ -34,6 +34,9 @@ pub struct Session {
     /// Carried separately because stripping it from tool children is a security property, not a
     /// detail of the model.
     pub key_env: Option<String>,
+    /// Secondary `[providers.<alias>]` key variables (including failover routes) that tool
+    /// children must never inherit.
+    pub extra_key_envs: Vec<String>,
 }
 
 /// Why a session could not be built. Each is a refusal before the provider is contacted.
@@ -83,14 +86,53 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
         None => String::new(),
     };
 
-    let model = model_from_config(&cfg.provider, &api_key)
+    let primary_model = model_from_config(&cfg.provider, &api_key)
         .map_err(|e| SessionError::new(format!("model error: {e}"), EX_SOFTWARE))?;
     let models = secondary_models(cfg)?;
+    let extra_key_envs: Vec<String> = cfg
+        .providers
+        .values()
+        .filter(|p| !p.api_key_env.is_empty())
+        .map(|p| p.api_key_env.clone())
+        .collect();
+
+    let model: Box<dyn Model> = if cfg.failover.aliases.is_empty() {
+        primary_model
+    } else {
+        let primary_route = bee::provider::failover::FailoverRoute::new(
+            "primary",
+            std::sync::Arc::from(primary_model),
+        )
+        .with_window(cfg.provider.context_window, cfg.provider.max_tokens);
+        let mut fallback_routes = Vec::with_capacity(cfg.failover.aliases.len());
+        for alias in &cfg.failover.aliases {
+            let fallback_model = models.profiles.get(alias).ok_or_else(|| {
+                SessionError::new(
+                    format!("[provider.failover] unknown alias '{alias}'"),
+                    EX_SOFTWARE,
+                )
+            })?;
+            let fallback_cfg = cfg.providers.get(alias);
+            fallback_routes.push(
+                bee::provider::failover::FailoverRoute::new(alias.clone(), fallback_model.clone())
+                    .with_window(
+                        fallback_cfg.and_then(|c| c.context_window),
+                        fallback_cfg.and_then(|c| c.max_tokens),
+                    ),
+            );
+        }
+        Box::new(bee::provider::failover::FailoverModel::new(
+            primary_route,
+            fallback_routes,
+            cfg.failover.clone(),
+        ))
+    };
 
     Ok(Session {
         model,
         models,
         key_env,
+        extra_key_envs,
     })
 }
 

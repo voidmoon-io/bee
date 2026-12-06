@@ -89,6 +89,10 @@ pub struct EffectiveConfig {
     pub provider_path: PathBuf,
     /// Named secondary provider profiles from operator configuration (`[providers.<alias>]`).
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
+    /// Operator-only `[provider.failover]` chain and retry bounds (MOON-348).
+    pub failover: bee::config::FailoverConfig,
+    /// Operator-only `[provider.quota_park]` durable parking thresholds (MOON-348).
+    pub quota_park: bee::config::QuotaParkConfig,
     /// `[ask_model] models`: aliases of `providers` that `ask_model` may ask. Every one is checked
     /// to name a configured profile.
     pub ask_models: Vec<String>,
@@ -167,6 +171,7 @@ pub enum ResolveError {
     Hooks(String),
     Sandbox(String),
     AskModel(String),
+    Failover(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -196,6 +201,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Hooks(detail) => write!(f, "invalid [hooks]: {detail}"),
             ResolveError::Sandbox(detail) => write!(f, "invalid [sandbox]: {detail}"),
             ResolveError::AskModel(detail) => write!(f, "invalid [ask_model]: {detail}"),
+            ResolveError::Failover(detail) => write!(f, "invalid [provider.failover]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -223,6 +229,8 @@ type Sourced = (PathBuf, Origin);
 struct Merged {
     provider: Option<Sourced>,
     providers: std::collections::BTreeMap<String, Sourced>,
+    failover: Option<bee::config::FailoverConfig>,
+    quota_park: Option<bee::config::QuotaParkConfig>,
     ask_models: Option<Vec<String>>,
     policy: Option<Sourced>,
     ceiling: Option<Sourced>,
@@ -256,7 +264,15 @@ impl Merged {
         for layer in layers {
             let c = &layer.config;
             if let Some(p) = &c.provider {
-                m.provider = Some((layer.resolve_path(&p.path), layer.origin));
+                if let Some(path) = &p.path {
+                    m.provider = Some((layer.resolve_path(path), layer.origin));
+                }
+                if let Some(failover) = &p.failover {
+                    m.failover = Some(failover.clone());
+                }
+                if let Some(quota_park) = p.quota_park {
+                    m.quota_park = Some(quota_park);
+                }
             }
             if let Some(ps) = &c.providers {
                 for (alias, sec) in ps {
@@ -568,6 +584,21 @@ pub fn resolve_from_layers(
             )));
         }
     }
+    let failover = m.failover.clone().unwrap_or_default();
+    let mut seen_failover = std::collections::BTreeSet::new();
+    for alias in &failover.aliases {
+        if !providers.contains_key(alias) {
+            return Err(ResolveError::Failover(format!(
+                "'{alias}' is not a configured [providers.{alias}] profile"
+            )));
+        }
+        if !seen_failover.insert(alias) {
+            return Err(ResolveError::Failover(format!(
+                "duplicate fallback alias '{alias}'"
+            )));
+        }
+    }
+    let quota_park = m.quota_park.unwrap_or_default();
 
     // f016: an untrusted project configuration (.bee/config.toml) must never become execution
     // authority without a trusted operator ceiling. Refuse before reading the project's policy.
@@ -614,6 +645,8 @@ pub fn resolve_from_layers(
         provider,
         provider_path,
         providers,
+        failover,
+        quota_park,
         ask_models,
         policy,
         policy_path: m.policy.map(|(p, _)| p),

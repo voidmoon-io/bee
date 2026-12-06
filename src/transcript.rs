@@ -91,6 +91,13 @@ pub enum EpisodeStatus {
     BudgetExhausted,
     /// A delegation's spend cap was reached (impact-pivot 07): no further model call started.
     SpendCapReached { detail: String },
+    /// A durable run parked cleanly after a long `429` `Retry-After` quota reset (MOON-348).
+    /// Resume via `--resume` once `now >= resume_after_ms`.
+    Parked {
+        resume_after_ms: u64,
+        provider: String,
+        reason: String,
+    },
 }
 
 /// One recorded tool call within a turn: the request, the result, and the audit events the kernel

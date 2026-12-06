@@ -1567,6 +1567,7 @@ mod mcp_codemode_registry_tests {
                     id: "c1".into(),
                     name: "mcp_list_tools".into(),
                     arguments: serde_json::json!({"server": "linear"}),
+                    signature: None,
                 },
                 &sb,
             )
@@ -1584,6 +1585,7 @@ mod mcp_codemode_registry_tests {
                     id: "c2".into(),
                     name: "mcp_describe_tool".into(),
                     arguments: serde_json::json!({"name": "mcp__linear__list_issues"}),
+                    signature: None,
                 },
                 &sb,
             )

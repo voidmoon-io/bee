@@ -149,6 +149,11 @@ pub fn status_label(s: &EpisodeStatus) -> String {
         EpisodeStatus::EndedWithoutFinish => "ended without finish".into(),
         EpisodeStatus::BudgetExhausted => "shared turn budget exhausted".into(),
         EpisodeStatus::SpendCapReached { detail } => format!("spend cap reached ({detail})"),
+        EpisodeStatus::Parked {
+            resume_after_ms,
+            provider,
+            reason,
+        } => format!("parked ({provider}, resume after {resume_after_ms}ms: {reason})"),
     }
 }
 
@@ -173,7 +178,8 @@ pub fn exit_code(status: &EpisodeStatus, finish_offered: bool) -> u8 {
         | EpisodeStatus::Stuck { .. }
         | EpisodeStatus::EndedWithoutFinish
         | EpisodeStatus::BudgetExhausted
-        | EpisodeStatus::SpendCapReached { .. } => EXIT_INCOMPLETE,
+        | EpisodeStatus::SpendCapReached { .. }
+        | EpisodeStatus::Parked { .. } => EXIT_INCOMPLETE,
         EpisodeStatus::Finished { outcome, .. } => match outcome {
             FinishOutcome::Completed => 0,
             FinishOutcome::Blocked | FinishOutcome::Abandoned => EXIT_INCOMPLETE,
@@ -1111,6 +1117,8 @@ pub struct EpisodeOptions {
     /// Optional shared model handle enabling background precomputed compaction when
     /// `[context] precompute = true` (MOON-347).
     pub precompute_model: Option<std::sync::Arc<dyn Model>>,
+    /// Additional provider/failover key environment variables to strip from tool children.
+    pub extra_strip_env: Vec<String>,
 }
 
 impl std::fmt::Debug for EpisodeOptions {
@@ -1126,6 +1134,7 @@ impl std::fmt::Debug for EpisodeOptions {
             .field("lessons", &self.lessons)
             .field("source_worker", &self.source_worker)
             .field("precompute_model", &self.precompute_model.is_some())
+            .field("extra_strip_env", &self.extra_strip_env)
             .finish()
     }
 }
@@ -1213,6 +1222,7 @@ async fn run_episode_inner(
     // Strip the provider key vars plus any configured MCP `token_env` names from every tool child
     // (FR-018/FR-041), so an MCP Bearer token never leaks into a sandboxed stdio server's env.
     let mut strip_env = sandbox::key_vars(provider_key_env);
+    strip_env.extend(eopts.extra_strip_env.iter().cloned());
     strip_env.extend(scenario.mcp.token_env_names());
     // One progress sink, shared by the loop and the operator, which reports each consent decision on
     // it (024 FR-004).

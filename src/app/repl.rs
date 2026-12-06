@@ -136,6 +136,7 @@ impl ReplArgs {
                 request_id: self.request_id.clone(),
                 resume,
                 tool_call_limit: self.tool_call_limit,
+                wait_on_park: false,
             })
         } else {
             Ok(super::durable::DurableArgs::default())

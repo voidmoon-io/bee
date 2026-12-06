@@ -841,7 +841,6 @@ pub async fn run_loop(
                     break 'outer;
                 }
 
-                breaker.observe_call(tc, &outcome);
                 match stuck.observe(tc, &outcome) {
                     crate::stuck::StuckSignal::None => {}
                     crate::stuck::StuckSignal::Remind(r) => pending.push(r.into_note()),
@@ -871,6 +870,12 @@ pub async fn run_loop(
                         });
                         break 'outer;
                     }
+                }
+                // Identical-call streaks are already owned by `StreakTracker`; the circuit breaker
+                // watches diverse trouble signals (different failing calls, oscillation, zero
+                // novelty, and the hard dollar backstop) without duplicating identical-call notes.
+                if stuck.streak_len() <= 1 {
+                    breaker.observe_call(tc, &outcome);
                 }
             }
 

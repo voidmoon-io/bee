@@ -360,7 +360,11 @@ pub async fn exchange(
                 (!user_message.is_empty()).then_some(user_message),
                 &config.system_prompt,
                 Limits {
-                    turns: config.agent_turn_budget,
+                    turns: if config.agent_turn_budget == 0 {
+                        config.durable_tool_call_limit.max(1024)
+                    } else {
+                        config.agent_turn_budget
+                    },
                     tool_calls: config.durable_tool_call_limit,
                     timeout_ms: config.durable_timeout_secs.saturating_mul(1000),
                     tool_timeout_ms: config.tool_timeout_secs.saturating_mul(1000),

@@ -87,6 +87,9 @@ impl ReplOutput for SessionSink {
     fn set_verbosity(&self, level: crate::repl::presentation::Verbosity) {
         self.emit(SessionEvent::Verbosity(level));
     }
+    fn status_update(&self, update: &crate::status::StatusUpdate) {
+        self.emit(SessionEvent::Status(update.clone()));
+    }
     fn busy_start(&self) {
         self.emit(SessionEvent::TurnStarted);
     }

@@ -163,6 +163,10 @@ pub struct App {
     /// A durable session's conversation size and the limit at which it stops taking submissions,
     /// as `(bytes, limit)`. `None` outside a durable session, where nothing is shown.
     pub durable_size: Option<(u64, u64)>,
+    /// Persistent semantic status badge shown in the footer (MOON-331).
+    pub status_indicator: Option<crate::status::StatusUpdate>,
+    /// Last timestamp an agent-reported `milestone` triggered a mascot celebration (10s cooldown).
+    last_milestone_at: Option<Instant>,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -221,6 +225,8 @@ impl App {
             question: None,
             question_answer: None,
             durable_size: None,
+            status_indicator: None,
+            last_milestone_at: None,
         }
     }
 
@@ -254,7 +260,72 @@ impl App {
         self.turn = TurnState::Streaming;
         self.exchange_running = true;
         self.cancel_requested = false;
+        // Clear any prior exchange's bee-raised error so a fresh exchange starts clean.
+        if self.status_indicator.as_ref().is_some_and(|s| {
+            s.source == crate::status::StatusSource::Bee
+                && s.state == crate::status::StatusState::Error
+        }) {
+            self.status_indicator = None;
+        }
         self.set_mascot_mood(Mood::Thinking);
+    }
+
+    /// Apply a semantic status update at timestamp `now` (MOON-331).
+    ///
+    /// - Bee-derived errors win over subsequent agent claims in the same exchange.
+    /// - Agent-reported milestones are rate-limited to one mascot celebration per
+    ///   [`crate::status::MILESTONE_COOLDOWN`] (10 s); extras still update the static badge.
+    /// - No status flashes the whole chat pane: cues target the footer / mascot only.
+    pub fn apply_status_at(&mut self, update: crate::status::StatusUpdate, now: Instant) -> bool {
+        use crate::status::{StatusSource, StatusState, MILESTONE_COOLDOWN};
+        if let Some(current) = &self.status_indicator {
+            if !update.overrides(current) {
+                return false;
+            }
+        }
+        let state = update.state;
+        let source = update.source;
+        self.status_indicator = Some(update);
+
+        match state {
+            StatusState::Milestone => {
+                let within_cooldown = source == StatusSource::Agent
+                    && self.last_milestone_at.is_some_and(|prev| {
+                        now.saturating_duration_since(prev) < MILESTONE_COOLDOWN
+                    });
+                if !within_cooldown {
+                    if source == StatusSource::Agent {
+                        self.last_milestone_at = Some(now);
+                    }
+                    self.set_mascot_mood(Mood::Finished);
+                    if self.visual.animations {
+                        self.chrome_cues.push(Chrome::MilestoneCelebrate);
+                    }
+                }
+            }
+            StatusState::Success => {
+                if self.visual.animations {
+                    self.chrome_cues.push(Chrome::StatusSuccess);
+                }
+            }
+            StatusState::Warning => {
+                self.set_mascot_mood(Mood::Concerned);
+                if self.visual.animations {
+                    self.chrome_cues.push(Chrome::StatusWarning);
+                }
+            }
+            StatusState::Error => {
+                self.set_mascot_mood(Mood::Concerned);
+                if self.visual.animations {
+                    self.chrome_cues.push(Chrome::StatusError);
+                }
+            }
+            StatusState::Working => {
+                self.set_mascot_mood(Mood::Working);
+            }
+            StatusState::Info => {}
+        }
+        true
     }
 
     fn finish_exchange(&mut self, outcome: crate::repl::ExchangeOutcome) {
@@ -932,7 +1003,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         }
         SessionEvent::ToolResult { result, audit } => {
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
-            let failed = result.is_error || audit.iter().any(|event| event.decision == "denied");
+            let denied = audit.iter().any(|event| event.decision == "denied");
+            let failed = result.is_error || denied;
             app.mascot_had_error |= failed;
             app.set_mascot_mood(if failed {
                 Mood::Concerned
@@ -987,17 +1059,51 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 app.chat.push(alert);
             }
             app.autoscroll();
-            // Flash the chat so the eye finds the result that belongs to the call above it — accent
-            // for the ordinary case, the verdict colors when a run actually ended (FR-026).
-            app.chrome_cues.push(if result.terminal {
+            // MOON-331: routine tool results do NOT flash the chat pane. Terminal episode outcomes
+            // keep their bee-derived pass/fail flash, and kernel denials/errors raise a bee-sourced
+            // status badge that overrides any agent claim.
+            if result.terminal {
                 if result.is_error {
-                    Chrome::EpisodeFail
+                    app.chrome_cues.push(Chrome::EpisodeFail);
+                    app.apply_status_at(
+                        crate::status::StatusUpdate::bee(
+                            crate::status::StatusState::Error,
+                            "episode failed",
+                        ),
+                        Instant::now(),
+                    );
                 } else {
-                    Chrome::EpisodePass
+                    app.chrome_cues.push(Chrome::EpisodePass);
+                    app.apply_status_at(
+                        crate::status::StatusUpdate::bee(
+                            crate::status::StatusState::Milestone,
+                            "episode completed",
+                        ),
+                        Instant::now(),
+                    );
                 }
-            } else {
-                Chrome::ToolResult
-            });
+            } else if denied {
+                app.apply_status_at(
+                    crate::status::StatusUpdate::bee(
+                        crate::status::StatusState::Error,
+                        "policy denied",
+                    ),
+                    Instant::now(),
+                );
+            } else if result.is_error {
+                app.apply_status_at(
+                    crate::status::StatusUpdate::bee(
+                        crate::status::StatusState::Error,
+                        if name.is_empty() {
+                            "tool error".to_string()
+                        } else {
+                            format!("{name} failed")
+                        }
+                        .as_str(),
+                    ),
+                    Instant::now(),
+                );
+            }
         }
         SessionEvent::RenderWidget { spec, effect } => {
             app.chat.push(ChatMessage::widget_with_effect(spec, effect));
@@ -1037,11 +1143,15 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::Cleared => {
             app.chat.clear();
             app.pending_tool_calls.clear();
+            app.status_indicator = None;
             app.set_mascot_mood(Mood::Idle);
             app.scroll_to_bottom();
         }
         SessionEvent::Verbosity(level) => {
             app.verbosity.store(level.to_u8(), Ordering::SeqCst);
+        }
+        SessionEvent::Status(update) => {
+            app.apply_status_at(update, Instant::now());
         }
         SessionEvent::TurnStarted => {
             app.turn = TurnState::Streaming;

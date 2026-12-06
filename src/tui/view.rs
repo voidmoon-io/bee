@@ -111,9 +111,14 @@ fn play_chrome(app: &mut App, header: Rect, chat: Rect, footer: Rect) {
     for cue in std::mem::take(&mut app.chrome_cues) {
         let area = match cue {
             Chrome::Header => header,
-            Chrome::Footer => footer,
-            // The verdict and the tool-result flash belong to the conversation, so they play over
-            // the chat area — which is where the line the operator is looking for just appeared.
+            // Status cues and milestone badges pulse ONLY the footer — never the whole chat pane
+            // (MOON-331).
+            Chrome::Footer
+            | Chrome::StatusSuccess
+            | Chrome::StatusWarning
+            | Chrome::StatusError
+            | Chrome::MilestoneCelebrate => footer,
+            // Bee-derived episode verdicts and the mascot entrance play over chat.
             Chrome::ToolResult | Chrome::EpisodePass | Chrome::EpisodeFail | Chrome::Mascot => chat,
         };
         effects::chrome(&mut app.effects, cue, area, visual);
@@ -331,6 +336,21 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
     }
     // Key in the accent, action dimmed: scannable as chords, quiet as a whole line.
     let mut spans = vec![Span::raw(" ")];
+    if let Some(status) = &app.status_indicator {
+        let role = match status.state {
+            crate::status::StatusState::Milestone | crate::status::StatusState::Success => {
+                ThemeRole::Success
+            }
+            crate::status::StatusState::Warning => ThemeRole::Info,
+            crate::status::StatusState::Error => ThemeRole::Error,
+            crate::status::StatusState::Working | crate::status::StatusState::Info => {
+                ThemeRole::Accent
+            }
+        };
+        let badge = format!("● {}", status.footer_text());
+        spans.push(Span::styled(badge, role_style(role)));
+        spans.push(Span::raw("   "));
+    }
     for (i, (key, label)) in parts.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("   "));

@@ -17,6 +17,9 @@ pub(super) fn tool(output: &dyn ReplOutput, result: &ToolResult, audit: &[bee_co
     for op in &result.panel_ops {
         output.panel_op(op);
     }
+    if let Some(status) = &result.status_update {
+        output.status_update(status);
+    }
 }
 /// A codemode script or one of its calls started (023). Grouped events carry a stable identity
 /// so front ends can place nested calls under their script and update rows in place.
@@ -68,6 +71,9 @@ pub(super) fn grouped(
     }
     for op in &result.panel_ops {
         output.panel_op(op);
+    }
+    if let Some(status) = &result.status_update {
+        output.status_update(status);
     }
 }
 

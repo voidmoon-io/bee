@@ -67,6 +67,8 @@ pub enum SessionEvent {
     Cleared,
     /// Presentation verbosity updated via `/verbose`.
     Verbosity(crate::repl::presentation::Verbosity),
+    /// Semantic status indicator update (agent claim or bee-derived verdict, MOON-331).
+    Status(crate::status::StatusUpdate),
     /// The "working" indicator began (`busy_start`) — the assistant turn is in flight.
     TurnStarted,
     /// The "working" indicator ended (`busy_stop`).

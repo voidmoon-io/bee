@@ -442,6 +442,9 @@ fn every_status() -> Vec<EpisodeStatus> {
             provider: "anthropic/claude-opus-4-6".into(),
             reason: "HTTP 429 Retry-After 120000ms".into(),
         },
+        EpisodeStatus::Paused {
+            reason: "4 failing tool calls in a row".into(),
+        },
     ];
     for s in &all {
         match s {
@@ -459,7 +462,8 @@ fn every_status() -> Vec<EpisodeStatus> {
             | EpisodeStatus::EndedWithoutFinish
             | EpisodeStatus::BudgetExhausted
             | EpisodeStatus::SpendCapReached { .. }
-            | EpisodeStatus::Parked { .. } => {}
+            | EpisodeStatus::Parked { .. }
+            | EpisodeStatus::Paused { .. } => {}
         }
     }
     all

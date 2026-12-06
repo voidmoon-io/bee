@@ -52,8 +52,10 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "status",
     "ask_user",
 ];
-/// Max model calls per user message — a safety cap against a runaway agent.
-pub const DEFAULT_BUDGET: u32 = 25;
+/// Default per-message call cap: `0` means no flat call-count limit (governed by `[breaker]`
+/// progress circuit breaker and dollar backstop, MOON-334). Passing `--budget N` or setting
+/// `[session] budget = N` with `N > 0` still enforces an explicit call cap.
+pub const DEFAULT_BUDGET: u32 = 0;
 /// Max tool-call rounds for a headless episode.
 pub const DEFAULT_TURN_LIMIT: u32 = 8;
 /// Wall-clock cap for a headless episode.
@@ -141,6 +143,8 @@ pub struct EffectiveConfig {
     pub sandbox: Option<bee_userspace::SandboxBackend>,
     /// Opt-in shadow workspace snapshots for `bee repl` (`[repl] snapshots`, default `false`).
     pub snapshots: bool,
+    /// Operator-only `[breaker]` progress circuit breaker and dollar backstop (MOON-334).
+    pub breaker: bee::breaker::BreakerConfig,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -175,6 +179,7 @@ pub enum ResolveError {
     Sandbox(String),
     AskModel(String),
     Failover(String),
+    Breaker(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -205,6 +210,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Sandbox(detail) => write!(f, "invalid [sandbox]: {detail}"),
             ResolveError::AskModel(detail) => write!(f, "invalid [ask_model]: {detail}"),
             ResolveError::Failover(detail) => write!(f, "invalid [provider.failover]: {detail}"),
+            ResolveError::Breaker(detail) => write!(f, "invalid [breaker]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -258,6 +264,7 @@ struct Merged {
     hooks: file::HooksSection,
     sandbox: Option<String>,
     snapshots: Option<bool>,
+    breaker: bee::breaker::BreakerConfig,
 }
 
 impl Merged {
@@ -397,6 +404,10 @@ impl Merged {
                     // An untrusted project layer may disable snapshots, never silently enable them.
                     m.snapshots = Some(s);
                 }
+            }
+            // Operator-only: a project layer carrying `[breaker]` was refused before this point.
+            if let Some(b) = &c.breaker {
+                m.breaker = std::mem::take(&mut m.breaker).merge(b.clone());
             }
         }
 
@@ -643,6 +654,14 @@ pub fn resolve_from_layers(
     let visual = resolve_visual(flags, &m)?;
     m.credits.validate().map_err(ResolveError::Credits)?;
     m.hooks.validate().map_err(ResolveError::Hooks)?;
+    let resolved_breaker = m.breaker.resolve().map_err(ResolveError::Breaker)?;
+    if let Some(alias) = &resolved_breaker.judge_provider {
+        if !providers.contains_key(alias) {
+            return Err(ResolveError::Breaker(format!(
+                "judge_provider '{alias}' is not a configured [providers.{alias}] profile"
+            )));
+        }
+    }
     let sandbox = match &m.sandbox {
         Some(raw) => Some(
             raw.parse::<bee_userspace::SandboxBackend>()
@@ -668,7 +687,7 @@ pub fn resolve_from_layers(
             .unwrap_or_else(|| DEFAULT_TOOLS.iter().map(|s| s.to_string()).collect()),
         system: m.system,
         project_guidance: m.project_guidance,
-        budget: m.budget.unwrap_or(DEFAULT_BUDGET).max(1),
+        budget: m.budget.unwrap_or(DEFAULT_BUDGET),
         turn_limit: m.turn_limit.unwrap_or(DEFAULT_TURN_LIMIT).max(1),
         timeout_secs: m.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
         theme,
@@ -685,6 +704,7 @@ pub fn resolve_from_layers(
         hooks: m.hooks,
         sandbox,
         snapshots: m.snapshots.unwrap_or(false),
+        breaker: m.breaker,
     })
 }
 

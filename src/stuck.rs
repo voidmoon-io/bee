@@ -197,6 +197,11 @@ impl StreakTracker {
         }
     }
 
+    /// Number of consecutive identical calls currently in the active streak.
+    pub fn streak_len(&self) -> u32 {
+        self.count
+    }
+
     /// The same tracker, whose policy reminder tells the model to call `finish` (025 US3).
     pub fn with_finish_offered(mut self, offered: bool) -> StreakTracker {
         self.finish_offered = offered;

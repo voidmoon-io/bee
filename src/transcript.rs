@@ -98,6 +98,8 @@ pub enum EpisodeStatus {
         provider: String,
         reason: String,
     },
+    /// Progress circuit breaker or dollar backstop paused the run cleanly (MOON-334).
+    Paused { reason: String },
 }
 
 /// One recorded tool call within a turn: the request, the result, and the audit events the kernel

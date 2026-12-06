@@ -1,0 +1,731 @@
+//! Progress-based circuit breaker and dollar backstop integration tests (MOON-334).
+//!
+//! Covers every acceptance criterion in MOON-334:
+//! - Each trouble signal (failing streak across distinct calls, repeated policy denials, A/B/A/B
+//!   oscillation, zero-novelty turns) trips Warning, and real progress resets counters.
+//! - The Check step against a mocked rig-backed Judge (`ModelJudge` wrapping `MockModel`) exercises
+//!   `continue`, `redirect` (injecting the advisory hint), `stop` (pausing cleanly), unreachable
+//!   judge failing toward the user (`Paused`), and records judge spend into both the dollar
+//!   backstop and `metrics::Recorder`.
+//! - The dollar backstop pauses immediately when spend reaches `max_spend_usd` in both `repl`
+//!   (`ExchangeOutcome::Paused`) and `episode` (`EpisodeStatus::Paused`, `EXIT_INCOMPLETE`).
+//! - A long scripted task with steady progress (32 tool-calling turns) runs well past the old
+//!   25-call cap without pausing under `ReplConfig::default()`.
+
+#[path = "support/fixtures.rs"]
+mod fixtures;
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bee::breaker::{
+    BreakerAction, BreakerConfig, BreakerState, CircuitBreaker, Judge, JudgeRequest, JudgeResponse,
+    ModelJudge,
+};
+use bee::call::CallOutcome;
+use bee::episode::{exit_code, run_loop, LoopOptions, EXIT_INCOMPLETE};
+use bee::metrics::Recorder;
+use bee::provider::mock_model::MockModel;
+use bee::provider::{Conversation, StopReason, ToolCall, ToolSchema, Turn, Usage};
+use bee::repl::{run_exchange, ExchangeOutcome, ReplConfig, ReplOutput, SteeringQueue};
+use bee::sandbox::Sandbox;
+use bee::tools::{Tool, ToolRegistry, ToolResult};
+use bee::transcript::EpisodeStatus;
+use bee_core::AuditEvent;
+use fixtures::*;
+use serde_json::{json, Value};
+
+fn call(id: &str, name: &str, args: Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args,
+        signature: None,
+    }
+}
+
+fn turn(calls: Vec<ToolCall>) -> Turn {
+    Turn {
+        text: None,
+        tool_calls: calls,
+        reasoning: Vec::new(),
+        stop: StopReason::ToolUse,
+        usage: None,
+    }
+}
+
+fn turn_with_usage(calls: Vec<ToolCall>, usage: Usage) -> Turn {
+    Turn {
+        text: None,
+        tool_calls: calls,
+        reasoning: Vec::new(),
+        stop: StopReason::ToolUse,
+        usage: Some(usage),
+    }
+}
+
+fn reply(text: &str) -> Turn {
+    Turn {
+        text: Some(text.into()),
+        tool_calls: Vec::new(),
+        reasoning: Vec::new(),
+        stop: StopReason::EndTurn,
+        usage: None,
+    }
+}
+
+fn outcome_with(result: ToolResult, audit: Vec<AuditEvent>) -> CallOutcome {
+    CallOutcome {
+        terminated: None,
+        result,
+        audit,
+        denied_attempt_audit: Vec::new(),
+        proxy_audit: Vec::new(),
+        proxy_events: Vec::new(),
+        denied_attempt_proxy_events: Vec::new(),
+        retried: false,
+        timed_out: false,
+        escalations: Vec::new(),
+        refused_by_hook: None,
+        delegation: None,
+        pending_delegation: None,
+    }
+}
+
+fn ok_outcome(content: &str) -> CallOutcome {
+    outcome_with(ToolResult::ok(content), Vec::new())
+}
+
+fn err_outcome(content: &str) -> CallOutcome {
+    outcome_with(ToolResult::error(content), Vec::new())
+}
+
+fn denied_outcome() -> CallOutcome {
+    outcome_with(
+        ToolResult::error("denied by policy"),
+        vec![AuditEvent {
+            ts: "2026-12-06T00:00:00Z".into(),
+            scope_id: Some("tool".into()),
+            cgroup_id: 1,
+            executor_cgroup_id: None,
+            pid: Some(1),
+            tgid: Some(1),
+            op: "exec".into(),
+            decision: "denied".into(),
+            errno: 13,
+            target: "/bin/forbidden".into(),
+            access: None,
+        }],
+    )
+}
+
+/// Capturing `ReplOutput` so tests can inspect warnings/progress notes if needed.
+#[derive(Default)]
+struct QuietOut {
+    infos: Mutex<Vec<String>>,
+}
+
+impl ReplOutput for QuietOut {
+    fn assistant_delta(&self, _chunk: &str) {}
+    fn assistant_end(&self) {}
+    fn tool_call(&self, _name: &str, _arguments: &Value) {}
+    fn tool_result(&self, _result: &ToolResult, _audit: &[AuditEvent]) {}
+    fn error(&self, msg: &str) {
+        self.infos.lock().unwrap().push(format!("error: {msg}"));
+    }
+    fn info(&self, msg: &str) {
+        self.infos.lock().unwrap().push(msg.to_string());
+    }
+    fn footer(&self, _msg: &str) {}
+}
+
+/// A tool that returns a unique novel output on every call (simulating steady real progress).
+struct ProgressTool {
+    counter: Mutex<u32>,
+}
+
+impl ProgressTool {
+    fn new() -> Self {
+        Self {
+            counter: Mutex::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ProgressTool {
+    fn name(&self) -> &'static str {
+        "step"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "step".into(),
+            description: "Perform one distinct step of work.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "n": { "type": "integer" } }
+            }),
+        }
+    }
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        let mut c = self.counter.lock().unwrap();
+        *c += 1;
+        ToolResult::ok(format!("completed step {} (arg={arguments})", *c))
+    }
+}
+
+/// Judge that always errors (simulating an unreachable decision model / network outage).
+struct UnreachableJudge;
+
+#[async_trait]
+impl Judge for UnreachableJudge {
+    async fn evaluate(&self, _req: &JudgeRequest) -> Result<JudgeResponse, String> {
+        Err("connection refused".into())
+    }
+}
+
+// --- 1. Trouble signals & progress reset ----------------------------------------------------------
+
+#[tokio::test]
+async fn failing_streak_across_different_calls_warns_and_success_resets() {
+    let cfg = BreakerConfig {
+        failing_streak: Some(3),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "fix tests");
+
+    // 2 different failing calls, then 1 success -> resets streak!
+    b.observe_call(
+        &call("1", "run_cmd", json!({"cmd": "a"})),
+        &err_outcome("err a"),
+    );
+    b.observe_call(
+        &call("2", "edit_file", json!({"path": "x.rs"})),
+        &err_outcome("err b"),
+    );
+    b.observe_call(
+        &call("3", "read_file", json!({"path": "x.rs"})),
+        &ok_outcome("file contents"),
+    );
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+
+    // Now 3 DIFFERENT failing calls in a row -> Warning trips!
+    b.observe_call(
+        &call("4", "run_cmd", json!({"cmd": "c"})),
+        &err_outcome("err c"),
+    );
+    b.observe_call(
+        &call("5", "edit_file", json!({"path": "y.rs"})),
+        &err_outcome("err d"),
+    );
+    b.observe_call(
+        &call("6", "write_file", json!({"path": "z.rs"})),
+        &err_outcome("err e"),
+    );
+    match b.end_of_turn(None, None).await {
+        BreakerAction::Warn(note) => {
+            assert!(
+                note.text.contains("3 failing tool calls in a row"),
+                "unexpected warning: {}",
+                note.text
+            );
+        }
+        other => panic!("expected Warn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn repeated_policy_denials_warns_and_success_resets() {
+    let cfg = BreakerConfig {
+        denial_streak: Some(2),
+        failing_streak: Some(5),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "check perms");
+
+    // 1 denial + 1 success resets denial counter.
+    b.observe_call(
+        &call("1", "run_cmd", json!({"cmd": "rm"})),
+        &denied_outcome(),
+    );
+    b.observe_call(
+        &call("2", "read_file", json!({"path": "ok"})),
+        &ok_outcome("ok"),
+    );
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+
+    // 2 consecutive denials trip RepeatedDenials before failing_streak.
+    b.observe_call(
+        &call("3", "run_cmd", json!({"cmd": "a"})),
+        &denied_outcome(),
+    );
+    b.observe_call(
+        &call("4", "run_cmd", json!({"cmd": "b"})),
+        &denied_outcome(),
+    );
+    match b.end_of_turn(None, None).await {
+        BreakerAction::Warn(note) => {
+            assert!(
+                note.text.contains("2 policy denials in a row"),
+                "unexpected warning: {}",
+                note.text
+            );
+        }
+        other => panic!("expected Warn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn oscillation_ab_ab_warns() {
+    let cfg = BreakerConfig {
+        oscillation_cycles: Some(2),
+        no_novelty_turns: Some(20),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "debug loop");
+
+    let call_a = call("a", "read_file", json!({"path": "a.rs"}));
+    let call_b = call("b", "read_file", json!({"path": "b.rs"}));
+
+    b.observe_call(&call_a, &ok_outcome("contents a"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+    b.observe_call(&call_b, &ok_outcome("contents b"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+    b.observe_call(&call_a, &ok_outcome("contents a"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+    b.observe_call(&call_b, &ok_outcome("contents b"));
+    match b.end_of_turn(None, None).await {
+        BreakerAction::Warn(note) => {
+            assert!(
+                note.text.contains("oscillating"),
+                "unexpected warning: {}",
+                note.text
+            );
+        }
+        other => panic!("expected Warn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn zero_novelty_turns_warns_and_novel_output_resets() {
+    let cfg = BreakerConfig {
+        no_novelty_turns: Some(3),
+        oscillation_cycles: Some(10),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "gather facts");
+
+    let c = call("1", "read_file", json!({"path": "same.rs"}));
+    // Turn 1: novel output -> novelty count stays 0.
+    b.observe_call(&c, &ok_outcome("same content"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+
+    // Turns 2 & 3: duplicate output -> no_novelty = 2 (below 3).
+    b.observe_call(&c, &ok_outcome("same content"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+    b.observe_call(&c, &ok_outcome("same content"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+
+    // Turn 4: novel output resets no_novelty back to 0!
+    b.observe_call(&c, &ok_outcome("brand new content"));
+    assert!(matches!(
+        b.end_of_turn(None, None).await,
+        BreakerAction::Continue
+    ));
+
+    // Now 3 consecutive turns with zero novelty -> Warning trips!
+    for i in 0..2 {
+        b.observe_call(&c, &ok_outcome("same content"));
+        assert!(
+            matches!(b.end_of_turn(None, None).await, BreakerAction::Continue),
+            "should not trip on repeat {i}"
+        );
+    }
+    b.observe_call(&c, &ok_outcome("same content"));
+    match b.end_of_turn(None, None).await {
+        BreakerAction::Warn(note) => {
+            assert!(
+                note.text
+                    .contains("3 consecutive turns produced no new tool output"),
+                "unexpected warning: {}",
+                note.text
+            );
+        }
+        other => panic!("expected Warn, got {other:?}"),
+    }
+}
+
+// --- 2. Check step with ModelJudge (continue / redirect / stop / unreachable / spend + metrics) --
+
+#[tokio::test]
+async fn check_step_verdicts_judge_spend_and_metrics_accounting() {
+    let tmp = std::env::temp_dir().join(format!("bee-breaker-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let metrics_path = tmp.join("metrics.jsonl");
+    let recorder = Recorder::to_path(&metrics_path, "test", "breaker-judge");
+
+    let judge_usage = Usage {
+        input_tokens: 1_000,
+        output_tokens: 200,
+        ..Usage::default()
+    };
+
+    let judge_model: Arc<dyn bee::Model> = Arc::new(
+        MockModel::scripted(vec![
+            Turn {
+                text: Some(r#"{"verdict":"redirect","hint":"inspect Cargo.toml instead"}"#.into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+                stop: StopReason::EndTurn,
+                usage: Some(judge_usage),
+            },
+            Turn {
+                text: Some(r#"{"verdict":"continue"}"#.into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+                stop: StopReason::EndTurn,
+                usage: Some(judge_usage),
+            },
+            Turn {
+                text: Some(r#"{"verdict":"stop","reason":"missing database credentials"}"#.into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+                stop: StopReason::EndTurn,
+                usage: Some(judge_usage),
+            },
+        ])
+        .with_id("claude-sonnet-4-6"),
+    );
+    let judge = ModelJudge::new(judge_model);
+
+    let cfg = BreakerConfig {
+        failing_streak: Some(2),
+        max_trips: Some(2),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+
+    // Case A: Trip 1 -> Warn; Trip 2 -> Check (redirect); Trip 3 -> Paused unconditionally.
+    let mut b = CircuitBreaker::new(cfg.clone(), "fix build");
+    b.observe_call(&call("1", "run_cmd", json!({})), &err_outcome("e1"));
+    b.observe_call(&call("2", "run_cmd", json!({})), &err_outcome("e2"));
+    assert!(matches!(
+        b.end_of_turn(Some(&judge), Some(&recorder)).await,
+        BreakerAction::Warn(_)
+    ));
+
+    b.observe_call(&call("3", "run_cmd", json!({})), &err_outcome("e3"));
+    b.observe_call(&call("4", "run_cmd", json!({})), &err_outcome("e4"));
+    match b.end_of_turn(Some(&judge), Some(&recorder)).await {
+        BreakerAction::Redirect(note) => {
+            assert!(
+                note.text.contains("inspect Cargo.toml instead"),
+                "{}",
+                note.text
+            );
+        }
+        other => panic!("expected Redirect, got {other:?}"),
+    }
+    assert!(
+        b.spent_usd() > 0.0,
+        "judge spend must be charged to the breaker's dollar backstop"
+    );
+
+    // Third trip (> max_trips=2) pauses cleanly without needing another judge call.
+    b.observe_call(&call("5", "run_cmd", json!({})), &err_outcome("e5"));
+    b.observe_call(&call("6", "run_cmd", json!({})), &err_outcome("e6"));
+    assert!(matches!(
+        b.end_of_turn(Some(&judge), Some(&recorder)).await,
+        BreakerAction::Pause { .. }
+    ));
+
+    // Case B: Trip 1 -> Warn; Trip 2 -> Check (continue).
+    let mut b2 = CircuitBreaker::new(cfg.clone(), "keep going");
+    b2.observe_call(&call("1", "run_cmd", json!({})), &err_outcome("e1"));
+    b2.observe_call(&call("2", "run_cmd", json!({})), &err_outcome("e2"));
+    assert!(matches!(
+        b2.end_of_turn(Some(&judge), Some(&recorder)).await,
+        BreakerAction::Warn(_)
+    ));
+    b2.observe_call(&call("3", "run_cmd", json!({})), &err_outcome("e3"));
+    b2.observe_call(&call("4", "run_cmd", json!({})), &err_outcome("e4"));
+    assert!(matches!(
+        b2.end_of_turn(Some(&judge), Some(&recorder)).await,
+        BreakerAction::Continue
+    ));
+    assert_eq!(*b2.state(), BreakerState::Running);
+
+    // Case C: Trip 1 -> Warn; Trip 2 -> Check (stop -> Paused with judge reason).
+    let mut b3 = CircuitBreaker::new(cfg, "blocked task");
+    b3.observe_call(&call("1", "run_cmd", json!({})), &err_outcome("e1"));
+    b3.observe_call(&call("2", "run_cmd", json!({})), &err_outcome("e2"));
+    assert!(matches!(
+        b3.end_of_turn(Some(&judge), Some(&recorder)).await,
+        BreakerAction::Warn(_)
+    ));
+    b3.observe_call(&call("3", "run_cmd", json!({})), &err_outcome("e3"));
+    b3.observe_call(&call("4", "run_cmd", json!({})), &err_outcome("e4"));
+    match b3.end_of_turn(Some(&judge), Some(&recorder)).await {
+        BreakerAction::Pause { reason, summary } => {
+            assert!(reason.contains("missing database credentials"), "{reason}");
+            assert!(summary.contains("run_cmd"), "{summary}");
+        }
+        other => panic!("expected Pause, got {other:?}"),
+    }
+
+    // Verify all 3 judge calls were recorded in metrics with stop_reason = "judge".
+    let lines: Vec<Value> = std::fs::read_to_string(&metrics_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "expected 3 judge metric rows: {lines:?}");
+    for row in &lines {
+        assert_eq!(row["stop_reason"], "judge");
+        assert_eq!(row["input_tokens"], 1_000);
+        assert_eq!(row["output_tokens"], 200);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn unreachable_judge_fails_toward_user_and_pauses() {
+    let cfg = BreakerConfig {
+        failing_streak: Some(2),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "deploy");
+    let judge = UnreachableJudge;
+
+    // Trip 1 -> Warn.
+    b.observe_call(&call("1", "run_cmd", json!({})), &err_outcome("e1"));
+    b.observe_call(&call("2", "run_cmd", json!({})), &err_outcome("e2"));
+    assert!(matches!(
+        b.end_of_turn(Some(&judge), None).await,
+        BreakerAction::Warn(_)
+    ));
+
+    // Trip 2 -> Judge unreachable -> Pause cleanly toward the user.
+    b.observe_call(&call("3", "run_cmd", json!({})), &err_outcome("e3"));
+    b.observe_call(&call("4", "run_cmd", json!({})), &err_outcome("e4"));
+    match b.end_of_turn(Some(&judge), None).await {
+        BreakerAction::Pause { reason, .. } => {
+            assert!(reason.contains("progress judge unavailable"), "{reason}");
+            assert!(reason.contains("connection refused"), "{reason}");
+        }
+        other => panic!("expected Pause when judge is unreachable, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn judge_cost_counts_against_dollar_backstop() {
+    let judge_model: Arc<dyn bee::Model> = Arc::new(
+        MockModel::scripted(vec![Turn {
+            text: Some(r#"{"verdict":"continue"}"#.into()),
+            tool_calls: Vec::new(),
+            reasoning: Vec::new(),
+            stop: StopReason::EndTurn,
+            usage: Some(Usage {
+                input_tokens: 1_000_000, // ~$3.00 on claude-sonnet-4-6 > $1.00 backstop
+                output_tokens: 100_000,
+                ..Usage::default()
+            }),
+        }])
+        .with_id("claude-sonnet-4-6"),
+    );
+    let judge = ModelJudge::new(judge_model);
+
+    let cfg = BreakerConfig {
+        failing_streak: Some(2),
+        max_spend_usd: Some(1.0),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let mut b = CircuitBreaker::new(cfg, "expensive check");
+
+    b.observe_call(&call("1", "run_cmd", json!({})), &err_outcome("e1"));
+    b.observe_call(&call("2", "run_cmd", json!({})), &err_outcome("e2"));
+    assert!(matches!(
+        b.end_of_turn(Some(&judge), None).await,
+        BreakerAction::Warn(_)
+    ));
+
+    b.observe_call(&call("3", "run_cmd", json!({})), &err_outcome("e3"));
+    b.observe_call(&call("4", "run_cmd", json!({})), &err_outcome("e4"));
+    match b.end_of_turn(Some(&judge), None).await {
+        BreakerAction::Pause { reason, .. } => {
+            assert!(
+                reason.contains("spend backstop reached"),
+                "judge spend must trip dollar backstop: {reason}"
+            );
+        }
+        other => panic!("expected dollar backstop Pause, got {other:?}"),
+    }
+    assert!(b.spent_usd() > 1.0);
+}
+
+// --- 3. Dollar backstop in both REPL and Episode loops --------------------------------------------
+
+#[tokio::test]
+async fn dollar_backstop_pauses_repl_and_episode_with_incomplete_exit() {
+    let expensive_usage = Usage {
+        input_tokens: 500_000, // ~$1.50 on claude-sonnet-4-6
+        output_tokens: 50_000, // ~$0.75 -> total ~$2.25 > $1.00 backstop
+        ..Usage::default()
+    };
+
+    // 3a. REPL loop: ExchangeOutcome::Paused
+    {
+        let model = MockModel::scripted(vec![
+            turn_with_usage(vec![call("1", "step", json!({"n": 1}))], expensive_usage),
+            reply("should never reach this turn"),
+        ])
+        .with_id("claude-sonnet-4-6");
+        let mut sb = Sandbox::host(Vec::new());
+        let mut reg = ToolRegistry::new();
+        reg.insert(Box::new(ProgressTool::new()));
+        let mut convo = Conversation {
+            system: "sys".into(),
+            messages: Vec::new(),
+        };
+        let cfg = ReplConfig {
+            breaker: BreakerConfig {
+                max_spend_usd: Some(1.0),
+                ..Default::default()
+            },
+            ..ReplConfig::default()
+        };
+        let out = QuietOut::default();
+        let steering = SteeringQueue::default();
+        let res = run_exchange(
+            "do work", &model, &mut convo, &mut reg, &mut sb, &cfg, &out, &steering, None,
+        )
+        .await;
+        match res.outcome {
+            ExchangeOutcome::Paused { reason, .. } => {
+                assert!(reason.contains("spend backstop reached"), "{reason}");
+            }
+            other => panic!("expected ExchangeOutcome::Paused, got {other:?}"),
+        }
+    }
+
+    // 3b. Episode loop: EpisodeStatus::Paused and exit_code == EXIT_INCOMPLETE
+    {
+        let model = MockModel::scripted(vec![
+            turn_with_usage(vec![call("1", "step", json!({"n": 1}))], expensive_usage),
+            reply("should never reach this turn"),
+        ])
+        .with_id("claude-sonnet-4-6");
+        let mut sb = Sandbox::host(Vec::new());
+        let mut reg = ToolRegistry::new();
+        reg.insert(Box::new(ProgressTool::new()));
+        let opts = LoopOptions {
+            breaker: BreakerConfig {
+                max_spend_usd: Some(1.0),
+                ..Default::default()
+            },
+            ..LoopOptions::default()
+        };
+        let t = run_loop(
+            &model,
+            &scenario("backstop", &["step"], 10, 30),
+            &mut reg,
+            &mut sb,
+            &opts,
+        )
+        .await;
+        assert!(
+            matches!(t.status, EpisodeStatus::Paused { ref reason } if reason.contains("spend backstop reached")),
+            "expected EpisodeStatus::Paused, got {:?}",
+            t.status
+        );
+        assert_eq!(exit_code(&t.status, false), EXIT_INCOMPLETE);
+        assert_eq!(exit_code(&t.status, true), EXIT_INCOMPLETE);
+    }
+}
+
+// --- 4. Long healthy task runs past 25 calls without pausing --------------------------------------
+
+#[tokio::test]
+async fn long_healthy_task_runs_past_25_calls_without_pausing() {
+    const HEALTHY_TURNS: usize = 32;
+    let mut turns: Vec<Turn> = (1..=HEALTHY_TURNS)
+        .map(|n| turn(vec![call(&format!("c{n}"), "step", json!({ "n": n }))]))
+        .collect();
+    turns.push(reply("all 32 steps completed cleanly"));
+
+    let model = MockModel::scripted(turns);
+    let mut sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(ProgressTool::new()));
+
+    let mut convo = Conversation {
+        system: "sys".into(),
+        messages: Vec::new(),
+    };
+    let cfg = ReplConfig::default(); // Default agent_turn_budget is now 0 (breaker governs!).
+    assert_eq!(cfg.agent_turn_budget, 0);
+
+    let out = QuietOut::default();
+    let steering = SteeringQueue::default();
+    let res = run_exchange(
+        "run 32 healthy steps",
+        &model,
+        &mut convo,
+        &mut reg,
+        &mut sb,
+        &cfg,
+        &out,
+        &steering,
+        None,
+    )
+    .await;
+
+    match res.outcome {
+        ExchangeOutcome::Responded => {}
+        other => panic!("healthy 32-turn task should complete cleanly, got {other:?}"),
+    }
+    assert!(
+        out.infos.lock().unwrap().is_empty(),
+        "healthy task must not emit breaker warnings: {:?}",
+        out.infos.lock().unwrap()
+    );
+}

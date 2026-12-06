@@ -966,3 +966,63 @@ fn repl_snapshots_opt_in_and_untrusted_project_cannot_enable() {
     let cfg = resolve_from_layers(&[user_on, proj_off], &Flags::default()).unwrap();
     assert!(!cfg.snapshots);
 }
+
+// --- [breaker] progress circuit breaker & dollar backstop (MOON-334) ------------------------------
+
+#[test]
+fn breaker_resolves_from_user_config_and_validates_judge_provider() {
+    let f = Fixture::new();
+    f.provider("primary.toml");
+    f.provider("fast.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n\
+         [providers.fast]\npath = \"fast.toml\"\n\
+         [breaker]\nfailing_streak = 5\ndenial_streak = 2\noscillation_cycles = 3\n\
+         no_novelty_turns = 6\nmax_spend_usd = 12.5\njudge_provider = \"fast\"\nmax_trips = 3\n",
+    );
+    let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
+    assert_eq!(cfg.breaker.failing_streak, Some(5));
+    assert_eq!(cfg.breaker.denial_streak, Some(2));
+    assert_eq!(cfg.breaker.oscillation_cycles, Some(3));
+    assert_eq!(cfg.breaker.no_novelty_turns, Some(6));
+    assert_eq!(cfg.breaker.max_spend_usd, Some(12.5));
+    assert_eq!(cfg.breaker.judge_provider.as_deref(), Some("fast"));
+    assert_eq!(cfg.breaker.max_trips, Some(3));
+    // Default budget is 0 (progress-based breaker governs instead of flat 25-call cap).
+    assert_eq!(cfg.budget, 0);
+}
+
+#[test]
+fn breaker_unknown_judge_provider_or_invalid_limits_are_refused() {
+    let f = Fixture::new();
+    f.provider("primary.toml");
+
+    let missing_judge = f.layer(
+        "missing-judge.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n[breaker]\njudge_provider = \"ghost\"\n",
+    );
+    let err = resolve_from_layers(&[missing_judge], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("[providers.ghost]"), "{err}");
+
+    let bad_spend = f.layer(
+        "bad-spend.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n[breaker]\nmax_spend_usd = -1.0\n",
+    );
+    let err = resolve_from_layers(&[bad_spend], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("max_spend_usd"), "{err}");
+}
+
+#[test]
+fn project_configuration_setting_breaker_is_refused() {
+    let f = Fixture::new();
+    let proj = f.write(
+        ".bee/config.toml",
+        "[breaker]\nenabled = false\nmax_spend_usd = 999.0\n",
+    );
+    let err = load(&proj, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[breaker]"), "{err}");
+}

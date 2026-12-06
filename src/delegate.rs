@@ -1544,6 +1544,12 @@ fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) 
                 "CUT SHORT: provider {provider} quota-parked ({reason}) after {turns}. The task was NOT completed."
             ),
         ),
+        EpisodeStatus::Paused { reason } => (
+            DelegationOutcome::CutShort {
+                reason: CutShortReason::Turns,
+            },
+            format!("CUT SHORT: circuit breaker paused ({reason}) after {turns}. The task was NOT completed."),
+        ),
         EpisodeStatus::Timeout => {
             let reason = if n as u32 >= turn_limit {
                 CutShortReason::Turns

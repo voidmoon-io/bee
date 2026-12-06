@@ -330,6 +330,16 @@ async fn run(args: RunArgs) -> ExitCode {
     };
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
 
+    let judge: Option<std::sync::Arc<dyn bee::breaker::Judge>> = cfg
+        .breaker
+        .judge_provider
+        .as_deref()
+        .and_then(|alias| session.models.profiles.get(alias).cloned())
+        .map(|judge_model| {
+            std::sync::Arc::new(bee::breaker::ModelJudge::new(judge_model))
+                as std::sync::Arc<dyn bee::breaker::Judge>
+        });
+
     let episode_options = EpisodeOptions {
         http_scope_advisory: args.http_scope_advisory,
         enforcement: Some(enforcement),
@@ -346,6 +356,8 @@ async fn run(args: RunArgs) -> ExitCode {
         source_worker: None,
         precompute_model: Some(model.clone()),
         extra_strip_env: session.extra_key_envs.clone(),
+        breaker: cfg.breaker.clone(),
+        judge,
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
     // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.

@@ -167,6 +167,8 @@ pub struct App {
     pub status_indicator: Option<crate::status::StatusUpdate>,
     /// Last timestamp an agent-reported `milestone` triggered a mascot celebration (10s cooldown).
     last_milestone_at: Option<Instant>,
+    /// Active circuit-breaker pause `(reason, summary)` awaiting one-key continue (`c`, MOON-334).
+    pub paused_breaker: Option<(String, String)>,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -227,6 +229,7 @@ impl App {
             durable_size: None,
             status_indicator: None,
             last_milestone_at: None,
+            paused_breaker: None,
         }
     }
 
@@ -257,6 +260,7 @@ impl App {
     fn start_exchange(&mut self) {
         self.mascot_had_error = false;
         self.mascot_pending_tools = 0;
+        self.paused_breaker = None;
         self.turn = TurnState::Streaming;
         self.exchange_running = true;
         self.cancel_requested = false;
@@ -339,6 +343,16 @@ impl App {
             | ExchangeOutcome::Terminated(_)
             | ExchangeOutcome::ContextExhausted(_)
             | ExchangeOutcome::Stuck { .. } => Mood::Concerned,
+            ExchangeOutcome::Paused { reason, summary } => {
+                self.push_line(
+                    Role::System,
+                    format!(
+                        "paused by circuit breaker: {reason}\nrecent activity: {summary}\npress `c` to continue, or type a new instruction."
+                    ),
+                );
+                self.paused_breaker = Some((reason, summary));
+                Mood::Waiting
+            }
             _ if self.mascot_had_error => Mood::Concerned,
             ExchangeOutcome::BudgetExhausted => Mood::Waiting,
             ExchangeOutcome::Responded => Mood::Finished,
@@ -654,6 +668,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             // clears it as usual (US3 §2).
             return;
         }
+    }
+    // One-key continue after a circuit-breaker pause (MOON-334): pressing `c` with an empty input
+    // resumes immediately without forcing the user to type "continue".
+    if app.paused_breaker.is_some()
+        && app.input.text().is_empty()
+        && !app.exchange_running
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        app.paused_breaker = None;
+        app.outbox = Some("Continue from where you paused.".to_string());
+        return;
     }
     // Reserved keys keep their terminal meaning in every focus (FR-017, contracts/keybindings.md).
     // Raw mode delivers them as key events rather than signals, so we re-create the semantics.
@@ -2353,5 +2379,53 @@ mod tests {
         let mut buf = ratatui::buffer::Buffer::empty(area);
         a.effects.process(Duration::from_millis(16), &mut buf, area);
         assert!(!a.effects.is_running(), "no transition outlives the resize");
+    }
+
+    #[test]
+    fn paused_breaker_displays_reason_sets_waiting_mood_and_one_key_c_continues() {
+        use crate::repl::ExchangeOutcome;
+        let mut a = app();
+        a.finish_exchange(ExchangeOutcome::Paused {
+            reason: "4 consecutive failing tool calls".into(),
+            summary: "run_cmd (error: boom) -> edit_file (error: miss)".into(),
+        });
+        assert!(a.paused_breaker.is_some());
+        assert_eq!(a.mascot_mood, Mood::Waiting);
+        let chat_text: String = a
+            .chat
+            .iter()
+            .filter_map(|m| match &m.body {
+                crate::tui::chat::Body::Text(t) | crate::tui::chat::Body::Markdown(t) => {
+                    Some(t.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            chat_text.contains("paused by circuit breaker:"),
+            "{chat_text}"
+        );
+        assert!(chat_text.contains("recent activity:"), "{chat_text}");
+
+        // Pressing 'c' with empty input immediately queues a continuation turn and clears pause.
+        update(&mut a, Message::char('c'));
+        assert!(a.paused_breaker.is_none());
+        let queued = a.take_outbox().expect("expected one-key continue outbox");
+        assert!(queued.contains("Continue"), "{queued}");
+
+        // If the user starts typing their own redirect instead, 'c' is normal text.
+        a.finish_exchange(ExchangeOutcome::Paused {
+            reason: "hard spend backstop reached".into(),
+            summary: "read_file (ok)".into(),
+        });
+        assert!(a.paused_breaker.is_some());
+        update(&mut a, Message::char('x'));
+        update(&mut a, Message::char('c'));
+        assert_eq!(a.input.text(), "xc");
+        assert!(
+            a.take_outbox().is_none(),
+            "must not auto-continue when user is typing"
+        );
     }
 }

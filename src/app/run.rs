@@ -36,8 +36,17 @@ pub struct RunArgs {
     #[command(flatten)]
     pub durable: super::durable::DurableArgs,
     /// Scenario TOML (policy + task + limits). Omit and use --task for an ad-hoc run.
-    #[arg(long, conflicts_with = "task")]
+    #[arg(long, conflicts_with_all = ["task", "workflow"])]
     pub scenario: Option<PathBuf>,
+    /// Declarative multi-stage workflow TOML (or directory containing `workflow.toml`, MOON-351).
+    #[arg(long, conflicts_with_all = ["scenario", "task", "batch"])]
+    pub workflow: Option<PathBuf>,
+    /// Override checkpoint directory for `--workflow` runs.
+    #[arg(long, requires = "workflow")]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Resume an interrupted `--workflow` run from its last committed stage checkpoint.
+    #[arg(long, requires = "workflow")]
+    pub workflow_resume: Option<String>,
     /// Provider TOML (which model / endpoint, or a `mock` script). May also come from
     /// configuration; required somewhere unless --batch supplies its own.
     #[arg(long)]
@@ -227,6 +236,21 @@ pub fn main(args: RunArgs) -> ExitCode {
 }
 
 async fn run(args: RunArgs) -> ExitCode {
+    if let Some(workflow) = args.workflow {
+        return crate::app::workflow::run_workflow_cmd(crate::app::workflow::WorkflowRunArgs {
+            workflow,
+            policy: args.policy.or(args.ceiling_policy),
+            provider: args.provider,
+            config: args.config,
+            checkpoint_dir: args.checkpoint_dir,
+            run_id: args.durable.request_id,
+            resume: args.workflow_resume.or(args.durable.resume),
+            host: args.host,
+            sandbox: args.sandbox,
+            out: args.out,
+        })
+        .await;
+    }
     if let Err(error) = args.durable.validate() {
         eprintln!("{CMD}: {error}");
         return ExitCode::from(EX_USAGE);

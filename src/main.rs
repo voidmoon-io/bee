@@ -91,6 +91,10 @@ enum Cmd {
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
+    /// Validate and run declarative typed multi-stage workflows over deterministic stages and
+    /// attenuated subagents (MOON-351).
+    #[command(subcommand_required = true)]
+    Workflow(app::workflow::WorkflowArgs),
     /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
     Check {
         /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
@@ -98,15 +102,18 @@ enum Cmd {
         #[arg(long, value_name = "BACKEND")]
         sandbox: Option<SandboxBackend>,
     },
-    /// Compile-check a policy (or trigger workflow), or check attenuation against a parent ceiling.
+    /// Compile-check a policy, trigger, or multi-stage workflow, or check attenuation against a parent ceiling.
     Validate {
-        /// Policy TOML to compile-check.
-        #[arg(long, required_unless_present = "trigger", conflicts_with = "trigger")]
+        /// Policy TOML to compile-check (or parent ceiling when combined with `--workflow`).
+        #[arg(long, conflicts_with = "trigger")]
         policy: Option<PathBuf>,
         /// Trigger workflow TOML to validate (cron/event, Monty syntax, probe & action policies).
-        #[arg(long, required_unless_present = "policy", conflicts_with = "policy")]
+        #[arg(long, conflicts_with_all = ["policy", "workflow"])]
         trigger: Option<PathBuf>,
-        /// If given, verify `--policy` (or both policies in `--trigger`) is a subset of this parent policy.
+        /// Declarative multi-stage workflow TOML (or directory containing `workflow.toml`) to validate.
+        #[arg(long, conflicts_with = "trigger")]
+        workflow: Option<PathBuf>,
+        /// If given, verify `--policy` (or every policy in `--trigger`/`--workflow`) is a subset of this parent policy.
         #[arg(long)]
         parent: Option<PathBuf>,
     },
@@ -215,17 +222,28 @@ fn main() -> ExitCode {
         #[cfg(feature = "mcp")]
         Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
+        Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Validate {
             policy,
             trigger,
+            workflow,
             parent,
-        } => match (policy, trigger) {
-            (Some(policy), None) => cmd_validate(&policy, parent.as_deref()),
-            (None, Some(trigger)) => {
+        } => match (policy, trigger, workflow) {
+            (parent_as_policy, None, Some(workflow)) => {
+                let ceiling = parent.as_deref().or(parent_as_policy.as_deref());
+                app::workflow::cmd_validate(&workflow, ceiling, false, false)
+            }
+            (Some(policy), None, None) => cmd_validate(&policy, parent.as_deref()),
+            (None, Some(trigger), None) => {
                 app::trigger::cmd_validate(&trigger, parent.as_deref(), false, false)
             }
-            _ => ExitCode::from(EX_POLICY),
+            _ => {
+                eprintln!(
+                    "usage: bee validate --policy <FILE> | --trigger <FILE> | --workflow <FILE|DIR> [--parent <FILE>]"
+                );
+                ExitCode::from(EX_POLICY)
+            }
         },
         Cmd::Exec {
             policy,

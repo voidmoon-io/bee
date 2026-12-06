@@ -17,6 +17,8 @@ pub mod policy;
 pub mod proxy_event;
 // Escaping for untrusted text shown in a terminal; shared by the harness and comb.
 pub mod safe_text;
+// Declarative typed multi-stage workflow schema and pure structural validator (MOON-351).
+pub mod workflow;
 
 pub use audit::AuditEvent;
 pub use compiler::{

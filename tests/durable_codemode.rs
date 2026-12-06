@@ -2121,6 +2121,7 @@ out = call_tools([
             id: "direct-1".into(),
             name: "mcp__linear__list_issues".into(),
             arguments: json!({"team": "MOON"}),
+            signature: None,
         }]),
         Turn::text("refused"),
     ])

@@ -325,6 +325,12 @@ pub enum Chrome {
     /// An episode finished: `success` or `error`, depending.
     EpisodePass,
     EpisodeFail,
+    /// Local footer pulse for a semantic status update (MOON-331) — never flashes the chat pane.
+    StatusSuccess,
+    StatusWarning,
+    StatusError,
+    /// Mascot celebration cue for a `milestone` status (rate-limited, MOON-331).
+    MilestoneCelebrate,
     /// The mascot materializes out of block glyphs.
     Mascot,
 }
@@ -351,6 +357,22 @@ impl Chrome {
             },
             Chrome::EpisodeFail => EffectSpec::Pulse {
                 color: "error".into(),
+                ms: CHROME_PULSE_MS,
+            },
+            Chrome::StatusSuccess => EffectSpec::Pulse {
+                color: "success".into(),
+                ms: CHROME_PULSE_MS,
+            },
+            Chrome::StatusWarning => EffectSpec::Pulse {
+                color: "honey".into(),
+                ms: CHROME_PULSE_MS,
+            },
+            Chrome::StatusError => EffectSpec::Pulse {
+                color: "error".into(),
+                ms: CHROME_PULSE_MS,
+            },
+            Chrome::MilestoneCelebrate => EffectSpec::Pulse {
+                color: "accent".into(),
                 ms: CHROME_PULSE_MS,
             },
             // Block glyphs resolving into the bee, rather than the old pop-in (US5 §2).

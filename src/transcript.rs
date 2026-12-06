@@ -851,6 +851,7 @@ pub fn tool_result_from_output(
         delegate: None,
         attachments: Vec::new(),
         diff: None,
+        status_update: None,
     }
 }
 

@@ -40,6 +40,7 @@ pub mod search;
 pub mod skill;
 #[cfg(feature = "source")]
 pub mod source;
+pub mod status;
 pub mod task;
 
 // Security analysis tools (016-native-tools). Each is gated by its family's feature so a build that
@@ -190,6 +191,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || CTF_TOOLS.contains(&name)
         || name == "decision_evaluate"
         || name == "web_fetch"
+        || name == "status"
         || RUN_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
@@ -282,6 +284,9 @@ pub struct ToolResult {
     /// the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// Semantic status update emitted by the `status` tool (MOON-331). Presentation-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_update: Option<crate::status::StatusUpdate>,
 }
 
 /// What the `task` tool hands the loop (018, contracts/task-tool.md): which agent, and the task. No
@@ -322,6 +327,7 @@ impl ToolResult {
             delegate: None,
             attachments: Vec::new(),
             diff: None,
+            status_update: None,
         }
     }
 
@@ -343,6 +349,7 @@ impl ToolResult {
             delegate: None,
             attachments: Vec::new(),
             diff: None,
+            status_update: None,
         }
     }
 
@@ -1113,6 +1120,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "feedback" => Box::new(feedback::Feedback),
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),
+        "status" => Box::new(status::StatusTool),
         "skill" => match &deps.skills {
             Some(skills) => Box::new(skill::SkillTool::new(skills.clone())),
             None => return Ok(None),

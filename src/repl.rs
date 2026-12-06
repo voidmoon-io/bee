@@ -318,6 +318,9 @@ pub trait ReplOutput: Send + Sync {
     fn clear_history(&self) {}
     /// Update the active presentation verbosity (`/verbose`). Defaults to a no-op.
     fn set_verbosity(&self, _level: presentation::Verbosity) {}
+    /// Emit a semantic status indicator update (MOON-331). Defaults to a no-op for headless/plain
+    /// sinks; front-ends (`SessionSink`, ACP, Rune GUI) render the typed event.
+    fn status_update(&self, _update: &crate::status::StatusUpdate) {}
     /// A dim per-exchange summary footer. Defaults to [`ReplOutput::info`].
     fn footer(&self, msg: &str) {
         self.info(msg);
@@ -1439,6 +1442,9 @@ pub async fn run_exchange_with_attachments(
                 for op in &result.panel_ops {
                     output.panel_op(op);
                 }
+                if let Some(status) = &result.status_update {
+                    output.status_update(status);
+                }
 
                 // The model sees the capped result; the record keeps the tool's own (025 FR-022).
                 // What its stub would say is noted now, while the call's audit is at hand (R5).
@@ -1905,6 +1911,12 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
          lists the available skills and what each is for; when a task matches one, call `skill` \
          to load it *before* starting, then follow the returned instructions. Loading a skill \
          only adds guidance — it grants no new capabilities.";
+    const STATUS_PRIMER: &str =
+        "You have a `status` tool to update the user's status badge (`milestone`, `success`, \
+         `warning`, `error`, `working`, `info`) with a short label. Most tool calls need no \
+         status update — use it sparingly. Reserve `milestone` for major completions (e.g., \
+         build/tests passing or a full task completed), `working` for long multi-step phases, \
+         and `warning`/`error` for notable setbacks. Agent states are display-only claims.";
 
     let mut prompt = base.to_string();
     if registry.contains("render") && !prompt.contains(RENDER_PRIMER) {
@@ -1914,6 +1926,10 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
     if registry.contains("skill") && !prompt.contains(SKILL_PRIMER) {
         prompt.push_str("\n\n");
         prompt.push_str(SKILL_PRIMER);
+    }
+    if registry.contains("status") && !prompt.contains(STATUS_PRIMER) {
+        prompt.push_str("\n\n");
+        prompt.push_str(STATUS_PRIMER);
     }
     prompt
 }

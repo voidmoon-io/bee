@@ -49,6 +49,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "glob",
     "search",
     "render",
+    "status",
     "ask_user",
 ];
 /// Max model calls per user message — a safety cap against a runaway agent.

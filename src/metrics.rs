@@ -240,10 +240,57 @@ impl Recorder {
         );
         append(&self.path, &rec);
     }
+
+    /// Append a milestone metrics summary row for this run (MOON-335 / MOON-332).
+    pub fn record_milestones(&self, model_id: &str, summary: &crate::plan::PlanMetrics) {
+        let (provider, _) = split_provider(model_id);
+        let rec = MilestoneRecord {
+            ts: rfc3339(OffsetDateTime::now_utc()),
+            session_id: self.session_id.clone(),
+            kind: "milestones".to_string(),
+            project: self.project.clone(),
+            provider: provider.to_string(),
+            model_id: model_id.to_string(),
+            total_milestones: summary.total_milestones,
+            milestones_completed: summary.milestones_completed,
+            milestones_verified: summary.milestones_verified,
+            milestones_claimed: summary.milestones_claimed,
+            milestones_blocked: summary.milestones_blocked,
+            milestones_open: summary.milestones_open,
+            total_spend_usd: summary.total_spend_usd,
+            usd_per_milestone: summary.usd_per_milestone,
+        };
+        append_json(&self.path, &rec);
+    }
+}
+
+/// One run's milestone metrics summary (MOON-335 / MOON-332). Stored in the same append-only JSONL
+/// log (`kind = "milestones"`); [`read_log`] skips non-call rows cleanly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MilestoneRecord {
+    pub ts: String,
+    pub session_id: String,
+    pub kind: String,
+    pub project: String,
+    pub provider: String,
+    pub model_id: String,
+    pub total_milestones: u32,
+    pub milestones_completed: u32,
+    pub milestones_verified: u32,
+    pub milestones_claimed: u32,
+    pub milestones_blocked: u32,
+    pub milestones_open: u32,
+    pub total_spend_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_per_milestone: Option<f64>,
 }
 
 /// Append one record to `path` as a single JSON line (atomic for our line sizes on POSIX).
 fn append(path: &Path, rec: &CallRecord) {
+    append_json(path, rec);
+}
+
+fn append_json<T: Serialize>(path: &Path, rec: &T) {
     let Ok(mut line) = serde_json::to_string(rec) else {
         return;
     };
@@ -251,6 +298,18 @@ fn append(path: &Path, rec: &CallRecord) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Read every milestone summary record from the log at `path`, skipping call rows and unparseable
+/// lines.
+pub fn read_milestone_log(path: &Path) -> Vec<MilestoneRecord> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<MilestoneRecord>(line).ok())
+        .filter(|r| r.kind == "milestones")
+        .collect()
 }
 
 /// Read every record from the log at `path`, skipping unparseable lines (forward-compatible with

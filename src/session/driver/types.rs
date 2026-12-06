@@ -14,6 +14,24 @@ pub struct Limits {
     pub model_attempts: u32,
 }
 
+impl Limits {
+    /// Effective model-turn allowance after `refills` milestone completions (MOON-335).
+    pub fn effective_turns(&self, refills: u32) -> u32 {
+        let bonus = self
+            .turns
+            .saturating_mul(refills.min(crate::plan::MAX_MILESTONE_REFILLS));
+        self.turns.saturating_add(bonus)
+    }
+
+    /// Effective tool-call allowance after `refills` milestone completions (MOON-335).
+    pub fn effective_tool_calls(&self, refills: u32) -> u32 {
+        let bonus = self
+            .tool_calls
+            .saturating_mul(refills.min(crate::plan::MAX_MILESTONE_REFILLS));
+        self.tool_calls.saturating_add(bonus)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub request_id: String,
@@ -24,6 +42,12 @@ pub struct Report {
     pub ended_ms: u64,
     pub model_calls: u32,
     pub budget: super::Budget,
+    /// Persisted milestone plan at completion, if the run used the `plan` tool (MOON-335).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::Plan>,
+    /// Number of milestone budget refills earned during this submission (MOON-335).
+    #[serde(default)]
+    pub milestone_refills: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +121,12 @@ pub(super) struct Active {
     /// Set when the driver parked on a long `429 Retry-After` window (MOON-348).
     #[serde(default)]
     pub parked: Option<ParkedState>,
+    /// Durable milestone plan persisted across crashes and `--resume` (MOON-335).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::plan::Plan>,
+    /// Number of milestone budget refills earned so far (MOON-335).
+    #[serde(default)]
+    pub milestone_refills: u32,
 }
 
 impl Active {
@@ -227,9 +257,14 @@ impl Journal {
             else {
                 return Err(Error::InvalidSnapshot.into());
             };
-            report
-                .budget
-                .validate(snapshot, limits.turns, limits.tool_calls)?;
+            if report.milestone_refills > crate::plan::MAX_MILESTONE_REFILLS {
+                return Err(Error::InvalidSnapshot.into());
+            }
+            report.budget.validate(
+                snapshot,
+                limits.effective_turns(report.milestone_refills),
+                limits.effective_tool_calls(report.milestone_refills),
+            )?;
             if report.model_calls != report.budget.charged(WorkKind::Model)
                 || report.usage != report.budget.known_usage()?
             {
@@ -265,9 +300,14 @@ impl Journal {
                 snapshot,
                 self.next_operation,
             )?;
-            active
-                .budget
-                .validate(snapshot, active.limits.turns, active.limits.tool_calls)?;
+            if active.milestone_refills > crate::plan::MAX_MILESTONE_REFILLS {
+                return Err(Error::InvalidSnapshot.into());
+            }
+            active.budget.validate(
+                snapshot,
+                active.limits.effective_turns(active.milestone_refills),
+                active.limits.effective_tool_calls(active.milestone_refills),
+            )?;
             if active.model_calls != active.budget.charged(WorkKind::Model)
                 || active.usage != active.budget.known_usage()?
             {

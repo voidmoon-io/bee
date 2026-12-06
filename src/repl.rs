@@ -309,6 +309,18 @@ pub trait ReplOutput: Send + Sync {
     fn proxy_event(&self, ev: &crate::proxy_event::ProxyEvent) {
         self.info(&render_proxy_event(ev));
     }
+    /// A typed milestone plan update emitted by the `plan` tool (MOON-335). Consumed by the TUI,
+    /// `bee acp`, and future GUIs.
+    fn plan_event(&self, ev: &crate::plan::PlanEvent) {
+        if let Some(mc) = &ev.milestone_completed {
+            let badge = if mc.verified { "verified" } else { "claimed" };
+            self.info(&format!(
+                "milestone completed ({badge}): {} — {}",
+                bee_core::safe_text::safe_line(&mc.id),
+                bee_core::safe_text::safe_line(&mc.title)
+            ));
+        }
+    }
     /// A block the sender declares to be **markdown** — a skill's instructions, say (010). Defaults
     /// to [`ReplOutput::info`], which prints the source verbatim: that is the honest rendering for a
     /// scrolling terminal, and markdown source is meant to be readable as-is. The full-screen TUI
@@ -1477,6 +1489,9 @@ pub async fn run_exchange_with_attachments(
                 }
                 if let Some(status) = &result.status_update {
                     output.status_update(status);
+                }
+                if let Some(ev) = &result.plan_event {
+                    output.plan_event(ev);
                 }
 
                 // The model sees the capped result; the record keeps the tool's own (025 FR-022).

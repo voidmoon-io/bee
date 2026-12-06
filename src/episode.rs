@@ -953,6 +953,17 @@ pub async fn run_loop(
         emit(opts, format!("  summary: {}", preview(summary, 200)));
     }
 
+    // Record milestone metrics summary when the episode used the `plan` tool (MOON-335).
+    if let Some(rec) = &opts.metrics {
+        let plan = registry.deps().plan.lock().expect("plan lock").clone();
+        if !plan.is_empty() {
+            let spend = usage_total
+                .and_then(|u| crate::metrics::pricing::cost(model.id(), &u))
+                .unwrap_or(0.0);
+            rec.record_milestones(model.id(), &plan.metrics_summary(spend));
+        }
+    }
+
     let ended_at = OffsetDateTime::now_utc();
     EpisodeTranscript {
         audit_health: sandbox.audit_health(),
@@ -1315,9 +1326,13 @@ async fn run_episode_inner(
             || scenario.stuck != Default::default()
             || eopts.stuck != Default::default()
             || spec.policy.as_ref().is_some_and(|p| p.http.is_some())
-            || scenario.tools.iter().any(|t| t == "finish")
         {
-            return infra_error(scenario, model, "durable sessions do not yet support context/stuck settings, HTTP interception, or finish".into());
+            return infra_error(
+                scenario,
+                model,
+                "durable sessions do not yet support context/stuck settings or HTTP interception"
+                    .into(),
+            );
         }
         // Durable run and REPL use the same explicit tool surface and completion semantics.
         spec.tools = scenario.tools.clone();

@@ -277,6 +277,24 @@ impl Session {
         let journal: Journal = serde_json::from_value(value.clone())?;
         Ok(journal.active.and_then(|a| a.parked))
     }
+    /// Read the committed milestone plan for `request` (finished or active), if any (MOON-335).
+    pub async fn plan(&self, request: &str) -> Result<Option<crate::plan::Plan>, DriverError> {
+        let driver = self.driver.lock().await;
+        let Some(value) = driver.state.committed().driver() else {
+            return Ok(None);
+        };
+        let journal: Journal = serde_json::from_value(value.clone())?;
+        Ok(journal
+            .finished
+            .get(request)
+            .and_then(|r| r.plan.clone())
+            .or_else(|| {
+                journal
+                    .active
+                    .filter(|a| a.request_id == request)
+                    .and_then(|a| a.plan)
+            }))
+    }
     pub fn resume_request(&self) -> Option<&str> {
         self.resume.as_deref()
     }
@@ -345,6 +363,8 @@ impl Session {
                 ended_ms: snapshot.observed_ms(),
                 model_calls: active.model_calls,
                 budget: active.budget,
+                plan: active.plan,
+                milestone_refills: active.milestone_refills,
             }
         } else {
             return Ok(None);
@@ -717,6 +737,8 @@ impl Driver {
                 scripts: vec![],
                 batch_executors: Default::default(),
                 parked: None,
+                plan: None,
+                milestone_refills: 0,
             });
             self.save().await?;
         }
@@ -972,10 +994,11 @@ impl Driver {
             .ok_or(core::Error::NotFound)?;
         if now < operation.spec.deadline_ms {
             let kind = operation.spec.kind;
+            let refills = self.active().milestone_refills;
             let limit = if kind == WorkKind::Model {
-                self.active().limits.turns
+                self.active().limits.effective_turns(refills)
             } else {
-                self.active().limits.tool_calls
+                self.active().limits.effective_tool_calls(refills)
             };
             if self.active().budget.charged(kind) >= limit {
                 return Err(DriverError::BudgetExhausted);
@@ -1086,6 +1109,8 @@ impl Driver {
             ended_ms,
             model_calls: active.model_calls,
             budget: active.budget,
+            plan: active.plan,
+            milestone_refills: active.milestone_refills,
         };
         self.journal_mut()
             .finished

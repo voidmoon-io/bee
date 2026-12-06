@@ -66,6 +66,7 @@ pub mod lessons;
 pub mod mcp;
 pub mod metrics;
 pub mod operator;
+pub mod plan;
 pub mod provider;
 pub mod proxy_scope;
 // Proxy-layer events (019). Ungated: transcripts carry them in every build.

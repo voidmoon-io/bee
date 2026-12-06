@@ -33,6 +33,7 @@ pub mod job;
 #[cfg(feature = "repro")]
 pub mod lesson;
 pub mod outcome;
+pub mod plan;
 pub mod render;
 #[cfg(feature = "repro")]
 pub mod repro;
@@ -89,6 +90,9 @@ pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
 /// How a headless run ends (025 US3). **Not** in `DEFAULT_TOOLS`: the episode adds it to a standard
 /// run's surface itself, unless the scenario says `finish = false`.
 pub const RUN_TOOLS: &[&str] = &["finish"];
+
+/// Milestone plan management tool (`plan`, MOON-335).
+pub const PLAN_TOOLS: &[&str] = &["plan"];
 
 /// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
 /// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
@@ -193,6 +197,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || name == "web_fetch"
         || name == "status"
         || RUN_TOOLS.contains(&name)
+        || PLAN_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
@@ -287,6 +292,10 @@ pub struct ToolResult {
     /// Semantic status update emitted by the `status` tool (MOON-331). Presentation-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_update: Option<crate::status::StatusUpdate>,
+    /// Typed milestone plan update emitted by the `plan` tool (MOON-335). Never sent to the model;
+    /// persisted by the durable driver and forwarded to TUI / ACP / GUI front-ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_event: Option<Box<crate::plan::PlanEvent>>,
 }
 
 /// What the `task` tool hands the loop (018, contracts/task-tool.md): which agent, and the task. No
@@ -328,6 +337,7 @@ impl ToolResult {
             attachments: Vec::new(),
             diff: None,
             status_update: None,
+            plan_event: None,
         }
     }
 
@@ -350,6 +360,7 @@ impl ToolResult {
             attachments: Vec::new(),
             diff: None,
             status_update: None,
+            plan_event: None,
         }
     }
 
@@ -408,6 +419,13 @@ impl ToolResult {
     /// This result, with its content marked as coming from `provenance` (019 P1).
     pub fn with_provenance(self, provenance: Provenance) -> Self {
         ToolResult { provenance, ..self }
+    }
+
+    /// Attach a typed [`crate::plan::PlanEvent`] for front-end visibility and durable persistence
+    /// (MOON-335).
+    pub fn with_plan_event(mut self, event: crate::plan::PlanEvent) -> Self {
+        self.plan_event = Some(Box::new(event));
+        self
     }
 }
 
@@ -491,6 +509,9 @@ pub struct ToolDeps {
     /// The session's background jobs (harness-factory 02), shared by `bash` and the job tools. The
     /// session kills them before its scopes go; a subagent gets a table of its own.
     pub jobs: std::sync::Arc<job::JobTable>,
+    /// The session's shared milestone plan (MOON-335), shared by `plan`, `finish`, and the durable
+    /// driver.
+    pub plan: crate::plan::SharedPlan,
     #[cfg(feature = "findings")]
     pub evidence: Option<crate::evidence::EvidenceStore>,
     #[cfg(feature = "repro")]
@@ -1110,7 +1131,8 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => return Ok(None),
         },
         "give_up" => Box::new(ctf::GiveUp),
-        "finish" => Box::new(finish::Finish),
+        "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
+        "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
         "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
         #[cfg(feature = "consult")]
         "consult" => Box::new(consult::ConsultTool::new(

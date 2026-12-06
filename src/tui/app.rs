@@ -169,6 +169,11 @@ pub struct App {
     last_milestone_at: Option<Instant>,
     /// Active circuit-breaker pause `(reason, summary)` awaiting one-key continue (`c`, MOON-334).
     pub paused_breaker: Option<(String, String)>,
+    /// Live milestone plan emitted by the `plan` tool (MOON-335), shown in header/TUI and editable
+    /// by the user.
+    pub plan: Option<crate::plan::Plan>,
+    /// Semantic status state raised by milestone completion (`"milestone"`, MOON-335 / MOON-331).
+    pub status_state: Option<&'static str>,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -230,7 +235,22 @@ impl App {
             status_indicator: None,
             last_milestone_at: None,
             paused_breaker: None,
+            plan: None,
+            status_state: None,
         }
+    }
+
+    /// Edit an existing milestone in the TUI's plan view (MOON-335).
+    pub fn edit_milestone(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        criteria: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(plan) = &mut self.plan else {
+            return Err("no active plan".into());
+        };
+        plan.update(id, title, criteria).map(|_| ())
     }
 
     pub(crate) fn mascot_motion_allowed(&self) -> bool {
@@ -1163,6 +1183,37 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::Proxy(ev) => {
             app.push_line(Role::System, crate::repl::render_proxy_event(&ev))
         }
+        SessionEvent::PlanUpdate(ev) => {
+            app.plan = Some(ev.plan);
+            if let Some(mc) = ev.milestone_completed {
+                let badge = if mc.verified { "verified" } else { "claimed" };
+                let label = format!(
+                    "{}: {}",
+                    bee_core::safe_text::safe_line(&mc.id),
+                    bee_core::safe_text::safe_line(&mc.title)
+                );
+                let update = if mc.verified {
+                    crate::status::StatusUpdate::bee(crate::status::StatusState::Milestone, &label)
+                } else {
+                    crate::status::StatusUpdate::agent(
+                        crate::status::StatusState::Milestone,
+                        &label,
+                    )
+                };
+                app.apply_status_at(update, Instant::now());
+                app.status_state = Some("milestone");
+                app.set_mascot_mood(Mood::Finished);
+                app.chrome_cues.push(Chrome::EpisodePass);
+                app.push_line(
+                    Role::System,
+                    format!(
+                        "milestone completed ({badge}): {} — {}",
+                        bee_core::safe_text::safe_line(&mc.id),
+                        bee_core::safe_text::safe_line(&mc.title)
+                    ),
+                );
+            }
+        }
         // `/clear` dropped the model's message log; the pane holds the only other copy, so it goes
         // too (010). Panels are agent-owned view state rather than conversation, so they stay — the
         // command says "conversation history", and it means it.
@@ -1170,6 +1221,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             app.chat.clear();
             app.pending_tool_calls.clear();
             app.status_indicator = None;
+            app.plan = None;
+            app.status_state = None;
             app.set_mascot_mood(Mood::Idle);
             app.scroll_to_bottom();
         }
@@ -2427,5 +2480,58 @@ mod tests {
             a.take_outbox().is_none(),
             "must not auto-continue when user is typing"
         );
+    }
+
+    #[test]
+    fn plan_update_shows_plan_raises_milestone_state_and_allows_editing() {
+        let mut plan = crate::plan::Plan::default();
+        plan.add(
+            "m1",
+            "Build\x1b[31m core\x1b[0m",
+            "tests pass",
+            Some("true"),
+        )
+        .unwrap();
+        plan.start("m1").unwrap();
+
+        let mut a = app();
+        update(
+            &mut a,
+            Message::session(SessionEvent::PlanUpdate(crate::plan::PlanEvent {
+                plan: plan.clone(),
+                milestone_completed: None,
+            })),
+        );
+        assert!(a.plan.is_some());
+        assert!(a.status_state.is_none());
+        let compact = a.plan.as_ref().unwrap().compact_status_line().unwrap();
+        assert!(!compact.contains('\x1b'));
+        assert!(compact.contains("plan 0/1"));
+
+        // User can edit the milestone in TUI.
+        a.edit_milestone("m1", Some("Build core cleanly"), None)
+            .unwrap();
+        assert_eq!(
+            a.plan.as_ref().unwrap().get("m1").unwrap().title,
+            "Build core cleanly"
+        );
+
+        // Completing a milestone raises the `milestone` state + mascot celebration.
+        let (completed, _) = plan
+            .complete_verified("m1", "true".into(), 0, None)
+            .unwrap();
+        update(
+            &mut a,
+            Message::session(SessionEvent::PlanUpdate(crate::plan::PlanEvent {
+                plan,
+                milestone_completed: Some(completed),
+            })),
+        );
+        assert_eq!(a.status_state, Some("milestone"));
+        assert_eq!(a.mascot_mood, Mood::Finished);
+        assert!(a.chrome_cues.contains(&Chrome::EpisodePass));
+        assert!(chat_lines(&a)
+            .iter()
+            .any(|l| l.contains("milestone completed (verified): m1")));
     }
 }

@@ -67,8 +67,45 @@ pub fn parse(arguments: &Value) -> Option<(FinishOutcome, String)> {
     check(arguments).ok()
 }
 
-/// The `finish` tool.
+/// The `finish` tool (no plan attached — unit struct kept for backwards compatibility).
 pub struct Finish;
+
+impl Finish {
+    /// Build a `finish` tool that respects an active milestone [`crate::plan::SharedPlan`]
+    /// (refusing `outcome = "completed"` while any milestone remains open, MOON-335).
+    pub fn with_plan(plan: crate::plan::SharedPlan) -> FinishWithPlan {
+        FinishWithPlan { plan }
+    }
+}
+
+/// `finish` wired to the session's shared milestone plan (MOON-335).
+pub struct FinishWithPlan {
+    plan: crate::plan::SharedPlan,
+}
+
+fn finish_schema() -> ToolSchema {
+    ToolSchema {
+        name: "finish".to_string(),
+        description: "End this run. Call it once, when the task is complete, or when you cannot \
+                      make further progress. outcome: \"completed\" if the task is done; \
+                      \"blocked\" if something outside your control (access, missing \
+                      information, a broken environment) prevents it; \"abandoned\" if you \
+                      stopped for another reason. summary: what you did, what the result is, \
+                      and anything the operator must know. If a milestone plan exists, \
+                      outcome \"completed\" is refused while any milestone remains open. \
+                      Tool calls after finish in the same turn are not run."
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "outcome": { "type": "string", "enum": ["completed", "blocked", "abandoned"] },
+                "summary": { "type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS }
+            },
+            "required": ["outcome", "summary"],
+            "additionalProperties": false
+        }),
+    }
+}
 
 #[async_trait::async_trait]
 impl Tool for Finish {
@@ -77,31 +114,55 @@ impl Tool for Finish {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: "finish".to_string(),
-            description:
-                "End this run. Call it once, when the task is complete, or when you cannot \
-                          make further progress. outcome: \"completed\" if the task is done; \
-                          \"blocked\" if something outside your control (access, missing \
-                          information, a broken environment) prevents it; \"abandoned\" if you \
-                          stopped for another reason. summary: what you did, what the result is, \
-                          and anything the operator must know. Tool calls after finish in the same \
-                          turn are not run."
-                    .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "outcome": { "type": "string", "enum": ["completed", "blocked", "abandoned"] },
-                    "summary": { "type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS }
-                },
-                "required": ["outcome", "summary"],
-                "additionalProperties": false
-            }),
-        }
+        finish_schema()
     }
 
     async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
         match check(&arguments) {
+            Ok((outcome, _)) => ToolResult::terminal_ok(format!("run finished: {outcome}")),
+            Err(why) => ToolResult::invalid_args("finish", why),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for FinishWithPlan {
+    fn name(&self) -> &'static str {
+        "finish"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        finish_schema()
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        match check(&arguments) {
+            Ok((FinishOutcome::Completed, _)) => {
+                let open: Vec<String> = {
+                    let guard = self.plan.lock().expect("plan lock");
+                    guard
+                        .open_milestones()
+                        .into_iter()
+                        .map(|m| {
+                            format!(
+                                "{} ({})",
+                                bee_core::safe_text::safe_line(&m.id),
+                                bee_core::safe_text::safe_line(&m.title)
+                            )
+                        })
+                        .collect()
+                };
+                if !open.is_empty() {
+                    return ToolResult::error(format!(
+                        "finish: cannot complete while {} milestone(s) remain open: {}. \
+                         Complete or block them with `plan`, or call `finish` with outcome \
+                         \"blocked\" or \"abandoned\" and explain why each open milestone could not be finished.",
+                        open.len(),
+                        open.join(", ")
+                    ));
+                }
+                ToolResult::terminal_ok("run finished: completed")
+            }
             Ok((outcome, _)) => ToolResult::terminal_ok(format!("run finished: {outcome}")),
             Err(why) => ToolResult::invalid_args("finish", why),
         }

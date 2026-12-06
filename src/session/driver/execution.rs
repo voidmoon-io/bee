@@ -45,6 +45,13 @@ impl Driver {
         }
         output.info(&format!("durable submission admitted: {request}"));
         let active = self.active();
+        if let Some(saved_plan) = &active.plan {
+            *registry.deps().plan.lock().expect("plan lock") = saved_plan.clone();
+            output.plan_event(&crate::plan::PlanEvent {
+                plan: saved_plan.clone(),
+                milestone_completed: None,
+            });
+        }
         let previous = Report {
             request_id: active.request_id.clone(),
             status: EpisodeStatus::Completed,
@@ -54,6 +61,8 @@ impl Driver {
             ended_ms: active.started_ms,
             model_calls: active.model_calls,
             budget: active.budget.clone(),
+            plan: active.plan.clone(),
+            milestone_refills: active.milestone_refills,
         };
         self.replay_report(&previous, registry, output)?;
         if let Step::Model { chunks, .. } = &self.active().step {
@@ -262,7 +271,11 @@ impl Driver {
                 }
             );
             self.sync_inputs(output, inject).await?;
-            if self.active().model_calls >= self.active().limits.turns {
+            let turn_limit = self
+                .active()
+                .limits
+                .effective_turns(self.active().milestone_refills);
+            if self.active().model_calls >= turn_limit {
                 if let Step::Model {
                     operation: Some(id),
                     ..
@@ -318,9 +331,11 @@ impl Driver {
             }
             match self.active().step.clone() {
                 Step::Model { operation, .. } => {
-                    if operation.is_none()
-                        && self.active().model_calls >= self.active().limits.turns
-                    {
+                    let turn_limit = self
+                        .active()
+                        .limits
+                        .effective_turns(self.active().milestone_refills);
+                    if operation.is_none() && self.active().model_calls >= turn_limit {
                         return Err(DriverError::BudgetExhausted);
                     }
                     let turn_no = self.active().model_calls;
@@ -380,7 +395,11 @@ impl Driver {
                         self.state.committed().operation(id).unwrap().phase,
                         Phase::Ready
                     ) {
-                        if self.active().model_calls >= self.active().limits.turns {
+                        let turn_limit = self
+                            .active()
+                            .limits
+                            .effective_turns(self.active().milestone_refills);
+                        if self.active().model_calls >= turn_limit {
                             return Err(DriverError::BudgetExhausted);
                         }
                         for entry in self.state.committed().entries() {
@@ -808,6 +827,16 @@ impl Driver {
                     if let Some(script) = self.active_mut().scripts.last_mut() {
                         script.record_child_provenance(&result.provenance);
                         script.child_delivered();
+                    }
+                    if let Some(ref ev) = result.plan_event {
+                        *registry.deps().plan.lock().expect("plan lock") = ev.plan.clone();
+                        let refills = ev
+                            .plan
+                            .completed_refills
+                            .min(crate::plan::MAX_MILESTONE_REFILLS);
+                        let active = self.active_mut();
+                        active.plan = Some(ev.plan.clone());
+                        active.milestone_refills = refills;
                     }
                     self.save().await?;
                     match &parent_call_id {

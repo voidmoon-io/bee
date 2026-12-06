@@ -220,6 +220,12 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
     if !app.model_id.is_empty() {
         left.push(Span::styled(format!("  {}", app.model_id), dim_style()));
     }
+    if let Some(plan_summary) = app.plan.as_ref().and_then(|p| p.compact_status_line()) {
+        left.push(Span::styled(
+            format!("  ·  {plan_summary}"),
+            role_style(ThemeRole::Info),
+        ));
+    }
     let mut right: Vec<Span<'_>> = Vec::new();
     if app.turn == TurnState::Streaming {
         // A motionless session gets a full, still comb: state shown, nothing moving (FR-006c's

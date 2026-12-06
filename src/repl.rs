@@ -115,6 +115,9 @@ pub struct ReplConfig {
     /// Ordinary session continuity record store (`--resume`, `--fork`, `/undo`). `None` disables
     /// on-disk session history persistence (e.g. unit tests and durable sessions).
     pub history: Option<crate::session::history::SessionHistoryHandle>,
+    /// Optional shared model handle used to spawn background precomputed compaction when
+    /// `[context] precompute = true` (MOON-347).
+    pub precompute_model: Option<Arc<dyn Model>>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -255,6 +258,7 @@ impl Default for ReplConfig {
             configured_models: Vec::new(),
             state: Mutex::new(ReplState::default()),
             history: None,
+            precompute_model: None,
         }
     }
 }
@@ -853,10 +857,22 @@ pub async fn run_exchange_with_attachments(
     // reason and reasoning seen so far.
     macro_rules! end {
         ($outcome:expr) => {{
+            let outcome = $outcome;
+            if matches!(
+                outcome,
+                ExchangeOutcome::ApiError(_)
+                    | ExchangeOutcome::ContextExhausted(_)
+                    | ExchangeOutcome::Stuck { .. }
+                    | ExchangeOutcome::Terminated(_)
+            ) {
+                if let Some(ctx) = lock_state(config).context.as_mut() {
+                    ctx.cancel_precompute();
+                }
+            }
             return ExchangeResult {
                 #[cfg(feature = "durable-sessions")]
                 durable_budget: None,
-                outcome: $outcome,
+                outcome,
                 model_calls,
                 tool_calls,
                 denials,
@@ -1369,7 +1385,11 @@ pub async fn run_exchange_with_attachments(
                             &tc.id,
                             crate::context::compact::CallNote::from_outcome(tc, &outcome),
                         );
-                        ctx.cap(&result.content, result.original_len)
+                        ctx.cap_with_receipt(
+                            &result.content,
+                            result.original_len,
+                            result.receipt_id.as_deref(),
+                        )
                     }
                     None => result.content.clone(),
                 };
@@ -1441,6 +1461,18 @@ pub async fn run_exchange_with_attachments(
             calls: recorded,
             duration_ms: turn_start.elapsed().as_millis() as u64,
         });
+        if let Some(pm) = config.precompute_model.as_ref() {
+            if let Some(ctx) = lock_state(config).context.as_mut() {
+                ctx.maybe_precompute(
+                    conversation,
+                    &schemas,
+                    pm.clone(),
+                    Instant::now() + SUMMARY_TIMEOUT,
+                    None,
+                    recorder.cloned(),
+                );
+            }
+        }
         // Loop back — feed the tool results to the model for another turn.
     }
 

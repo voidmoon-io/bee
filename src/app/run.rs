@@ -304,6 +304,7 @@ async fn run(args: RunArgs) -> ExitCode {
         Ok(s) => s,
         Err(e) => return session::fail(CMD, &e),
     };
+    let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
 
     let episode_options = EpisodeOptions {
         http_scope_advisory: args.http_scope_advisory,
@@ -319,6 +320,7 @@ async fn run(args: RunArgs) -> ExitCode {
         models: session.models.clone(),
         lessons: cfg.lessons.clone(),
         source_worker: None,
+        precompute_model: Some(model.clone()),
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
     // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.
@@ -366,7 +368,7 @@ async fn run(args: RunArgs) -> ExitCode {
     let transcript = if let Some(durable) = durable {
         let controls = durable.clone();
         let running = bee::episode::run_durable_episode(
-            session.model.as_ref(),
+            model.as_ref(),
             &scenario,
             session.key_env.as_deref(),
             progress_sink(args.quiet),
@@ -399,7 +401,7 @@ async fn run(args: RunArgs) -> ExitCode {
         }
     } else {
         run_episode_with(
-            session.model.as_ref(),
+            model.as_ref(),
             &scenario,
             session.key_env.as_deref(),
             progress_sink(args.quiet),
@@ -409,7 +411,7 @@ async fn run(args: RunArgs) -> ExitCode {
     };
     #[cfg(not(feature = "durable-sessions"))]
     let transcript = run_episode_with(
-        session.model.as_ref(),
+        model.as_ref(),
         &scenario,
         session.key_env.as_deref(),
         progress_sink(args.quiet),

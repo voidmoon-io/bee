@@ -36,6 +36,18 @@ pub(crate) fn char_floor(s: &str, n: usize) -> usize {
     end
 }
 
+/// The smallest char boundary of `s` at or above `n` — a cut there never splits a multi-byte sequence.
+pub(crate) fn char_ceil(s: &str, n: usize) -> usize {
+    if n >= s.len() {
+        return s.len();
+    }
+    let mut start = n;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
 /// How an episode ended (research H10). US3 adds `Captured`/`NotCaptured`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

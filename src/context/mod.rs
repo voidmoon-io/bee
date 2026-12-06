@@ -13,15 +13,20 @@
 pub mod budget;
 pub mod compact;
 pub mod config;
+pub mod precompute;
 pub mod summary;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use crate::metrics::Recorder;
 use crate::provider::{Conversation, Message, Model, ToolSchema, Usage};
+use crate::spend::SpendCap;
 use crate::transcript::{CompactionEvent, CompactionKind};
 
 use compact::{CallNote, TurnSpan};
+use precompute::{PrecomputeJob, PrecomputeKey, PrecomputeSlot};
 use summary::SummaryState;
 
 pub use budget::{ContextBudget, WindowSource};
@@ -48,6 +53,9 @@ pub struct Prepared {
     /// What a summary call made while preparing cost (FR-013): the loop adds it to the session's
     /// usage. The events themselves come from [`ContextManager::take_events`].
     pub summary_usage: Option<Usage>,
+    /// True when `summary_usage` came from a background precomputed summary whose cost was
+    /// already charged to `SpendCap` and logged under `"compaction_precompute"` (MOON-347).
+    pub summary_already_billed: bool,
 }
 
 /// The request cannot be brought within the context budget (FR-002, FR-014).
@@ -80,6 +88,10 @@ pub struct ContextManager {
     /// Turns removed so far, as the marker states.
     removed: u32,
     events: Vec<CompactionEvent>,
+    /// Timestamp of the last completed model turn, for cache-TTL-aware precomputation (MOON-347).
+    last_model_turn_at: Option<Instant>,
+    /// Single background precomputed compaction slot (aborted on drop/reset/error/fork).
+    precompute: PrecomputeSlot,
 }
 
 impl ContextManager {
@@ -122,6 +134,8 @@ impl ContextManager {
                 turns_gone: 0,
                 removed: 0,
                 events: Vec::new(),
+                last_model_turn_at: None,
+                precompute: PrecomputeSlot::default(),
             },
             notice,
         ))
@@ -137,10 +151,12 @@ impl ContextManager {
         model_id: &str,
     ) -> Result<Option<String>, ConfigError> {
         let (fresh, notice) = Self::for_session(inputs, None, model_id)?;
+        self.precompute.cancel();
         self.cfg = fresh.cfg;
         self.budget = fresh.budget;
         self.ratio = fresh.ratio;
         self.last_media_tokens = 0;
+        self.last_model_turn_at = None;
         Ok(notice)
     }
 
@@ -161,21 +177,92 @@ impl ContextManager {
         (self.cfg.result_cap_bytes as usize).min(share as usize)
     }
 
-    /// `content` as the model should see it (FR-020, FR-021). A result within the cap is returned
-    /// unchanged; a longer one is cut on a char boundary and marked with its original size —
-    /// `original_len` when the tool had already cut it. The record keeps the tool's result (FR-022).
+    /// `content` as the model should see it (FR-020, FR-021, MOON-346). A result within the cap is
+    /// returned unchanged; a longer one keeps a UTF-8- and line-boundary-safe **head + tail**
+    /// preview (split by `result_head_share`, default 35% head / 65% tail) with an omission marker
+    /// stating omitted bytes/lines, shown vs original size, and (when active) the `receipt_id` to
+    /// slice via `receipt_get`. The record keeps the tool's full result (FR-022).
     pub fn cap(&self, content: &str, original_len: Option<usize>) -> String {
+        self.cap_with_receipt(content, original_len, None)
+    }
+
+    /// [`cap`](Self::cap), optionally naming the harness-issued `receipt_id` in the omission
+    /// marker so the model can inspect omitted bytes via `receipt_get` without re-running the tool.
+    pub fn cap_with_receipt(
+        &self,
+        content: &str,
+        original_len: Option<usize>,
+        receipt_id: Option<&str>,
+    ) -> String {
         let cap = self.result_cap();
         if content.len() <= cap {
             return content.to_string();
         }
-        let end = crate::transcript::char_floor(content, cap);
         let original = original_len.unwrap_or(content.len()).max(content.len());
-        format!(
-            "{}\n[bee: showing {end} of {original} bytes — request a narrower range (line offset, \
-             filter, smaller search) to see more]",
-            &content[..end]
-        )
+        let head_budget = ((cap as f64) * f64::from(self.cfg.result_head_share))
+            .round()
+            .clamp(0.0, cap as f64) as usize;
+        let tail_budget = cap.saturating_sub(head_budget);
+
+        let mut head_end = crate::transcript::char_floor(content, head_budget);
+        let mut tail_start =
+            crate::transcript::char_ceil(content, content.len().saturating_sub(tail_budget));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+
+        // Snap to clean line boundaries when newlines exist nearby (losing at most 20% of each
+        // half's budget) so multi-line logs and stack traces are never chopped mid-line.
+        if head_end > 0 {
+            let min_head = head_end.saturating_sub(head_budget / 5);
+            if let Some(nl) = content[..head_end].rfind('\n') {
+                if nl + 1 >= min_head {
+                    head_end = nl + 1;
+                }
+            }
+        }
+        if tail_start < content.len() {
+            let max_tail = (tail_start + tail_budget / 5).min(content.len());
+            if let Some(rel) = content[tail_start..max_tail].find('\n') {
+                let snapped = tail_start + rel + 1;
+                if snapped < content.len() {
+                    tail_start = snapped;
+                }
+            }
+        }
+
+        let head = &content[..head_end];
+        let tail = &content[tail_start..];
+        let shown_bytes = head.len() + tail.len();
+        let omitted_bytes = original.saturating_sub(shown_bytes);
+        let total_lines = count_lines(content);
+        let omitted_lines = count_lines(&content[head_end..tail_start]);
+
+        let guidance = match receipt_id {
+            Some(id) => {
+                format!("inspect omitted output via receipt_get(id=\"{id}\", offset/limit or grep)")
+            }
+            None => "request a narrower range (line offset, filter, smaller search) to see more"
+                .to_string(),
+        };
+        let marker = format!(
+            "[bee: omitted {omitted_bytes} bytes ({omitted_lines} lines) — showing {shown_bytes} \
+             of {original} bytes ({total_lines} lines); {guidance}]"
+        );
+
+        let mut out = String::with_capacity(shown_bytes + marker.len() + 4);
+        out.push_str(head);
+        if !head.is_empty() && !head.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&marker);
+        if !tail.is_empty() {
+            if !tail.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(tail);
+        }
+        out
     }
 
     /// Record what `call_id`'s stub would say, when its result is pushed (R5).
@@ -215,8 +302,11 @@ impl ContextManager {
         turn: u32,
     ) -> Result<Prepared, ContextExhausted> {
         let mut summary_usage = None;
+        let mut summary_already_billed = false;
         if self.cfg.compaction {
-            summary_usage = self.compact(convo, tools, model, deadline, turn).await;
+            let (usage, billed) = self.compact(convo, tools, model, deadline, turn).await;
+            summary_usage = usage;
+            summary_already_billed = billed;
         }
         let sent_bytes = budget::estimate_bytes(convo, tools);
         let media_tokens = budget::estimate_media_tokens(convo);
@@ -237,30 +327,55 @@ impl ContextManager {
             estimate_tokens,
             sent_bytes,
             summary_usage,
+            summary_already_billed,
         })
     }
 
-    /// Elide, then summarize or remove, as the thresholds call for. Returns the summary call's usage.
-    async fn compact(
-        &mut self,
-        convo: &mut Conversation,
-        tools: &[ToolSchema],
-        model: &dyn Model,
-        deadline: Instant,
-        turn: u32,
-    ) -> Option<Usage> {
-        let b = f64::from(self.budget.tokens());
-        let soft = (b * f64::from(self.cfg.soft)) as u32;
-        let hard = (b * f64::from(self.cfg.hard)) as u32;
-        let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
+    /// Cancel and discard any pending or cached background precomputed compaction (MOON-347).
+    pub fn cancel_precompute(&mut self) {
+        self.precompute.cancel();
+    }
 
-        let mut text_bytes = budget::estimate_bytes(convo, tools);
-        let mut media_tokens = budget::estimate_media_tokens(convo);
-        let total_tokens =
-            |tb: usize, mt: u32, ratio: f32| budget::tokens(tb, ratio).saturating_add(mt);
-        if total_tokens(text_bytes, media_tokens, self.ratio) < soft {
+    /// True if a background precompute task is currently running.
+    pub fn has_pending_precompute(&mut self) -> bool {
+        self.precompute.is_in_flight()
+    }
+
+    /// True if a completed precomputed summary is cached and ready to swap in.
+    pub fn has_ready_precompute(&mut self) -> bool {
+        self.precompute.has_ready()
+    }
+
+    /// Compute whether `convo` is eligible for cache-aware background precomputed compaction at
+    /// `now` without mutating `convo` (preserving the live prompt cache prefix, MOON-347).
+    pub fn plan_precompute(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        now: Instant,
+        deadline: Instant,
+    ) -> Option<PrecomputeJob> {
+        if !self.cfg.compaction || !self.cfg.precompute {
             return None;
         }
+        // Cache-TTL gate: skip precompute if the provider prompt cache is already cold.
+        if let Some(last) = self.last_model_turn_at {
+            if now.saturating_duration_since(last) > Duration::from_secs(self.cfg.cache_ttl_secs) {
+                return None;
+            }
+        }
+        let b = f64::from(self.budget.tokens());
+        let hard = (b * f64::from(self.cfg.hard)) as u32;
+        let lead = (b * f64::from(self.cfg.hard - self.cfg.precompute_lead)) as u32;
+        let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
+
+        let text_bytes = budget::estimate_bytes(convo, tools);
+        let media_tokens = budget::estimate_media_tokens(convo);
+        let est = budget::tokens(text_bytes, self.ratio).saturating_add(media_tokens);
+        if est < lead || est >= hard {
+            return None;
+        }
+
         let preamble = convo.messages.len().min(1);
         let head_end = (preamble + self.head_len()).min(convo.messages.len());
         let spans = compact::segment(convo, head_end);
@@ -273,6 +388,151 @@ impl ContextManager {
         );
         if recent == 0 {
             return None;
+        }
+
+        let middle = &spans[..recent];
+        let mut fold = 0;
+        let mut freed_text = 0usize;
+        let mut freed_media = 0u32;
+        for span in middle {
+            fold += 1;
+            freed_text += compact::span_bytes(convo, *span);
+            freed_media = freed_media.saturating_add(compact::span_media_tokens(convo, *span));
+            let remaining = budget::tokens(text_bytes.saturating_sub(freed_text), self.ratio)
+                .saturating_add(media_tokens.saturating_sub(freed_media));
+            if remaining <= target_tokens {
+                break;
+            }
+        }
+        if fold == 0 {
+            return None;
+        }
+        let folded: Vec<TurnSpan> = middle[..fold].to_vec();
+        let fold_end = folded[fold - 1].end;
+        let (first_turn, last_turn) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
+        let conversation_hash = precompute::prefix_hash(
+            convo,
+            fold_end,
+            self.summary.as_ref(),
+            self.head_marker,
+            self.removed,
+        );
+        let key = PrecomputeKey {
+            preamble,
+            fold_end,
+            fold_count: fold,
+            first_turn,
+            last_turn,
+            conversation_hash,
+        };
+        if self.precompute.covers(&key) {
+            return None;
+        }
+
+        let mut prev = self.summary.as_ref().map(|s| s.text.clone());
+        if self.head_marker {
+            let marker = compact::removal_marker(self.removed);
+            prev = Some(match prev {
+                Some(p) => format!("{p}\n{marker}"),
+                None => marker,
+            });
+        }
+        let words = (b * f64::from(self.cfg.summary_share) * 0.75) as u32;
+        let request =
+            summary::render_request(prev.as_deref(), convo, &folded, first_turn, &self.notes);
+        let max_bytes = self.share_bytes(self.cfg.summary_share);
+
+        Some(PrecomputeJob {
+            key,
+            system: summary::system_prompt(words),
+            request,
+            max_bytes,
+            deadline,
+        })
+    }
+
+    /// Spawn at most one background summarization task if `[context] precompute = true`, context
+    /// crossed `hard - precompute_lead`, the prompt cache is still hot, and `spend` is not
+    /// exhausted (MOON-347). Returns `true` iff a new background task was spawned.
+    pub fn maybe_precompute(
+        &mut self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        model: Arc<dyn Model>,
+        deadline: Instant,
+        spend: Option<SpendCap>,
+        metrics: Option<Recorder>,
+    ) -> bool {
+        self.maybe_precompute_at(
+            convo,
+            tools,
+            model,
+            Instant::now(),
+            deadline,
+            spend,
+            metrics,
+        )
+    }
+
+    /// [`maybe_precompute`](Self::maybe_precompute) with an explicit `now` timestamp (for
+    /// deterministic cache-TTL tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_precompute_at(
+        &mut self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        model: Arc<dyn Model>,
+        now: Instant,
+        deadline: Instant,
+        spend: Option<SpendCap>,
+        metrics: Option<Recorder>,
+    ) -> bool {
+        if self.precompute.is_in_flight() {
+            return false;
+        }
+        if spend.as_ref().and_then(SpendCap::exhausted).is_some() {
+            return false;
+        }
+        let Some(job) = self.plan_precompute(convo, tools, now, deadline) else {
+            return false;
+        };
+        self.precompute.spawn(job, model, spend, metrics);
+        true
+    }
+
+    /// Elide, then summarize or remove, as the thresholds call for. Returns `(usage, already_billed)`.
+    async fn compact(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> (Option<Usage>, bool) {
+        let b = f64::from(self.budget.tokens());
+        let soft = (b * f64::from(self.cfg.soft)) as u32;
+        let hard = (b * f64::from(self.cfg.hard)) as u32;
+        let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
+
+        let mut text_bytes = budget::estimate_bytes(convo, tools);
+        let mut media_tokens = budget::estimate_media_tokens(convo);
+        let total_tokens =
+            |tb: usize, mt: u32, ratio: f32| budget::tokens(tb, ratio).saturating_add(mt);
+        if total_tokens(text_bytes, media_tokens, self.ratio) < soft {
+            return (None, false);
+        }
+        let preamble = convo.messages.len().min(1);
+        let head_end = (preamble + self.head_len()).min(convo.messages.len());
+        let spans = compact::segment(convo, head_end);
+        let recent = compact::recent_start(
+            convo,
+            &spans,
+            self.ratio,
+            self.budget.tokens(),
+            self.cfg.recent_share,
+        );
+        if recent == 0 {
+            return (None, false);
         }
         let middle_end = spans[recent].start;
 
@@ -304,10 +564,88 @@ impl ContextManager {
             });
         }
         if after_elide < hard {
-            return None;
+            return (None, false);
         }
 
-        // 2. Summarize the oldest middle turns, enough to reach the target (R6).
+        // 2a. Cache-aware precomputed summary swap-in (MOON-347): if a background candidate covers
+        //     a valid middle prefix whose hash still matches and whose summary respects
+        //     `summary_share` and leaves the remaining conversation within budget, swap it in
+        //     immediately with zero extra LLM wait.
+        let max_bytes = self.share_bytes(self.cfg.summary_share);
+        let before = after_elide;
+        let cur_summary = self.summary.clone();
+        let cur_head_marker = self.head_marker;
+        let cur_removed = self.removed;
+        if let Some(candidate) = self
+            .precompute
+            .take_valid(|key| {
+                key.preamble == preamble
+                    && key.fold_end <= middle_end
+                    && key.fold_end <= convo.messages.len()
+                    && precompute::prefix_hash(
+                        convo,
+                        key.fold_end,
+                        cur_summary.as_ref(),
+                        cur_head_marker,
+                        cur_removed,
+                    ) == key.conversation_hash
+            })
+            .await
+        {
+            if candidate.text.len() <= max_bytes {
+                // Verify swapping in the candidate keeps the remaining conversation within budget.
+                let state = SummaryState::next(
+                    self.summary.as_ref(),
+                    candidate.text.clone(),
+                    candidate.key.first_turn,
+                    candidate.key.last_turn,
+                );
+                let summary_msg_bytes = state.message_text().len();
+                let removed_text: usize = convo.messages[preamble..candidate.key.fold_end]
+                    .iter()
+                    .map(budget::message_bytes)
+                    .sum();
+                let removed_media: u32 = convo.messages[preamble..candidate.key.fold_end]
+                    .iter()
+                    .map(budget::message_media_tokens)
+                    .fold(0u32, u32::saturating_add);
+                let projected = total_tokens(
+                    text_bytes.saturating_sub(removed_text) + summary_msg_bytes,
+                    media_tokens.saturating_sub(removed_media),
+                    self.ratio,
+                );
+                if projected <= self.budget.tokens() {
+                    self.turns_gone += candidate.key.fold_count as u32;
+                    convo.messages.drain(preamble..candidate.key.fold_end);
+                    convo.messages.insert(
+                        preamble,
+                        Message::User {
+                            text: state.message_text(),
+                            attachments: Vec::new(),
+                        },
+                    );
+                    self.summary = Some(state);
+                    self.head_summary = true;
+                    self.head_marker = false;
+                    self.precompute.cancel();
+                    self.events.push(CompactionEvent {
+                        turn,
+                        kind: CompactionKind::Summarized,
+                        items: candidate.key.fold_count as u32,
+                        turns: Some((candidate.key.first_turn, candidate.key.last_turn)),
+                        before_tokens: before,
+                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+                        usage: candidate.usage,
+                        error: None,
+                    });
+                    return (candidate.usage, candidate.billed);
+                }
+            }
+        }
+        // Any remaining stale precompute is discarded before synchronous compaction runs.
+        self.precompute.cancel();
+
+        // 2b. Synchronous fallback: summarize the oldest middle turns to reach the target (R6).
         let middle = &spans[..recent];
         let mut fold = 0;
         let mut freed_text = 0usize;
@@ -328,7 +666,6 @@ impl ContextManager {
         let folded: Vec<TurnSpan> = middle[..fold].to_vec();
         let fold_end = folded[fold - 1].end;
         let (first, last) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
-        let before = after_elide;
 
         let mut prev = self.summary.as_ref().map(|s| s.text.clone());
         if self.head_marker {
@@ -340,7 +677,6 @@ impl ContextManager {
         }
         let words = (b * f64::from(self.cfg.summary_share) * 0.75) as u32;
         let request = summary::render_request(prev.as_deref(), convo, &folded, first, &self.notes);
-        let max_bytes = self.share_bytes(self.cfg.summary_share);
         let outcome = summary::summarize(
             model,
             summary::system_prompt(words),
@@ -376,7 +712,7 @@ impl ContextManager {
                     usage,
                     error: None,
                 });
-                usage
+                (usage, false)
             }
             Err(error) => {
                 // 3. Remove instead, keeping the summary and leaving one marker (R7).
@@ -403,14 +739,21 @@ impl ContextManager {
                     usage: None,
                     error: Some(error),
                 });
-                None
+                (None, false)
             }
         }
     }
 
-    /// Recalibrate the estimator from what the provider reported for the request just sent (R2).
+    /// Recalibrate the estimator from what the provider reported for the request just sent (R2),
+    /// and stamp the last model turn time for cache-TTL-aware precomputation (MOON-347).
     pub fn observe(&mut self, sent_bytes: usize, usage: Option<&Usage>) {
+        self.observe_at(sent_bytes, usage, Instant::now());
+    }
+
+    /// [`observe`](Self::observe) with an explicit `at` timestamp (for deterministic cache-TTL tests).
+    pub fn observe_at(&mut self, sent_bytes: usize, usage: Option<&Usage>, at: Instant) {
         let media_tokens = std::mem::take(&mut self.last_media_tokens);
+        self.last_model_turn_at = Some(at);
         if let Some(u) = usage {
             self.ratio = budget::recalibrate_text(self.ratio, sent_bytes, media_tokens, u);
         }
@@ -422,9 +765,11 @@ impl ContextManager {
     }
 
     /// Forget per-conversation state (`/clear`, FR-019). The calibrated ratio is kept: it describes the
-    /// model, not the conversation.
+    /// model, not the conversation. Any in-flight background precompute task is aborted.
     pub fn reset(&mut self) {
+        self.precompute.cancel();
         self.last_media_tokens = 0;
+        self.last_model_turn_at = None;
         self.notes.clear();
         self.summary = None;
         self.head_summary = false;
@@ -432,6 +777,19 @@ impl ContextManager {
         self.turns_gone = 0;
         self.removed = 0;
         self.events.clear();
+    }
+}
+
+/// Count logical lines in `s` (`0` for empty, otherwise newline count plus trailing partial line).
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let newlines = s.bytes().filter(|&b| b == b'\n').count();
+    if s.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
     }
 }
 

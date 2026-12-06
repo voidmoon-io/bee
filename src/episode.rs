@@ -58,6 +58,9 @@ pub struct LoopOptions {
     /// Harness notes for the first model call, ahead of anything the loop queues itself
     /// (harness-factory 04: the lessons injected for this target).
     pub notes: Vec<HarnessNote>,
+    /// Optional shared model handle used to spawn background precomputed compaction when
+    /// `[context] precompute = true` (MOON-347).
+    pub precompute_model: Option<std::sync::Arc<dyn Model>>,
 }
 
 impl Default for LoopOptions {
@@ -76,6 +79,7 @@ impl Default for LoopOptions {
             budget: None,
             spend: None,
             notes: Vec::new(),
+            precompute_model: None,
         }
     }
 }
@@ -444,6 +448,11 @@ pub async fn run_loop(
         if let Some(u) = prepared.summary_usage {
             usage_total = Some(usage_total.map_or(u, |acc| acc + u));
             summary_usage = Some(summary_usage.map_or(u, |acc| acc + u));
+            if !prepared.summary_already_billed {
+                if let Some(cap) = &opts.spend {
+                    cap.record(model.id(), &u);
+                }
+            }
         }
 
         let call_start = Instant::now();
@@ -749,8 +758,12 @@ pub async fn run_loop(
                 convo.push(Message::ToolResult {
                     call_id: tc.id.clone(),
                     name: tc.name.clone(),
-                    // The model sees the capped result; the record keeps the tool's own (025 FR-022).
-                    content: ctx.cap(&result.content, result.original_len),
+                    // The model sees the capped head+tail preview; the record keeps the tool's own (025 FR-022, MOON-346).
+                    content: ctx.cap_with_receipt(
+                        &result.content,
+                        result.original_len,
+                        result.receipt_id.as_deref(),
+                    ),
                     is_error: result.is_error,
                     provenance: result.provenance.clone(),
                     attachments: result.attachments.clone(),
@@ -860,7 +873,22 @@ pub async fn run_loop(
             calls: recorded,
             duration_ms: ms_since(turn_start),
         });
+        // While the prompt cache is still hot, opportunistically precompute the middle-region
+        // summary in the background once estimated tokens cross `hard - precompute_lead` (MOON-347).
+        if let Some(pm) = opts.precompute_model.as_ref() {
+            ctx.maybe_precompute(
+                &convo,
+                &schemas,
+                pm.clone(),
+                deadline,
+                opts.spend.clone(),
+                opts.metrics.clone(),
+            );
+        }
     }
+
+    // Cancel any in-flight background precompute task on episode exit (zero orphan tasks).
+    ctx.cancel_precompute();
 
     emit(
         opts,
@@ -1055,7 +1083,7 @@ fn write_with_parents(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 
 /// Operator choices for one episode that the scenario file does not carry: command-line flags, and
 /// settings from the operator's own configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EpisodeOptions {
     /// `--http-scope-advisory`: run `[policy.http]` interception even though the kernel will not
     /// block (host mode, a build without `enforce`, or an observe-mode policy) — research R17.
@@ -1080,6 +1108,26 @@ pub struct EpisodeOptions {
     /// The executable the source worker runs as (`source_pin`, `repro_run`, lesson rechecks).
     /// `None`: bee's own executable. A test harness points it at the built `bee`.
     pub source_worker: Option<std::path::PathBuf>,
+    /// Optional shared model handle enabling background precomputed compaction when
+    /// `[context] precompute = true` (MOON-347).
+    pub precompute_model: Option<std::sync::Arc<dyn Model>>,
+}
+
+impl std::fmt::Debug for EpisodeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EpisodeOptions")
+            .field("http_scope_advisory", &self.http_scope_advisory)
+            .field("context", &self.context)
+            .field("stuck", &self.stuck)
+            .field("enforcement", &self.enforcement)
+            .field("delegation", &self.delegation)
+            .field("accounts", &self.accounts)
+            .field("models", &self.models)
+            .field("lessons", &self.lessons)
+            .field("source_worker", &self.source_worker)
+            .field("precompute_model", &self.precompute_model.is_some())
+            .finish()
+    }
 }
 
 /// Run a full episode: build the sandbox (a real bee scope under `--features enforce`), materialize
@@ -1185,6 +1233,7 @@ async fn run_episode_inner(
         ),
         context: eopts.context,
         stuck: eopts.stuck,
+        precompute_model: eopts.precompute_model.clone(),
         ..LoopOptions::default()
     };
 

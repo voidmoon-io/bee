@@ -274,3 +274,143 @@ async fn episode_transcript_preserves_resolvable_receipt_ids() {
     let store = EvidenceStore::new(root.path().join("findings/evidence"), "reviewer");
     assert_eq!(store.get(id).unwrap().result.content, "transcript-evidence");
 }
+
+#[tokio::test]
+async fn receipt_get_slices_by_lines_bytes_grep_and_preserves_provenance() {
+    let root = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::new(root.path().join("evidence"), "slice-test");
+
+    // 1. Remote provenance receipt with multi-byte UTF-8 and an oversized single-line match.
+    let huge_match_line = format!("ERROR: {}", "€".repeat(2_000)); // 6,007 bytes
+    let body = format!(
+        "header line 1\ncontext before\n{huge_match_line}\ncontext after\n€€€ tail line 5\n"
+    );
+    let remote_res =
+        ToolResult::ok(body.clone()).with_provenance(bee::provider::Provenance::Remote {
+            source: "mcp:logs".into(),
+        });
+    let remote_id = store
+        .record(&call("mcp__logs__tail", json!({})), &remote_res)
+        .unwrap();
+
+    // 2. Child provenance receipt for line slicing.
+    let child_body: String = (1..=50)
+        .map(|i| format!("log-line-{i:02}: status=ok\n"))
+        .collect();
+    let child_res = ToolResult::ok(child_body).with_provenance(bee::provider::Provenance::Child);
+    let child_id = store
+        .record(&call("bash", json!({"command": "cat log"})), &child_res)
+        .unwrap();
+
+    let mut reg = ToolRegistry::new();
+    reg.enable_evidence(store);
+    let sb = Sandbox::host(Vec::new());
+
+    fn strip_banner(content: &str) -> &str {
+        if let Some(rest) = content.strip_prefix("[Bee receipt:") {
+            rest.split_once('\n').map_or(content, |(_, body)| body)
+        } else {
+            content
+        }
+    }
+
+    // Line range slice on Child receipt preserves Provenance::Child and nonced framing.
+    let line_slice = reg
+        .execute(
+            &call(
+                "receipt_get",
+                json!({"id": child_id, "offset": 10, "limit": 5, "mode": "lines"}),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!line_slice.is_error, "{}", line_slice.content);
+    assert_eq!(line_slice.provenance, bee::provider::Provenance::Child);
+    let parsed: serde_json::Value =
+        serde_json::from_str(strip_banner(&line_slice.content)).unwrap();
+    assert_eq!(parsed["mode"], "lines");
+    assert_eq!(parsed["start_line"], 10);
+    assert_eq!(parsed["end_line"], 14);
+    assert_eq!(parsed["has_more"], true);
+    let slice_text = parsed["slice"].as_str().unwrap();
+    assert!(slice_text.contains("10: log-line-10"));
+    assert!(slice_text.contains("14: log-line-14"));
+    assert!(!slice_text.contains("15: log-line-15"));
+    let framed = bee::provider::framing::frame_tool_result(
+        "receipt_get",
+        &line_slice.content,
+        line_slice.is_error,
+        &line_slice.provenance,
+        "nonce-child",
+    );
+    assert!(framed.contains("<untrusted-data source=\"tool:receipt_get\" nonce=\"nonce-child\">"));
+
+    // Byte range slice on multi-byte UTF-8 Remote receipt never splits a char and preserves Remote provenance.
+    let byte_slice = reg
+        .execute(
+            &call(
+                "receipt_get",
+                json!({"id": remote_id, "offset": 35, "limit": 40, "mode": "bytes"}),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!byte_slice.is_error, "{}", byte_slice.content);
+    assert_eq!(
+        byte_slice.provenance,
+        bee::provider::Provenance::Remote {
+            source: "mcp:logs".into()
+        }
+    );
+    let parsed_bytes: serde_json::Value =
+        serde_json::from_str(strip_banner(&byte_slice.content)).unwrap();
+    assert_eq!(parsed_bytes["mode"], "bytes");
+    assert!(parsed_bytes["slice"].as_str().unwrap().len() <= 40);
+    let framed_remote = bee::provider::framing::frame_tool_result(
+        "receipt_get",
+        &byte_slice.content,
+        byte_slice.is_error,
+        &byte_slice.provenance,
+        "nonce-remote",
+    );
+    assert!(framed_remote.contains("<untrusted-data source=\"mcp:logs\" nonce=\"nonce-remote\">"));
+
+    // Grep with context lines on oversized single-line match respects `max_bytes` and reports `capped = true`.
+    let grep_res = reg
+        .execute(
+            &call(
+                "receipt_get",
+                json!({"id": remote_id, "grep": "ERROR:", "context_lines": 1, "max_bytes": 512}),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!grep_res.is_error, "{}", grep_res.content);
+    assert_eq!(
+        grep_res.provenance,
+        bee::provider::Provenance::Remote {
+            source: "mcp:logs".into()
+        }
+    );
+    let parsed_grep: serde_json::Value =
+        serde_json::from_str(strip_banner(&grep_res.content)).unwrap();
+    assert_eq!(parsed_grep["mode"], "grep");
+    assert_eq!(parsed_grep["match_count"], 1);
+    assert_eq!(parsed_grep["capped"], true);
+    let grep_slice = parsed_grep["slice"].as_str().unwrap();
+    assert!(grep_slice.len() <= 512, "got {} bytes", grep_slice.len());
+    assert!(grep_slice.contains("2- context before"));
+    assert!(grep_slice.contains("3: ERROR:"));
+
+    // Invalid combination (`grep` + `offset`) fails cleanly.
+    let bad = reg
+        .execute(
+            &call(
+                "receipt_get",
+                json!({"id": child_id, "grep": "ok", "offset": 1}),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(bad.is_error);
+}

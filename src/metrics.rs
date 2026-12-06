@@ -186,6 +186,7 @@ fn current_project() -> String {
 /// Records one run's model calls to the metrics log. Construct once per run and pass it to the loop;
 /// each `record` call appends a single line. Errors are swallowed — metrics are best-effort and must
 /// never take down a session.
+#[derive(Clone)]
 pub struct Recorder {
     path: PathBuf,
     session_id: String,
@@ -194,6 +195,16 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// Build a recorder writing to an explicit metrics log `path` (useful in tests and custom runners).
+    pub fn to_path(path: impl Into<PathBuf>, kind: &str, session_id: impl Into<String>) -> Self {
+        Recorder {
+            path: path.into(),
+            session_id: session_id.into(),
+            kind: kind.to_string(),
+            project: current_project(),
+        }
+    }
+
     /// Build a recorder for a run of `kind` (`repl`/`episode`/`batch`) identified by `session_id`.
     /// Returns `None` when no metrics path is resolvable (recording then simply doesn't happen).
     pub fn new(kind: &str, session_id: impl Into<String>) -> Option<Self> {

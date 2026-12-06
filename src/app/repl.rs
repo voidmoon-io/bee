@@ -491,6 +491,15 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
 
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
+    let judge = cfg
+        .breaker
+        .judge_provider
+        .as_deref()
+        .and_then(|alias| session.models.profiles.get(alias))
+        .map(|m| {
+            std::sync::Arc::new(bee::breaker::ModelJudge::new(m.clone()))
+                as std::sync::Arc<dyn bee::breaker::Judge>
+        });
     let config = ReplConfig {
         // The base prompt: the TUI adds the notes for the tools the session holds, as the builder
         // did for the snapshot.
@@ -548,6 +557,8 @@ async fn repl(args: ReplArgs) -> ExitCode {
         history,
         precompute_model: Some(model.clone()),
         snapshots,
+        breaker: cfg.breaker.clone(),
+        judge,
         ..ReplConfig::default()
     };
 

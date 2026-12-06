@@ -120,6 +120,10 @@ pub struct FileConfig {
     /// turn `snapshots` off, never silently turn disk snapshot writes on.
     #[serde(default)]
     pub repl: Option<ReplSection>,
+    /// Progress-based circuit breaker & dollar backstop (`[breaker]`, MOON-334). **Operator-only**
+    /// — an untrusted repository may never raise the spend backstop or pick an advisory judge.
+    #[serde(default)]
+    pub breaker: Option<bee::breaker::BreakerConfig>,
 }
 
 /// The `[repl]` table: interactive REPL opt-ins (MOON-350).
@@ -344,6 +348,12 @@ impl FileConfig {
             found.push((
                 "[accounts]",
                 "it decides which credentials each subagent may read",
+            ));
+        }
+        if self.breaker.is_some() {
+            found.push((
+                "[breaker]",
+                "it sets the exchange dollar backstop and advisory decision judge",
             ));
         }
         if self.ask_model.is_some() {

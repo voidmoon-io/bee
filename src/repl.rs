@@ -120,6 +120,10 @@ pub struct ReplConfig {
     pub precompute_model: Option<Arc<dyn Model>>,
     /// Opt-in shadow workspace snapshot store for `/diff`, `/undo`, and `/redo` (MOON-350).
     pub snapshots: Option<Arc<Mutex<crate::snapshot::SnapshotStore>>>,
+    /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
+    pub breaker: crate::breaker::BreakerConfig,
+    /// Optional advisory decision judge for the circuit breaker's Check step (MOON-334).
+    pub judge: Option<Arc<dyn crate::breaker::Judge>>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -241,7 +245,7 @@ impl Default for ReplConfig {
                             whole file; both are idempotent, so repeating one reports \
                             `unchanged`. Use them to help the user with their tasks."
                 .to_string(),
-            agent_turn_budget: 25,
+            agent_turn_budget: 0,
             tool_timeout_secs: 30,
             max_retries: 3,
             stream_idle_secs: DEFAULT_STREAM_IDLE_SECS,
@@ -262,6 +266,8 @@ impl Default for ReplConfig {
             history: None,
             precompute_model: None,
             snapshots: None,
+            breaker: crate::breaker::BreakerConfig::default(),
+            judge: None,
         }
     }
 }
@@ -390,6 +396,11 @@ pub enum ExchangeOutcome {
     Stuck {
         tool: String,
         repeats: u32,
+    },
+    /// The progress circuit breaker or hard dollar backstop paused the exchange (MOON-334).
+    Paused {
+        reason: String,
+        summary: String,
     },
 }
 
@@ -958,7 +969,28 @@ pub async fn run_exchange_with_attachments(
             terminate!(e);
         }
     }
-    for _step in 0..config.agent_turn_budget {
+    let mut breaker = match config.breaker.resolve() {
+        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, user_message.to_string()),
+        Err(e) => terminate!(format!("invalid [breaker]: {e}")),
+    };
+    // `agent_turn_budget == 0` disables the flat call cap so healthy work runs past 25 calls,
+    // governed by the progress circuit breaker and dollar backstop (MOON-334).
+    let max_steps = if config.agent_turn_budget == 0 {
+        u32::MAX
+    } else {
+        config.agent_turn_budget
+    };
+    for _step in 0..max_steps {
+        if let Some(backstop) = breaker.check_backstop() {
+            let reason = backstop.describe();
+            let summary = format!(
+                "${:.2} spent across {} model call(s)",
+                breaker.spent_usd(),
+                model_calls
+            );
+            output.info(&format!("[paused: {reason}]"));
+            end!(ExchangeOutcome::Paused { reason, summary });
+        }
         // A replaced bee binary ends the exchange before another model call is spent on tools
         // that can no longer run (src/binary.rs). Checked here, every exchange after it is refused
         // the same way, so the session cannot continue without a restart.
@@ -1155,6 +1187,7 @@ pub async fn run_exchange_with_attachments(
             );
         }
         if let Some(u) = turn.usage {
+            breaker.record_spend(model.id(), &u);
             usage_total = Some(usage_total.map_or(u, |acc| acc + u));
         }
 
@@ -1474,6 +1507,7 @@ pub async fn run_exchange_with_attachments(
                 audit_all.extend(outcome.audit_trail().cloned());
                 recorded.push(outcome.to_recorded(tc));
 
+                breaker.observe_call(tc, &outcome);
                 let signal = lock_state(config)
                     .stuck_for(config.stuck)
                     .observe(tc, &outcome);
@@ -1530,6 +1564,20 @@ pub async fn run_exchange_with_attachments(
             calls: recorded,
             duration_ms: turn_start.elapsed().as_millis() as u64,
         });
+        match breaker.end_of_turn(config.judge.as_deref(), recorder).await {
+            crate::breaker::BreakerAction::Continue => {}
+            crate::breaker::BreakerAction::Warn(note)
+            | crate::breaker::BreakerAction::Redirect(note) => {
+                output.info(&note.text);
+                lock_state(config).pending.push(note);
+            }
+            crate::breaker::BreakerAction::Pause { reason, summary } => {
+                output.info(&format!(
+                    "[paused by circuit breaker: {reason} — recent: {summary}]"
+                ));
+                end!(ExchangeOutcome::Paused { reason, summary });
+            }
+        }
         if let Some(pm) = config.precompute_model.as_ref() {
             if let Some(ctx) = lock_state(config).context.as_mut() {
                 ctx.maybe_precompute(
@@ -1654,6 +1702,7 @@ fn outcome_label(outcome: &ExchangeOutcome) -> String {
         ExchangeOutcome::ApiError(_) => "provider error".to_string(),
         ExchangeOutcome::ContextExhausted(_) => "context exhausted".to_string(),
         ExchangeOutcome::Stuck { tool, repeats } => format!("stuck: {tool} ×{repeats}"),
+        ExchangeOutcome::Paused { reason, .. } => format!("paused: {reason}"),
         ExchangeOutcome::Terminated(reason) => {
             let first = reason.lines().next().unwrap_or("").trim();
             let short: String = first.chars().take(80).collect();

@@ -61,6 +61,10 @@ pub struct LoopOptions {
     /// Optional shared model handle used to spawn background precomputed compaction when
     /// `[context] precompute = true` (MOON-347).
     pub precompute_model: Option<std::sync::Arc<dyn Model>>,
+    /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
+    pub breaker: crate::breaker::BreakerConfig,
+    /// Optional advisory judge for the circuit breaker's Check step (MOON-334).
+    pub judge: Option<std::sync::Arc<dyn crate::breaker::Judge>>,
 }
 
 impl Default for LoopOptions {
@@ -80,6 +84,8 @@ impl Default for LoopOptions {
             spend: None,
             notes: Vec::new(),
             precompute_model: None,
+            breaker: crate::breaker::BreakerConfig::default(),
+            judge: None,
         }
     }
 }
@@ -154,6 +160,7 @@ pub fn status_label(s: &EpisodeStatus) -> String {
             provider,
             reason,
         } => format!("parked ({provider}, resume after {resume_after_ms}ms: {reason})"),
+        EpisodeStatus::Paused { reason } => format!("paused ({reason})"),
     }
 }
 
@@ -179,7 +186,8 @@ pub fn exit_code(status: &EpisodeStatus, finish_offered: bool) -> u8 {
         | EpisodeStatus::EndedWithoutFinish
         | EpisodeStatus::BudgetExhausted
         | EpisodeStatus::SpendCapReached { .. }
-        | EpisodeStatus::Parked { .. } => EXIT_INCOMPLETE,
+        | EpisodeStatus::Parked { .. }
+        | EpisodeStatus::Paused { .. } => EXIT_INCOMPLETE,
         EpisodeStatus::Finished { outcome, .. } => match outcome {
             FinishOutcome::Completed => 0,
             FinishOutcome::Blocked | FinishOutcome::Abandoned => EXIT_INCOMPLETE,
@@ -297,6 +305,11 @@ pub async fn run_loop(
     let mut stuck = match opts.stuck.merge(scenario.stuck).resolve() {
         Ok(cfg) => crate::stuck::StreakTracker::new(cfg).with_finish_offered(finish_offered),
         Err(e) => return infra_error(scenario, model, format!("invalid [stuck]: {e}")),
+    };
+    // Progress circuit breaker & dollar backstop (MOON-334).
+    let mut breaker = match opts.breaker.resolve() {
+        Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, scenario.task.clone()),
+        Err(e) => return infra_error(scenario, model, format!("invalid [breaker]: {e}")),
     };
     // bee's notes for the next model call (025 FR-028), queued by stuck detection and the finish
     // reminder and recorded on the turn they precede.
@@ -505,6 +518,7 @@ pub async fn run_loop(
             cap.record(model.id(), u);
         }
         if let Some(u) = turn.usage {
+            breaker.record_spend(model.id(), &u);
             usage_total = Some(usage_total.map_or(u, |acc| acc + u));
         }
         let assistant_text = turn.text.clone();
@@ -827,6 +841,7 @@ pub async fn run_loop(
                     break 'outer;
                 }
 
+                breaker.observe_call(tc, &outcome);
                 match stuck.observe(tc, &outcome) {
                     crate::stuck::StuckSignal::None => {}
                     crate::stuck::StuckSignal::Remind(r) => pending.push(r.into_note()),
@@ -869,6 +884,30 @@ pub async fn run_loop(
                     duration_ms: ms_since(turn_start),
                 });
                 break 'outer;
+            }
+
+            match breaker
+                .end_of_turn(opts.judge.as_deref(), opts.metrics.as_ref())
+                .await
+            {
+                crate::breaker::BreakerAction::Continue => {}
+                crate::breaker::BreakerAction::Warn(note)
+                | crate::breaker::BreakerAction::Redirect(note) => {
+                    emit(opts, format!("  breaker: {}", note.text));
+                    pending.push(note);
+                }
+                crate::breaker::BreakerAction::Pause { reason, .. } => {
+                    emit(opts, format!("  breaker paused: {reason}"));
+                    status = EpisodeStatus::Paused { reason };
+                    turns.push(TranscriptTurn {
+                        notes: std::mem::take(&mut turn_notes),
+                        index,
+                        assistant_text,
+                        calls: recorded,
+                        duration_ms: ms_since(turn_start),
+                    });
+                    break 'outer;
+                }
             }
         }
 
@@ -1119,6 +1158,10 @@ pub struct EpisodeOptions {
     pub precompute_model: Option<std::sync::Arc<dyn Model>>,
     /// Additional provider/failover key environment variables to strip from tool children.
     pub extra_strip_env: Vec<String>,
+    /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
+    pub breaker: crate::breaker::BreakerConfig,
+    /// Optional advisory judge for the circuit breaker's Check step (MOON-334).
+    pub judge: Option<std::sync::Arc<dyn crate::breaker::Judge>>,
 }
 
 impl std::fmt::Debug for EpisodeOptions {
@@ -1135,6 +1178,8 @@ impl std::fmt::Debug for EpisodeOptions {
             .field("source_worker", &self.source_worker)
             .field("precompute_model", &self.precompute_model.is_some())
             .field("extra_strip_env", &self.extra_strip_env)
+            .field("breaker", &self.breaker)
+            .field("judge", &self.judge.is_some())
             .finish()
     }
 }
@@ -1244,6 +1289,8 @@ async fn run_episode_inner(
         context: eopts.context,
         stuck: eopts.stuck,
         precompute_model: eopts.precompute_model.clone(),
+        breaker: eopts.breaker.clone(),
+        judge: eopts.judge.clone(),
         ..LoopOptions::default()
     };
 

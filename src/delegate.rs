@@ -961,8 +961,6 @@ fn worktree_policy(
     policy
 }
 
-/// The agent's instructions, with a note naming the optional tools this session could not give it,
-/// so it plans without them instead of discovering their absence mid-task.
 /// The child's task, told the pivot-test cap it runs under (hf-12), so a refusal is no surprise.
 #[cfg(feature = "source")]
 fn test_cap_note(prompt: &str, cap: Option<&crate::hunt::TestCap>) -> String {
@@ -977,6 +975,8 @@ fn test_cap_note(prompt: &str, cap: Option<&crate::hunt::TestCap>) -> String {
     }
 }
 
+/// The agent's instructions, with a note naming the optional tools this session could not give it,
+/// so it plans without them instead of discovering their absence mid-task.
 fn optional_tools_note(instructions: String, dropped: &[&str]) -> String {
     if dropped.is_empty() {
         return instructions;

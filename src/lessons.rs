@@ -745,6 +745,7 @@ impl Rechecker {
                 id: call_id.clone(),
                 name: "source_pin".into(),
                 arguments: serde_json::json!({"repository": pin.repository, "commit": pin.commit}),
+                signature: None,
             },
             &ToolResult::ok(serde_json::to_string(pin).expect("pin serializes")),
         ) {
@@ -771,6 +772,7 @@ impl Rechecker {
                 id: call_id,
                 name: "repro_run".into(),
                 arguments,
+                signature: None,
             },
             &ToolResult::ok(serde_json::to_string(&report).expect("report serializes")),
         ) {

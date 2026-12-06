@@ -807,6 +807,7 @@ mod tests {
                     id: "c1".into(),
                     name: "mcp__kb__list_resources".into(),
                     arguments: serde_json::json!({}),
+                    signature: None,
                 },
                 &sandbox,
             )
@@ -826,6 +827,7 @@ mod tests {
                     id: "c2".into(),
                     name: "mcp__kb__read_resource".into(),
                     arguments: serde_json::json!({ "uri": "memo://doc" }),
+                    signature: None,
                 },
                 &sandbox,
             )

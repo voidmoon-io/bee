@@ -177,7 +177,7 @@ pub fn tokens(bytes: usize, ratio: f32) -> u32 {
 pub fn recalibrate(ratio: f32, sent_bytes: usize, usage: &Usage) -> f32 {
     let observed = u64::from(usage.input_tokens)
         + u64::from(usage.cache_read_tokens)
-        + u64::from(usage.cache_write_tokens);
+        + usage.total_cache_write_tokens();
     if observed == 0 || sent_bytes == 0 {
         return ratio;
     }

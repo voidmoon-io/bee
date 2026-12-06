@@ -67,6 +67,7 @@ impl Rig {
             id: id.into(),
             name: SCRIPTED.into(),
             arguments: serde_json::json!({}),
+            signature: None,
         };
         run_call(
             CallInput {

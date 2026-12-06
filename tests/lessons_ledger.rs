@@ -50,6 +50,7 @@ fn call(name: &str, arguments: Value) -> ToolCall {
         id: "fixture".into(),
         name: name.into(),
         arguments,
+        signature: None,
     }
 }
 

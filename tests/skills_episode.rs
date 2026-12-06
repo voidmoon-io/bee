@@ -76,6 +76,7 @@ async fn scenario_skill_roots_register_the_skill_tool() {
             id: "1".into(),
             name: "skill".into(),
             arguments: serde_json::json!({ "name": "greet" }),
+            signature: None,
         }]),
         Turn::text("done"),
     ]);
@@ -102,6 +103,7 @@ async fn no_skill_roots_means_no_skill_tool() {
             id: "1".into(),
             name: "skill".into(),
             arguments: serde_json::json!({ "name": "greet" }),
+            signature: None,
         }]),
         Turn::text("done"),
     ]);
@@ -125,6 +127,7 @@ fn bash_then_stop() -> MockModel {
             id: "1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "echo granted" }),
+            signature: None,
         }]),
         Turn::text("done"),
     ])

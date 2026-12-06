@@ -43,6 +43,7 @@ fn sleeper(secs: &str) -> Vec<Turn> {
             id: "1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": format!("sleep {secs}") }),
+            signature: None,
         }]),
         Turn::text("done"),
     ]

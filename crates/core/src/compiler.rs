@@ -14,6 +14,16 @@ use bee_common::AccessMode;
 use crate::error::CompileError;
 use crate::policy::{Mode, Policy, ResourceLimits};
 
+/// Evidence that an allowlisted executable resolves to a multicall binary shared with other
+/// commands (MOON-326).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MulticallInfo {
+    /// Canonical path of the shared executable image.
+    pub resolved: PathBuf,
+    /// Names of other sibling commands that share the same executable image/inode.
+    pub aliases: Vec<String>,
+}
+
 /// Host-environment resolution injected into the compiler so it stays pure and testable.
 pub trait Resolver {
     /// Absolute project root (replaces the `:project_root` token).
@@ -28,6 +38,12 @@ pub trait Resolver {
     /// failure here means something different: the path resolved, but the file it names could not be
     /// identified — which must be a refusal, never a rule that matches the path loosely (FR-004).
     fn resolve_exec_identity(&self, path: &std::path::Path) -> Result<ExecIdentity, CompileError>;
+    /// Inspect an already-resolved executable for multicall binary over-grant (MOON-326).
+    /// Returns `Some` when the underlying image/inode is shared with other distinct commands
+    /// (such as `busybox` or `uutils`/`coreutils`), so allowing `path` silently permits those too.
+    fn resolve_exec_multicall(&self, _path: &std::path::Path) -> Option<MulticallInfo> {
+        None
+    }
     /// Resolve a network host (domain/IP/CIDR) to concrete IP addresses.
     fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, CompileError>;
 }
@@ -124,6 +140,17 @@ impl Policy {
                 None => (entry.as_str(), false),
             };
             let path = r.resolve_exec(name)?;
+            // Fail closed on multicall binaries (uutils, busybox, etc.) unless the policy
+            // explicitly acknowledges the over-grant (MOON-326).
+            if !self.exec.allow_multicall {
+                if let Some(info) = r.resolve_exec_multicall(&path) {
+                    return Err(CompileError::MulticallExec {
+                        entry: entry.clone(),
+                        resolved: info.resolved.display().to_string(),
+                        aliases: info.aliases.join(", "),
+                    });
+                }
+            }
             // Resolved here rather than at install time so a pin that names nothing identifiable is
             // a compile-time refusal — the operator learns it when they write the policy, not when
             // the kernel silently has one fewer rule than they think.

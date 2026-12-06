@@ -181,6 +181,7 @@ mod tests {
                         id: "a".into(),
                         name: "bash".into(),
                         arguments: json!({"command": "ls"}),
+                        signature: None,
                     }],
                     reasoning: Vec::new(),
                 },

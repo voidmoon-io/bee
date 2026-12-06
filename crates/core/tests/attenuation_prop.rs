@@ -16,7 +16,10 @@ fn mk(mode: Mode, fs: BTreeMap<String, Access>, exec: Vec<String>, net: Vec<Stri
         description: None,
         mode,
         filesystem: fs,
-        exec: ExecPolicy { allow: exec },
+        exec: ExecPolicy {
+            allow: exec,
+            allow_multicall: false,
+        },
         network: NetPolicy { allow: net },
         defaults: Default::default(),
         exfiltration: ExfilPolicy::default(),

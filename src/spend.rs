@@ -68,7 +68,7 @@ impl SpendCap {
                 let tokens = u64::from(usage.input_tokens)
                     + u64::from(usage.output_tokens)
                     + u64::from(usage.cache_read_tokens)
-                    + u64::from(usage.cache_write_tokens)
+                    + usage.total_cache_write_tokens()
                     + u64::from(usage.reasoning_tokens);
                 self.0.unpriced_tokens.fetch_add(tokens, Ordering::SeqCst);
                 None

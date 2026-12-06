@@ -169,6 +169,7 @@ async fn scoped_worker_pin_to_read_to_finding_is_native_and_receipted() {
         id: "fixture".into(),
         name: name.into(),
         arguments,
+        signature: None,
     };
     let pinned = registry
         .execute(

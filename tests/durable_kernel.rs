@@ -95,6 +95,7 @@ fn model() -> MockModel {
                 id: "call".into(),
                 name: "retry_read".into(),
                 arguments: json!({}),
+                signature: None,
             }])
         }
     })

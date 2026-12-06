@@ -722,6 +722,7 @@ mod tests {
             id: "c1".into(),
             name: tool.into(),
             arguments: json!({}),
+            signature: None,
         };
         store.record(&call, &ToolResult::ok(content)).unwrap()
     }

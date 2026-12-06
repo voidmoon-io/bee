@@ -7,10 +7,117 @@
 //! higher-crate pattern). Sync only — no async runtime; `resolve_host` blocks at policy-compile
 //! time, before any agent loop runs.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use bee_core::{CompileError, ExecIdentity, Resolver};
+use bee_core::{CompileError, ExecIdentity, MulticallInfo, Resolver};
+
+/// Maximum sibling command names reported inline in a multicall refusal.
+const MULTICALL_ALIAS_DISPLAY_CAP: usize = 8;
+
+/// Whether `name` is a known multicall binary filename (uutils/rust-coreutils, busybox, toybox).
+fn is_known_multicall_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "busybox" | "toybox" | "coreutils" | "uutils" | "rust-coreutils" | "gnu-coreutils"
+    ) || lower.starts_with("busybox-")
+        || lower.starts_with("busybox.")
+        || lower.starts_with("coreutils-")
+        || lower.starts_with("coreutils.")
+        || lower.starts_with("uutils-")
+        || lower.starts_with("toybox-")
+}
+
+/// True when `a` and `b` are versioned spellings of the same single-purpose tool (e.g. `python3`
+/// and `python3.12`, `gcc` and `gcc-13`), so a symlink between them is not treated as a multicall
+/// applet collision.
+fn is_versioned_alias(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let Some(rest) = long.strip_prefix(short) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c == b'.' || c == b'-')
+}
+
+/// Detect whether `path` resolves to a multicall binary shared with other distinct commands
+/// (MOON-326). Checks both known multicall dispatchers (`coreutils`/`uutils`, `busybox`, `toybox`)
+/// and symlink/hardlink sibling layouts where 3+ distinct non-versioned command names resolve to
+/// the same `(dev, ino)` executable image.
+pub fn detect_multicall(path: &Path) -> Option<MulticallInfo> {
+    use std::os::unix::fs::MetadataExt;
+
+    let canon = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    let target_id = (meta.dev(), meta.ino());
+    let orig_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let canon_name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let known = is_known_multicall_name(canon_name);
+
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(p) = path.parent() {
+        dirs.push(p);
+    }
+    if let Some(p) = canon.parent() {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+
+    let mut siblings = BTreeSet::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Some(name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == orig_name || is_versioned_alias(orig_name, name) {
+                continue;
+            }
+            if let Ok(m) = std::fs::metadata(&entry_path) {
+                if (m.dev(), m.ino()) == target_id {
+                    siblings.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    // Trigger on known multicall images, or when >= 2 other unrelated command names (3+ total
+    // distinct commands including `orig_name`) share the exact same executable inode.
+    if !known && siblings.len() < 2 {
+        return None;
+    }
+
+    let total = siblings.len();
+    let mut aliases: Vec<String> = siblings
+        .into_iter()
+        .take(MULTICALL_ALIAS_DISPLAY_CAP)
+        .collect();
+    if total > MULTICALL_ALIAS_DISPLAY_CAP {
+        aliases.push(format!("+{} more", total - MULTICALL_ALIAS_DISPLAY_CAP));
+    }
+    if aliases.is_empty() {
+        aliases.push(format!("all {canon_name} applets"));
+    }
+
+    Some(MulticallInfo {
+        resolved: canon,
+        aliases,
+    })
+}
 
 /// Diagnose path rules that differ from the path the kernel sees. This is advisory:
 /// validation never rewrites a grant, and pinned rules already identify the target inode.
@@ -135,6 +242,9 @@ impl Resolver for SystemResolver {
             dev: kernel_dev(meta.dev()),
         })
     }
+    fn resolve_exec_multicall(&self, path: &Path) -> Option<MulticallInfo> {
+        detect_multicall(path)
+    }
     fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, CompileError> {
         use std::net::ToSocketAddrs;
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -213,5 +323,100 @@ mod tests {
         assert!(SystemResolver::with_root("").is_err());
         assert!(SystemResolver::with_root("definitely-missing-relative-root-xyz").is_err());
         assert!(SystemResolver::with_root("/definitely-missing-xyz/../escape").is_err());
+    }
+
+    #[test]
+    fn multicall_symlink_and_hardlink_layouts_are_refused_unless_explicitly_allowed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("bee-multicall-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sym_dir = base.join("sym");
+        let hard_dir = base.join("hard");
+        let ver_dir = base.join("ver");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::fs::create_dir_all(&hard_dir).unwrap();
+        std::fs::create_dir_all(&ver_dir).unwrap();
+
+        // 1. Symlink-based multicall layout (uutils / busybox style): cat, echo, rm -> dispatch.
+        let dispatch = sym_dir.join("dispatch-bin");
+        std::fs::write(&dispatch, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&dispatch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_cat = sym_dir.join("cat");
+        symlink(&dispatch, &sym_cat).unwrap();
+        symlink(&dispatch, sym_dir.join("echo")).unwrap();
+        symlink(&dispatch, sym_dir.join("rm")).unwrap();
+
+        let info = detect_multicall(&sym_cat).expect("symlink multicall detected");
+        assert_eq!(info.resolved, dispatch.canonicalize().unwrap());
+        assert!(info.aliases.iter().any(|a| a == "rm"), "{:?}", info.aliases);
+        assert!(
+            info.aliases.iter().any(|a| a == "echo"),
+            "{:?}",
+            info.aliases
+        );
+
+        let resolver = SystemResolver::with_root(&base).unwrap();
+        let toml_refuse = format!(
+            r#"
+[policy]
+name = "mc-refuse"
+mode = "enforce"
+[policy.exec]
+allow = ["{}"]
+"#,
+            sym_cat.display()
+        );
+        let policy = bee_core::Policy::from_toml(&toml_refuse).unwrap();
+        let err = policy.compile(&resolver).unwrap_err();
+        assert!(
+            matches!(err, CompileError::MulticallExec { .. }),
+            "expected MulticallExec refusal, got {err:?}"
+        );
+
+        // Explicit opt-in compiles cleanly for both Landlock and eBPF planning.
+        let toml_allow = format!(
+            r#"
+[policy]
+name = "mc-allow"
+mode = "enforce"
+[policy.exec]
+allow = ["!{}"]
+allow_multicall = true
+"#,
+            sym_cat.display()
+        );
+        let opted_in = bee_core::Policy::from_toml(&toml_allow).unwrap();
+        let compiled = opted_in
+            .compile(&resolver)
+            .expect("explicit allow_multicall = true compiles");
+        assert_eq!(compiled.exec.len(), 1);
+        assert!(compiled.exec[0].pin_inode);
+
+        // Attenuation: a child cannot enable allow_multicall if its parent did not grant it.
+        assert!(policy.derive(opted_in.clone()).is_err());
+
+        // 2. Hardlink-based multicall layout: cat, echo, rm share one inode.
+        let hard_cat = hard_dir.join("cat");
+        std::fs::write(&hard_cat, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hard_cat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::hard_link(&hard_cat, hard_dir.join("echo")).unwrap();
+        std::fs::hard_link(&hard_cat, hard_dir.join("rm")).unwrap();
+        let hard_info = detect_multicall(&hard_cat).expect("hardlink multicall detected");
+        assert!(hard_info.aliases.iter().any(|a| a == "rm"));
+
+        // 3. Versioned symlinks for one tool (python3 -> python3.12) must NOT false-positive.
+        let py312 = ver_dir.join("python3.12");
+        std::fs::write(&py312, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&py312, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let py3 = ver_dir.join("python3");
+        symlink(&py312, &py3).unwrap();
+        symlink(&py312, ver_dir.join("python")).unwrap();
+        assert!(
+            detect_multicall(&py3).is_none(),
+            "versioned python aliases should not trigger multicall detection"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

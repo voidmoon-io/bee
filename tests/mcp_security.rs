@@ -480,6 +480,7 @@ done
                 id: "l1".into(),
                 name: "mcp__vault__list_resources".into(),
                 arguments: serde_json::json!({}),
+                signature: None,
             },
             &sandbox,
         )
@@ -500,6 +501,7 @@ done
                 id: "r1".into(),
                 name: "mcp__vault__read_resource".into(),
                 arguments: serde_json::json!({ "uri": "memo://one" }),
+                signature: None,
             },
             &sandbox,
         )
@@ -520,6 +522,7 @@ done
                 id: "r2".into(),
                 name: "mcp__vault__read_resource".into(),
                 arguments: serde_json::json!({ "uri": "memo://bin" }),
+                signature: None,
             },
             &sandbox,
         )
@@ -542,6 +545,7 @@ done
                 id: "r3".into(),
                 name: "mcp__vault__read_resource".into(),
                 arguments: serde_json::json!({ "uri": "memo://big" }),
+                signature: None,
             },
             &sandbox,
         )
@@ -563,6 +567,7 @@ done
                 id: "r4".into(),
                 name: "mcp__vault__read_resource".into(),
                 arguments: serde_json::json!({ "uri": "" }),
+                signature: None,
             },
             &sandbox,
         )

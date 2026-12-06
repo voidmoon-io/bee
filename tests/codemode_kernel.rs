@@ -171,6 +171,7 @@ fn model(source: &str) -> MockModel {
                 id: "outer".into(),
                 name: "codemode".into(),
                 arguments: json!({"source":source}),
+                signature: None,
             }])
         }
     })

@@ -279,6 +279,7 @@ impl Driver {
                         id: "catalog".into(),
                         name: schema.name,
                         arguments: json!({}),
+                        signature: None,
                     },
                     &self.compatibility,
                     1,
@@ -636,6 +637,7 @@ impl Driver {
                 id: format!("{}/{}", cursor.outer.id, local + index + 1),
                 name,
                 arguments,
+                signature: None,
             };
             let mut spec =
                 registry.durable_spec(&call, &self.compatibility, cursor.spec.deadline_ms)?;

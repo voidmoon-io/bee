@@ -1241,6 +1241,7 @@ mod tests {
             outcome: "ok".to_string(),
             cost_usd: cost,
             pricing_version: "test".to_string(),
+            cache_write_1h_tokens: 0,
         }
     }
 

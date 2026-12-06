@@ -378,6 +378,7 @@ mod tests {
                     id: id.to_string(),
                     name: "bash".into(),
                     arguments: json!({}),
+                    signature: None,
                 })
                 .collect(),
             reasoning: Vec::new(),
@@ -473,6 +474,7 @@ mod tests {
             id: "c".into(),
             name: name.into(),
             arguments: args,
+            signature: None,
         }
     }
 

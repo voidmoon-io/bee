@@ -184,6 +184,7 @@ async fn native_tool_persists_the_plan_and_report_and_accepts_evidence_citations
         id: "fixture".into(),
         name: name.into(),
         arguments,
+        signature: None,
     };
     let result = registry
         .execute(

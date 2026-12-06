@@ -13,6 +13,7 @@ async fn decision_tool_is_known_and_registered_in_every_build() {
                 id: "invalid".into(),
                 name: "decision_evaluate".into(),
                 arguments: serde_json::json!({"backend":"arbitrary", "url":"http://localhost"}),
+                signature: None,
             },
             &bee::sandbox::Sandbox::host(Vec::new()),
         )

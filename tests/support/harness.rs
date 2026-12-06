@@ -172,6 +172,7 @@ impl Session {
                     id: id.clone(),
                     name: tool.into(),
                     arguments: args,
+                    signature: None,
                 },
                 &self.session.sandbox,
             )

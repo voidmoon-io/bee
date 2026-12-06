@@ -191,10 +191,11 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
                 }
             }
         }
+        let rec_cache_write = rec.usage().total_cache_write_tokens();
         r.input_tokens += rec.input_tokens as u64;
         r.output_tokens += rec.output_tokens as u64;
         r.cache_read_tokens += rec.cache_read_tokens as u64;
-        r.cache_write_tokens += rec.cache_write_tokens as u64;
+        r.cache_write_tokens += rec_cache_write;
         r.reasoning_tokens += rec.reasoning_tokens as u64;
         latencies.push(rec.latency_ms);
         if let Some(t) = rec.ttft_ms {
@@ -223,7 +224,7 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
             total_saved_usd += saved;
             non_mock_in += rec.input_tokens as u64;
             non_mock_read += rec.cache_read_tokens as u64;
-            non_mock_write += rec.cache_write_tokens as u64;
+            non_mock_write += rec_cache_write;
 
             let mc = cache_by_model
                 .entry(rec.model_id.clone())
@@ -234,7 +235,7 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
             mc.calls += 1;
             mc.input_tokens += rec.input_tokens as u64;
             mc.cache_read_tokens += rec.cache_read_tokens as u64;
-            mc.cache_write_tokens += rec.cache_write_tokens as u64;
+            mc.cache_write_tokens += rec_cache_write;
             mc.saved_usd += saved;
 
             sessions
@@ -283,7 +284,7 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
                 post_read += c.cache_read_tokens as u64;
                 post_total += c.input_tokens as u64
                     + c.cache_read_tokens as u64
-                    + c.cache_write_tokens as u64;
+                    + c.usage().total_cache_write_tokens();
             }
             if post_total > 0 && post_read * 2 < post_total {
                 low_hit_sessions.push(LowHitSession {
@@ -295,9 +296,10 @@ pub fn aggregate(records: &[CallRecord]) -> Report {
 
             for pair in calls.windows(2) {
                 if let (Some(t_prev), Some(t_curr)) = (pair[0].1, pair[1].1) {
-                    if t_curr - t_prev > idle_threshold && pair[1].2.cache_write_tokens > 0 {
+                    let writes = pair[1].2.usage().total_cache_write_tokens();
+                    if t_curr - t_prev > idle_threshold && writes > 0 {
                         idle_rewrites_over_5m += 1;
-                        idle_rewrite_tokens += pair[1].2.cache_write_tokens as u64;
+                        idle_rewrite_tokens += writes;
                     }
                 }
             }
@@ -505,6 +507,7 @@ mod tests {
             outcome: outcome.to_string(),
             cost_usd: cost,
             pricing_version: "test".to_string(),
+            cache_write_1h_tokens: 0,
         }
     }
 

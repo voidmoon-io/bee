@@ -20,7 +20,7 @@ pub mod safe_text;
 
 pub use audit::AuditEvent;
 pub use compiler::{
-    CompiledExec, CompiledNet, CompiledPolicy, ExecIdentity, FsPrimitive, Resolver,
+    CompiledExec, CompiledNet, CompiledPolicy, ExecIdentity, FsPrimitive, MulticallInfo, Resolver,
 };
 pub use error::{AttenuationError, CompileError, PolicyError};
 pub use pattern::HostPattern;

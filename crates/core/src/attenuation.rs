@@ -191,6 +191,7 @@ impl Policy {
         // pin — dropping the `!` is a widening, since a pinned rule survives a swapped binary.
         if child.exec.allow.is_empty() {
             child.exec.allow = self.exec.allow.clone();
+            child.exec.allow_multicall = self.exec.allow_multicall;
         } else {
             for entry in &mut child.exec.allow {
                 if entry.starts_with('!') {
@@ -553,6 +554,12 @@ impl Policy {
     }
 
     fn check_exec(&self, request: &Policy) -> Result<(), AttenuationError> {
+        if request.exec.allow_multicall && !self.exec.allow_multicall {
+            return Err(AttenuationError::new(
+                "exec:allow_multicall",
+                "child requests allow_multicall = true, which parent does not grant",
+            ));
+        }
         for entry in &request.exec.allow {
             let name = entry.strip_prefix('!').unwrap_or(entry);
             let ok = self

@@ -159,7 +159,7 @@ fn model(root: &Path) -> MockModel {
             4 => ("record_finding", json!({"path":"target.sh","class":"fixture-behavior","title":"Controlled signal","evidence":"Controlled behavior only; security impact remains unknown","evidence_refs":[receipt("source_read"),receipt("hunt_checkpoint"),receipt("repro_run")]})),
             _ => return Turn::text("Behavior reproduced; security impact remains unknown. Human verdict retained."),
         };
-        Turn::calls(vec![ToolCall { id: format!("call-{}", results.len()), name: name.into(), arguments: args }])
+        Turn::calls(vec![ToolCall { id: format!("call-{}", results.len()), name: name.into(), arguments: args , signature: None }])
     }).with_id("investigation-script")
 }
 struct Output;

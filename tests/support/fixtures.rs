@@ -74,6 +74,7 @@ pub fn tool_turn(text: Option<&str>, calls: &[(&str, &str)]) -> Turn {
                 id: id.to_string(),
                 name: tool.to_string(),
                 arguments: serde_json::json!({}),
+                signature: None,
             })
             .collect(),
         reasoning: Vec::new(),

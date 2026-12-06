@@ -44,6 +44,7 @@ fn turns_of(calls: &[(&str, Value)]) -> Turn {
                 id: id.to_string(),
                 name: SCRIPTED.into(),
                 arguments: args.clone(),
+                signature: None,
             })
             .collect(),
         reasoning: Vec::new(),

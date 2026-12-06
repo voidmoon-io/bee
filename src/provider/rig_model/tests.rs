@@ -146,6 +146,7 @@ fn sample_convo() -> Conversation {
                     id: "call-1".to_string(),
                     name: "read_file".to_string(),
                     arguments: serde_json::json!({ "path": "/etc/hostname" }),
+                    signature: None,
                 }],
                 reasoning: Vec::new(),
             },
@@ -345,6 +346,7 @@ async fn tool_errors_reach_the_wire_flagged_and_framed() {
             id: "call-2".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "cmd": "cat /root/x" }),
+            signature: None,
         }],
         reasoning: Vec::new(),
     });
@@ -469,7 +471,7 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
         .cache_creation_input_tokens(50)
         .output_tokens(500)
         .reasoning_tokens(300);
-    let usage = usage_from_rig(&raw);
+    let usage = usage_from_rig(&raw, &serde_json::Value::Null);
     assert_eq!(
         usage,
         Usage {
@@ -478,6 +480,7 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
             cache_read_tokens: 700,
             cache_write_tokens: 50,
             reasoning_tokens: 300,
+            cache_write_1h_tokens: 0,
         }
     );
 
@@ -487,11 +490,14 @@ fn usage_subtracts_cached_input_and_reasoning_output_for_every_provider() {
         .cached_input_tokens(400)
         .output_tokens(50)
         .reasoning_tokens(200);
-    let clamped = usage_from_rig(&malformed);
+    let clamped = usage_from_rig(&malformed, &serde_json::Value::Null);
     assert_eq!((clamped.input_tokens, clamped.output_tokens), (0, 0));
 
     // A provider that reported nothing is all zeros.
-    assert_eq!(usage_from_rig(&RigUsage::new()), Usage::default());
+    assert_eq!(
+        usage_from_rig(&RigUsage::new(), &serde_json::Value::Null),
+        Usage::default()
+    );
 }
 
 /// An Anthropic turn that read 1000 tokens from the cache and wrote 200 to it: Anthropic reports
@@ -526,6 +532,7 @@ async fn cached_anthropic_turn_is_priced_once() {
             cache_read_tokens: 1000,
             cache_write_tokens: 200,
             reasoning_tokens: 0,
+            cache_write_1h_tokens: 0,
         }
     );
     let cost = crate::metrics::pricing::cost(model.id(), &usage).expect("priced");
@@ -601,6 +608,7 @@ async fn reasoning_openai_turn_is_priced_once() {
             cache_read_tokens: 800,
             cache_write_tokens: 0,
             reasoning_tokens: 300,
+            cache_write_1h_tokens: 0,
         }
     );
     let cost = crate::metrics::pricing::cost(model.id(), &usage).expect("priced");
@@ -1141,6 +1149,7 @@ async fn reasoning_replays_before_text_and_tool_calls_and_handles_reasoning_only
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({ "path": "/tmp/a" }),
+                    signature: None,
                 }],
                 reasoning: vec![ReasoningBlock {
                     id: None,
@@ -1313,6 +1322,7 @@ async fn multimodal_attachments_map_for_supported_providers_and_degrade_for_unsu
                     id: "c1".into(),
                     name: "read_file".into(),
                     arguments: serde_json::json!({ "path": "spec.pdf" }),
+                    signature: None,
                 }],
                 reasoning: Vec::new(),
             },
@@ -1373,4 +1383,165 @@ async fn multimodal_attachments_map_for_supported_providers_and_degrade_for_unsu
     assert!(!compat.contains("JVBERi0xLjQ="), "{compat}");
     assert!(compat.contains("attachment omitted"), "{compat}");
     assert!(compat.contains("spec.pdf"), "{compat}");
+}
+
+#[tokio::test]
+async fn gemini_tool_call_thought_signature_round_trips_and_never_leaks_cross_provider() {
+    // Valid base64 signature (Gemini rejects non-base64 signatures).
+    let sig = "c2lnLWdlbWluaS0x";
+    let reply = serde_json::json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": { "name": "read_file", "args": { "path": "Cargo.toml" } },
+                    "thoughtSignature": sig
+                }]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15 }
+    });
+    let http = Scripted::json(reply);
+    let gemini_cfg = cfg(ProviderType::Gemini, "gemini-3-pro");
+    let model = connect(&gemini_cfg, &http);
+
+    // Turn 1: decode Gemini's functionCall part and keep its thoughtSignature on ToolCall.
+    let turn = model
+        .complete(&sample_convo(), &sample_tools())
+        .await
+        .expect("turn 1 succeeds");
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "read_file");
+    assert_eq!(turn.tool_calls[0].signature.as_deref(), Some(sig));
+
+    // Serialization preserves signature when present and omits it when absent.
+    let signed_json = serde_json::to_value(&turn.tool_calls[0]).unwrap();
+    assert_eq!(signed_json["signature"], sig);
+    let unsigned = ToolCall {
+        id: "c0".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({}),
+        signature: None,
+    };
+    assert!(serde_json::to_value(&unsigned)
+        .unwrap()
+        .get("signature")
+        .is_none());
+
+    // Turn 2: replay the signed ToolCall back to Gemini and verify thoughtSignature rides on the
+    // functionCall part.
+    let mut convo = sample_convo();
+    convo.push(HMessage::Assistant {
+        text: turn.text,
+        tool_calls: turn.tool_calls.clone(),
+        reasoning: turn.reasoning,
+    });
+    convo.push(HMessage::ToolResult {
+        call_id: turn.tool_calls[0].id.clone(),
+        name: "read_file".into(),
+        content: "[package]\nname = \"bee\"".into(),
+        is_error: false,
+        provenance: Provenance::Child,
+        attachments: Vec::new(),
+    });
+    let _ = model
+        .complete(&convo, &sample_tools())
+        .await
+        .expect("turn 2 succeeds");
+    let bodies = http.bodies();
+    let replay_body = &bodies[1];
+    let model_parts = replay_body["contents"]
+        .as_array()
+        .expect("contents array")
+        .iter()
+        .rfind(|c| c["role"] == "model")
+        .and_then(|c| c["parts"].as_array())
+        .expect("model parts");
+    assert!(
+        model_parts
+            .iter()
+            .any(|p| p["functionCall"]["name"] == "read_file" && p["thoughtSignature"] == sig),
+        "expected replayed functionCall to carry thoughtSignature={sig}, got: {replay_body}"
+    );
+
+    // Cross-provider safety: Anthropic and OpenAI never receive Gemini's thoughtSignature.
+    let anth = request_body(
+        &cfg(ProviderType::Anthropic, "claude-opus-4-8"),
+        &convo,
+        &sample_tools(),
+    )
+    .await
+    .to_string();
+    assert!(!anth.contains(sig), "{anth}");
+    let oai = request_body(&cfg(ProviderType::OpenAi, "gpt-5"), &convo, &sample_tools())
+        .await
+        .to_string();
+    assert!(!oai.contains(sig), "{oai}");
+}
+
+#[tokio::test]
+async fn anthropic_static_prefix_uses_one_hour_ttl_and_splits_cache_write_pricing() {
+    let reply = serde_json::json!({
+        "id": "msg_1h",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-8",
+        "content": [{ "type": "text", "text": "ok" }],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 500,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 200,
+                "ephemeral_1h_input_tokens": 300
+            },
+            "cache_read_input_tokens": 1000,
+            "output_tokens": 50
+        }
+    });
+    let http = Scripted::json(reply);
+    let anth_cfg = cfg(ProviderType::Anthropic, "claude-opus-4-8");
+    let model = connect(&anth_cfg, &http);
+    let turn = model
+        .complete(&sample_convo(), &sample_tools())
+        .await
+        .expect("anthropic turn succeeds");
+
+    // Static prefix (tools / system) must advertise 1-hour cache_control TTL.
+    let sent = &http.bodies()[0];
+    let system_ttl = sent["system"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|block| block.get("cache_control"))
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(
+        system_ttl,
+        Some("1h"),
+        "expected 1h static prefix TTL: {sent}"
+    );
+
+    // Usage keeps 5m and 1h cache writes separate and uncached input as the remainder.
+    let u = turn.usage.expect("usage present");
+    assert_eq!(
+        u,
+        Usage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 1000,
+            cache_write_tokens: 200,
+            cache_write_1h_tokens: 300,
+            reasoning_tokens: 0,
+        }
+    );
+
+    // Pricing bills 5m writes at 1.25× and 1h writes at 2.0× input ($5/M on Opus 4.8).
+    let expected_cost =
+        (100.0 * 5.0 + 50.0 * 25.0 + 1000.0 * 0.5 + 200.0 * 6.25 + 300.0 * 10.0) / 1_000_000.0;
+    let actual_cost = crate::metrics::pricing::cost("anthropic/claude-opus-4-8", &u).unwrap();
+    assert!(
+        (actual_cost - expected_cost).abs() < 1e-12,
+        "expected {expected_cost}, got {actual_cost}"
+    );
 }

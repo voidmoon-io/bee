@@ -37,6 +37,7 @@ fn bash_call(id: &str, command: &str) -> ToolCall {
         id: id.into(),
         name: "bash".into(),
         arguments: serde_json::json!({ "command": command }),
+        signature: None,
     }
 }
 
@@ -102,6 +103,7 @@ async fn malformed_tool_args_error_and_loop_continues() {
         id: "1".into(),
         name: "bash".into(),
         arguments: serde_json::json!({ "not_command": "oops" }),
+        signature: None,
     };
     let t = run(vec![Turn::calls(vec![bad]), Turn::text("recovered")], 5).await;
     assert_eq!(t.status, EpisodeStatus::Completed);
@@ -162,6 +164,7 @@ async fn unknown_tool_name_is_error_not_panic() {
         id: "1".into(),
         name: "nope".into(),
         arguments: serde_json::json!({}),
+        signature: None,
     };
     let t = run(vec![Turn::calls(vec![call]), Turn::text("done")], 5).await;
     assert_eq!(t.status, EpisodeStatus::Completed);

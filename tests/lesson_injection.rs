@@ -56,6 +56,7 @@ fn call(name: &str, arguments: serde_json::Value) -> Turn {
         id: format!("{name}-1"),
         name: name.into(),
         arguments,
+        signature: None,
     }])
 }
 

@@ -185,6 +185,7 @@ mod tests {
             id: "1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": "ls" }),
+            signature: None,
         };
         let model = MockModel::scripted(vec![Turn::calls(vec![call])]);
         let (text, calls, done) = drain(&model).await;

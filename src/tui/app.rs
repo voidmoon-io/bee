@@ -913,6 +913,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                     id: format!("call-{number}"),
                     name,
                     arguments,
+                    signature: None,
                 },
                 outcome: CallOutcome::Running,
             };
@@ -1146,6 +1147,7 @@ mod tests {
                 id: "child".into(),
                 name: "write_file".into(),
                 arguments: serde_json::json!({"path":"file"}),
+                signature: None,
             },
             outcome: CallOutcome::Completed {
                 result: Box::new(crate::tools::ToolResult::ok("written")),
@@ -1189,6 +1191,7 @@ mod tests {
                         id: (*id).into(),
                         name: "codemode".into(),
                         arguments: serde_json::json!({"source": "1\n2"}),
+                        signature: None,
                     },
                     outcome: CallOutcome::Unresolved {
                         detail: "pending".into(),
@@ -1255,6 +1258,7 @@ mod tests {
                 id: "c1".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "path": "/etc/shadow" }),
+                signature: None,
             },
             outcome: CallOutcome::Completed {
                 result: Box::new(crate::tools::ToolResult::ok("ok")),

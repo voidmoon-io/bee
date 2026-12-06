@@ -313,6 +313,7 @@ async fn post_escalating(f: &mut Fixture, active: &mut ActivePolicy) -> CallOutc
         id: "c1".into(),
         name: "http_send".into(),
         arguments: post(f.port),
+        signature: None,
     };
     run_call(
         CallInput {

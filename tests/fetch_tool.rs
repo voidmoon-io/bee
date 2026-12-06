@@ -17,6 +17,7 @@ async fn web_fetch_is_known_and_registered_in_every_build() {
                     id: "wf-off".into(),
                     name: "web_fetch".into(),
                     arguments: serde_json::json!({"url": "https://example.com"}),
+                    signature: None,
                 },
                 &bee::sandbox::Sandbox::host(Vec::new()),
             )
@@ -128,6 +129,7 @@ mod live {
                     id: "wf-1".into(),
                     name: "web_fetch".into(),
                     arguments: serde_json::json!({ "url": url }),
+                    signature: None,
                 },
                 &sandbox,
             )
@@ -160,6 +162,7 @@ mod live {
                     id: "wf-2".into(),
                     name: "web_fetch".into(),
                     arguments: serde_json::json!({ "url": format!("http://{addr}/page") }),
+                    signature: None,
                 },
                 &sandbox,
             )

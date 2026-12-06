@@ -201,6 +201,10 @@ pub struct ToolCall {
     pub name: String,
     /// Raw arguments; validated per-tool (may be malformed → FR-016).
     pub arguments: serde_json::Value,
+    /// Provider-issued thought signature attached to a function-call part (Gemini).
+    /// Serialized only when present so transcripts without signatures stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Why a model turn stopped.
@@ -216,10 +220,11 @@ pub enum StopReason {
 /// Normalized token usage for one model turn.
 ///
 /// Every backend normalizes onto disjoint buckets so nothing is double-counted downstream:
-/// `input_tokens` is always the **uncached** input remainder (`cache_read_tokens` and
-/// `cache_write_tokens` are additive), and `output_tokens` is always the **non-reasoning** output
-/// remainder (`reasoning_tokens` is additive and billed at output rates). The extra fields default
-/// to 0 for providers (or older transcripts) that don't report them.
+/// `input_tokens` is always the **uncached** input remainder (`cache_read_tokens`,
+/// `cache_write_tokens`, and `cache_write_1h_tokens` are additive), and `output_tokens` is always
+/// the **non-reasoning** output remainder (`reasoning_tokens` is additive and billed at output
+/// rates). The extra fields default to 0 for providers (or older transcripts) that don't report
+/// them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u32,
@@ -227,12 +232,23 @@ pub struct Usage {
     /// Input tokens served from the provider's prompt cache (billed at a large discount).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_tokens: u32,
-    /// Input tokens written to the provider's prompt cache (billed at a premium).
+    /// Input tokens written to the provider's 5-minute prompt cache (billed at the 5m write rate).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u32,
+    /// Input tokens written to the provider's 1-hour prompt cache (billed at the 1h write rate,
+    /// disjoint from `cache_write_tokens`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u32,
     /// Reasoning / extended-thinking tokens (billed as output, disjoint from `output_tokens`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reasoning_tokens: u32,
+}
+
+impl Usage {
+    /// Total tokens written to prompt cache across 5-minute and 1-hour TTL buckets.
+    pub fn total_cache_write_tokens(self) -> u64 {
+        u64::from(self.cache_write_tokens) + u64::from(self.cache_write_1h_tokens)
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -248,6 +264,7 @@ impl std::ops::Add for Usage {
             output_tokens: self.output_tokens + other.output_tokens,
             cache_read_tokens: self.cache_read_tokens + other.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens + other.cache_write_tokens,
+            cache_write_1h_tokens: self.cache_write_1h_tokens + other.cache_write_1h_tokens,
             reasoning_tokens: self.reasoning_tokens + other.reasoning_tokens,
         }
     }
@@ -346,6 +363,7 @@ pub fn model_from_config(
                         id: format!("call-{i}"),
                         name: name.clone(),
                         arguments: step.args.clone().unwrap_or(serde_json::Value::Null),
+                        signature: None,
                     }]),
                     None if !step.calls.is_empty() => Turn::calls(
                         step.calls
@@ -355,6 +373,7 @@ pub fn model_from_config(
                                 id: format!("call-{i}-{j}"),
                                 name: c.tool.clone(),
                                 arguments: c.args.clone().unwrap_or(serde_json::Value::Null),
+                                signature: None,
                             })
                             .collect(),
                     ),

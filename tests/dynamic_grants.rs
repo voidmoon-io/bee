@@ -150,6 +150,7 @@ fn skill_call(id: &str) -> ToolCall {
         id: id.into(),
         name: "skill".into(),
         arguments: serde_json::json!({ "name": "builder" }),
+        signature: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn bash_call(id: &str) -> ToolCall {
         id: id.into(),
         name: "bash".into(),
         arguments: serde_json::json!({ "command": "echo granted" }),
+        signature: None,
     }
 }
 

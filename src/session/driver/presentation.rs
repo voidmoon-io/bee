@@ -122,6 +122,40 @@ pub struct RunBinding {
     pub tool_call_limit: u32,
 }
 
+fn episode_error_status(error: &DriverError) -> EpisodeStatus {
+    match error {
+        DriverError::Provider(crate::provider::ModelError::ContextOverflow(_)) => {
+            EpisodeStatus::ContextExhausted {
+                detail: error.to_string(),
+            }
+        }
+        DriverError::Provider(err) if crate::context::is_context_overflow(&err.to_string()) => {
+            EpisodeStatus::ContextExhausted {
+                detail: error.to_string(),
+            }
+        }
+        DriverError::Provider(_) => EpisodeStatus::ApiError {
+            detail: error.to_string(),
+        },
+        _ => EpisodeStatus::InfraError {
+            detail: error.to_string(),
+        },
+    }
+}
+
+fn exchange_error_outcome(error: &DriverError) -> ExchangeOutcome {
+    match error {
+        DriverError::Provider(crate::provider::ModelError::ContextOverflow(_)) => {
+            ExchangeOutcome::ContextExhausted(error.to_string())
+        }
+        DriverError::Provider(err) if crate::context::is_context_overflow(&err.to_string()) => {
+            ExchangeOutcome::ContextExhausted(error.to_string())
+        }
+        DriverError::Provider(_) => ExchangeOutcome::ApiError(error.to_string()),
+        _ => ExchangeOutcome::Terminated(error.to_string()),
+    }
+}
+
 pub async fn run_episode(
     model: &dyn Model,
     scenario: &crate::Scenario,
@@ -175,14 +209,7 @@ pub async fn run_episode(
                 .partial_report(&binding.request_id, registry)
                 .await
             {
-                report.status = match &error {
-                    DriverError::Provider(_) => EpisodeStatus::ApiError {
-                        detail: error.to_string(),
-                    },
-                    _ => EpisodeStatus::InfraError {
-                        detail: error.to_string(),
-                    },
-                };
+                report.status = episode_error_status(&error);
                 return transcript(report, &scenario.id, model.id(), sandbox, finish_offered);
             }
             let budget = binding
@@ -202,14 +229,7 @@ pub async fn run_episode(
                 http_scope: None,
                 scenario_id: scenario.id.clone(),
                 model_id: model.id().into(),
-                status: match &error {
-                    DriverError::Provider(_) => EpisodeStatus::ApiError {
-                        detail: error.to_string(),
-                    },
-                    _ => EpisodeStatus::InfraError {
-                        detail: error.to_string(),
-                    },
-                },
+                status: episode_error_status(&error),
                 turns: vec![],
                 audit_trail: vec![],
                 audit_health: sandbox.audit_health(),
@@ -370,6 +390,9 @@ pub async fn exchange(
                 | EpisodeStatus::NoToolCalls
                 | EpisodeStatus::Finished { .. } => ExchangeOutcome::Responded,
                 EpisodeStatus::Timeout => ExchangeOutcome::BudgetExhausted,
+                EpisodeStatus::ContextExhausted { detail } => {
+                    ExchangeOutcome::ContextExhausted(detail.clone())
+                }
                 EpisodeStatus::EndedWithoutFinish => {
                     ExchangeOutcome::Terminated("ended without finish".into())
                 }
@@ -410,10 +433,7 @@ pub async fn exchange(
                 .collect();
             ExchangeResult {
                 compactions: vec![],
-                outcome: match &error {
-                    DriverError::Provider(_) => ExchangeOutcome::ApiError(error.to_string()),
-                    _ => ExchangeOutcome::Terminated(error.to_string()),
-                },
+                outcome: exchange_error_outcome(&error),
                 model_calls: budget.as_ref().map_or(0, |b| b.charged(WorkKind::Model)),
                 tool_calls: budget.as_ref().map_or(0, |b| b.charged(WorkKind::Tool)),
                 denials: audit.iter().filter(|e| e.decision == "denied").count() as u32,
@@ -509,17 +529,20 @@ mod finish_tests {
                 id: "c0".into(),
                 name: "work".into(),
                 arguments: json!({}),
+                signature: None,
             }]),
             Turn::calls(vec![
                 ToolCall {
                     id: "c1".into(),
                     name: "finish".into(),
                     arguments: json!({"outcome": "completed", "summary": "shipped it"}),
+                    signature: None,
                 },
                 ToolCall {
                     id: "c2".into(),
                     name: "work".into(),
                     arguments: json!({}),
+                    signature: None,
                 },
             ]),
         ]);
@@ -593,11 +616,13 @@ mod finish_tests {
                 id: "bad".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "nope", "summary": "x"}),
+                signature: None,
             }]),
             Turn::calls(vec![ToolCall {
                 id: "ok".into(),
                 name: "finish".into(),
                 arguments: json!({"outcome": "blocked", "summary": "missing credentials"}),
+                signature: None,
             }]),
         ]);
         let t1 = run_episode(
@@ -633,6 +658,7 @@ mod finish_tests {
                 id: "w1".into(),
                 name: "work".into(),
                 arguments: json!({}),
+                signature: None,
             }]),
             Turn::text("done without calling finish."),
         ]);
@@ -653,5 +679,120 @@ mod finish_tests {
         assert_eq!(t2.status, EpisodeStatus::EndedWithoutFinish);
         assert_eq!(t2.turns.len(), 3);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    struct OverflowModel;
+
+    #[async_trait::async_trait]
+    impl Model for OverflowModel {
+        fn id(&self) -> &str {
+            "mock/overflow"
+        }
+
+        async fn complete(
+            &self,
+            _: &Conversation,
+            _: &[ToolSchema],
+        ) -> Result<Turn, crate::provider::ModelError> {
+            Err(crate::provider::ModelError::ContextOverflow(
+                "prompt is too long: 210000 > 200000".into(),
+            ))
+        }
+    }
+
+    struct SilentOutput;
+    impl ReplOutput for SilentOutput {
+        fn assistant_delta(&self, _: &str) {}
+        fn assistant_end(&self) {}
+        fn tool_call(&self, _: &str, _: &serde_json::Value) {}
+        fn tool_result(&self, _: &ToolResult, _: &[bee_core::AuditEvent]) {}
+        fn error(&self, _: &str) {}
+        fn info(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn durable_driver_reports_context_overflow_as_context_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::open(
+            dir.path().join("session"),
+            SessionId("overflow-ep".into()),
+            "compat".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut reg = make_registry(&session, Arc::new(AtomicUsize::new(0)));
+        let transcript = run_episode(
+            &OverflowModel,
+            &scenario(),
+            &mut reg,
+            &mut Sandbox::host(Vec::new()),
+            &LoopOptions::default(),
+            &RunBinding {
+                session: session.clone(),
+                request_id: "ov-1".into(),
+                resume: false,
+                tool_call_limit: 32,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                &transcript.status,
+                EpisodeStatus::ContextExhausted { detail }
+                    if detail.contains("prompt is too long")
+            ),
+            "expected ContextExhausted, got {:?}",
+            transcript.status
+        );
+        assert_eq!(
+            crate::episode::durable_exit_code(&transcript.status),
+            crate::episode::EXIT_INCOMPLETE
+        );
+
+        let repl_dir = tempfile::tempdir().unwrap();
+        let repl_session = Session::open(
+            repl_dir.path().join("session"),
+            SessionId("overflow-repl".into()),
+            "compat".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut repl_reg = make_registry(&repl_session, Arc::new(AtomicUsize::new(0)));
+        let mut convo = Conversation::default();
+        let ex = exchange(
+            "too big",
+            &OverflowModel,
+            &mut convo,
+            &mut repl_reg,
+            &mut Sandbox::host(Vec::new()),
+            &ReplConfig::default(),
+            &SilentOutput,
+            &SteeringQueue::default(),
+            &repl_session,
+        )
+        .await;
+        assert!(
+            matches!(
+                &ex.outcome,
+                ExchangeOutcome::ContextExhausted(detail)
+                    if detail.contains("prompt is too long")
+            ),
+            "expected ExchangeOutcome::ContextExhausted, got {:?}",
+            ex.outcome
+        );
+
+        // Non-overflow provider errors still surface as ApiError.
+        let non_overflow =
+            DriverError::Provider(crate::provider::ModelError::Request("bad request".into()));
+        assert!(matches!(
+            episode_error_status(&non_overflow),
+            EpisodeStatus::ApiError { .. }
+        ));
+        assert!(matches!(
+            exchange_error_outcome(&non_overflow),
+            ExchangeOutcome::ApiError(_)
+        ));
     }
 }

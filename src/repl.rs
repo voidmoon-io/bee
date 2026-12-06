@@ -1612,13 +1612,14 @@ pub(crate) fn exchange_footer(
             // Surface prompt-cache activity so caching is observable live: writes populate the
             // cache (first turn / after a prefix change), reads are the hits that follow (~0.1×
             // cost). Only shown when non-zero, so non-caching providers stay quiet.
-            if u.cache_read_tokens > 0 || u.cache_write_tokens > 0 {
+            let total_written = u.cache_write_tokens.saturating_add(u.cache_write_1h_tokens);
+            if u.cache_read_tokens > 0 || total_written > 0 {
                 let mut bits = Vec::new();
                 if u.cache_read_tokens > 0 {
                     bits.push(format!("{} cached", human_tokens(u.cache_read_tokens)));
                 }
-                if u.cache_write_tokens > 0 {
-                    bits.push(format!("{} written", human_tokens(u.cache_write_tokens)));
+                if total_written > 0 {
+                    bits.push(format!("{} written", human_tokens(total_written)));
                 }
                 tok.push_str(&format!(" ({})", bits.join(", ")));
             }
@@ -1968,6 +1969,7 @@ mod tests {
             id: id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "command": command }),
+            signature: None,
         }
     }
 
@@ -2067,6 +2069,7 @@ mod tests {
                 id: "1".into(),
                 name: "read_file".into(),
                 arguments: serde_json::json!({ "path": "/etc/shadow" }),
+                signature: None,
             }]),
             Turn::text("I attempted to read the file."),
         ]);

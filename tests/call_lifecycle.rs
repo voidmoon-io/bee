@@ -107,6 +107,7 @@ async fn run(case: &Case, timeout: TimeoutPolicy) -> Ran {
         id: "c1".into(),
         name: SCRIPTED.into(),
         arguments: serde_json::json!({}),
+        signature: None,
     };
     let out = run_call(
         CallInput {
@@ -448,6 +449,7 @@ async fn canceled_proxy_policy_update_stops_future_dispatch() {
                 id: "after-cancel".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({"command": format!("touch '{}'", marker.display())}),
+                signature: None,
             },
             &sandbox,
         )
@@ -549,16 +551,19 @@ async fn parallel_denial_escalates_sequentially_without_corrupting_siblings() {
             id: "c0".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"key": "alpha"}),
+            signature: None,
         },
         ToolCall {
             id: "c1".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"key": "secret", "deny_target": "/tmp/secret"}),
+            signature: None,
         },
         ToolCall {
             id: "c2".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"key": "gamma"}),
+            signature: None,
         },
     ];
 
@@ -688,16 +693,19 @@ async fn parallel_refused_denial_does_not_corrupt_siblings() {
             id: "c0".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"key": "ok0"}),
+            signature: None,
         },
         ToolCall {
             id: "c1".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"deny_target": "/etc/shadow"}),
+            signature: None,
         },
         ToolCall {
             id: "c2".into(),
             name: "par_read".into(),
             arguments: serde_json::json!({"key": "ok2"}),
+            signature: None,
         },
     ];
 

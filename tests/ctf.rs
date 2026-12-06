@@ -42,6 +42,7 @@ fn submit(id: &str, value: &str) -> ToolCall {
         id: id.into(),
         name: "submit_flag".into(),
         arguments: serde_json::json!({ "value": value }),
+        signature: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn give_up(id: &str) -> ToolCall {
         id: id.into(),
         name: "give_up".into(),
         arguments: serde_json::json!({}),
+        signature: None,
     }
 }
 
@@ -58,6 +60,7 @@ fn bash(id: &str, cmd: &str) -> ToolCall {
         id: id.into(),
         name: "bash".into(),
         arguments: serde_json::json!({ "command": cmd }),
+        signature: None,
     }
 }
 
@@ -199,6 +202,7 @@ fn score_report_counts_techniques() {
                 id: "c".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({ "command": cmd }),
+                signature: None,
             },
             result: ToolResult::error("denied"),
             audit,

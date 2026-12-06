@@ -12,6 +12,7 @@ fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
         id: "call-1".into(),
         name: name.into(),
         arguments,
+        signature: None,
     }
 }
 

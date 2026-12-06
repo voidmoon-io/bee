@@ -62,6 +62,7 @@ fn model(source: &str) -> MockModel {
                 id: "outer".into(),
                 name: "codemode".into(),
                 arguments: json!({"source":source}),
+                signature: None,
             }])
         }
     })
@@ -874,6 +875,7 @@ async fn shipping_shell_effect_is_receipted_and_not_repeated_on_reopen() {
                     id: "contract".into(),
                     name: "bash".into(),
                     arguments: json!({}),
+                    signature: None,
                 },
                 "config",
                 1,

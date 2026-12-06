@@ -114,6 +114,7 @@ fn policy_granting(path: &Path) -> bee_core::Policy {
         filesystem: std::collections::BTreeMap::new(),
         exec: bee_core::ExecPolicy {
             allow: vec![format!("!{}", path.display())],
+            allow_multicall: false,
         },
         network: Default::default(),
         defaults: Default::default(),

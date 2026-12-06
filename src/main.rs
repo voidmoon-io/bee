@@ -88,6 +88,9 @@ enum Cmd {
     #[cfg(feature = "mcp")]
     #[command(subcommand_required = true)]
     Mcp(app::mcp::McpArgs),
+    /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
+    #[command(subcommand_required = true)]
+    Trigger(app::trigger::TriggerArgs),
     /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
     Check {
         /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
@@ -95,11 +98,15 @@ enum Cmd {
         #[arg(long, value_name = "BACKEND")]
         sandbox: Option<SandboxBackend>,
     },
-    /// Compile-check a policy, or check attenuation of a child against a parent.
+    /// Compile-check a policy (or trigger workflow), or check attenuation against a parent ceiling.
     Validate {
-        #[arg(long)]
-        policy: PathBuf,
-        /// If given, verify `--policy` is a subset of this parent policy.
+        /// Policy TOML to compile-check.
+        #[arg(long, required_unless_present = "trigger", conflicts_with = "trigger")]
+        policy: Option<PathBuf>,
+        /// Trigger workflow TOML to validate (cron/event, Monty syntax, probe & action policies).
+        #[arg(long, required_unless_present = "policy", conflicts_with = "policy")]
+        trigger: Option<PathBuf>,
+        /// If given, verify `--policy` (or both policies in `--trigger`) is a subset of this parent policy.
         #[arg(long)]
         parent: Option<PathBuf>,
     },
@@ -207,8 +214,19 @@ fn main() -> ExitCode {
         Cmd::Http(args) => app::http::main(args),
         #[cfg(feature = "mcp")]
         Cmd::Mcp(args) => app::mcp::main(args),
+        Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
-        Cmd::Validate { policy, parent } => cmd_validate(&policy, parent.as_deref()),
+        Cmd::Validate {
+            policy,
+            trigger,
+            parent,
+        } => match (policy, trigger) {
+            (Some(policy), None) => cmd_validate(&policy, parent.as_deref()),
+            (None, Some(trigger)) => {
+                app::trigger::cmd_validate(&trigger, parent.as_deref(), false, false)
+            }
+            _ => ExitCode::from(EX_POLICY),
+        },
         Cmd::Exec {
             policy,
             parent,

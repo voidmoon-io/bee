@@ -1,0 +1,252 @@
+//! Static offline validation for declarative trigger specs (MOON-344).
+//!
+//! Validates cron/event syntax, read-only probe tool bounds, Monty script compilation, MCP config,
+//! and static policy compilation + ceiling attenuation (`probe_policy ⊆ ceiling` and
+//! `action_policy ⊆ ceiling`) without executing the probe or touching kernel state.
+
+use std::path::Path;
+
+use bee_core::Policy;
+use bee_userspace::SystemResolver;
+use serde::Serialize;
+
+use super::cron::CronSchedule;
+use super::spec::{
+    TriggerSpec, MAX_PROBE_CALLS, MAX_PROBE_RUNS, MAX_PROBE_TIMEOUT_SECS, PROBE_ALLOWED_TOOLS,
+};
+
+/// Options controlling static validation.
+#[derive(Debug, Clone, Default)]
+pub struct ValidateOptions {
+    /// If true, skip compiling `probe.policy` and `action_policy` against the local host
+    /// resolver (useful for host-mode tests that use placeholder policy paths like `/dev/null`).
+    pub skip_policy_compile: bool,
+}
+
+/// Summary returned when a trigger spec passes all static validation checks.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidationReport {
+    pub name: String,
+    pub mode: String,
+    pub probe_policy_name: Option<String>,
+    pub action_policy_name: Option<String>,
+    pub attenuated_against_ceiling: bool,
+}
+
+/// Validate a trigger TOML file at `path`, optionally proving both `probe.policy` and the wake
+/// action policy are subsets of `ceiling_path`.
+pub fn validate_trigger_file(
+    path: &Path,
+    ceiling_path: Option<&Path>,
+    opts: &ValidateOptions,
+) -> Result<ValidationReport, Vec<String>> {
+    let spec = TriggerSpec::from_path(path).map_err(|e| vec![e])?;
+    let ceiling = match ceiling_path {
+        Some(p) => Some(
+            Policy::from_path(p)
+                .map_err(|e| vec![format!("ceiling policy '{}' error: {e}", p.display())])?,
+        ),
+        None => None,
+    };
+    validate_trigger(&spec, ceiling.as_ref(), opts)
+}
+
+/// Validate an already-parsed [`TriggerSpec`] against an optional operator `ceiling` policy.
+pub fn validate_trigger(
+    spec: &TriggerSpec,
+    ceiling: Option<&Policy>,
+    opts: &ValidateOptions,
+) -> Result<ValidationReport, Vec<String>> {
+    let mut errors = Vec::new();
+
+    // 1. Trigger identity.
+    if spec.trigger.name.is_empty()
+        || !spec
+            .trigger
+            .name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        errors.push(format!(
+            "trigger.name '{}' must be non-empty and match [a-z0-9_-]",
+            spec.trigger.name
+        ));
+    }
+
+    // 2. Schedule OR event (exactly one).
+    let mode = match (&spec.trigger.schedule, &spec.trigger.event) {
+        (Some(_), Some(_)) => {
+            errors.push("trigger must set either `schedule` or `event`, not both".into());
+            "invalid".into()
+        }
+        (None, None) => {
+            errors.push("trigger requires either `schedule` (cron) or `event`".into());
+            "invalid".into()
+        }
+        (Some(cron_expr), None) => {
+            if let Err(e) = CronSchedule::parse(cron_expr) {
+                errors.push(e);
+            }
+            format!("cron:{cron_expr}")
+        }
+        (None, Some(event_name)) => {
+            if event_name.trim().is_empty()
+                || !event_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
+            {
+                errors.push(format!(
+                    "trigger.event '{event_name}' must be non-empty and match [a-zA-Z0-9._:/-]"
+                ));
+            }
+            format!("event:{event_name}")
+        }
+    };
+
+    // 3. Cooldown, rate-limit, failure alert, and probe resource bounds.
+    if spec.trigger.max_wakes_per_window == 0 {
+        errors.push("trigger.max_wakes_per_window must be >= 1".into());
+    }
+    if spec.trigger.rate_window_secs == 0 {
+        errors.push("trigger.rate_window_secs must be >= 1".into());
+    }
+    if spec.trigger.failure_alert_after == 0 {
+        errors.push("trigger.failure_alert_after must be >= 1".into());
+    }
+    if spec.probe.max_calls == 0 || spec.probe.max_calls > MAX_PROBE_CALLS {
+        errors.push(format!(
+            "probe.max_calls ({}) must be in 1..={MAX_PROBE_CALLS}",
+            spec.probe.max_calls
+        ));
+    }
+    if spec.probe.max_runs == 0 || spec.probe.max_runs > MAX_PROBE_RUNS {
+        errors.push(format!(
+            "probe.max_runs ({}) must be in 1..={MAX_PROBE_RUNS}",
+            spec.probe.max_runs
+        ));
+    }
+    if spec.probe.timeout_secs == 0 || spec.probe.timeout_secs > MAX_PROBE_TIMEOUT_SECS {
+        errors.push(format!(
+            "probe.timeout_secs ({}) must be in 1..={MAX_PROBE_TIMEOUT_SECS}",
+            spec.probe.timeout_secs
+        ));
+    }
+
+    // 4. Probe tool allowlist: strictly read-only built-in tools.
+    for tool in &spec.probe.tools {
+        if !PROBE_ALLOWED_TOOLS.contains(&tool.as_str()) {
+            errors.push(format!(
+                "probe tool '{tool}' is not permitted in deterministic probes (allowed built-in read-only tools: {})",
+                PROBE_ALLOWED_TOOLS.join(", ")
+            ));
+        }
+    }
+
+    // 5. Monty probe script syntax & compilation (zero execution).
+    match spec.load_probe_source() {
+        Ok(source) => {
+            if let Err(e) = crate::python::compile_check(&source) {
+                errors.push(format!("probe script compile error: {e}"));
+            }
+        }
+        Err(e) => errors.push(e),
+    }
+
+    // 6. Optional probe MCP config validation.
+    if let Some(mcp_path) = spec.probe_mcp_config_path() {
+        if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
+            errors.push(format!(
+                "probe.mcp_config '{}' error: {e}",
+                mcp_path.display()
+            ));
+        }
+    }
+
+    // 7. Wake target structure validation.
+    match (&spec.wake.scenario, &spec.wake.policy, &spec.wake.task) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            errors.push("wake cannot combine `scenario` with inline `policy` or `task`".into());
+        }
+        (None, None, _) => {
+            errors.push("wake requires either `scenario` or both `policy` and `task`".into());
+        }
+        (None, Some(_), None) => {
+            errors.push("wake requires `task` when `scenario` is not set".into());
+        }
+        (None, Some(_), Some(task)) if task.trim().is_empty() => {
+            errors.push("wake.task must not be empty".into());
+        }
+        _ => {}
+    }
+    if let Some(wake_tools) = &spec.wake.tools {
+        for tool in wake_tools {
+            if !crate::tools::is_known_tool(tool) {
+                errors.push(format!("wake.tools contains unknown tool '{tool}'"));
+            }
+        }
+    }
+    if let Some(mcp_rel) = &spec.wake.mcp_config {
+        let mcp_path = spec.resolve_path(mcp_rel);
+        if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
+            errors.push(format!(
+                "wake.mcp_config '{}' error: {e}",
+                mcp_path.display()
+            ));
+        }
+    }
+
+    // 8. Policy loading, ceiling attenuation (`probe_policy ⊆ ceiling` and `action_policy ⊆ ceiling`),
+    //    and static policy compilation (zero kernel state touched).
+    let mut probe_policy_name = None;
+    let mut action_policy_name = None;
+    if !opts.skip_policy_compile {
+        let resolver = SystemResolver::current();
+        let probe_path = spec.probe_policy_path();
+        match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver) {
+            Ok(name) => probe_policy_name = Some(name),
+            Err(e) => errors.push(e),
+        }
+        match spec.action_policy_path() {
+            Ok(action_path) => {
+                match load_and_check_policy("wake.policy", &action_path, ceiling, &resolver) {
+                    Ok(name) => action_policy_name = Some(name),
+                    Err(e) => errors.push(e),
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(ValidationReport {
+            name: spec.trigger.name.clone(),
+            mode,
+            probe_policy_name,
+            action_policy_name,
+            attenuated_against_ceiling: ceiling.is_some(),
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn load_and_check_policy(
+    label: &str,
+    path: &Path,
+    ceiling: Option<&Policy>,
+    resolver: &SystemResolver,
+) -> Result<String, String> {
+    let policy =
+        Policy::from_path(path).map_err(|e| format!("{label} '{}' error: {e}", path.display()))?;
+    let effective = match ceiling {
+        Some(parent) => parent
+            .derive(policy)
+            .map_err(|e| format!("{label} '{}' exceeds operator ceiling: {e}", path.display()))?,
+        None => policy,
+    };
+    let name = effective.name.clone();
+    effective
+        .compile(resolver)
+        .map_err(|e| format!("{label} '{}' compile error: {e}", path.display()))?;
+    Ok(name)
+}

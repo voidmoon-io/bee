@@ -63,6 +63,31 @@ pub fn executable() -> Result<PathBuf, String> {
     crate::tools::exec::bee_executable()
 }
 
+/// Offline compile-check for a Monty `codemode` / trigger probe script.
+/// Validates byte bounds and Monty Python syntax/compilation with zero execution.
+pub fn compile_check(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() {
+        return Err("Python script is empty".into());
+    }
+    if source.len() > MAX_SOURCE {
+        return Err(format!("Python source exceeds {} KiB", MAX_SOURCE / 1024));
+    }
+    MontyRun::new(
+        source.to_string(),
+        "bee.py",
+        vec![
+            "inputs".into(),
+            "call_tool".into(),
+            "call_tools".into(),
+            "_bee_sprite".into(),
+            "_bee_animation".into(),
+        ],
+        CompileOptions::default(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 pub async fn execute(request: Request, sandbox: &crate::Sandbox) -> Result<Response, String> {
     let input = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     if input.len() > MAX_FRAME {

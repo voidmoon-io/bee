@@ -118,7 +118,8 @@ where
     unsafe {
         cmd.pre_exec(move || {
             // `pre_harden` runs FIRST: cgroup join needs launcher privileges, and userns uid_map
-            // setup needs `PR_SET_DUMPABLE` not yet cleared to 0.
+            // setup must finish before the privilege drop. (The launcher itself is usually already
+            // non-dumpable; the Landlock mask setup handles that itself.)
             if let Some(pre) = &pre_harden {
                 pre()?;
             }

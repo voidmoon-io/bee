@@ -464,6 +464,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         }
     };
 
+    let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
     let config = ReplConfig {
         // The base prompt: the TUI adds the notes for the tools the session holds, as the builder
         // did for the snapshot.
@@ -519,14 +520,15 @@ async fn repl(args: ReplArgs) -> ExitCode {
             .collect(),
         state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
         history,
+        precompute_model: Some(model.clone()),
         ..ReplConfig::default()
     };
 
-    print_banner(&session, &cfg, &policy_label, enforcement, &config);
+    print_banner(model.id(), &cfg, &policy_label, enforcement, &config);
 
     #[cfg(feature = "tui")]
     let session_out = match bee::tui::run(
-        session.model.as_ref(),
+        model.as_ref(),
         &mut built.registry,
         &mut built.sandbox,
         &config,
@@ -592,14 +594,14 @@ fn policy_label(cfg: &config::EffectiveConfig, enforcement: bee::session::Enforc
 }
 
 fn print_banner(
-    session: &session::Session,
+    model_id: &str,
     cfg: &config::EffectiveConfig,
     policy_label: &str,
     enforcement: bee::session::Enforcement,
     repl_config: &ReplConfig,
 ) {
     println!("bee repl");
-    println!("  model:  {}", session.model.id());
+    println!("  model:  {model_id}");
     if let Some(hist) = &repl_config.history {
         println!("  session: {}", hist.id());
     }

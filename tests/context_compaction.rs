@@ -1074,3 +1074,361 @@ async fn read_file_media_reaches_model_end_to_end() {
     assert_eq!(seen[0].kind, MediaKind::ImagePng);
     assert_eq!(seen[0].byte_len, png_bytes.len());
 }
+
+// ── MOON-347: cache-aware background precomputed compaction ─────────────────────────────────────
+
+struct PanicSyncModel;
+
+#[async_trait::async_trait]
+impl Model for PanicSyncModel {
+    fn id(&self) -> &str {
+        "panic-sync-compaction"
+    }
+    async fn complete(
+        &self,
+        _conversation: &Conversation,
+        _tools: &[ToolSchema],
+    ) -> Result<Turn, ModelError> {
+        panic!("BUG: synchronous summary LLM call ran despite valid precomputed candidate!");
+    }
+}
+
+struct CountingSummaryModel {
+    id: &'static str,
+    reply: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    usage: Usage,
+}
+
+#[async_trait::async_trait]
+impl Model for CountingSummaryModel {
+    fn id(&self) -> &str {
+        self.id
+    }
+    async fn complete(
+        &self,
+        _conversation: &Conversation,
+        _tools: &[ToolSchema],
+    ) -> Result<Turn, ModelError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Turn {
+            text: Some(self.reply.clone()),
+            tool_calls: Vec::new(),
+            reasoning: Vec::new(),
+            stop: StopReason::EndTurn,
+            usage: Some(self.usage),
+        })
+    }
+}
+
+fn precompute_inputs(window: u32, precompute: bool, cache_ttl_secs: u64) -> ContextInputs {
+    ContextInputs {
+        config: ContextConfig {
+            window_tokens: Some(window),
+            compaction: Some(true),
+            soft: Some(0.55),
+            hard: Some(0.80),
+            target_gap: Some(0.10),
+            recent_share: Some(0.25),
+            bulky_tokens: Some(5_000), // keep turns un-elided so summary compaction triggers
+            summary_share: Some(0.10),
+            precompute: Some(precompute),
+            precompute_lead: Some(0.20), // precompute starts at 0.60 of budget
+            cache_ttl_secs: Some(cache_ttl_secs),
+            ..Default::default()
+        },
+        provider_window: None,
+        max_tokens: Some(1_024),
+    }
+}
+
+fn push_turn(convo: &mut Conversation, n: usize, prose_bytes: usize) {
+    convo.messages.push(Message::Assistant {
+        text: Some(format!("turn-{n}: {}", "a".repeat(prose_bytes))),
+        tool_calls: Vec::new(),
+        reasoning: Vec::new(),
+    });
+    convo.messages.push(Message::User {
+        text: format!("follow-{n}"),
+        attachments: Vec::new(),
+    });
+}
+
+#[tokio::test]
+async fn precompute_swaps_in_with_zero_sync_wait_and_bills_spend_and_metrics() {
+    use bee::context::ContextManager;
+    use bee::metrics::{read_log, Recorder};
+    use bee::spend::SpendCap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // Budget = 10_000 - 1_024 - 200 = 8_776 tokens (~26_328 bytes at ratio 3.0).
+    // Precompute lead threshold = 0.60 * 8_776 = 5_265 tokens (~15_795 bytes).
+    // Hard threshold = 0.80 * 8_776 = 7_020 tokens (~21_060 bytes).
+    let (mut ctx, _) = ContextManager::for_session(
+        &precompute_inputs(10_000, true, 3_600),
+        None,
+        "anthropic/claude-sonnet-4-6",
+    )
+    .unwrap();
+    let now = Instant::now();
+    ctx.observe_at(1_000, None, now);
+
+    let mut convo = Conversation::new("sys", "initial task");
+    for i in 0..6 {
+        push_turn(&mut convo, i, 2_800); // ~16_800 bytes => ~5_600 tokens (in [lead, hard))
+    }
+    let snapshot_len = convo.messages.len();
+
+    let bg_calls = Arc::new(AtomicUsize::new(0));
+    let bg_model: Arc<dyn Model> = Arc::new(CountingSummaryModel {
+        id: "anthropic/claude-sonnet-4-6",
+        reply: "Precomputed summary of early turns.".into(),
+        calls: bg_calls.clone(),
+        usage: Usage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            ..Default::default()
+        },
+    });
+    let spend = SpendCap::new(10.0);
+    let metrics_dir = tempfile::tempdir().unwrap();
+    let metrics_path = metrics_dir.path().join("metrics.jsonl");
+    let recorder = Recorder::to_path(&metrics_path, "test", "precompute-sess");
+
+    // 1. Crossing `hard - precompute_lead` while cache is hot spawns exactly ONE background call.
+    assert!(ctx.maybe_precompute_at(
+        &convo,
+        &[],
+        bg_model.clone(),
+        now + Duration::from_secs(10),
+        now + Duration::from_secs(60),
+        Some(spend.clone()),
+        Some(recorder.clone()),
+    ));
+    // Calling again does not spawn a duplicate call while in-flight or already ready.
+    assert!(!ctx.maybe_precompute_at(
+        &convo,
+        &[],
+        bg_model.clone(),
+        now + Duration::from_secs(11),
+        now + Duration::from_secs(60),
+        Some(spend.clone()),
+        Some(recorder.clone()),
+    ));
+    // Active conversation prefix was NOT mutated while precomputing.
+    assert_eq!(convo.messages.len(), snapshot_len);
+
+    // Wait briefly for the instant mock background task to complete.
+    for _ in 0..50 {
+        if ctx.has_ready_precompute() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ctx.has_ready_precompute());
+    assert_eq!(bg_calls.load(Ordering::SeqCst), 1);
+
+    // SpendCap and metrics both accounted for the precompute call under `compaction_precompute`.
+    assert!(spend.spent_usd() > 0.0, "SpendCap must charge precompute");
+    let rows = read_log(&metrics_path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].stop_reason, "compaction_precompute");
+    assert_eq!(rows[0].outcome, "ok");
+
+    // 2. Push one more turn to cross `hard` (> 7_020 tokens), then call `prepare` with PanicSyncModel!
+    //    Swapping in the ready candidate MUST make ZERO synchronous LLM calls.
+    push_turn(&mut convo, 6, 5_500);
+    let prepared = ctx
+        .prepare(
+            &mut convo,
+            &[],
+            &PanicSyncModel,
+            now + Duration::from_secs(60),
+            7,
+        )
+        .await
+        .expect("precomputed swap-in brings request under budget");
+    assert!(prepared.summary_already_billed);
+    assert!(prepared.summary_usage.is_some());
+    let events = ctx.take_events();
+    assert!(events.iter().any(|e| e.kind == CompactionKind::Summarized));
+
+    // The swapped-in summary is still wrapped in `frame_untrusted("bee:summary", ...)` with a nonce.
+    let Message::User { text, .. } = &convo.messages[1] else {
+        panic!("expected summary user message at index 1");
+    };
+    assert!(
+        text.contains("<untrusted-data source=\"bee:summary\" nonce=\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("Precomputed summary of early turns."),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn precompute_respects_cache_ttl_spend_cap_stale_invalidation_and_cancellation() {
+    use bee::context::ContextManager;
+    use bee::spend::SpendCap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. Cold cache (elapsed > cache_ttl_secs) skips precompute.
+    let (mut ctx, _) =
+        ContextManager::for_session(&precompute_inputs(10_000, true, 300), None, "mock/test")
+            .unwrap();
+    let t0 = Instant::now();
+    ctx.observe_at(1_000, None, t0);
+    let mut convo = Conversation::new("sys", "initial task");
+    for i in 0..6 {
+        push_turn(&mut convo, i, 2_800);
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bg_model: Arc<dyn Model> = Arc::new(CountingSummaryModel {
+        id: "mock/test",
+        reply: "cached summary".into(),
+        calls: calls.clone(),
+        usage: Usage::default(),
+    });
+    assert!(!ctx.maybe_precompute_at(
+        &convo,
+        &[],
+        bg_model.clone(),
+        t0 + Duration::from_secs(301), // past 300s TTL
+        t0 + Duration::from_secs(360),
+        None,
+        None,
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Exhausted SpendCap skips precompute.
+    let exhausted = SpendCap::new(0.0);
+    assert!(!ctx.maybe_precompute_at(
+        &convo,
+        &[],
+        bg_model.clone(),
+        t0 + Duration::from_secs(5),
+        t0 + Duration::from_secs(60),
+        Some(exhausted),
+        None,
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 3. Stale candidate (prefix mutated) is discarded and falls back to synchronous compaction.
+    assert!(ctx.maybe_precompute_at(
+        &convo,
+        &[],
+        bg_model.clone(),
+        t0 + Duration::from_secs(5),
+        t0 + Duration::from_secs(60),
+        None,
+        None,
+    ));
+    for _ in 0..50 {
+        if ctx.has_ready_precompute() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ctx.has_ready_precompute());
+
+    // Mutate an early message (invalidating conversation_hash) and cross `hard`.
+    if let Message::Assistant { text, .. } = &mut convo.messages[1] {
+        *text = Some(format!("MUTATED {}", "a".repeat(2_800)));
+    }
+    push_turn(&mut convo, 6, 5_500);
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_model = CountingSummaryModel {
+        id: "mock/test",
+        reply: "fresh synchronous fallback summary".into(),
+        calls: sync_calls.clone(),
+        usage: Usage::default(),
+    };
+    let prepared = ctx
+        .prepare(
+            &mut convo,
+            &[],
+            &sync_model,
+            t0 + Duration::from_secs(60),
+            7,
+        )
+        .await
+        .unwrap();
+    assert!(!prepared.summary_already_billed);
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+    let Message::User { text, .. } = &convo.messages[1] else {
+        panic!("expected summary message");
+    };
+    assert!(
+        text.contains("fresh synchronous fallback summary"),
+        "{text}"
+    );
+
+    // 4. Cancellation / Drop aborts in-flight background task (zero orphan tasks).
+    struct SlowModel {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    #[async_trait::async_trait]
+    impl Model for SlowModel {
+        fn id(&self) -> &str {
+            "mock/slow"
+        }
+        async fn complete(
+            &self,
+            _conversation: &Conversation,
+            _tools: &[ToolSchema],
+        ) -> Result<Turn, ModelError> {
+            let _guard = DropFlag(self.dropped.clone());
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let (mut ctx2, _) =
+        ContextManager::for_session(&precompute_inputs(10_000, true, 3_600), None, "mock/slow")
+            .unwrap();
+    let mut convo2 = Conversation::new("sys", "initial task");
+    for i in 0..6 {
+        push_turn(&mut convo2, i, 2_800);
+    }
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let slow: Arc<dyn Model> = Arc::new(SlowModel {
+        started: started.clone(),
+        dropped: dropped.clone(),
+    });
+    assert!(ctx2.maybe_precompute(
+        &convo2,
+        &[],
+        slow,
+        Instant::now() + Duration::from_secs(60),
+        None,
+        None,
+    ));
+    started.notified().await;
+    // Forking via clone() must NOT inherit the in-flight task.
+    let mut forked = ctx2.clone();
+    assert!(!forked.has_pending_precompute());
+    // Dropping ctx2 must abort the background task cleanly.
+    drop(ctx2);
+    for _ in 0..50 {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "in-flight precompute task was orphaned on Drop!"
+    );
+}

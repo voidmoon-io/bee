@@ -378,10 +378,9 @@ fn render_grep(
             }
             slice.push_str("--\n");
         }
-        for idx in lo..=hi {
+        for (idx, &line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
             let sep = if match_set.contains(&idx) { ':' } else { '-' };
             let prefix = format!("{}{sep} ", idx + 1);
-            let line = lines[idx];
             if slice.len() + prefix.len() + line.len() + 1 > max_bytes {
                 let remaining = max_bytes.saturating_sub(slice.len());
                 if remaining > prefix.len() + 4 {

@@ -53,7 +53,7 @@ impl Origin {
 pub struct FileConfig {
     /// Which model the session talks to. **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
-    pub provider: Option<ProviderSection>,
+    pub provider: Option<PrimaryProviderSection>,
     /// Named secondary provider profiles (e.g. `[providers.fast]`), selectable by subagent
     /// definitions (`model: fast`). **Operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
@@ -207,7 +207,20 @@ pub use bee::credits::CreditsConfig as CreditsSection;
 /// and subprocess `[[hooks.commands]]` (operator-only).
 pub use bee::hooks::HooksConfig as HooksSection;
 
-/// Where the provider TOML lives (the file naming the model, endpoint, and key variable).
+/// Primary `[provider]` table: provider TOML path plus optional operator-only `[provider.failover]`
+/// and `[provider.quota_park]` tables (MOON-348).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryProviderSection {
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub failover: Option<bee::config::FailoverConfig>,
+    #[serde(default)]
+    pub quota_park: Option<bee::config::QuotaParkConfig>,
+}
+
+/// Where a secondary `[providers.<alias>]` TOML lives (model, endpoint, and key variable).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSection {

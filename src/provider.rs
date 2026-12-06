@@ -10,6 +10,7 @@ use futures_util::stream::{self, BoxStream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod failover;
 pub mod framing;
 pub mod limits;
 pub mod media;

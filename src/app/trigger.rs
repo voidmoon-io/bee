@@ -503,6 +503,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                 enforcement: Some(enforcement),
                 http_scope_advisory: false,
                 models: built.models,
+                extra_strip_env: built.extra_key_envs,
                 ..Default::default()
             };
             let transcript = run_episode_with(

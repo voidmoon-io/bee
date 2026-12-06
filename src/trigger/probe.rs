@@ -219,6 +219,7 @@ async fn execute_probe_call(
         id: call_id.clone(),
         name: name.to_string(),
         arguments,
+        signature: None,
     };
     let mcp_server = registry.mcp_server(name).map(str::to_string);
     let remaining = deadline.saturating_duration_since(now);

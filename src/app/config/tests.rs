@@ -857,3 +857,69 @@ fn project_configuration_setting_accounts_is_refused() {
     let err = load(&proj, Origin::Project).unwrap_err();
     assert!(err.to_string().contains("[accounts]"), "{err}");
 }
+
+// --- [provider.failover] & [provider.quota_park] (MOON-348) ---------------------------------------
+
+#[test]
+fn failover_and_quota_park_resolve_from_user_config() {
+    let f = Fixture::new();
+    f.provider("primary.toml");
+    f.provider("backup.toml");
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n\
+         [provider.failover]\naliases = [\"backup\"]\nmax_retries_per_provider = 2\nmax_episode_retries = 8\n\
+         [provider.quota_park]\nmax_pause_secs = 900\nquick_retry_max_secs = 15\n\
+         [providers.backup]\npath = \"backup.toml\"\n",
+    );
+    let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
+    assert_eq!(cfg.failover.aliases, vec!["backup".to_string()]);
+    assert_eq!(cfg.failover.max_retries_per_provider, 2);
+    assert_eq!(cfg.failover.max_episode_retries, 8);
+    assert_eq!(cfg.quota_park.max_pause_secs, 900);
+    assert_eq!(cfg.quota_park.quick_retry_max_secs, 15);
+}
+
+#[test]
+fn failover_naming_unconfigured_or_duplicate_alias_is_refused() {
+    let f = Fixture::new();
+    f.provider("primary.toml");
+    f.provider("backup.toml");
+
+    let missing = f.layer(
+        "missing.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n[provider.failover]\naliases = [\"ghost\"]\n",
+    );
+    let err = resolve_from_layers(&[missing], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("[providers.ghost]"), "{err}");
+
+    let dup = f.layer(
+        "dup.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n\
+         [provider.failover]\naliases = [\"backup\", \"backup\"]\n\
+         [providers.backup]\npath = \"backup.toml\"\n",
+    );
+    let err = resolve_from_layers(&[dup], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
+}
+
+#[test]
+fn project_configuration_setting_provider_failover_or_quota_park_is_refused() {
+    let f = Fixture::new();
+    let proj_failover = f.write(
+        ".bee/config.toml",
+        "[provider.failover]\naliases = [\"backup\"]\n",
+    );
+    let err = load(&proj_failover, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[provider]"), "{err}");
+
+    let proj_park = f.write(
+        ".bee/config2.toml",
+        "[provider.quota_park]\nmax_pause_secs = 1800\n",
+    );
+    let err = load(&proj_park, Origin::Project).unwrap_err();
+    assert!(err.to_string().contains("[provider]"), "{err}");
+}

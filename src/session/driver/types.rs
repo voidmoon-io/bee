@@ -64,6 +64,16 @@ impl Step {
         }
     }
 }
+/// Persisted quota-parking state for a durable submission waiting on a long `429 Retry-After`
+/// window (MOON-348).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedState {
+    pub resume_after_ms: u64,
+    pub provider: String,
+    pub status: u16,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Active {
     pub request_id: String,
@@ -84,6 +94,9 @@ pub(super) struct Active {
     pub scripts: Vec<super::codemode::Cursor>,
     #[serde(default)]
     pub batch_executors: BTreeMap<OperationId, Executor>,
+    /// Set when the driver parked on a long `429 Retry-After` window (MOON-348).
+    #[serde(default)]
+    pub parked: Option<ParkedState>,
 }
 
 impl Active {

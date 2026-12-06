@@ -321,6 +321,7 @@ async fn run(args: RunArgs) -> ExitCode {
         lessons: cfg.lessons.clone(),
         source_worker: None,
         precompute_model: Some(model.clone()),
+        extra_strip_env: session.extra_key_envs.clone(),
     };
     // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
     // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.

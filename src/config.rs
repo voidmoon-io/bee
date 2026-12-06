@@ -182,6 +182,87 @@ fn default_prompt_caching() -> bool {
     true
 }
 
+/// Default per-provider transient retry count before failing over to the next configured route.
+pub const DEFAULT_FAILOVER_RETRIES_PER_PROVIDER: u32 = 2;
+/// Default quick-retry ceiling (seconds); `Retry-After` longer than this on a 429 triggers
+/// failover or durable quota parking instead of inline sleeping (MOON-348).
+pub const DEFAULT_QUICK_RETRY_MAX_SECS: u64 = 15;
+
+fn default_failover_retries_per_provider() -> u32 {
+    DEFAULT_FAILOVER_RETRIES_PER_PROVIDER
+}
+
+fn default_quick_retry_max_secs() -> u64 {
+    DEFAULT_QUICK_RETRY_MAX_SECS
+}
+
+/// Operator-configured ordered fallback chain (`[provider.failover]`, MOON-348).
+/// Strictly user-config only: never allowed in project `.bee/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailoverConfig {
+    /// Ordered `[providers.<alias>]` routes tried when the primary fails transiently.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Transient retries against each route before failing over to the next route.
+    #[serde(default = "default_failover_retries_per_provider")]
+    pub max_retries_per_provider: u32,
+    /// Hard cap on total retry/failover attempts across an entire episode (`0` = unlimited).
+    #[serde(default)]
+    pub max_episode_retries: u32,
+    /// Quick-retry ceiling (seconds): a `429` with `Retry-After` longer than this fails over
+    /// immediately to the next route instead of sleeping inline.
+    #[serde(default = "default_quick_retry_max_secs")]
+    pub quick_retry_max_secs: u64,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            aliases: Vec::new(),
+            max_retries_per_provider: DEFAULT_FAILOVER_RETRIES_PER_PROVIDER,
+            max_episode_retries: 0,
+            quick_retry_max_secs: DEFAULT_QUICK_RETRY_MAX_SECS,
+        }
+    }
+}
+
+/// Durable quota-parking configuration (`[provider.quota_park]`, MOON-348).
+/// Strictly user-config only: never allowed in project `.bee/config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaParkConfig {
+    /// Maximum pause duration (seconds) eligible for durable quota parking (`0` = disabled).
+    #[serde(default)]
+    pub max_pause_secs: u64,
+    /// Delays up to this many seconds use quick inline retry; longer delays up to `max_pause_secs`
+    /// commit a durable `Parked` state instead of burning retries.
+    #[serde(default = "default_quick_retry_max_secs")]
+    pub quick_retry_max_secs: u64,
+}
+
+impl Default for QuotaParkConfig {
+    fn default() -> Self {
+        Self {
+            max_pause_secs: 0,
+            quick_retry_max_secs: DEFAULT_QUICK_RETRY_MAX_SECS,
+        }
+    }
+}
+
+impl QuotaParkConfig {
+    /// True iff a `429` `Retry-After` delay falls inside the durable parking window
+    /// `(quick_retry_max_secs, max_pause_secs]`.
+    pub fn should_park(self, retry_after: std::time::Duration) -> bool {
+        if self.max_pause_secs == 0 {
+            return false;
+        }
+        let secs = retry_after.as_secs();
+        retry_after > std::time::Duration::from_secs(self.quick_retry_max_secs)
+            && secs <= self.max_pause_secs
+    }
+}
+
 #[derive(Deserialize)]
 struct ProviderFile {
     provider: ProviderConfig,

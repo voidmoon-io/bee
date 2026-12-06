@@ -293,7 +293,29 @@ impl Driver {
                     }
                 }
             }
+            if let Some(parked) = self.active().parked.clone() {
+                if self.time() < parked.resume_after_ms {
+                    if !self.wait_on_park {
+                        return Err(DriverError::Parked {
+                            resume_after_ms: parked.resume_after_ms,
+                            provider: parked.provider,
+                            reason: parked.reason,
+                        });
+                    }
+                    // wait_on_park is enabled: fall through to `retry_wait` below.
+                } else {
+                    self.active_mut().parked = None;
+                    if let Some(wake) = self.active_mut().wake.as_mut() {
+                        wake.ready = true;
+                    }
+                    self.save().await?;
+                }
+            }
             self.retry_wait(output).await?;
+            if self.active().parked.is_some() {
+                self.active_mut().parked = None;
+                self.save().await?;
+            }
             match self.active().step.clone() {
                 Step::Model { operation, .. } => {
                     if operation.is_none()
@@ -377,17 +399,47 @@ impl Driver {
                         let turn = match response {
                             Ok(turn) => turn,
                             Err(DriverError::Provider(
-                                crate::provider::ModelError::Transient { retry_after, .. },
+                                crate::provider::ModelError::Transient {
+                                    status,
+                                    retry_after,
+                                },
                             )) => {
+                                let delay =
+                                    retry_after.unwrap_or_else(|| retry_delay(attempt.number));
+                                let delay_ms: u64 =
+                                    delay.as_millis().try_into().unwrap_or(u64::MAX);
+                                let resume_after_ms = self.time().saturating_add(delay_ms);
+                                let should_park = status == 429
+                                    && retry_after.is_some_and(|d| self.quota_park.should_park(d))
+                                    && resume_after_ms < self.active().deadline_ms;
+                                let reason = format!("HTTP {status} Retry-After {delay_ms}ms");
                                 self.active_mut().budget.interrupt();
-                                self.schedule_retry(
-                                    attempt.clone(),
-                                    retry_after.unwrap_or_else(|| retry_delay(attempt.number)),
-                                )?;
+                                if should_park {
+                                    self.active_mut().parked = Some(types::ParkedState {
+                                        resume_after_ms,
+                                        provider: model.id().to_string(),
+                                        status,
+                                        reason: reason.clone(),
+                                    });
+                                }
+                                self.schedule_retry(attempt.clone(), delay)?;
                                 self.apply(Event::Interrupted {
                                     attempt: attempt.clone(),
                                 })
                                 .await?;
+                                if should_park {
+                                    output.info(&format!(
+                                        "provider {} rate-limited (HTTP {status}); parked until {resume_after_ms}ms ({reason})",
+                                        model.id()
+                                    ));
+                                    if !self.wait_on_park {
+                                        return Err(DriverError::Parked {
+                                            resume_after_ms,
+                                            provider: model.id().to_string(),
+                                            reason,
+                                        });
+                                    }
+                                }
                                 continue;
                             }
                             Err(error @ DriverError::Provider(_)) => {

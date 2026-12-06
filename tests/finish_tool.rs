@@ -437,6 +437,11 @@ fn every_status() -> Vec<EpisodeStatus> {
         EpisodeStatus::SpendCapReached {
             detail: "spend cap reached".into(),
         },
+        EpisodeStatus::Parked {
+            resume_after_ms: 1_700_000_000_000,
+            provider: "anthropic/claude-opus-4-6".into(),
+            reason: "HTTP 429 Retry-After 120000ms".into(),
+        },
     ];
     for s in &all {
         match s {
@@ -453,7 +458,8 @@ fn every_status() -> Vec<EpisodeStatus> {
             | EpisodeStatus::Finished { .. }
             | EpisodeStatus::EndedWithoutFinish
             | EpisodeStatus::BudgetExhausted
-            | EpisodeStatus::SpendCapReached { .. } => {}
+            | EpisodeStatus::SpendCapReached { .. }
+            | EpisodeStatus::Parked { .. } => {}
         }
     }
     all

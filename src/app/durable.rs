@@ -19,6 +19,10 @@ pub struct DurableArgs {
     /// Maximum charged tool attempts per durable submission, including unresolved attempts.
     #[arg(long, requires = "session_dir")]
     pub tool_call_limit: Option<u32>,
+    /// Keep the process running and sleep through a quota-parked `429 Retry-After` window instead
+    /// of exiting with `Parked` for later `--resume`.
+    #[arg(long, requires = "session_dir")]
+    pub wait_on_park: bool,
 }
 impl DurableArgs {
     pub fn validate(&self) -> Result<(), String> {
@@ -74,7 +78,7 @@ impl DurableArgs {
             "visual": (cfg.visual.level, cfg.visual.animations, cfg.visual.takeover_ttl_secs),
         }))
         .map_err(|e| e.to_string())?;
-        bee::session::driver::Session::open(
+        let session = bee::session::driver::Session::open(
             path.clone(),
             bee::session::durable::SessionId(
                 self.session_id.clone().ok_or("--session-id required")?,
@@ -83,7 +87,10 @@ impl DurableArgs {
             self.resume.clone(),
         )
         .await
-        .map(Some)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        session
+            .set_quota_park(cfg.quota_park, self.wait_on_park)
+            .await;
+        Ok(Some(session))
     }
 }

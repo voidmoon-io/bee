@@ -20,6 +20,9 @@ pub(super) fn tool(output: &dyn ReplOutput, result: &ToolResult, audit: &[bee_co
     if let Some(status) = &result.status_update {
         output.status_update(status);
     }
+    if let Some(ev) = &result.plan_event {
+        output.plan_event(ev);
+    }
 }
 /// A codemode script or one of its calls started (023). Grouped events carry a stable identity
 /// so front ends can place nested calls under their script and update rows in place.
@@ -74,6 +77,9 @@ pub(super) fn grouped(
     }
     if let Some(status) = &result.status_update {
         output.status_update(status);
+    }
+    if let Some(ev) = &result.plan_event {
+        output.plan_event(ev);
     }
 }
 
@@ -214,7 +220,16 @@ pub async fn run_episode(
             .await
     };
     match result {
-        Ok((report, _)) => transcript(report, &scenario.id, model.id(), sandbox, finish_offered),
+        Ok((report, _)) => {
+            if let (Some(plan), Some(rec)) = (&report.plan, &options.metrics) {
+                let spend = report
+                    .usage
+                    .and_then(|u| crate::metrics::pricing::cost(model.id(), &u))
+                    .unwrap_or(0.0);
+                rec.record_milestones(model.id(), &plan.metrics_summary(spend));
+            }
+            transcript(report, &scenario.id, model.id(), sandbox, finish_offered)
+        }
         Err(error) => {
             // Say why on the progress stream too: the status below reaches only whoever reads the
             // transcript, and a replaced binary (src/binary.rs) needs the operator to act.

@@ -70,6 +70,9 @@ impl ReplOutput for SessionSink {
     fn proxy_event(&self, ev: &crate::proxy_event::ProxyEvent) {
         self.emit(SessionEvent::Proxy(ev.clone()));
     }
+    fn plan_event(&self, ev: &crate::plan::PlanEvent) {
+        self.emit(SessionEvent::PlanUpdate(ev.clone()));
+    }
     // The following override defaults that would otherwise fold into `info` / no-op / ASCII, so the
     // sink is a *faithful* mirror of the callbacks (not the inline REPL's fallbacks).
     fn footer(&self, msg: &str) {

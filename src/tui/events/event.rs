@@ -53,6 +53,8 @@ pub enum SessionEvent {
     Info(String),
     /// A proxy-layer event (`proxy_event`, 019) — rendered apart from kernel denials.
     Proxy(crate::proxy_event::ProxyEvent),
+    /// A typed milestone plan update (`plan_event`, MOON-335).
+    PlanUpdate(crate::plan::PlanEvent),
     /// A dim per-exchange summary footer (`footer`).
     Footer(String),
     /// A steering acknowledgement (`steering`).

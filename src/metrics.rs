@@ -4,7 +4,8 @@
 //! append-only JSONL log at `$XDG_STATE_HOME/bee/metrics/events.jsonl`, tagged with the project it
 //! ran in. Records carry token counts, latency, time-to-first-token (streaming only), the derived
 //! USD cost, and outcome — **never prompt content**, so the log is safe to keep. The [`report`]
-//! module aggregates the log; [`pricing`] turns raw token counts into cost.
+//! module aggregates the log; [`pricing`] turns raw token counts into cost; [`steps`] splits an
+//! episode transcript's tool calls by what they were spent on.
 //!
 //! Recording is opt-in per call site via a [`Recorder`]: the REPL and episode entry points build one
 //! and pass it down, while the host tests that drive the loop directly pass `None`, so the suite
@@ -21,6 +22,7 @@ use crate::provider::{StopReason, Usage};
 
 pub mod pricing;
 pub mod report;
+pub mod steps;
 
 /// One recorded model call. Serialized one-per-line to the metrics log.
 #[derive(Debug, Clone, Serialize, Deserialize)]

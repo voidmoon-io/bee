@@ -179,6 +179,56 @@ the run. CTF runs and the REPL never see `finish`. `bee run` exits **0** only fo
 `finish` with outcome `completed` (or a normal ending where finish was not offered) and **3** for a run
 that ended without completing its task — see `bee run --help`.
 
+**Where steps and tokens go.** `bee metrics steps [<transcript>…] [--session <id>] [--json]` reads
+transcripts written by `bee run` (one per file, or the JSON array `bee run` prints; none or `-` reads
+stdin). It puts every tool call in exactly one class:
+
+| Class | Tools |
+|---|---|
+| `target` | `http_send`, `http_replay`, `http_fuzz`, `repro_run` |
+| `analysis` | `bash`, `search`, `source_pin`, `source_read`, `ast_grep`, `symbols`, `git_log`, `web_fetch`, `scan`, `read_file`, `list_directory`, `glob`, and the `http_*` tools that only read recorded traffic (`http_get`, `http_impact`, `http_history`, `http_sitemap`, `http_leads`, `http_scope`) |
+| `paperwork` | `record_finding`, `list_findings`, `hunt_checkpoint`, `hunt_resume`, `receipt_get`, `feedback`, `render`, `finish` |
+| `delegation` | `task`, `ask_model`, `consult` |
+| `other` | anything else, listed by name |
+
+Some tools are classified provisionally until settled (`PROVISIONAL_TABLE` in `src/metrics/steps.rs`):
+`write_file`, `edit_file`, `ensure_line`, `skill`, `decision_evaluate` and `http_intercept` count as
+analysis; `cvss`, `ask_user`, `submit_flag` and `give_up` as paperwork. `bash` is always analysis:
+a transcript does not record the target scope, so it cannot show that a command touched the target.
+Each call inside a `codemode` script counts; the script call itself does not. A `task` delegation's
+child transcript gets its own breakdown, shown under the parent and not added to its counts.
+
+The re-read share is `cache_read / (input + cache_read + cache_write)`. It comes from the rows of
+`metrics/events.jsonl` (or `--path`) for the episode's session: `--session <id>` when given (one
+transcript only), else the one `episode:<scenario>:<pid>` or `batch:<scenario>:<pid>` session with
+the transcript's model and rows inside its start and end time. With no such session, or more than
+one, it comes from the transcript's own `usage`. Transcripts recorded before 2026-11-29 by an
+OpenAI-compatible provider counted cache reads inside `input_tokens` too, which understates their
+share. `--json` prints:
+
+```jsonc
+{
+  "episodes": [{
+    "source": "out/run.json",          // the file it was read from, "-" for stdin
+    "scenario_id": "…", "model_id": "…",
+    "steps": {"total": 9, "target": 0, "analysis": 8, "paperwork": 1, "delegation": 0, "other": 0},
+    "other_tools": {"mcp__x__y": 2},    // the calls counted as `other`, by tool name
+    "delegations": [{"tool": "task", "agent": "…",
+                     "child": null}],   // or {steps, other_tools, delegations} of the child
+    "tokens": {                         // null when neither source has token counts
+      "source": "metrics",              // or "transcript"
+      "session_ids": ["episode:…:123"], // empty for "transcript"
+      "model_calls": 9,                 // null for "transcript"
+      "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+      "total_input_tokens": 0,          // input + cache_read + cache_write
+      "reread_share": 0.83,             // 0..1, null when there was no input
+      "input_tokens_per_step": 3421.8   // null when there were no steps
+    }
+  }],
+  "total": {"episodes": 1, "steps": {…}, "other_tools": {…}, "tokens": {…}}  // top-level steps only
+}
+```
+
 **Lessons.** With `repro`, a session can keep lessons about a source target across episodes in
 `.bee/lessons` (beside the finding ledger). A lesson is one line plus the `repro_run` report that
 proved it. Code admits it only when that report ran on a pinned snapshot, every positive fired and
@@ -198,6 +248,7 @@ recheck_max  = 5      # rechecks before the first turn; the rest are marked "unv
 recheck_secs = 60     # time budget for those rechecks
 repository   = "."    # the source target (default: the working directory)
 ```
+
 ## Durable sessions (opt-in)
 
 Agents can call `feedback({"category":"confusion","message":"..."})` to leave

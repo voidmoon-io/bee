@@ -15,11 +15,13 @@ const ALLOWED: &[&str] = &[
     "feedback",
     "read_file",
     "list_directory",
+    "glob",
     "search",
     "write_file",
     "edit_file",
     "ensure_line",
     "bash",
+    "web_fetch",
     "ast_grep",
     "cvss",
     "git_log",
@@ -32,16 +34,29 @@ const ALLOWED: &[&str] = &[
     "hunt_resume",
     "repro_run",
     "scan",
+    "mcp_list_tools",
+    "mcp_describe_tool",
 ];
 const MAX_RUNS: u32 = 64;
 const MAX_CALLS: u32 = 32;
 
 fn catalog(registry: &ToolRegistry) -> Vec<ToolSchema> {
-    registry
+    let mut tools: Vec<ToolSchema> = registry
         .schemas()
         .into_iter()
         .filter(|s| ALLOWED.contains(&s.name.as_str()))
-        .collect()
+        .collect();
+    if registry.has_mcp_tools() {
+        for helper in crate::tools::MCP_DISCOVERY_TOOLS {
+            if let Some(schema) = registry.schema_for(helper) {
+                if !tools.iter().any(|s| s.name == schema.name) {
+                    tools.push(schema);
+                }
+            }
+        }
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -71,9 +86,17 @@ mod catalog_tests {
 pub(super) fn schemas(registry: &ToolRegistry) -> Vec<ToolSchema> {
     let mut schemas = registry.schemas();
     schemas.retain(|s| s.name != "codemode");
+    let mcp_note = if registry.has_mcp_tools() {
+        format!(
+            " MCP servers available (call via mcp__<server>__<tool>; inspect schemas on demand with mcp_list_tools and mcp_describe_tool): {}.",
+            registry.mcp_servers().join(", ")
+        )
+    } else {
+        String::new()
+    };
     schemas.push(ToolSchema {
         name: "codemode".into(),
-        description: format!("Run bounded Python (Monty subset). call_tool(name, arguments) returns a dict with content (text) and is_error (boolean), plus optional exit_code, receipt_id and provenance; there is no output field. File content can begin with a receipt banner. The final expression is the result. call_tools([{{'name': ..., 'arguments': {{...}}}}, ...]) admits one to four calls together and returns their results in input order. call_tool('codemode', {{'source': ..., 'inputs': {{...}}}}) runs a nested script, at most four script levels. Nested codemode returns a tool result whose content is JSON text with status and value (or error); it does not return the inner value directly. Keep scripts free of imports: imported module state cannot currently be checkpointed across tool calls. Use string operations for text parsing. No host I/O, time, randomness or async. Print output is discarded. Each outer call, nested script and inner attempt charges the tool budget. All levels share at most 32 inner calls and 64 interpreter invocations including recovery. Available tools: {}", serde_json::to_string(&catalog(registry)).expect("tool schemas serialize")),
+        description: format!("Run bounded Python (Monty subset). call_tool(name, arguments) returns a dict with content (text) and is_error (boolean), plus optional exit_code, receipt_id and provenance; there is no output field. File content can begin with a receipt banner. The final expression is the result. call_tools([{{'name': ..., 'arguments': {{...}}}}, ...]) admits one to four calls together and returns their results in input order. call_tool('codemode', {{'source': ..., 'inputs': {{...}}}}) runs a nested script, at most four script levels. Nested codemode returns a tool result whose content is JSON text with status and value (or error); it does not return the inner value directly. Keep scripts free of imports: imported module state cannot currently be checkpointed across tool calls. Use string operations for text parsing. No host I/O, time, randomness or async. Print output is discarded. Each outer call, nested script and inner attempt charges the tool budget. All levels share at most 32 inner calls and 64 interpreter invocations including recovery.{mcp_note} Available tools: {}", serde_json::to_string(&catalog(registry)).expect("tool schemas serialize")),
         parameters: json!({"type":"object","properties":{"source":{"type":"string","maxLength":32768},"inputs":{"type":"object"}},"required":["source"],"additionalProperties":false}),
     });
     schemas
@@ -94,6 +117,9 @@ pub(super) struct Cursor {
     /// Calls bound to the latest suspension, in admission order.
     pub(super) pending: Vec<ToolCall>,
     delivered: usize,
+    /// Highest untrusted provenance observed from any inner tool call or nested script (MOON-345).
+    #[serde(default)]
+    taint: crate::provider::Provenance,
 }
 
 enum Advance {
@@ -145,6 +171,9 @@ impl Cursor {
     }
     pub(super) fn child_delivered(&mut self) {
         self.delivered += 1;
+    }
+    pub(super) fn record_child_provenance(&mut self, incoming: &crate::provider::Provenance) {
+        merge_provenance(&mut self.taint, incoming);
     }
     pub(super) fn worker_audit(&self) -> &[bee_core::AuditEvent] {
         &self.worker_audit
@@ -271,13 +300,17 @@ impl Driver {
     }
 
     fn script_compatibility(&self, registry: &ToolRegistry) -> Result<String, DriverError> {
-        let contracts = catalog(registry)
+        let mut names: Vec<String> = catalog(registry).into_iter().map(|s| s.name).collect();
+        names.extend(registry.mcp_tool_names());
+        names.sort();
+        names.dedup();
+        let contracts = names
             .into_iter()
-            .map(|schema| {
+            .map(|name| {
                 registry.durable_spec(
                     &ToolCall {
                         id: "catalog".into(),
-                        name: schema.name,
+                        name,
                         arguments: json!({}),
                     },
                     &self.compatibility,
@@ -355,6 +388,7 @@ impl Driver {
             worker_audit: vec![],
             pending: vec![],
             delivered: 0,
+            taint: crate::provider::Provenance::Harness,
         });
         if let Err(error) = self
             .script_event(ScriptEvent::Start { id, spec, parent })
@@ -464,6 +498,7 @@ impl Driver {
         // This persisted cursor no longer points at an inner executor after its results were recorded.
         self.script_step(None);
         let now = self.time();
+        let mut resumed_provenances = Vec::new();
         let request = match self
             .state
             .committed()
@@ -515,6 +550,7 @@ impl Driver {
                             .ok_or(core::Error::InvalidSnapshot)?;
                         registry.deliver_durable(&self.state, entry)?
                     };
+                    resumed_provenances.push(result.provenance.clone());
                     results.push(serde_json::to_value(result)?);
                 }
                 let result = if batch {
@@ -531,6 +567,12 @@ impl Driver {
             ScriptResume::Stopped(StopReason::Deadline) => return Err(DriverError::Expired),
             ScriptResume::Stopped(_) => return Err(DriverError::Cancelled),
         };
+        if !resumed_provenances.is_empty() {
+            let script = self.cursor_mut();
+            for prov in &resumed_provenances {
+                script.record_child_provenance(prov);
+            }
+        }
         if now >= cursor.spec.deadline_ms {
             return Err(DriverError::Expired);
         }
@@ -616,8 +658,10 @@ impl Driver {
         if total + proposed.len() > cursor.spec.max_calls as usize
             || proposed.iter().any(|(name, _)| {
                 // codemode is driver-owned rather than a registered tool.
+                // Registered MCP tools are admitted alongside the ALLOWED built-in set (MOON-345).
                 !(name == "codemode" && nestable
-                    || ALLOWED.contains(&name.as_str()) && registry.contains(name))
+                    || (ALLOWED.contains(&name.as_str()) || registry.mcp_server(name).is_some())
+                        && registry.contains(name))
             })
         {
             return self
@@ -687,6 +731,9 @@ impl Driver {
                 &json!({"status":"error","error":"codemode result exceeds 64 KiB durable payload limit", "worker_invocations": cursor.total_runs(), "worker_time_charge_ms":cursor.worker_time_charge_ms}),
             )?);
         }
+        // Preserve taint from any inner child/remote tool calls so untrusted data returned
+        // through a script is still framed in `<untrusted-data>` envelopes (MOON-345).
+        merge_provenance(&mut result.provenance, &cursor.taint);
         let id = cursor.id.clone();
         let generation = self.state.committed().scripts()[&id].suspensions.len() as u32;
         self.script_event(ScriptEvent::Finish {
@@ -777,6 +824,7 @@ impl Driver {
         self.script_step(None);
         let advance = if let Some(owner) = self.active_mut().scripts.last_mut() {
             owner.descendant_runs = owner.descendant_runs.saturating_add(cursor.total_runs());
+            owner.record_child_provenance(&result.provenance);
             owner.child_delivered();
             Advance::Again
         } else {
@@ -938,6 +986,33 @@ impl Driver {
             .await?;
         }
         Ok(())
+    }
+}
+
+/// Monotonically merge inner tool provenance into a script's taint (`Harness < Child < Remote`).
+fn merge_provenance(
+    target: &mut crate::provider::Provenance,
+    incoming: &crate::provider::Provenance,
+) {
+    use crate::provider::Provenance;
+    match (&*target, incoming) {
+        (_, Provenance::Harness) => {}
+        (Provenance::Harness, Provenance::Child) => {
+            *target = Provenance::Child;
+        }
+        (Provenance::Child | Provenance::Remote { .. }, Provenance::Child) => {}
+        (Provenance::Harness | Provenance::Child, Provenance::Remote { source }) => {
+            *target = Provenance::Remote {
+                source: source.clone(),
+            };
+        }
+        (Provenance::Remote { source: existing }, Provenance::Remote { source }) => {
+            if existing != source && existing != "codemode:remote" {
+                *target = Provenance::Remote {
+                    source: "codemode:remote".into(),
+                };
+            }
+        }
     }
 }
 

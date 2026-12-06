@@ -316,17 +316,25 @@ impl McpBridge {
             let Some(handle) = &srv.handle else { continue };
             let tools = srv.tools.lock().expect("mcp tools lock").clone();
             let (list_ok, read_ok) = resource_tools_enabled(&srv.config, srv.has_resources, &tools);
+            let codemode = srv.config.codemode;
+            let insert_proxy = |registry: &mut ToolRegistry, proxy: Box<dyn crate::tools::Tool>| {
+                if codemode {
+                    registry.insert_codemode_only(proxy);
+                } else {
+                    registry.insert(proxy);
+                }
+            };
             for (bare, schema) in tools {
                 let proxy = McpToolProxy::new(name, bare, schema, handle.peer.clone(), timeout);
-                registry.insert(Box::new(proxy));
+                insert_proxy(registry, Box::new(proxy));
             }
             if list_ok {
                 let proxy = McpListResourcesProxy::new(name, handle.peer.clone(), timeout);
-                registry.insert(Box::new(proxy));
+                insert_proxy(registry, Box::new(proxy));
             }
             if read_ok {
                 let proxy = McpReadResourceProxy::new(name, handle.peer.clone(), timeout);
-                registry.insert(Box::new(proxy));
+                insert_proxy(registry, Box::new(proxy));
             }
         }
     }
@@ -364,8 +372,13 @@ impl McpBridge {
                 McpTransport::Sse => "sse",
                 McpTransport::StreamableHttp => "streamable_http",
             };
+            let mode = if srv.config.codemode {
+                " [codemode]"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "\n  {name} [{transport}] — {} ({} tools)",
+                "\n  {name} [{transport}]{mode} — {} ({} tools)",
                 srv.status.label(),
                 srv.tool_count()
             ));
@@ -771,6 +784,7 @@ mod tests {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
         let (handler, shared) = handler_for(&cfg, Arc::new(AtomicBool::new(false)));
         let running = handler.serve(client).await.unwrap();
@@ -841,6 +855,18 @@ mod tests {
 
         reg.remove_mcp_tools();
         assert!(reg.schemas().is_empty());
-        bridge.teardown();
+
+        // When `codemode = true`, tools are omitted from top-level schemas, annotated in
+        // `summary()`, and discoverable via `mcp_list_tools` / `mcp_describe_tool`.
+        let mut cm_bridge = bridge;
+        cm_bridge.servers.get_mut("kb").unwrap().config.codemode = true;
+        cm_bridge.register_into(&mut reg);
+        assert!(reg.schemas().is_empty());
+        assert!(reg.contains("mcp__kb__list_resources"));
+        assert!(reg.is_codemode_only("mcp__kb__list_resources"));
+        assert!(reg.contains("mcp_list_tools"));
+        assert!(reg.contains("mcp_describe_tool"));
+        assert!(cm_bridge.summary().contains("[codemode]"));
+        cm_bridge.teardown();
     }
 }

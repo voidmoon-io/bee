@@ -864,28 +864,7 @@ impl Sandbox {
     #[cfg(feature = "durable-sessions")]
     pub(crate) fn durable_compatible(&self) -> bool {
         let env = self.child_env();
-        let no_mcp_scopes = {
-            #[cfg(feature = "enforce")]
-            {
-                match self {
-                    Sandbox::Enforced(e) => e
-                        .mcp_scopes
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .is_empty(),
-                    _ => true,
-                }
-            }
-            #[cfg(not(feature = "enforce"))]
-            {
-                true
-            }
-        };
-        env.hooks.is_none()
-            && env.provider.is_none()
-            && env.http_scope.is_none()
-            && env.mcp.servers.is_empty()
-            && no_mcp_scopes
+        env.hooks.is_none() && env.provider.is_none() && env.http_scope.is_none()
     }
 
     /// The tool call currently executing, if any.

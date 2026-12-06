@@ -677,6 +677,22 @@ pub struct ToolContract {
 #[cfg(feature = "findings")]
 pub mod durable;
 
+/// Discovery helper names automatically exposed inside `codemode` when MCP tools are registered.
+pub const MCP_DISCOVERY_TOOLS: &[&str] = &["mcp_list_tools", "mcp_describe_tool"];
+
+/// Metadata kept for each registered MCP tool so `mcp_list_tools` and `mcp_describe_tool`
+/// stay live across `tools/list_changed` refreshes without bloating the top-level LLM catalog.
+#[derive(Debug, Clone, Serialize)]
+struct McpCatalogEntry {
+    name: String,
+    server: String,
+    description: String,
+    parameters: serde_json::Value,
+    codemode_only: bool,
+}
+
+type SharedMcpCatalog = std::sync::Arc<std::sync::RwLock<BTreeMap<String, McpCatalogEntry>>>;
+
 /// A name→tool map plus the schema list handed to the model each turn.
 #[derive(Default)]
 pub struct ToolRegistry {
@@ -685,6 +701,12 @@ pub struct ToolRegistry {
     /// The tools built by [`register`](Self::register), which [`set_deps`](Self::set_deps) rebuilds.
     /// A tool placed with [`insert`](Self::insert) (an MCP proxy, a test double) is not in it.
     built: std::collections::BTreeSet<&'static str>,
+    /// Tools omitted from the top-level LLM catalog (`schemas()`/`surface()`) and callable only
+    /// inside Monty `codemode` scripts (MOON-345): MCP servers configured with `codemode = true`
+    /// plus the harness discovery helpers `mcp_list_tools` and `mcp_describe_tool`.
+    codemode_only: std::collections::BTreeSet<&'static str>,
+    /// Live index of registered MCP tools backing `mcp_list_tools` and `mcp_describe_tool`.
+    mcp_catalog: SharedMcpCatalog,
 }
 
 impl ToolRegistry {
@@ -728,8 +750,73 @@ impl ToolRegistry {
     /// Place a tool built elsewhere — an MCP proxy, a test double (last registration under a name
     /// wins). Built-in tools are constructed by [`register`](Self::register) instead.
     pub fn insert(&mut self, tool: Box<dyn Tool>) {
-        self.built.remove(tool.name());
-        self.tools.insert(tool.name(), tool);
+        self.insert_with_visibility(tool, false);
+    }
+
+    /// Place a tool that is omitted from top-level LLM schemas (`schemas()` / `surface()`) and
+    /// callable only from Monty `codemode` scripts (MOON-345).
+    pub fn insert_codemode_only(&mut self, tool: Box<dyn Tool>) {
+        self.insert_with_visibility(tool, true);
+    }
+
+    fn insert_with_visibility(&mut self, tool: Box<dyn Tool>, codemode_only: bool) {
+        let key = tool.name();
+        self.built.remove(key);
+        if codemode_only {
+            self.codemode_only.insert(key);
+        } else {
+            self.codemode_only.remove(key);
+        }
+        let mcp_entry = tool.mcp_server().map(|server| {
+            let schema = tool.schema();
+            McpCatalogEntry {
+                name: schema.name,
+                server: server.to_string(),
+                description: schema.description,
+                parameters: schema.parameters,
+                codemode_only,
+            }
+        });
+        self.tools.insert(key, tool);
+        if let Some(entry) = mcp_entry {
+            self.mcp_catalog
+                .write()
+                .expect("mcp catalog lock")
+                .insert(key.to_string(), entry);
+            self.ensure_mcp_discovery_tools();
+        } else {
+            let mut cat = self.mcp_catalog.write().expect("mcp catalog lock");
+            cat.remove(key);
+            let empty = cat.is_empty();
+            drop(cat);
+            if empty {
+                self.remove_mcp_discovery_tools();
+            }
+        }
+    }
+
+    fn ensure_mcp_discovery_tools(&mut self) {
+        if !self.tools.contains_key("mcp_list_tools") {
+            let tool: Box<dyn Tool> = Box::new(McpListTools {
+                catalog: self.mcp_catalog.clone(),
+            });
+            self.codemode_only.insert("mcp_list_tools");
+            self.tools.insert("mcp_list_tools", tool);
+        }
+        if !self.tools.contains_key("mcp_describe_tool") {
+            let tool: Box<dyn Tool> = Box::new(McpDescribeTool {
+                catalog: self.mcp_catalog.clone(),
+            });
+            self.codemode_only.insert("mcp_describe_tool");
+            self.tools.insert("mcp_describe_tool", tool);
+        }
+    }
+
+    fn remove_mcp_discovery_tools(&mut self) {
+        for name in MCP_DISCOVERY_TOOLS {
+            self.tools.remove(name);
+            self.codemode_only.remove(name);
+        }
     }
 
     /// Place a tool, chaining.
@@ -750,6 +837,7 @@ impl ToolRegistry {
         let key = tool.name();
         self.tools.insert(key, tool);
         self.built.insert(key);
+        self.codemode_only.remove(key);
         // A background job is only reachable through the job tools, so they come with `bash`.
         if key == "bash" {
             for name in JOB_TOOLS {
@@ -763,9 +851,42 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// True if a tool with `name` is registered.
+    /// True if a tool with `name` is registered (including `codemode`-only tools).
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    /// True if `name` is registered as `codemode`-only (omitted from direct top-level LLM schemas).
+    pub fn is_codemode_only(&self, name: &str) -> bool {
+        self.codemode_only.contains(name)
+    }
+
+    /// True if at least one MCP tool is registered (whether direct or `codemode`-only).
+    pub fn has_mcp_tools(&self) -> bool {
+        !self.mcp_catalog.read().expect("mcp catalog lock").is_empty()
+    }
+
+    /// Sorted distinct MCP server names that currently have at least one registered tool.
+    pub fn mcp_servers(&self) -> Vec<String> {
+        let cat = self.mcp_catalog.read().expect("mcp catalog lock");
+        let servers: std::collections::BTreeSet<&str> =
+            cat.values().map(|e| e.server.as_str()).collect();
+        servers.into_iter().map(str::to_string).collect()
+    }
+
+    /// Sorted names of all registered MCP tools (both direct and `codemode`-only).
+    pub fn mcp_tool_names(&self) -> Vec<String> {
+        self.mcp_catalog
+            .read()
+            .expect("mcp catalog lock")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Schema for one registered tool by name (including `codemode`-only tools).
+    pub fn schema_for(&self, name: &str) -> Option<ToolSchema> {
+        self.tools.get(name).map(|t| t.schema())
     }
 
     /// Whether the registered tool `name` may execute concurrently in isolated invocation slots
@@ -779,17 +900,23 @@ impl ToolRegistry {
         self.tools.get(name).and_then(|t| t.mcp_server())
     }
 
-    /// The schemas for all registered tools, in stable name order.
+    /// The schemas for all directly advertised tools, in stable name order.
+    /// Tools marked `codemode`-only are omitted here (MOON-345).
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        self.tools.values().map(|t| t.schema()).collect()
+        self.tools
+            .iter()
+            .filter(|(name, _)| !self.codemode_only.contains(*name))
+            .map(|(_, t)| t.schema())
+            .collect()
     }
 
-    /// Every tool the model can call now, with the dependencies each was built with (024 FR-015) —
-    /// the one answer to "which tools, configured how". In the order [`schemas`](Self::schemas) offers
-    /// them, so what is reported is what the model is shown.
+    /// Every tool the model can call directly now, with the dependencies each was built with
+    /// (024 FR-015) — the one answer to "which tools, configured how". In the order
+    /// [`schemas`](Self::schemas) offers them, so what is reported is what the model is shown.
     pub fn surface(&self) -> Vec<SurfaceEntry> {
         self.tools
             .iter()
+            .filter(|(name, _)| !self.codemode_only.contains(*name))
             .map(|(name, tool)| SurfaceEntry {
                 name: name.to_string(),
                 schema: tool.schema(),
@@ -806,13 +933,27 @@ impl ToolRegistry {
     /// Returns whether one was registered.
     pub fn remove(&mut self, name: &str) -> bool {
         self.built.remove(name);
-        self.tools.remove(name).is_some()
+        self.codemode_only.remove(name);
+        let removed = self.tools.remove(name).is_some();
+        if removed {
+            let mut cat = self.mcp_catalog.write().expect("mcp catalog lock");
+            cat.remove(name);
+            let empty = cat.is_empty();
+            drop(cat);
+            if empty {
+                self.remove_mcp_discovery_tools();
+            }
+        }
+        removed
     }
 
     /// Drop every `mcp__…` tool. Used to rebuild the MCP set after a `tools/list_changed`
     /// notification (004-mcp-client, FR-043) — the bridge then re-registers the current tools.
     pub fn remove_mcp_tools(&mut self) {
         self.tools.retain(|name, _| !name.starts_with("mcp__"));
+        self.codemode_only.retain(|name| !name.starts_with("mcp__"));
+        self.mcp_catalog.write().expect("mcp catalog lock").clear();
+        self.remove_mcp_discovery_tools();
     }
 
     /// Execute a model-requested call. An unknown tool name yields an error result (fed back to the
@@ -1178,5 +1319,280 @@ impl Tool for NotCompiledIn {
         };
         outcome::audit_refusal(&self.name, &reason);
         ToolOutcome::<()>::unavailable(reason).into_tool_result(|_| String::new())
+    }
+}
+
+/// First non-empty line of a tool description, bounded so `mcp_list_tools` stays compact.
+fn first_line_summary(description: &str) -> String {
+    let line = description
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    const MAX_CHARS: usize = 160;
+    if line.chars().count() <= MAX_CHARS {
+        line.to_string()
+    } else {
+        let truncated: String = line.chars().take(MAX_CHARS - 1).collect();
+        format!("{truncated}…")
+    }
+}
+
+/// Harness-provenance discovery tool exposed inside `codemode` when MCP tools are registered.
+/// Lists registered MCP tool names and compact 1-line descriptions without dumping full schemas.
+struct McpListTools {
+    catalog: SharedMcpCatalog,
+}
+
+#[async_trait::async_trait]
+impl Tool for McpListTools {
+    fn name(&self) -> &'static str {
+        "mcp_list_tools"
+    }
+
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn durable_contract(&self) -> ToolContract {
+        ToolContract {
+            version: 1,
+            recovery: crate::session::durable::RecoveryPolicy::RetrySafe { max_attempts: 2 },
+        }
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "mcp_list_tools".into(),
+            description: "List registered MCP tools (names, server, and one-line summaries). Pass optional `server` to filter to one MCP server.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "Optional MCP server name filter."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            server: Option<String>,
+        }
+        let args: Args = match arguments {
+            serde_json::Value::Null => Args { server: None },
+            other => match serde_json::from_value(other) {
+                Ok(a) => a,
+                Err(e) => return ToolResult::invalid_args("mcp_list_tools", e),
+            },
+        };
+        let cat = self.catalog.read().expect("mcp catalog lock");
+        let servers: Vec<String> = cat
+            .values()
+            .map(|e| e.server.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let tools: Vec<serde_json::Value> = cat
+            .values()
+            .filter(|e| args.server.as_deref().is_none_or(|s| e.server == s))
+            .map(|e| {
+                serde_json::json!({
+                    "name": e.name,
+                    "server": e.server,
+                    "description": first_line_summary(&e.description),
+                    "codemode_only": e.codemode_only,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "servers": servers,
+            "tools": tools,
+        });
+        ToolResult::ok(payload.to_string())
+    }
+}
+
+/// Harness-provenance schema lookup exposed inside `codemode` when MCP tools are registered.
+/// Returns the full JSON schema for a single MCP tool on demand.
+struct McpDescribeTool {
+    catalog: SharedMcpCatalog,
+}
+
+#[async_trait::async_trait]
+impl Tool for McpDescribeTool {
+    fn name(&self) -> &'static str {
+        "mcp_describe_tool"
+    }
+
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn durable_contract(&self) -> ToolContract {
+        ToolContract {
+            version: 1,
+            recovery: crate::session::durable::RecoveryPolicy::RetrySafe { max_attempts: 2 },
+        }
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "mcp_describe_tool".into(),
+            description: "Return the full JSON parameter schema and description for one registered MCP tool by full name (`mcp__<server>__<tool>`).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Full MCP tool name, e.g. `mcp__linear__list_issues`."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            name: String,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("mcp_describe_tool", e),
+        };
+        let cat = self.catalog.read().expect("mcp catalog lock");
+        let Some(entry) = cat.get(&args.name) else {
+            return ToolResult::error(format!("unknown MCP tool: {}", args.name));
+        };
+        let payload = serde_json::json!({
+            "name": entry.name,
+            "server": entry.server,
+            "description": entry.description,
+            "parameters": entry.parameters,
+            "codemode_only": entry.codemode_only,
+        });
+        ToolResult::ok(payload.to_string())
+    }
+}
+
+#[cfg(test)]
+mod mcp_codemode_registry_tests {
+    use super::*;
+
+    struct FakeMcpTool {
+        name: &'static str,
+        server: &'static str,
+        description: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for FakeMcpTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn mcp_server(&self) -> Option<&str> {
+            Some(self.server)
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name.into(),
+                description: self.description.into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"]
+                }),
+            }
+        }
+        async fn call(&self, _arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+            ToolResult::ok("ok").with_provenance(Provenance::Remote {
+                source: format!("mcp:{}", self.server),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_only_mcp_tools_omitted_from_schemas_but_discoverable() {
+        let mut reg = ToolRegistry::new();
+        reg.register("read_file").unwrap();
+        assert!(!reg.has_mcp_tools());
+        assert!(!reg.contains("mcp_list_tools"));
+
+        reg.insert_codemode_only(Box::new(FakeMcpTool {
+            name: "mcp__linear__list_issues",
+            server: "linear",
+            description: "List issues in Linear.\nSecond detail line omitted in summary.",
+        }));
+        reg.insert(Box::new(FakeMcpTool {
+            name: "mcp__github__get_pr",
+            server: "github",
+            description: "Fetch PR metadata.",
+        }));
+
+        assert!(reg.has_mcp_tools());
+        assert_eq!(reg.mcp_servers(), vec!["github", "linear"]);
+        assert!(reg.is_codemode_only("mcp__linear__list_issues"));
+        assert!(!reg.is_codemode_only("mcp__github__get_pr"));
+        assert!(reg.is_codemode_only("mcp_list_tools"));
+        assert!(reg.is_codemode_only("mcp_describe_tool"));
+
+        // Direct LLM catalog omits codemode-only MCP tools and discovery helpers.
+        let top_names: Vec<String> = reg.schemas().into_iter().map(|s| s.name).collect();
+        assert!(top_names.contains(&"read_file".into()));
+        assert!(top_names.contains(&"mcp__github__get_pr".into()));
+        assert!(!top_names.contains(&"mcp__linear__list_issues".into()));
+        assert!(!top_names.contains(&"mcp_list_tools".into()));
+        assert!(!top_names.contains(&"mcp_describe_tool".into()));
+
+        // Discovery helpers work with Harness provenance.
+        let sb = Sandbox::host(vec![]);
+        let listed = reg
+            .execute(
+                &ToolCall {
+                    id: "c1".into(),
+                    name: "mcp_list_tools".into(),
+                    arguments: serde_json::json!({"server": "linear"}),
+                },
+                &sb,
+            )
+            .await;
+        assert!(!listed.is_error, "{}", listed.content);
+        assert_eq!(listed.provenance, Provenance::Harness);
+        let parsed: serde_json::Value = serde_json::from_str(&listed.content).unwrap();
+        assert_eq!(parsed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["tools"][0]["name"], "mcp__linear__list_issues");
+        assert_eq!(parsed["tools"][0]["description"], "List issues in Linear.");
+
+        let described = reg
+            .execute(
+                &ToolCall {
+                    id: "c2".into(),
+                    name: "mcp_describe_tool".into(),
+                    arguments: serde_json::json!({"name": "mcp__linear__list_issues"}),
+                },
+                &sb,
+            )
+            .await;
+        assert!(!described.is_error, "{}", described.content);
+        assert_eq!(described.provenance, Provenance::Harness);
+        let schema_json: serde_json::Value = serde_json::from_str(&described.content).unwrap();
+        assert_eq!(schema_json["parameters"]["required"][0], "query");
+
+        // Removing all MCP tools removes discovery helpers too.
+        reg.remove_mcp_tools();
+        assert!(!reg.has_mcp_tools());
+        assert!(!reg.contains("mcp_list_tools"));
+        assert!(!reg.contains("mcp_describe_tool"));
     }
 }

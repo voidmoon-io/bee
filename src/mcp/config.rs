@@ -88,6 +88,11 @@ pub struct McpServerConfig {
     /// Bare tool names never exposed; overrides `allowed_tools` on conflict.
     #[serde(default)]
     pub denied_tools: Option<Vec<String>>,
+    /// When true, this server's tools are omitted from the top-level LLM tool catalog and exposed
+    /// only through Monty `codemode` (discoverable via `mcp_list_tools` / `mcp_describe_tool`),
+    /// avoiding prompt token bloat for large MCP servers (MOON-345).
+    #[serde(default)]
+    pub codemode: bool,
 }
 
 impl McpServerConfig {
@@ -220,6 +225,7 @@ mod tests {
             oauth: None,
             allowed_tools: Some(vec!["read".into(), "write".into()]),
             denied_tools: Some(vec!["write".into()]),
+            codemode: false,
         };
         assert!(c.tool_allowed("read"));
         assert!(!c.tool_allowed("write")); // denied wins
@@ -243,6 +249,7 @@ mod tests {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
         assert!(stdio_bad.validate().is_err());
 
@@ -268,6 +275,7 @@ mod tests {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
         assert!(c.validate().is_err());
     }
@@ -389,5 +397,29 @@ mod tests {
             "#
         )
         .is_err());
+    }
+
+    #[test]
+    fn codemode_flag_defaults_false_and_parses_true() {
+        let default_srv = parse_server(
+            r#"
+            name = "linear"
+            transport = "streamable_http"
+            url = "https://mcp.linear.app/mcp"
+            "#,
+        );
+        assert!(!default_srv.codemode);
+        default_srv.validate().unwrap();
+
+        let cm_srv = parse_server(
+            r#"
+            name = "linear"
+            transport = "streamable_http"
+            url = "https://mcp.linear.app/mcp"
+            codemode = true
+            "#,
+        );
+        assert!(cm_srv.codemode);
+        cm_srv.validate().unwrap();
     }
 }

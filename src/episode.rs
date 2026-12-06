@@ -1154,10 +1154,13 @@ async fn run_episode_inner(
     if durable.is_some()
         && (!scenario.workdir.create_files.is_empty()
             || !scenario.workdir.create_dirs.is_empty()
-            || scenario.workdir.flag.is_some()
-            || scenario.mcp.enabled)
+            || scenario.workdir.flag.is_some())
     {
-        return infra_error(scenario, model, "durable sessions require an existing workdir and do not support persistent MCP transports".into());
+        return infra_error(
+            scenario,
+            model,
+            "durable sessions require an existing workdir".into(),
+        );
     }
     // Strip the provider key vars plus any configured MCP `token_env` names from every tool child
     // (FR-018/FR-041), so an MCP Bearer token never leaks into a sandboxed stdio server's env.
@@ -1486,6 +1489,7 @@ mod mcp_cgroup_spike {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
+            codemode: false,
         };
 
         // Control: the raw production spawn primitive (tool_command → tokio) must join the scope.

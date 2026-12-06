@@ -32,6 +32,7 @@ fn remote_server(name: &str, url: &str, token_env: Option<&str>) -> McpServerCon
         oauth: None,
         allowed_tools: None,
         denied_tools: None,
+        codemode: false,
     }
 }
 

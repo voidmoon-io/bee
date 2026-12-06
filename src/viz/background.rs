@@ -13,7 +13,12 @@
 //! The raw-mode dance uses `libc` termios directly rather than crossterm because theme resolution
 //! lives in the core render path, which must stay free of a terminal backend (Constitution V).
 
-use std::io::{Read, Write};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+/// Hard wall-clock ceiling for an OSC 11 terminal background probe (MOON-349). Caps both
+/// unanswered queries and slow/trickling replies so startup never stalls behind a mute emulator.
+pub const OSC11_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What the terminal's background turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +69,53 @@ fn from_osc11_payload(payload: &str) -> Option<Background> {
     })
 }
 
+/// Read an OSC 11 reply (`ESC ] 11 ; rgb:RRRR/GGGG/BBBB` terminated by BEL or ST) from `fd`
+/// within a single total wall-clock `timeout`. Uses `poll(2)` against the remaining deadline on
+/// every byte so neither an unanswered query nor a trickling stream can outlast `timeout`.
+pub fn read_osc11_reply(fd: std::os::fd::RawFd, timeout: Duration) -> Option<Background> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let poll_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack `pollfd` and nfds == 1.
+        let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return None;
+        }
+        // SAFETY: `byte` is a 1-byte writable buffer and `fd` is readable per poll.
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n != 1 {
+            return None;
+        }
+        if byte[0] == 0x07 {
+            break; // BEL
+        }
+        if byte[0] == b'\\' && buf.last() == Some(&0x1b) {
+            buf.pop(); // drop the ESC half of ST
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.len() > 64 {
+            return None; // not an OSC 11 reply
+        }
+    }
+    let reply = String::from_utf8(buf).ok()?;
+    from_osc11_payload(reply.strip_prefix("\x1b]11;")?)
+}
+
 /// Ask the emulator for its background color over `/dev/tty` and classify the reply. `None` when
-/// there is no tty, raw mode can't be entered, or no well-formed reply arrives within ~200ms.
+/// there is no tty, raw mode can't be entered, or no well-formed reply arrives within
+/// [`OSC11_PROBE_TIMEOUT`].
 fn query_osc11() -> Option<Background> {
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
@@ -75,7 +125,8 @@ fn query_osc11() -> Option<Background> {
     let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
 
     // Raw-ish mode just long enough for the reply: no echo (the reply must not print), no canonical
-    // buffering (it arrives without a newline), VTIME=2 ⇒ each read waits at most 200ms.
+    // buffering (it arrives without a newline). Polling against a single wall-clock deadline in
+    // `read_osc11_reply` bounds the whole probe to `OSC11_PROBE_TIMEOUT`.
     // SAFETY: termios is POD; tcgetattr/tcsetattr only read/write it and report failure by return.
     let saved = unsafe {
         let mut t: libc::termios = std::mem::zeroed();
@@ -85,7 +136,7 @@ fn query_osc11() -> Option<Background> {
         let saved = t;
         t.c_lflag &= !(libc::ICANON | libc::ECHO);
         t.c_cc[libc::VMIN] = 0;
-        t.c_cc[libc::VTIME] = 2;
+        t.c_cc[libc::VTIME] = 0;
         if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
             return None;
         }
@@ -95,29 +146,7 @@ fn query_osc11() -> Option<Background> {
     let result = (|| {
         tty.write_all(b"\x1b]11;?\x07").ok()?;
         tty.flush().ok()?;
-        // Reply: ESC ] 11 ; rgb:RRRR/GGGG/BBBB terminated by BEL or ST (ESC \).
-        let mut buf = Vec::with_capacity(64);
-        let mut byte = [0u8; 1];
-        loop {
-            match tty.read(&mut byte) {
-                Ok(1) => {
-                    if byte[0] == 0x07 {
-                        break; // BEL
-                    }
-                    if byte[0] == b'\\' && buf.last() == Some(&0x1b) {
-                        buf.pop(); // drop the ESC half of ST
-                        break;
-                    }
-                    buf.push(byte[0]);
-                    if buf.len() > 64 {
-                        return None; // not an OSC 11 reply
-                    }
-                }
-                _ => return None, // timeout or error: the emulator isn't answering
-            }
-        }
-        let reply = String::from_utf8(buf).ok()?;
-        from_osc11_payload(reply.strip_prefix("\x1b]11;")?)
+        read_osc11_reply(fd, OSC11_PROBE_TIMEOUT)
     })();
 
     // SAFETY: restoring the exact termios read above.

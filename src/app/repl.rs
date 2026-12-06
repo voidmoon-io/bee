@@ -113,6 +113,10 @@ pub struct ReplArgs {
     /// Deliberately not settable from any configuration file.
     #[arg(long)]
     pub http_scope_advisory: bool,
+    /// Enable isolated shadow workspace snapshots under `.bee/snapshots/<session-id>/` for
+    /// `/diff`, `/undo`, and `/redo` without touching `.git` (MOON-350).
+    #[arg(long)]
+    pub snapshots: bool,
 }
 
 impl ReplArgs {
@@ -461,6 +465,31 @@ async fn repl(args: ReplArgs) -> ExitCode {
         }
     };
 
+    let snapshots = if args.snapshots || cfg.snapshots {
+        #[cfg(feature = "durable-sessions")]
+        let is_durable = durable.is_some();
+        #[cfg(not(feature = "durable-sessions"))]
+        let is_durable = false;
+        if is_durable {
+            eprintln!("{CMD}: note: shadow workspace snapshots are disabled in durable sessions");
+            None
+        } else {
+            let snap_id = history
+                .as_ref()
+                .map(|h| h.id().to_string())
+                .unwrap_or_else(|| bee::session::history::generate_session_id("repl"));
+            match bee::snapshot::SnapshotStore::open(cwd.clone(), snap_id) {
+                Ok(store) => Some(std::sync::Arc::new(std::sync::Mutex::new(store))),
+                Err(e) => {
+                    eprintln!("{CMD}: warning: could not initialize shadow snapshots: {e}");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
     let config = ReplConfig {
         // The base prompt: the TUI adds the notes for the tools the session holds, as the builder
@@ -518,6 +547,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
         history,
         precompute_model: Some(model.clone()),
+        snapshots,
         ..ReplConfig::default()
     };
 

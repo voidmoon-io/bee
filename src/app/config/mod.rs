@@ -138,6 +138,8 @@ pub struct EffectiveConfig {
     pub hooks: file::HooksSection,
     /// Operator-chosen sandbox backend (`[sandbox] backend` or `--sandbox` / `--host`), if any.
     pub sandbox: Option<bee_userspace::SandboxBackend>,
+    /// Opt-in shadow workspace snapshots for `bee repl` (`[repl] snapshots`, default `false`).
+    pub snapshots: bool,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -254,6 +256,7 @@ struct Merged {
     credits: file::CreditsSection,
     hooks: file::HooksSection,
     sandbox: Option<String>,
+    snapshots: Option<bool>,
 }
 
 impl Merged {
@@ -387,6 +390,12 @@ impl Merged {
             // Operator-only: a project layer carrying `[sandbox]` was refused before this point.
             if let Some(b) = c.sandbox.as_ref().and_then(|s| s.backend.as_deref()) {
                 m.sandbox = Some(b.to_string());
+            }
+            if let Some(s) = c.repl.as_ref().and_then(|r| r.snapshots) {
+                if layer.origin.is_trusted() || !s {
+                    // An untrusted project layer may disable snapshots, never silently enable them.
+                    m.snapshots = Some(s);
+                }
             }
         }
 
@@ -674,6 +683,7 @@ pub fn resolve_from_layers(
         credits: m.credits,
         hooks: m.hooks,
         sandbox,
+        snapshots: m.snapshots.unwrap_or(false),
     })
 }
 

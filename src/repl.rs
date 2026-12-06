@@ -118,6 +118,8 @@ pub struct ReplConfig {
     /// Optional shared model handle used to spawn background precomputed compaction when
     /// `[context] precompute = true` (MOON-347).
     pub precompute_model: Option<Arc<dyn Model>>,
+    /// Opt-in shadow workspace snapshot store for `/diff`, `/undo`, and `/redo` (MOON-350).
+    pub snapshots: Option<Arc<Mutex<crate::snapshot::SnapshotStore>>>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -259,6 +261,7 @@ impl Default for ReplConfig {
             state: Mutex::new(ReplState::default()),
             history: None,
             precompute_model: None,
+            snapshots: None,
         }
     }
 }
@@ -541,9 +544,13 @@ pub enum MetaCommand {
     History,
     /// `/retry` — re-send the last user message.
     Retry,
-    /// `/undo` — drop the last exchange from the conversation and session record (does not undo
-    /// file changes).
-    Undo,
+    /// `/undo [turn]` — when workspace snapshots are enabled, stages a workspace restore to before
+    /// `turn` (default: last turn); otherwise drops the last exchange from conversation history.
+    Undo(Option<String>),
+    /// `/redo` — cancel a staged `/undo` and restore the pre-undo workspace.
+    Redo,
+    /// `/diff [turn]` — show the unified workspace diff captured for `turn` (default: last turn).
+    Diff(Option<String>),
     /// `/help` — list available commands.
     Help,
     /// `/http filter …` — filter the HTTP history pane with a combq query.
@@ -590,7 +597,9 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "/credits" => MetaCommand::Credits,
         "/show" => MetaCommand::Show(arg),
         "/verbose" => MetaCommand::Verbose(arg),
-        "/undo" => MetaCommand::Undo,
+        "/undo" => MetaCommand::Undo(arg),
+        "/redo" => MetaCommand::Redo,
+        "/diff" => MetaCommand::Diff(arg),
         "/help" => MetaCommand::Help,
         other => MetaCommand::Unknown(other.to_string()),
     })
@@ -609,7 +618,9 @@ pub(crate) const HELP_TEXT: &str = "commands:\n  \
     /show [n]        expand full arguments, output, and audit for call #n (default: last)\n  \
     /verbose [level] toggle verbose output, or set quiet / normal / verbose\n  \
     /retry           re-send your last message\n  \
-    /undo            drop the last exchange from the conversation (does not undo file changes)\n  \
+    /diff [turn]     show workspace file diff for a turn (requires [repl] snapshots = true)\n  \
+    /undo [turn]     stage workspace undo to before turn (or rewind last conversation exchange)\n  \
+    /redo            cancel a staged /undo and restore the workspace\n  \
     /save [path]     write the session transcript to a JSON file (default: bee-session.json)\n  \
     /audit           summarize the audit events seen so far\n  \
     /clear           clear the conversation history (keeps the system prompt)\n  \
@@ -837,6 +848,30 @@ pub async fn run_exchange_with_attachments(
         )
         .await;
     }
+    // Phase 3 commit (MOON-350): if the operator staged an `/undo` and did not `/redo`, sending
+    // the next user prompt commits the rewind and truncates conversation history before pushing
+    // the new message.
+    if let Some(store_arc) = &config.snapshots {
+        let committed = store_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_staged_undo();
+        if let Ok(Some(staged)) = committed {
+            conversation.messages.truncate(staged.conversation_len);
+            lock_state(config).reset();
+        }
+    }
+
+    let conversation_len_before = conversation.messages.len();
+    let mut pre_snap_task = config.snapshots.as_ref().map(|store_arc| {
+        let handle = store_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capture_handle();
+        tokio::task::spawn_blocking(move || handle.capture_tree())
+    });
+    let mut pre_tree: Option<crate::snapshot::TreeSnapshot> = None;
+
     conversation.push(Message::User {
         text: user_message.to_string(),
         attachments,
@@ -858,6 +893,27 @@ pub async fn run_exchange_with_attachments(
     macro_rules! end {
         ($outcome:expr) => {{
             let outcome = $outcome;
+            if let Some(store_arc) = &config.snapshots {
+                if pre_tree.is_none() {
+                    if let Some(task) = pre_snap_task.take() {
+                        pre_tree = task.await.ok().and_then(Result::ok);
+                    }
+                }
+                if let Some(pre) = pre_tree.take() {
+                    let handle = store_arc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .capture_handle();
+                    if let Ok(Ok(post)) =
+                        tokio::task::spawn_blocking(move || handle.capture_tree()).await
+                    {
+                        let _ = store_arc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_turn(conversation_len_before, &pre, &post);
+                    }
+                }
+            }
             if matches!(
                 outcome,
                 ExchangeOutcome::ApiError(_)
@@ -911,16 +967,16 @@ pub async fn run_exchange_with_attachments(
 
         // The top of the model turn (024): one session-wide model-turn count, then the turn start —
         // released and expired leases narrow the scope, the MCP tools refresh if they changed.
-        let model_turn = {
+        let next_model_turn = {
             let mut state = lock_state(config);
             let t = state.model_turns;
-            state.model_turns = match state.model_turns.checked_add(1) {
-                Some(n) => n,
-                None => {
-                    terminate!("session turn counter exhausted".into());
-                }
-            };
-            t
+            state.model_turns.checked_add(1).map(|n| {
+                state.model_turns = n;
+                t
+            })
+        };
+        let Some(model_turn) = next_model_turn else {
+            terminate!("session turn counter exhausted".into());
         };
         {
             let mut active = match config.escalation.as_ref() {
@@ -1137,6 +1193,13 @@ pub async fn run_exchange_with_attachments(
             tool_calls: turn.tool_calls.clone(),
             reasoning: turn.reasoning.clone(),
         });
+
+        // Ensure pre-turn workspace capture completes before the first mutating tool call runs.
+        if !turn.tool_calls.is_empty() && pre_tree.is_none() {
+            if let Some(task) = pre_snap_task.take() {
+                pre_tree = task.await.ok().and_then(Result::ok);
+            }
+        }
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
         let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
@@ -1868,11 +1931,24 @@ pub(crate) fn session_context(
     )
 }
 
-/// Drop the last exchange from `conversation`, synchronize `message_log`/`last_user_message`,
-/// reset transient per-conversation state, and persist the updated session record. Returns the
-/// operator-facing status line and whether it is an error.
+/// Parse an optional 1-based turn argument for `/undo [turn]` and `/diff [turn]`.
+fn parse_turn_arg(arg: Option<&str>, cmd: &str) -> Result<Option<usize>, String> {
+    let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(format!(
+            "usage: {cmd} [turn] (positive 1-based turn number)"
+        )),
+    }
+}
+
+/// Phase 3 (**commit**) for staged workspace undo (MOON-350): if an `/undo` is staged, finalize
+/// the rewind before sending the next user prompt, truncating `conversation`, syncing the REPL
+/// ledger, resetting transient state (including context/codemode state), and saving session history.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_undo(
+pub fn commit_staged_undo(
     conversation: &mut Conversation,
     exchange_starts: &mut Vec<usize>,
     message_log: &mut Vec<String>,
@@ -1880,6 +1956,100 @@ pub(crate) fn apply_undo(
     model_id: &str,
     registry: &ToolRegistry,
     config: &ReplConfig,
+) -> Option<String> {
+    let store_arc = config.snapshots.as_ref()?;
+    let committed = {
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.commit_staged_undo()
+    };
+    let staged = match committed {
+        Ok(Some(s)) => s,
+        _ => return None,
+    };
+    conversation.messages.truncate(staged.conversation_len);
+    exchange_starts.retain(|&idx| idx < conversation.messages.len());
+    lock_state(config).reset();
+    *message_log = conversation
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    *last_user_message = message_log.last().cloned();
+    if let Some(hist) = &config.history {
+        let ctx = session_context(model_id, &conversation.system, registry);
+        let _ = hist.save_if_persisted(&conversation.messages, &ctx);
+    }
+    Some(format!(
+        "committed undo to before turn {} (rewound conversation to {}).",
+        staged.target_turn,
+        plural(conversation.messages.len() as u32, "message")
+    ))
+}
+
+/// Render the unified diff captured for `turn` (or the latest turn) via `/diff [turn]` (MOON-350).
+pub fn apply_diff(turn_arg: Option<&str>, config: &ReplConfig) -> (String, bool) {
+    let Some(store_arc) = &config.snapshots else {
+        return (
+            "workspace snapshots are disabled; enable `[repl] snapshots = true` or pass `--snapshots` to `bee repl`."
+                .to_string(),
+            true,
+        );
+    };
+    let turn = match parse_turn_arg(turn_arg, "/diff") {
+        Ok(t) => t,
+        Err(e) => return (e, true),
+    };
+    let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+    match store.diff_turn(turn) {
+        Ok(diff) if diff.is_empty() => {
+            let label = turn
+                .or_else(|| store.turns().last().map(|t| t.turn))
+                .unwrap_or(0);
+            (format!("no file changes in turn {label}."), false)
+        }
+        Ok(diff) => (diff.trim_end().to_string(), false),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// Phase 2 (**clear**): cancel a staged `/undo` and restore the pre-undo workspace (MOON-350).
+pub fn apply_redo(config: &ReplConfig) -> (String, bool) {
+    let Some(store_arc) = &config.snapshots else {
+        return (
+            "workspace snapshots are disabled; /redo requires `[repl] snapshots = true` or `--snapshots`."
+                .to_string(),
+            true,
+        );
+    };
+    let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+    match store.redo() {
+        Ok(diff) => {
+            let mut msg = "redid staged undo and restored workspace to pre-undo state.".to_string();
+            if !diff.is_empty() {
+                msg.push('\n');
+                msg.push_str(diff.trim_end());
+            }
+            (msg, false)
+        }
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// Drop the last exchange from `conversation`, or stage a shadow-snapshot workspace undo when
+/// `[repl] snapshots = true` / `--snapshots` is active (MOON-350).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_undo(
+    conversation: &mut Conversation,
+    exchange_starts: &mut Vec<usize>,
+    message_log: &mut Vec<String>,
+    last_user_message: &mut Option<String>,
+    model_id: &str,
+    registry: &ToolRegistry,
+    config: &ReplConfig,
+    turn_arg: Option<&str>,
 ) -> (String, bool) {
     #[cfg(feature = "durable-sessions")]
     if config.durable.is_some() {
@@ -1888,6 +2058,40 @@ pub(crate) fn apply_undo(
             true,
         );
     }
+
+    // When workspace snapshots are enabled, `/undo [turn]` stages Phase 1 restore on disk and
+    // keeps conversation intact until the next user prompt commits it (so `/redo` can cancel).
+    if let Some(store_arc) = &config.snapshots {
+        let target_turn = match parse_turn_arg(turn_arg, "/undo") {
+            Ok(t) => t,
+            Err(e) => return (e, true),
+        };
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        return match store.stage_undo(target_turn) {
+            Ok((staged, diff)) => {
+                let mut msg = format!(
+                    "staged undo to before turn {} ({} touched). run /redo to cancel, or send a new prompt to commit the rewind.",
+                    staged.target_turn,
+                    plural(staged.touched_files.len() as u32, "file")
+                );
+                if !diff.is_empty() {
+                    msg.push('\n');
+                    msg.push_str(diff.trim_end());
+                }
+                (msg, false)
+            }
+            Err(e) => (e.to_string(), true),
+        };
+    }
+
+    if turn_arg.is_some() {
+        return (
+            "turn-targeted `/undo <turn>` requires workspace snapshots (`[repl] snapshots = true` or `--snapshots`)."
+                .to_string(),
+            true,
+        );
+    }
+
     let recorded_start = loop {
         match exchange_starts.pop() {
             Some(idx) if idx < conversation.messages.len() => break Some(idx),
@@ -2243,7 +2447,17 @@ mod tests {
         );
         assert_eq!(parse_meta_command("/history"), Some(MetaCommand::History));
         assert_eq!(parse_meta_command("/retry"), Some(MetaCommand::Retry));
-        assert_eq!(parse_meta_command("/undo"), Some(MetaCommand::Undo));
+        assert_eq!(parse_meta_command("/undo"), Some(MetaCommand::Undo(None)));
+        assert_eq!(
+            parse_meta_command("/undo 2"),
+            Some(MetaCommand::Undo(Some("2".into())))
+        );
+        assert_eq!(parse_meta_command("/redo"), Some(MetaCommand::Redo));
+        assert_eq!(parse_meta_command("/diff"), Some(MetaCommand::Diff(None)));
+        assert_eq!(
+            parse_meta_command("/diff 1"),
+            Some(MetaCommand::Diff(Some("1".into())))
+        );
         assert_eq!(
             parse_meta_command("/system"),
             Some(MetaCommand::System(None))
@@ -2822,6 +3036,7 @@ mod tests {
             model.id(),
             &registry,
             &config,
+            None,
         );
         assert!(!is_err, "{msg}");
         assert!(msg.contains("does not undo file changes"), "{msg}");
@@ -2842,6 +3057,7 @@ mod tests {
             model.id(),
             &registry,
             &config,
+            None,
         );
         assert!(!is_err2, "{msg2}");
         assert!(convo.messages.is_empty());
@@ -2856,6 +3072,7 @@ mod tests {
             model.id(),
             &registry,
             &config,
+            None,
         );
         assert!(is_err3);
         assert!(msg3.contains("nothing to undo"), "{msg3}");

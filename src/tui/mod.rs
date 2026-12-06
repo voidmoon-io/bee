@@ -188,6 +188,17 @@ pub async fn run(
                 }
                 CommandAction::Send(prompt) => prompt,
             };
+            if let Some(notice) = crate::repl::commit_staged_undo(
+                &mut conversation,
+                &mut ledger.exchange_starts,
+                &mut ledger.message_log,
+                &mut ledger.last_user_message,
+                model.id(),
+                registry,
+                config,
+            ) {
+                crate::repl::ReplOutput::info(&session_sink, &notice);
+            }
             let before = conversation.messages.len();
             #[allow(clippy::too_many_arguments)]
             let result = run_turn(

@@ -77,6 +77,7 @@ pub mod render_spec;
 pub mod repl;
 #[cfg(feature = "repro")]
 pub mod reproduction;
+pub mod snapshot;
 // Terminal-safety for untrusted text. Ungated: every front-end and the consent prompt need it.
 pub use bee_core::safe_text;
 pub mod sandbox;

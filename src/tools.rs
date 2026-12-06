@@ -863,7 +863,11 @@ impl ToolRegistry {
 
     /// True if at least one MCP tool is registered (whether direct or `codemode`-only).
     pub fn has_mcp_tools(&self) -> bool {
-        !self.mcp_catalog.read().expect("mcp catalog lock").is_empty()
+        !self
+            .mcp_catalog
+            .read()
+            .expect("mcp catalog lock")
+            .is_empty()
     }
 
     /// Sorted distinct MCP server names that currently have at least one registered tool.

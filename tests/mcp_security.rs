@@ -634,7 +634,7 @@ done
                 oauth: None,
                 allowed_tools: None,
                 denied_tools: None,
-        codemode: false,
+                codemode: false,
             }],
             ..Default::default()
         },

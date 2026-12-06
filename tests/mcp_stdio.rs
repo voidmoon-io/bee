@@ -248,7 +248,7 @@ mod http_attribution {
             oauth: None,
             allowed_tools: None,
             denied_tools: None,
-        codemode: false,
+            codemode: false,
         };
         // The handshake fails (the shell is no MCP server); the bridge reports that and moves on.
         let _bridge = McpBridge::connect(policy(server), &s.session.sandbox).await;

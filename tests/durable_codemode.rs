@@ -2137,7 +2137,10 @@ out = call_tools([
         )
         .await
         .unwrap();
-    assert!(matches!(direct_report.status, bee::EpisodeStatus::Completed));
+    assert!(matches!(
+        direct_report.status,
+        bee::EpisodeStatus::Completed
+    ));
     let refused_call = &direct_report.turns[0].calls[0];
     assert!(refused_call.result.is_error);
     assert!(

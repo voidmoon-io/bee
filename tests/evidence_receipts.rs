@@ -284,11 +284,10 @@ async fn receipt_get_slices_by_lines_bytes_grep_and_preserves_provenance() {
     let body = format!(
         "header line 1\ncontext before\n{huge_match_line}\ncontext after\n€€€ tail line 5\n"
     );
-    let remote_res = ToolResult::ok(body.clone()).with_provenance(
-        bee::provider::Provenance::Remote {
+    let remote_res =
+        ToolResult::ok(body.clone()).with_provenance(bee::provider::Provenance::Remote {
             source: "mcp:logs".into(),
-        },
-    );
+        });
     let remote_id = store
         .record(&call("mcp__logs__tail", json!({})), &remote_res)
         .unwrap();
@@ -405,7 +404,10 @@ async fn receipt_get_slices_by_lines_bytes_grep_and_preserves_provenance() {
     // Invalid combination (`grep` + `offset`) fails cleanly.
     let bad = reg
         .execute(
-            &call("receipt_get", json!({"id": child_id, "grep": "ok", "offset": 1})),
+            &call(
+                "receipt_get",
+                json!({"id": child_id, "grep": "ok", "offset": 1}),
+            ),
             &sb,
         )
         .await;

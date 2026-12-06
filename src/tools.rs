@@ -290,6 +290,17 @@ pub struct ToolResult {
 pub struct DelegationRequest {
     pub agent: String,
     pub prompt: String,
+    /// A cap on the child's pivot tests (hf-12): it may save at most `max_tests` `hunt_checkpoint`s
+    /// whose `parent_id` is `gap_id`. Only narrows what the child may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_cap: Option<TestCapRequest>,
+}
+
+/// The pivot-test cap a `task` call asks for (hf-12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCapRequest {
+    pub gap_id: String,
+    pub max_tests: u32,
 }
 
 impl ToolResult {
@@ -502,6 +513,10 @@ pub struct ToolDeps {
     pub ask_models: Vec<(String, std::sync::Arc<dyn crate::provider::Model>)>,
     /// A delegation's spend cap (impact-pivot 07): `ask_model` checks and charges it. `None`: no cap.
     pub spend: Option<crate::spend::SpendCap>,
+    /// A delegation's pivot-test cap (hf-12): `hunt_checkpoint` counts the gap's children against
+    /// it. `None`: no cap.
+    #[cfg(feature = "source")]
+    pub test_cap: Option<crate::hunt::TestCap>,
     /// The run id findings are recorded under. `None` is each tool's own default.
     #[cfg(feature = "findings")]
     pub run_id: Option<String>,
@@ -1017,10 +1032,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             })
         }
         #[cfg(feature = "source")]
-        "hunt_checkpoint" => Box::new(hunt::HuntTool::new(
-            "hunt_checkpoint",
-            deps.evidence.clone(),
-        )),
+        "hunt_checkpoint" => Box::new(
+            hunt::HuntTool::new("hunt_checkpoint", deps.evidence.clone())
+                .with_test_cap(deps.test_cap.clone()),
+        ),
         #[cfg(feature = "source")]
         "hunt_resume" => Box::new(hunt::HuntTool::new("hunt_resume", deps.evidence.clone())),
         #[cfg(feature = "repro")]

@@ -471,6 +471,19 @@ async fn run_inner(
     deps.spend = spend.clone();
     // The child's background jobs are its own, killed before its scope goes.
     deps.jobs = Arc::default();
+    // hf-12: the pivot-test cap, counted by the child's `hunt_checkpoint`. An inherited cap is kept,
+    // so a child cannot reset its own count by delegating again with a fresh one.
+    #[cfg(feature = "source")]
+    if deps.test_cap.is_none() {
+        deps.test_cap = req
+            .test_cap
+            .as_ref()
+            .map(|c| crate::hunt::TestCap::new(c.gap_id.clone(), c.max_tests));
+    }
+    #[cfg(feature = "source")]
+    let task = test_cap_note(&req.prompt, deps.test_cap.as_ref());
+    #[cfg(not(feature = "source"))]
+    let task = req.prompt.clone();
     #[cfg(feature = "intercept")]
     let (proxies, parent_session) = (
         deps.child_proxies.clone(),
@@ -611,7 +624,7 @@ async fn run_inner(
             agent.account.as_deref(),
             account_path.as_deref(),
         ),
-        task: req.prompt.clone(),
+        task,
         turn_limit: agent.turn_limit,
         // The child shares the parent's wall clock (FR-023); never a later deadline.
         timeout_secs: remaining.as_secs().max(1),
@@ -946,6 +959,20 @@ fn worktree_policy(
             .insert(format!("{root}/.bee"), bee_core::Access::Deny);
     }
     policy
+}
+
+/// The child's task, told the pivot-test cap it runs under (hf-12), so a refusal is no surprise.
+#[cfg(feature = "source")]
+fn test_cap_note(prompt: &str, cap: Option<&crate::hunt::TestCap>) -> String {
+    match cap {
+        None => prompt.to_string(),
+        Some(cap) => format!(
+            "{prompt}\n\nbee enforces your test budget: it saves at most {} hunt_checkpoint(s) \
+             with parent_id = {} and refuses the next.",
+            cap.max(),
+            cap.gap_id()
+        ),
+    }
 }
 
 /// The agent's instructions, with a note naming the optional tools this session could not give it,
@@ -1882,6 +1909,7 @@ mod tests {
             &DelegationRequest {
                 agent: "scout".into(),
                 prompt: "check".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -1915,6 +1943,7 @@ mod tests {
             &DelegationRequest {
                 agent: "scout".into(),
                 prompt: "check".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -2086,6 +2115,7 @@ mod tests {
             &DelegationRequest {
                 agent: "worker".into(),
                 prompt: "inspect".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -2134,6 +2164,7 @@ mod tests {
             &DelegationRequest {
                 agent: "worker".into(),
                 prompt: "patch".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -2191,6 +2222,7 @@ mod tests {
             &DelegationRequest {
                 agent: "worker".into(),
                 prompt: "try".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -2250,6 +2282,7 @@ mod tests {
             &DelegationRequest {
                 agent: "pivot".into(),
                 prompt: "go".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),
@@ -2270,6 +2303,103 @@ mod tests {
         assert!(
             !system.contains("bash."),
             "a held optional tool is granted, not noted"
+        );
+    }
+
+    /// hf-12: the `task` call's pivot-test cap is counted by the child's `hunt_checkpoint`, which
+    /// refuses the checkpoint past it; the child is told the cap in its task.
+    #[cfg(feature = "source")]
+    #[tokio::test]
+    async fn a_child_is_refused_the_pivot_test_past_its_cap() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        write_agent_def(
+            temp.path(),
+            "pivot",
+            "tools: [hunt_checkpoint]\nturn-limit: 6\n",
+        );
+        let agents = Arc::new(SkillRegistry::discover(&[temp.path().to_path_buf()]));
+        let mut registry = ToolRegistry::new();
+        registry.register("hunt_checkpoint").unwrap();
+        registry.enable_evidence(crate::evidence::EvidenceStore::new(
+            temp.path().join("evidence"),
+            "hf12",
+        ));
+        let sb = Sandbox::host(Vec::new());
+        let checkpoint = |parent: Option<&str>, n: u32| {
+            let mut v = json!({
+                "title": format!("idea {n}"), "actor": "a", "invariant": "i",
+                "hypothesis": "h", "countercheck": "c", "observation": "o",
+                "next_action": "n", "unknowns": [], "status": "exploring", "evidence": []
+            });
+            if let Some(p) = parent {
+                v["parent_id"] = json!(p);
+            }
+            ToolCall {
+                id: format!("h{n}"),
+                name: "hunt_checkpoint".into(),
+                arguments: v,
+            }
+        };
+        let gap = registry.execute(&checkpoint(None, 0), &sb).await;
+        assert!(!gap.is_error, "{}", gap.content);
+        let gap = gap.receipt_id.expect("the gap is a receipt");
+
+        let child = MockModel::scripted(vec![
+            Turn::calls(vec![checkpoint(Some(&gap), 1)]),
+            Turn::calls(vec![checkpoint(Some(&gap), 2)]),
+            Turn::calls(vec![checkpoint(Some(&gap), 3)]),
+            Turn::calls(vec![ToolCall {
+                id: "f".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "done"}),
+            }]),
+        ]);
+        let budget = Budget::new(10, Instant::now() + std::time::Duration::from_secs(30));
+        let cfg = Delegation::new(agents, None).with_budget(budget.clone());
+        let delegator = Delegator::new(&cfg, &child);
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+        let done = run(
+            &delegator,
+            &DelegationRequest {
+                agent: "pivot".into(),
+                prompt: "test ideas".into(),
+                test_cap: Some(crate::tools::TestCapRequest {
+                    gap_id: gap.clone(),
+                    max_tests: 2,
+                }),
+            },
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &registry,
+                sandbox: &sb,
+                deadline: budget.deadline,
+                call_id: "t1",
+            },
+        )
+        .await;
+        assert_eq!(done.record.outcome, DelegationOutcome::Completed);
+        let transcript = done
+            .record
+            .transcript
+            .expect("a loop child has a transcript");
+        let results: Vec<_> = transcript
+            .turns
+            .iter()
+            .flat_map(|t| &t.calls)
+            .filter(|c| c.call.name == "hunt_checkpoint")
+            .map(|c| &c.result)
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert!(!results[0].is_error && !results[1].is_error);
+        assert!(results[2].is_error);
+        assert!(
+            results[2].content.contains("pivot test cap reached"),
+            "{}",
+            results[2].content
         );
     }
 
@@ -2347,6 +2477,7 @@ mod tests {
             &DelegationRequest {
                 agent: "spender".into(),
                 prompt: "go".into(),
+                test_cap: None,
             },
             ParentView {
                 policy: Some(&parent_policy),

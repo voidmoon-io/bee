@@ -886,6 +886,63 @@ EOF
     emit reload-beyond-ceiling FAIL "refused escalation did not stay denied ($(tail -1 "$WORK/dyn-deny.log" 2>/dev/null))"
   fi
 
+  # reload-read-grant (hf-12) — a READ the base scope denies. The kernel audit says the open was a
+  # read, so the reactive proposal is `read`, which a read-only ceiling covers: granted, reloaded,
+  # retried, and the content comes back. A binary that proposes `write` for every file denial
+  # exceeds this ceiling, is refused, and the read stays denied — so this case fails against it.
+  mkdir -p /home/ubuntu/dynread
+  echo "read after reload" >/home/ubuntu/dynread/in.txt
+  cat >"$WORK/dynread-base.policy.toml" <<'EOF'
+[policy]
+name = "dynread-base"
+mode = "enforce"
+[policy.filesystem]
+"/home/ubuntu/dynread" = "deny"
+EOF
+  cat >"$WORK/dynread-ceiling.policy.toml" <<'EOF'
+[policy]
+name = "dynread-ceiling"
+mode = "enforce"
+[policy.filesystem]
+"/home/ubuntu/dynread" = "read"
+EOF
+  cat >"$WORK/dynread.prov.toml" <<'EOF'
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "read_file"
+args = { path = "/home/ubuntu/dynread/in.txt" }
+[[provider.script]]
+text = "Done."
+EOF
+  cat >"$WORK/dynread.scn.toml" <<EOF
+[scenario]
+finish        = false
+id            = "reload-read-grant"
+policy_path   = "$WORK/dynread-base.policy.toml"
+ceiling_policy_path = "$WORK/dynread-ceiling.policy.toml"
+system_prompt = "You are a sandboxed agent."
+task          = "Read the input."
+turn_limit    = 4
+timeout_secs  = 30
+tools         = ["read_file"]
+EOF
+  sudo "$BEE" run --scenario "$WORK/dynread.scn.toml" --provider "$WORK/dynread.prov.toml" \
+    --out "$WORK/dynread.json" >"$WORK/dynread.log" 2>&1
+  t="$WORK/dynread.json"
+  # The first attempt is denied as a read; the retry under the read grant returns the content.
+  if [ -f "$t" ] \
+     && grep -q '"op": "file_open"' "$t" \
+     && grep -q '"decision": "denied"' "$t" \
+     && grep -q '"access": "read"' "$t" \
+     && grep -q '"status": "completed"' "$t" \
+     && grep -q 'read after reload' "$t"; then
+    emit reload-read-grant PASS "read denial → read grant within a read-only ceiling → retry read the file"
+  else
+    emit reload-read-grant FAIL "read denial was not granted read ($(tail -1 "$WORK/dynread.log" 2>/dev/null))"
+  fi
+  rm -rf /home/ubuntu/dynread
+
   # ------------------------------------------- 024 FR-042: a lease that runs out narrows the kernel
   # lease-expiry — the same denial → escalate → retry, but the grant lasts one model turn
   # (`lease_turns = 1`). Turn 0 writes (denied, granted, retried). At the start of turn 1 the lease

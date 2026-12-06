@@ -1247,6 +1247,7 @@ mod tests {
             decision: "denied".into(),
             errno: 13,
             target: "/etc/shadow".into(),
+            access: None,
         };
         let event = CallEvent {
             context: CallContext::new("req", 0, "c1", None, false, 0),
@@ -1383,6 +1384,7 @@ mod tests {
             decision: "denied".into(),
             errno: -13,
             target: "/private".into(),
+            access: None,
         };
         update(
             &mut a,

@@ -482,6 +482,40 @@ async fn source_supported_still_needs_its_effect_in_source() {
     );
 }
 
+/// hf-12: with a pivot-test cap set, code counts the gap's children and refuses the one past it.
+/// A refused or invalid checkpoint takes no slot, and a checkpoint under another parent is not
+/// counted.
+#[tokio::test]
+async fn a_test_cap_refuses_the_gap_child_past_it() {
+    let mut f = Fixture::new();
+    let gap = f.save(f.input()).await;
+    let mut deps = (**f.registry.deps()).clone();
+    deps.test_cap = Some(bee::hunt::TestCap::new(gap.clone(), 2));
+    f.registry.set_deps(std::sync::Arc::new(deps));
+
+    let mut child = f.input();
+    child["parent_id"] = json!(gap);
+    // Invalid: refused by validation, so it uses no slot.
+    let mut invalid = child.clone();
+    invalid["status"] = json!("source-supported");
+    assert!(try_save(&f, invalid).await.is_error);
+
+    let first = f.save(child.clone()).await;
+    // Under another parent: not a test of the gap, not counted.
+    let mut grandchild = f.input();
+    grandchild["parent_id"] = json!(first);
+    f.save(grandchild).await;
+    f.save(child.clone()).await;
+
+    let refused = try_save(&f, child).await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("pivot test cap reached") && refused.content.contains("at most 2"),
+        "{}",
+        refused.content
+    );
+}
+
 // --- behavior evidence and the quoted blocker (harness-factory issue 11) --------------------------
 
 fn behavior_check(f: &Fixture, verdict: &str) -> String {

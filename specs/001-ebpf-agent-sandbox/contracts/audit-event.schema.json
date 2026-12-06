@@ -45,6 +45,11 @@
     "target": {
       "type": "string",
       "description": "Resolved path (file_open/exec) or 'addr:port' (connect). May be truncated to 255 bytes."
+    },
+    "access": {
+      "type": "string",
+      "enum": ["read", "write"],
+      "description": "What a denied file_open asked for (write for path-mutation ops). Absent when unknown: other ops, an open the hook could not evaluate, or an older eBPF object."
     }
   },
   "examples": [

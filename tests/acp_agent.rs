@@ -830,6 +830,7 @@ mod consent {
             decision: "denied".into(),
             errno: 13,
             target: target.display().to_string(),
+            access: None,
         }
     }
 

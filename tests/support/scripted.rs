@@ -41,6 +41,7 @@ pub fn ev(op: &str, target: &str, decision: &str, scope_id: Option<&str>) -> Aud
         decision: decision.into(),
         errno: if decision == "denied" { 13 } else { 0 },
         target: target.into(),
+        access: None,
     }
 }
 

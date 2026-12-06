@@ -368,3 +368,70 @@ cpu_max = "50%"
         Err(CompileError::InvalidLimit(ref k, _)) if k == "cpu_max"
     ));
 }
+
+// ---- `[policy.http]` in the core: found untested here by the first cargo-mutants run
+// (test/mutants.sh). bee's tests/http_policy.rs covers compile_http end to end; these pin
+// compile_http_egress and the proxy scope's deny-list folding, which it does not.
+
+const WORKER: &str = "/opt/bee/bin/bee";
+
+fn http_policy(body: &str) -> Policy {
+    Policy::from_toml(&format!("[policy]\nname = \"t\"\n[policy.http]\n{body}\n")).unwrap()
+}
+
+#[test]
+fn compile_http_egress_runs_with_targets_or_egress_and_not_without_both() {
+    let worker = std::path::Path::new(WORKER);
+    // Egress alone: a harness proxy, though no interception scope.
+    let egress_only = http_policy("egress = [\"api.provider.test:443\"]");
+    let c = egress_only
+        .compile_http_egress(&Mock, worker)
+        .unwrap()
+        .expect("egress alone compiles a proxy scope");
+    assert_eq!(c.http_scope.egress.len(), 1);
+    assert!(c.http_scope.targets.is_empty());
+    assert!(egress_only.compile_http(&Mock, worker).unwrap().is_none());
+
+    // Targets alone.
+    let targets_only = http_policy("targets = [\"app.test:443\"]");
+    let c = targets_only
+        .compile_http_egress(&Mock, worker)
+        .unwrap()
+        .expect("targets alone compile a proxy scope");
+    assert_eq!(c.http_scope.targets.len(), 1);
+    assert!(targets_only.compile_http(&Mock, worker).unwrap().is_some());
+
+    // Neither.
+    let neither = http_policy("");
+    assert!(neither
+        .compile_http_egress(&Mock, worker)
+        .unwrap()
+        .is_none());
+    assert!(neither.compile_http(&Mock, worker).unwrap().is_none());
+}
+
+#[test]
+fn the_proxy_scope_folds_denies_already_beneath_another() {
+    // Mock: project /proj, home /home/u. `/home` swallows `/home/u` (pushed earlier) and the
+    // protected `~/.ssh`/`~/.aws` (pushed later); `/proj` swallows `:project_root/.bee`.
+    let c = http_policy("targets = [\"app.test:443\"]")
+        .compile_http(&Mock, std::path::Path::new(WORKER))
+        .unwrap()
+        .unwrap();
+    let deny = |p: &str| FsPrimitive::Prefix {
+        path: p.as_bytes().to_vec(),
+        subtree: true,
+        mode: AccessMode::DENY,
+    };
+    let want = vec![
+        FsPrimitive::Prefix {
+            path: WORKER.as_bytes().to_vec(),
+            subtree: false,
+            mode: AccessMode::READ,
+        },
+        deny("/proj"),
+        deny("/home"),
+        deny("/root"),
+    ];
+    assert_eq!(c.proxy_scope.fs, want);
+}

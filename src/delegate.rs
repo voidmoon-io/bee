@@ -1968,6 +1968,46 @@ mod tests {
         assert_eq!(budget.turns_left(), 4);
     }
 
+    // Found untested by the first cargo-mutants run (test/mutants.sh): without the interception
+    // proxy, a child whose policy intercepts is refused rather than given a scope that cannot
+    // enforce its [policy.http].
+    #[cfg(not(feature = "intercept"))]
+    #[test]
+    fn a_child_that_intercepts_is_refused_without_the_intercept_feature() {
+        let mut p = policy(&[("/", Access::Read)]);
+        p.http = Some(bee_core::HttpPolicy {
+            targets: vec![bee_core::HostPort::try_from("app.test:443".to_string()).unwrap()],
+            ..Default::default()
+        });
+        let host = Sandbox::host(Vec::new());
+        let err = match child_sandbox(&host, "a", &p, None, false, None) {
+            Err(e) => e,
+            Ok(_) => panic!("an intercepting child got a scope"),
+        };
+        assert!(err.contains("without --features intercept"), "{err}");
+        assert!(child_sandbox(&host, "a", &policy(&[]), None, false, None).is_ok());
+    }
+
+    // Found untested by the first cargo-mutants run (test/mutants.sh).
+    #[test]
+    fn worktree_policy_trims_a_trailing_slash_and_respects_a_denied_root() {
+        // No `.git` file here, so no common git dir is added.
+        let no_wt = Path::new("/nonexistent/bee-wt");
+        let base = policy(&[(":project_root", Access::Write)]);
+        let p = worktree_policy(&base, Path::new("/repo/"), no_wt);
+        assert_eq!(p.filesystem.get("/repo/.git"), Some(&Access::Read));
+        assert_eq!(p.filesystem.get("/repo/.bee"), Some(&Access::Deny));
+        // A policy that denies the whole parent root is not handed its `.git` back.
+        let denied = policy(&[(":project_root", Access::Write), ("/repo", Access::Deny)]);
+        let p = worktree_policy(&denied, Path::new("/repo"), no_wt);
+        assert!(
+            !p.filesystem.contains_key("/repo/.git"),
+            "{:?}",
+            p.filesystem
+        );
+        assert_eq!(p.filesystem.get("/repo/.bee"), Some(&Access::Deny));
+    }
+
     #[test]
     fn worktree_policy_grants_writes_only_to_worktree_and_protects_parent() {
         use std::os::unix::ffi::OsStrExt;

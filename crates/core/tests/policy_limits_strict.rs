@@ -2,7 +2,7 @@
 //! - `[policy.limits]` parsing, validation, round-tripping, and attenuation (unit + proptest)
 //! - `f033` strict policy deserialization (`#[serde(deny_unknown_fields)]`)
 
-use bee_core::{CpuMax, Policy, PolicyError, ResourceLimits};
+use bee_core::{CpuMax, HostPort, Policy, PolicyError, ResourceLimits};
 use proptest::prelude::*;
 
 fn p(toml: &str) -> Policy {
@@ -313,4 +313,132 @@ proptest! {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Boundaries the first cargo-mutants run (test/mutants.sh) showed were untested. Parsing, `validate`
+// and `derive` each check the cpu floor, so each check is exercised on its own here: one masks
+// another when they are only ever reached through `from_toml`.
+// ---------------------------------------------------------------------------
+
+fn with_cpu(quota_us: u64, period_us: u64) -> Policy {
+    let mut pol = p("[policy]\nname = \"c\"\n");
+    pol.limits.cpu_max = Some(CpuMax {
+        quota_us,
+        period_us,
+    });
+    pol
+}
+
+#[test]
+fn cpu_max_floor_is_1000_microseconds_each_in_parse_validate_and_derive() {
+    let parent = p("[policy]\nname = \"p\"\n");
+    for (q, per) in [(999, 100_000), (100_000, 999)] {
+        assert!(CpuMax::try_from(format!("{q} {per}")).is_err(), "{q} {per}");
+        assert!(with_cpu(q, per).validate().is_err(), "{q} {per}");
+        let err = parent.derive(with_cpu(q, per)).unwrap_err();
+        assert_eq!(err.capability, "limits.cpu_max");
+    }
+    // Exactly the floor is allowed everywhere.
+    assert!(CpuMax::try_from("1000 1000".to_string()).is_ok());
+    assert!(CpuMax::try_from("1%".to_string()).is_ok());
+    assert!(with_cpu(1000, 1000).validate().is_ok());
+    assert!(parent.derive(with_cpu(1000, 1000)).is_ok());
+}
+
+#[test]
+fn cpu_max_percentage_is_digits_only() {
+    for bad in ["+50%", "-5%", "%", "5.5%"] {
+        assert!(CpuMax::try_from(bad.to_string()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn child_limits_equal_to_the_parents_are_accepted() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.limits]
+pids_max = 32
+memory_max = "512M"
+"#);
+    let child = p(r#"
+[policy]
+name = "c"
+[policy.limits]
+pids_max = 32
+memory_max = "512M"
+"#);
+    assert!(parent.derive(child).is_ok());
+}
+
+#[test]
+fn memory_max_terabyte_units_and_type_errors() {
+    for raw in ["\"1T\"", "\"1TiB\""] {
+        let toml = format!("[policy]\nname = \"t\"\n[policy.limits]\nmemory_max = {raw}\n");
+        assert_eq!(p(&toml).limits.memory_max, Some(1u64 << 40), "raw={raw}");
+    }
+    let err = Policy::from_toml("[policy]\nname = \"t\"\n[policy.limits]\nmemory_max = true\n")
+        .unwrap_err();
+    assert!(err.to_string().contains("byte count"), "{err}");
+}
+
+#[test]
+fn memory_max_deserializes_from_unsigned_and_zero_integers() {
+    // JSON hands a positive integer to `visit_u64`; TOML hands every integer to `visit_i64`.
+    let json: ResourceLimits = serde_json::from_str(r#"{"memory_max": 4096}"#).unwrap();
+    assert_eq!(json.memory_max, Some(4096));
+    // Zero parses (it is not negative); `validate` is what refuses it.
+    let zero: ResourceLimits = toml::from_str("memory_max = 0\n").unwrap();
+    assert_eq!(zero.memory_max, Some(0));
+}
+
+#[test]
+fn resource_limits_is_empty_only_with_no_limit_set() {
+    assert!(ResourceLimits::default().is_empty());
+    let one = |f: fn(&mut ResourceLimits)| {
+        let mut l = ResourceLimits::default();
+        f(&mut l);
+        l.is_empty()
+    };
+    assert!(!one(|l| l.pids_max = Some(1)));
+    assert!(!one(|l| l.memory_max = Some(1)));
+    assert!(!one(|l| {
+        l.cpu_max = Some(CpuMax {
+            quota_us: 1000,
+            period_us: 1000,
+        })
+    }));
+}
+
+#[test]
+fn host_port_rejects_wildcard_path_and_empty_hosts_and_serializes_as_a_string() {
+    for bad in ["*x:443", "a/b:443", ":443"] {
+        assert!(HostPort::try_from(bad.to_string()).is_err(), "{bad}");
+    }
+    let hp = HostPort::try_from("Example.com:443".to_string()).unwrap();
+    assert_eq!(String::from(hp.clone()), "example.com:443");
+    assert_eq!(serde_json::to_string(&hp).unwrap(), "\"example.com:443\"");
+}
+
+#[test]
+fn denies_unmatched_writes_follows_write_rules_and_the_inherited_default() {
+    let read_only = p("[policy]\nname = \"r\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
+    assert!(!read_only.denies_unmatched_writes());
+    let writes = p("[policy]\nname = \"w\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
+    assert!(writes.denies_unmatched_writes());
+    let mut inherited = read_only.clone();
+    inherited.defaults.deny_unmatched_writes = true;
+    assert!(inherited.denies_unmatched_writes());
+    // A read-only child of a writing parent keeps the parent's write allowlisting.
+    let child = p("[policy]\nname = \"c\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
+    assert!(writes.derive(child).unwrap().defaults.deny_unmatched_writes);
+    let child = p("[policy]\nname = \"c\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
+    assert!(
+        !read_only
+            .derive(child)
+            .unwrap()
+            .defaults
+            .deny_unmatched_writes
+    );
 }

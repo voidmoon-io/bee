@@ -52,6 +52,12 @@ cargo test          # ~47 unit/integration/property tests (no kernel needed)
 cargo clippy --workspace --all-targets
 ```
 
+Mutation testing of the scope-enforcement code (the path matcher, the policy-subset proof, host
+matching, the proxy scope, grants and delegation) is a manual job, not CI:
+`test/mutants.sh [group...]` runs [`cargo-mutants`](https://mutants.rs) over just those files and
+the tests that cover them. The script header lists the groups and what each excludes; expect a
+couple of hours for every group on an 8-core machine.
+
 Try the CLI (works without a special kernel):
 
 ```bash

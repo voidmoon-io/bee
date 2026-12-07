@@ -79,6 +79,9 @@ enum Cmd {
     /// tool surface: a verdict is only worth anything because a person formed it (016 FR-020).
     #[cfg(feature = "findings")]
     Findings(app::findings::FindingsArgs),
+    /// Inspect, diff, roll back, and promote reversible runtime harness-state revisions (MOON-353).
+    #[command(subcommand_required = true)]
+    Harness(app::harness::HarnessArgs),
     /// Work with recorded HTTP traffic: export it as HAR (019-http-intercept).
     #[cfg(feature = "intercept")]
     #[command(subcommand_required = true)]
@@ -217,6 +220,7 @@ fn main() -> ExitCode {
         Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),
+        Cmd::Harness(args) => app::harness::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),
         #[cfg(feature = "mcp")]

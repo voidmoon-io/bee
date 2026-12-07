@@ -331,6 +331,35 @@ impl Driver {
             }
             match self.active().step.clone() {
                 Step::Model { operation, .. } => {
+                    // Cold-boundary living lessons digest refresh on `--resume` or updated HEAD
+                    // (MOON-352): only when starting a fresh model operation (`operation.is_none()`)
+                    // so an in-flight retry keeps its exact committed request hash. Never touches
+                    // `conversation.system`, preserving prompt-cache prefixes.
+                    if operation.is_none() {
+                        if let Some(fresh) = self.lessons_digest.clone() {
+                            if self.active().lessons_digest.as_deref() != Some(fresh.as_str()) {
+                                self.active_mut().lessons_digest = Some(fresh);
+                            }
+                        }
+                        if let Some(digest) = self.active().lessons_digest.clone() {
+                            let present = self
+                                .journal()
+                                .conversation
+                                .conversation()
+                                .messages
+                                .iter()
+                                .any(
+                                    |m| matches!(m, Message::User { text, .. } if text == &digest),
+                                );
+                            if !present && !digest.trim().is_empty() {
+                                self.journal_mut().conversation.push(Message::User {
+                                    text: digest,
+                                    attachments: Vec::new(),
+                                });
+                                self.save().await?;
+                            }
+                        }
+                    }
                     let turn_limit = self
                         .active()
                         .limits

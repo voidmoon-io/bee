@@ -314,6 +314,13 @@ pub async fn run_loop(
     // bee's notes for the next model call (025 FR-028), queued by stuck detection and the finish
     // reminder and recorded on the turn they precede.
     let mut pending: Vec<HarnessNote> = opts.notes.clone();
+    // Remember any lessons digest so structural compaction (`Summarized`/`Removed`) can re-inject
+    // it at the cold boundary without mutating the static system prompt (MOON-352).
+    let lessons_digest: Option<String> = opts
+        .notes
+        .iter()
+        .find(|n| n.kind == NoteKind::Lessons)
+        .map(|n| n.text.clone());
 
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut audit_trail = Vec::new();
@@ -450,12 +457,31 @@ pub async fn run_loop(
         let prepared = ctx
             .prepare(&mut convo, &schemas, model, deadline, index)
             .await;
+        let mut structural_compaction = false;
         for e in ctx.take_events() {
+            if matches!(
+                e.kind,
+                crate::transcript::CompactionKind::Summarized
+                    | crate::transcript::CompactionKind::Removed
+            ) {
+                structural_compaction = true;
+            }
             emit(
                 opts,
                 format!("  {}", crate::context::describe(&e, ctx.budget().tokens())),
             );
             compactions.push(e);
+        }
+        if structural_compaction {
+            if let Some(ref digest) = lessons_digest {
+                if convo.ensure_lessons_digest(digest) {
+                    emit(
+                        opts,
+                        "  lessons: re-injected harness digest after compaction",
+                    );
+                    turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+                }
+            }
         }
         let prepared = match prepared {
             Ok(p) => p,
@@ -1384,14 +1410,10 @@ async fn run_episode_inner(
         ..scenario.clone()
     };
     // Lessons admitted about this target, rechecked in code before the first model turn
-    // (harness-factory 04). Durable runs do not take part yet.
+    // (harness-factory 04, MOON-352). Injected as a framed user message (`[harness-digest]`), so
+    // the static system prompt stays byte-identical for both standard and durable runs.
     #[cfg(feature = "repro")]
-    #[allow(unused_mut)]
-    let mut lessons_on = true;
-    #[cfg(all(feature = "repro", feature = "durable-sessions"))]
-    if opts.durable.is_some() {
-        lessons_on = false;
-    }
+    let lessons_on = true;
     #[cfg(feature = "repro")]
     let lessons_record = if lessons_on {
         let prepared = crate::lessons::before_episode(
@@ -1401,12 +1423,18 @@ async fn run_episode_inner(
             &|line| emit(&opts, line),
         )
         .await;
-        prepared.map(|p| {
+        if let Some(p) = prepared {
             if let Some(note) = p.note {
+                #[cfg(feature = "durable-sessions")]
+                if let Some(binding) = &opts.durable {
+                    binding.session.set_lessons_digest(Some(note.clone())).await;
+                }
                 opts.notes.push(HarnessNote::new(NoteKind::Lessons, note));
             }
-            p.record
-        })
+            Some(p.record)
+        } else {
+            None
+        }
     } else {
         None
     };

@@ -490,6 +490,22 @@ async fn repl(args: ReplArgs) -> ExitCode {
         None
     };
 
+    #[cfg(feature = "repro")]
+    let lessons_digest: Option<String> = bee::lessons::before_episode(
+        &cfg.lessons,
+        built.registry.deps(),
+        &built.sandbox,
+        &|line| eprintln!("{CMD}: {line}"),
+    )
+    .await
+    .and_then(|p| p.note);
+    #[cfg(not(feature = "repro"))]
+    let lessons_digest: Option<String> = None;
+    #[cfg(feature = "durable-sessions")]
+    if let (Some(session), Some(digest)) = (&durable, &lessons_digest) {
+        session.set_lessons_digest(Some(digest.clone())).await;
+    }
+
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
     let judge = cfg
         .breaker
@@ -559,6 +575,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         snapshots,
         breaker: cfg.breaker.clone(),
         judge,
+        lessons_digest,
         ..ReplConfig::default()
     };
 

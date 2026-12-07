@@ -124,6 +124,10 @@ pub struct ReplConfig {
     pub breaker: crate::breaker::BreakerConfig,
     /// Optional advisory decision judge for the circuit breaker's Check step (MOON-334).
     pub judge: Option<Arc<dyn crate::breaker::Judge>>,
+    /// Framed living lessons `[harness-digest]` user message injected at session start, after
+    /// `/clear`, and after structural context compaction — never mutating `system_prompt`
+    /// (MOON-352).
+    pub lessons_digest: Option<String>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -268,6 +272,7 @@ impl Default for ReplConfig {
             snapshots: None,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
+            lessons_digest: None,
         }
     }
 }
@@ -981,6 +986,13 @@ pub async fn run_exchange_with_attachments(
             terminate!(e);
         }
     }
+    // Inject living lessons digest at cold start (or after `/clear`) as a framed user message,
+    // keeping `conversation.system` byte-identical for prompt-cache prefix reuse (MOON-352).
+    if let Some(ref digest) = config.lessons_digest {
+        if conversation.ensure_lessons_digest(digest) {
+            output.info("lessons: injected harness digest");
+        }
+    }
     let mut breaker = match config.breaker.resolve() {
         Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, user_message.to_string()),
         Err(e) => terminate!(format!("invalid [breaker]: {e}")),
@@ -1109,9 +1121,25 @@ pub async fn run_exchange_with_attachments(
                         model_turn,
                     )
                     .await;
+                let mut structural_compaction = false;
                 for e in ctx.take_events() {
+                    if matches!(
+                        e.kind,
+                        crate::transcript::CompactionKind::Summarized
+                            | crate::transcript::CompactionKind::Removed
+                    ) {
+                        structural_compaction = true;
+                    }
                     output.info(&crate::context::describe(&e, ctx.budget().tokens()));
                     compactions.push(e);
+                }
+                if structural_compaction {
+                    if let Some(ref digest) = config.lessons_digest {
+                        if conversation.ensure_lessons_digest(digest) {
+                            output.info("lessons: re-injected harness digest after compaction");
+                            turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+                        }
+                    }
                 }
                 lock_state(config).context = Some(ctx);
                 r.map_err(|e| e.detail)

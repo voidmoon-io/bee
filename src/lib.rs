@@ -53,6 +53,7 @@ pub mod findings;
 #[cfg(feature = "gitlog")]
 pub mod gitlog;
 pub mod grants;
+pub mod harness_state;
 pub mod hooks;
 // HTTP(S) interception (019-http-intercept). Gated: the proxy worker, its TLS stack and the exchange
 // store exist only in a build that asked for them (SC-009).

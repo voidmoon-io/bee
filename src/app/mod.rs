@@ -16,6 +16,8 @@ pub mod durable;
 // ledger itself.
 #[cfg(feature = "findings")]
 pub mod findings;
+// `bee harness` — operator inspection, rollback, and promotion of runtime harness-state edits (MOON-353).
+pub mod harness;
 // `bee http` — the operator's view of recorded HTTP traffic (019-http-intercept US9).
 #[cfg(feature = "intercept")]
 pub mod http;

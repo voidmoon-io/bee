@@ -27,6 +27,7 @@ pub mod feedback;
 pub mod fetch;
 pub mod files;
 pub mod finish;
+pub mod harness_state;
 #[cfg(feature = "source")]
 pub mod hunt;
 pub mod job;
@@ -93,6 +94,10 @@ pub const RUN_TOOLS: &[&str] = &["finish"];
 
 /// Milestone plan management tool (`plan`, MOON-335).
 pub const PLAN_TOOLS: &[&str] = &["plan"];
+
+/// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
+/// capabilities and always proposes candidates that require operator promotion.
+pub const HARNESS_STATE_TOOLS: &[&str] = &["harness_state"];
 
 /// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
 /// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
@@ -198,6 +203,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || name == "status"
         || RUN_TOOLS.contains(&name)
         || PLAN_TOOLS.contains(&name)
+        || HARNESS_STATE_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
@@ -512,6 +518,9 @@ pub struct ToolDeps {
     /// The session's shared milestone plan (MOON-335), shared by `plan`, `finish`, and the durable
     /// driver.
     pub plan: crate::plan::SharedPlan,
+    /// Root directory for reversible runtime harness-state edits (MOON-353). `None` uses
+    /// `.bee/harness-state` under the current directory.
+    pub harness_state_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "findings")]
     pub evidence: Option<crate::evidence::EvidenceStore>,
     #[cfg(feature = "repro")]
@@ -1133,6 +1142,9 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "give_up" => Box::new(ctf::GiveUp),
         "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
+        "harness_state" => Box::new(harness_state::HarnessStateTool::new(
+            deps.harness_state_dir.clone(),
+        )),
         "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
         #[cfg(feature = "consult")]
         "consult" => Box::new(consult::ConsultTool::new(

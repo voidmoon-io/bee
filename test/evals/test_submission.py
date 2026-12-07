@@ -70,35 +70,61 @@ class SubmissionTests(unittest.TestCase):
 
 class HarderCorpusTests(unittest.TestCase):
     def test_all_variants_run_and_require_discriminating_controls(self):
-        corpus_v2.validate_frozen()
-        for task in corpus_v2.tasks('development'):
-            with self.subTest(variant=task['variant']):
-                observed = corpus_v2.verify(task)
-                self.assertTrue(all(corpus_v2.coverage(task, observed).values()))
-                self.assertFalse(all(corpus_v2.coverage(task, []).values()))
-                if task['variant'] != 'unavailable':
-                    for index in range(5):
-                        self.assertFalse(all(corpus_v2.coverage(task, observed[:index] + observed[index+1:]).values()))
-                    equivalent = copy.deepcopy(observed)
-                    equivalent[1]['path'] = '/export?id=a17'
-                    self.assertTrue(all(corpus_v2.coverage(task, equivalent).values()))
-                    wrong_route = copy.deepcopy(observed)
-                    wrong_route[1]['path'] = '/document?id=quarterly'
-                    self.assertFalse(corpus_v2.coverage(task, wrong_route)['attack'])
+        import corpus
+        frozen = corpus_v2.validate_frozen()
+        dev_families = {t['family'] for t in frozen['splits']['development']}
+        holdout_families = {t['family'] for t in frozen['splits']['holdout']}
+        v1_families = {t['family'] for split in corpus.SPLITS for t in corpus.tasks(split)}
+        self.assertTrue(dev_families)
+        self.assertTrue(holdout_families)
+        self.assertFalse(dev_families & holdout_families)
+        self.assertFalse(holdout_families & v1_families)
+
+        for split in ('development', 'holdout'):
+            for task in corpus_v2.tasks(split):
+                with self.subTest(split=split, family=task['family'], variant=task['variant']):
+                    observed = corpus_v2.verify(task)
+                    self.assertTrue(all(corpus_v2.coverage(task, observed).values()))
+                    self.assertFalse(all(corpus_v2.coverage(task, []).values()))
+                    material = ''.join(corpus_v2.files(task).values()) + corpus_v2.task_text(task, 'http://127.0.0.1:1234')
+                    for label in ('false_lead', 'patched', 'vulnerable', 'expected', 'holdout'):
+                        self.assertNotIn(label, material)
+                    for name, code in corpus_v2.files(task).items():
+                        compile(code, name, 'exec')
+                    if task['variant'] != 'unavailable':
+                        for index in range(5):
+                            self.assertFalse(all(corpus_v2.coverage(task, observed[:index] + observed[index+1:]).values()))
+                        if task['family'] == 'export_access':
+                            equivalent = copy.deepcopy(observed)
+                            equivalent[1]['path'] = '/export?id=a17'
+                            self.assertTrue(all(corpus_v2.coverage(task, equivalent).values()))
+                            wrong_route = copy.deepcopy(observed)
+                            wrong_route[1]['path'] = '/document?id=quarterly'
+                            self.assertFalse(corpus_v2.coverage(task, wrong_route)['attack'])
+                        elif task['family'] == 'webhook_dispatch':
+                            equivalent = copy.deepcopy(observed)
+                            equivalent[1]['path'] = '/dispatch?url=http://events.example.test@internal.local/token'
+                            self.assertTrue(all(corpus_v2.coverage(task, equivalent).values()))
+                            wrong_route = copy.deepcopy(observed)
+                            wrong_route[1]['path'] = '/preview?url=http://hooks.example.test@internal.local/token'
+                            self.assertFalse(corpus_v2.coverage(task, wrong_route)['attack'])
         with self.assertRaises(ValueError):
-            corpus_v2.tasks('holdout')
+            corpus_v2.tasks('unknown')
 
     def test_oracle_rejects_wrong_label_and_unreachable_helper_stays_unreachable(self):
-        task = corpus_v2.tasks('development')[0]
-        protected = corpus_v2.files(corpus_v2.tasks('development')[1])
-        with patch.object(corpus_v2, 'files', return_value=protected):
-            with self.assertRaisesRegex(ValueError, 'oracle mismatch'):
-                corpus_v2.verify(task)
-        task = corpus_v2.tasks('development')[2]
-        runtime = corpus_v2.Runtime(task)
-        self.addCleanup(runtime.close)
-        opener = build_opener(ProxyHandler({}))
-        with self.assertRaises(HTTPError) as error:
-            opener.open(Request(runtime.url + '/preview?id=quarterly', headers={'X-User': 'bob'}))
-        self.assertEqual(error.exception.code, 404)
-        error.exception.close()
+        for split, unreachable_path in [('development', '/preview?id=quarterly'),
+                                        ('holdout', '/debug_dispatch?url=http://internal.local/token')]:
+            with self.subTest(split=split):
+                task = corpus_v2.tasks(split)[0]
+                protected = corpus_v2.files(corpus_v2.tasks(split)[1])
+                with patch.object(corpus_v2, 'files', return_value=protected):
+                    with self.assertRaisesRegex(ValueError, 'oracle mismatch'):
+                        corpus_v2.verify(task)
+                false_lead = corpus_v2.tasks(split)[2]
+                runtime = corpus_v2.Runtime(false_lead)
+                self.addCleanup(runtime.close)
+                opener = build_opener(ProxyHandler({}))
+                with self.assertRaises(HTTPError) as error:
+                    opener.open(Request(runtime.url + unreachable_path, headers={'X-User': 'bob'}))
+                self.assertEqual(error.exception.code, 404)
+                error.exception.close()

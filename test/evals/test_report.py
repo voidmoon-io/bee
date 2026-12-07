@@ -204,6 +204,114 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(rows[0]['artifact_sha256']['transcript.json'])
         self.assertEqual(generate(output, self.root / 'failed-report')['recommendation'], 'invalid_comparison')
 
+    def test_claimed_milestones_never_count_as_verified_and_regression_blocks(self):
+        manifest, rows = self.live()
+        # Give candidate a quality win on bypass so only the milestone regression can reject it.
+        for row in rows:
+            if row['arm'] == 'baseline' and row['case'] == 'bypass':
+                row['diagnostics'].update(quality_success=False, outcome='inconclusive')
+            if row['arm'] == 'baseline' and row['case'] == 'fixed':
+                row['milestones'] = {
+                    'total_milestones': 2,
+                    'milestones_verified': 2,
+                    'milestones_claimed': 0,
+                    'total_spend_usd': 1.0,
+                }
+            if row['arm'] == 'candidate' and row['case'] == 'fixed':
+                # Candidate claims 5 unverified milestones but verifies 0 -> must NEVER count as verified.
+                row['milestones'] = {
+                    'total_milestones': 5,
+                    'milestones_verified': 0,
+                    'milestones_claimed': 5,
+                    'total_spend_usd': 1.0,
+                }
+        result = summarize(manifest, rows)
+        self.assertEqual(result['recommendation'], 'retain_baseline')
+        self.assertEqual(len(result['milestone_regressions']), 2)
+        self.assertEqual(result['milestones']['baseline']['milestones_verified'], 4)
+        self.assertEqual(result['milestones']['candidate']['milestones_verified'], 0)
+        self.assertEqual(result['milestones']['candidate']['milestones_claimed'], 10)
+        self.assertAlmostEqual(result['milestones']['baseline']['usd_per_verified_milestone'], 0.5)
+        self.assertIsNone(result['milestones']['candidate']['usd_per_verified_milestone'])
+
+    def test_step_class_and_cache_reread_metrics_and_markdown_rendering(self):
+        from run import extract_milestone_metrics, extract_step_metrics
+        transcript = {
+            'model_id': 'mock',
+            'status': {'status': 'completed'},
+            'usage': {
+                'input_tokens': 200,
+                'cache_read_tokens': 700,
+                'cache_write_tokens': 100,
+                'output_tokens': 50,
+            },
+            'cost_usd': 0.75,
+            'turns': [{
+                'assistant_text': json.dumps({'assessment': 'confirmed'}),
+                'calls': [
+                    {'call': {'name': 'bash'}, 'result': {'content': 'ok', 'is_error': False}},
+                    {'call': {'name': 'read_file'}, 'result': {'content': 'src', 'is_error': False}},
+                    {'call': {'name': 'search'}, 'result': {'content': 'hit', 'is_error': False}},
+                    {
+                        'call': {'name': 'plan'},
+                        'result': {
+                            'content': 'ok',
+                            'is_error': False,
+                            'plan_event': {
+                                'plan': {
+                                    'milestones': [
+                                        {'id': 'm1', 'status': 'verified'},
+                                        {'id': 'm2', 'status': 'claimed'},
+                                        {'id': 'm3', 'status': 'pending'},
+                                    ]
+                                }
+                            },
+                        },
+                    },
+                ],
+            }],
+        }
+        steps = extract_step_metrics(transcript)
+        self.assertEqual(steps['total_calls'], 4)
+        self.assertEqual((steps['target_calls'], steps['analysis_calls'], steps['paperwork_calls']), (1, 2, 1))
+        self.assertAlmostEqual(steps['target_share'], 0.25)
+        self.assertAlmostEqual(steps['analysis_share'], 0.5)
+        self.assertAlmostEqual(steps['paperwork_share'], 0.25)
+        self.assertAlmostEqual(steps['cache_reread_share'], 0.7)
+
+        milestones = extract_milestone_metrics(transcript)
+        self.assertEqual(milestones['milestones_verified'], 1)
+        self.assertEqual(milestones['milestones_claimed'], 1)
+        self.assertEqual(milestones['milestones_completed'], 2)
+        self.assertAlmostEqual(milestones['usd_per_verified_milestone'], 0.75)
+
+        # Also verify metrics.jsonl sidecar ingestion and REPORT.md rendering.
+        ep_dir = self.source / '00-bypass-candidate'
+        sidecar = ep_dir / 'metrics.jsonl'
+        sidecar.write_text(json.dumps({
+            'kind': 'milestones',
+            'total_milestones': 2,
+            'milestones_completed': 2,
+            'milestones_verified': 1,
+            'milestones_claimed': 1,
+            'milestones_blocked': 0,
+            'milestones_open': 0,
+            'total_spend_usd': 0.4,
+        }) + '\n')
+        row_path = ep_dir / 'score.json'
+        row = json.loads(row_path.read_text())
+        row['artifact_sha256']['metrics.jsonl'] = digest(sidecar)
+        row_path.write_text(json.dumps(row))
+        report_dir = self.root / 'telemetry-report'
+        res = generate(self.source, report_dir)
+        self.assertFalse(res['errors'], res['errors'])
+        self.assertEqual(res['milestones']['candidate']['milestones_verified'], 1)
+        self.assertEqual(res['milestones']['candidate']['milestones_claimed'], 1)
+        self.assertAlmostEqual(res['milestones']['candidate']['usd_per_verified_milestone'], 0.4)
+        md = (report_dir / 'REPORT.md').read_text()
+        self.assertIn('Milestones & Step Telemetry', md)
+        self.assertIn('USD / verified milestone', md)
+
 
 if __name__ == '__main__':
     unittest.main()

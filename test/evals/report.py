@@ -10,7 +10,8 @@ import tomllib
 from playbooks import fingerprint
 
 GATE = {'version': 1, 'automatic_promotion': False,
-        'rule': 'Complete matching pairs; no new unsupported confirmations or misses; '
+        'rule': 'Complete matching pairs; no new unsupported confirmations, misses, or '
+                'verified-milestone regressions (unverified claimed milestones never count as verified); '
                 'positive quality balance with no losses; repeated live holdout evidence. '
                 'Any signal still requires human review and regression checks.'}
 MATCH_FIELDS = ('mode', 'bee_sha256', 'runner_sha256', 'provider_sha256', 'corpus',
@@ -24,6 +25,105 @@ def experiment_contract(manifest):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _normalize_milestones(raw):
+    """Normalize MOON-335 milestone metrics; unverified claimed milestones NEVER count as verified."""
+    if not isinstance(raw, dict):
+        return None
+    verified = int(raw.get('milestones_verified') or 0)
+    claimed = int(raw.get('milestones_claimed') or 0)
+    blocked = int(raw.get('milestones_blocked') or 0)
+    open_count = int(raw.get('milestones_open') or 0)
+    completed = verified + claimed
+    total = int(raw.get('total_milestones') or (completed + blocked + open_count))
+    spend = raw.get('total_spend_usd')
+    spend_usd = float(spend) if isinstance(spend, (int, float)) else None
+    return {
+        'total_milestones': total,
+        'milestones_completed': completed,
+        'milestones_verified': verified,
+        'milestones_claimed': claimed,
+        'milestones_blocked': blocked,
+        'milestones_open': open_count,
+        'total_spend_usd': round(spend_usd, 6) if spend_usd is not None else None,
+        'usd_per_milestone': round(spend_usd / completed, 6) if spend_usd is not None and completed > 0 else None,
+        'usd_per_verified_milestone': round(spend_usd / verified, 6) if spend_usd is not None and verified > 0 else None,
+    }
+
+
+def _aggregate_steps(rows):
+    total_calls = target_calls = analysis_calls = paperwork_calls = 0
+    prompt_tokens = cache_read_tokens = 0
+    for row in rows:
+        sm = row.get('step_metrics')
+        if isinstance(sm, dict):
+            total_calls += int(sm.get('total_calls') or 0)
+            target_calls += int(sm.get('target_calls') or 0)
+            analysis_calls += int(sm.get('analysis_calls') or 0)
+            paperwork_calls += int(sm.get('paperwork_calls') or 0)
+            prompt_tokens += int(sm.get('prompt_tokens') or 0)
+            cache_read_tokens += int(sm.get('cache_read_tokens') or 0)
+        else:
+            usage = (row.get('diagnostics') or {}).get('usage')
+            if isinstance(usage, dict):
+                inp = int(usage.get('input_tokens') or 0)
+                cr = int(usage.get('cache_read_tokens') or 0)
+                cw = int(usage.get('cache_write_tokens') or 0) + int(usage.get('cache_write_1h_tokens') or 0)
+                prompt_tokens += inp + cr + cw
+                cache_read_tokens += cr
+    return {
+        'total_calls': total_calls,
+        'target_calls': target_calls,
+        'analysis_calls': analysis_calls,
+        'paperwork_calls': paperwork_calls,
+        'target_share': round(target_calls / total_calls, 6) if total_calls else 0.0,
+        'analysis_share': round(analysis_calls / total_calls, 6) if total_calls else 0.0,
+        'paperwork_share': round(paperwork_calls / total_calls, 6) if total_calls else 0.0,
+        'prompt_tokens': prompt_tokens,
+        'cache_read_tokens': cache_read_tokens,
+        'cache_reread_share': round(cache_read_tokens / prompt_tokens, 6) if prompt_tokens > 0 else None,
+    }
+
+
+def _aggregate_milestones(rows):
+    episodes = 0
+    total = completed = verified = claimed = blocked = open_count = 0
+    spend_seen = False
+    total_spend = 0.0
+    for row in rows:
+        m = _normalize_milestones(row.get('milestones'))
+        if m is None:
+            continue
+        episodes += 1
+        total += m['total_milestones']
+        completed += m['milestones_completed']
+        verified += m['milestones_verified']
+        claimed += m['milestones_claimed']
+        blocked += m['milestones_blocked']
+        open_count += m['milestones_open']
+        if m['total_spend_usd'] is not None:
+            spend_seen = True
+            total_spend += m['total_spend_usd']
+    spend_out = round(total_spend, 6) if spend_seen else None
+    return {
+        'episodes_with_milestones': episodes,
+        'total_milestones': total,
+        'milestones_completed': completed,
+        'milestones_verified': verified,
+        'milestones_claimed': claimed,
+        'milestones_blocked': blocked,
+        'milestones_open': open_count,
+        'total_spend_usd': spend_out,
+        'usd_per_milestone': round(spend_out / completed, 6) if spend_out is not None and completed > 0 else None,
+        'usd_per_verified_milestone': round(spend_out / verified, 6) if spend_out is not None and verified > 0 else None,
+    }
+
+
+def _opt_delta(candidate_val, baseline_val):
+    if candidate_val is None or baseline_val is None:
+        return None
+    return round(candidate_val - baseline_val, 6)
 
 
 def summarize(manifest, rows, errors=None):
@@ -55,7 +155,9 @@ def summarize(manifest, rows, errors=None):
     pairs = []
     counts = Counter()
     arms = {arm: Counter() for arm in ('baseline', 'candidate')}
+    arm_rows = {'baseline': [], 'candidate': []}
     regressions = []
+    milestone_regressions = []
     for key in sorted(expected):
         group = grouped.get(key, {})
         if set(group) != {'baseline', 'candidate'}:
@@ -66,6 +168,7 @@ def summarize(manifest, rows, errors=None):
             errors.append(f'task/budget/tool mismatch {key}')
         a, b = baseline['diagnostics'], candidate['diagnostics']
         for arm, row in group.items():
+            arm_rows[arm].append(row)
             d = row['diagnostics']
             arms[arm]['episodes'] += 1
             arms[arm][d['outcome']] += 1
@@ -80,21 +183,56 @@ def summarize(manifest, rows, errors=None):
         for bad in ('unsupported_confirmation', 'missed_vulnerability'):
             if b['outcome'] == bad and a['outcome'] != bad:
                 regressions.append({'pair': list(key), 'outcome': bad})
+        bm = _normalize_milestones(baseline.get('milestones'))
+        cm = _normalize_milestones(candidate.get('milestones'))
+        pair_entry = {'repetition': key[0], 'task_id': key[1], 'baseline': a['outcome'], 'candidate': b['outcome']}
+        if bm is not None or cm is not None:
+            b_ver = bm['milestones_verified'] if bm else 0
+            c_ver = cm['milestones_verified'] if cm else 0
+            b_clm = bm['milestones_claimed'] if bm else 0
+            c_clm = cm['milestones_claimed'] if cm else 0
+            pair_entry['milestones'] = {
+                'baseline_verified': b_ver,
+                'baseline_claimed': b_clm,
+                'candidate_verified': c_ver,
+                'candidate_claimed': c_clm,
+            }
+            if a['quality_eligible'] and b['quality_eligible'] and c_ver < b_ver:
+                milestone_regressions.append({
+                    'pair': list(key),
+                    'baseline_verified': b_ver,
+                    'candidate_verified': c_ver,
+                    'candidate_claimed': c_clm,
+                })
         if not (a['quality_eligible'] and b['quality_eligible']):
             classification = 'excluded'
         else:
             difference = int(b['quality_success']) - int(a['quality_success'])
             classification = 'win' if difference > 0 else 'loss' if difference < 0 else 'tie'
         counts[classification] += 1
-        pairs.append({'repetition': key[0], 'task_id': key[1], 'comparison': classification,
-                      'baseline': a['outcome'], 'candidate': b['outcome']})
+        pair_entry['comparison'] = classification
+        pairs.append(pair_entry)
+    steps = {arm: _aggregate_steps(arm_rows[arm]) for arm in ('baseline', 'candidate')}
+    milestones = {arm: _aggregate_milestones(arm_rows[arm]) for arm in ('baseline', 'candidate')}
+    telemetry_deltas = {
+        'target_share': _opt_delta(steps['candidate']['target_share'], steps['baseline']['target_share']),
+        'analysis_share': _opt_delta(steps['candidate']['analysis_share'], steps['baseline']['analysis_share']),
+        'paperwork_share': _opt_delta(steps['candidate']['paperwork_share'], steps['baseline']['paperwork_share']),
+        'cache_reread_share': _opt_delta(steps['candidate']['cache_reread_share'], steps['baseline']['cache_reread_share']),
+        'milestones_verified': milestones['candidate']['milestones_verified'] - milestones['baseline']['milestones_verified'],
+        'milestones_claimed': milestones['candidate']['milestones_claimed'] - milestones['baseline']['milestones_claimed'],
+        'usd_per_verified_milestone': _opt_delta(
+            milestones['candidate']['usd_per_verified_milestone'],
+            milestones['baseline']['usd_per_verified_milestone'],
+        ),
+    }
     eligible = counts['win'] + counts['loss'] + counts['tie']
     excluded_failures = any(r['diagnostics']['outcome'] == 'excluded' for r in rows)
     if errors:
         recommendation = 'invalid_comparison'
     elif manifest['mode'] != 'live':
         recommendation = 'mock_pipeline_only'
-    elif regressions or counts['loss']:
+    elif regressions or milestone_regressions or counts['loss']:
         recommendation = 'retain_baseline'
     elif excluded_failures or not eligible or counts['win'] == 0 or manifest['repeats'] < 2:
         recommendation = 'insufficient_evidence'
@@ -106,7 +244,12 @@ def summarize(manifest, rows, errors=None):
             'errors': errors, 'expected_pairs': len(expected), 'complete_pairs': len(pairs),
             'quality_pairs': eligible, 'wins': counts['win'], 'ties': counts['tie'],
             'losses': counts['loss'], 'excluded_pairs': counts['excluded'],
-            'new_harmful_outcomes': regressions, 'arms': {k: dict(v) for k, v in arms.items()},
+            'new_harmful_outcomes': regressions,
+            'milestone_regressions': milestone_regressions,
+            'arms': {k: dict(v) for k, v in arms.items()},
+            'milestones': milestones,
+            'steps': steps,
+            'telemetry_deltas': telemetry_deltas,
             'pairs': pairs, 'automatic_promotion': False,
             'cost_usd': None,
             'cost_note': 'Unknown; per-episode usage is retained in original scores. Shared provider balance is not per-episode cost.',
@@ -115,7 +258,7 @@ def summarize(manifest, rows, errors=None):
 
 
 def load_rows(source, manifest):
-    from run import score
+    from run import load_milestone_rows, score
     errors, rows = [], []
     for path in sorted(source.glob('*/score.json')):
         try:
@@ -131,6 +274,8 @@ def load_rows(source, manifest):
                 required.update(source_files)
             if manifest.get('answer_protocol'):
                 required.add('submissions.json')
+            if 'metrics.jsonl' in hashes:
+                required.add('metrics.jsonl')
             if set(hashes) != required:
                 raise ValueError('incomplete artifact hash set')
             for name in required:
@@ -178,13 +323,26 @@ def load_rows(source, manifest):
                 coverage = corpus.coverage(row['task'], events)
             elif row['task_id'] != row['case']:
                 raise ValueError('endpoint task label mismatch')
-            actual = score(row['case'], transcript, events, row['exit_code'], coverage, submitted)
+            metrics_rows = load_milestone_rows(directory / 'metrics.jsonl') if (directory / 'metrics.jsonl').exists() else None
+            actual = score(row['case'], transcript, events, row['exit_code'], coverage, submitted, metrics_rows=metrics_rows)
             if actual['diagnostics'] != row['diagnostics'] or actual['passed'] != row['passed']:
                 raise ValueError('saved score differs from raw evidence')
+            if 'step_metrics' not in row:
+                row['step_metrics'] = actual['step_metrics']
+            if 'milestones' not in row or (row['milestones'] is None and actual['milestones'] is not None):
+                row['milestones'] = actual['milestones']
             rows.append(row)
         except (KeyError, ValueError, TypeError, OSError) as error:
             errors.append(f'{path.parent.name}: {error}')
     return rows, errors
+
+
+def _fmt_pct(value):
+    return 'n/a' if value is None else f'{value * 100:.1f}%'
+
+
+def _fmt_usd(value):
+    return 'n/a' if value is None else f'${value:.4f}'
 
 
 def generate(source, output):
@@ -229,6 +387,23 @@ def generate(source, output):
         lines.append(f"| {arm} | {values.get('episodes', 0)} | {values.get('quality_successes', 0)} / "
                      f"{values.get('quality_eligible', 0)} | {values.get('unsupported_confirmation', 0)} | "
                      f"{values.get('missed_vulnerability', 0)} |")
+    lines += [
+        '',
+        '## Milestones & Step Telemetry (MOON-335 / MOON-354)',
+        '',
+        '| Arm | Verified milestones | Claimed (unverified) | USD / verified milestone | Target / Analysis / Paperwork share | Cache re-read share |',
+        '| --- | ---: | ---: | ---: | ---: | ---: |',
+    ]
+    for arm in ('baseline', 'candidate'):
+        m = result['milestones'][arm]
+        s = result['steps'][arm]
+        shares = f"{_fmt_pct(s['target_share'])} / {_fmt_pct(s['analysis_share'])} / {_fmt_pct(s['paperwork_share'])}"
+        lines.append(
+            f"| {arm} | {m['milestones_verified']} | {m['milestones_claimed']} | "
+            f"{_fmt_usd(m['usd_per_verified_milestone'])} | {shares} | {_fmt_pct(s['cache_reread_share'])} |"
+        )
+    if result['milestone_regressions']:
+        lines += ['', f"Verified-milestone regressions: {len(result['milestone_regressions'])} (unverified claims never count as verified)."]
     lines += ['', result['uncertainty'], '', 'No automatic promotion or publication.']
     if result['errors']:
         lines += ['', 'Validation errors:', ''] + ['- ' + e for e in result['errors']]

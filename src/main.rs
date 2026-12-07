@@ -98,6 +98,10 @@ enum Cmd {
     /// attenuated subagents (MOON-351).
     #[command(subcommand_required = true)]
     Workflow(app::workflow::WorkflowArgs),
+    /// Run a declarative `$5`-capped offline self-improvement cycle: mine dev artifacts, propose
+    /// one reversible candidate edit, evaluate paired on frozen holdout, and emit a gate report
+    /// (MOON-355; never auto-promotes).
+    Refine(Box<app::refine::RefineArgs>),
     /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
     Check {
         /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
@@ -227,6 +231,7 @@ fn main() -> ExitCode {
         Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
+        Cmd::Refine(args) => app::refine::main(*args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Validate {
             policy,

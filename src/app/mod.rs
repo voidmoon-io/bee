@@ -25,6 +25,7 @@ pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod metrics;
+pub mod refine;
 pub mod repl;
 pub mod run;
 pub mod session;

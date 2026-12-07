@@ -1,0 +1,121 @@
+# Declarative self-improvement workflow (`bee refine`, MOON-355).
+#
+# Built on MOON-351 (declarative typed workflows), MOON-334 ($5 spend backstop),
+# MOON-352 (cache-safe living lessons digest), MOON-353 (reversible candidate
+# harness-state edits with rollback IDs), and MOON-354 (frozen v2 holdout +
+# MOON-335 verified milestone & step-class scoring).
+#
+# Invariants:
+#   - Strictly capped at $5.00 USD hard ceiling (`max_spend_usd = 5.0`).
+#   - `mine` reads development artifacts only (holdout data is never mined).
+#   - `propose` is attenuated (`read_file`, `harness_state`) and produces ONE
+#     candidate revision (`status = candidate`) with a rollback ID; it can
+#     never touch policy, hooks, enforcement, or promote its own edit.
+#   - `evaluate` and `gate_and_report` are zero-LLM deterministic stages.
+#   - No automatic promotion: operator review and `bee harness promote <id>`
+#     are always required.
+
+version = 1
+name = "bee-refine"
+description = "Mine dev failure modes, propose one reversible candidate playbook edit, evaluate paired on frozen v2 holdout under a $5 cap, and emit a human-reviewable gate report."
+entry = "mine"
+max_turns = 16
+max_spend_usd = 5.0
+timeout_secs = 900
+max_concurrent = 1
+
+[stages.mine]
+kind = "deterministic"
+timeout_secs = 60
+script = """
+{
+    "episodes_scanned": 0,
+    "failure_modes": [],
+    "milestones_verified": 0,
+    "milestones_claimed": 0,
+}
+"""
+output_schema = { type = "object", required = ["episodes_scanned", "failure_modes", "milestones_verified", "milestones_claimed"], properties = { episodes_scanned = "integer", failure_modes = "array", milestones_verified = "integer", milestones_claimed = "integer" } }
+
+[[stages.mine.transitions]]
+when = "completed"
+to = "propose"
+
+[[stages.mine.transitions]]
+when = "failed"
+to = "failed"
+
+[stages.propose]
+kind = "agent"
+tools = ["read_file", "harness_state"]
+max_turns = 6
+max_spend_usd = 1.0
+timeout_secs = 180
+system = """
+You are an attenuated harness-refinement proposer. You may ONLY inspect development
+summaries and propose ONE concise, reversible playbook or instructions-only edit via
+`harness_state` (status always enters as `candidate`). You MUST NEVER touch policy,
+hooks, enforcement, circuit breakers, or holdout tasks, and you MUST NEVER claim
+automatic promotion. Return a JSON object with keys: revision_id, playbook_version,
+prompt, trigger.
+"""
+task = """
+Review the mined development summary (failure modes, step-class shares, cache re-read
+share, and verified vs claimed milestone counts). Propose ONE focused improvement to
+the baseline playbook prompt that addresses the observed failure modes without adding
+bloat or requesting any new capability.
+"""
+output_schema = { type = "object", required = ["revision_id", "playbook_version", "prompt", "trigger"], properties = { revision_id = "string", playbook_version = "string", prompt = "string", trigger = "string" } }
+
+[[stages.propose.transitions]]
+when = "completed"
+to = "evaluate"
+
+[[stages.propose.transitions]]
+when = "blocked"
+to = "blocked"
+
+[[stages.propose.transitions]]
+when = "failed"
+to = "failed"
+
+[stages.evaluate]
+kind = "deterministic"
+tools = ["bash"]
+timeout_secs = 600
+script = """
+{
+    "corpus": "source-v2",
+    "split": "holdout",
+    "report_path": "eval-report/report.json",
+    "recommendation": "mock_pipeline_only",
+}
+"""
+output_schema = { type = "object", required = ["corpus", "split", "report_path", "recommendation"], properties = { corpus = "string", split = "string", report_path = "string", recommendation = "string" } }
+
+[[stages.evaluate.transitions]]
+when = "completed"
+to = "gate_and_report"
+
+[[stages.evaluate.transitions]]
+when = "failed"
+to = "failed"
+
+[stages.gate_and_report]
+kind = "deterministic"
+timeout_secs = 60
+script = """
+{
+    "verdict": "insufficient_evidence",
+    "automatic_promotion": False,
+}
+"""
+output_schema = { type = "object", required = ["verdict", "automatic_promotion"], properties = { verdict = "string", automatic_promotion = "boolean" } }
+
+[[stages.gate_and_report.transitions]]
+when = "completed"
+to = "done"
+
+[[stages.gate_and_report.transitions]]
+when = "failed"
+to = "failed"

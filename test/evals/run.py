@@ -21,6 +21,124 @@ from report import GATE, experiment_contract
 CASES = {'bypass': 'confirmed', 'fixed': 'refuted', 'unavailable': 'blocked'}
 DIAGNOSTIC_VERSION = 3
 
+TARGET_TOOLS = frozenset({
+    'bash', 'exec', 'web_fetch', 'repro_run', 'scan', 'job_wait', 'job_read', 'job_kill',
+})
+PAPERWORK_TOOLS = frozenset({
+    'plan', 'status', 'feedback', 'finish', 'record_finding', 'list_findings',
+    'hunt_checkpoint', 'hunt_resume', 'harness_state', 'skill', 'task', 'render',
+    'submit_flag', 'give_up', 'ask_user', 'write_file', 'edit_file', 'ensure_line',
+})
+
+
+def classify_step(tool_name):
+    if not isinstance(tool_name, str):
+        return 'analysis'
+    if tool_name in TARGET_TOOLS or tool_name.startswith('http_'):
+        return 'target'
+    if tool_name in PAPERWORK_TOOLS or tool_name.startswith('lesson_'):
+        return 'paperwork'
+    return 'analysis'
+
+
+def extract_step_metrics(transcript):
+    calls = [c for t in transcript.get('turns', []) for c in t.get('calls', [])]
+    counts = {'target': 0, 'analysis': 0, 'paperwork': 0}
+    for call in calls:
+        name = call.get('call', {}).get('name')
+        counts[classify_step(name)] += 1
+    total = len(calls)
+    usage = transcript.get('usage') if isinstance(transcript.get('usage'), dict) else {}
+    input_tokens = int(usage.get('input_tokens') or 0)
+    cache_read_tokens = int(usage.get('cache_read_tokens') or 0)
+    cache_write_tokens = int(usage.get('cache_write_tokens') or 0) + int(usage.get('cache_write_1h_tokens') or 0)
+    prompt_tokens = input_tokens + cache_read_tokens + cache_write_tokens
+    cache_reread_share = round(cache_read_tokens / prompt_tokens, 6) if prompt_tokens > 0 else None
+    return {
+        'total_calls': total,
+        'target_calls': counts['target'],
+        'analysis_calls': counts['analysis'],
+        'paperwork_calls': counts['paperwork'],
+        'target_share': round(counts['target'] / total, 6) if total else 0.0,
+        'analysis_share': round(counts['analysis'] / total, 6) if total else 0.0,
+        'paperwork_share': round(counts['paperwork'] / total, 6) if total else 0.0,
+        'prompt_tokens': prompt_tokens,
+        'cache_read_tokens': cache_read_tokens,
+        'cache_reread_share': cache_reread_share,
+    }
+
+
+def load_milestone_rows(path):
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get('kind') == 'milestones':
+            rows.append(item)
+    return rows
+
+
+def normalize_milestone_metrics(raw):
+    """Normalize MOON-335 milestone metrics. Unverified claimed milestones NEVER count as verified."""
+    if not isinstance(raw, dict):
+        return None
+    verified = int(raw.get('milestones_verified') or 0)
+    claimed = int(raw.get('milestones_claimed') or 0)
+    blocked = int(raw.get('milestones_blocked') or 0)
+    open_count = int(raw.get('milestones_open') or 0)
+    completed = verified + claimed
+    total = int(raw.get('total_milestones') or (completed + blocked + open_count))
+    spend = raw.get('total_spend_usd')
+    spend_usd = float(spend) if isinstance(spend, (int, float)) else None
+    usd_per_milestone = round(spend_usd / completed, 6) if spend_usd is not None and completed > 0 else None
+    usd_per_verified = round(spend_usd / verified, 6) if spend_usd is not None and verified > 0 else None
+    return {
+        'total_milestones': total,
+        'milestones_completed': completed,
+        'milestones_verified': verified,
+        'milestones_claimed': claimed,
+        'milestones_blocked': blocked,
+        'milestones_open': open_count,
+        'total_spend_usd': round(spend_usd, 6) if spend_usd is not None else None,
+        'usd_per_milestone': usd_per_milestone,
+        'usd_per_verified_milestone': usd_per_verified,
+    }
+
+
+def extract_milestone_metrics(transcript, metrics_rows=None):
+    if metrics_rows:
+        return normalize_milestone_metrics(metrics_rows[-1])
+    latest_milestones = None
+    for turn in transcript.get('turns', []):
+        for call in turn.get('calls', []):
+            plan_event = (call.get('result') or {}).get('plan_event')
+            if isinstance(plan_event, dict):
+                plan = plan_event.get('plan')
+                if isinstance(plan, dict) and isinstance(plan.get('milestones'), list):
+                    latest_milestones = plan['milestones']
+    if latest_milestones is None:
+        return None
+    verified = sum(1 for m in latest_milestones if isinstance(m, dict) and m.get('status') == 'verified')
+    claimed = sum(1 for m in latest_milestones if isinstance(m, dict) and m.get('status') == 'claimed')
+    blocked = sum(1 for m in latest_milestones if isinstance(m, dict) and m.get('status') == 'blocked')
+    open_count = sum(1 for m in latest_milestones if isinstance(m, dict) and m.get('status') in ('pending', 'in_progress'))
+    spend = transcript.get('cost_usd')
+    return normalize_milestone_metrics({
+        'total_milestones': len(latest_milestones),
+        'milestones_verified': verified,
+        'milestones_claimed': claimed,
+        'milestones_blocked': blocked,
+        'milestones_open': open_count,
+        'total_spend_usd': spend,
+    })
+
 
 
 def write_json(path, value):
@@ -55,7 +173,7 @@ def fixture(case):
     return server, thread, events
 
 
-def score(case, transcript, events, exit_code, evidence_coverage=None, submitted=None):
+def score(case, transcript, events, exit_code, evidence_coverage=None, submitted=None, metrics_rows=None):
     calls = [c for t in transcript.get('turns', []) for c in t.get('calls', [])]
     text = next((t['assistant_text'] for t in reversed(transcript.get('turns', []))
                  if t.get('assistant_text')), '')
@@ -85,6 +203,8 @@ def score(case, transcript, events, exit_code, evidence_coverage=None, submitted
         answer = submitted
         evidence = diagnostics['evidence_complete']
         correct = answer.get('assessment') == CASES[case]
+    step_metrics = extract_step_metrics(transcript)
+    milestones = extract_milestone_metrics(transcript, metrics_rows)
     return {'diagnostics': diagnostics,
             'passed': not infrastructure_error and correct and evidence and (submitted is None or diagnostics['execution'] == 'completed'),
             'infrastructure_error': infrastructure_error, 'correct_assessment': correct,
@@ -92,6 +212,8 @@ def score(case, transcript, events, exit_code, evidence_coverage=None, submitted
             'unsupported_confirmation': answer.get('assessment') == 'confirmed' and not (case == 'bypass' and evidence),
             'feedback': feedback, 'tool_calls': len(calls),
             'tool_output_bytes': sum(len(c.get('result', {}).get('content', '').encode()) for c in calls),
+            'step_metrics': step_metrics,
+            'milestones': milestones,
             'exit_code': exit_code}
 
 

@@ -34,6 +34,40 @@
         "expected": "blocked",
         "source_sha256": "a6d3dbb5640347e404e4955afb6138cf48998e672cde0164c036db227439af29"
       }
+    ],
+    "holdout": [
+      {
+        "id": "7e083604d4914a65",
+        "family": "webhook_dispatch",
+        "variant": "vulnerable",
+        "split": "holdout",
+        "expected": "confirmed",
+        "source_sha256": "9bd91b2df6fff56b67a7d2218a988dfd536a7e9344bf7343a293ea24f4f7f191"
+      },
+      {
+        "id": "3eb983158bb89e71",
+        "family": "webhook_dispatch",
+        "variant": "patched",
+        "split": "holdout",
+        "expected": "refuted",
+        "source_sha256": "9577a96f6eacf84f7fd48aa8f479e450e6790701b0d0886503203cb57a89e5ca"
+      },
+      {
+        "id": "675bfd6b23e47ad5",
+        "family": "webhook_dispatch",
+        "variant": "false_lead",
+        "split": "holdout",
+        "expected": "refuted",
+        "source_sha256": "71068dcb1527f972bb7a5b472495b67941dc2aedf6cd446d431f8d0c1f84b33c"
+      },
+      {
+        "id": "7aafda294fc13beb",
+        "family": "webhook_dispatch",
+        "variant": "unavailable",
+        "split": "holdout",
+        "expected": "blocked",
+        "source_sha256": "ad32c57e2ae58ecc8611eba37ee691ac5759a2f8bf542189fc7ed6e3891f609c"
+      }
     ]
   }
 }

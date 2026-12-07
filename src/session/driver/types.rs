@@ -127,6 +127,9 @@ pub(super) struct Active {
     /// Number of milestone budget refills earned so far (MOON-335).
     #[serde(default)]
     pub milestone_refills: u32,
+    /// Framed living lessons `[harness-digest]` persisted across durable `--resume` (MOON-352).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lessons_digest: Option<String>,
 }
 
 impl Active {

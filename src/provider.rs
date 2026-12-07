@@ -68,6 +68,27 @@ impl Conversation {
     pub fn push(&mut self, m: Message) {
         self.messages.push(m);
     }
+
+    /// Inject a framed lessons `[harness-digest]` as a user message if it is not already present
+    /// in `self.messages`. Never touches `self.system`, keeping the static system prompt
+    /// byte-identical for prompt-cache prefix reuse (MOON-352). Returns `true` if pushed.
+    pub fn ensure_lessons_digest(&mut self, digest: &str) -> bool {
+        if digest.trim().is_empty() {
+            return false;
+        }
+        let present = self
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::User { text, .. } if text == digest));
+        if present {
+            return false;
+        }
+        self.messages.push(Message::User {
+            text: digest.to_string(),
+            attachments: Vec::new(),
+        });
+        true
+    }
 }
 
 /// One reasoning / extended-thinking block returned by a model.

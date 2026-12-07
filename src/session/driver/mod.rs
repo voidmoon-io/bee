@@ -240,6 +240,7 @@ impl Session {
             retention: Retention::default(),
             quota_park: crate::config::QuotaParkConfig::default(),
             wait_on_park: false,
+            lessons_digest: None,
         };
         driver.apply(Event::Activate { now_ms: now_ms() }).await?;
         Ok(Arc::new(Self {
@@ -267,6 +268,11 @@ impl Session {
         let mut driver = self.driver.lock().await;
         driver.quota_park = config;
         driver.wait_on_park = wait_on_park;
+    }
+    /// Set the framed `[harness-digest]` lessons user message for this durable session (MOON-352).
+    /// Injected as a user message at cold start / `--resume` so `system` stays byte-identical.
+    pub async fn set_lessons_digest(&self, digest: Option<String>) {
+        self.driver.lock().await.lessons_digest = digest;
     }
     /// Read the active submission's persisted quota-park state, if any.
     pub async fn parked_state(&self) -> Result<Option<ParkedState>, DriverError> {
@@ -507,6 +513,7 @@ struct Driver {
     retention: Retention,
     quota_park: crate::config::QuotaParkConfig,
     wait_on_park: bool,
+    lessons_digest: Option<String>,
 }
 impl Driver {
     fn journal(&self) -> &Journal {
@@ -717,6 +724,15 @@ impl Driver {
                 text,
                 attachments: Vec::new(),
             });
+            let lessons_digest = self.lessons_digest.clone();
+            if let Some(ref digest) = lessons_digest {
+                if !digest.trim().is_empty() {
+                    self.journal_mut().conversation.push(Message::User {
+                        text: digest.clone(),
+                        attachments: Vec::new(),
+                    });
+                }
+            }
             self.journal_mut().active = Some(Active {
                 request_id: request.into(),
                 limits,
@@ -739,6 +755,7 @@ impl Driver {
                 parked: None,
                 plan: None,
                 milestone_refills: 0,
+                lessons_digest,
             });
             self.save().await?;
         }

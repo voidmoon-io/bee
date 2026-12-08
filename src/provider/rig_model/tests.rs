@@ -292,6 +292,24 @@ fn maps_system_tools_and_limits() {
 }
 
 #[test]
+fn reasoning_model_without_explicit_max_tokens_gets_higher_default() {
+    let http = Scripted::json(ok_reply(ProviderType::Anthropic));
+    let mut c = provider_cfg(
+        ProviderType::Anthropic,
+        Some(ThinkingMode::Adaptive),
+        Some(Effort::High),
+        None,
+        "claude-opus-4-8",
+    );
+    c.max_tokens = None;
+    let model = connect(&c, &http);
+    let req = model
+        .build_request(&sample_convo(), &sample_tools())
+        .expect("build request");
+    assert_eq!(req.max_tokens, Some(DEFAULT_REASONING_MAX_TOKENS));
+}
+
+#[test]
 fn empty_conversation_is_rejected() {
     let convo = Conversation {
         system: "s".into(),

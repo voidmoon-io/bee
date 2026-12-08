@@ -11,7 +11,6 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Wrap,
 };
 use ratatui::Frame;
 
@@ -38,11 +37,11 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
-    // header (1) · chat (fill) · input (3, bordered) · footer (1)
+    // header (1) · chat (fill) · input (grows with its text, bordered) · footer (1)
     let [header, chat, input, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(3),
+        Constraint::Length(input_height(app, area.width, area.height)),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -392,23 +391,50 @@ fn render_input(app: &App, frame: &mut Frame<'_>, area: Rect) {
     } else {
         dim_style()
     };
-    frame.render_widget(Paragraph::new(Line::styled("❯", prompt)), prompt_col);
+    // The box is as tall as the text up to `input_height`'s limit; past it, the rows scroll so the
+    // cursor's row is always on screen, and ↑/↓ in the prompt column say there is more. Wrapping is
+    // done here, by `InputState::layout`, rather than by `Paragraph`, so the cursor is placed by the
+    // same arithmetic that broke the rows — it can never point somewhere the text is not.
+    let layout = app.input.layout(usize::from(text_area.width));
+    let visible = usize::from(text_area.height.max(1));
+    let (cursor_row, cursor_col) = layout.cursor;
+    let first = cursor_row
+        .saturating_sub(visible - 1)
+        .min(layout.rows.len().saturating_sub(visible));
+    let text_style = role_style(ThemeRole::Text);
+    let shown: Vec<Line<'_>> = layout.rows[first..]
+        .iter()
+        .take(visible)
+        .map(|row| Line::styled(row.as_str(), text_style))
+        .collect();
+    frame.render_widget(Paragraph::new(shown), text_area);
 
-    let text = app.input.text();
-    frame.render_widget(
-        Paragraph::new(text.as_str()).wrap(Wrap { trim: false }),
-        text_area,
-    );
+    let mut marks = vec![Line::styled(if first > 0 { "↑" } else { "❯" }, prompt)];
+    if visible > 1 && first + visible < layout.rows.len() {
+        marks.resize(visible - 1, Line::raw(""));
+        marks.push(Line::styled("↓", dim_style()));
+    }
+    frame.render_widget(Paragraph::new(marks), prompt_col);
 
-    // The cursor follows its real position in the buffer (010) — ↑/↓ can now move between the soft
-    // newlines Shift-Enter makes, so drawing it always at the end would misreport where typing lands.
-    // Soft *wrapping* of one long line is still not tracked; only hard newlines are.
     if focused {
-        let (row, col) = app.input.line_col();
-        let x = text_area.x + (col as u16).min(text_area.width.saturating_sub(1));
-        let y = text_area.y + (row as u16).min(text_area.height.saturating_sub(1));
+        let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));
+        let y = text_area.y + ((cursor_row - first) as u16).min(text_area.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(x, y));
     }
+}
+
+/// The most rows of text the input box shows before it scrolls.
+const INPUT_MAX_ROWS: u16 = 8;
+
+/// The input block's height for a `cols`×`rows` screen: the wrapped text's row count plus the
+/// border, between one text row and the smaller of [`INPUT_MAX_ROWS`] and a third of the screen, so
+/// a long draft never pushes the conversation off screen.
+fn input_height(app: &App, cols: u16, rows: u16) -> u16 {
+    // Border (2) and the prompt column (2) — the same split `render_input` makes.
+    let text_cols = cols.saturating_sub(4).max(1);
+    let wanted = app.input.layout(usize::from(text_cols)).rows.len();
+    let cap = INPUT_MAX_ROWS.min(rows / 3).max(1);
+    u16::try_from(wanted).unwrap_or(u16::MAX).clamp(1, cap) + 2
 }
 
 /// The tallest an inline widget may grow in the chat flow, so one big chart can't swallow the pane.
@@ -684,6 +710,14 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         .map(Item::Line),
                 );
             }
+            Body::Text(_) if !msg.card_lines.is_empty() => {
+                for card_line in &msg.card_lines {
+                    let style = card_line_style(card_line.kind);
+                    for wl in textwrap::wrap(&card_line.text, wrap_w.max(4)) {
+                        out.push(Item::Line(Line::styled(wl.into_owned(), style)));
+                    }
+                }
+            }
             Body::Text(t) => {
                 let style = line_style(msg.role);
                 // The operator's own words get a gutter marker instead of a text prefix: `❯` in the
@@ -749,8 +783,8 @@ pub(crate) fn panel_column_width(cols: u16, level: crate::config::VisualLevel) -
 /// accept a widget this renderer would then have to mangle.
 pub fn viewport_for(app: &App) -> crate::viz::viewport::Viewport {
     let (cols, rows) = app.size;
-    // Mirror `view`: header(1) + input(3) + footer(1) are chrome; the rest is the body.
-    let body_rows = rows.saturating_sub(5);
+    // Mirror `view`: header(1) + input (`input_height`) + footer(1) are chrome; the rest is the body.
+    let body_rows = rows.saturating_sub(2 + input_height(app, cols, rows));
     let two_pane = app.layout_mode == LayoutMode::TwoPane && !app.panels.is_empty();
 
     let (inline_cols, panel_w) = if two_pane {
@@ -899,6 +933,17 @@ fn render_panels(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             )),
             Rect::new(area.x, note_y, area.width, 1),
         );
+    }
+}
+
+fn card_line_style(kind: crate::repl::presentation::CardLineKind) -> Style {
+    use crate::repl::presentation::CardLineKind;
+    match kind {
+        CardLineKind::Success => role_style(ThemeRole::Success),
+        CardLineKind::Error => role_style(ThemeRole::Error),
+        CardLineKind::Denial => role_style_bold(ThemeRole::Error),
+        CardLineKind::Running => role_style(ThemeRole::Info),
+        CardLineKind::Preview | CardLineKind::Detail | CardLineKind::Audit => dim_style(),
     }
 }
 
@@ -1201,6 +1246,90 @@ mod tests {
         assert!(out.contains("hi there"), "assistant line missing:\n{out}");
         assert!(out.contains("╭"), "input border missing:\n{out}");
         assert!(out.contains("q quit"), "footer hint missing:\n{out}");
+    }
+
+    #[test]
+    fn a_draft_longer_than_the_box_grows_it_and_keeps_the_end_in_view() {
+        // The bug: a 3-row box with one text row and no scroll, so everything past the first row's
+        // width disappeared while the cursor sat pinned to the right edge.
+        let mut app = App::new(40, 24);
+        let draft: String = (0..30).map(|i| format!("w{i:02} ")).collect(); // 120 columns
+        app.input.insert_str(&draft);
+        let out = render(&mut app, 40, 24);
+        assert!(out.contains("w00"), "the start shows:\n{out}");
+        assert!(out.contains("w29"), "the end shows:\n{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let top = lines.iter().position(|l| l.starts_with("╭")).unwrap();
+        let bottom = lines.iter().position(|l| l.starts_with("╰")).unwrap();
+        assert_eq!(
+            bottom - top - 1,
+            4,
+            "36 text columns × 4 rows hold 120:\n{out}"
+        );
+        assert_eq!(bottom, 22, "the box sits directly above the footer:\n{out}");
+
+        // Past the limit (a third of the screen, at most 8 rows) it scrolls, following the cursor.
+        let mut app = App::new(40, 24);
+        let long: String = (0..100).map(|i| format!("w{i:02} ")).collect();
+        app.input.insert_str(&long);
+        let out = render(&mut app, 40, 24);
+        assert!(
+            out.contains("w99"),
+            "the cursor's end stays in view:\n{out}"
+        );
+        assert!(!out.contains("w00"), "the start has scrolled off:\n{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let top = lines.iter().position(|l| l.starts_with("╭")).unwrap();
+        let bottom = lines.iter().position(|l| l.starts_with("╰")).unwrap();
+        assert_eq!(
+            bottom - top - 1,
+            8,
+            "capped at a third of the screen:\n{out}"
+        );
+        assert!(
+            lines[top + 1].starts_with("│↑"),
+            "the box says there is more above:\n{out}"
+        );
+    }
+
+    #[test]
+    fn call_cards_carry_semantic_role_colors_and_respect_no_color() {
+        use crate::repl::presentation::{CardLine, CardLineKind};
+        let _no_color = crate::viz::palette::lock_no_color();
+        std::env::remove_var("NO_COLOR");
+        assert_eq!(
+            card_line_style(CardLineKind::Success),
+            role_style(ThemeRole::Success)
+        );
+        assert_eq!(
+            card_line_style(CardLineKind::Error),
+            role_style(ThemeRole::Error)
+        );
+        assert_eq!(
+            card_line_style(CardLineKind::Running),
+            role_style(ThemeRole::Info)
+        );
+        assert_eq!(card_line_style(CardLineKind::Preview), dim_style());
+
+        let mut app = App::new(60, 20);
+        app.chat.push(ChatMessage::call_card(vec![
+            CardLine {
+                kind: CardLineKind::Success,
+                text: "✓ read_file foo.rs".into(),
+            },
+            CardLine {
+                kind: CardLineKind::Error,
+                text: "✗ bash exit 1".into(),
+            },
+        ]));
+        let out = render(&mut app, 60, 20);
+        assert!(out.contains("✓ read_file foo.rs"), "{out}");
+        assert!(out.contains("✗ bash exit 1"), "{out}");
+
+        std::env::set_var("NO_COLOR", "1");
+        assert_eq!(card_line_style(CardLineKind::Success), Style::default());
+        assert_eq!(card_line_style(CardLineKind::Error), Style::default());
+        std::env::remove_var("NO_COLOR");
     }
 
     #[test]

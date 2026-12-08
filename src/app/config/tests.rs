@@ -179,9 +179,34 @@ fn defaults_apply_when_nothing_configures_a_field() {
     assert_eq!(cfg.budget, DEFAULT_BUDGET);
     assert_eq!(cfg.turn_limit, DEFAULT_TURN_LIMIT);
     assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    assert_eq!(cfg.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
     assert_eq!(cfg.tools, DEFAULT_TOOLS);
     assert!(cfg.policy.is_none());
     assert!(cfg.system.is_none());
+}
+
+#[test]
+fn the_session_tool_timeout_is_configurable_and_never_zero() {
+    let f = Fixture::new();
+    let layer = f.layer(
+        "config.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[session]\ntool_timeout_secs = 300\n",
+    );
+    f.provider("p.toml");
+    let cfg = resolve_from_layers(&[layer], &Flags::default()).unwrap();
+    assert_eq!(cfg.tool_timeout_secs, 300);
+
+    let zero = f.layer(
+        "zero.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[session]\ntool_timeout_secs = 0\n",
+    );
+    let cfg = resolve_from_layers(&[zero], &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.tool_timeout_secs, 1,
+        "0 would time out every call before it starts"
+    );
 }
 
 #[test]

@@ -47,6 +47,10 @@ use crate::provider::{
 
 /// Default output token cap for providers (Anthropic *requires* `max_tokens`).
 const DEFAULT_MAX_TOKENS: u64 = 4096;
+/// Higher default output token cap when thinking/reasoning is enabled and `max_tokens` is omitted,
+/// because thinking tokens count against `max_tokens` and 4096 frequently truncates mid-thought or
+/// mid-tool-call.
+const DEFAULT_REASONING_MAX_TOKENS: u64 = 16_384;
 
 /// Thinking-token budgets for a model that takes a budget rather than an effort level (Gemini 2.5),
 /// by bee's effort setting. Rig maps effort levels itself but has no effort-to-budget table.
@@ -297,8 +301,29 @@ impl RigModel {
             }
         };
 
-        let max_tokens = Some(cfg.max_tokens.map(u64::from).unwrap_or(DEFAULT_MAX_TOKENS));
         let reasoning = reasoning_level(cfg, model.spec());
+        let reasons = reasoning
+            .as_ref()
+            .is_some_and(|r| *r != ReasoningLevel::Off)
+            || cfg.thinking == Some(ThinkingMode::Adaptive);
+        let default_max_tokens = if reasons {
+            DEFAULT_REASONING_MAX_TOKENS
+        } else {
+            DEFAULT_MAX_TOKENS
+        };
+        let max_tokens = Some(cfg.max_tokens.map(u64::from).unwrap_or(default_max_tokens));
+        if reasons
+            && cfg
+                .max_tokens
+                .is_some_and(|n| n <= DEFAULT_MAX_TOKENS as u32)
+        {
+            eprintln!(
+                "[bee] warning: model {id:?}: max_tokens={} with thinking enabled is likely too \
+                 small (thinking tokens count toward max_tokens); raise `max_tokens` (e.g. 16384) \
+                 under [provider]",
+                cfg.max_tokens.unwrap_or_default()
+            );
+        }
         let additional_params = provider_additional_params(cfg, reasoning.as_ref());
         let mut temperature = cfg.temperature.map(f64::from);
         // Anthropic rejects sampling parameters while it thinks. Adaptive thinking asked for without
@@ -1000,8 +1025,8 @@ fn to_model_error(e: ProviderError) -> ModelError {
 }
 
 /// The harness event for one streamed Rig item: text and reasoning fragments go to the UI as they
-/// arrive. Everything else (part starts and ends, argument fragments, unmodeled provider payloads)
-/// reaches the turn through the reply Rig folds.
+/// arrive; other provider events (tool-call argument deltas, block boundaries) emit
+/// [`StreamEvent::Activity`] so the idle clock stays reset during long tool-call generation.
 fn delta(item: Item<RigEvent>) -> Option<StreamEvent> {
     match item {
         Item::Event(RigEvent::Text { text, .. }) if !text.is_empty() => {
@@ -1010,6 +1035,7 @@ fn delta(item: Item<RigEvent>) -> Option<StreamEvent> {
         Item::Event(RigEvent::Reasoning { text, .. }) if !text.is_empty() => {
             Some(StreamEvent::Reasoning(text))
         }
+        Item::Event(_) => Some(StreamEvent::Activity),
         _ => None,
     }
 }

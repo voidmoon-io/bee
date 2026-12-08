@@ -46,6 +46,10 @@ pub struct ChatMessage {
     pub parent: Option<crate::repl::presentation::InvocationId>,
     /// Session-scoped 1-based call number for compact call cards (`/show <n>`).
     pub call_number: Option<usize>,
+    /// Semantic per-line kinds for compact tool call cards, when this message is a card. Kept
+    /// alongside `Body::Text` so plain-text consumers still see the full card text while the view
+    /// colors `Success` / `Error` / `Running` / `Denial` lines through the active theme.
+    pub card_lines: Vec<crate::repl::presentation::CardLine>,
     pub body: Body,
     /// Whether the message is finished. Assistant prose starts open and closes on `AssistantEnd`;
     /// everything else arrives complete. While open, completed top-level markdown blocks render
@@ -69,6 +73,7 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
         }
@@ -96,9 +101,22 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            card_lines: Vec::new(),
             stream_md,
             completed_blocks,
         }
+    }
+
+    /// A compact tool call card whose lines carry semantic [`CardLineKind`] styles.
+    pub fn call_card(lines: Vec<crate::repl::presentation::CardLine>) -> Self {
+        let text = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut msg = Self::text(Role::Tool, text);
+        msg.card_lines = lines;
+        msg
     }
 
     /// A message whose sender declared it markdown (010). Complete on arrival — it never streams.
@@ -111,6 +129,7 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
         }
@@ -126,6 +145,7 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
         }
@@ -141,6 +161,7 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
         }

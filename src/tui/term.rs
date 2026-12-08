@@ -9,7 +9,8 @@ use std::io::{self, Stdout};
 use std::sync::Once;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as CtEvent, KeyEventKind, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as CtEvent, KeyEventKind, MouseEventKind,
 };
 use crossterm::execute;
 use ratatui::backend::CrosstermBackend;
@@ -35,14 +36,15 @@ static MOUSE_PANIC_HOOK: Once = Once::new();
 /// still give it back under `Shift`, and `y` yanks the newest message via OSC 52 regardless.
 pub fn init() -> Tui {
     let terminal = ratatui::init();
-    let _ = execute!(io::stdout(), EnableMouseCapture);
-    // ratatui's own hook restores the screen but knows nothing about mouse mode, so a panic would
-    // leave the terminal reporting clicks as escape garbage. Chain ours in front of it — once, since
-    // `init` runs again on every Ctrl-Z resume and stacked hooks would each re-run the whole chain.
+    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    // ratatui's own hook restores the screen but knows nothing about mouse mode or bracketed paste,
+    // so a panic would leave the terminal reporting clicks or paste markers as escape garbage.
+    // Chain ours in front of it — once, since `init` runs again on every Ctrl-Z resume and stacked
+    // hooks would each re-run the whole chain.
     MOUSE_PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = execute!(io::stdout(), DisableMouseCapture);
+            let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
             prev(info);
         }));
     });
@@ -51,9 +53,9 @@ pub fn init() -> Tui {
 
 /// Leave the alternate screen, disable raw mode, show the cursor. Safe to call more than once.
 pub fn restore() {
-    // Before the screen goes back: leaving mouse mode on would make the shell the user lands in
-    // print escape sequences on every click.
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    // Before the screen goes back: leaving mouse mode or bracketed paste on would make the shell
+    // the user lands in print escape sequences on every click or paste.
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
 }
 

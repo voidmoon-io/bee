@@ -278,6 +278,10 @@ pub struct SessionSection {
     pub turn_limit: Option<u32>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The ordinary per-call limit for a tool in an interactive session. `bash` also has its own
+    /// per-call `timeout_secs` (see `tools::bash`), which this never shortens.
+    #[serde(default)]
+    pub tool_timeout_secs: Option<u64>,
 }
 
 /// How much screen the agent may claim, and whether anything moves.

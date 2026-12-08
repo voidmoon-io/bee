@@ -775,29 +775,35 @@ fn handle_panels_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_input_key(app: &mut App, key: KeyEvent) {
-    let soft_newline =
-        key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let soft_newline = key.modifiers.contains(KeyModifiers::SHIFT) || alt;
     match key.code {
         KeyCode::Enter if soft_newline => app.input.newline(),
         KeyCode::Enter => app.submit(),
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.input.insert_char(c)
-        }
+        KeyCode::Char('j') if ctrl => app.input.newline(),
+        KeyCode::Char('a') if ctrl => app.input.line_home(),
+        KeyCode::Char('e') if ctrl => app.input.line_end(),
+        KeyCode::Char('u') if ctrl => app.input.kill_to_line_start(),
+        KeyCode::Char('k') if ctrl => app.input.kill_to_line_end(),
+        KeyCode::Char('w') if ctrl => app.input.delete_word_back(),
+        KeyCode::Char('b') if alt && !ctrl => app.input.word_left(),
+        KeyCode::Char('f') if alt && !ctrl => app.input.word_right(),
+        // Input history moved off the arrows (010). ↑/↓ now move within a soft-wrapped buffer when
+        // there is a line to move to — which was previously impossible — and scroll the conversation
+        // otherwise, so a single-line input always scrolls. Recall lives on the readline binding.
+        KeyCode::Char('p') if ctrl => app.input.history_prev(),
+        KeyCode::Char('n') if ctrl => app.input.history_next(),
+        KeyCode::Char(c) if !ctrl && !alt => app.input.insert_char(c),
+        KeyCode::Backspace if alt => app.input.delete_word_back(),
         KeyCode::Backspace => app.input.backspace(),
         KeyCode::Delete => app.input.delete(),
+        KeyCode::Left if ctrl || alt => app.input.word_left(),
+        KeyCode::Right if ctrl || alt => app.input.word_right(),
         KeyCode::Left => app.input.left(),
         KeyCode::Right => app.input.right(),
         KeyCode::Home => app.input.home(),
         KeyCode::End => app.input.end(),
-        // Input history moved off the arrows (010). ↑/↓ now move within a soft-wrapped buffer when
-        // there is a line to move to — which was previously impossible — and scroll the conversation
-        // otherwise, so a single-line input always scrolls. Recall lives on the readline binding.
-        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.input.history_prev()
-        }
-        KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.input.history_next()
-        }
         KeyCode::Up => {
             if !app.input.cursor_up() {
                 app.scroll_up(1);
@@ -837,8 +843,9 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         }
         // Yank the newest prose message to the system clipboard via OSC 52 (FR-016, US3 T035).
         KeyCode::Char('y') => app.yank = app.newest_text(),
-        // Esc closes the overlay first, before falling through to anything else.
+        // Esc closes the overlay first, then cancels an in-flight turn if one is running.
         KeyCode::Esc if app.panels_visible => app.panels_visible = false,
+        KeyCode::Esc if app.exchange_running => app.cancel_requested = true,
         KeyCode::Char('i') | KeyCode::Enter => app.focus = Focus::Input,
         KeyCode::Char('g') => {
             if was_g_pending {
@@ -937,13 +944,13 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 .expect("call ledger")
                 .record_event(event.clone(), None);
             let card_lines = render_call_card(number, &event, None, app.verbosity());
-            let mut body_parts = Vec::new();
+            let mut body_cards = Vec::new();
             let mut denial_parts = Vec::new();
             for line in card_lines {
                 if line.kind == CardLineKind::Denial {
                     denial_parts.push(line.text);
                 } else {
-                    body_parts.push(line.text);
+                    body_cards.push(line);
                 }
             }
             let id = &event.context.invocation;
@@ -953,20 +960,21 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                     .iter()
                     .any(|row| row.invocation.as_ref() == Some(parent))
                 {
-                    let mut row = ChatMessage::text(
-                        Role::Tool,
-                        format!(
-                            "{} codemode {} [running]",
-                            crate::viz::glyph::ARROW,
-                            safe_line(&parent.call)
-                        ),
-                    );
+                    let mut row =
+                        ChatMessage::call_card(vec![crate::repl::presentation::CardLine {
+                            kind: CardLineKind::Running,
+                            text: format!(
+                                "{} codemode {} [running]",
+                                crate::viz::glyph::ARROW,
+                                safe_line(&parent.call)
+                            ),
+                        }]);
                     row.invocation = Some(parent.clone());
                     app.chat.push(row);
                 }
             }
-            if !body_parts.is_empty() {
-                let mut row = ChatMessage::text(Role::Tool, body_parts.join("\n"));
+            if !body_cards.is_empty() {
+                let mut row = ChatMessage::call_card(body_cards);
                 row.invocation = Some(id.clone());
                 row.parent = event.context.parent.clone();
                 row.call_number = Some(number);
@@ -1036,12 +1044,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             };
             let card_lines = render_call_card(number, &event, None, app.verbosity());
             if !card_lines.is_empty() {
-                let text = card_lines
-                    .into_iter()
-                    .map(|l| l.text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let mut row = ChatMessage::text(Role::Tool, text);
+                let mut row = ChatMessage::call_card(card_lines);
                 row.call_number = Some(number);
                 app.chat.push(row);
                 app.autoscroll();
@@ -1075,17 +1078,17 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 dur,
             );
             let card_lines = render_call_card(number, &event, dur, app.verbosity());
-            let mut body_parts = Vec::new();
+            let mut body_cards = Vec::new();
             let mut denial_parts = Vec::new();
             for line in card_lines {
                 if line.kind == CardLineKind::Denial {
                     denial_parts.push(line.text);
                 } else {
-                    body_parts.push(line.text);
+                    body_cards.push(line);
                 }
             }
-            if !body_parts.is_empty() {
-                let mut row = ChatMessage::text(Role::Tool, body_parts.join("\n"));
+            if !body_cards.is_empty() {
+                let mut row = ChatMessage::call_card(body_cards);
                 row.call_number = Some(number);
                 if let Some(index) = app
                     .chat
@@ -1643,6 +1646,12 @@ mod tests {
         );
         update(&mut a, Message::key(KeyCode::Esc));
         assert!(!a.take_cancel_request());
+
+        // In Chat focus (no overlay/panel open), Esc also cancels an in-flight turn.
+        update(&mut a, Message::ExchangeStarted);
+        a.focus = Focus::Chat;
+        update(&mut a, Message::key(KeyCode::Esc));
+        assert!(a.take_cancel_request());
     }
 
     #[test]

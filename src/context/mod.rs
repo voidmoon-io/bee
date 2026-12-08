@@ -301,6 +301,9 @@ impl ContextManager {
         deadline: Instant,
         turn: u32,
     ) -> Result<Prepared, ContextExhausted> {
+        // Tell `read_file` how much of a file this turn's results may carry, so it stops on a line
+        // boundary with a "continue with offset=" note instead of being cut blind by `cap` below.
+        crate::tools::files::set_read_budget(self.result_cap());
         let mut summary_usage = None;
         let mut summary_already_billed = false;
         if self.cfg.compaction {

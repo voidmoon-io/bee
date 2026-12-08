@@ -3,6 +3,19 @@
 //! A `Vec<char>` buffer + cursor (char-indexed, so insert/delete never split a UTF-8 boundary), with
 //! input history. Pure state — no terminal, no rendering here (the view draws `text()` + `cursor()`).
 
+/// [`InputState::layout`]: the rows a box of a given width shows, and the cursor's `(row, column)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputLayout {
+    pub rows: Vec<String>,
+    pub cursor: (usize, usize),
+}
+
+/// Terminal columns `c` takes (wide CJK = 2, combining = 0), as the renderer measures it.
+fn char_width(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    ratatui::text::Span::raw(&*c.encode_utf8(&mut buf)).width()
+}
+
 /// The editable input line(s) below the chat.
 #[derive(Debug, Default)]
 pub struct InputState {
@@ -80,7 +93,111 @@ impl InputState {
         self.cursor = self.chars.len();
     }
 
+    /// Move the cursor to the start of the current hard line (`Ctrl+A`).
+    pub fn line_home(&mut self) {
+        let (start, _) = self.line_bounds(self.cursor);
+        self.cursor = start;
+    }
+
+    /// Move the cursor to the end of the current hard line (`Ctrl+E`).
+    pub fn line_end(&mut self) {
+        let (_, end) = self.line_bounds(self.cursor);
+        self.cursor = end;
+    }
+
+    /// Move the cursor left by one word (`Alt+Left` / `Ctrl+Left` / `Alt+b`).
+    pub fn word_left(&mut self) {
+        while self.cursor > 0 && self.chars[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+        }
+        while self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+        }
+    }
+
+    /// Move the cursor right by one word (`Alt+Right` / `Ctrl+Right` / `Alt+f`).
+    pub fn word_right(&mut self) {
+        let len = self.chars.len();
+        while self.cursor < len && self.chars[self.cursor].is_whitespace() {
+            self.cursor += 1;
+        }
+        while self.cursor < len && !self.chars[self.cursor].is_whitespace() {
+            self.cursor += 1;
+        }
+    }
+
+    /// Delete the word before the cursor (`Ctrl+W` / `Alt+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        let end = self.cursor;
+        self.word_left();
+        if self.cursor < end {
+            self.chars.drain(self.cursor..end);
+            self.hist = None;
+        }
+    }
+
+    /// Delete from the start of the current hard line to the cursor (`Ctrl+U`).
+    pub fn kill_to_line_start(&mut self) {
+        let (start, _) = self.line_bounds(self.cursor);
+        if start < self.cursor {
+            self.chars.drain(start..self.cursor);
+            self.cursor = start;
+            self.hist = None;
+        }
+    }
+
+    /// Delete from the cursor to the end of the current hard line (`Ctrl+K`).
+    pub fn kill_to_line_end(&mut self) {
+        let (_, end) = self.line_bounds(self.cursor);
+        if self.cursor < end {
+            self.chars.drain(self.cursor..end);
+            self.hist = None;
+        }
+    }
+
     /// The half-open char range of the line the cursor sits on, excluding its terminating `\n`.
+    /// The buffer laid out for a box `width` columns wide: every hard line broken into rows of at most
+    /// `width` display columns, plus where the cursor lands in them. The break is by character, not by
+    /// word, so a row is always full before the next begins and the cursor arithmetic stays exact
+    /// while the text is still being typed. Always at least one row.
+    pub fn layout(&self, width: usize) -> InputLayout {
+        let width = width.max(1);
+        let mut rows = vec![String::new()];
+        let mut col = 0usize;
+        let mut cursor = None;
+        for (i, &c) in self.chars.iter().enumerate() {
+            if c == '\n' {
+                if i == self.cursor {
+                    cursor = Some((rows.len() - 1, col));
+                }
+                rows.push(String::new());
+                col = 0;
+                continue;
+            }
+            let w = char_width(c);
+            if col > 0 && col + w > width {
+                rows.push(String::new());
+                col = 0;
+            }
+            if i == self.cursor {
+                cursor = Some((rows.len() - 1, col));
+            }
+            rows.last_mut().expect("at least one row").push(c);
+            col += w;
+        }
+        let cursor = cursor.unwrap_or_else(|| {
+            // At the end of the buffer. A full last row puts the cursor at the start of the next one,
+            // where the next character will go.
+            if col >= width {
+                rows.push(String::new());
+                (rows.len() - 1, 0)
+            } else {
+                (rows.len() - 1, col)
+            }
+        });
+        InputLayout { rows, cursor }
+    }
+
     fn line_bounds(&self, idx: usize) -> (usize, usize) {
         let start = self.chars[..idx]
             .iter()
@@ -238,6 +355,36 @@ mod tests {
     }
 
     #[test]
+    fn a_long_line_wraps_into_rows_and_the_cursor_follows_it() {
+        let mut i = buffer("abcdefghij");
+        let l = i.layout(4);
+        assert_eq!(l.rows, ["abcd", "efgh", "ij"]);
+        assert_eq!(l.cursor, (2, 2));
+        // A full last row: the cursor waits at the start of the next.
+        let l = buffer("abcdefgh").layout(4);
+        assert_eq!(l.rows, ["abcd", "efgh", ""]);
+        assert_eq!(l.cursor, (2, 0));
+        // Mid-buffer, on a wrapped row.
+        i.home();
+        for _ in 0..5 {
+            i.right();
+        }
+        assert_eq!(i.layout(4).cursor, (1, 1));
+    }
+
+    #[test]
+    fn hard_newlines_and_wide_characters_lay_out_exactly() {
+        let l = buffer("ab\n\ncdefg").layout(3);
+        assert_eq!(l.rows, ["ab", "", "cde", "fg"]);
+        assert_eq!(l.cursor, (3, 2));
+        // Two-column characters never straddle a row break.
+        let l = buffer("a日本語").layout(4);
+        assert_eq!(l.rows, ["a日", "本語", ""]);
+        assert_eq!(l.cursor, (2, 0));
+        assert_eq!(InputState::default().layout(10).rows, [""]);
+    }
+
+    #[test]
     fn the_cursor_moves_between_soft_newlines_and_reports_where_it_is() {
         let mut i = buffer("one\ntwo");
         assert!(i.is_multiline());
@@ -298,5 +445,24 @@ mod tests {
         assert_eq!(loaded.text(), "line one\nline two");
         loaded.history_prev();
         assert_eq!(loaded.text(), "first command");
+    }
+
+    #[test]
+    fn readline_line_and_word_edits_work_on_multiline_buffers() {
+        let mut i = buffer("alpha beta\ngamma delta eps");
+        i.word_left();
+        assert_eq!(i.cursor(), "alpha beta\ngamma delta ".len());
+        i.delete_word_back();
+        assert_eq!(i.text(), "alpha beta\ngamma eps");
+        i.line_home();
+        assert_eq!(i.line_col(), (1, 0));
+        i.word_right();
+        assert_eq!(i.line_col(), (1, 5));
+        i.kill_to_line_end();
+        assert_eq!(i.text(), "alpha beta\ngamma");
+        i.kill_to_line_start();
+        assert_eq!(i.text(), "alpha beta\n");
+        i.line_end();
+        assert_eq!(i.line_col(), (1, 0));
     }
 }

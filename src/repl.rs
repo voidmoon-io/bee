@@ -736,7 +736,7 @@ async fn consume_stream(
                 reasoning_chars = reasoning_chars.saturating_add(r.chars().count() as u64);
             }
             // Tool calls are rendered by the caller as they execute; the Done turn carries them.
-            Some(Ok(StreamEvent::ToolCall(_))) => {}
+            Some(Ok(StreamEvent::ToolCall(_))) | Some(Ok(StreamEvent::Activity)) => {}
             Some(Ok(StreamEvent::Done(turn))) => {
                 break Ok(Streamed {
                     turn,
@@ -1246,11 +1246,17 @@ pub async fn run_exchange_with_attachments(
                     output.info(&line);
                 }
             }
-            conversation.push(Message::Assistant {
-                text: turn.text,
-                tool_calls: Vec::new(),
-                reasoning: turn.reasoning,
-            });
+            // Do not push a completely empty ghost assistant turn (e.g. cut off at max_tokens
+            // during thinking or mid-tool-call) into the conversation history.
+            let has_content = turn.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || !turn.reasoning.is_empty();
+            if has_content {
+                conversation.push(Message::Assistant {
+                    text: turn.text,
+                    tool_calls: Vec::new(),
+                    reasoning: turn.reasoning,
+                });
+            }
             turns.push(TranscriptTurn {
                 notes: std::mem::take(&mut turn_notes),
                 index: turns.len() as u32,
@@ -1370,6 +1376,13 @@ pub async fn run_exchange_with_attachments(
                             .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
                                 op.timeout().saturating_add(Duration::from_secs(extra))
                             })
+                    } else if tc.name == "bash" {
+                        // bash enforces its own `timeout_secs` and keeps the output; the call's
+                        // limit only has to outlast it.
+                        crate::tools::bash::outer_timeout(
+                            &tc.arguments,
+                            Duration::from_secs(config.tool_timeout_secs),
+                        )
                     } else {
                         Duration::from_secs(config.tool_timeout_secs)
                     };

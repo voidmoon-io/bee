@@ -265,6 +265,126 @@ fn grant_preserves_inherited_executable_pin() {
 }
 
 #[tokio::test]
+async fn shell_output_keeps_its_ending_stderr_and_exit_code() {
+    // The probe that found the bug: 100k lines of stdout, one stderr line, `exit 3`. A head-only
+    // cut showed lines 1..5015 and lost the stderr line and the exit status entirely.
+    let sandbox = Sandbox::host(vec![]);
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "seq 1 100000; echo boom >&2; exit 3".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert!(result.is_error);
+    assert_eq!(result.exit_code, Some(3));
+    assert!(result.truncated);
+    let c = &result.content;
+    assert!(c.starts_with("1\n2\n3\n"), "{c}");
+    assert!(c.contains("\n100000\n[stderr]\nboom\n"), "{c}");
+    assert!(c.ends_with("[exit code: 3]"), "{c}");
+    assert!(c.contains("bytes cut from the middle of"), "{c}");
+    assert!(c.len() < 4096 + 256, "{}", c.len());
+
+    // Short output is untouched apart from the exit line; success adds nothing.
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "echo hi".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert!(!result.is_error && !result.truncated);
+    assert_eq!(result.content, "hi\n");
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "echo out; echo err >&2; exit 3".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert_eq!(result.content, "out\n[stderr]\nerr\n[exit code: 3]");
+    let result = bee::tools::exec::run_shell_streaming(
+        &sandbox,
+        "sh",
+        &["-c".into(), "kill -9 $$".into()],
+        4096,
+        None,
+    )
+    .await;
+    assert_eq!(result.content, "[killed by signal 9]");
+    assert!(sandbox.check_cleanup().is_ok());
+}
+
+#[tokio::test]
+async fn a_shell_timeout_keeps_what_was_printed_and_kills_the_group() {
+    // The probe that found the bug: a 40 s loop under the REPL's 30 s call limit came back as
+    // "tool timed out after 30s" with none of the 30 lines it had printed.
+    let sandbox = Sandbox::host(vec![]);
+    let started = std::time::Instant::now();
+    let result = bee::tools::exec::run_shell_streaming_with_timeout(
+        &sandbox,
+        "sh",
+        &[
+            "-c".into(),
+            // A background child holding the pipes must die too, or the drains never finish.
+            "sleep 300 & echo tick 1; echo warn >&2; sleep 300".into(),
+        ],
+        4096,
+        None,
+        Some(std::time::Duration::from_secs(1)),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(result.is_error);
+    assert_eq!(
+        result.content,
+        "tick 1\n[stderr]\nwarn\n[timed out after 1s; process killed]"
+    );
+    assert!(sandbox.check_cleanup().is_ok());
+
+    // A command that finishes in time is unaffected by its limit.
+    let result = bee::tools::exec::run_shell_streaming_with_timeout(
+        &sandbox,
+        "sh",
+        &["-c".into(), "echo hi".into()],
+        4096,
+        None,
+        Some(std::time::Duration::from_secs(5)),
+    )
+    .await;
+    assert!(!result.is_error);
+    assert_eq!(result.content, "hi\n");
+}
+
+#[tokio::test]
+async fn a_failed_child_with_only_stderr_is_its_message_unframed() {
+    // harness-review 02: every file-worker error came back as "\n[stderr]\nread_file: …", so the
+    // first line the model and the result card saw was `[stderr]`.
+    let sandbox = Sandbox::host(vec![]);
+    let only_err = sh_child(&sandbox, "echo 'read_file: x: No such file' >&2; exit 2").await;
+    assert!(only_err.is_error);
+    assert_eq!(only_err.content, "read_file: x: No such file\n");
+    // Both streams, or stderr from a success: the marker still separates them.
+    let both = sh_child(&sandbox, "echo out; echo err >&2; exit 2").await;
+    assert_eq!(both.content, "out\n\n[stderr]\nerr\n");
+    let warned = sh_child(&sandbox, "echo warn >&2").await;
+    assert!(!warned.is_error);
+    assert_eq!(warned.content, "\n[stderr]\nwarn\n");
+}
+
+async fn sh_child(sandbox: &Sandbox, script: &str) -> bee::tools::ToolResult {
+    bee::tools::exec::run_child(sandbox, "sh", &["-c".into(), script.into()], None, 4096).await
+}
+
+#[tokio::test]
 async fn noisy_both_pipes_are_drained_and_bounded() {
     let result = bee::tools::exec::run_child(
         &Sandbox::host(vec![]),

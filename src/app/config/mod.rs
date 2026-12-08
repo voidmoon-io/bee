@@ -60,6 +60,8 @@ pub const DEFAULT_BUDGET: u32 = 0;
 pub const DEFAULT_TURN_LIMIT: u32 = 8;
 /// Wall-clock cap for a headless episode.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Ordinary per-tool-call timeout for interactive REPL sessions (seconds).
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
 
 /// What the operator typed. Every field is the highest-precedence source for its axis.
 #[derive(Debug, Clone, Default)]
@@ -111,6 +113,7 @@ pub struct EffectiveConfig {
     pub budget: u32,
     pub turn_limit: u32,
     pub timeout_secs: u64,
+    pub tool_timeout_secs: u64,
     pub theme: Theme,
     /// An unknown theme name warns and falls back rather than failing — theming is decoration
     /// (FR-052). Contrast `visual`, where an unknown value is a hard error because the level is a
@@ -250,6 +253,7 @@ struct Merged {
     budget: Option<u32>,
     turn_limit: Option<u32>,
     timeout_secs: Option<u64>,
+    tool_timeout_secs: Option<u64>,
     theme: Option<file::ThemeConfig>,
     visual_level: Option<String>,
     animations: Option<bool>,
@@ -321,6 +325,9 @@ impl Merged {
                 }
                 if let Some(v) = s.timeout_secs {
                     m.timeout_secs = Some(v);
+                }
+                if let Some(v) = s.tool_timeout_secs {
+                    m.tool_timeout_secs = Some(v);
                 }
             }
             if let Some(v) = &c.visual {
@@ -690,6 +697,10 @@ pub fn resolve_from_layers(
         budget: m.budget.unwrap_or(DEFAULT_BUDGET),
         turn_limit: m.turn_limit.unwrap_or(DEFAULT_TURN_LIMIT).max(1),
         timeout_secs: m.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
+        tool_timeout_secs: m
+            .tool_timeout_secs
+            .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS)
+            .max(1),
         theme,
         theme_warning,
         visual,

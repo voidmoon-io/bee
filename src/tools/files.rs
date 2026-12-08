@@ -46,6 +46,34 @@ fn read_only_contract() -> crate::tools::ToolContract {
 /// cuts on a line boundary before the harness's byte cap could cut mid-line.
 const READ_HEADROOM: usize = 1024;
 
+/// The smallest text budget a read gets, however small the context: a few dozen lines.
+const MIN_READ_BYTES: usize = 2048;
+
+/// The bytes of one tool result the model may currently receive, published by the context manager
+/// each turn ([`set_read_budget`]); 0 until it is. Process-global for the reason
+/// [`crate::visual_gate::active`] is: tools run with no session handle. A stale value is harmless —
+/// the context's own cap still applies — it only decides whether the cut is a clean, resumable one.
+static READ_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Publish the context's per-result cap (see [`crate::context::ContextManager::result_cap`]).
+pub fn set_read_budget(bytes: usize) {
+    READ_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `max_bytes` for a text read: under both [`DEFAULT_OUTPUT_CAP`] and the published context
+/// cap, less [`READ_HEADROOM`] for the worker's closing note.
+fn read_max_bytes() -> usize {
+    read_max_bytes_for(READ_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn read_max_bytes_for(published: usize) -> usize {
+    let cap = match published {
+        0 => DEFAULT_OUTPUT_CAP,
+        n => n.min(DEFAULT_OUTPUT_CAP),
+    };
+    cap.saturating_sub(READ_HEADROOM).max(MIN_READ_BYTES)
+}
+
 /// Pipe cap for `read_file` structured worker output: a 5 MiB media file expands to ~6.7 MiB of
 /// base64 inside [`WorkerOutput`] JSON, while text reads remain capped by `ReadRequest::max_bytes`.
 const READ_WORKER_CAP: usize = 8 * 1024 * 1024;
@@ -170,7 +198,7 @@ impl Tool for ReadFile {
             path: args.path,
             offset: args.offset,
             limit: args.limit,
-            max_bytes: Some(DEFAULT_OUTPUT_CAP - READ_HEADROOM),
+            max_bytes: Some(read_max_bytes()),
             structured_output: true,
         });
         run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await
@@ -323,8 +351,8 @@ impl Tool for WriteFile {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "write_file".to_string(),
-            description: "Write text to a file (truncating it). Errors if the write is denied by \
-                          policy or fails."
+            description: "Write text to a file (truncating it), creating any missing parent \
+                          directories. Errors if the write is denied by policy or fails."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -455,5 +483,25 @@ impl Tool for Glob {
             include_hidden: args.include_hidden.unwrap_or(false),
         });
         run_file_worker("glob", &req, sandbox).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_fits_the_published_context_cap_with_room_for_its_note() {
+        // Nothing published (headless, tests): the harness cap, as before.
+        assert_eq!(read_max_bytes_for(0), DEFAULT_OUTPUT_CAP - READ_HEADROOM);
+        // A 200k-token budget publishes 24 000 bytes: the read stops on a line under it, so the
+        // context never elides the middle of a file (harness-review 05).
+        assert_eq!(read_max_bytes_for(24_000), 24_000 - READ_HEADROOM);
+        // Never more than the harness cap, never so little that a read is useless.
+        assert_eq!(
+            read_max_bytes_for(10 * DEFAULT_OUTPUT_CAP),
+            DEFAULT_OUTPUT_CAP - READ_HEADROOM
+        );
+        assert_eq!(read_max_bytes_for(1_500), MIN_READ_BYTES);
     }
 }

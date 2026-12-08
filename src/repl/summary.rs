@@ -620,6 +620,12 @@ mod tests {
             preview("edit_file", &worker_err),
             ["edit_file: old_string matches 2 times"]
         );
+
+        // Unframed (harness-review 02): the message is the first line, so the card's fallback
+        // outcome shows it and the preview does not repeat it.
+        let bare_err = exited(1, "edit_file: old_string matches 2 times\n");
+        assert_eq!(outcome("edit_file", &args, &bare_err), None);
+        assert!(preview("edit_file", &bare_err).is_empty());
     }
 
     #[test]

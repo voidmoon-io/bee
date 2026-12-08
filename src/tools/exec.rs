@@ -129,8 +129,45 @@ impl Drop for ChildOwner<'_> {
 }
 
 struct Capture {
+    /// The first bytes of the stream, up to the head share of the cap.
     bytes: Vec<u8>,
+    /// When the capture keeps a tail: the stream's last bytes past `bytes`, bounded. Empty otherwise.
+    tail: std::collections::VecDeque<u8>,
     total: usize,
+}
+
+impl Capture {
+    /// Bytes the stream produced that neither `bytes` nor `tail` kept.
+    fn omitted(&self) -> usize {
+        self.total - self.bytes.len() - self.tail.len()
+    }
+
+    /// The kept bytes as text: the head, then — when the middle was dropped — a marker and the tail.
+    fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        let omitted = self.omitted();
+        let (a, b) = self.tail.as_slices();
+        let mut tail = [a, b].concat();
+        if omitted > 0 {
+            // Drop UTF-8 continuation bytes the cut left at the front, and the partial line after
+            // them when a line break is near, so the tail starts cleanly.
+            let skip = tail.iter().take_while(|&&b| b & 0xC0 == 0x80).count();
+            tail.drain(..skip);
+            if let Some(p) = tail.iter().take(256).position(|&b| b == b'\n') {
+                tail.drain(..=p);
+            }
+            let omitted = self.total - self.bytes.len() - tail.len();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[… {omitted} bytes cut from the middle of {} …]\n",
+                self.total
+            ));
+        }
+        text.push_str(&String::from_utf8_lossy(&tail));
+        text
+    }
 }
 
 /// Bounded line-tail state for throttled live output forwarding.
@@ -209,24 +246,40 @@ impl LineTail {
     }
 }
 
+/// Read `pipe` to EOF, keeping at most `cap` bytes. With `tail_cap == 0` those are the first `cap`
+/// bytes; otherwise the first `cap - tail_cap` and the last `tail_cap`, so a long run's ending —
+/// its error, summary or final status — survives the cut.
 async fn drain(
     pipe: impl AsyncRead + Unpin,
     cap: usize,
+    tail_cap: usize,
     reject_overflow: bool,
     stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
 ) -> io::Result<Capture> {
-    drain_with_interval(pipe, cap, reject_overflow, stream, STREAM_MIN_INTERVAL).await
+    drain_with_interval(
+        pipe,
+        cap,
+        tail_cap,
+        reject_overflow,
+        stream,
+        STREAM_MIN_INTERVAL,
+    )
+    .await
 }
 
 async fn drain_with_interval(
     mut pipe: impl AsyncRead + Unpin,
     cap: usize,
+    tail_cap: usize,
     reject_overflow: bool,
     stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
     min_interval: Duration,
 ) -> io::Result<Capture> {
+    let tail_cap = tail_cap.min(cap);
+    let head_cap = cap - tail_cap;
     let mut output = Capture {
         bytes: Vec::new(),
+        tail: std::collections::VecDeque::new(),
         total: 0,
     };
     let mut chunk = [0; 8192];
@@ -261,8 +314,13 @@ async fn drain_with_interval(
                 "subprocess protocol output exceeds byte limit",
             ));
         }
-        let keep = n.min(cap.saturating_sub(output.bytes.len()));
+        let keep = n.min(head_cap.saturating_sub(output.bytes.len()));
         output.bytes.extend_from_slice(&chunk[..keep]);
+        if tail_cap > 0 && keep < n {
+            output.tail.extend(&chunk[keep..n]);
+            let excess = output.tail.len().saturating_sub(tail_cap);
+            output.tail.drain(..excess);
+        }
         if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
             t.push(&chunk[..n]);
             t.maybe_emit(kind, sink);
@@ -290,6 +348,8 @@ async fn capture(
             cwd: None,
             parent_death: false,
             stream: None,
+            keep_tail: false,
+            deadline: None,
         },
     )
     .await
@@ -302,6 +362,17 @@ struct CaptureOptions<'a, 'b> {
     cwd: Option<PathBuf>,
     parent_death: bool,
     stream: Option<&'a ToolOutputSink<'b>>,
+    /// Keep each stream's ending as well as its start when it overflows (see [`drain`]).
+    keep_tail: bool,
+    /// Kill the process group at this instant and return what was captured so far, rather than
+    /// letting an outer timeout cancel the whole capture (which discards it). See [`Deadline`].
+    deadline: Option<Deadline<'a>>,
+}
+
+/// A capture's own time limit. `fired` is set when the deadline, not the command, ended the run.
+struct Deadline<'a> {
+    at: Instant,
+    fired: &'a std::sync::atomic::AtomicBool,
 }
 
 /// What [`spawn_owned`] needs to start a child.
@@ -423,6 +494,8 @@ async fn capture_with(
         cwd,
         parent_death,
         stream,
+        keep_tail,
+        deadline,
     } = options;
     let Spawned {
         mut owner,
@@ -440,7 +513,21 @@ async fn capture_with(
         },
     )?;
     let wait = async {
-        let status = owner.child.wait().await?;
+        let status = match &deadline {
+            None => owner.child.wait().await?,
+            Some(limit) => {
+                tokio::select! {
+                    status = owner.child.wait() => status?,
+                    () = tokio::time::sleep_until(limit.at.into()) => {
+                        // Kill the whole group: the pipes then reach EOF, so both drains finish
+                        // and hand back the head and tail they already hold.
+                        limit.fired.store(true, std::sync::atomic::Ordering::Relaxed);
+                        owner.signal()?;
+                        owner.child.wait().await?
+                    }
+                }
+            }
+        };
         // Kill background writers before waiting for pipe EOF; they can inherit open pipes.
         owner.signal()?;
         Ok::<_, io::Error>(status)
@@ -454,17 +541,20 @@ async fn capture_with(
         }
         Ok::<_, io::Error>(())
     };
+    let err_cap = cap.min(64 * 1024);
     let (status, out, err, ()) = tokio::try_join!(
         wait,
         drain(
             stdout,
             cap,
+            if keep_tail { cap / 2 } else { 0 },
             protocol,
             stream.map(|s| (ToolStream::Stdout, s))
         ),
         drain(
             stderr,
-            cap.min(64 * 1024),
+            err_cap,
+            if keep_tail { err_cap / 2 } else { 0 },
             protocol,
             stream.map(|s| (ToolStream::Stderr, s)),
         ),
@@ -632,12 +722,118 @@ pub async fn run_child_streaming(
                 cwd: None,
                 parent_death: false,
                 stream: sink,
+                keep_tail: false,
+                deadline: None,
             },
         )
         .await,
         program,
         cap,
     )
+}
+
+/// A shell command for the `bash` tool: [`run_child_streaming`], except that an overflowing stream
+/// keeps its **ending** as well as its start, and the exit status is always stated on the result's
+/// last line when the command failed. Build and test output puts the verdict at the end; a
+/// head-only cut dropped it — and with it stderr, which came after stdout.
+pub async fn run_shell_streaming(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+) -> ToolResult {
+    run_shell_streaming_with_timeout(sandbox, program, args, cap, sink, None).await
+}
+
+/// [`run_shell_streaming`] with the command's own time limit. When `timeout` elapses the process
+/// group is killed and the result is what the command printed so far (head and tail), ending
+/// `[timed out after Ns; process killed]` — an error the model can act on, where a cancelled call
+/// would have returned nothing at all.
+pub async fn run_shell_streaming_with_timeout(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+    timeout: Option<Duration>,
+) -> ToolResult {
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    let captured = capture_with(
+        sandbox,
+        program,
+        args,
+        CaptureOptions {
+            input: None,
+            cap,
+            protocol: false,
+            cwd: None,
+            parent_death: false,
+            stream: sink,
+            keep_tail: true,
+            deadline: timeout.map(|t| Deadline {
+                at: Instant::now() + t,
+                fired: &fired,
+            }),
+        },
+    )
+    .await;
+    let timed_out = fired.load(std::sync::atomic::Ordering::Relaxed);
+    let (status, out, err) = match captured {
+        Ok(result) => result,
+        Err(e) => return ToolResult::error(format!("{program}: {e}")),
+    };
+    let mut text = out.text();
+    if err.total > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&err.text());
+    }
+    let last = if timed_out {
+        // The SIGKILL is ours, so "killed by signal 9" would only mislead.
+        timeout.map(|t| format!("[timed out after {}s; process killed]", t.as_secs()))
+    } else {
+        exit_line(status)
+    };
+    if let Some(line) = last {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+    let omitted = out.omitted() + err.omitted();
+    // Already bounded by the capture (stdout `cap`, stderr 64 KiB), so no second head-only cut.
+    let mut result = crate::transcript::tool_result_from_output(
+        text,
+        status.code(),
+        timed_out || !status.success(),
+        usize::MAX,
+    );
+    if omitted > 0 {
+        result.truncated = true;
+        result.original_len = Some(out.total.saturating_add(err.total));
+    }
+    result.with_provenance(crate::provider::Provenance::Child)
+}
+
+/// `[exit code: N]` or `[killed by signal N]` for a failed command; `None` for success.
+fn exit_line(status: ExitStatus) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    if let Some(code) = status.code() {
+        return Some(format!("[exit code: {code}]"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Some(format!("[killed by signal {sig}]"));
+        }
+    }
+    Some("[exited abnormally]".to_string())
 }
 
 /// An interpreter worker has no independent effect channel and must not outlive its supervisor.
@@ -660,6 +856,8 @@ pub(crate) async fn run_worker(
                 cwd: None,
                 parent_death: true,
                 stream: None,
+                keep_tail: false,
+                deadline: None,
             },
         )
         .await,
@@ -678,14 +876,20 @@ fn child_result(
         Err(e) => return ToolResult::error(format!("{program}: {e}")),
     };
     let mut text = String::from_utf8_lossy(&out.bytes).into_owned();
-    if err.total > 0 {
+    // A failed child that printed nothing on stdout (every `file-worker` error) is its stderr,
+    // unframed: a leading blank line and `[stderr]` would only make `[stderr]` the first thing the
+    // model and the result card see (harness-review 02). Otherwise the marker separates the two.
+    let bare = out.total == 0 && !status.success();
+    let marker = if err.total == 0 || bare {
+        0
+    } else {
         text.push_str("\n[stderr]\n");
+        10
+    };
+    if err.total > 0 {
         text.push_str(&String::from_utf8_lossy(&err.bytes));
     }
-    let total = out
-        .total
-        .saturating_add(err.total)
-        .saturating_add(if err.total > 0 { 10 } else { 0 });
+    let total = out.total.saturating_add(err.total).saturating_add(marker);
     let mut result =
         crate::transcript::tool_result_from_output(text, status.code(), !status.success(), cap);
     if total > cap {
@@ -751,6 +955,8 @@ pub async fn run_probe(
         cwd: Some(cwd),
         parent_death: false,
         stream: None,
+        keep_tail: false,
+        deadline: None,
     };
     match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
         Err(_) => Err(ChildError::TimedOut(budget)),
@@ -810,7 +1016,7 @@ mod harness_tests {
         let writer_plain = tokio::spawn(async move {
             w_plain.write_all(&p1).await.unwrap();
         });
-        let plain = drain_with_interval(r_plain, 1024, false, None, Duration::from_millis(50))
+        let plain = drain_with_interval(r_plain, 1024, 0, false, None, Duration::from_millis(50))
             .await
             .unwrap();
         writer_plain.await.unwrap();
@@ -830,6 +1036,7 @@ mod harness_tests {
         let streamed = drain_with_interval(
             r_stream,
             1024,
+            0,
             false,
             Some((ToolStream::Stdout, &sink as &ToolOutputSink<'_>)),
             Duration::from_millis(50),
@@ -864,6 +1071,7 @@ mod harness_tests {
         let _ = drain_with_interval(
             r_giant,
             64 * 1024,
+            0,
             false,
             Some((ToolStream::Stderr, &sink2 as &ToolOutputSink<'_>)),
             Duration::from_millis(50),

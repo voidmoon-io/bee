@@ -527,6 +527,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         durable_tool_call_limit: durable_args.tool_call_limit.unwrap_or(1024),
         system_prompt: built.system_prompt.clone(),
         agent_turn_budget: cfg.budget,
+        tool_timeout_secs: cfg.tool_timeout_secs,
         policy_label: policy_label.clone(),
         // How long a model stream may send nothing before the turn is ended; 0 turns it off.
         stream_idle_secs: std::env::var("BEE_STREAM_IDLE_SECS")

@@ -308,6 +308,9 @@ pub enum StreamEvent {
     /// structured [`ReasoningBlock`]s (including cryptographic signatures and redacted payloads)
     /// are carried on [`Turn::reasoning`] in [`StreamEvent::Done`] for multi-turn replay.
     Reasoning(String),
+    /// Non-text progress from the stream (e.g. tool-call argument JSON deltas or block boundaries)
+    /// so stream idle timeouts stay reset while the model streams large tool calls.
+    Activity,
     /// The turn finished; carries the complete [`Turn`] (text, tool calls, stop reason, usage).
     Done(Turn),
 }

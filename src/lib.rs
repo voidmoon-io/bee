@@ -104,6 +104,9 @@ pub mod session;
 // Portable purple teaming telemetry adapters and observation store (MOON-356 / MOON-358).
 #[cfg(feature = "purple")]
 pub mod siem;
+// Operator-only SIEM backend configuration (MOON-360 / MOON-361). Ungated plain data so User
+// configuration files keep parsing on builds without `--features purple`.
+pub mod siem_config;
 pub mod skills;
 pub mod spend;
 pub mod stuck;

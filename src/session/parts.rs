@@ -133,6 +133,40 @@ pub fn http_advisory(
     }
 }
 
+/// The `[policy.siem]` advisory check, shared across every entry point (MOON-361).
+///
+/// `Ok(None)`: no `[policy.siem]`, or a kernel-enforced SIEM worker scope. `Ok(Some(reason))`:
+/// SIEM worker running in advisory mode accepted via `--siem-scope-advisory`. `Err`: the build
+/// lacks `--features purple`, or the operator has not accepted advisory mode.
+pub fn siem_advisory(
+    policy: &Policy,
+    enforcement: Enforcement,
+    accepted: bool,
+) -> Result<Option<String>, BuildError> {
+    if policy.siem.is_none() {
+        return Ok(None);
+    }
+    #[cfg(not(feature = "purple"))]
+    {
+        let _ = (enforcement, accepted);
+        Err(BuildError(
+            "the policy declares [policy.siem], but bee was built without --features purple; \
+             refusing to run with an inactive telemetry policy"
+                .into(),
+        ))
+    }
+    #[cfg(feature = "purple")]
+    {
+        let kernel_scope = enforcement == Enforcement::Kernel;
+        match crate::siem::session::advisory_reason(policy, kernel_scope) {
+            Some(reason) if !accepted => {
+                Err(BuildError(crate::siem::session::advisory_refusal(&reason)))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
 /// The interception setup a sandbox was built with: `Some` when `[policy.http]` is active.
 #[cfg(feature = "intercept")]
 pub(super) type HttpPrepared = Option<crate::intercept::session::Prepared>;

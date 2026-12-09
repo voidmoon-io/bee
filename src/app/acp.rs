@@ -55,6 +55,9 @@ pub struct AcpArgs {
     /// Accept `[policy.http]` interception the kernel does not back.
     #[arg(long)]
     pub http_scope_advisory: bool,
+    /// Accept `[policy.siem]` telemetry worker confinement the kernel does not back.
+    #[arg(long)]
+    pub siem_scope_advisory: bool,
 }
 
 impl AcpArgs {
@@ -228,7 +231,9 @@ impl SessionFactory for Factory {
             system_prompt: system_prompt.clone(),
             project_guidance: cfg.project_guidance.unwrap_or(true),
             strip_env,
+            siem: cfg.siem.clone(),
             http_scope_advisory: self.args.http_scope_advisory,
+            siem_scope_advisory: self.args.siem_scope_advisory,
             lease_turns: None,
             operator: req.operator,
             prebuilt_sandbox: None,

@@ -131,6 +131,11 @@ pub struct RunArgs {
     /// such a session refuses to start. Deliberately not settable from any configuration file.
     #[arg(long)]
     pub http_scope_advisory: bool,
+    /// Accept `[policy.siem]` telemetry worker confinement in user space only, when the kernel
+    /// will not block: host mode, a build without `enforce`, or a policy in `mode = "observe"`.
+    /// Deliberately not settable from any configuration file (MOON-361).
+    #[arg(long)]
+    pub siem_scope_advisory: bool,
 }
 
 impl RunArgs {
@@ -342,6 +347,8 @@ async fn run(args: RunArgs) -> ExitCode {
 
     let episode_options = EpisodeOptions {
         http_scope_advisory: args.http_scope_advisory,
+        siem: cfg.siem.clone(),
+        siem_scope_advisory: args.siem_scope_advisory,
         enforcement: Some(enforcement),
         context: bee::context::ContextInputs {
             config: cfg.context,

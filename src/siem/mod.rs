@@ -3,8 +3,12 @@
 //! Nothing above [`TelemetryBackend`] names a concrete telemetry product, and nothing above
 //! [`ObservationStore`] assumes SQLite or local filesystem paths.
 
+pub mod control;
+pub mod loki;
 pub mod mock;
+pub mod session;
 pub mod store;
+pub mod worker;
 
 use std::time::Duration;
 

@@ -89,12 +89,17 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
     let primary_model = model_from_config(&cfg.provider, &api_key)
         .map_err(|e| SessionError::new(format!("model error: {e}"), EX_SOFTWARE))?;
     let models = secondary_models(cfg)?;
-    let extra_key_envs: Vec<String> = cfg
+    let mut extra_key_envs: Vec<String> = cfg
         .providers
         .values()
         .filter(|p| !p.api_key_env.is_empty())
         .map(|p| p.api_key_env.clone())
         .collect();
+    for env_var in cfg.siem.credential_env_vars() {
+        if !extra_key_envs.contains(&env_var) {
+            extra_key_envs.push(env_var);
+        }
+    }
 
     let model: Box<dyn Model> = if cfg.failover.aliases.is_empty() {
         primary_model

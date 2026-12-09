@@ -217,6 +217,8 @@ purple = [
     "time/serde-well-known",
     "tokio/io-std",
     "tokio/io-util",
+    "tokio/net",
+    "tokio/sync",
 ]
 
 # Test-only (019 T048): compiles the proxy worker's `debug.connect`/`debug.read` control frames, which
@@ -525,6 +527,12 @@ required-features = ["intercept", "test-support"]
 [[test]]
 name = "siem_backend"
 path = "tests/siem_backend.rs"
+required-features = ["purple"]
+
+# MOON-360 / MOON-361: Loki HTTP adapter, confined bee siem-worker RPC, advisory gate, and cred isolation.
+[[test]]
+name = "siem_loki_and_worker"
+path = "tests/siem_loki_and_worker.rs"
 required-features = ["purple"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.

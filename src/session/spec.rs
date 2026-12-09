@@ -107,6 +107,8 @@ pub struct SessionSpec {
     pub mcp: crate::mcp::McpPolicy,
     /// Where findings are recorded and how a granted scanner runs.
     pub security: crate::security::SecurityConfig,
+    /// Operator-configured telemetry backends (`[siem]` in User configuration, MOON-360 / MOON-361).
+    pub siem: crate::siem_config::SiemConfig,
     /// The project root: where the interception store lives.
     pub workdir: PathBuf,
     /// The base system prompt. The builder adds the notes for the tools the session holds.
@@ -117,6 +119,8 @@ pub struct SessionSpec {
     pub strip_env: Vec<String>,
     /// `--http-scope-advisory`: accept interception the kernel does not back.
     pub http_scope_advisory: bool,
+    /// `--siem-scope-advisory`: accept SIEM worker confinement the kernel does not back.
+    pub siem_scope_advisory: bool,
     /// The lifetime of grants made mid-session, in model turns. `None`: the rest of the session.
     pub lease_turns: Option<u32>,
     /// Who decides a grant request, and where every decision is recorded (FR-001). The only thing

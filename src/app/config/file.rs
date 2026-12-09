@@ -124,6 +124,10 @@ pub struct FileConfig {
     /// — an untrusted repository may never raise the spend backstop or pick an advisory judge.
     #[serde(default)]
     pub breaker: Option<bee::breaker::BreakerConfig>,
+    /// Telemetry / SIEM backend configuration (`[siem]`, MOON-360 / MOON-361). **Operator-only** —
+    /// names backend endpoints and credential environment variables.
+    #[serde(default)]
+    pub siem: Option<bee::siem_config::SiemConfig>,
 }
 
 /// The `[repl]` table: interactive REPL opt-ins (MOON-350).
@@ -382,6 +386,12 @@ impl FileConfig {
             found.push((
                 "[sandbox]",
                 "a repository may not choose or weaken the sandbox enforcement backend",
+            ));
+        }
+        if self.siem.is_some() {
+            found.push((
+                "[siem]",
+                "it configures telemetry backend endpoints and credential environment variables",
             ));
         }
         found
@@ -709,6 +719,37 @@ mod tests {
             layer.resolve_path(Path::new("/etc/bee.toml")),
             PathBuf::from("/etc/bee.toml")
         );
+    }
+
+    #[test]
+    fn project_configuration_cannot_set_siem_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "config.toml",
+            r#"
+[siem.backends.loki-lab]
+kind = "loki"
+endpoint = "http://127.0.0.1:3100"
+[siem.backends.loki-lab.sources."tetragon.process"]
+selector = '{app="tetragon"}'
+"#,
+        );
+        let err = load(&path, Origin::Project).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[siem]"),
+            "expected [siem] refusal, got: {msg}"
+        );
+
+        // Same config loads cleanly from User configuration.
+        let user_layer = load(&path, Origin::User).unwrap().unwrap();
+        assert!(user_layer
+            .config
+            .siem
+            .unwrap()
+            .backends
+            .contains_key("loki-lab"));
     }
 
     #[test]

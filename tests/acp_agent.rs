@@ -62,6 +62,7 @@ fn text_turn(t: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: ModelStop::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

@@ -165,6 +165,56 @@ pub enum Message {
     },
 }
 
+/// Structured stop details reported alongside a refusal or safety stop (for example Anthropic's
+/// `stop_details: { type: "refusal", category: "cyber", cyber_verification: { type, tier } }`
+/// or Gemini's `promptFeedback.blockReason`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopDetails {
+    /// Provider detail type (e.g. `"refusal"`, `"content_filter"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_type: Option<String>,
+    /// Policy category (e.g. `"cyber"`, `"content_filter"`, `"safety"`, `"prohibited_content"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Provider cyber-verification state when reported (e.g. `"active"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cyber_verification_type: Option<String>,
+    /// Provider cyber-verification tier when reported (e.g. `"c"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cyber_verification_tier: Option<String>,
+    /// HTTP status code when the stop came from an HTTP-level rejection (e.g. 400, 422, 451).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl StopDetails {
+    pub fn is_empty(&self) -> bool {
+        self.detail_type.is_none()
+            && self.category.is_none()
+            && self.cyber_verification_type.is_none()
+            && self.cyber_verification_tier.is_none()
+            && self.http_status.is_none()
+    }
+
+    /// True when the structured stop details explicitly represent a policy refusal or filter block.
+    pub fn is_refusal(&self) -> bool {
+        self.detail_type.as_deref().is_some_and(|t| {
+            let t = t.trim();
+            t.eq_ignore_ascii_case("refusal")
+                || t.eq_ignore_ascii_case("content_filter")
+                || t.eq_ignore_ascii_case("safety")
+        }) || self.category.is_some()
+    }
+
+    /// Lowercased policy category suitable for routing-table lookup (e.g. `"cyber"`).
+    pub fn normalized_category(&self) -> Option<String> {
+        self.category
+            .as_deref()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+    }
+}
+
 /// The return of [`Model::complete`] — a single model response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
@@ -179,6 +229,9 @@ pub struct Turn {
     pub reasoning: Vec<ReasoningBlock>,
     /// Why the model stopped.
     pub stop: StopReason,
+    /// Structured refusal / safety metadata when the provider supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<StopDetails>,
     /// Token usage when the provider reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
@@ -192,6 +245,7 @@ impl Turn {
             tool_calls: Vec::new(),
             reasoning: Vec::new(),
             stop: StopReason::EndTurn,
+            stop_details: None,
             usage: None,
         }
     }
@@ -203,6 +257,7 @@ impl Turn {
             tool_calls: calls,
             reasoning: Vec::new(),
             stop: StopReason::ToolUse,
+            stop_details: None,
             usage: None,
         }
     }
@@ -211,6 +266,37 @@ impl Turn {
     pub fn with_reasoning(mut self, reasoning: Vec<ReasoningBlock>) -> Self {
         self.reasoning = reasoning;
         self
+    }
+
+    /// Attach structured [`StopDetails`] to a scripted or assembled [`Turn`].
+    pub fn with_stop_details(mut self, details: StopDetails) -> Self {
+        self.stop_details = (!details.is_empty()).then_some(details);
+        self
+    }
+
+    /// True when this turn ended in a provider refusal or content-filter stop (via either
+    /// [`StopReason::is_refusal`] or structured [`StopDetails`]).
+    pub fn is_refusal(&self) -> bool {
+        self.stop.is_refusal()
+            || self
+                .stop_details
+                .as_ref()
+                .is_some_and(StopDetails::is_refusal)
+    }
+
+    /// Normalized refusal category if known (for example `"cyber"` or `"content_filter"`).
+    pub fn refusal_category(&self) -> Option<String> {
+        if let Some(cat) = self
+            .stop_details
+            .as_ref()
+            .and_then(StopDetails::normalized_category)
+        {
+            return Some(cat);
+        }
+        match &self.stop {
+            StopReason::Other(s) if self.stop.is_refusal() => Some(s.trim().to_ascii_lowercase()),
+            _ => None,
+        }
     }
 }
 
@@ -393,6 +479,27 @@ pub fn is_content_filter_detail(detail: &str) -> bool {
         || lower.contains("output blocked")
         || lower.contains("safety policy")
         || lower.contains("flagged as potentially")
+        || lower.contains("cybersecurity policy")
+        || lower.contains("cyber usage policy")
+}
+
+/// Extract structured [`StopDetails`] from an HTTP-level content-filter / refusal error string.
+pub fn extract_stop_details_from_error(detail: &str, http_status: Option<u16>) -> StopDetails {
+    let lower = detail.to_ascii_lowercase();
+    let category = if lower.contains("cyber") {
+        Some("cyber".to_string())
+    } else if lower.contains("safety") {
+        Some("safety".to_string())
+    } else {
+        Some("content_filter".to_string())
+    };
+    StopDetails {
+        detail_type: Some("refusal".to_string()),
+        category,
+        cyber_verification_type: None,
+        cyber_verification_tier: None,
+        http_status,
+    }
 }
 
 /// Build a boxed [`Model`] from a provider config (research H3/H4). `api_key` is the resolved key
@@ -456,6 +563,12 @@ pub fn model_from_config(
 pub trait Model: Send + Sync {
     /// Stable `"<provider>/<model>"` id recorded in the transcript, e.g. `anthropic/claude-opus-4-8`.
     fn id(&self) -> &str;
+
+    /// Optional one-shot human-readable routing/risk advisory notice produced during the latest
+    /// turn dispatch (for example a pre-flight refusal-risk badge or pre-route notice).
+    fn take_advisory(&self) -> Option<String> {
+        None
+    }
 
     /// One model turn: send the conversation + available tool schemas, get back text and/or tool
     /// calls. MUST perform exactly one provider round-trip and MUST NOT retry internally.

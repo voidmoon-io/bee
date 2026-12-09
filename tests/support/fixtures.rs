@@ -95,6 +95,7 @@ pub fn text_turn(text: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

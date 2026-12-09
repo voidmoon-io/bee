@@ -301,6 +301,8 @@ mod tests {
             base_url: None,
             model: String::new(),
             api_key_env: String::new(),
+            auth_mode: None,
+            cvp_tier: None,
             max_tokens: None,
             temperature: None,
             // Anthropic-only, and this is the `mock` backend: both left unset, which is what the

@@ -159,6 +159,7 @@ pub fn stop_label(stop: &StopReason) -> &'static str {
         StopReason::EndTurn => "end_turn",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
+        StopReason::Other(_) if stop.is_refusal() => "refusal",
         StopReason::Other(_) => "other",
     }
 }

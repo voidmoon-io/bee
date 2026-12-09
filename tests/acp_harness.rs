@@ -204,6 +204,7 @@ async fn a_harness_is_refused_without_a_kernel_scope() {
                 tool_calls: Vec::new(),
                 reasoning: Vec::new(),
                 stop: StopReason::EndTurn,
+                stop_details: None,
                 usage: None,
             },
         ]),

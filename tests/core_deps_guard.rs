@@ -62,6 +62,11 @@ const FORBIDDEN: &[&str] = &[
     "json-patch",
     "brotli-decompressor",
     "ruzstd",
+    // Local refusal-risk CPU ML stack (application package only).
+    "candle-core",
+    "candle-nn",
+    "candle-transformers",
+    "tokenizers",
 ];
 
 fn workspace_root() -> PathBuf {

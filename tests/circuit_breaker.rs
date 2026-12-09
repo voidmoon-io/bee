@@ -50,6 +50,7 @@ fn turn(calls: Vec<ToolCall>) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: None,
     }
 }
@@ -60,6 +61,7 @@ fn turn_with_usage(calls: Vec<ToolCall>, usage: Usage) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: Some(usage),
     }
 }
@@ -70,6 +72,7 @@ fn reply(text: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

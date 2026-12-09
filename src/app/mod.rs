@@ -29,5 +29,6 @@ pub mod refine;
 pub mod repl;
 pub mod run;
 pub mod session;
+pub mod telemetry;
 pub mod trigger;
 pub mod workflow;

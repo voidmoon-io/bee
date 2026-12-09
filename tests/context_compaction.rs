@@ -139,6 +139,7 @@ fn text(t: &str, usage: Option<Usage>) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage,
     }
 }
@@ -1120,6 +1121,7 @@ impl Model for CountingSummaryModel {
             tool_calls: Vec::new(),
             reasoning: Vec::new(),
             stop: StopReason::EndTurn,
+            stop_details: None,
             usage: Some(self.usage),
         })
     }

@@ -183,6 +183,7 @@ fn turn_calls(calls: Vec<ToolCall>) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: None,
     }
 }
@@ -193,6 +194,7 @@ fn done_turn(text: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

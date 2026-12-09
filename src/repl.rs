@@ -1191,7 +1191,12 @@ pub async fn run_exchange_with_attachments(
         output.busy_start();
         let stream =
             match stream_with_retry(model, conversation, &schemas, config.max_retries).await {
-                Ok(s) => s,
+                Ok(s) => {
+                    if let Some(note) = model.take_advisory() {
+                        output.info(&note);
+                    }
+                    s
+                }
                 Err(detail) => {
                     output.busy_stop();
                     if crate::provider::is_content_filter_detail(&detail) {
@@ -2851,6 +2856,7 @@ mod tests {
             tool_calls: Vec::new(),
             reasoning: Vec::new(),
             stop,
+            stop_details: None,
             usage: Some(usage),
         }
     }

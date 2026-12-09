@@ -106,7 +106,7 @@ fetch = []
 # Operator-enabled external CLI second-opinion tool (`consult`).
 consult = []
 # Local durable session storage; the pure decision core has no SQLite dependency.
-durable-store = ["dep:rusqlite", "dep:sha2", "dep:getrandom"]
+durable-store = ["dep:getrandom"]
 durable-sessions = ["durable-store", "findings", "tokio/signal"]
 # Real kernel enforcement. Pulls bee-userspace's eBPF-LSM path (nightly bpf toolchain + BPF-LSM
 # kernel to build/attach). WITHOUT this feature the harness runs tools as hardened, credential-
@@ -151,7 +151,7 @@ tui = [
 # for the stable finding identity, and `time`'s parsing/serde halves so a sighting timestamp
 # round-trips through the log (the workspace `time` carries only `formatting`, which writes but
 # cannot read back).
-findings = ["dep:sha2", "time/parsing", "time/serde-well-known"]
+findings = ["time/parsing", "time/serde-well-known"]
 # Structural, syntax-aware code search. Compiles NO grammar on its own: pick languages below.
 # Requires Rust 1.88; the package floor is higher (see the `rust-version` note on `[package]`).
 astgrep = ["dep:ast-grep-core", "dep:ast-grep-language"]
@@ -197,9 +197,6 @@ intercept = [
     "dep:webpki-roots",
     "dep:httparse",
     "dep:rcgen",
-    "dep:rusqlite",
-    # Content addressing for stored bodies (blobs/<aa>/<sha256>). Already optional for `findings`.
-    "dep:sha2",
     "tokio/net",
     "tokio/sync",
     "tokio/io-util",
@@ -219,7 +216,7 @@ vm-test = ["intercept", "comb/vm-test"]
 test-support = []
 
 [dependencies]
-rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"], optional = true }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"] }
 getrandom = { version = "0.3", optional = true }
 tempfile = { version = "3", optional = true }
 bee-core = { workspace = true }
@@ -339,7 +336,16 @@ cvss = { version = "2.2", optional = true }
 # duplicating it. `std::hash::DefaultHasher` explicitly does not promise that — its output may change
 # between releases — so an id built on it would silently fork every ledger on upgrade. SHA-256,
 # truncated to 16 bytes for a legible id, does promise it.
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
+
+# Local calibrated refusal-risk CPU inference (application package only — MUST NOT propagate to
+# bee-core/bee-common, guarded by tests/core_deps_guard.rs). `tokenizers` uses the pure-Rust
+# `unstable_wasm` regex backend so `onig_sys` C build scripts never enter the graph.
+tokenizers = { version = "0.20", default-features = false, features = ["unstable_wasm"] }
+memmap2 = "0.9"
+candle-core = "0.8"
+candle-nn = "0.8"
+candle-transformers = "0.8"
 
 # HTTP(S) interception (019-http-intercept, application package only — MUST NOT propagate to
 # bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). All optional, all behind the

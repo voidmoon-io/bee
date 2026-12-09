@@ -43,6 +43,7 @@ fn turn(calls: Vec<ToolCall>) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: None,
     }
 }
@@ -53,6 +54,7 @@ fn text(t: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

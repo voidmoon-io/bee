@@ -42,7 +42,8 @@ use rig_core::{DynModel, ProviderError};
 use crate::config::{Effort, ProviderConfig, ProviderType, ThinkingMode};
 use crate::provider::{
     framing, Attachment, Conversation, EventStream, MediaKind, Message as HMessage, Model,
-    ModelError, ReasoningBlock, StopReason, StreamEvent, ToolCall, ToolSchema, Turn, Usage,
+    ModelError, ReasoningBlock, StopDetails, StopReason, StreamEvent, ToolCall, ToolSchema, Turn,
+    Usage,
 };
 
 /// Default output token cap for providers (Anthropic *requires* `max_tokens`).
@@ -932,13 +933,94 @@ fn to_turn(resp: &CompletionResponse, provider: ProviderType) -> Turn {
         },
         Some(other) => StopReason::Other(format!("{other:?}")),
     };
+    let stop_details = extract_stop_details(&resp.raw, provider, &stop);
     Turn {
         text,
         tool_calls,
         reasoning,
         stop,
+        stop_details,
         usage: Some(usage_from_rig(&resp.usage, &resp.raw)),
     }
+}
+
+/// Extract structured refusal / safety details from a provider's raw completion JSON.
+///
+/// Recognizes Anthropic's `stop_details` object (`type`, `category`, `cyber_verification.{type,tier}`)
+/// and Gemini's `promptFeedback.blockReason` / safety finish reasons.
+fn extract_stop_details(
+    raw: &serde_json::Value,
+    provider: ProviderType,
+    stop: &StopReason,
+) -> Option<StopDetails> {
+    let str_field = |obj: &serde_json::Value, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    // Anthropic: top-level `stop_details` or nested `delta.stop_details` in folded SSE responses.
+    let sd_obj = raw
+        .get("stop_details")
+        .or_else(|| raw.get("delta").and_then(|d| d.get("stop_details")));
+    if let Some(sd) = sd_obj.filter(|v| v.is_object()) {
+        let cv = sd.get("cyber_verification");
+        let details = StopDetails {
+            detail_type: str_field(sd, "type"),
+            category: str_field(sd, "category"),
+            cyber_verification_type: cv.and_then(|c| str_field(c, "type")),
+            cyber_verification_tier: cv.and_then(|c| str_field(c, "tier")),
+            http_status: None,
+        };
+        if !details.is_empty() {
+            return Some(details);
+        }
+    }
+
+    // Gemini: `promptFeedback.blockReason` or `candidates[0].finishReason` safety/prohibited codes.
+    if provider == ProviderType::Gemini {
+        let block_reason = raw
+            .get("promptFeedback")
+            .and_then(|pf| str_field(pf, "blockReason"))
+            .or_else(|| {
+                raw.get("candidates")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| str_field(c, "finishReason"))
+                    .filter(|r| {
+                        let u = r.to_ascii_uppercase();
+                        u.contains("SAFETY") || u.contains("PROHIBITED") || u.contains("BLOCKLIST")
+                    })
+            });
+        if let Some(reason) = block_reason {
+            return Some(StopDetails {
+                detail_type: Some("refusal".to_string()),
+                category: Some(reason.to_ascii_lowercase()),
+                cyber_verification_type: None,
+                cyber_verification_tier: None,
+                http_status: None,
+            });
+        }
+    }
+
+    // Fallback: normalize generic refusal stop reasons into structured `StopDetails`.
+    if stop.is_refusal() {
+        let cat = match stop {
+            StopReason::Other(r) => Some(r.trim().to_ascii_lowercase()),
+            _ => None,
+        };
+        return Some(StopDetails {
+            detail_type: Some("refusal".to_string()),
+            category: cat,
+            cyber_verification_type: None,
+            cyber_verification_tier: None,
+            http_status: None,
+        });
+    }
+
+    None
 }
 
 /// Extract `(5m_writes, 1h_writes)` from a provider's raw response document when it reports

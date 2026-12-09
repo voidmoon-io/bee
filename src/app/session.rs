@@ -101,36 +101,94 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
         }
     }
 
-    let model: Box<dyn Model> = if cfg.failover.aliases.is_empty() {
+    let is_mock = cfg.provider.provider == bee::config::ProviderType::Mock;
+    let session_id = bee::session::history::generate_session_id(command);
+    // Never pollute the operator's real local refusal telemetry DB or pay Candle load cost on
+    // scripted offline `mock` runs (tests, demos, `bee refine --mock`).
+    let telemetry = (!is_mock)
+        .then(|| {
+            bee::telemetry::TelemetryRecorder::from_config(&cfg.telemetry, &session_id, command)
+        })
+        .flatten();
+    let scorer = if !is_mock && cfg.routing.preflight_mode != bee::config::PreflightMode::Off {
+        let model_dir = cfg
+            .routing
+            .model_dir
+            .clone()
+            .or_else(bee::telemetry::default_model_dir);
+        match model_dir {
+            Some(dir) => match bee::telemetry::load_local_scorer(&dir) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!(
+                        "{command}: note: pre-flight refusal classifier unavailable ({e}); continuing fail-open"
+                    );
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let needs_router = !cfg.failover.aliases.is_empty()
+        || (!is_mock
+            && (!cfg.routing.referenced_aliases().is_empty()
+                || cfg.routing.preflight_mode != bee::config::PreflightMode::Off
+                || telemetry.is_some()));
+
+    let model: Box<dyn Model> = if !needs_router {
         primary_model
     } else {
         let primary_route = bee::provider::failover::FailoverRoute::new(
             "primary",
             std::sync::Arc::from(primary_model),
         )
-        .with_window(cfg.provider.context_window, cfg.provider.max_tokens);
+        .with_window(cfg.provider.context_window, cfg.provider.max_tokens)
+        .with_auth(
+            cfg.provider.effective_auth_mode(),
+            cfg.provider.cvp_tier.clone(),
+        );
+        let mut named_routes = std::collections::BTreeMap::new();
+        for (alias, profile_model) in &models.profiles {
+            let pcfg = cfg.providers.get(alias);
+            named_routes.insert(
+                alias.clone(),
+                bee::provider::failover::FailoverRoute::new(alias.clone(), profile_model.clone())
+                    .with_window(
+                        pcfg.and_then(|c| c.context_window),
+                        pcfg.and_then(|c| c.max_tokens),
+                    )
+                    .with_auth(
+                        pcfg.map(bee::config::ProviderConfig::effective_auth_mode)
+                            .unwrap_or(bee::config::ProviderAuthMode::Unknown),
+                        pcfg.and_then(|c| c.cvp_tier.clone()),
+                    ),
+            );
+        }
         let mut fallback_routes = Vec::with_capacity(cfg.failover.aliases.len());
         for alias in &cfg.failover.aliases {
-            let fallback_model = models.profiles.get(alias).ok_or_else(|| {
+            let route = named_routes.get(alias).ok_or_else(|| {
                 SessionError::new(
                     format!("[provider.failover] unknown alias '{alias}'"),
                     EX_SOFTWARE,
                 )
             })?;
-            let fallback_cfg = cfg.providers.get(alias);
-            fallback_routes.push(
-                bee::provider::failover::FailoverRoute::new(alias.clone(), fallback_model.clone())
-                    .with_window(
-                        fallback_cfg.and_then(|c| c.context_window),
-                        fallback_cfg.and_then(|c| c.max_tokens),
-                    ),
-            );
+            fallback_routes.push(route.clone());
         }
-        Box::new(bee::provider::failover::FailoverModel::new(
-            primary_route,
-            fallback_routes,
-            cfg.failover.clone(),
-        ))
+        let metrics = bee::metrics::Recorder::new(command, &session_id);
+        Box::new(
+            bee::provider::failover::FailoverModel::new(
+                primary_route,
+                fallback_routes,
+                cfg.failover.clone(),
+            )
+            .with_metrics(metrics)
+            .with_routing(cfg.routing.clone(), named_routes)
+            .with_telemetry(telemetry)
+            .with_scorer(scorer),
+        )
     };
 
     Ok(Session {

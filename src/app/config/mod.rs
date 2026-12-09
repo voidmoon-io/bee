@@ -52,6 +52,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "status",
     "ask_user",
     "task",
+    "refusal_classifier_init",
 ];
 /// Default per-message call cap: `0` means no flat call-count limit (governed by `[breaker]`
 /// progress circuit breaker and dollar backstop, MOON-334). Passing `--budget N` or setting
@@ -97,6 +98,8 @@ pub struct EffectiveConfig {
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
     /// Operator-only `[provider.failover]` chain and retry bounds (MOON-348).
     pub failover: bee::config::FailoverConfig,
+    /// Operator-only `[provider.routing]` refusal-aware reactive + pre-flight routing rules.
+    pub routing: bee::config::RefusalRoutingConfig,
     /// Operator-only `[provider.quota_park]` durable parking thresholds (MOON-348).
     pub quota_park: bee::config::QuotaParkConfig,
     /// `[ask_model] models`: aliases of `providers` that `ask_model` may ask. Every one is checked
@@ -151,6 +154,8 @@ pub struct EffectiveConfig {
     pub breaker: bee::breaker::BreakerConfig,
     /// Operator-only `[siem]` telemetry backend configuration (MOON-360 / MOON-361).
     pub siem: bee::siem_config::SiemConfig,
+    /// Operator-only `[telemetry]` local scrubbed refusal telemetry settings.
+    pub telemetry: bee::config::TelemetryConfig,
 }
 
 /// One thing bee needs and does not have, with the places it could come from.
@@ -185,6 +190,7 @@ pub enum ResolveError {
     Sandbox(String),
     AskModel(String),
     Failover(String),
+    Routing(String),
     Breaker(String),
     Siem(String),
     Incomplete(Vec<MissingRequirement>),
@@ -217,6 +223,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Sandbox(detail) => write!(f, "invalid [sandbox]: {detail}"),
             ResolveError::AskModel(detail) => write!(f, "invalid [ask_model]: {detail}"),
             ResolveError::Failover(detail) => write!(f, "invalid [provider.failover]: {detail}"),
+            ResolveError::Routing(detail) => write!(f, "invalid [provider.routing]: {detail}"),
             ResolveError::Breaker(detail) => write!(f, "invalid [breaker]: {detail}"),
             ResolveError::Siem(detail) => write!(f, "invalid [siem]: {detail}"),
             ResolveError::Incomplete(missing) => {
@@ -247,6 +254,7 @@ struct Merged {
     provider: Option<Sourced>,
     providers: std::collections::BTreeMap<String, Sourced>,
     failover: Option<bee::config::FailoverConfig>,
+    routing: Option<bee::config::RefusalRoutingConfig>,
     quota_park: Option<bee::config::QuotaParkConfig>,
     ask_models: Option<Vec<String>>,
     policy: Option<Sourced>,
@@ -275,6 +283,7 @@ struct Merged {
     snapshots: Option<bool>,
     breaker: bee::breaker::BreakerConfig,
     siem: bee::siem_config::SiemConfig,
+    telemetry: Option<bee::config::TelemetryConfig>,
 }
 
 impl Merged {
@@ -290,6 +299,11 @@ impl Merged {
                 }
                 if let Some(failover) = &p.failover {
                     m.failover = Some(failover.clone());
+                }
+                if let Some(routing) = &p.routing {
+                    let mut r = routing.clone();
+                    r.model_dir = r.model_dir.as_ref().map(|dir| layer.resolve_path(dir));
+                    m.routing = Some(r);
                 }
                 if let Some(quota_park) = p.quota_park {
                     m.quota_park = Some(quota_park);
@@ -425,6 +439,12 @@ impl Merged {
             // Operator-only: a project layer carrying `[siem]` was refused before this point.
             if let Some(s) = &c.siem {
                 m.siem = std::mem::take(&mut m.siem).merge(s.clone());
+            }
+            // Operator-only: a project layer carrying `[telemetry]` was refused before this point.
+            if let Some(t) = &c.telemetry {
+                let mut t = t.clone();
+                t.path = t.path.as_ref().map(|p| layer.resolve_path(p));
+                m.telemetry = Some(t);
             }
         }
 
@@ -636,6 +656,16 @@ pub fn resolve_from_layers(
             )));
         }
     }
+    let routing = m.routing.clone().unwrap_or_default();
+    routing.validate().map_err(ResolveError::Routing)?;
+    for alias in routing.referenced_aliases() {
+        if !providers.contains_key(alias) {
+            return Err(ResolveError::Routing(format!(
+                "'{alias}' is not a configured [providers.{alias}] profile"
+            )));
+        }
+    }
+    let telemetry = m.telemetry.clone().unwrap_or_default();
     let quota_park = m.quota_park.unwrap_or_default();
 
     // f016: an untrusted project configuration (.bee/config.toml) must never become execution
@@ -694,6 +724,7 @@ pub fn resolve_from_layers(
         provider_path,
         providers,
         failover,
+        routing,
         quota_park,
         ask_models,
         policy,
@@ -729,6 +760,7 @@ pub fn resolve_from_layers(
         snapshots: m.snapshots.unwrap_or(false),
         breaker: m.breaker,
         siem: m.siem,
+        telemetry,
     })
 }
 

@@ -38,6 +38,8 @@ async fn ollama_openai_compat_smoke() {
         base_url: Some(base.to_string()),
         model: std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5-coder".to_string()),
         api_key_env: "OPENAI_API_KEY".to_string(),
+        auth_mode: None,
+        cvp_tier: None,
         max_tokens: Some(64),
         temperature: None,
         thinking: None,
@@ -73,6 +75,8 @@ async fn anthropic_smoke() {
         // A cheap current model for the smoke; overridable.
         model: std::env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-haiku-4-5".to_string()),
         api_key_env: "ANTHROPIC_API_KEY".to_string(),
+        auth_mode: None,
+        cvp_tier: None,
         max_tokens: Some(64),
         temperature: None,
         thinking: None,

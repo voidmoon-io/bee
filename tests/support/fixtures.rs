@@ -81,6 +81,7 @@ pub fn tool_turn(text: Option<&str>, calls: &[(&str, &str)]) -> Turn {
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
         usage: None,
+        stop_details: None,
     }
 }
 
@@ -96,6 +97,7 @@ pub fn text_turn(text: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

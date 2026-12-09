@@ -76,6 +76,7 @@ async fn failover_switches_on_transient_strips_foreign_signatures_and_returns_to
                 text: Some("primary recovered".into()),
                 tool_calls: vec![],
                 stop: StopReason::EndTurn,
+                stop_details: None,
                 usage: Some(Usage {
                     input_tokens: 100,
                     output_tokens: 20,
@@ -91,6 +92,7 @@ async fn failover_switches_on_transient_strips_foreign_signatures_and_returns_to
             text: Some("served by fallback".into()),
             tool_calls: vec![],
             stop: StopReason::EndTurn,
+            stop_details: None,
             usage: Some(Usage {
                 input_tokens: 250,
                 output_tokens: 50,

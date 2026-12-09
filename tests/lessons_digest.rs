@@ -375,6 +375,7 @@ async fn durable_session_preserves_cache_stable_system_and_refreshes_lessons_on_
                 tool_calls: vec![call("c1", 1)],
                 reasoning: Vec::new(),
                 stop: StopReason::ToolUse,
+                stop_details: None,
                 usage: None,
             }),
             None, // Simulated crash on turn 2!

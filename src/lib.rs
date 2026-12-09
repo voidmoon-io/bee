@@ -111,6 +111,8 @@ pub mod skills;
 pub mod spend;
 pub mod stuck;
 pub mod supervisor;
+// Local scrubbed refusal telemetry & calibrated refusal-risk scoring.
+pub mod telemetry;
 pub mod tools;
 pub mod transcript;
 // Deterministic cron & event workflows: zero-LLM Monty probes waking agents only on trigger (MOON-344).

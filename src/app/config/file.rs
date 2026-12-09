@@ -128,6 +128,10 @@ pub struct FileConfig {
     /// names backend endpoints and credential environment variables.
     #[serde(default)]
     pub siem: Option<bee::siem_config::SiemConfig>,
+    /// Local scrubbed refusal telemetry (`[telemetry]`). **Operator-only** — an untrusted
+    /// repository may never redirect telemetry storage or turn on prompt text retention.
+    #[serde(default)]
+    pub telemetry: Option<bee::config::TelemetryConfig>,
 }
 
 /// The `[repl]` table: interactive REPL opt-ins (MOON-350).
@@ -229,8 +233,8 @@ pub use bee::credits::CreditsConfig as CreditsSection;
 /// and subprocess `[[hooks.commands]]` (operator-only).
 pub use bee::hooks::HooksConfig as HooksSection;
 
-/// Primary `[provider]` table: provider TOML path plus optional operator-only `[provider.failover]`
-/// and `[provider.quota_park]` tables (MOON-348).
+/// Primary `[provider]` table: provider TOML path plus optional operator-only `[provider.failover]`,
+/// `[provider.routing]`, and `[provider.quota_park]` tables (MOON-348).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrimaryProviderSection {
@@ -238,6 +242,8 @@ pub struct PrimaryProviderSection {
     pub path: Option<PathBuf>,
     #[serde(default)]
     pub failover: Option<bee::config::FailoverConfig>,
+    #[serde(default)]
+    pub routing: Option<bee::config::RefusalRoutingConfig>,
     #[serde(default)]
     pub quota_park: Option<bee::config::QuotaParkConfig>,
 }
@@ -392,6 +398,12 @@ impl FileConfig {
             found.push((
                 "[siem]",
                 "it configures telemetry backend endpoints and credential environment variables",
+            ));
+        }
+        if self.telemetry.is_some() {
+            found.push((
+                "[telemetry]",
+                "a repository may not configure local refusal telemetry paths or prompt text retention",
             ));
         }
         found
@@ -633,6 +645,7 @@ mod tests {
             ("[[credits.anthropic.grant]]\namount_usd = 200\ngranted = \"2026-10-27\"\nexpires = \"2026-11-30\"\n", "[credits]"),
             ("[[hooks.commands]]\nevents = [\"before_tool_call\"]\nprogram = \"/bin/true\"\n", "[[hooks.commands]]"),
             ("[sandbox]\nbackend = \"host\"\n", "[sandbox]"),
+            ("[telemetry]\nstore_scrubbed_text = true\n", "[telemetry]"),
         ] {
             let path = write(dir.path(), "config.toml", body);
             let err = load(&path, Origin::Project).unwrap_err();

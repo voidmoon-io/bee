@@ -71,6 +71,9 @@ enum Cmd {
     Acp(Box<app::acp::AcpArgs>),
     /// Report on recorded LLM usage, cost, and latency.
     Metrics(app::metrics::MetricsArgs),
+    /// Inspect, export, or purge local scrubbed refusal telemetry and test-score prompts locally.
+    #[command(subcommand_required = true)]
+    Telemetry(app::telemetry::TelemetryArgs),
     /// Show prepaid API credit balances, burn pace, and spend-down recommendations.
     Credits(app::credits::CreditsArgs),
     /// Read the project's finding ledger, and adjudicate what is in it.
@@ -229,6 +232,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "acp")]
         Cmd::Acp(args) => app::acp::main(*args),
         Cmd::Metrics(args) => app::metrics::main(args),
+        Cmd::Telemetry(args) => app::telemetry::main(args),
         Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),

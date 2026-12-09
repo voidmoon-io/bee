@@ -37,3 +37,8 @@ Thumbs.db
 
 # Python bytecode (the VM gates import validate_results.py)
 __pycache__/
+.pytest_cache/
+
+# Local ML training virtualenv & scrubbed local corpora / embedding caches
+ml/refusal-classifier/.venv/
+ml/refusal-classifier/data/

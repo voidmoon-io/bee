@@ -574,6 +574,19 @@ impl EpisodeTranscript {
         serde_json::to_string_pretty(self).expect("EpisodeTranscript is always serializable")
     }
 
+    /// Serialize to pretty JSON with known secret shapes (API keys, private keys, JWTs, and
+    /// secret-named variable assignments) redacted via [`rig_core::redact::json`] — including
+    /// JSON-encoded strings such as tool arguments and feedback messages.
+    ///
+    /// Kept separate from [`Self::to_json`] so local forensic/CTF transcripts preserve raw
+    /// evidence while shared/exported artifacts can be scrubbed without extra dependencies.
+    pub fn to_redacted_json(&self) -> String {
+        let mut value =
+            serde_json::to_value(self).expect("EpisodeTranscript is always serializable");
+        rig_core::redact::json(&mut value);
+        serde_json::to_string_pretty(&value).expect("redacted JSON value is always serializable")
+    }
+
     /// Convenience: every denied audit event across the episode — this scope's own, never a
     /// subagent's (see [`audit_tree`](Self::audit_tree)).
     pub fn denials(&self) -> impl Iterator<Item = &AuditEvent> {
@@ -910,5 +923,57 @@ mod tests {
         };
         let dirty_val = serde_json::to_value(&dirty).unwrap();
         assert_eq!(dirty_val["worktree"], "/tmp/bee-wt-1-0");
+    }
+
+    #[test]
+    fn to_redacted_json_scrubs_secrets_without_mutating_raw_to_json() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut t = EpisodeTranscript::setup_error(
+            "demo".into(),
+            "mock/test".into(),
+            EpisodeStatus::ApiError {
+                detail: format!("leaked {secret}"),
+            },
+        );
+        t.turns.push(TranscriptTurn {
+            index: 0,
+            assistant_text: Some("feedback recorded".into()),
+            calls: vec![RecordedCall {
+                parent_call_id: None,
+                call: ToolCall {
+                    id: "c1".into(),
+                    name: "feedback".into(),
+                    arguments: serde_json::json!({
+                        "category": "bug",
+                        "message": "saw GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+                    }),
+                    signature: None,
+                },
+                result: ToolResult::ok("Feedback accepted for this run's transcript."),
+                audit: Vec::new(),
+                proxy_events: Vec::new(),
+                denied_attempt_audit: Vec::new(),
+                denied_attempt_proxy_events: Vec::new(),
+                escalations: Vec::new(),
+                retried: false,
+                timed_out: false,
+                not_run: false,
+                refused_by_hook: None,
+                child: None,
+            }],
+            duration_ms: 1,
+            notes: Vec::new(),
+        });
+
+        let raw = t.to_json();
+        assert!(raw.contains(secret));
+
+        let redacted = t.to_redacted_json();
+        assert!(!redacted.contains(secret), "{redacted}");
+        assert!(
+            !redacted.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{redacted}"
+        );
+        assert!(redacted.contains(rig_core::redact::REDACTED), "{redacted}");
     }
 }

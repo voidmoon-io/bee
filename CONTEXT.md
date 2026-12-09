@@ -5,7 +5,7 @@ Bee runs coding-agent sessions whose tools receive capability-scoped access to a
 ## Language
 
 **User configuration**:
-Protected, operator-owned configuration at `~/.config/bee/config.toml` (honouring `XDG_CONFIG_HOME`) that defines trusted defaults and the maximum authority available to Bee sessions. Project content and agents cannot weaken or widen its authority.
+Protected, operator-owned configuration at `~/.config/bee/config.toml` on Linux and macOS (honouring `XDG_CONFIG_HOME`) and `%APPDATA%\bee\config.toml` on Windows (see ADR-0003) that defines trusted defaults and the maximum authority available to Bee sessions. Project content and agents cannot weaken or widen its authority.
 _Avoid_: Global config, personal config
 
 **Project configuration**:

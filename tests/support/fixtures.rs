@@ -80,6 +80,7 @@ pub fn tool_turn(text: Option<&str>, calls: &[(&str, &str)]) -> Turn {
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
         usage: None,
+        stop_details: None,
     }
 }
 

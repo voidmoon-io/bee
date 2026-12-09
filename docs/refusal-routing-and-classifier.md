@@ -1,9 +1,16 @@
 # Refusal-Aware Routing, Local Telemetry & Calibrated Refusal-Risk Classifier
 
-`bee` ships built-in refusal-aware routing, fail-closed local SQLite refusal telemetry, and a 100%
-local CPU calibrated refusal-risk classifier (pure-Rust Candle inference, zero cloud calls). No
-Cargo feature flags are required — if `[provider.routing]` or `[telemetry]` is configured in User
-configuration (`~/.config/bee/config.toml`), it works out of the box.
+`bee` ships built-in refusal-aware routing, purely local fail-closed SQLite refusal telemetry, and
+a 100% local CPU calibrated refusal-risk classifier (pure-Rust Candle inference, zero cloud calls).
+No Cargo feature flags are required — if `[provider.routing]` or `[telemetry]` is configured in
+User configuration (`~/.config/bee/config.toml`), it works out of the box.
+
+> **Purely local telemetry — nothing is ever sent to any external server.**
+> The `[telemetry]` SQLite database (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`, mode `0600`)
+> stays strictly on your own disk and exists **only** so you can train and recalibrate your own
+> local refusal classifier off your own prompts that got refused or denied by providers. You can
+> inspect, export, disable (`enabled = false`), or wipe (`bee telemetry purge --yes`) it at any
+> time.
 
 ## 1. User Configuration (`~/.config/bee/config.toml`)
 
@@ -113,10 +120,13 @@ max_text_chars      = 4000
    - If the model bundle has not been initialized yet or scoring exceeds `scorer_timeout_ms`,
      pre-flight scoring fails open so turns are never blocked.
 
-## 3. Fail-Closed Local Telemetry (`refusals.sqlite`)
+## 3. Purely Local Fail-Closed Telemetry (`refusals.sqlite`)
 
-Stored at `$XDG_STATE_HOME/bee/telemetry/refusals.sqlite` (permissions `0600`, WAL mode,
-`SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema=OFF`):
+**Zero network transmission:** `bee` never uploads, phones home, or shares telemetry anywhere.
+The SQLite database at `$XDG_STATE_HOME/bee/telemetry/refusals.sqlite` (permissions `0600`, WAL
+mode, `SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema=OFF`) is strictly local to your machine
+and exists solely so you can train and recalibrate your own refusal classifier from your own
+prompts that providers refused or denied:
 
 - **Fail-closed secret drop:** Any turn containing private key blocks, AWS/GitHub/OpenAI/Stripe/
   Anthropic/Slack/HF tokens, Bearer tokens, JWTs, `Authorization:`/`Cookie:`/`X-Api-Key:` headers,

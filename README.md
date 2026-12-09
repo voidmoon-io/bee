@@ -342,7 +342,14 @@ uncommitted turn once `resume_after` elapses.
 Built directly into `bee` (no feature flags required — active whenever configured in User
 configuration at `~/.config/bee/config.toml`), refusal-aware routing pairs category-specific
 reactive failover with an optional, 100% local CPU refusal-risk classifier (pure-Rust Candle
-`BAAI/bge-small-en-v1.5` + calibrated head) and a fail-closed scrubbed SQLite telemetry store:
+`BAAI/bge-small-en-v1.5` + calibrated head).
+
+> **100% local telemetry — zero phone-home:** `[telemetry]` never transmits anything off your
+> machine. It writes strictly to your local SQLite database
+> (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`, mode `0600`) for one purpose only: letting you
+> train and recalibrate your own local refusal classifier off your own prompts that got refused or
+> denied by providers. Secret-bearing turns are dropped fail-closed and PII/target hosts are
+> redacted locally before anything is written.
 
 ```toml
 # ~/.config/bee/config.toml (operator-only; API keys always stay in env vars, never in TOML)

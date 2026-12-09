@@ -96,10 +96,16 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
         .map(|p| p.api_key_env.clone())
         .collect();
 
+    let is_mock = cfg.provider.provider == bee::config::ProviderType::Mock;
     let session_id = bee::session::history::generate_session_id(command);
-    let telemetry =
-        bee::telemetry::TelemetryRecorder::from_config(&cfg.telemetry, &session_id, command);
-    let scorer = if cfg.routing.preflight_mode != bee::config::PreflightMode::Off {
+    // Never pollute the operator's real local refusal telemetry DB or pay Candle load cost on
+    // scripted offline `mock` runs (tests, demos, `bee refine --mock`).
+    let telemetry = (!is_mock)
+        .then(|| {
+            bee::telemetry::TelemetryRecorder::from_config(&cfg.telemetry, &session_id, command)
+        })
+        .flatten();
+    let scorer = if !is_mock && cfg.routing.preflight_mode != bee::config::PreflightMode::Off {
         let model_dir = cfg
             .routing
             .model_dir
@@ -122,9 +128,10 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
     };
 
     let needs_router = !cfg.failover.aliases.is_empty()
-        || !cfg.routing.referenced_aliases().is_empty()
-        || cfg.routing.preflight_mode != bee::config::PreflightMode::Off
-        || telemetry.is_some();
+        || (!is_mock
+            && (!cfg.routing.referenced_aliases().is_empty()
+                || cfg.routing.preflight_mode != bee::config::PreflightMode::Off
+                || telemetry.is_some()));
 
     let model: Box<dyn Model> = if !needs_router {
         primary_model

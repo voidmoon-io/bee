@@ -198,6 +198,7 @@ async fn a_harness_is_refused_without_a_kernel_scope() {
                 reasoning: Vec::new(),
                 stop: StopReason::ToolUse,
                 usage: None,
+                stop_details: None,
             },
             Turn {
                 text: Some("ok".into()),

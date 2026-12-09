@@ -591,6 +591,7 @@ impl Model for FanOutModel {
             reasoning: Vec::new(),
             stop: StopReason::ToolUse,
             usage: None,
+            stop_details: None,
         })
     }
 

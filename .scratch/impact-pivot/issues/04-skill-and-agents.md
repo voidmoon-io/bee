@@ -1,6 +1,6 @@
 # `impact-pivot` skill and the six `pivot-*` agents
 
-Status: in-review (feat/impact-pivot)
+Status: done (merged in PR #82, commit `7574b7b`)
 
 ## Change
 

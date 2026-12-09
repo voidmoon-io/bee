@@ -1,6 +1,6 @@
 # Imported module state fails at codemode suspension
 
-Status: needs-triage
+Status: done (remediated in `src/python.rs` — `checkpoint_snapshot` round-trips `postcard::from_bytes` before any tool call runs and reports `MODULE_CHECKPOINT_ERROR`)
 
 Found by real-model validation (issue 05), 2026-11-01, claude-opus-4-8.
 The initial nested scenario imported `re`, defined a parsing function using it,

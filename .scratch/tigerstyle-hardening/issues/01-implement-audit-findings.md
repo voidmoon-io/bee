@@ -1,6 +1,6 @@
 # Implement the practical TigerStyle audit
 
-Status: ready-for-agent
+Status: done (merged in PR #44, commit `41936c6`)
 
 Created: 2026-10-22
 Implementation: complete. See [implementation and validation evidence](../IMPLEMENTATION.md).

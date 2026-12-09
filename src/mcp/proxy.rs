@@ -51,11 +51,18 @@ fn json_value_kind(v: &Value) -> &'static str {
 }
 
 fn peer_error_to_tool_result(server: &str, tool_name: &str, err: ServiceError) -> ToolResult {
-    let msg = match &err {
-        ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
-            format!("MCP server '{server}' disconnected")
+    let msg = if super::oauth::is_auth_failure(&err) {
+        format!(
+            "MCP server '{server}' rejected its sign-in (expired or revoked) — {}",
+            super::oauth::login_hint(server)
+        )
+    } else {
+        match &err {
+            ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
+                format!("MCP server '{server}' disconnected")
+            }
+            _ => format!("MCP tool '{tool_name}': {err}"),
         }
-        _ => format!("MCP tool '{tool_name}': {err}"),
     };
     ToolResult::error(msg)
 }

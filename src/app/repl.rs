@@ -507,6 +507,23 @@ async fn repl(args: ReplArgs) -> ExitCode {
     }
 
     let model: std::sync::Arc<dyn bee::Model> = std::sync::Arc::from(session.model);
+    let mut model_profiles = vec![bee::repl::ReplModelProfile {
+        alias: "default".to_string(),
+        model_id: model.id().to_string(),
+        context_window: cfg.provider.context_window,
+        max_tokens: cfg.provider.max_tokens,
+        model: model.clone(),
+    }];
+    for (alias, profile_model) in &session.models.profiles {
+        let pcfg = cfg.providers.get(alias);
+        model_profiles.push(bee::repl::ReplModelProfile {
+            alias: alias.clone(),
+            model_id: profile_model.id().to_string(),
+            context_window: pcfg.and_then(|p| p.context_window),
+            max_tokens: pcfg.and_then(|p| p.max_tokens),
+            model: profile_model.clone(),
+        });
+    }
     let judge = cfg
         .breaker
         .judge_provider
@@ -577,6 +594,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         breaker: cfg.breaker.clone(),
         judge,
         lessons_digest,
+        model_profiles,
         ..ReplConfig::default()
     };
 

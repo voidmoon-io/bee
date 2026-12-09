@@ -265,14 +265,21 @@ pub struct Agent {
     /// Workspace isolation (`inherit` by default, or `worktree`).
     pub isolation: AgentIsolation,
     /// Pinned `(dev, ino)` captured at discovery time (f050); `None` only for synthetic test
-    /// fixtures (which still enforce `O_NOFOLLOW`, regular-file check, and [`MAX_SKILL_MD_BYTES`]).
+    /// fixtures (which still enforce `O_NOFOLLOW`, regular-file check, and [`MAX_SKILL_MD_BYTES`])
+    /// and built-in agents compiled directly into bee (`inline_body.is_some()`).
     pub(crate) file_identity: Option<SkillFileIdentity>,
+    /// Instructions compiled into bee for built-in fallback agents (`explore`, `general`).
+    /// Always `None` for on-disk `SKILL.md` agent definitions.
+    pub(crate) inline_body: Option<String>,
 }
 
 impl Agent {
     /// The child's instructions: the body after the frontmatter. Read host-side, never through a
     /// sandbox, anchored to `self.dir` with `O_NOFOLLOW` and pinned inode verification (f050).
     pub fn body(&self) -> std::io::Result<String> {
+        if let Some(body) = &self.inline_body {
+            return Ok(body.clone());
+        }
         read_skill_body(&self.dir, self.file_identity)
     }
 
@@ -589,6 +596,106 @@ impl SkillRegistry {
             reg.scan_root(root, source);
         }
         reg
+    }
+
+    /// Register built-in general-purpose subagents (`explore` and `general`) when the operator has
+    /// not already defined agents with those names in their skill roots.
+    ///
+    /// Operator-authored `SKILL.md` definitions always take precedence. Under enforced policies,
+    /// each built-in agent's requested policy is still strictly attenuated against the parent
+    /// policy (for example, `explore` only requests read access to `:project_root`).
+    pub fn with_builtin_agents(mut self) -> Self {
+        let mut explore_fs = BTreeMap::new();
+        explore_fs.insert(":project_root".to_string(), "read".to_string());
+        self.insert_agent(Agent {
+            name: "explore".to_string(),
+            description: "Read-only codebase investigator: searches files, traces symbols and \
+                          control flow, and returns a concise report with file:line citations."
+                .to_string(),
+            tools: vec![
+                "read_file".into(),
+                "list_directory".into(),
+                "glob".into(),
+                "search".into(),
+            ],
+            optional_tools: vec![
+                "git_log".into(),
+                "ast_grep".into(),
+                "source_pin".into(),
+                "source_read".into(),
+            ],
+            max_spend_usd: None,
+            turn_limit: 12,
+            max_task_bytes: None,
+            account: None,
+            requires: Some(AgentRequires {
+                filesystem: explore_fs,
+                exec: None,
+                net: None,
+            }),
+            dir: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            source: SkillSource::User,
+            runtime: AgentRuntime::Loop,
+            model: None,
+            isolation: AgentIsolation::Inherit,
+            file_identity: None,
+            inline_body: Some(
+                "You are a focused read-only codebase investigator. Answer the delegated question \
+                 thoroughly and concisely using the read-only search and file tools available to \
+                 you. Cite exact file paths and line numbers for every claim, and call `finish` \
+                 with your report when done."
+                    .to_string(),
+            ),
+        });
+
+        let mut general_fs = BTreeMap::new();
+        general_fs.insert(":project_root".to_string(), "write".to_string());
+        self.insert_agent(Agent {
+            name: "general".to_string(),
+            description: "General-purpose subagent for self-contained multi-step tasks: reading, \
+                          editing, running commands/tests, and reporting back a verified summary."
+                .to_string(),
+            tools: vec![
+                "read_file".into(),
+                "list_directory".into(),
+                "glob".into(),
+                "search".into(),
+            ],
+            optional_tools: vec![
+                "write_file".into(),
+                "edit_file".into(),
+                "ensure_line".into(),
+                "bash".into(),
+                "git_log".into(),
+                "ast_grep".into(),
+                "source_pin".into(),
+                "source_read".into(),
+            ],
+            max_spend_usd: None,
+            turn_limit: 16,
+            max_task_bytes: None,
+            account: None,
+            requires: Some(AgentRequires {
+                filesystem: general_fs,
+                exec: None,
+                net: None,
+            }),
+            dir: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            source: SkillSource::User,
+            runtime: AgentRuntime::Loop,
+            model: None,
+            isolation: AgentIsolation::Inherit,
+            file_identity: None,
+            inline_body: Some(
+                "You are a focused subagent executing a self-contained delegated task. Use the \
+                 tools granted to you, verify any changes you make, and call `finish` with a clear \
+                 summary of what you found or changed."
+                    .to_string(),
+            ),
+        });
+        self
     }
 
     fn scan_root(&mut self, root: &Path, source: SkillSource) {
@@ -956,6 +1063,7 @@ fn load_as_agent(
         model,
         isolation,
         file_identity,
+        inline_body: None,
     })
 }
 

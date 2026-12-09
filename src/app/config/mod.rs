@@ -51,6 +51,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "render",
     "status",
     "ask_user",
+    "task",
 ];
 /// Default per-message call cap: `0` means no flat call-count limit (governed by `[breaker]`
 /// progress circuit breaker and dollar backstop, MOON-334). Passing `--budget N` or setting

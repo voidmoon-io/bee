@@ -850,6 +850,19 @@ fn provider_errors_carry_retry_after_and_context_overflow() {
     let bad = to_model_error(bad);
     assert!(matches!(bad, ModelError::Request(_)), "{bad:?}");
     assert!(!crate::context::is_context_overflow(&bad.to_string()));
+
+    let filtered = ProviderError::from_http_response(
+        status(400).unwrap(),
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#,
+    );
+    let filtered = to_model_error(filtered);
+    assert!(
+        matches!(filtered, ModelError::ContentFilter(_)),
+        "{filtered:?}"
+    );
+    assert!(crate::provider::is_content_filter_detail(
+        &filtered.to_string()
+    ));
 }
 
 // --- Thinking, effort and sampling (MOON-291) --------------------------------------------------

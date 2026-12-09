@@ -178,6 +178,11 @@ pub struct Delegation {
     pub max_spend_usd: Option<f64>,
     /// The operator's `[accounts]`: what an agent's `account:` names, and what the others deny.
     pub accounts: Accounts,
+    /// True only when the parent session explicitly ran in unscoped `--host` mode with no policy.
+    /// Allows delegating subagents without failing attenuation against a synthetic empty policy,
+    /// while still enforcing tool-surface containment, depth/turn/spend limits, and emitting the
+    /// honest `UNENFORCED` notice.
+    pub unscoped_host: bool,
 }
 
 impl Delegation {
@@ -195,7 +200,14 @@ impl Delegation {
             models: BTreeMap::new(),
             max_spend_usd: None,
             accounts: Accounts::new(),
+            unscoped_host: false,
         }
+    }
+
+    /// Mark this delegation as belonging to an explicit unscoped `--host` session (no parent policy).
+    pub fn with_unscoped_host(mut self, unscoped_host: bool) -> Self {
+        self.unscoped_host = unscoped_host;
+        self
     }
 
     /// These settings offering the operator's `[accounts]` to agents that declare one.
@@ -382,13 +394,20 @@ async fn run_inner(
             max_depth: cfg.max_depth,
         });
     }
-    let Some(parent_policy) = parent.policy else {
+    let unscoped_host = cfg.unscoped_host && matches!(parent.sandbox, Sandbox::Host(_));
+    let parent_policy_opt = parent.policy;
+    if !unscoped_host && parent_policy_opt.is_none() {
         return refuse(RefusalReason::Unavailable {
             detail: "this loop has no session policy to derive a subagent's from".into(),
         });
-    };
+    }
     // 026: an external harness is a different child — not a loop of bee's.
     if let crate::skills::AgentRuntime::Acp { .. } = &agent.runtime {
+        let Some(parent_policy) = parent_policy_opt else {
+            return refuse(RefusalReason::Unavailable {
+                detail: "external ACP harness subagents require a session policy".into(),
+            });
+        };
         return harness(d, req, parent, agent, parent_policy, depth).await;
     }
     let child_model: &dyn Model = match &agent.model {
@@ -418,17 +437,26 @@ async fn run_inner(
         }
     }
     // FR-009/FR-010: the child's policy is proven ⊆ the parent's before any scope exists.
-    let mut derived = match parent_policy.derive(agent.requested_policy()) {
-        Ok(p) => p,
-        Err(e) => {
-            return refuse(RefusalReason::OverGrant {
-                detail: e.to_string(),
-            })
-        }
+    // In an explicit unscoped `--host` session (no parent policy), the operator opted out of a
+    // kernel policy, so skip attenuation against the synthetic empty policy while still preserving
+    // tool-surface containment, account validation, budgets, and the UNENFORCED warning.
+    let (mut derived, mut escalation_ceiling) = if unscoped_host {
+        let req_policy = agent.requested_policy();
+        (req_policy.clone(), req_policy)
+    } else {
+        let parent_policy = parent_policy_opt.expect("checked above");
+        let derived = match parent_policy.derive(agent.requested_policy()) {
+            Ok(p) => p,
+            Err(e) => {
+                return refuse(RefusalReason::OverGrant {
+                    detail: e.to_string(),
+                })
+            }
+        };
+        (derived, parent_policy.clone())
     };
     // harness-factory 05: an agent on its own account is denied every other one — in its policy,
     // and in the ceiling it may widen to, so no denial can be escalated back into the first account.
-    let mut escalation_ceiling = parent_policy.clone();
     let account_path = match apply_account(&cfg.accounts, agent, &mut derived)
         .and_then(|p| apply_account(&cfg.accounts, agent, &mut escalation_ceiling).map(|_| p))
     {

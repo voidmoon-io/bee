@@ -718,6 +718,10 @@ pub enum CommandAction {
     Handled,
     /// Command produced a prompt to send to the model (`/skill <name>`, `/retry`).
     Send(String),
+    /// Switch the active model profile mid-session (`/model <alias>`).
+    SwitchModel(String),
+    /// Compact older conversation turns on demand (`/compact`).
+    Compact,
     /// End the session (`/quit`, `/exit`).
     Quit,
 }
@@ -966,6 +970,65 @@ pub fn execute_meta_command(
             output.set_verbosity(next);
             output.info(&format!("verbosity: {}", next.as_str()));
             CommandAction::Handled
+        }
+        MetaCommand::Model(None) => {
+            if config.model_profiles.is_empty() {
+                output.info(&format!(
+                    "active model: {model_id}\n\
+                     no secondary profiles configured. Add `[providers.<alias>]` entries in \
+                     ~/.config/bee/config.toml to switch models mid-session."
+                ));
+            } else {
+                let mut lines = vec![format!("models (active: {model_id}):")];
+                for p in &config.model_profiles {
+                    let marker = if p.model_id == model_id { "*" } else { " " };
+                    lines.push(format!("  {marker} {:<16} {}", p.alias, p.model_id));
+                }
+                lines.push("use `/model <alias>` to switch mid-session.".into());
+                output.info(&lines.join("\n"));
+            }
+            CommandAction::Handled
+        }
+        MetaCommand::Model(Some(alias)) => {
+            #[cfg(feature = "durable-sessions")]
+            if config.durable.is_some() {
+                output.error(
+                    "durable sessions bind the session model; start a new session to change it",
+                );
+                return CommandAction::Handled;
+            }
+            let needle = alias.trim();
+            if let Some(profile) = config
+                .model_profiles
+                .iter()
+                .find(|p| p.alias == needle || p.model_id == needle)
+            {
+                CommandAction::SwitchModel(profile.alias.clone())
+            } else if config.model_profiles.is_empty() {
+                output.error(
+                    "no switchable profiles configured; add `[providers.<alias>]` in ~/.config/bee/config.toml",
+                );
+                CommandAction::Handled
+            } else {
+                let available: Vec<&str> = config
+                    .model_profiles
+                    .iter()
+                    .map(|p| p.alias.as_str())
+                    .collect();
+                output.error(&format!(
+                    "unknown model profile '{needle}'. available: {}",
+                    available.join(", ")
+                ));
+                CommandAction::Handled
+            }
+        }
+        MetaCommand::Compact => {
+            #[cfg(feature = "durable-sessions")]
+            if config.durable.is_some() {
+                output.error("durable sessions are not compacted; start a new session instead");
+                return CommandAction::Handled;
+            }
+            CommandAction::Compact
         }
         MetaCommand::Unknown(c) => {
             output.error(&format!("unknown command: {c} (try /help)"));

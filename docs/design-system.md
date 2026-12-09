@@ -1,7 +1,7 @@
 # The Bee TUI Design System
 
 The shared visual language for everything bee prints to a terminal — the REPL chrome, the
-`render` tool, batch/episode output, and the mascot. One vocabulary, drawn from `bee_harness::viz`,
+`render` tool, batch/episode output, and the mascot. One vocabulary, drawn from `bee::viz`,
 so the output reads as a single system whether it's a status dot or the startup banner.
 
 > **Authoritative token spec:** palette, glyphs, status grid, layout primitives, and rendering caps
@@ -33,7 +33,7 @@ These are non-negotiable and already hold across the codebase — keep them hold
    skill metadata are attacker-reachable, and a terminal reads text as a command language — an ESC
    can clear the screen, a `\r` can rewrite the line above, a bidi override can reorder what was
    already drawn. Every such string passes through `safe_text::safe_block`/`safe_line` at the point
-   it enters a front-end (`repl::terminal`'s `ReplOutput` impl; `tui::app::handle_session`), and
+   it enters a front-end (`tui::app::handle_session`, `acp`), and
    only *then* gets styled. Sanitize the payload, then paint it — never the reverse, or the escaping
    would eat bee's own color.
 
@@ -92,13 +92,15 @@ flutter, wink, and settle, for one cycle without bouncing. Both are deterministi
 `OnceLock`; callers supply elapsed time for playback.
 
 The full-screen REPL repeats the greeting every 4.8 seconds while the mascot is idle and visible.
-Its clock pauses offscreen, under help/panel/takeover overlays, and below the terminal's minimum
-size. Held poses sleep until the next visible change, including across loop boundaries. The inline
-REPL uses a static banner to avoid interfering with readline.
+Its clock pauses offscreen, under help/panel/takeover/consent overlays, and below the terminal's minimum
+size. Held poses sleep until the next visible change, including across loop boundaries.
 
-Typed exchange and tool events select thinking, working, finished, waiting, or concerned expressions.
-Completion nods once and settles into an attentive pose; concern also settles without ongoing ticks.
-Errors and kernel denials suppress the completion celebration. Motion-off sessions show a static
+Typed exchange, tool, plan, and semantic `status` events select thinking, working, finished, waiting,
+or concerned expressions. Agent-signalled `status` updates render a sanitized single-line badge in the
+footer and pulse only the footer (never flashing the whole chat pane on routine tool results), with a
+10-second cooldown on milestone celebrations. Bee-derived errors and kernel denials always take
+precedence over agent claims and suppress completion celebrations. Completion nods once and settles into
+an attentive pose; concern also settles without ongoing ticks. Motion-off sessions show a static
 expression, and the header retains a text activity label even when the mascot scrolls out of view.
 See the [sprite contract](../specs/003-visual-render/contracts/sprite-api.md) for the state semantics.
 

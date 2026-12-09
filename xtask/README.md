@@ -48,6 +48,7 @@ into the dependency graph to run three commands would be worse than asking for t
 | `cargo xtask viz-update` | The same, but writes the screenshots to `baselines/` instead of comparing. |
 | `cargo xtask viz-gallery` | Render every `RenderSpec` widget headlessly — ANSI to the terminal and/or SVGs to `xtask/gallery/` — through bee's own `buffer_render`, so what it shows is exactly what the TUI draws. |
 | `cargo xtask viz-screens` | Render the **full TUI** (header · chat · panels · input · footer) at representative states and sizes to SVGs in `xtask/screens/`, through the real `view()` on a headless backend. `--theme <name>` picks a built-in theme (default `catppuccin-mocha`). |
+| `cargo xtask viz-reel` | Drive the real TUI (`App` + `update` + `view` + `tachyonfx` + mascot animations) through a deterministic 5-beat storyboard and encode an embeddable animated GIF at `docs/assets/bee-demo.gif` (via `xtask/scripts/render_reel.py` + `ffmpeg`). Pass `--no-gif` to dump only `xtask/reel/frames.bin`. |
 
 Run these **from the repository root**. Cargo resolves an alias's `--manifest-path` against the
 current directory and has no way to make it repo-relative, so `cargo xtask` from a subdirectory
@@ -123,7 +124,7 @@ Puppeteer driver reads it from there, so there is no second list to keep in sync
 ## Design notes
 
 **`viz-web` does not depend on the bee application package, on purpose.** That crate's tree is tokio, rig-core,
-aya, rustyline and rhai; none of it compiles to wasm32. So the scenes are self-contained
+aya, crossterm and monty; none of it compiles to wasm32. So the scenes are self-contained
 reproductions: the same ratatui widget calls, and the tachyonfx constructors copied out of
 `src/tui/effects.rs` argument for argument — same `GRADIENT_LEN`, same `RANDOMNESS`,
 same `Motion` mapping, same two composites, same durations.

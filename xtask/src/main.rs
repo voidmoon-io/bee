@@ -11,6 +11,7 @@
 //! existence. See `xtask/README.md`.
 
 mod gallery;
+mod reel;
 mod screens;
 mod serve;
 
@@ -77,6 +78,21 @@ enum Cmd {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
+    /// Render a deterministic multi-beat animated demo reel of the real TUI (frames + optional GIF).
+    VizReel {
+        /// Built-in theme to render under (one per process).
+        #[arg(long, default_value = "catppuccin-mocha")]
+        theme: String,
+        /// Directory for intermediate frames (default: xtask/reel).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Output GIF path (default: docs/assets/bee-demo.gif). Pass `--no-gif` to skip encoding.
+        #[arg(long, default_value = "docs/assets/bee-demo.gif")]
+        gif: PathBuf,
+        /// Write only `frames.bin` without running the Python/ffmpeg GIF encoder.
+        #[arg(long)]
+        no_gif: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -100,6 +116,16 @@ fn run() -> Result<ExitCode> {
         }
         Cmd::VizScreens { theme, out_dir } => {
             screens::run(&theme, out_dir.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::VizReel {
+            theme,
+            out_dir,
+            gif,
+            no_gif,
+        } => {
+            let gif_arg = if no_gif { None } else { Some(gif.as_path()) };
+            reel::run(&theme, out_dir.as_deref(), gif_arg)?;
             Ok(ExitCode::SUCCESS)
         }
     }

@@ -119,6 +119,8 @@ fn provider_cfg(
             .then(|| "http://localhost:11434/v1".to_string()),
         model: model.to_string(),
         api_key_env: provider.default_api_key_env().unwrap_or("").to_string(),
+        auth_mode: None,
+        cvp_tier: None,
         max_tokens: Some(4096),
         temperature,
         thinking,
@@ -1575,4 +1577,40 @@ async fn anthropic_static_prefix_uses_one_hour_ttl_and_splits_cache_write_pricin
         (actual_cost - expected_cost).abs() < 1e-12,
         "expected {expected_cost}, got {actual_cost}"
     );
+}
+
+#[tokio::test]
+async fn anthropic_refusal_extracts_structured_stop_details() {
+    let reply = serde_json::json!({
+        "id": "msg_refusal_cyber",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-6",
+        "content": [{"type": "text", "text": "I cannot assist with that request."}],
+        "stop_reason": "refusal",
+        "stop_details": {
+            "type": "refusal",
+            "category": "cyber",
+            "cyber_verification": {
+                "type": "active",
+                "tier": "c"
+            }
+        },
+        "stop_sequence": null,
+        "usage": { "input_tokens": 80, "output_tokens": 12 }
+    });
+    let http = Scripted::json(reply);
+    let anth_cfg = cfg(ProviderType::Anthropic, "claude-opus-4-6");
+    let model = connect(&anth_cfg, &http);
+    let turn = model
+        .complete(&sample_convo(), &[])
+        .await
+        .expect("refusal turn decodes");
+    assert!(turn.is_refusal(), "expected refusal turn: {:?}", turn.stop);
+    assert_eq!(turn.refusal_category().as_deref(), Some("cyber"));
+    let sd = turn.stop_details.expect("structured stop_details present");
+    assert_eq!(sd.detail_type.as_deref(), Some("refusal"));
+    assert_eq!(sd.category.as_deref(), Some("cyber"));
+    assert_eq!(sd.cyber_verification_type.as_deref(), Some("active"));
+    assert_eq!(sd.cyber_verification_tier.as_deref(), Some("c"));
 }

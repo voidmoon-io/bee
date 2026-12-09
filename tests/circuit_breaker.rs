@@ -50,6 +50,7 @@ fn turn(calls: Vec<ToolCall>) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: None,
     }
 }
@@ -60,6 +61,7 @@ fn turn_with_usage(calls: Vec<ToolCall>, usage: Usage) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: Some(usage),
     }
 }
@@ -70,6 +72,7 @@ fn reply(text: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }
@@ -411,6 +414,7 @@ async fn check_step_verdicts_judge_spend_and_metrics_accounting() {
                 reasoning: Vec::new(),
                 stop: StopReason::EndTurn,
                 usage: Some(judge_usage),
+                stop_details: None,
             },
             Turn {
                 text: Some(r#"{"verdict":"continue"}"#.into()),
@@ -418,6 +422,7 @@ async fn check_step_verdicts_judge_spend_and_metrics_accounting() {
                 reasoning: Vec::new(),
                 stop: StopReason::EndTurn,
                 usage: Some(judge_usage),
+                stop_details: None,
             },
             Turn {
                 text: Some(r#"{"verdict":"stop","reason":"missing database credentials"}"#.into()),
@@ -425,6 +430,7 @@ async fn check_step_verdicts_judge_spend_and_metrics_accounting() {
                 reasoning: Vec::new(),
                 stop: StopReason::EndTurn,
                 usage: Some(judge_usage),
+                stop_details: None,
             },
         ])
         .with_id("claude-sonnet-4-6"),
@@ -567,6 +573,7 @@ async fn judge_cost_counts_against_dollar_backstop() {
                 output_tokens: 100_000,
                 ..Usage::default()
             }),
+            stop_details: None,
         }])
         .with_id("claude-sonnet-4-6"),
     );

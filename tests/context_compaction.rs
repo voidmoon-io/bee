@@ -126,6 +126,7 @@ impl Model for TestModel {
                 reasoning: Vec::new(),
                 stop: StopReason::ToolUse,
                 usage: None,
+                stop_details: None,
             })
         } else {
             Ok(text("done", None))
@@ -139,6 +140,7 @@ fn text(t: &str, usage: Option<Usage>) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: StopReason::EndTurn,
+        stop_details: None,
         usage,
     }
 }
@@ -827,6 +829,7 @@ async fn attachments_in_middle_region_are_accounted_for_and_elided() {
                 output_tokens: 20,
                 ..Default::default()
             }),
+            stop_details: None,
         })
         .chain(std::iter::once(text("done", None)))
         .collect();
@@ -991,6 +994,7 @@ async fn oversized_pdf_ends_context_exhausted() {
             reasoning: Vec::new(),
             stop: StopReason::ToolUse,
             usage: None,
+            stop_details: None,
         },
         text("should never run", None),
     ]);
@@ -1048,6 +1052,7 @@ async fn read_file_media_reaches_model_end_to_end() {
             reasoning: Vec::new(),
             stop: StopReason::ToolUse,
             usage: None,
+            stop_details: None,
         },
         text("saw the 800x600 diagram", None),
     ]);
@@ -1120,6 +1125,7 @@ impl Model for CountingSummaryModel {
             tool_calls: Vec::new(),
             reasoning: Vec::new(),
             stop: StopReason::EndTurn,
+            stop_details: None,
             usage: Some(self.usage),
         })
     }

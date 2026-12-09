@@ -1,7 +1,8 @@
 //! Provider configuration (contracts/scenario-schema.md). Declarative, Constitution IV. The key is
 //! named by env var (`api_key_env`), never embedded — FR-018.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -133,6 +134,31 @@ pub enum Effort {
     Max,
 }
 
+/// Authentication / billing channel for a provider route. Used by local refusal-risk telemetry
+/// and the refusal classifier to separate subscription channels (e.g. Claude CVP Defense Access)
+/// from raw API-credit runs or keyless local models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuthMode {
+    ApiKey,
+    AuthToken,
+    OauthSubscription,
+    LocalKeyless,
+    Unknown,
+}
+
+impl ProviderAuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::AuthToken => "auth_token",
+            Self::OauthSubscription => "oauth_subscription",
+            Self::LocalKeyless => "local_keyless",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// A provider selection (which model / endpoint / key var).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -149,6 +175,14 @@ pub struct ProviderConfig {
     /// omitted on hosted providers; optional for `openai-compat` and `mock`.
     #[serde(default)]
     pub api_key_env: String,
+    /// Optional explicit auth channel (`api_key`, `auth_token`, `oauth_subscription`,
+    /// `local_keyless`). Inferred from `provider` and `api_key_env` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<ProviderAuthMode>,
+    /// Optional operator-declared Cyber Verification Program tier (e.g. `"none"`, `"c"`).
+    /// Also recorded automatically from Anthropic `stop_details.cyber_verification.tier` when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvp_tier: Option<String>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     /// The model's context window in tokens, for a model bee's table does not know (025). A
@@ -232,6 +266,177 @@ impl Default for FailoverConfig {
             max_episode_retries: 0,
             quick_retry_max_secs: DEFAULT_QUICK_RETRY_MAX_SECS,
             on_content_filter: true,
+        }
+    }
+}
+
+/// How the pre-flight local refusal-risk classifier acts before a primary model call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightMode {
+    /// Disabled: no pre-flight scoring.
+    #[default]
+    Off,
+    /// Score pre-flight, attach telemetry, and show a non-blocking risk notice in the UI without
+    /// altering route selection.
+    Advisory,
+    /// Automatically pre-route to `preflight_aliases` when `prob >= preflight_threshold` and
+    /// `support >= preflight_min_support`.
+    Route,
+}
+
+/// Out-of-distribution / training-support tier for a calibrated refusal-risk prediction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTier {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl SupportTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+fn default_preflight_threshold() -> f32 {
+    0.70
+}
+
+fn default_preflight_min_support() -> SupportTier {
+    SupportTier::Medium
+}
+
+fn default_scorer_timeout_ms() -> u64 {
+    150
+}
+
+/// Operator-configured refusal-aware routing rules (`[provider.routing]`).
+/// Strictly User configuration only: never allowed in project `.bee/config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalRoutingConfig {
+    /// Ordered `[providers.<alias>]` routes tried on generic refusal / content-filter stops.
+    /// Falls back to `[provider.failover] aliases` when empty.
+    #[serde(default)]
+    pub refusal_aliases: Vec<String>,
+    /// Category-specific fallback chains (e.g. `cyber = ["local-qwen", "openrouter-deepseek"]`).
+    /// Checked before `refusal_aliases` when a refusal reports a matching `stop_details.category`.
+    #[serde(default)]
+    pub category_aliases: BTreeMap<String, Vec<String>>,
+    /// Pre-flight classifier behavior (`off` | `advisory` | `route`).
+    #[serde(default)]
+    pub preflight_mode: PreflightMode,
+    /// Calibrated refusal probability threshold in `[0.0, 1.0]` for pre-flight routing/warnings.
+    #[serde(default = "default_preflight_threshold")]
+    pub preflight_threshold: f32,
+    /// Minimum training-support tier required to auto-reroute in `preflight_mode = "route"`.
+    #[serde(default = "default_preflight_min_support")]
+    pub preflight_min_support: SupportTier,
+    /// Ordered `[providers.<alias>]` routes used when pre-flight risk triggers auto-routing.
+    /// Falls back to `category_aliases["cyber"]`, then `refusal_aliases`, then `failover.aliases`.
+    #[serde(default)]
+    pub preflight_aliases: Vec<String>,
+    /// Directory holding the exported local classifier bundle (`head.json`, plus `model.safetensors`,
+    /// `config.json`, `tokenizer.json` for Candle). Defaults to
+    /// `$XDG_STATE_HOME/bee/models/refusal-classifier/current`.
+    #[serde(default)]
+    pub model_dir: Option<PathBuf>,
+    /// Hard fail-open timeout (ms) for pre-flight scoring; timeouts never block a turn.
+    #[serde(default = "default_scorer_timeout_ms")]
+    pub scorer_timeout_ms: u64,
+}
+
+impl Default for RefusalRoutingConfig {
+    fn default() -> Self {
+        Self {
+            refusal_aliases: Vec::new(),
+            category_aliases: BTreeMap::new(),
+            preflight_mode: PreflightMode::Off,
+            preflight_threshold: default_preflight_threshold(),
+            preflight_min_support: default_preflight_min_support(),
+            preflight_aliases: Vec::new(),
+            model_dir: None,
+            scorer_timeout_ms: default_scorer_timeout_ms(),
+        }
+    }
+}
+
+impl RefusalRoutingConfig {
+    /// All provider aliases referenced by any reactive or pre-flight routing rule.
+    pub fn referenced_aliases(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for a in &self.refusal_aliases {
+            out.push(a.as_str());
+        }
+        for aliases in self.category_aliases.values() {
+            for a in aliases {
+                out.push(a.as_str());
+            }
+        }
+        for a in &self.preflight_aliases {
+            out.push(a.as_str());
+        }
+        out
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.preflight_threshold.is_finite() || !(0.0..=1.0).contains(&self.preflight_threshold)
+        {
+            return Err(format!(
+                "preflight_threshold must be between 0.0 and 1.0, got {}",
+                self.preflight_threshold
+            ));
+        }
+        if self.scorer_timeout_ms == 0 {
+            return Err("scorer_timeout_ms must be greater than 0".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn default_telemetry_enabled() -> bool {
+    true
+}
+
+fn default_telemetry_max_text_chars() -> usize {
+    4000
+}
+
+/// Operator-configured local scrubbed refusal telemetry (`[telemetry]`).
+/// Strictly User configuration only: never allowed in project `.bee/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Record local scrubbed turn outcomes to SQLite (default: `true` when compiled with
+    /// `refusal-telemetry`). Never sends data over the network.
+    #[serde(default = "default_telemetry_enabled")]
+    pub enabled: bool,
+    /// Override SQLite DB path (defaults to `$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`).
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Store fail-closed scrubbed prompt/recent-summary text locally for retraining the classifier
+    /// (default: `false`; when `false`, only salted hashes + numeric structural features are stored).
+    #[serde(default)]
+    pub store_scrubbed_text: bool,
+    /// Maximum characters retained per scrubbed text field when `store_scrubbed_text = true`.
+    #[serde(default = "default_telemetry_max_text_chars")]
+    pub max_text_chars: usize,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_telemetry_enabled(),
+            path: None,
+            store_scrubbed_text: false,
+            max_text_chars: default_telemetry_max_text_chars(),
         }
     }
 }
@@ -366,6 +571,29 @@ impl ProviderConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Effective auth mode for telemetry & refusal-risk features (never inspects secret values).
+    pub fn effective_auth_mode(&self) -> ProviderAuthMode {
+        if let Some(mode) = self.auth_mode {
+            return mode;
+        }
+        match self.provider {
+            ProviderType::Mock => ProviderAuthMode::Unknown,
+            ProviderType::OpenAiCompat if self.api_key_env.trim().is_empty() => {
+                ProviderAuthMode::LocalKeyless
+            }
+            _ => {
+                let env = self.api_key_env.trim();
+                if env.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN") {
+                    ProviderAuthMode::AuthToken
+                } else if !env.is_empty() {
+                    ProviderAuthMode::ApiKey
+                } else {
+                    ProviderAuthMode::LocalKeyless
+                }
+            }
+        }
     }
 
     /// The stable `"<provider>/<model>"` id recorded in the transcript.

@@ -35,6 +35,7 @@ pub mod job;
 pub mod lesson;
 pub mod outcome;
 pub mod plan;
+pub mod refusal_classifier;
 pub mod render;
 #[cfg(feature = "repro")]
 pub mod repro;
@@ -98,6 +99,9 @@ pub const PLAN_TOOLS: &[&str] = &["plan"];
 /// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
 /// capabilities and always proposes candidates that require operator promotion.
 pub const HARNESS_STATE_TOOLS: &[&str] = &["harness_state"];
+
+/// Local refusal-risk classifier initialization & retraining tool (`refusal_classifier_init`).
+pub const REFUSAL_CLASSIFIER_TOOLS: &[&str] = &["refusal_classifier_init"];
 
 /// Interactive clarification tool (`ask_user`). **Not** in headless scenario `DEFAULT_TOOLS`;
 /// enabled by default in interactive configuration (`bee repl` / `bee acp`) and opt-in for
@@ -204,6 +208,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || RUN_TOOLS.contains(&name)
         || PLAN_TOOLS.contains(&name)
         || HARNESS_STATE_TOOLS.contains(&name)
+        || REFUSAL_CLASSIFIER_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
         || RENDER_TOOLS.contains(&name)
@@ -1145,6 +1150,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "harness_state" => Box::new(harness_state::HarnessStateTool::new(
             deps.harness_state_dir.clone(),
         )),
+        "refusal_classifier_init" => Box::new(refusal_classifier::RefusalClassifierInitTool),
         "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
         #[cfg(feature = "consult")]
         "consult" => Box::new(consult::ConsultTool::new(

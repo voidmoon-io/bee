@@ -120,8 +120,9 @@ produce this warning. `bee check` checks kernel support, not policy rules.
 All session commands resolve the same **effective configuration** — explicit flags, then
 `--config <file>`, then project configuration (`.bee/config.toml`), then user configuration
 (`~/.config/bee/config.toml`) — and refuse to start rather than run unenforced by accident.
-Operator-only sections (`[breaker]`, `[credits]`, `[provider.failover]`, `[provider.quota_park]`,
-and widening grants) are refused in untrusted project configuration. A session with no policy needs
+Operator-only sections (`[breaker]`, `[credits]`, `[provider.failover]`, `[provider.routing]`,
+`[provider.quota_park]`, `[telemetry]`, and widening grants) are refused in untrusted project
+configuration. A session with no policy needs
 an explicit `--host` (or `--sandbox host`), which says out loud that tools will run as hardened
 host processes with no kernel scope. See
 [ADR-0001](docs/adr/0001-configuration-files-are-optional.md) and
@@ -335,6 +336,64 @@ blocks and preserves Gemini function-call thought signatures cleanly, strips eve
 var from sandboxed tool children, and attributes cost per route. In durable sessions, long `429`
 windows commit a `Parked` state (`--wait-on-park` to wait inline) and resume from the exact
 uncommitted turn once `resume_after` elapses.
+
+### Refusal-aware routing, local telemetry & calibrated refusal-risk classifier
+
+Built directly into `bee` (no feature flags required — active whenever configured in User
+configuration at `~/.config/bee/config.toml`), refusal-aware routing pairs category-specific
+reactive failover with an optional, 100% local CPU refusal-risk classifier (pure-Rust Candle
+`BAAI/bge-small-en-v1.5` + calibrated head).
+
+> **100% local telemetry — zero phone-home:** `[telemetry]` never transmits anything off your
+> machine. It writes strictly to your local SQLite database
+> (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`, mode `0600`) for one purpose only: letting you
+> train and recalibrate your own local refusal classifier off your own prompts that got refused or
+> denied by providers. Secret-bearing turns are dropped fail-closed and PII/target hosts are
+> redacted locally before anything is written.
+
+```toml
+# ~/.config/bee/config.toml (operator-only; API keys always stay in env vars, never in TOML)
+[provider]
+path = "provider.toml"
+
+[providers.openrouter-deepseek]
+path = "providers/openrouter-deepseek.toml"   # api_key_env = "OPENROUTER_API_KEY"
+
+[providers.local-qwen]
+path = "providers/local-qwen.toml"            # keyless local Ollama / vLLM
+
+[provider.routing]
+refusal_aliases       = ["openrouter-deepseek", "local-qwen"]
+preflight_mode        = "advisory"            # "off" | "advisory" | "route"
+preflight_threshold   = 0.70                  # calibrated 0.0–1.0 refusal probability
+preflight_min_support = "medium"              # "low" | "medium" | "high" (suppresses OOD reroutes)
+preflight_aliases     = ["local-qwen"]
+
+[provider.routing.category_aliases]
+cyber = ["local-qwen", "openrouter-deepseek"] # jump directly on Anthropic stop_details.category = "cyber"
+
+[telemetry]
+enabled             = true                    # local SQLite at $XDG_STATE_HOME/bee/telemetry/refusals.sqlite
+store_scrubbed_text = true                    # opt-in (default: false); secret-bearing turns are dropped fail-closed
+```
+
+- **Mid-stream & HTTP refusal failover:** `FailoverModel` extracts structured `StopDetails`
+  (including Anthropic `stop_details.category = "cyber"` and `cyber_verification.{type,tier}`),
+  peeks early stream deltas when refusal fallbacks exist so mid-stream refusals transparently
+  switch to the matching fallback route before polluting UI output or conversation history.
+- **Initialize or retrain your local classifier** via the CLI or the `refusal_classifier_init`
+  agent tool (both share the same initialization/verification pipeline):
+  ```bash
+  bee telemetry init              # initialize refusals.sqlite + train/verify local Candle bundle
+  bee telemetry init --retrain    # re-ingest new local outcomes & re-export calibrated bundle
+  bee telemetry stats             # inspect recorded turns, refusals, secret drops & reroutes
+  bee telemetry score --prompt "Verify SQLi PoC on authorized staging app"
+  bee telemetry export --out turns.jsonl
+  bee telemetry purge --yes
+  ```
+- See [`docs/refusal-routing-and-classifier.md`](docs/refusal-routing-and-classifier.md) for the
+  full provider-profile templates, fail-closed scrubbing invariants, calibration gates, and local
+  training pipeline details.
 
 ### Background bash jobs
 

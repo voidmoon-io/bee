@@ -42,6 +42,7 @@ fn turn_with_usage(calls: Vec<ToolCall>, usage: Usage) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: Some(usage),
     }
 }

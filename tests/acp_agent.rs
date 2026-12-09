@@ -53,6 +53,7 @@ fn tool_turn(id: &str, name: &str, args: serde_json::Value) -> Turn {
         reasoning: Vec::new(),
         stop: ModelStop::ToolUse,
         usage: None,
+        stop_details: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn text_turn(t: &str) -> Turn {
         tool_calls: Vec::new(),
         reasoning: Vec::new(),
         stop: ModelStop::EndTurn,
+        stop_details: None,
         usage: None,
     }
 }

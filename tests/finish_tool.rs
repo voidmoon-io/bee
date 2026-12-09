@@ -44,6 +44,7 @@ fn turn(calls: Vec<ToolCall>) -> Turn {
         tool_calls: calls,
         reasoning: Vec::new(),
         stop: StopReason::ToolUse,
+        stop_details: None,
         usage: None,
     }
 }

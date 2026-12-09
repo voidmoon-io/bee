@@ -101,6 +101,9 @@ pub mod source;
 pub mod security;
 // The Session builder: one assembly of a session for every entry point (024 FR-006).
 pub mod session;
+// Portable purple teaming telemetry adapters and observation store (MOON-356 / MOON-358).
+#[cfg(feature = "purple")]
+pub mod siem;
 pub mod skills;
 pub mod spend;
 pub mod stuck;

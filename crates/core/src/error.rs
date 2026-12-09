@@ -60,6 +60,8 @@ pub enum CompileError {
     ZeroLimit(String),
     #[error("[policy.limits] invalid {0}: {1}")]
     InvalidLimit(String, String),
+    #[error("[policy.siem] invalid configuration: {0}")]
+    InvalidSiem(String),
     #[error(
         "relative or traversal filesystem path '{0}' is not allowed \
          (must be absolute or start with ':project_root' or '~' without '..' components)"

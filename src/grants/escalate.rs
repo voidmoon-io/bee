@@ -484,6 +484,7 @@ mod tests {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            siem: None,
             limits: Default::default(),
         };
         for (path, a) in fs {

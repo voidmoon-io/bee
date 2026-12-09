@@ -297,6 +297,7 @@ impl Agent {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            siem: None,
             limits: Default::default(),
         };
         if let Some(r) = &self.requires {

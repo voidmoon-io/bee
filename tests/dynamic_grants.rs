@@ -124,6 +124,7 @@ fn policy(name: &str, fs: &[(&str, Access)]) -> Policy {
         defaults: Default::default(),
         exfiltration: Default::default(),
         http: None,
+        siem: None,
         limits: Default::default(),
     };
     for (path, a) in fs {

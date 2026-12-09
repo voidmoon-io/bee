@@ -85,6 +85,7 @@ impl Policy {
         self.check_exec(&request)?;
         self.check_network(&request)?;
         self.check_http(&request)?;
+        self.check_siem(&request)?;
         self.check_limits(&request)?;
         // Exfiltration: monotonic via `inherit_restrictions` (a child inherits the parent's
         // enabled flag and every sensitive path; it may only add paths or enable detection).
@@ -255,6 +256,22 @@ impl Policy {
             }
         }
 
+        // Telemetry (`[policy.siem]`, MOON-359): positive capability. A child that omits
+        // `[policy.siem]` gets no telemetry access (strict narrowing). When both parent and child
+        // declare `[policy.siem]`, any cap the child omitted inherits the parent's effective cap so
+        // silence can never widen a limit back to a larger default.
+        if let (Some(parent), Some(siem)) = (&self.siem, child.siem.as_mut()) {
+            if siem.max_window.is_none() {
+                siem.max_window = Some(parent.effective_max_window());
+            }
+            if siem.max_rows.is_none() {
+                siem.max_rows = Some(parent.effective_max_rows());
+            }
+            if siem.scan_bytes.is_none() {
+                siem.scan_bytes = Some(parent.effective_scan_bytes());
+            }
+        }
+
         child
     }
 
@@ -406,6 +423,77 @@ impl Policy {
                 return Err(AttenuationError::new(
                     format!("http.limits.{name}"),
                     "limit exceeds the parent's",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `[policy.siem]` subset rules (MOON-359).
+    ///
+    /// Telemetry access is an explicit positive capability: omitting `[policy.siem]` in a child
+    /// narrows to no telemetry access. If a child declares `[policy.siem]`, the parent must also
+    /// declare it and every requested backend, source, and numeric ceiling must be a subset of the
+    /// parent's.
+    fn check_siem(&self, request: &Policy) -> Result<(), AttenuationError> {
+        let Some(child) = &request.siem else {
+            return Ok(());
+        };
+        let Some(parent) = &self.siem else {
+            return Err(AttenuationError::new(
+                "siem",
+                "parent holds no [policy.siem] telemetry capability",
+            ));
+        };
+        if let Err(reason) = child.validate() {
+            return Err(AttenuationError::new("siem", reason));
+        }
+        for backend in &child.backends {
+            if !parent.backends.contains(backend) {
+                return Err(AttenuationError::new(
+                    format!("siem.backends:{backend}"),
+                    "backend not in parent's [policy.siem] backends",
+                ));
+            }
+        }
+        for source in &child.sources {
+            if !parent.sources.contains(source) {
+                return Err(AttenuationError::new(
+                    format!("siem.sources:{source}"),
+                    "source not in parent's [policy.siem] sources",
+                ));
+            }
+        }
+        if let Some(w) = child.max_window {
+            if w > parent.effective_max_window() {
+                return Err(AttenuationError::new(
+                    "siem.max_window",
+                    format!(
+                        "child max_window ({w}s) exceeds parent's ({}s)",
+                        parent.effective_max_window()
+                    ),
+                ));
+            }
+        }
+        if let Some(r) = child.max_rows {
+            if r > parent.effective_max_rows() {
+                return Err(AttenuationError::new(
+                    "siem.max_rows",
+                    format!(
+                        "child max_rows ({r}) exceeds parent's ({})",
+                        parent.effective_max_rows()
+                    ),
+                ));
+            }
+        }
+        if let Some(b) = child.scan_bytes {
+            if b > parent.effective_scan_bytes() {
+                return Err(AttenuationError::new(
+                    "siem.scan_bytes",
+                    format!(
+                        "child scan_bytes ({b}) exceeds parent's ({})",
+                        parent.effective_scan_bytes()
+                    ),
                 ));
             }
         }

@@ -222,10 +222,10 @@ impl ResourceLimits {
     }
 }
 
-fn parse_memory_bytes(s: &str) -> Result<u64, String> {
+fn parse_byte_size(field: &str, s: &str) -> Result<u64, String> {
     let t = s.trim();
     if t.is_empty() {
-        return Err("memory_max must not be empty".into());
+        return Err(format!("{field} must not be empty"));
     }
     let split = t
         .bytes()
@@ -233,11 +233,11 @@ fn parse_memory_bytes(s: &str) -> Result<u64, String> {
         .unwrap_or(t.len());
     let (num_str, unit) = t.split_at(split);
     if num_str.is_empty() {
-        return Err(format!("'{s}': invalid memory_max size"));
+        return Err(format!("'{s}': invalid {field} size"));
     }
     let value: u64 = num_str
         .parse()
-        .map_err(|_| format!("'{s}': invalid memory_max number"))?;
+        .map_err(|_| format!("'{s}': invalid {field} number"))?;
     let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "b" => 1,
         "k" | "ki" | "kib" => 1024,
@@ -248,11 +248,272 @@ fn parse_memory_bytes(s: &str) -> Result<u64, String> {
         "mb" => 1_000_000,
         "gb" => 1_000_000_000,
         "tb" => 1_000_000_000_000,
-        other => return Err(format!("'{s}': unknown memory_max unit '{other}'")),
+        other => return Err(format!("'{s}': unknown {field} unit '{other}'")),
     };
     value
         .checked_mul(mult)
-        .ok_or_else(|| format!("'{s}': memory_max overflows u64"))
+        .ok_or_else(|| format!("'{s}': {field} overflows u64"))
+}
+
+fn parse_memory_bytes(s: &str) -> Result<u64, String> {
+    parse_byte_size("memory_max", s)
+}
+
+/// Parse a duration string like `"30s"`, `"15m"`, `"6h"`, `"1d"`, `"1h30m"`, or plain seconds
+/// into whole seconds.
+pub fn parse_duration_secs(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("duration must not be empty".into());
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return t
+            .parse::<u64>()
+            .map_err(|_| format!("'{s}': invalid duration seconds"));
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    let mut total: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("'{s}': expected digits before duration unit"));
+        }
+        let num: u64 = t[num_start..i]
+            .parse()
+            .map_err(|_| format!("'{s}': invalid duration number"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &t[unit_start..i];
+        let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+            "s" | "sec" | "secs" => 1,
+            "m" | "min" | "mins" => 60,
+            "h" | "hr" | "hrs" => 3_600,
+            "d" | "day" | "days" => 86_400,
+            other => return Err(format!("'{s}': unknown duration unit '{other}'")),
+        };
+        let part = num
+            .checked_mul(mult)
+            .ok_or_else(|| format!("'{s}': duration overflows u64"))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| format!("'{s}': duration overflows u64"))?;
+    }
+    Ok(total)
+}
+
+fn deserialize_duration_secs<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct DurationVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for DurationVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-negative duration in seconds or human string like \"6h\" or \"30m\"")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom("max_window must not be negative"));
+            }
+            Ok(Some(v as u64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            parse_duration_secs(v).map(Some).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(DurationVisitor)
+}
+
+fn deserialize_scan_bytes<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ScanBytesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ScanBytesVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a non-negative byte count or human size string like \"512MiB\" or \"2GiB\"",
+            )
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom("scan_bytes must not be negative"));
+            }
+            Ok(Some(v as u64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            parse_byte_size("scan_bytes", v)
+                .map(Some)
+                .map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(ScanBytesVisitor)
+}
+
+/// Default `[policy.siem].max_window` ceiling (1 hour) when omitted on a root policy.
+pub const DEFAULT_SIEM_MAX_WINDOW_SECS: u64 = 3_600;
+/// Default `[policy.siem].max_rows` cap per query when omitted on a root policy.
+pub const DEFAULT_SIEM_MAX_ROWS: u32 = 500;
+/// Default `[policy.siem].scan_bytes` budget per session (512 MiB) when omitted on a root policy.
+pub const DEFAULT_SIEM_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// `[policy.siem]` — attenuated telemetry query capability (MOON-359).
+///
+/// Telemetry access is an explicit positive capability: a session with no `[policy.siem]` block
+/// cannot query any backend. Unknown keys are a parse error (fail closed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiemPolicy {
+    /// Configured telemetry backend identifiers this session may query.
+    #[serde(default)]
+    pub backends: Vec<String>,
+    /// Logical log source names this session may query.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Maximum query time window in seconds. Accepts integer seconds or human strings like `"6h"`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_duration_secs"
+    )]
+    pub max_window: Option<u64>,
+    /// Maximum rows returned per query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u32>,
+    /// Maximum bytes scanned per session. Accepts integer bytes or human strings like `"2GiB"`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_scan_bytes"
+    )]
+    pub scan_bytes: Option<u64>,
+}
+
+impl SiemPolicy {
+    /// Effective `max_window` ceiling in seconds (configured value or default).
+    pub fn effective_max_window(&self) -> u64 {
+        self.max_window.unwrap_or(DEFAULT_SIEM_MAX_WINDOW_SECS)
+    }
+
+    /// Effective per-query row cap (configured value or default).
+    pub fn effective_max_rows(&self) -> u32 {
+        self.max_rows.unwrap_or(DEFAULT_SIEM_MAX_ROWS)
+    }
+
+    /// Effective per-session scan byte budget (configured value or default).
+    pub fn effective_scan_bytes(&self) -> u64 {
+        self.scan_bytes.unwrap_or(DEFAULT_SIEM_SCAN_BYTES)
+    }
+
+    /// Structural validation of `[policy.siem]`. Fails closed on empty allowlists, malformed or
+    /// duplicate identifiers, and zero limits.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.backends.is_empty() {
+            return Err("backends must not be empty when [policy.siem] is present".into());
+        }
+        if self.sources.is_empty() {
+            return Err("sources must not be empty when [policy.siem] is present".into());
+        }
+        validate_siem_names("backends", &self.backends)?;
+        validate_siem_names("sources", &self.sources)?;
+        if self.max_window == Some(0) {
+            return Err("max_window must be greater than zero".into());
+        }
+        if self.max_rows == Some(0) {
+            return Err("max_rows must be greater than zero".into());
+        }
+        if self.scan_bytes == Some(0) {
+            return Err("scan_bytes must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+fn validate_siem_names(field: &str, names: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if name.is_empty()
+            || name.trim() != name
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err(format!(
+                "{field} entry '{name}' must be non-empty ASCII [A-Za-z0-9._:-] with no whitespace"
+            ));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(format!("duplicate entry '{name}' in {field}"));
+        }
+    }
+    Ok(())
 }
 
 fn deserialize_memory_max<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -333,6 +594,10 @@ pub struct Policy {
     /// hosts (contracts/policy-http.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpPolicy>,
+    /// Telemetry / SIEM query capability (MOON-359). Absent ⇒ the session cannot query any
+    /// telemetry backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siem: Option<SiemPolicy>,
     /// Cgroup v2 resource limits (`pids.max`, `memory.max`, `cpu.max`).
     #[serde(default)]
     pub limits: ResourceLimits,
@@ -564,6 +829,10 @@ impl Policy {
                     "policy.limits.cpu_max quota_us and period_us must each be >= 1000".into(),
                 ));
             }
+        }
+        if let Some(siem) = &self.siem {
+            siem.validate()
+                .map_err(|e| PolicyError::Invalid(format!("policy.siem: {e}")))?;
         }
         Ok(())
     }

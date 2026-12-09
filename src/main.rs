@@ -453,6 +453,13 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
             return ExitCode::from(EX_POLICY);
         }
     }
+    let compiled_siem = match effective.compile_siem() {
+        Ok(siem) => siem,
+        Err(e) => {
+            eprintln!("compile error: {e}");
+            return ExitCode::from(EX_POLICY);
+        }
+    };
     if let Err(e) = EnforcementPlan::prepare(&compiled, effective.mode.into()) {
         eprintln!("enforcement plan error: {e}");
         return ExitCode::from(EX_POLICY);
@@ -462,6 +469,16 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
         println!("attenuation OK: child is a runnable subset of parent");
     } else {
         println!("policy '{}' is valid and runnable", effective.name);
+    }
+    if let Some(siem) = compiled_siem {
+        println!(
+            "siem: backends=[{}] sources=[{}] max_window={}s max_rows={} scan_bytes={}",
+            siem.backends.join(", "),
+            siem.sources.join(", "),
+            siem.max_window_secs,
+            siem.max_rows,
+            siem.scan_bytes
+        );
     }
     ExitCode::SUCCESS
 }

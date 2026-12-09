@@ -19,6 +19,7 @@ pub(crate) fn empty_policy() -> Policy {
         network: Default::default(),
         exfiltration: Default::default(),
         http: None,
+        siem: None,
         limits: Default::default(),
     }
 }

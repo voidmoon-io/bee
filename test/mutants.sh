@@ -17,6 +17,8 @@
 #                crates/core/src/compiler.rs      against bee's tests/http_policy.rs, where the
 #                                                 HttpScope build is tested end to end. A mutant
 #                                                 either http group catches counts as caught.
+#   siem-scope   crates/core/src/compiler.rs      compile_siem*, CompiledSiem::check_query,
+#                crates/core/src/siem.rs          BackendCapabilities, QueryWindow (tests: bee-core)
 #   proxy-scope  src/proxy_scope.rs               Admissions, the resolve-and-admit bookkeeping;
 #                                                 `live::` needs a kernel and is excluded
 #                                                 (tests: bee --lib)
@@ -63,7 +65,7 @@ export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 
 jobs=${MUTANTS_JOBS:-1}
 out_root=${MUTANTS_OUT:-target/mutants}
-all_groups=(matcher attenuation http-scope http-scope-bee proxy-scope grants delegate)
+all_groups=(matcher attenuation http-scope http-scope-bee siem-scope proxy-scope grants delegate)
 
 groups=()
 extra=()
@@ -101,6 +103,11 @@ group_args() {
             # cargo-mutants runs the baseline against the mutated package (bee-core), which has no
             # `http_policy` target; the unmutated tree passes it in CI, so skip the baseline.
             --baseline=skip --timeout=120)
+        ;;
+    siem-scope)
+        args=(--workspace -f crates/core/src/compiler.rs -f crates/core/src/siem.rs
+            --test-package bee-core
+            -F 'compile_siem' -F 'CompiledSiem::' -F 'BackendCapabilities::' -F 'QueryWindow::')
         ;;
     proxy-scope)
         args=(-f src/proxy_scope.rs -E 'live::'

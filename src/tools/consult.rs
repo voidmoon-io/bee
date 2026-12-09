@@ -737,6 +737,7 @@ mod tests {
             network: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            siem: None,
             limits: Default::default(),
         };
         p.exec.allow = allow.iter().map(|s| (*s).to_string()).collect();

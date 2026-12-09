@@ -180,6 +180,9 @@ impl Policy {
             sensitive.push(lower_resolved_pattern(&resolved, AccessMode::READ)?);
         }
 
+        // Validate `[policy.siem]` (MOON-359) so a bad telemetry policy always refuses to start.
+        let _ = self.compile_siem()?;
+
         Ok(CompiledPolicy {
             mode: self.mode,
             fs,
@@ -363,6 +366,75 @@ impl Policy {
             },
         })
     }
+
+    /// Compile `[policy.siem]` into an enforceable telemetry capability (`CompiledSiem`) — MOON-359.
+    /// `Ok(None)` when the section is absent (no telemetry access).
+    pub fn compile_siem(&self) -> Result<Option<CompiledSiem>, CompileError> {
+        let Some(siem) = &self.siem else {
+            return Ok(None);
+        };
+        siem.validate().map_err(CompileError::InvalidSiem)?;
+        Ok(Some(CompiledSiem {
+            backends: siem.backends.clone(),
+            sources: siem.sources.clone(),
+            max_window_secs: siem.effective_max_window(),
+            max_rows: siem.effective_max_rows(),
+            scan_bytes: siem.effective_scan_bytes(),
+        }))
+    }
+
+    /// Compile the confined kernel scope for `bee siem-worker` (MOON-359 / MOON-361): network
+    /// egress **only** to the resolved configured backend `HostPort`s, zero filesystem writes, and
+    /// reduced filesystem reads (same read-deny rules as [`proxy_scope_fs`]).
+    ///
+    /// `Ok(None)` when `[policy.siem]` is absent. Fails closed if `[policy.siem]` is active but no
+    /// backend endpoints are provided.
+    pub fn compile_siem_worker_scope(
+        &self,
+        r: &dyn Resolver,
+        worker_exe: &std::path::Path,
+        backend_endpoints: &[crate::policy::HostPort],
+    ) -> Result<Option<CompiledPolicy>, CompileError> {
+        let Some(_compiled) = self.compile_siem()? else {
+            return Ok(None);
+        };
+        if backend_endpoints.is_empty() {
+            return Err(CompileError::InvalidSiem(
+                "at least one resolved backend endpoint is required for the siem worker scope"
+                    .into(),
+            ));
+        }
+        let mut net: Vec<CompiledNet> = Vec::new();
+        for ep in backend_endpoints {
+            let mut resolved = r.resolve_host(&ep.host)?;
+            resolved.sort();
+            resolved.dedup();
+            for addr in resolved {
+                let rule = CompiledNet {
+                    addr,
+                    port: ep.port,
+                };
+                if !net.contains(&rule) {
+                    net.push(rule);
+                }
+            }
+        }
+        Ok(Some(CompiledPolicy {
+            mode: self.mode,
+            fs: proxy_scope_fs(r, worker_exe),
+            exec: vec![CompiledExec {
+                path: worker_exe.as_os_str().as_encoded_bytes().to_vec(),
+                pin_inode: false,
+                identity: None,
+            }],
+            net,
+            exfiltration_enabled: false,
+            sensitive: Vec::new(),
+            fs_write_default_deny: true,
+            proxy_loopback_required: false,
+            limits: ResourceLimits::default(),
+        }))
+    }
 }
 
 /// The proxy scope's filesystem rules (research R2).
@@ -471,6 +543,80 @@ pub fn with_harness_exec(
         });
     }
     tool
+}
+
+/// Output of [`Policy::compile_siem`]: the validated telemetry query capability enforced before
+/// any request reaches a backend (MOON-359).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompiledSiem {
+    pub backends: Vec<String>,
+    pub sources: Vec<String>,
+    pub max_window_secs: u64,
+    pub max_rows: u32,
+    pub scan_bytes: u64,
+}
+
+impl CompiledSiem {
+    /// Enforce `[policy.siem]` on `query` before it reaches any backend.
+    ///
+    /// Checks allowed backends, allowed sources, window ceiling, row cap, and remaining session
+    /// scan budget. Any violation fails closed with [`crate::siem::TelemetryError::CouldNotRun`]
+    /// (`PolicyRefused`).
+    pub fn check_query(
+        &self,
+        query: &crate::siem::TypedQuery,
+        scanned_bytes_so_far: u64,
+    ) -> Result<(), crate::siem::TelemetryError> {
+        if !self.backends.iter().any(|b| b == &query.backend) {
+            return Err(crate::siem::TelemetryError::policy_refused(
+                "backends",
+                format!(
+                    "backend '{}' is not in [policy.siem].backends ({})",
+                    query.backend,
+                    self.backends.join(", ")
+                ),
+            ));
+        }
+        if !self.sources.iter().any(|s| s == &query.source) {
+            return Err(crate::siem::TelemetryError::policy_refused(
+                "sources",
+                format!(
+                    "source '{}' is not in [policy.siem].sources ({})",
+                    query.source,
+                    self.sources.join(", ")
+                ),
+            ));
+        }
+        let duration_secs = query.window.duration_secs()?;
+        if duration_secs > self.max_window_secs {
+            return Err(crate::siem::TelemetryError::policy_refused(
+                "max_window",
+                format!(
+                    "requested window {duration_secs}s exceeds [policy.siem].max_window ({}s)",
+                    self.max_window_secs
+                ),
+            ));
+        }
+        if query.limit == 0 || query.limit > self.max_rows {
+            return Err(crate::siem::TelemetryError::policy_refused(
+                "max_rows",
+                format!(
+                    "requested limit {} is outside 1..={} ([policy.siem].max_rows)",
+                    query.limit, self.max_rows
+                ),
+            ));
+        }
+        if scanned_bytes_so_far >= self.scan_bytes {
+            return Err(crate::siem::TelemetryError::policy_refused(
+                "scan_bytes",
+                format!(
+                    "session scan budget exhausted ({scanned_bytes_so_far} >= {} bytes)",
+                    self.scan_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Output of [`Policy::compile_http`]: what the kernel installs for the proxy, and what the proxy

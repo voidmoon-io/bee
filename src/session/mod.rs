@@ -78,6 +78,8 @@ pub struct Session {
     pub http: Option<crate::intercept::session::HttpSession>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<crate::mcp::McpBridge>>,
+    /// True when the operator explicitly started an unscoped `--host` session with no policy.
+    unscoped_host: bool,
     closed: bool,
     /// Each teardown stage, in the order it ran (`test-support` only).
     #[cfg(feature = "test-support")]
@@ -118,6 +120,7 @@ impl Session {
         self.registry.contains("task").then(|| {
             crate::delegate::Delegation::new(self.skills.clone(), progress)
                 .with_models(self.models.profiles.clone())
+                .with_unscoped_host(self.unscoped_host)
         })
     }
 
@@ -273,7 +276,13 @@ async fn build_from(
     }
 
     // 2. Skills, the same discovery for every entry point. A malformed skill warns; it never aborts.
-    let skills = Arc::new(SkillRegistry::discover(&spec.skill_roots));
+    //    When the session requests `task`, include built-in fallback agents (`explore`, `general`)
+    //    without overriding any operator-authored agent of the same name.
+    let mut discovered = SkillRegistry::discover(&spec.skill_roots);
+    if spec.tools.iter().any(|t| t == "task") {
+        discovered = discovered.with_builtin_agents();
+    }
+    let skills = Arc::new(discovered);
     for w in skills.warnings() {
         report(&format!(
             "skill warning: {}: {}",
@@ -440,6 +449,7 @@ async fn build_from(
     };
     let system_prompt = crate::repl::effective_system_prompt(&base_prompt, &registry);
 
+    let unscoped_host = spec.enforcement == Enforcement::Host && spec.policy.is_none();
     Ok(Session {
         sandbox,
         registry,
@@ -454,6 +464,7 @@ async fn build_from(
         http,
         #[cfg(feature = "mcp")]
         mcp,
+        unscoped_host,
         closed: false,
         #[cfg(feature = "test-support")]
         teardown_log: Arc::default(),

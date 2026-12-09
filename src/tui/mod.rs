@@ -117,16 +117,19 @@ pub async fn run(
         resume_durable,
     } = open_session(&mut app, model.id(), registry, config);
     refresh_durable_size(&mut app, config).await;
+    // Active model override when the operator switches profiles via `/model <alias>`.
+    let mut active_model_override: Option<Arc<dyn Model>> = None;
 
     let mut events = EventStream::new();
     // An unfinished durable submission resumes before any new input is taken.
     if resume_durable {
+        let active_model: &dyn Model = active_model_override.as_deref().unwrap_or(model);
         let result = run_turn(
             &mut app,
             &mut terminal,
             &mut events,
             "",
-            model,
+            active_model,
             &mut conversation,
             registry,
             sandbox,
@@ -166,6 +169,11 @@ pub async fn run(
             if let Some(p) = &hist_path {
                 input::InputState::append_history(p, &text);
             }
+            let current_model_id = active_model_override
+                .as_deref()
+                .map(Model::id)
+                .unwrap_or_else(|| model.id())
+                .to_string();
             let prompt = match handle_tui_submission(
                 &text,
                 &mut app,
@@ -174,7 +182,7 @@ pub async fn run(
                 registry,
                 sandbox,
                 config,
-                model.id(),
+                &current_model_id,
                 &session_sink,
                 &mut session_rx,
             ) {
@@ -186,14 +194,135 @@ pub async fn run(
                     refresh_http_pane(&mut app, config);
                     continue;
                 }
+                CommandAction::SwitchModel(alias) => {
+                    if let Some(profile) = config.model_profiles.iter().find(|p| p.alias == alias) {
+                        let target_family =
+                            crate::provider::failover::provider_family_of(&profile.model_id);
+                        conversation =
+                            crate::provider::failover::sanitize_conversation_for_provider(
+                                &conversation,
+                                target_family,
+                            );
+                        let retarget_inputs = crate::context::ContextInputs {
+                            config: config.context.config,
+                            provider_window: profile.context_window,
+                            max_tokens: profile.max_tokens,
+                        };
+                        {
+                            let mut st = lock_state(config);
+                            if let Some(ctx) = st.context.as_mut() {
+                                let _ = ctx.retarget(&retarget_inputs, &profile.model_id);
+                            }
+                        }
+                        app.model_id = profile.model_id.clone();
+                        active_model_override = Some(profile.model.clone());
+                        if let Some(hist) = &config.history {
+                            let ctx = crate::repl::session_context(
+                                &profile.model_id,
+                                &conversation.system,
+                                registry,
+                            );
+                            let _ = hist.save_if_persisted(&conversation.messages, &ctx);
+                        }
+                        crate::repl::ReplOutput::info(
+                            &session_sink,
+                            &format!(
+                                "switched model to {} ({}). /retry re-sends your last message.",
+                                profile.alias, profile.model_id
+                            ),
+                        );
+                    }
+                    while let Ok(ev) = session_rx.try_recv() {
+                        update(&mut app, Message::session(ev));
+                    }
+                    refresh_http_pane(&mut app, config);
+                    continue;
+                }
+                CommandAction::Compact => {
+                    let active_model: &dyn Model =
+                        active_model_override.as_deref().unwrap_or(model);
+                    let schemas = registry.schemas();
+                    let ctx = {
+                        let mut st = lock_state(config);
+                        match st.context_for(&config.context, active_model.id()) {
+                            Ok(_) => Ok((st.context.take().expect("just built"), st.model_turns)),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match ctx {
+                        Err(e) => {
+                            crate::repl::ReplOutput::error(
+                                &session_sink,
+                                &format!("invalid [context]: {e}"),
+                            );
+                        }
+                        Ok((mut ctx, turn)) => {
+                            crate::repl::ReplOutput::info(
+                                &session_sink,
+                                "compacting older conversation turns…",
+                            );
+                            let res = ctx
+                                .compact_now(
+                                    &mut conversation,
+                                    &schemas,
+                                    active_model,
+                                    std::time::Instant::now() + Duration::from_secs(60),
+                                    turn,
+                                )
+                                .await;
+                            let events_out = ctx.take_events();
+                            let budget_tokens = ctx.budget().tokens();
+                            lock_state(config).context = Some(ctx);
+                            match res {
+                                Ok(_) => {
+                                    for ev in &events_out {
+                                        crate::repl::ReplOutput::info(
+                                            &session_sink,
+                                            &crate::context::describe(ev, budget_tokens),
+                                        );
+                                    }
+                                    if let Some(ref digest) = config.lessons_digest {
+                                        if conversation.ensure_lessons_digest(digest) {
+                                            crate::repl::ReplOutput::info(
+                                                &session_sink,
+                                                "lessons: re-injected harness digest after compaction",
+                                            );
+                                        }
+                                    }
+                                    if let Some(hist) = &config.history {
+                                        let sctx = crate::repl::session_context(
+                                            active_model.id(),
+                                            &conversation.system,
+                                            registry,
+                                        );
+                                        let _ =
+                                            hist.save_if_persisted(&conversation.messages, &sctx);
+                                    }
+                                }
+                                Err(e) => {
+                                    crate::repl::ReplOutput::error(
+                                        &session_sink,
+                                        &format!("compact: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    while let Ok(ev) = session_rx.try_recv() {
+                        update(&mut app, Message::session(ev));
+                    }
+                    refresh_http_pane(&mut app, config);
+                    continue;
+                }
                 CommandAction::Send(prompt) => prompt,
             };
+            let active_model: &dyn Model = active_model_override.as_deref().unwrap_or(model);
             if let Some(notice) = crate::repl::commit_staged_undo(
                 &mut conversation,
                 &mut ledger.exchange_starts,
                 &mut ledger.message_log,
                 &mut ledger.last_user_message,
-                model.id(),
+                active_model.id(),
                 registry,
                 config,
             ) {
@@ -206,7 +335,7 @@ pub async fn run(
                 &mut terminal,
                 &mut events,
                 &prompt,
-                model,
+                active_model,
                 &mut conversation,
                 registry,
                 sandbox,
@@ -227,7 +356,7 @@ pub async fn run(
                 before,
                 registry,
                 config,
-                model.id(),
+                active_model.id(),
             );
             ledger.record_exchange(result);
             refresh_durable_size(&mut app, config).await;
@@ -278,8 +407,12 @@ pub async fn run(
     // so its Drop doesn't restore a second time (contracts/modes-and-cli.md: normal-quit row).
     term::restore();
     restore_guard.disarm();
+    let final_model_id = active_model_override
+        .as_deref()
+        .map(Model::id)
+        .unwrap_or_else(|| model.id());
     Ok(ledger
-        .into_session(conversation, model.id(), config, sandbox)
+        .into_session(conversation, final_model_id, config, sandbox)
         .await)
 }
 

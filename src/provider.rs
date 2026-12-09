@@ -239,6 +239,22 @@ pub enum StopReason {
     Other(String),
 }
 
+impl StopReason {
+    /// True when the provider halted generation due to a content filter or usage-policy refusal
+    /// (for example Anthropic's `stop_reason: "refusal"` or Rig's `FinishReason::ContentFilter`).
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            StopReason::Other(reason) => {
+                let r = reason.trim();
+                r.eq_ignore_ascii_case("content_filter")
+                    || r.eq_ignore_ascii_case("refusal")
+                    || r.eq_ignore_ascii_case("safety")
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Normalized token usage for one model turn.
 ///
 /// Every backend normalizes onto disjoint buckets so nothing is double-counted downstream:
@@ -351,10 +367,33 @@ pub enum ModelError {
     /// message carries [`CONTEXT_OVERFLOW`], which is how the loops recognise it once it is text.
     #[error("provider rejected the request: context window exceeded: {0}")]
     ContextOverflow(String),
+    /// The provider's content filter or usage-policy classifier blocked the request or output
+    /// (for example Anthropic's cyber/content-filtering 400). Not blindly retried on the same
+    /// route, but eligible for multi-provider failover and clean REPL rollback so the conversation
+    /// is not poisoned. Its message carries [`CONTENT_FILTER`].
+    #[error("provider blocked by content filter: {0}")]
+    ContentFilter(String),
 }
 
 /// The words every [`ModelError::ContextOverflow`] message carries.
 pub const CONTEXT_OVERFLOW: &str = "context window exceeded";
+
+/// The words every [`ModelError::ContentFilter`] message carries.
+pub const CONTENT_FILTER: &str = "content filter";
+
+/// True when a formatted model-error string represents a provider content-filter / usage-policy
+/// block (matching [`ModelError::ContentFilter`] or raw provider error phrasing).
+pub fn is_content_filter_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains(CONTENT_FILTER)
+        || lower.contains("content filtering policy")
+        || lower.contains("content_filter")
+        || lower.contains("usage policy")
+        || lower.contains("blocked by our content")
+        || lower.contains("output blocked")
+        || lower.contains("safety policy")
+        || lower.contains("flagged as potentially")
+}
 
 /// Build a boxed [`Model`] from a provider config (research H3/H4). `api_key` is the resolved key
 /// (may be empty for local OpenAI-compatible endpoints); it is ignored for `mock`.

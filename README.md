@@ -199,6 +199,14 @@ window is below 40×10, it exits with an error naming `bee run` and `bee acp`. P
 is fine. The TUI is the `tui` cargo feature, on by default; `--no-default-features` builds without
 a terminal backend and so without `bee repl`.
 
+Slash commands inside `bee repl` include `/model [alias]` (list or switch configured `[providers.<alias>]`
+profiles mid-session, sanitizing foreign reasoning signatures and retargeting the context budget),
+`/compact` (summarize older conversation turns on demand to free context or scrub content-filtered
+tool output), `/diff`, `/undo`, `/redo`, `/retry`, `/skill`, `/show`, `/verbose`, `/credits`, and `/help`.
+Built-in `explore` (read-only) and `general` subagents are available through the `task` tool out of
+the box — including in `bee repl --host` (with the honest `UNENFORCED` notice) — and any
+operator-authored `SKILL.md` with `kind: agent` overrides or extends them.
+
 Keys: `↑`/`↓` and the mouse wheel scroll the conversation (moving the cursor first inside a
 multi-line `Shift+Enter` input), `PgUp`/`PgDn` page it, `gg`/`G` jump to the ends,
 `Ctrl-P`/`Ctrl-N` walk input history, `Tab` cycles focus, `p` toggles the panel overlay on narrow
@@ -315,6 +323,7 @@ aliases                  = ["backup-sonnet", "backup-gemini"]
 max_retries_per_provider = 2
 max_episode_retries      = 8
 quick_retry_max_secs     = 10
+on_content_filter        = true   # immediately fail over on provider content-filter / refusal blocks
 
 [provider.quota_park]
 max_pause_secs       = 3600 # durable SQLite park window (0 = disabled)

@@ -251,7 +251,7 @@ impl Model for FailoverModel {
         tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
-        let mut last_transient: Option<ModelError> = None;
+        let mut last_error: Option<ModelError> = None;
         let mut skipped_for_window: Vec<String> = Vec::new();
         let quick_cap = Duration::from_secs(self.config.quick_retry_max_secs);
 
@@ -283,6 +283,26 @@ impl Model for FailoverModel {
                 match route.model.complete(&effective_convo, tools).await {
                     Ok(turn) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
+                        let has_more_routes =
+                            !self.fallbacks.is_empty() && route_idx < self.fallbacks.len();
+                        if self.config.on_content_filter
+                            && has_more_routes
+                            && turn.stop.is_refusal()
+                            && turn.tool_calls.is_empty()
+                        {
+                            self.record_attempt(
+                                route,
+                                turn.usage.as_ref(),
+                                latency_ms,
+                                "failover_content_filter",
+                                "error",
+                                is_fallback,
+                            );
+                            if !self.consume_episode_retry() {
+                                return Ok(turn);
+                            }
+                            break;
+                        }
                         *self.last_route.lock().unwrap_or_else(|e| e.into_inner()) =
                             route.alias.clone();
                         self.record_attempt(
@@ -294,6 +314,28 @@ impl Model for FailoverModel {
                             is_fallback,
                         );
                         return Ok(turn);
+                    }
+                    Err(ModelError::ContentFilter(msg)) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        self.record_attempt(
+                            route,
+                            None,
+                            latency_ms,
+                            "failover_content_filter",
+                            "error",
+                            is_fallback,
+                        );
+                        let err = ModelError::ContentFilter(msg);
+                        let has_more_routes =
+                            !self.fallbacks.is_empty() && route_idx < self.fallbacks.len();
+                        if !self.config.on_content_filter || !has_more_routes {
+                            return Err(err);
+                        }
+                        last_error = Some(err);
+                        if !self.consume_episode_retry() {
+                            return Err(last_error.take().unwrap());
+                        }
+                        break;
                     }
                     Err(ModelError::Transient {
                         status,
@@ -308,7 +350,7 @@ impl Model for FailoverModel {
                             "error",
                             is_fallback,
                         );
-                        last_transient = Some(ModelError::Transient {
+                        last_error = Some(ModelError::Transient {
                             status,
                             retry_after,
                         });
@@ -322,12 +364,12 @@ impl Model for FailoverModel {
                                 break;
                             }
                             if !self.consume_episode_retry() {
-                                return Err(last_transient.take().unwrap());
+                                return Err(last_error.take().unwrap());
                             }
                             break;
                         }
                         if !self.consume_episode_retry() {
-                            return Err(last_transient.take().unwrap());
+                            return Err(last_error.take().unwrap());
                         }
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
@@ -339,8 +381,8 @@ impl Model for FailoverModel {
             }
         }
 
-        if !skipped_for_window.is_empty() && last_transient.is_some() {
-            // Primary failed transiently and every remaining fallback was skipped for insufficient
+        if !skipped_for_window.is_empty() && last_error.is_some() {
+            // Primary failed and every remaining fallback was skipped for insufficient
             // context window — surface ContextOverflow honestly rather than sending over-budget.
             if skipped_for_window.len() == self.fallbacks.len() {
                 return Err(ModelError::ContextOverflow(format!(
@@ -350,7 +392,7 @@ impl Model for FailoverModel {
             }
         }
 
-        Err(last_transient.unwrap_or(ModelError::Transient {
+        Err(last_error.unwrap_or(ModelError::Transient {
             status: 503,
             retry_after: None,
         }))
@@ -362,7 +404,7 @@ impl Model for FailoverModel {
         tools: &[ToolSchema],
     ) -> Result<EventStream, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
-        let mut last_transient: Option<ModelError> = None;
+        let mut last_error: Option<ModelError> = None;
         let mut skipped_for_window: Vec<String> = Vec::new();
         let quick_cap = Duration::from_secs(self.config.quick_retry_max_secs);
 
@@ -397,6 +439,28 @@ impl Model for FailoverModel {
                             route.alias.clone();
                         return Ok(stream);
                     }
+                    Err(ModelError::ContentFilter(msg)) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        self.record_attempt(
+                            route,
+                            None,
+                            latency_ms,
+                            "failover_content_filter",
+                            "error",
+                            is_fallback,
+                        );
+                        let err = ModelError::ContentFilter(msg);
+                        let has_more_routes =
+                            !self.fallbacks.is_empty() && route_idx < self.fallbacks.len();
+                        if !self.config.on_content_filter || !has_more_routes {
+                            return Err(err);
+                        }
+                        last_error = Some(err);
+                        if !self.consume_episode_retry() {
+                            return Err(last_error.take().unwrap());
+                        }
+                        break;
+                    }
                     Err(ModelError::Transient {
                         status,
                         retry_after,
@@ -410,7 +474,7 @@ impl Model for FailoverModel {
                             "error",
                             is_fallback,
                         );
-                        last_transient = Some(ModelError::Transient {
+                        last_error = Some(ModelError::Transient {
                             status,
                             retry_after,
                         });
@@ -421,12 +485,12 @@ impl Model for FailoverModel {
                                 break;
                             }
                             if !self.consume_episode_retry() {
-                                return Err(last_transient.take().unwrap());
+                                return Err(last_error.take().unwrap());
                             }
                             break;
                         }
                         if !self.consume_episode_retry() {
-                            return Err(last_transient.take().unwrap());
+                            return Err(last_error.take().unwrap());
                         }
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
@@ -436,7 +500,7 @@ impl Model for FailoverModel {
         }
 
         if !skipped_for_window.is_empty()
-            && last_transient.is_some()
+            && last_error.is_some()
             && skipped_for_window.len() == self.fallbacks.len()
         {
             return Err(ModelError::ContextOverflow(format!(
@@ -445,7 +509,7 @@ impl Model for FailoverModel {
             )));
         }
 
-        Err(last_transient.unwrap_or(ModelError::Transient {
+        Err(last_error.unwrap_or(ModelError::Transient {
             status: 503,
             retry_after: None,
         }))

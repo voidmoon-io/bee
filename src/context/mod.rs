@@ -747,6 +747,80 @@ impl ContextManager {
         }
     }
 
+    /// Compact older turns on demand (for example via `/compact` in `bee repl`), even when
+    /// automatic `[context] compaction` is off. Preserves the preamble and the newest turn(s) while
+    /// folding earlier turns into a single framed summary — useful both to free context budget and
+    /// to clear raw tool output that trips a provider's content filter.
+    pub async fn compact_now(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> Result<Option<Usage>, String> {
+        self.precompute.cancel();
+        let preamble = convo.messages.len().min(1);
+        let head_end = (preamble + self.head_len()).min(convo.messages.len());
+        let spans = compact::segment(convo, head_end);
+        // Keep at least the newest turn verbatim; compact everything before it.
+        if spans.len() <= 1 {
+            return Err("nothing to compact yet (fewer than two turns after the preamble).".into());
+        }
+        let fold = spans.len() - 1;
+        let folded: Vec<TurnSpan> = spans[..fold].to_vec();
+        let fold_end = folded[fold - 1].end;
+        let (first, last) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
+
+        let before = budget::estimate_tokens(convo, tools, self.ratio);
+        let max_bytes = self.share_bytes(self.cfg.summary_share).max(4096);
+        let b = f64::from(self.budget.tokens());
+        let words = ((b * f64::from(self.cfg.summary_share) * 0.75) as u32).max(200);
+
+        let mut prev = self.summary.as_ref().map(|s| s.text.clone());
+        if self.head_marker {
+            let marker = compact::removal_marker(self.removed);
+            prev = Some(match prev {
+                Some(p) => format!("{p}\n{marker}"),
+                None => marker,
+            });
+        }
+        let request = summary::render_request(prev.as_deref(), convo, &folded, first, &self.notes);
+        let (text, usage) = summary::summarize(
+            model,
+            summary::system_prompt(words),
+            request,
+            max_bytes,
+            deadline,
+        )
+        .await?;
+
+        self.turns_gone += fold as u32;
+        let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+        convo.messages.drain(preamble..fold_end);
+        convo.messages.insert(
+            preamble,
+            Message::User {
+                text: state.message_text(),
+                attachments: Vec::new(),
+            },
+        );
+        self.summary = Some(state);
+        self.head_summary = true;
+        self.head_marker = false;
+        self.events.push(CompactionEvent {
+            turn,
+            kind: CompactionKind::Summarized,
+            items: fold as u32,
+            turns: Some((first, last)),
+            before_tokens: before,
+            after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+            usage,
+            error: None,
+        });
+        Ok(usage)
+    }
+
     /// Recalibrate the estimator from what the provider reported for the request just sent (R2),
     /// and stamp the last model turn time for cache-TTL-aware precomputation (MOON-347).
     pub fn observe(&mut self, sent_bytes: usize, usage: Option<&Usage>) {

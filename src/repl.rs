@@ -51,6 +51,21 @@ pub const ALTERNATIVES: &str =
 /// turns, so the agent catches them on its next turn.
 pub type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
+/// One switchable provider profile available via `/model [alias]` in `bee repl`.
+#[derive(Clone)]
+pub struct ReplModelProfile {
+    /// Operator alias (`"default"` for `[provider]`, or `<alias>` for `[providers.<alias>]`).
+    pub alias: String,
+    /// Provider model identifier (e.g. `"anthropic/claude-opus-4-6"`).
+    pub model_id: String,
+    /// Explicit `[provider] context_window` override, if configured.
+    pub context_window: Option<u32>,
+    /// Explicit `[provider] max_tokens` override, if configured.
+    pub max_tokens: Option<u32>,
+    /// Ready-to-use model handle.
+    pub model: Arc<dyn Model>,
+}
+
 /// Configuration for an interactive REPL session.
 pub struct ReplConfig {
     #[cfg(feature = "durable-sessions")]
@@ -128,6 +143,8 @@ pub struct ReplConfig {
     /// `/clear`, and after structural context compaction — never mutating `system_prompt`
     /// (MOON-352).
     pub lessons_digest: Option<String>,
+    /// Switchable model profiles (`"default"` plus `[providers.<alias>]`) offered by `/model`.
+    pub model_profiles: Vec<ReplModelProfile>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -183,7 +200,7 @@ impl ReplState {
     }
 
     /// The context manager, built from `inputs` for `model_id` if there is none yet.
-    fn context_for(
+    pub(crate) fn context_for(
         &mut self,
         inputs: &crate::context::ContextInputs,
         model_id: &str,
@@ -273,6 +290,7 @@ impl Default for ReplConfig {
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
             lessons_digest: None,
+            model_profiles: Vec::new(),
         }
     }
 }
@@ -592,6 +610,10 @@ pub enum MetaCommand {
     Show(Option<String>),
     /// `/verbose [quiet|normal|verbose]` — toggle or set call-card verbosity.
     Verbose(Option<String>),
+    /// `/model [alias]` — list available provider profiles, or switch the active model mid-session.
+    Model(Option<String>),
+    /// `/compact` — summarize older conversation turns on demand to free context or clear flagged history.
+    Compact,
     /// An unrecognized `/command`.
     Unknown(String),
 }
@@ -631,6 +653,8 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "/undo" => MetaCommand::Undo(arg),
         "/redo" => MetaCommand::Redo,
         "/diff" => MetaCommand::Diff(arg),
+        "/model" | "/models" => MetaCommand::Model(arg),
+        "/compact" => MetaCommand::Compact,
         "/help" => MetaCommand::Help,
         other => MetaCommand::Unknown(other.to_string()),
     })
@@ -648,6 +672,8 @@ pub(crate) const HELP_TEXT: &str = "commands:\n  \
     /credits         show cached API credit balance and burn pace\n  \
     /show [n]        expand full arguments, output, and audit for call #n (default: last)\n  \
     /verbose [level] toggle verbose output, or set quiet / normal / verbose\n  \
+    /model [alias]   list configured provider profiles, or switch the active model mid-session\n  \
+    /compact         summarize older conversation turns on demand\n  \
     /retry           re-send your last message\n  \
     /diff [turn]     show workspace file diff for a turn (requires [repl] snapshots = true)\n  \
     /undo [turn]     stage workspace undo to before turn (or rewind last conversation exchange)\n  \
@@ -1168,14 +1194,26 @@ pub async fn run_exchange_with_attachments(
                 Ok(s) => s,
                 Err(detail) => {
                     output.busy_stop();
-                    output.error(&detail);
+                    if crate::provider::is_content_filter_detail(&detail) {
+                        let rolled_back = model_calls == 0;
+                        if rolled_back {
+                            conversation.messages.truncate(conversation_len_before);
+                        }
+                        output.error(&content_filter_notice(&detail, rolled_back));
+                    } else {
+                        output.error(&detail);
+                    }
                     if let Some(rec) = recorder {
                         rec.record(
                             model.id(),
                             Usage::default(),
                             turn_start.elapsed().as_millis() as u64,
                             None,
-                            "error",
+                            if crate::provider::is_content_filter_detail(&detail) {
+                                "content_filter"
+                            } else {
+                                "error"
+                            },
                             "error",
                         );
                     }
@@ -1196,14 +1234,26 @@ pub async fn run_exchange_with_attachments(
         {
             Ok(t) => t,
             Err(detail) => {
-                output.error(&detail);
+                if crate::provider::is_content_filter_detail(&detail) {
+                    let rolled_back = model_calls == 0;
+                    if rolled_back {
+                        conversation.messages.truncate(conversation_len_before);
+                    }
+                    output.error(&content_filter_notice(&detail, rolled_back));
+                } else {
+                    output.error(&detail);
+                }
                 if let Some(rec) = recorder {
                     rec.record(
                         model.id(),
                         Usage::default(),
                         turn_start.elapsed().as_millis() as u64,
                         None,
-                        "error",
+                        if crate::provider::is_content_filter_detail(&detail) {
+                            "content_filter"
+                        } else {
+                            "error"
+                        },
                         "error",
                     );
                 }
@@ -1237,6 +1287,23 @@ pub async fn run_exchange_with_attachments(
         // steering message while it was finishing, don't hand control back yet — record this turn
         // and loop so the agent responds to the nudge instead of forcing a cold re-send.
         if turn.tool_calls.is_empty() {
+            if turn.stop.is_refusal() {
+                // Never commit a content-filter / refusal assistant turn into history — keeping a
+                // refusal in Anthropic history causes the classifier to re-trigger on every future
+                // turn. If this was the first call of the exchange (before any tools ran), also
+                // roll back the triggering user prompt so the user can rephrase or switch models.
+                let rolled_back = model_calls == 1 && tool_calls == 0;
+                if rolled_back {
+                    conversation.messages.truncate(conversation_len_before);
+                }
+                let detail = format!(
+                    "provider blocked by {} (stop={})",
+                    crate::provider::CONTENT_FILTER,
+                    stop_name(&turn.stop)
+                );
+                output.error(&content_filter_notice(&detail, rolled_back));
+                end!(ExchangeOutcome::ApiError(detail));
+            }
             if let Some((alert, line)) =
                 reply_notice(turn.text.as_deref(), &turn.stop, turn.usage, turn_reasoning)
             {
@@ -1696,6 +1763,21 @@ fn human_tokens(n: u32) -> String {
     }
 }
 
+/// Actionable recovery message when a provider content filter / usage-policy classifier blocks
+/// a turn, keeping the operator's session flowing rather than leaving them at a dead end.
+fn content_filter_notice(detail: &str, rolled_back: bool) -> String {
+    let state = if rolled_back {
+        "rolled back your last message so this conversation stays intact."
+    } else {
+        "stopped this turn without adding the refusal to conversation history."
+    };
+    format!(
+        "provider content filter triggered ({detail}) — {state}\n\
+         recovery: rephrase, run `/model <alias>` to switch providers (then `/retry`), \
+         `/compact` to summarize earlier tool output, or `/undo` to step back."
+    )
+}
+
 /// What to tell the user about a final (no-tool) reply that would otherwise pass silently: one with
 /// no text, or one cut off at the output cap. `None` for an ordinary reply. The flag is `true` when
 /// the line is an alert (the reply was truncated) rather than information.
@@ -2022,6 +2104,11 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
          status update — use it sparingly. Reserve `milestone` for major completions (e.g., \
          build/tests passing or a full task completed), `working` for long multi-step phases, \
          and `warning`/`error` for notable setbacks. Agent states are display-only claims.";
+    const TASK_PRIMER: &str =
+        "You have a `task` tool to delegate self-contained sub-tasks to subagents (listed in the \
+         `task` schema, such as `explore` for read-only codebase research or `general` for \
+         multi-step work). Multiple `task` calls in one turn run in parallel up to the session's \
+         concurrency limit; each subagent sees only the prompt you pass it.";
 
     let mut prompt = base.to_string();
     if registry.contains("render") && !prompt.contains(RENDER_PRIMER) {
@@ -2035,6 +2122,10 @@ pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> St
     if registry.contains("status") && !prompt.contains(STATUS_PRIMER) {
         prompt.push_str("\n\n");
         prompt.push_str(STATUS_PRIMER);
+    }
+    if registry.contains("task") && !prompt.contains(TASK_PRIMER) {
+        prompt.push_str("\n\n");
+        prompt.push_str(TASK_PRIMER);
     }
     prompt
 }

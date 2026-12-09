@@ -196,6 +196,10 @@ fn default_quick_retry_max_secs() -> u64 {
     DEFAULT_QUICK_RETRY_MAX_SECS
 }
 
+fn default_failover_on_content_filter() -> bool {
+    true
+}
+
 /// Operator-configured ordered fallback chain (`[provider.failover]`, MOON-348).
 /// Strictly user-config only: never allowed in project `.bee/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +218,10 @@ pub struct FailoverConfig {
     /// immediately to the next route instead of sleeping inline.
     #[serde(default = "default_quick_retry_max_secs")]
     pub quick_retry_max_secs: u64,
+    /// Fail over immediately to the next route when a provider blocks the request or reply via
+    /// content filtering / usage-policy refusal (default: `true`).
+    #[serde(default = "default_failover_on_content_filter")]
+    pub on_content_filter: bool,
 }
 
 impl Default for FailoverConfig {
@@ -223,6 +231,7 @@ impl Default for FailoverConfig {
             max_retries_per_provider: DEFAULT_FAILOVER_RETRIES_PER_PROVIDER,
             max_episode_retries: 0,
             quick_retry_max_secs: DEFAULT_QUICK_RETRY_MAX_SECS,
+            on_content_filter: true,
         }
     }
 }

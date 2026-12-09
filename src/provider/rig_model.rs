@@ -1009,6 +1009,12 @@ fn to_model_error(e: ProviderError) -> ModelError {
     if report.is_context_overflow() {
         return ModelError::ContextOverflow(e.to_string());
     }
+    if matches!(status, Some(400 | 422 | 451)) || status.is_none() {
+        let msg = e.to_string();
+        if crate::provider::is_content_filter_detail(&msg) {
+            return ModelError::ContentFilter(msg);
+        }
+    }
     if e.is_retryable() {
         return ModelError::Transient {
             status: status.unwrap_or(0),

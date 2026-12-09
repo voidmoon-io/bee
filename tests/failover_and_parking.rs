@@ -111,6 +111,7 @@ async fn failover_switches_on_transient_strips_foreign_signatures_and_returns_to
                 max_retries_per_provider: 0,
                 max_episode_retries: 5,
                 quick_retry_max_secs: 10,
+                ..FailoverConfig::default()
             },
         )
         .with_spend(Some(spend.clone()));
@@ -212,6 +213,7 @@ async fn failover_skips_undersized_fallback_and_errors_when_none_fit() {
             max_retries_per_provider: 0,
             max_episode_retries: 5,
             quick_retry_max_secs: 10,
+            ..FailoverConfig::default()
         },
     );
 
@@ -239,6 +241,7 @@ async fn failover_skips_undersized_fallback_and_errors_when_none_fit() {
             max_retries_per_provider: 0,
             max_episode_retries: 5,
             quick_retry_max_secs: 10,
+            ..FailoverConfig::default()
         },
     );
     let err = overflow_chain.complete(&big_convo, &[]).await.unwrap_err();
@@ -268,6 +271,7 @@ async fn failover_immediately_switches_on_long_429_and_enforces_episode_retry_ca
             max_retries_per_provider: 3,
             max_episode_retries: 5,
             quick_retry_max_secs: 10,
+            ..FailoverConfig::default()
         },
     );
 

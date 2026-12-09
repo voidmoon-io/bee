@@ -62,6 +62,8 @@ pub mod http;
 pub mod receipt;
 #[cfg(feature = "scanners")]
 pub mod scanner;
+#[cfg(feature = "purple")]
+pub mod siem;
 
 pub use crate::provider::Provenance;
 pub use outcome::{ToolOutcome, UnavailableReason};
@@ -140,6 +142,10 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "lesson_propose",
     "lesson_recheck",
     "lesson_contradict",
+    "siem_sources",
+    "siem_query",
+    "siem_get",
+    "siem_await",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -187,6 +193,11 @@ pub const HTTP_TOOLS: &[&str] = &[
     "http_impact",
 ];
 
+/// Portable purple teaming telemetry tools (MOON-362 / MOON-363). Opt-in like `HTTP_TOOLS`;
+/// answer only in a session with `[policy.siem]`, and refuse with `siem_unavailable` otherwise.
+/// Compiled out (no `purple` feature) they register as `NotCompiledIn` stubs.
+pub const SIEM_TOOLS: &[&str] = &["siem_sources", "siem_query", "siem_get", "siem_await"];
+
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
 /// (scenario validation rejects the rest before a run).
 ///
@@ -213,6 +224,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || SEC_TOOLS.contains(&name)
         || SCANNER_TOOLS.contains(&name)
         || HTTP_TOOLS.contains(&name)
+        || SIEM_TOOLS.contains(&name)
         || (cfg!(feature = "vm-test") && name == "http_debug")
 }
 
@@ -230,6 +242,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
+        n if SIEM_TOOLS.contains(&n) => Some("purple"),
         "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
         _ => None,
@@ -575,6 +588,10 @@ pub struct ToolDeps {
     /// non-public addresses (recomputed on policy widening via [`ToolDeps::with_policy`]).
     #[cfg(feature = "fetch")]
     pub fetch_allowed_non_public: Vec<crate::fetch::AllowedTarget>,
+    /// The session's SIEM telemetry runtime (MOON-362 / MOON-363). `None` means `siem_*` tools
+    /// refuse with `siem_unavailable`.
+    #[cfg(feature = "purple")]
+    pub siem: Option<crate::siem::runtime::SiemRuntime>,
 }
 
 impl ToolDeps {
@@ -668,6 +685,13 @@ impl ToolDeps {
         self.interceptor = Some(icpt);
         self
     }
+
+    /// These dependencies with the session's SIEM telemetry runtime (MOON-362 / MOON-363).
+    #[cfg(feature = "purple")]
+    pub fn with_siem(mut self, siem: crate::siem::runtime::SiemRuntime) -> ToolDeps {
+        self.siem = Some(siem);
+        self
+    }
 }
 
 /// A name [`ToolRegistry::register`] does not know.
@@ -696,6 +720,8 @@ pub struct DepsSummary {
     pub scanner_grants: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interceptor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub siem: Option<bool>,
 }
 
 /// One tool the model can call, as [`ToolRegistry::surface`] reports it.
@@ -1017,6 +1043,10 @@ impl ToolRegistry {
         sandbox: &Sandbox,
         sink: Option<&ToolOutputSink<'_>>,
     ) -> ToolResult {
+        #[cfg(feature = "findings")]
+        let started_at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok();
         let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
         if let Some(store) = self
@@ -1025,12 +1055,40 @@ impl ToolRegistry {
             .as_ref()
             .filter(|_| EVIDENCE_TOOLS.iter().any(|name| self.contains(name)))
         {
+            let ended_at = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok();
+            #[cfg(feature = "purple")]
+            let marker = self
+                .deps
+                .siem
+                .as_ref()
+                .map(|rt| rt.marker_for_call(&call.id));
+            #[cfg(not(feature = "purple"))]
+            let marker: Option<String> = None;
+            let host = std::env::var("HOSTNAME")
+                .ok()
+                .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    std::fs::read_to_string("/etc/hostname")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let meta = crate::evidence::ReceiptMeta {
+                started_at,
+                ended_at,
+                host,
+                marker: marker.clone(),
+            };
             let store = store.clone();
             let call = call.clone();
             let observed = result.clone();
-            let saved = tokio::task::spawn_blocking(move || store.record(&call, &observed)).await;
+            let saved =
+                tokio::task::spawn_blocking(move || store.record_with_meta(&call, &observed, meta))
+                    .await;
             let reason = match saved {
-                Ok(Ok(id)) => return result.with_receipt(id),
+                Ok(Ok(id)) => return result.with_receipt_and_marker(id, marker.as_deref()),
                 Ok(Err(error)) => error.to_string(),
                 Err(error) => error.to_string(),
             };
@@ -1086,11 +1144,18 @@ fn undelegated(call: &ToolCall, result: ToolResult) -> ToolResult {
 
 #[cfg(feature = "findings")]
 impl ToolResult {
-    pub(crate) fn with_receipt(mut self, id: String) -> Self {
-        self.content = format!(
-            "[Bee receipt: {id}; records tool output, not verification]\n{}",
-            self.content
-        );
+    pub(crate) fn with_receipt(self, id: String) -> Self {
+        self.with_receipt_and_marker(id, None)
+    }
+
+    pub(crate) fn with_receipt_and_marker(mut self, id: String, marker: Option<&str>) -> Self {
+        let header = match marker {
+            Some(m) => {
+                format!("[Bee receipt: {id}; marker: {m}; records tool output, not verification]")
+            }
+            None => format!("[Bee receipt: {id}; records tool output, not verification]"),
+        };
+        self.content = format!("{header}\n{}", self.content);
         self.receipt_id = Some(id);
         self
     }
@@ -1275,6 +1340,13 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             Some(t) => t,
             None => return Err(UnknownTool(name.to_string())),
         },
+        #[cfg(feature = "purple")]
+        n if SIEM_TOOLS.contains(&n) => {
+            match siem::tool(n, deps.siem.clone(), deps.evidence.clone()) {
+                Some(t) => t,
+                None => return Err(UnknownTool(name.to_string())),
+            }
+        }
 
         other => match sec_tool_family(other) {
             // Known 016 name whose feature is off in this build (the `#[cfg]` arms above did not
@@ -1313,6 +1385,10 @@ fn deps_summary(name: &str, deps: &ToolDeps) -> DepsSummary {
         #[cfg(feature = "intercept")]
         n if HTTP_TOOLS.contains(&n) || n == "http_debug" => {
             s.interceptor = Some(deps.interceptor.is_some());
+        }
+        #[cfg(feature = "purple")]
+        n if SIEM_TOOLS.contains(&n) => {
+            s.siem = Some(deps.siem.is_some());
         }
         _ => {}
     }

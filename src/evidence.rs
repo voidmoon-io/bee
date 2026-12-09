@@ -31,6 +31,28 @@ pub struct Receipt {
     pub result: ToolResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
+    /// RFC-3339 UTC timestamp when the tool call started (MOON-363).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// RFC-3339 UTC timestamp when the tool call finished (MOON-363).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// Hostname where bee ran the action (MOON-363).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Harness-generated opaque correlation marker for this call (MOON-363).
+    /// Readable by the model; never chosen by the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+}
+
+/// Optional timing and correlation metadata recorded alongside a [`Receipt`] (MOON-363).
+#[derive(Debug, Clone, Default)]
+pub struct ReceiptMeta {
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub host: Option<String>,
+    pub marker: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +118,15 @@ impl EvidenceStore {
     }
 
     pub fn record(&self, call: &ToolCall, result: &ToolResult) -> io::Result<String> {
+        self.record_with_meta(call, result, ReceiptMeta::default())
+    }
+
+    pub fn record_with_meta(
+        &self,
+        call: &ToolCall,
+        result: &ToolResult,
+        meta: ReceiptMeta,
+    ) -> io::Result<String> {
         let receipt = Receipt {
             schema_version: 1,
             session_id: self.session_id.clone(),
@@ -106,6 +137,10 @@ impl EvidenceStore {
             arguments: call.arguments.clone(),
             result: result.clone(),
             attempt: None,
+            started_at: meta.started_at,
+            ended_at: meta.ended_at,
+            host: meta.host,
+            marker: meta.marker,
         };
         let bytes = serde_json::to_vec(&receipt)?;
         if bytes.len() > MAX_RECEIPT_BYTES {
@@ -146,6 +181,10 @@ impl EvidenceStore {
             arguments: call.arguments.clone(),
             result: result.clone(),
             attempt: Some(attempt.clone()),
+            started_at: None,
+            ended_at: None,
+            host: None,
+            marker: None,
         };
         let bytes = serde_json::to_string(&receipt)?;
         let publication = ReceiptPublication {

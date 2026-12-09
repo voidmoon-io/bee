@@ -211,6 +211,7 @@ intercept = [
 # Default-off so a build without `purple` keeps the exact same dependency graph as before
 # (MOON-358). `bee-core` stays pure and runtime-free (guarded by `tests/core_deps_guard.rs`).
 purple = [
+    "findings",
     "dep:rusqlite",
     "dep:sha2",
     "time/parsing",
@@ -533,6 +534,12 @@ required-features = ["purple"]
 [[test]]
 name = "siem_loki_and_worker"
 path = "tests/siem_loki_and_worker.rs"
+required-features = ["purple"]
+
+# MOON-362 / MOON-363: SqliteObservationStore, siem_* tools, untrusted framing, codemode, siem_await, and joins.
+[[test]]
+name = "siem_tools"
+path = "tests/siem_tools.rs"
 required-features = ["purple"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.

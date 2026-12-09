@@ -472,7 +472,34 @@ async fn build_from(
             }
         };
         match crate::siem::session::start(prepared, &sandbox, enforcement).await {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                let siem_dir = if spec.workdir.as_os_str().is_empty() {
+                    std::path::PathBuf::from(".bee/siem")
+                } else {
+                    spec.workdir.join(".bee/siem")
+                };
+                let store = match crate::siem::store_sqlite::SqliteObservationStore::open(&siem_dir)
+                {
+                    Ok(st) => Arc::new(st) as Arc<dyn crate::siem::store::ObservationStore>,
+                    Err(detail) => {
+                        s.shutdown().await;
+                        let _ = sandbox.teardown();
+                        return Err(BuildError(format!("SIEM observation store: {detail}")));
+                    }
+                };
+                let session_id = format!("{label}-{}", std::process::id());
+                let runtime =
+                    crate::siem::runtime::SiemRuntime::from_worker(&session_id, &s.worker, store);
+                let marker_rt = runtime.clone();
+                sandbox.add_env_provider(Box::new(move |call: &crate::sandbox::CallContext| {
+                    let marker = marker_rt.marker_for_call(&call.call_id);
+                    crate::sandbox::EnvOverlay::new(vec![("BEE_ACTION_MARKER".into(), marker)])
+                        .unwrap_or_default()
+                }));
+                let deps = (**registry.deps()).clone().with_siem(runtime);
+                registry.set_deps(Arc::new(deps));
+                Some(s)
+            }
             Err(detail) => {
                 let _ = sandbox.teardown();
                 return Err(BuildError(format!("SIEM worker: {detail}")));

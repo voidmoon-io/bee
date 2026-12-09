@@ -4,10 +4,13 @@
 //! [`ObservationStore`] assumes SQLite or local filesystem paths.
 
 pub mod control;
+pub mod join;
 pub mod loki;
 pub mod mock;
+pub mod runtime;
 pub mod session;
 pub mod store;
+pub mod store_sqlite;
 pub mod worker;
 
 use std::time::Duration;

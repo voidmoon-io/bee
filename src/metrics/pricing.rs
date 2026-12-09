@@ -173,7 +173,31 @@ pub fn rates_for(model_id: &str, usage: &Usage) -> Option<Rates> {
         return r(2.00, 12.00, 0.10, 0.0);
     }
 
-    None
+    // --- Fallback to Rig's built-in model catalog for other explicit `<vendor>/<model>` ids ----
+    // Bee's hand-maintained table above stays primary (preserving tiered prompt pricing and 1h
+    // cache-write rates). Catalog rows with zero input+output pricing are treated as unpriced so
+    // free/placeholder catalog entries never fabricate `$0.00` cloud spend.
+    let p = crate::provider::limits::catalog_spec(model_id)?.pricing?;
+    if p.input <= 0.0 && p.output <= 0.0 {
+        return None;
+    }
+    let cache_read_mult = if p.input > 0.0 {
+        p.cache_read.map_or(1.0, |rate| rate / p.input)
+    } else {
+        0.0
+    };
+    let cache_write_mult = if p.input > 0.0 {
+        p.cache_write.map_or(0.0, |rate| rate / p.input)
+    } else {
+        0.0
+    };
+    Some(Rates {
+        input: p.input,
+        output: p.output,
+        cache_read_mult,
+        cache_write_mult,
+        cache_write_1h_mult: 0.0,
+    })
 }
 
 /// Base rates for `model_id` (evaluated at standard prompt-size tier). `None` ⇒ unpriced.
@@ -422,5 +446,20 @@ mod tests {
         ));
         assert!(is_known_cloud_provider("openai", "openai/gpt-future-9"));
         assert!(is_known_cloud_provider("gemini", "gemini/gemini-future-9"));
+    }
+
+    #[test]
+    fn rig_catalog_fallback_prices_known_vendor_models_and_skips_zero_cost_placeholders() {
+        // Known vendor models outside Bee's table resolve via Rig's built-in catalog.
+        let mistral = rates("mistral/codestral-latest").expect("mistral catalog pricing");
+        assert!(mistral.input > 0.0 && mistral.output > 0.0);
+        assert!(
+            cost("deepseek/deepseek-flash", &usage(1_000_000, 1_000_000))
+                .is_some_and(|usd| usd > 0.0)
+        );
+        assert!(cost("openrouter/aion-labs/aion-2.0", &usage(1_000_000, 0))
+            .is_some_and(|usd| usd > 0.0));
+        // Zero-cost placeholder rows stay unpriced.
+        assert_eq!(rates("groq/allam-2-7b"), None);
     }
 }

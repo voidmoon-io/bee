@@ -151,13 +151,44 @@ fn pii_rules() -> &'static [PiiRule] {
     })
 }
 
+/// Map a [`rig_core::redact::Kind`] hit onto a stable telemetry secret-rule id.
+fn rig_secret_rule_name(kind: rig_core::redact::Kind) -> &'static str {
+    use rig_core::redact::Kind;
+    match kind {
+        Kind::OpenAiApiKey => "rig_openai_api_key",
+        Kind::AnthropicApiKey => "rig_anthropic_api_key",
+        Kind::GoogleApiKey => "rig_google_api_key",
+        Kind::AwsAccessKey => "rig_aws_access_key",
+        Kind::GitHubToken => "rig_github_token",
+        Kind::GitLabToken => "rig_gitlab_token",
+        Kind::SlackToken => "rig_slack_token",
+        Kind::StripeKey => "rig_stripe_key",
+        Kind::HuggingFaceToken => "rig_hf_token",
+        Kind::JsonWebToken => "rig_jwt_token",
+        Kind::PrivateKey => "rig_private_key_block",
+        Kind::Assigned => "rig_assigned_secret",
+        _ => "rig_secret",
+    }
+}
+
 /// Return the rule IDs of any detected secret/credential patterns in `text`.
+///
+/// Combines Bee's Voidlake-aligned regex rules (including `Bearer`, `Cookie`, and credentialed
+/// URLs) with [`rig_core::redact::find`] (covering Google/GitLab/Stripe keys and secret-named
+/// assignments such as `API_KEY=...`), so either detector triggers a fail-closed drop.
 pub fn detect_secrets(text: &str) -> Vec<&'static str> {
-    secret_rules()
+    let mut rules: Vec<&'static str> = secret_rules()
         .iter()
         .filter(|r| r.pattern.is_match(text))
         .map(|r| r.name)
-        .collect()
+        .collect();
+    for hit in rig_core::redact::find(text) {
+        let name = rig_secret_rule_name(hit.kind);
+        if !rules.contains(&name) {
+            rules.push(name);
+        }
+    }
+    rules
 }
 
 /// Deterministically redact PII and target host/parameter tokens in `text`, returning the redacted
@@ -296,6 +327,10 @@ mod tests {
             "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
             "Cookie: session=super_secret_cookie_value_123456",
             "postgres://admin:hunter2secret@db.internal:5432/prod",
+            // Caught via rig_core::redact::find defense-in-depth:
+            "AIzaSyD1234567890abcdefghijklmnopqrstuvwx",
+            "glpat-abcdefghij0123456789",
+            "export DB_PASSWORD=hunter2supersecret",
         ] {
             let res = scrub_text(sample, 4000);
             assert!(res.dropped_secret, "expected secret drop for: {sample}");

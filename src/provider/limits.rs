@@ -25,8 +25,35 @@ const GEMINI_WINDOW: u32 = 1_000_000;
 /// the unknown-window notice out of every offline run.
 const MOCK_WINDOW: u32 = 200_000;
 
+use rig_core::catalog::{Catalog, ModelSpec};
+
+/// Look up `model_id` in Rig's built-in model catalog when it carries an explicit vendor prefix.
+///
+/// `mock/` and `openai-compat/` are skipped deliberately: `mock/` is an offline test double, and
+/// `openai-compat/` covers arbitrary local/custom endpoints (Ollama, vLLM, etc.) whose limits and
+/// pricing cannot be guessed from a bare model name. Bee's `gemini/` prefix maps to Rig's
+/// `gcp.gemini` catalog vendor.
+pub(crate) fn catalog_spec(model_id: &str) -> Option<&'static ModelSpec> {
+    let (vendor, rest) = model_id.split_once('/')?;
+    if matches!(vendor, "mock" | "openai-compat") || rest.is_empty() {
+        return None;
+    }
+    let catalog = Catalog::builtin();
+    if vendor == "gemini" {
+        return catalog
+            .resolve(&format!("gcp.gemini/{rest}"))
+            .ok()
+            .map(|r| r.spec);
+    }
+    catalog.resolve(model_id).ok().map(|r| r.spec)
+}
+
 /// The context window of `model_id` (`"<provider>/<model>"` or a bare model name), or `None` when bee
 /// does not know it.
+///
+/// Bee's conservative table takes precedence (e.g. Claude stays at 200k unless opted into 1M, and
+/// GPT-5 reserves its output partition at 272k). Models outside Bee's table fall back to Rig's
+/// built-in [`Catalog`] when `model_id` carries a known `<vendor>/` prefix.
 pub fn context_window(model_id: &str) -> Option<u32> {
     if model_id.starts_with("mock/") {
         return Some(MOCK_WINDOW);
@@ -56,7 +83,9 @@ pub fn context_window(model_id: &str) -> Option<u32> {
     if model.starts_with("gemini-2.5") || model.starts_with("gemini-3") {
         return Some(GEMINI_WINDOW);
     }
-    None
+    catalog_spec(model_id)
+        .and_then(ModelSpec::input_limit)
+        .filter(|&tokens| tokens > 0)
 }
 
 #[cfg(test)]
@@ -129,5 +158,18 @@ mod tests {
         assert_eq!(context_window("openai-compat/llama-3.1-8b"), None);
         assert_eq!(context_window("gpt-oss"), None);
         assert_eq!(context_window("o3000"), None);
+    }
+
+    #[test]
+    fn rig_catalog_fallback_covers_other_known_vendors_without_overriding_bee_defaults() {
+        // Bee's conservative overrides stay primary.
+        assert_eq!(context_window("anthropic/claude-fable-5"), Some(200_000));
+        assert_eq!(context_window("openai/gpt-5"), Some(272_000));
+        // Models outside Bee's table resolve through Rig's built-in catalog.
+        assert!(context_window("deepseek/deepseek-v4-pro").is_some_and(|n| n > 0));
+        assert!(context_window("mistral/codestral-latest").is_some_and(|n| n > 0));
+        assert!(context_window("openrouter/aion-labs/aion-2.0").is_some_and(|n| n > 0));
+        // Zero-context image models in the catalog are ignored.
+        assert_eq!(context_window("openai/chatgpt-image-latest"), None);
     }
 }

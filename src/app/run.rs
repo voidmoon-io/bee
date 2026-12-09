@@ -104,6 +104,10 @@ pub struct RunArgs {
     /// Write the transcript JSON here instead of stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Scrub known secret shapes (API keys, private keys, JWTs, secret-named assignments) from the
+    /// emitted transcript JSON before writing to `--out` or stdout.
+    #[arg(long)]
+    pub redact_transcript: bool,
     /// Suppress the live per-turn progress lines on stderr.
     #[arg(long)]
     pub quiet: bool,
@@ -463,7 +467,11 @@ async fn run(args: RunArgs) -> ExitCode {
     )
     .await;
 
-    let json = transcript.to_json();
+    let json = if args.redact_transcript {
+        transcript.to_redacted_json()
+    } else {
+        transcript.to_json()
+    };
     match &args.out {
         Some(path) => {
             if let Err(e) = std::fs::write(path, &json) {
@@ -600,6 +608,7 @@ async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
             providers,
             args.workdir_root.clone(),
             &args.out,
+            args.redact_transcript,
             progress_sink(args.quiet),
         )
         .await;
@@ -626,7 +635,7 @@ async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
         eprint!("{}", bee::batch::status_grid_summary(&result.transcripts));
     }
 
-    if let Err(code) = emit_transcripts(&result.transcripts, &args.out) {
+    if let Err(code) = emit_transcripts(&result.transcripts, &args.out, args.redact_transcript) {
         return code;
     }
 
@@ -675,6 +684,7 @@ fn install_presentation_for_batch(args: &RunArgs, cwd: &Path) {
 fn emit_transcripts(
     transcripts: &[EpisodeTranscript],
     out: &Option<PathBuf>,
+    redact: bool,
 ) -> Result<(), ExitCode> {
     match out {
         Some(dir) => {
@@ -691,15 +701,31 @@ fn emit_transcripts(
                     }
                 };
                 let path = dir.join(&name);
-                if let Err(e) = std::fs::write(&path, t.to_json()) {
+                let json = if redact {
+                    t.to_redacted_json()
+                } else {
+                    t.to_json()
+                };
+                if let Err(e) = std::fs::write(&path, json) {
                     eprintln!("{CMD}: cannot write {}: {e}", path.display());
                     return Err(ExitCode::from(EX_IOERR));
                 }
             }
         }
         None => {
-            let json = serde_json::to_string_pretty(transcripts)
-                .unwrap_or_else(|e| format!("[/* serialize error: {e} */]"));
+            let json = if redact {
+                match serde_json::to_value(transcripts) {
+                    Ok(mut value) => {
+                        rig_core::redact::json(&mut value);
+                        serde_json::to_string_pretty(&value)
+                            .unwrap_or_else(|e| format!("[/* serialize error: {e} */]"))
+                    }
+                    Err(e) => format!("[/* serialize error: {e} */]"),
+                }
+            } else {
+                serde_json::to_string_pretty(transcripts)
+                    .unwrap_or_else(|e| format!("[/* serialize error: {e} */]"))
+            };
             println!("{json}");
         }
     }
@@ -714,6 +740,7 @@ async fn run_concurrent_mode(
     provider_paths: Vec<PathBuf>,
     workdir_root: Option<PathBuf>,
     out: &Option<PathBuf>,
+    redact: bool,
     progress: Option<bee::ProgressSink>,
 ) -> ExitCode {
     use bee::ProviderConfig;
@@ -751,7 +778,7 @@ async fn run_concurrent_mode(
         .collect();
 
     let transcripts = bee::run_concurrent(episodes, progress).await;
-    match emit_transcripts(&transcripts, out) {
+    match emit_transcripts(&transcripts, out, redact) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => code,
     }
@@ -765,6 +792,7 @@ async fn run_concurrent_mode(
     _provider_paths: Vec<PathBuf>,
     _workdir_root: Option<PathBuf>,
     _out: &Option<PathBuf>,
+    _redact: bool,
     _progress: Option<bee::ProgressSink>,
 ) -> ExitCode {
     eprintln!(
@@ -878,7 +906,7 @@ mod tests {
                     detail: "test".into(),
                 },
             );
-            emit_transcripts(&[t], &Some(out_dir.clone()))
+            emit_transcripts(&[t], &Some(out_dir.clone()), false)
                 .expect("sanitized write inside out_dir must succeed");
         }
 
@@ -902,5 +930,28 @@ mod tests {
             assert_eq!(entry.parent(), Some(out_dir.as_path()));
             assert!(entry.is_file());
         }
+    }
+
+    #[test]
+    fn emit_transcripts_redacts_secrets_when_requested() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_dir = root.path().join("raw");
+        let redacted_dir = root.path().join("redacted");
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let t = EpisodeTranscript::setup_error(
+            "redact-check".to_string(),
+            "mock/m".to_string(),
+            bee::EpisodeStatus::ApiError {
+                detail: format!("saw {secret}"),
+            },
+        );
+        emit_transcripts(std::slice::from_ref(&t), &Some(raw_dir.clone()), false).unwrap();
+        emit_transcripts(std::slice::from_ref(&t), &Some(redacted_dir.clone()), true).unwrap();
+
+        let raw = std::fs::read_to_string(raw_dir.join("redact-check_mock_m.json")).unwrap();
+        let red = std::fs::read_to_string(redacted_dir.join("redact-check_mock_m.json")).unwrap();
+        assert!(raw.contains(secret));
+        assert!(!red.contains(secret), "{red}");
+        assert!(red.contains(rig_core::redact::REDACTED), "{red}");
     }
 }

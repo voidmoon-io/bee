@@ -35,7 +35,6 @@ bee-userspace = { path = "crates/userspace" }
 
 # User-space eBPF stack (stable Rust).
 aya = "0.14"
-aya-build = "0.2"
 
 # LLM provider abstraction (application package only). Async; tokio-required. No default features:
 # `derive` (rig-derive's macros) is unused, and the HTTP transport is the one bee already links —
@@ -53,7 +52,6 @@ toml = "0.8"
 serde_yaml_ng = "0.10"
 
 # Syscalls (cgroup, prctl, name_to_handle_at, fork/exec).
-nix = { version = "0.29", features = ["fs", "process", "sched", "resource", "user", "mount"] }
 libc = "0.2"
 
 # CLI.
@@ -134,7 +132,6 @@ acp = ["dep:agent-client-protocol", "dep:tokio-util", "tokio/io-std", "tokio/io-
 # compiled only in full-screen builds.
 tui = [
     "dep:crossterm",
-    "dep:color-eyre",
     "dep:textwrap",
     "dep:tachyonfx",
     "dep:tui-markdown",
@@ -270,10 +267,8 @@ ratatui = { version = "0.30", default-features = false }
 # links: `ratatui-crossterm` defaults to `crossterm_0_29` and its cfg_if always prefers the newest
 # enabled version, so `ratatui/crossterm_0_28` cannot hold the version — it only adds a *second*
 # crossterm, leaving two instances driving the same tty (009 research R2/D1). Matching at 0.29 keeps
-# exactly one. `event-stream` gives the async input stream. color-eyre installs the panic hook that
-# restores the terminal; textwrap wraps chat to the pane width.
+# exactly one. `event-stream` gives the async input stream; textwrap wraps chat to the pane width.
 crossterm = { version = "0.29", features = ["event-stream"], optional = true }
-color-eyre = { version = "0.6", optional = true }
 textwrap = { version = "0.16", optional = true }
 
 # Terminal effects (009-tachyonfx-effects, application package only — MUST NOT propagate to

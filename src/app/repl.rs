@@ -72,6 +72,10 @@ pub struct ReplArgs {
     /// Write the session transcript to this path on exit.
     #[arg(long)]
     pub save: Option<PathBuf>,
+    /// Scrub known secret shapes (API keys, private keys, JWTs, secret-named assignments) from the
+    /// transcript written by `--save`.
+    #[arg(long)]
+    pub redact_transcript: bool,
     /// Suppress the bee mascot animation at startup (on by default; also suppressible with
     /// `BEE_MASCOT=0`).
     #[arg(long)]
@@ -648,7 +652,12 @@ async fn repl(args: ReplArgs) -> ExitCode {
             transcript.http_scope = http_header;
             transcript.sandbox_backend = Some(active_backend);
             let transcript = &transcript;
-            match std::fs::write(path, transcript.to_json()) {
+            let json = if args.redact_transcript {
+                transcript.to_redacted_json()
+            } else {
+                transcript.to_json()
+            };
+            match std::fs::write(path, json) {
                 Ok(()) => eprintln!("{CMD}: saved transcript to {}", path.display()),
                 Err(e) => {
                     eprintln!("{CMD}: cannot write {}: {e}", path.display());
@@ -704,6 +713,11 @@ fn print_banner(
     #[cfg(feature = "mcp")]
     if let Some(s) = &repl_config.mcp_summary {
         println!("  {}", s.lines().next().unwrap_or("mcp: configured"));
+    }
+    if let Some(hint) =
+        bee::credits::cached_startup_hint(&repl_config.credits, &repl_config.configured_models)
+    {
+        println!("  {hint}");
     }
     println!();
 }

@@ -167,7 +167,9 @@ pub struct AcpSection {
 }
 
 impl AcpSection {
+    #[cfg_attr(not(feature = "acp"), allow(dead_code))]
     pub const DEFAULT_MAX_SESSIONS: u32 = 8;
+    #[cfg_attr(not(feature = "acp"), allow(dead_code))]
     pub const HARD_MAX_SESSIONS: u32 = 32;
 
     /// `self`, with each key `later` sets taking its place.
@@ -181,10 +183,12 @@ impl AcpSection {
         }
     }
 
+    #[cfg_attr(not(feature = "acp"), allow(dead_code))]
     pub fn client_mcp(&self) -> bool {
         self.client_mcp.unwrap_or(false)
     }
 
+    #[cfg_attr(not(feature = "acp"), allow(dead_code))]
     pub fn max_sessions(&self) -> usize {
         self.max_sessions
             .unwrap_or(Self::DEFAULT_MAX_SESSIONS)

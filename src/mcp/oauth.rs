@@ -200,6 +200,12 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// An exclusive advisory file lock (`flock`) serializing token refresh for one MCP server across
+/// concurrent `bee` sessions so rotating refresh tokens are never invalidated by a race.
+pub struct ServerLock {
+    _file: File,
+}
+
 /// The credential directory: one `<server>.json` per server, never followed through a symlink.
 #[derive(Debug, Clone)]
 pub struct AuthStore {
@@ -215,7 +221,7 @@ impl AuthStore {
         &self.dir
     }
 
-    fn file_name(server: &str) -> io::Result<CString> {
+    fn validate_server_name(server: &str) -> io::Result<()> {
         let ok = !server.is_empty()
             && server
                 .chars()
@@ -226,7 +232,56 @@ impl AuthStore {
                 format!("invalid MCP server name {server:?}"),
             ));
         }
+        Ok(())
+    }
+
+    fn file_name(server: &str) -> io::Result<CString> {
+        Self::validate_server_name(server)?;
         CString::new(format!("{server}.json")).map_err(io::Error::other)
+    }
+
+    fn lock_file_name(server: &str) -> io::Result<CString> {
+        Self::validate_server_name(server)?;
+        CString::new(format!(".{server}.lock")).map_err(io::Error::other)
+    }
+
+    /// Acquire an exclusive advisory lock (`flock(LOCK_EX)`) for `server` inside the credential
+    /// directory. Holds no secrets (0-byte `0600` regular file, opened with `O_NOFOLLOW`).
+    pub fn lock_server(&self, server: &str) -> io::Result<ServerLock> {
+        let name = Self::lock_file_name(server)?;
+        let dir = self
+            .open_dir(true)?
+            .ok_or_else(|| io_err(io::ErrorKind::NotFound, "credential directory missing"))?;
+        let file = openat(&dir, &name, libc::O_RDWR | libc::O_CREAT, 0o600)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io_err(
+                io::ErrorKind::InvalidInput,
+                format!(".{server}.lock must be a regular file with one link"),
+            ));
+        }
+        if meta.uid() != euid() {
+            return Err(io_err(
+                io::ErrorKind::PermissionDenied,
+                format!(".{server}.lock is not owned by the current user"),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            // SAFETY: live descriptor owned by the current user.
+            if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        loop {
+            // SAFETY: live descriptor; LOCK_EX blocks until the advisory lock is acquired.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(ServerLock { _file: file });
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
     }
 
     /// Open the credential directory itself without following a symlink at it, creating it (0700)
@@ -1045,9 +1100,17 @@ pub async fn session_client(
     manager
         .configure_client(client_config)
         .map_err(|e| format!("{e} — {hint}"))?;
+    let lock_store = store.clone();
+    let lock_server = cfg.name.clone();
     manager.set_credential_store(ServerCredentialStore::new(store, *record));
 
     let client = AuthClient::new(http_client, manager);
+    // Serialize the startup token check/refresh across concurrent sessions with an advisory
+    // per-server file lock so rotating refresh tokens are refreshed once and shared via disk.
+    let _refresh_lock = tokio::task::spawn_blocking(move || lock_store.lock_server(&lock_server))
+        .await
+        .map_err(|e| format!("MCP refresh lock task failed: {e}"))?
+        .map_err(|e| format!("cannot lock MCP credential store ({e}) — {hint}"))?;
     // Check (and if due, refresh) the token now, so an expired or revoked sign-in is reported as
     // such rather than as a failed handshake.
     match client.get_access_token().await {

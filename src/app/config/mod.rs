@@ -20,12 +20,6 @@
 //! same one `VisualConfig::resolve_with` makes in the harness, and for the same reason: it keeps
 //! the precedence tests off process-global state.
 
-// Nothing calls the resolver yet: `bee run` and `bee repl` are wired onto it in consolidation
-// issues 03 and 04, and the completeness rules it feeds land in issue 05. Until then every entry
-// point here is dead to the compiler. The allow is temporary and comes off with issue 05 — if it is
-// still here after that, something never got wired up.
-#![allow(dead_code)]
-
 pub mod file;
 
 use std::path::{Path, PathBuf};
@@ -93,6 +87,7 @@ pub struct Flags {
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub provider: ProviderConfig,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub provider_path: PathBuf,
     /// Named secondary provider profiles from operator configuration (`[providers.<alias>]`).
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
@@ -101,6 +96,7 @@ pub struct EffectiveConfig {
     /// Operator-only `[provider.routing]` refusal-aware reactive + pre-flight routing rules.
     pub routing: bee::config::RefusalRoutingConfig,
     /// Operator-only `[provider.quota_park]` durable parking thresholds (MOON-348).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub quota_park: bee::config::QuotaParkConfig,
     /// `[ask_model] models`: aliases of `providers` that `ask_model` may ask. Every one is checked
     /// to name a configured profile.
@@ -527,6 +523,7 @@ pub fn resolve_credits(cwd: &Path, flags: &Flags) -> Result<file::CreditsSection
 /// Resolve where the MCP configuration lives (`--mcp-config`, else `[mcp] config`) without requiring
 /// `[provider]`, for `bee mcp`. A project configuration carrying `[mcp]` is refused by
 /// [`file::discover`] as it is for a session, so a repository cannot point sign-in at a server.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub fn resolve_mcp_config(cwd: &Path, flags: &Flags) -> Result<Option<PathBuf>, ResolveError> {
     let layers = file::discover(cwd, flags.config.as_deref())?;
     Ok(Merged::build(&layers, flags).mcp_config.map(|(p, _)| p))

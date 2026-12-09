@@ -202,6 +202,9 @@ struct ChildEnv {
     cwd: Option<std::sync::Arc<std::path::Path>>,
     call: Option<CallContext>,
     provider: Option<std::sync::Arc<EnvProvider>>,
+    /// Additional per-call environment overlays (e.g. `BEE_ACTION_MARKER` for SIEM correlation)
+    /// that compose cleanly with `provider`.
+    extra_providers: Vec<std::sync::Arc<EnvProvider>>,
     hooks: Option<std::sync::Arc<dyn CallHooks>>,
     http_scope: Option<std::sync::Arc<dyn HttpScopeHook>>,
     /// Which tool-scope processes are MCP servers, and what they did (024 FR-027). Not part of the
@@ -262,11 +265,20 @@ impl ChildEnv {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(&**dir);
         }
-        if let (Some(provider), Some(call)) = (&self.provider, call.or(self.call.as_ref())) {
-            for (k, v) in provider(call).vars() {
-                refused_overlay_key(k, &self.strip_env)
-                    .map_err(|e| SpawnError::Io(io::Error::other(e)))?;
-                cmd.env(k, v);
+        if let Some(call) = call.or(self.call.as_ref()) {
+            if let Some(provider) = &self.provider {
+                for (k, v) in provider(call).vars() {
+                    refused_overlay_key(k, &self.strip_env)
+                        .map_err(|e| SpawnError::Io(io::Error::other(e)))?;
+                    cmd.env(k, v);
+                }
+            }
+            for provider in &self.extra_providers {
+                for (k, v) in provider(call).vars() {
+                    refused_overlay_key(k, &self.strip_env)
+                        .map_err(|e| SpawnError::Io(io::Error::other(e)))?;
+                    cmd.env(k, v);
+                }
             }
         }
         Ok(())
@@ -951,6 +963,14 @@ impl Sandbox {
     /// `HTTP_PROXY` credential). Applied to every child spawned while a call context is set.
     pub fn set_env_provider(&mut self, provider: EnvProvider) {
         self.child_env_mut().provider = Some(std::sync::Arc::new(provider));
+    }
+
+    /// Append an additional per-call environment overlay (e.g. `BEE_ACTION_MARKER`, MOON-363)
+    /// without replacing an existing primary overlay such as `ProxyCredentials`.
+    pub fn add_env_provider(&mut self, provider: EnvProvider) {
+        self.child_env_mut()
+            .extra_providers
+            .push(std::sync::Arc::new(provider));
     }
 
     /// A sandbox confined to `scope` (`--features enforce`). The scope's supervisor keeps the

@@ -17,16 +17,19 @@ pub mod policy;
 pub mod proxy_event;
 // Escaping for untrusted text shown in a terminal; shared by the harness and comb.
 pub mod safe_text;
+// Pure telemetry backend and observation-store types (MOON-358).
+pub mod siem;
 // Declarative typed multi-stage workflow schema and pure structural validator (MOON-351).
 pub mod workflow;
 
 pub use audit::AuditEvent;
 pub use compiler::{
-    CompiledExec, CompiledNet, CompiledPolicy, ExecIdentity, FsPrimitive, MulticallInfo, Resolver,
+    CompiledExec, CompiledNet, CompiledPolicy, CompiledSiem, ExecIdentity, FsPrimitive,
+    MulticallInfo, Resolver,
 };
 pub use error::{AttenuationError, CompileError, PolicyError};
 pub use pattern::HostPattern;
 pub use policy::{
     Access, CpuMax, EffectiveDefaults, ExecPolicy, ExfilPolicy, HostPort, HttpLimits, HttpMethod,
-    HttpPolicy, Mode, NetPolicy, Policy, ResourceLimits,
+    HttpPolicy, Mode, NetPolicy, Policy, ResourceLimits, SiemPolicy,
 };

@@ -315,6 +315,7 @@ mod tests {
             defaults: Default::default(),
             exfiltration: Default::default(),
             http: None,
+            siem: None,
             limits: Default::default(),
         }
     }

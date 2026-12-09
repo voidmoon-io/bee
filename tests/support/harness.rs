@@ -104,8 +104,10 @@ impl Session {
             system_prompt: String::new(),
             project_guidance: false,
             strip_env: bee::sandbox::key_vars(None),
+            siem: Default::default(),
             // Host mode: the proxy alone enforces the scope.
             http_scope_advisory: true,
+            siem_scope_advisory: false,
             lease_turns: None,
             operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
             prebuilt_sandbox: None,

@@ -207,6 +207,14 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// Internal: confined telemetry query worker (MOON-361).
+    ///
+    /// Spawned once per SIEM-enabled session into its own kernel scope (egress only to configured
+    /// telemetry backends, zero FS writes, reduced reads), holding backend credentials exclusively
+    /// via its private stdin init handshake.
+    #[cfg(feature = "purple")]
+    #[command(hide = true)]
+    SiemWorker,
     /// Test-only (026 T003): a scripted ACP agent standing in for an external harness. Never in a
     /// shipping build.
     #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]
@@ -309,6 +317,8 @@ fn main() -> ExitCode {
         Cmd::SarifWorker(args) => cmd_sarif_worker(&args),
         #[cfg(feature = "intercept")]
         Cmd::ProxyWorker { session } => bee::intercept::worker::run(&session),
+        #[cfg(feature = "purple")]
+        Cmd::SiemWorker => bee::siem::worker::run_worker_main(),
         #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]
         Cmd::AcpFakeHarness => bee::acp::fake_harness::main(),
     }
@@ -457,6 +467,13 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
             return ExitCode::from(EX_POLICY);
         }
     }
+    let compiled_siem = match effective.compile_siem() {
+        Ok(siem) => siem,
+        Err(e) => {
+            eprintln!("compile error: {e}");
+            return ExitCode::from(EX_POLICY);
+        }
+    };
     if let Err(e) = EnforcementPlan::prepare(&compiled, effective.mode.into()) {
         eprintln!("enforcement plan error: {e}");
         return ExitCode::from(EX_POLICY);
@@ -466,6 +483,16 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
         println!("attenuation OK: child is a runnable subset of parent");
     } else {
         println!("policy '{}' is valid and runnable", effective.name);
+    }
+    if let Some(siem) = compiled_siem {
+        println!(
+            "siem: backends=[{}] sources=[{}] max_window={}s max_rows={} scan_bytes={}",
+            siem.backends.join(", "),
+            siem.sources.join(", "),
+            siem.max_window_secs,
+            siem.max_rows,
+            siem.scan_bytes
+        );
     }
     ExitCode::SUCCESS
 }

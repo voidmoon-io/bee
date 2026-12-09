@@ -1,0 +1,57 @@
+# Operator-only User configuration snippet (`~/.config/bee/config.toml`) for the voidmoon lab
+# cluster (MOON-364). Never place `[siem]` in `.bee/config.toml` (Project configuration is untrusted
+# and `[siem]` is rejected there).
+#
+# Start a local port-forward to the lab cluster's Loki service before running:
+#   kubectl --context admin@talos-cluster -n monitoring port-forward --address 127.0.0.1 svc/loki 13100:3100
+
+[siem.backends.loki-lab]
+kind = "loki"
+endpoint = "http://127.0.0.1:13100"
+timeout_secs = 30
+
+# Optional auth (env var reference only — never inline secrets).
+# [siem.backends.loki-lab.auth]
+# bearer_env = "BEE_LOKI_TOKEN"
+
+# Tetragon process_exec / process_exit JSON stream in `kube-system/tetragon` (container `export-stdout`).
+# Measured on `admin@talos-cluster` (2026-12-09):
+#   - event-to-Loki-timestamp delta: median 0.53s, max 0.97s
+#   - end-to-end query visibility lag: ~3.2s
+#   - configured latency: 8s (safe margin above observed visibility lag)
+[siem.backends.loki-lab.sources."tetragon.process"]
+selector = '{namespace="kube-system", app="tetragon", container="export-stdout"}'
+parser = "json"
+field_mapping = "tetragon-process-v1"
+latency_secs = 8
+schema_fields = [
+    "process_exec.process.binary",
+    "process_exec.process.arguments",
+    "process_exec.process.pid",
+    "process_exec.process.uid",
+    "process_exec.process.cwd",
+    "process_exec.process.pod.namespace",
+    "process_exec.process.pod.name",
+    "process_exec.process.pod.workload",
+    "process_exec.process.pod.workload_kind",
+    "process_exec.process.pod.container.name",
+    "node_name",
+    "time",
+]
+
+# Note: Tetragon `process_kprobe` network events are currently inactive on `admin@talos-cluster`
+# (zero TracingPolicies deployed). Network connection telemetry in the lab cluster is already live
+# via Trawl/Zeek in Loki under `trawl.connection` (observed lag ~5-10s -> latency_secs = 15).
+[siem.backends.loki-lab.sources."trawl.connection"]
+selector = '{service_name="trawl-observation", observation_type="connection"}'
+parser = "json"
+field_mapping = "trawl-zeek-connection-v1"
+latency_secs = 15
+schema_fields = [
+    "event_time",
+    "observed_at",
+    "source.kind",
+    "target.node",
+    "target.interface",
+    "observation_type",
+]

@@ -1175,6 +1175,10 @@ pub struct EpisodeOptions {
     /// `--http-scope-advisory`: run `[policy.http]` interception even though the kernel will not
     /// block (host mode, a build without `enforce`, or an observe-mode policy) — research R17.
     pub http_scope_advisory: bool,
+    /// Operator-configured `[siem]` telemetry backends (MOON-360 / MOON-361).
+    pub siem: crate::siem_config::SiemConfig,
+    /// `--siem-scope-advisory`: run `bee siem-worker` even though the kernel will not confine it.
+    pub siem_scope_advisory: bool,
     /// User and project `[context]`, and the provider file's window and reply limit (025). The
     /// scenario's own `[context]` is merged over them.
     pub context: crate::context::ContextInputs,
@@ -1210,6 +1214,7 @@ impl std::fmt::Debug for EpisodeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpisodeOptions")
             .field("http_scope_advisory", &self.http_scope_advisory)
+            .field("siem_scope_advisory", &self.siem_scope_advisory)
             .field("context", &self.context)
             .field("stuck", &self.stuck)
             .field("enforcement", &self.enforcement)
@@ -1534,11 +1539,13 @@ pub(crate) fn spec_from_scenario(
         skill_roots: scenario.skills.clone(),
         mcp: scenario.mcp.clone(),
         security: scenario.security.clone(),
+        siem: eopts.siem.clone(),
         workdir: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         system_prompt: scenario.system_prompt.clone(),
         project_guidance: false,
         strip_env,
         http_scope_advisory: eopts.http_scope_advisory,
+        siem_scope_advisory: eopts.siem_scope_advisory,
         lease_turns: scenario.lease_turns,
         // Autonomous: the ceiling file is the operator's reviewable pre-authorization.
         operator,

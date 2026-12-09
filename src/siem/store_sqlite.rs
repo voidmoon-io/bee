@@ -1,0 +1,644 @@
+//! Local SQLite + content-addressed blob adapter for [`ObservationStore`] (MOON-357 / MOON-362).
+//!
+//! Layout under `.bee/siem/` (mirroring `.bee/http/`):
+//! - `index.sqlite` — observation metadata, join provenance, typed entity links, and policy refusals
+//! - `blobs/<aa>/<sha256>` — content-addressed JSON row arrays
+//!
+//! All SQLite and disk operations execute on `tokio::task::spawn_blocking` behind the async
+//! [`ObservationStore`] trait so future server-side KV or graph adapters drop in without changing
+//! any caller.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+use super::store::ObservationStore;
+use super::{
+    EntityLink, JoinKind, JoinMeta, Observation, ObservationFilter, ObservationId,
+    ObservationSlice, ObservationSummary, QueryRow, QueryWindow, SiemRefusal, StoreError,
+    TypedQuery,
+};
+
+/// Schema version written by this build.
+pub const SCHEMA_VERSION: u32 = 1;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS observations (
+    seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                TEXT NOT NULL UNIQUE,
+    session_id        TEXT NOT NULL,
+    engagement_id     TEXT,
+    call_id           TEXT NOT NULL,
+    action_receipt_id TEXT,
+    backend           TEXT NOT NULL,
+    source            TEXT NOT NULL,
+    query_json        TEXT NOT NULL,
+    window_start      TEXT NOT NULL,
+    window_end        TEXT NOT NULL,
+    row_count         INTEGER NOT NULL,
+    truncated         INTEGER NOT NULL,
+    bytes_scanned     INTEGER NOT NULL,
+    join_kind         TEXT NOT NULL,
+    join_key          TEXT,
+    join_detail       TEXT,
+    links_json        TEXT NOT NULL,
+    rows_blob_sha256  TEXT NOT NULL,
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS obs_session    ON observations(session_id, seq);
+CREATE INDEX IF NOT EXISTS obs_engagement ON observations(engagement_id, seq);
+CREATE INDEX IF NOT EXISTS obs_receipt    ON observations(action_receipt_id);
+CREATE INDEX IF NOT EXISTS obs_backend    ON observations(backend, source);
+CREATE TABLE IF NOT EXISTS refusals (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    call_id    TEXT NOT NULL,
+    backend    TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    limit_name TEXT NOT NULL,
+    detail     TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ref_session ON refusals(session_id, seq);
+"#;
+
+/// Local SQLite + content-addressed blob implementation of [`ObservationStore`].
+#[derive(Clone)]
+pub struct SqliteObservationStore {
+    inner: Arc<SqliteInner>,
+}
+
+struct SqliteInner {
+    root: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl SqliteObservationStore {
+    /// Open or initialize the SQLite observation store at `root` (e.g. `<workdir>/.bee/siem`).
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        ensure_private_dir(&root)?;
+        ensure_private_dir(&root.join("blobs"))?;
+
+        let db_path = root.join("index.sqlite");
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| StoreError::Unavailable(format!("open {}: {e}", db_path.display())))?;
+
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| StoreError::Unavailable(format!("sqlite busy_timeout: {e}")))?;
+        retry_busy(|| {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+            )
+        })
+        .map_err(|e| StoreError::Unavailable(format!("sqlite pragmas: {e}")))?;
+        retry_busy(|| conn.execute_batch(SCHEMA))
+            .map_err(|e| StoreError::Unavailable(format!("sqlite schema: {e}")))?;
+
+        let existing_version: Option<String> = retry_busy(|| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .map_err(|e| StoreError::Unavailable(format!("read schema_version: {e}")))?;
+
+        match existing_version {
+            None => {
+                retry_busy(|| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                        params![SCHEMA_VERSION.to_string()],
+                    )
+                })
+                .map_err(|e| StoreError::Unavailable(format!("write schema_version: {e}")))?;
+            }
+            Some(v) => {
+                let parsed = v.parse::<u32>().map_err(|_| {
+                    StoreError::Corrupt(format!(
+                        "invalid schema_version '{v}' in observation store"
+                    ))
+                })?;
+                if parsed > SCHEMA_VERSION {
+                    return Err(StoreError::Unavailable(format!(
+                        "observation store schema version {parsed} is newer than supported {SCHEMA_VERSION}"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self {
+            inner: Arc::new(SqliteInner {
+                root,
+                conn: Mutex::new(conn),
+            }),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    fn put_sync(&self, obs: Observation) -> Result<ObservationId, StoreError> {
+        let rows_bytes = serde_json::to_vec(&obs.rows)
+            .map_err(|e| StoreError::Corrupt(format!("serialize observation rows: {e}")))?;
+        let blob_sha = publish_blob(&self.inner.root, &rows_bytes)?;
+
+        let query_json = serde_json::to_string(&obs.query)
+            .map_err(|e| StoreError::Corrupt(format!("serialize query: {e}")))?;
+        let links_json = serde_json::to_string(&obs.links)
+            .map_err(|e| StoreError::Corrupt(format!("serialize links: {e}")))?;
+        let join_kind_str = join_kind_to_str(obs.join.kind);
+
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let existing: Option<(String, String, String, u64)> = retry_busy(|| {
+            conn.query_row(
+                "SELECT session_id, query_json, rows_blob_sha256, bytes_scanned \
+                 FROM observations WHERE id = ?1",
+                params![obs.id.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, i64>(3)? as u64,
+                    ))
+                },
+            )
+            .optional()
+        })
+        .map_err(|e| StoreError::Io(format!("lookup observation: {e}")))?;
+
+        if let Some((sess, q_json, sha, bytes)) = existing {
+            if sess == obs.session_id
+                && q_json == query_json
+                && sha == blob_sha
+                && bytes == obs.bytes_scanned
+            {
+                return Ok(obs.id);
+            }
+            return Err(StoreError::Conflict(format!(
+                "observation '{}' already exists with different content",
+                obs.id
+            )));
+        }
+
+        retry_busy(|| {
+            conn.execute(
+                "INSERT INTO observations (
+                    id, session_id, engagement_id, call_id, action_receipt_id,
+                    backend, source, query_json, window_start, window_end,
+                    row_count, truncated, bytes_scanned, join_kind, join_key,
+                    join_detail, links_json, rows_blob_sha256, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    obs.id.as_str(),
+                    obs.session_id,
+                    obs.engagement_id,
+                    obs.call_id,
+                    obs.action_receipt_id,
+                    obs.backend,
+                    obs.source,
+                    query_json,
+                    obs.query.window.start,
+                    obs.query.window.end,
+                    obs.rows.len() as i64,
+                    i64::from(obs.truncated),
+                    obs.bytes_scanned as i64,
+                    join_kind_str,
+                    obs.join.key,
+                    obs.join.detail,
+                    links_json,
+                    blob_sha,
+                    obs.created_at,
+                ],
+            )
+        })
+        .map_err(|e| StoreError::Io(format!("insert observation: {e}")))?;
+
+        Ok(obs.id)
+    }
+
+    fn get_sync(&self, id: &ObservationId) -> Result<Option<Observation>, StoreError> {
+        let row_meta = {
+            let conn = self.inner.conn.lock().expect("sqlite observation store");
+            retry_busy(|| {
+                conn.query_row(
+                    "SELECT id, session_id, engagement_id, call_id, action_receipt_id,
+                            backend, source, query_json, truncated, bytes_scanned,
+                            join_kind, join_key, join_detail, links_json, rows_blob_sha256,
+                            created_at
+                     FROM observations WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| {
+                        Ok(StoredObsRow {
+                            id: row.get(0)?,
+                            session_id: row.get(1)?,
+                            engagement_id: row.get(2)?,
+                            call_id: row.get(3)?,
+                            action_receipt_id: row.get(4)?,
+                            backend: row.get(5)?,
+                            source: row.get(6)?,
+                            query_json: row.get(7)?,
+                            truncated: row.get::<_, i64>(8)? != 0,
+                            bytes_scanned: row.get::<_, i64>(9)? as u64,
+                            join_kind: row.get(10)?,
+                            join_key: row.get(11)?,
+                            join_detail: row.get(12)?,
+                            links_json: row.get(13)?,
+                            rows_blob_sha256: row.get(14)?,
+                            created_at: row.get(15)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(|e| StoreError::Io(format!("select observation: {e}")))?
+        };
+
+        let Some(m) = row_meta else {
+            return Ok(None);
+        };
+        let rows = read_blob_rows(&self.inner.root, &m.rows_blob_sha256)?;
+        let query: TypedQuery = serde_json::from_str(&m.query_json)
+            .map_err(|e| StoreError::Corrupt(format!("corrupt query_json: {e}")))?;
+        let links: Vec<EntityLink> = serde_json::from_str(&m.links_json)
+            .map_err(|e| StoreError::Corrupt(format!("corrupt links_json: {e}")))?;
+        let join = JoinMeta {
+            kind: join_kind_from_str(&m.join_kind)?,
+            key: m.join_key,
+            detail: m.join_detail,
+        };
+        Ok(Some(Observation {
+            id: ObservationId::new(m.id)?,
+            session_id: m.session_id,
+            engagement_id: m.engagement_id,
+            call_id: m.call_id,
+            action_receipt_id: m.action_receipt_id,
+            backend: m.backend,
+            source: m.source,
+            query,
+            rows,
+            truncated: m.truncated,
+            bytes_scanned: m.bytes_scanned,
+            join,
+            links,
+            created_at: m.created_at,
+        }))
+    }
+
+    fn list_sync(&self, filter: &ObservationFilter) -> Result<Vec<ObservationSummary>, StoreError> {
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, engagement_id, call_id, action_receipt_id,
+                        backend, source, window_start, window_end, row_count,
+                        truncated, bytes_scanned, join_kind, join_key, join_detail, created_at
+                 FROM observations
+                 WHERE (?1 IS NULL OR session_id = ?1)
+                   AND (?2 IS NULL OR engagement_id = ?2)
+                   AND (?3 IS NULL OR action_receipt_id = ?3)
+                   AND (?4 IS NULL OR backend = ?4)
+                   AND (?5 IS NULL OR source = ?5)
+                 ORDER BY seq DESC
+                 LIMIT ?6",
+            )
+            .map_err(|e| StoreError::Io(format!("prepare list_observations: {e}")))?;
+
+        let limit = filter.limit.map(|l| l as i64).unwrap_or(-1);
+        let mapped = stmt
+            .query_map(
+                params![
+                    filter.session_id.as_deref(),
+                    filter.engagement_id.as_deref(),
+                    filter.action_receipt_id.as_deref(),
+                    filter.backend.as_deref(),
+                    filter.source.as_deref(),
+                    limit,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)? != 0,
+                        row.get::<_, i64>(11)? as u64,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                        row.get::<_, Option<String>>(14)?,
+                        row.get::<_, String>(15)?,
+                    ))
+                },
+            )
+            .map_err(|e| StoreError::Io(format!("query list_observations: {e}")))?;
+
+        let mut out = Vec::new();
+        for item in mapped {
+            let (
+                id,
+                session_id,
+                engagement_id,
+                call_id,
+                action_receipt_id,
+                backend,
+                source,
+                window_start,
+                window_end,
+                row_count,
+                truncated,
+                bytes_scanned,
+                join_kind,
+                join_key,
+                join_detail,
+                created_at,
+            ) = item.map_err(|e| StoreError::Io(format!("read observation row: {e}")))?;
+            out.push(ObservationSummary {
+                id: ObservationId::new(id)?,
+                session_id,
+                engagement_id,
+                call_id,
+                action_receipt_id,
+                backend,
+                source,
+                window: QueryWindow {
+                    start: window_start,
+                    end: window_end,
+                },
+                row_count: row_count.max(0) as usize,
+                truncated,
+                bytes_scanned,
+                join: JoinMeta {
+                    kind: join_kind_from_str(&join_kind)?,
+                    key: join_key,
+                    detail: join_detail,
+                },
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    fn record_refusal_sync(&self, r: SiemRefusal) -> Result<(), StoreError> {
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        retry_busy(|| {
+            conn.execute(
+                "INSERT OR IGNORE INTO refusals (
+                    id, session_id, call_id, backend, source, limit_name, detail, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    r.id,
+                    r.session_id,
+                    r.call_id,
+                    r.backend,
+                    r.source,
+                    r.limit,
+                    r.detail,
+                    r.created_at,
+                ],
+            )
+        })
+        .map_err(|e| StoreError::Io(format!("insert refusal: {e}")))?;
+        Ok(())
+    }
+
+    fn list_refusals_sync(&self, session_id: Option<&str>) -> Result<Vec<SiemRefusal>, StoreError> {
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, call_id, backend, source, limit_name, detail, created_at
+                 FROM refusals
+                 WHERE (?1 IS NULL OR session_id = ?1)
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| StoreError::Io(format!("prepare list_refusals: {e}")))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok(SiemRefusal {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    call_id: row.get(2)?,
+                    backend: row.get(3)?,
+                    source: row.get(4)?,
+                    limit: row.get(5)?,
+                    detail: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| StoreError::Io(format!("query list_refusals: {e}")))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| StoreError::Io(format!("read refusal: {e}")))?);
+        }
+        Ok(out)
+    }
+}
+
+struct StoredObsRow {
+    id: String,
+    session_id: String,
+    engagement_id: Option<String>,
+    call_id: String,
+    action_receipt_id: Option<String>,
+    backend: String,
+    source: String,
+    query_json: String,
+    truncated: bool,
+    bytes_scanned: u64,
+    join_kind: String,
+    join_key: Option<String>,
+    join_detail: Option<String>,
+    links_json: String,
+    rows_blob_sha256: String,
+    created_at: String,
+}
+
+#[async_trait::async_trait]
+impl ObservationStore for SqliteObservationStore {
+    async fn put_observation(&self, observation: Observation) -> Result<ObservationId, StoreError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.put_sync(observation))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn get_observation(&self, id: &ObservationId) -> Result<Option<Observation>, StoreError> {
+        let this = self.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || this.get_sync(&id))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn slice_observation(
+        &self,
+        id: &ObservationId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<ObservationSlice>, StoreError> {
+        let Some(obs) = self.get_observation(id).await? else {
+            return Ok(None);
+        };
+        let total_rows = obs.rows.len();
+        let start = offset.min(total_rows);
+        let end = start.saturating_add(limit).min(total_rows);
+        let rows = obs.rows[start..end].to_vec();
+        let truncated = end < total_rows || obs.truncated;
+        Ok(Some(ObservationSlice {
+            id: id.clone(),
+            total_rows,
+            offset: start,
+            rows,
+            truncated,
+        }))
+    }
+
+    async fn list_observations(
+        &self,
+        filter: &ObservationFilter,
+    ) -> Result<Vec<ObservationSummary>, StoreError> {
+        let this = self.clone();
+        let filter = filter.clone();
+        tokio::task::spawn_blocking(move || this.list_sync(&filter))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn record_refusal(&self, refusal: SiemRefusal) -> Result<(), StoreError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.record_refusal_sync(refusal))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn list_refusals(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<SiemRefusal>, StoreError> {
+        let this = self.clone();
+        let sess = session_id.map(str::to_string);
+        tokio::task::spawn_blocking(move || this.list_refusals_sync(sess.as_deref()))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| StoreError::Io(format!("mkdir {}: {e}", path.display())))
+}
+
+fn blob_path(root: &Path, sha: &str) -> Result<PathBuf, StoreError> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StoreError::Corrupt(format!("invalid blob sha256 '{sha}'")));
+    }
+    Ok(root.join("blobs").join(&sha[..2]).join(sha))
+}
+
+fn publish_blob(root: &Path, bytes: &[u8]) -> Result<String, StoreError> {
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let target = blob_path(root, &sha)?;
+    if target.exists() {
+        return Ok(sha);
+    }
+    if let Some(parent) = target.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let tmp = target.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| StoreError::Io(format!("create blob tmp {}: {e}", tmp.display())))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Io(format!("write blob: {e}")));
+    }
+    drop(f);
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        StoreError::Io(format!("rename blob: {e}"))
+    })?;
+    Ok(sha)
+}
+
+fn read_blob_rows(root: &Path, sha: &str) -> Result<Vec<QueryRow>, StoreError> {
+    let path = blob_path(root, sha)?;
+    let bytes = fs::read(&path)
+        .map_err(|e| StoreError::Corrupt(format!("read blob {}: {e}", path.display())))?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != sha {
+        return Err(StoreError::Corrupt(format!(
+            "blob digest mismatch for {sha}: got {actual}"
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| StoreError::Corrupt(format!("decode blob rows {sha}: {e}")))
+}
+
+fn join_kind_to_str(kind: JoinKind) -> &'static str {
+    match kind {
+        JoinKind::HarnessMarker => "harness_marker",
+        JoinKind::TargetIdentity => "target_identity",
+        JoinKind::TimeWindow => "time_window",
+        JoinKind::Unjoined => "unjoined",
+    }
+}
+
+fn join_kind_from_str(s: &str) -> Result<JoinKind, StoreError> {
+    match s {
+        "harness_marker" => Ok(JoinKind::HarnessMarker),
+        "target_identity" => Ok(JoinKind::TargetIdentity),
+        "time_window" => Ok(JoinKind::TimeWindow),
+        "unjoined" => Ok(JoinKind::Unjoined),
+        other => Err(StoreError::Corrupt(format!("unknown join_kind '{other}'"))),
+    }
+}
+
+fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match f() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}

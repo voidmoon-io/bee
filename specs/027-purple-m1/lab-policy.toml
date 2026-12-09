@@ -1,0 +1,21 @@
+# Voidmoon lab cluster policy for Purple M1 (MOON-364).
+# Lab cluster only (`admin@talos-cluster`, namespace `sandbox-range`).
+
+[policy]
+name = "purple-m1-lab"
+description = "Purple M1 exit-gate policy: trigger a short-lived lab Job and verify Tetragon telemetry in Loki."
+mode = "enforce"
+
+[policy.filesystem]
+":project_root" = "read"
+"/tmp" = "write"
+
+[policy.exec]
+allow = ["sh", "kubectl"]
+
+[policy.siem]
+backends   = ["loki-lab"]
+sources    = ["tetragon.process", "trawl.connection"]
+max_window = "6h"
+max_rows   = 500
+scan_bytes = "2GiB"

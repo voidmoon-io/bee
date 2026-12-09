@@ -108,6 +108,19 @@ pub enum UnavailableReason {
         host: String,
         port: u16,
     },
+    /// Telemetry backend or confined `bee siem-worker` is unavailable, unreachable, unauthorized,
+    /// timed out, or lacks a requested capability (MOON-362).
+    SiemUnavailable { detail: String },
+    /// A telemetry query exceeded `[policy.siem]` (disallowed backend/source, window, rows, or
+    /// scan budget) and was refused before reaching any backend (MOON-359 / MOON-362).
+    SiemOutOfScope { limit: String, detail: String },
+    /// A telemetry query referenced an action whose ingestion latency window has not closed yet
+    /// (MOON-363). Reported distinctly so "not ingested yet" is never confused with empty results.
+    SiemTooEarly {
+        source: String,
+        ready_at: String,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for UnavailableReason {
@@ -192,6 +205,21 @@ impl std::fmt::Display for UnavailableReason {
                  layer); allowing it requires operator approval",
                 method.escape_debug()
             ),
+            UnavailableReason::SiemUnavailable { detail } => {
+                write!(f, "telemetry backend unavailable: {detail}")
+            }
+            UnavailableReason::SiemOutOfScope { limit, detail } => {
+                write!(f, "refused by [policy.siem] ({limit}): {detail}")
+            }
+            UnavailableReason::SiemTooEarly {
+                source,
+                ready_at,
+                detail,
+            } => write!(
+                f,
+                "too early to query source `{source}` (ingestion window closes at {ready_at}): \
+                 {detail}"
+            ),
             UnavailableReason::LanguageRequiresBuild { lang, supported } => {
                 write!(
                     f,
@@ -227,6 +255,9 @@ impl UnavailableReason {
             UnavailableReason::EgressOnly { .. } => "egress_only",
             UnavailableReason::LimitExceeded { .. } => "limit_exceeded",
             UnavailableReason::MethodNotAllowed { .. } => "method_not_allowed",
+            UnavailableReason::SiemUnavailable { .. } => "siem_unavailable",
+            UnavailableReason::SiemOutOfScope { .. } => "siem_out_of_scope",
+            UnavailableReason::SiemTooEarly { .. } => "siem_too_early",
         }
     }
 

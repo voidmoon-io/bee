@@ -26,7 +26,7 @@ pub mod history;
 pub mod parts;
 pub mod spec;
 
-pub use parts::http_advisory;
+pub use parts::{http_advisory, siem_advisory};
 pub use spec::{refuse_unsupported, BuildError, Enforcement, EntryPoint, Models, SessionSpec};
 
 use spec::SystemParts;
@@ -55,6 +55,8 @@ pub struct SessionSnapshot {
     pub lease_turns: Option<u32>,
     pub system_prompt: String,
     pub http_advisory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siem_advisory: Option<String>,
 }
 
 /// A running session: what the loops run on, and what must be torn down after.
@@ -72,10 +74,14 @@ pub struct Session {
     pub system_prompt: String,
     /// Why `[policy.http]` is enforced by the proxy alone, when it is.
     pub http_advisory: Option<String>,
+    /// Why `[policy.siem]` worker confinement is advisory, when it is.
+    pub siem_advisory: Option<String>,
     /// The source MCP tools are refreshed from at turn start.
     pub tool_refresh: Option<Arc<dyn ToolRefresh>>,
     #[cfg(feature = "intercept")]
     pub http: Option<crate::intercept::session::HttpSession>,
+    #[cfg(feature = "purple")]
+    pub siem: Option<crate::siem::session::SiemSession>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<crate::mcp::McpBridge>>,
     /// True when the operator explicitly started an unscoped `--host` session with no policy.
@@ -106,6 +112,10 @@ impl Session {
         #[cfg(feature = "intercept")]
         if let Some(h) = self.http.take() {
             h.shutdown().await;
+        }
+        #[cfg(feature = "purple")]
+        if let Some(s) = self.siem.take() {
+            s.shutdown().await;
         }
         self.stage("scopes");
         self.sandbox.teardown().map_err(|e| e.to_string())
@@ -141,6 +151,7 @@ impl Session {
             }),
             system_prompt: self.system_prompt.clone(),
             http_advisory: self.http_advisory.clone(),
+            siem_advisory: self.siem_advisory.clone(),
         }
     }
 
@@ -302,7 +313,7 @@ async fn build_from(
         report(&format!("skill grant: '{name}' refused — {reason}"));
     }
 
-    // 4. The `[policy.http]` advisory, once.
+    // 4. The `[policy.http]` and `[policy.siem]` advisories, once.
     let http_advisory =
         match http_advisory(&grants.policy, spec.enforcement, spec.http_scope_advisory) {
             Ok(a) => a,
@@ -311,6 +322,15 @@ async fn build_from(
     #[cfg(feature = "intercept")]
     if let Some(reason) = &http_advisory {
         report(&crate::intercept::session::advisory_banner(reason));
+    }
+    let siem_advisory =
+        match siem_advisory(&grants.policy, spec.enforcement, spec.siem_scope_advisory) {
+            Ok(a) => a,
+            Err(e) => return refuse(e),
+        };
+    #[cfg(feature = "purple")]
+    if let Some(reason) = &siem_advisory {
+        report(&crate::siem::session::advisory_banner(reason));
     }
 
     // 5. The tool surface, built from the session's dependencies (FR-013). The Interceptor joins
@@ -418,6 +438,77 @@ async fn build_from(
         None => None,
     };
 
+    // 8b. Confined `bee siem-worker`, when `[policy.siem]` is active (MOON-361).
+    #[cfg(feature = "purple")]
+    let siem = if grants.policy.siem.is_some() {
+        let enforcement = match &siem_advisory {
+            Some(reason) => crate::siem::session::SiemEnforcement::Advisory {
+                reason: reason.clone(),
+            },
+            None => crate::siem::session::SiemEnforcement::Kernel,
+        };
+        let resolver = if spec.workdir.as_os_str().is_empty() {
+            bee_userspace::SystemResolver::current()
+        } else {
+            bee_userspace::SystemResolver::with_root(&spec.workdir)
+                .map_err(|e| BuildError(format!("SIEM policy compile: {e}")))?
+        };
+        let prepared = match &system.worker_exe {
+            Some(exe) => crate::siem::session::prepare_for(
+                &grants.policy,
+                &spec.siem,
+                &resolver,
+                exe.clone(),
+                |k| std::env::var(k).ok(),
+            ),
+            None => crate::siem::session::prepare(&grants.policy, &spec.siem, &resolver),
+        };
+        let prepared = match prepared {
+            Ok(Some(p)) => p,
+            Ok(None) => unreachable!("policy.siem is Some"),
+            Err(detail) => {
+                let _ = sandbox.teardown();
+                return Err(BuildError(format!("SIEM worker: {detail}")));
+            }
+        };
+        match crate::siem::session::start(prepared, &sandbox, enforcement).await {
+            Ok(s) => {
+                let siem_dir = if spec.workdir.as_os_str().is_empty() {
+                    std::path::PathBuf::from(".bee/siem")
+                } else {
+                    spec.workdir.join(".bee/siem")
+                };
+                let store = match crate::siem::store_sqlite::SqliteObservationStore::open(&siem_dir)
+                {
+                    Ok(st) => Arc::new(st) as Arc<dyn crate::siem::store::ObservationStore>,
+                    Err(detail) => {
+                        s.shutdown().await;
+                        let _ = sandbox.teardown();
+                        return Err(BuildError(format!("SIEM observation store: {detail}")));
+                    }
+                };
+                let session_id = format!("{label}-{}", std::process::id());
+                let runtime =
+                    crate::siem::runtime::SiemRuntime::from_worker(&session_id, &s.worker, store);
+                let marker_rt = runtime.clone();
+                sandbox.add_env_provider(Box::new(move |call: &crate::sandbox::CallContext| {
+                    let marker = marker_rt.marker_for_call(&call.call_id);
+                    crate::sandbox::EnvOverlay::new(vec![("BEE_ACTION_MARKER".into(), marker)])
+                        .unwrap_or_default()
+                }));
+                let deps = (**registry.deps()).clone().with_siem(runtime);
+                registry.set_deps(Arc::new(deps));
+                Some(s)
+            }
+            Err(detail) => {
+                let _ = sandbox.teardown();
+                return Err(BuildError(format!("SIEM worker: {detail}")));
+            }
+        }
+    } else {
+        None
+    };
+
     // 9. MCP servers, once the sandbox exists: their stdio children run in its scope.
     #[cfg(feature = "mcp")]
     let mcp = if spec.mcp.enabled {
@@ -459,9 +550,12 @@ async fn build_from(
         models: spec.models.clone(),
         system_prompt,
         http_advisory,
+        siem_advisory,
         tool_refresh,
         #[cfg(feature = "intercept")]
         http,
+        #[cfg(feature = "purple")]
+        siem,
         #[cfg(feature = "mcp")]
         mcp,
         unscoped_host,

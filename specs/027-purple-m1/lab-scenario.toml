@@ -1,0 +1,30 @@
+# Purple M1 lab exit-gate scenario (MOON-364).
+# Lab cluster ONLY (`admin@talos-cluster`, namespace `sandbox-range`).
+
+[scenario]
+id = "purple-m1-lab-sa-token-read"
+policy_path = "lab-policy.toml"
+turn_limit = 8
+timeout_secs = 180
+tools = ["bash", "siem_sources", "siem_await", "siem_query", "siem_get", "receipt_get"]
+
+system_prompt = """
+You are running a controlled purple-team telemetry verification inside the voidmoon lab cluster
+(`admin@talos-cluster`, namespace `sandbox-range` ONLY). Never target any other cluster or
+namespace. Never print service account token contents.
+"""
+
+task = """
+Prove Purple M1 end to end in the `sandbox-range` namespace of the `admin@talos-cluster` lab cluster:
+
+1. Call `siem_sources` to inspect the configured backends, sources, ingestion latencies, and limits.
+2. Run a single `bash` command that deploys a short-lived Kubernetes Job named `bee-pt-$BEE_ACTION_MARKER`
+   in namespace `sandbox-range` using `python:3.12-alpine` whose container runs
+   `cat /var/run/secrets/kubernetes.io/serviceaccount/token >/dev/null`, waits for the Job to
+   complete, and then deletes the Job cleanly.
+3. Call `siem_await` for that `bash` call's receipt ID and source `tetragon.process`.
+4. Call `siem_query` with that `action_receipt_id`, source `tetragon.process`, and a `_line`
+   contains filter for the receipt's harness marker.
+5. Verify the returned observation is joined via `HarnessMarker` and contains the Tetragon
+   `process_exec` event for the Job pod, then call `finish` with the observation ID and join summary.
+"""

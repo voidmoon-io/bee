@@ -113,6 +113,10 @@ pub struct ReplArgs {
     /// Deliberately not settable from any configuration file.
     #[arg(long)]
     pub http_scope_advisory: bool,
+    /// Accept `[policy.siem]` telemetry worker confinement in user space only, when the kernel
+    /// will not block. Deliberately not settable from any configuration file (MOON-361).
+    #[arg(long)]
+    pub siem_scope_advisory: bool,
     /// Enable isolated shadow workspace snapshots under `.bee/snapshots/<session-id>/` for
     /// `/diff`, `/undo`, and `/redo` without touching `.git` (MOON-350).
     #[arg(long)]
@@ -405,6 +409,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         skill_roots: bee::SkillRegistry::default_roots(&cwd),
         mcp,
         security: cfg.security.clone(),
+        siem: cfg.siem.clone(),
         workdir: cwd.clone(),
         system_prompt: cfg
             .system
@@ -413,6 +418,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         project_guidance: cfg.project_guidance.unwrap_or(true),
         strip_env,
         http_scope_advisory: args.http_scope_advisory,
+        siem_scope_advisory: args.siem_scope_advisory,
         lease_turns: None,
         operator,
         prebuilt_sandbox: None,

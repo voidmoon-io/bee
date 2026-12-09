@@ -203,6 +203,20 @@ intercept = [
     # The worker's control channel is its stdio.
     "tokio/io-std",
 ]
+# ── Portable purple teaming (MOON-356) ─────────────────────────────────────────────────────────
+# Telemetry backend adapters, observation store, confined `bee siem-worker`, and `siem_*` tools.
+# Default-off so a build without `purple` keeps the exact same dependency graph as before
+# (MOON-358). `bee-core` stays pure and runtime-free (guarded by `tests/core_deps_guard.rs`).
+purple = [
+    "findings",
+    "time/parsing",
+    "time/serde-well-known",
+    "tokio/io-std",
+    "tokio/io-util",
+    "tokio/net",
+    "tokio/sync",
+]
+
 # Test-only (019 T048): compiles the proxy worker's `debug.connect`/`debug.read` control frames, which
 # the `http-proxy-scope` and `http-proxy-fs-deny` VM cases use to probe the proxy scope from inside.
 # NEVER in a shipping build — only `test/vm/matrix.sh` enables it; every other build fails to decode
@@ -513,6 +527,30 @@ required-features = ["intercept", "test-support"]
 name = "intercept_ops"
 path = "tests/intercept_ops.rs"
 required-features = ["intercept", "test-support"]
+
+# MOON-358: telemetry backend adapter trait, mock backend, and observation store adapter seam.
+[[test]]
+name = "siem_backend"
+path = "tests/siem_backend.rs"
+required-features = ["purple"]
+
+# MOON-360 / MOON-361: Loki HTTP adapter, confined bee siem-worker RPC, advisory gate, and cred isolation.
+[[test]]
+name = "siem_loki_and_worker"
+path = "tests/siem_loki_and_worker.rs"
+required-features = ["purple"]
+
+# MOON-362 / MOON-363: SqliteObservationStore, siem_* tools, untrusted framing, codemode, siem_await, and joins.
+[[test]]
+name = "siem_tools"
+path = "tests/siem_tools.rs"
+required-features = ["purple"]
+
+# MOON-364: lab policy/config/scenario offline validation + ignored live voidmoon lab E2E exit gate.
+[[test]]
+name = "siem_lab_e2e"
+path = "tests/siem_lab_e2e.rs"
+required-features = ["purple"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]

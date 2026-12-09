@@ -152,6 +152,8 @@ pub struct EffectiveConfig {
     pub snapshots: bool,
     /// Operator-only `[breaker]` progress circuit breaker and dollar backstop (MOON-334).
     pub breaker: bee::breaker::BreakerConfig,
+    /// Operator-only `[siem]` telemetry backend configuration (MOON-360 / MOON-361).
+    pub siem: bee::siem_config::SiemConfig,
     /// Operator-only `[telemetry]` local scrubbed refusal telemetry settings.
     pub telemetry: bee::config::TelemetryConfig,
 }
@@ -190,6 +192,7 @@ pub enum ResolveError {
     Failover(String),
     Routing(String),
     Breaker(String),
+    Siem(String),
     Incomplete(Vec<MissingRequirement>),
 }
 
@@ -222,6 +225,7 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Failover(detail) => write!(f, "invalid [provider.failover]: {detail}"),
             ResolveError::Routing(detail) => write!(f, "invalid [provider.routing]: {detail}"),
             ResolveError::Breaker(detail) => write!(f, "invalid [breaker]: {detail}"),
+            ResolveError::Siem(detail) => write!(f, "invalid [siem]: {detail}"),
             ResolveError::Incomplete(missing) => {
                 write!(f, "incomplete configuration:")?;
                 for m in missing {
@@ -278,6 +282,7 @@ struct Merged {
     sandbox: Option<String>,
     snapshots: Option<bool>,
     breaker: bee::breaker::BreakerConfig,
+    siem: bee::siem_config::SiemConfig,
     telemetry: Option<bee::config::TelemetryConfig>,
 }
 
@@ -430,6 +435,10 @@ impl Merged {
             // Operator-only: a project layer carrying `[breaker]` was refused before this point.
             if let Some(b) = &c.breaker {
                 m.breaker = std::mem::take(&mut m.breaker).merge(b.clone());
+            }
+            // Operator-only: a project layer carrying `[siem]` was refused before this point.
+            if let Some(s) = &c.siem {
+                m.siem = std::mem::take(&mut m.siem).merge(s.clone());
             }
             // Operator-only: a project layer carrying `[telemetry]` was refused before this point.
             if let Some(t) = &c.telemetry {
@@ -708,6 +717,8 @@ pub fn resolve_from_layers(
         None => None,
     };
 
+    m.siem.validate().map_err(ResolveError::Siem)?;
+
     Ok(EffectiveConfig {
         provider,
         provider_path,
@@ -748,6 +759,7 @@ pub fn resolve_from_layers(
         sandbox,
         snapshots: m.snapshots.unwrap_or(false),
         breaker: m.breaker,
+        siem: m.siem,
         telemetry,
     })
 }

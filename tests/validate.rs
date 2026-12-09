@@ -173,3 +173,82 @@ fn attenuated_child_must_also_be_runnable() {
     assert_eq!(output.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&output.stderr).contains("exfiltration"));
 }
+
+#[test]
+fn siem_policy_validates_reports_capability_and_enforces_attenuation() {
+    let valid = policy(
+        "siem-ok",
+        r#"
+[policy.siem]
+backends = ["loki-lab"]
+sources = ["tetragon.process", "tetragon.network"]
+max_window = "6h"
+max_rows = 500
+scan_bytes = "2GiB"
+"#,
+    );
+    let output = validate(&valid);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("valid and runnable"), "{stdout}");
+    assert!(
+        stdout.contains("siem: backends=[loki-lab] sources=[tetragon.process, tetragon.network]"),
+        "{stdout}"
+    );
+
+    // Invalid [policy.siem] (empty sources) fails closed.
+    let bad = policy(
+        "siem-bad",
+        "[policy.siem]\nbackends = [\"loki-lab\"]\nsources = []\n",
+    );
+    let output = validate(&bad);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("policy.siem"));
+
+    // Child asking for a source outside parent is rejected by attenuation.
+    let child_bad = policy(
+        "siem-child-bad",
+        "[policy.siem]\nbackends = [\"loki-lab\"]\nsources = [\"k8s.audit\"]\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["validate", "--policy"])
+        .arg(&child_bad)
+        .arg("--parent")
+        .arg(&valid)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("siem.sources:k8s.audit"));
+
+    // Attenuated child subset validates and prints narrowed capability.
+    let child_ok = policy(
+        "siem-child-ok",
+        "[policy.siem]\nbackends = [\"loki-lab\"]\nsources = [\"tetragon.process\"]\nmax_window = \"1h\"\nmax_rows = 100\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["validate", "--policy"])
+        .arg(&child_ok)
+        .arg("--parent")
+        .arg(&valid)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("attenuation OK"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "siem: backends=[loki-lab] sources=[tetragon.process] max_window=3600s max_rows=100"
+        ),
+        "{stdout}"
+    );
+}

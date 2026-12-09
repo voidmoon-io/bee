@@ -542,6 +542,12 @@ name = "siem_tools"
 path = "tests/siem_tools.rs"
 required-features = ["purple"]
 
+# MOON-364: lab policy/config/scenario offline validation + ignored live voidmoon lab E2E exit gate.
+[[test]]
+name = "siem_lab_e2e"
+path = "tests/siem_lab_e2e.rs"
+required-features = ["purple"]
+
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]
 name = "intercept_latency"

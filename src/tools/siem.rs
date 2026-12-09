@@ -30,6 +30,7 @@ use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason}
 
 const PREVIEW_MAX_ROWS: usize = 10;
 const PREVIEW_MAX_BYTES: usize = 8 * 1024;
+const PREVIEW_ROW_MAX_BYTES: usize = 1024;
 const DEFAULT_SLICE_LIMIT: usize = 20;
 const MAX_SLICE_LIMIT: usize = 100;
 const DEFAULT_SLICE_BYTES: usize = 16 * 1024;
@@ -606,7 +607,8 @@ fn render_query_preview(
     );
     let mut shown = 0usize;
     for (idx, row) in rows.iter().take(PREVIEW_MAX_ROWS).enumerate() {
-        let line = format!("[{idx}] {} | {}\n", row.timestamp, row.raw_line);
+        let snippet = truncate_utf8(&row.raw_line, PREVIEW_ROW_MAX_BYTES);
+        let line = format!("[{idx}] {} | {}\n", row.timestamp, snippet);
         if out.len() + line.len() > PREVIEW_MAX_BYTES {
             out.push_str("... [preview byte cap reached; use `siem_get` to inspect more]\n");
             break;
@@ -621,6 +623,17 @@ fn render_query_preview(
         ));
     }
     out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... [truncated {} bytes]", &s[..end], s.len() - end)
 }
 
 // ---------------------------------------------------------------------------
@@ -754,13 +767,21 @@ impl Tool for SiemGet {
                     out.push_str("... [match limit reached]\n");
                     break;
                 }
-                let line = format!("[{idx}] {} | {}\n", row.timestamp, row.raw_line);
-                if out.len() + line.len() > max_bytes {
+                let prefix = format!("[{idx}] {} | ", row.timestamp);
+                let remaining = max_bytes.saturating_sub(out.len() + prefix.len() + 48);
+                if remaining == 0 {
                     out.push_str("... [byte cap reached]\n");
                     break;
                 }
-                out.push_str(&line);
+                let snippet = truncate_utf8(&row.raw_line, remaining);
+                out.push_str(&prefix);
+                out.push_str(&snippet);
+                out.push('\n');
                 matched += 1;
+                if row.raw_line.len() > remaining {
+                    out.push_str("... [byte cap reached]\n");
+                    break;
+                }
             }
             if matched == 0 {
                 out.push_str("0 rows matched pattern\n");
@@ -790,12 +811,20 @@ impl Tool for SiemGet {
             );
             for (i, row) in slice.rows.iter().enumerate() {
                 let idx = slice.offset + i;
-                let line = format!("[{idx}] {} | {}\n", row.timestamp, row.raw_line);
-                if out.len() + line.len() > max_bytes {
+                let prefix = format!("[{idx}] {} | ", row.timestamp);
+                let remaining = max_bytes.saturating_sub(out.len() + prefix.len() + 48);
+                if remaining == 0 {
                     out.push_str("... [byte cap reached]\n");
                     break;
                 }
-                out.push_str(&line);
+                let snippet = truncate_utf8(&row.raw_line, remaining);
+                out.push_str(&prefix);
+                out.push_str(&snippet);
+                out.push('\n');
+                if row.raw_line.len() > remaining {
+                    out.push_str("... [byte cap reached]\n");
+                    break;
+                }
             }
             out
         };

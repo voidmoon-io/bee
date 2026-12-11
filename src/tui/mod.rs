@@ -20,6 +20,7 @@ pub mod message;
 pub mod overlay;
 pub mod panels;
 pub mod question;
+pub mod selection;
 pub mod term;
 pub mod theme_bridge;
 pub mod view;
@@ -154,6 +155,7 @@ pub async fn run(
         }
         let now = std::time::Instant::now();
         app.panels.prune(now);
+        app.prune_copy_notice(now);
         // The overlay's TTL and its phase changes fire here rather than on a keypress, so a takeover
         // expires on time in a session nobody is touching (FR-017).
         app.advance_overlay(now);
@@ -615,19 +617,27 @@ fn tick_interval(app: &App) -> Option<Duration> {
     } else {
         None
     };
-    ordinary.into_iter().chain(app.mascot_tick()).min()
+    ordinary
+        .into_iter()
+        .chain(app.mascot_tick())
+        .chain(app.copy_notice_tick())
+        .min()
 }
 
-/// Act on the side-effect intents the (pure) reducer surfaced: copy a yanked message via OSC 52, and
-/// perform the `Ctrl-Z` suspend/resume dance (US3 T035). Returns `true` if the terminal was handed
-/// back to the shell and re-acquired, so the caller can force a full redraw.
+/// Act on the side-effect intents the (pure) reducer surfaced: copy a yanked message via OSC 52,
+/// apply runtime mouse-capture toggles, and perform the `Ctrl-Z` suspend/resume dance (US3 T035).
+/// Returns `true` if the terminal was handed back to the shell and re-acquired, so the caller can
+/// force a full redraw.
 fn drain_intents(app: &mut App, terminal: &mut Tui) -> bool {
     if let Some(text) = app.take_yank() {
         // Best-effort: an emulator that ignores OSC 52 simply doesn't copy; never fail the session.
         let _ = term::osc52_copy(&text);
     }
+    if let Some(enabled) = app.take_mouse_capture_change() {
+        let _ = term::set_mouse_capture(enabled);
+    }
     if app.take_suspend() {
-        *terminal = term::suspend_and_resume();
+        *terminal = term::suspend_and_resume_with_mouse(app.mouse_capture);
         return true;
     }
     false
@@ -693,6 +703,7 @@ async fn run_turn(
             question_queue.settle(app);
             let now = std::time::Instant::now();
             app.panels.prune(now);
+            app.prune_copy_notice(now);
             app.advance_overlay(now);
             crate::viz::viewport::set(view::viewport_for(app));
             app.tick_clock(now);

@@ -75,13 +75,32 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_is_styled_marker_and_all() {
-        let lines = render("# Title\n", 40);
-        assert_eq!(text_of(&lines[0]), "# Title");
+    fn headings_render_with_hierarchy_and_without_raw_hash_markers() {
+        let lines = render("# Title\n\n## Section\n\n### Subsection\n", 40);
+        let texts: Vec<String> = lines.iter().map(text_of).collect();
+        assert_eq!(texts[0], "Title");
         assert!(lines[0]
             .style
             .add_modifier
             .contains(Modifier::BOLD | Modifier::UNDERLINED));
+        let h2_idx = texts
+            .iter()
+            .position(|t| t == "Section")
+            .expect("H2 text rendered without ##");
+        assert!(lines[h2_idx].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!lines[h2_idx]
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+        let h3_idx = texts
+            .iter()
+            .position(|t| t == "Subsection")
+            .expect("H3 text rendered without ###");
+        assert!(lines[h3_idx].style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            texts.iter().all(|t| !t.contains('#')),
+            "no raw # prefixes leaked: {texts:?}"
+        );
     }
 
     #[test]

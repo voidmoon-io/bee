@@ -10,7 +10,7 @@ use std::sync::Once;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as CtEvent, KeyEventKind, MouseEventKind,
+    Event as CtEvent, KeyEventKind, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use ratatui::backend::CrosstermBackend;
@@ -31,12 +31,21 @@ static MOUSE_PANIC_HOOK: Once = Once::new();
 /// installs a panic hook that restores the terminal first (SC-001) — install `color-eyre` before this
 /// (in `main`) so the restored terminal then shows a pretty report.
 ///
-/// Mouse reporting is enabled here so the wheel scrolls the chat (010). The trade is that
-/// drag-to-select becomes the *application's* gesture rather than the terminal's; most emulators
-/// still give it back under `Shift`, and `y` yanks the newest message via OSC 52 regardless.
+/// Mouse reporting is enabled by default so the wheel scrolls the chat and left-drag selects text
+/// directly in the chat viewport (with auto-copy via OSC 52 on release). Most emulators still offer
+/// native selection under `Shift+drag`, and `m` in chat focus toggles mouse capture off/on at runtime.
 pub fn init() -> Tui {
+    init_with_mouse(true)
+}
+
+/// Same as [`init`], with explicit control over whether mouse capture is initially enabled.
+pub fn init_with_mouse(mouse_capture: bool) -> Tui {
     let terminal = ratatui::init();
-    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    if mouse_capture {
+        let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    } else {
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
+    }
     // ratatui's own hook restores the screen but knows nothing about mouse mode or bracketed paste,
     // so a panic would leave the terminal reporting clicks or paste markers as escape garbage.
     // Chain ours in front of it — once, since `init` runs again on every Ctrl-Z resume and stacked
@@ -49,6 +58,15 @@ pub fn init() -> Tui {
         }));
     });
     terminal
+}
+
+/// Enable or disable terminal mouse capture at runtime (`m` toggle in chat focus).
+pub fn set_mouse_capture(enabled: bool) -> io::Result<()> {
+    if enabled {
+        execute!(io::stdout(), EnableMouseCapture)
+    } else {
+        execute!(io::stdout(), DisableMouseCapture)
+    }
 }
 
 /// Leave the alternate screen, disable raw mode, show the cursor. Safe to call more than once.
@@ -66,12 +84,17 @@ pub fn restore() {
 /// actually stop, and — once `fg` delivers `SIGCONT` and `raise` returns — re-enter the alt-screen.
 /// The caller must force a full redraw afterwards, since the screen was handed back to the shell.
 pub fn suspend_and_resume() -> Tui {
+    suspend_and_resume_with_mouse(true)
+}
+
+/// Suspend and resume while preserving the operator's current mouse-capture toggle.
+pub fn suspend_and_resume_with_mouse(mouse_capture: bool) -> Tui {
     restore();
     // SAFETY: `raise` only signals the calling process; SIGTSTP stops us until SIGCONT resumes.
     unsafe {
         libc::raise(libc::SIGTSTP);
     }
-    init()
+    init_with_mouse(mouse_capture)
 }
 
 /// RAII guard for the terminal-restore contract (008-grid-tui, T010; contracts/modes-and-cli.md).
@@ -132,11 +155,14 @@ pub fn message_from_event(ev: CtEvent) -> Option<Message> {
         CtEvent::Key(k) if k.kind != KeyEventKind::Release => Some(Message::Key(k)),
         CtEvent::Resize(cols, rows) => Some(Message::Resize(cols, rows)),
         CtEvent::Paste(s) => Some(Message::Paste(s)),
-        // Only the wheel means anything to this UI (010). Clicks, drags and moves are deliberately
-        // ignored: binding them would take gestures away from the terminal for no gain.
+        // Wheel scrolls the chat; left-button press/drag/release drive chat text selection.
+        // Moves (hover) and other buttons stay ignored so idle hover never triggers redraws.
         CtEvent::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => Some(Message::ScrollUp(WHEEL_ROWS)),
             MouseEventKind::ScrollDown => Some(Message::ScrollDown(WHEEL_ROWS)),
+            MouseEventKind::Down(MouseButton::Left) => Some(Message::MouseDown(m.column, m.row)),
+            MouseEventKind::Drag(MouseButton::Left) => Some(Message::MouseDrag(m.column, m.row)),
+            MouseEventKind::Up(MouseButton::Left) => Some(Message::MouseUp(m.column, m.row)),
             _ => None,
         },
         _ => None,
@@ -198,27 +224,40 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_maps_to_scroll_and_every_other_mouse_gesture_is_ignored() {
+    fn wheel_and_left_selection_mouse_events_map_while_hover_and_other_buttons_are_ignored() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-        let ev = |kind| {
+        let ev = |kind, column, row| {
             CtEvent::Mouse(MouseEvent {
                 kind,
-                column: 0,
-                row: 0,
+                column,
+                row,
                 modifiers: KeyModifiers::NONE,
             })
         };
         assert!(matches!(
-            message_from_event(ev(MouseEventKind::ScrollUp)),
+            message_from_event(ev(MouseEventKind::ScrollUp, 0, 0)),
             Some(Message::ScrollUp(n)) if n == WHEEL_ROWS
         ));
         assert!(matches!(
-            message_from_event(ev(MouseEventKind::ScrollDown)),
+            message_from_event(ev(MouseEventKind::ScrollDown, 0, 0)),
             Some(Message::ScrollDown(n)) if n == WHEEL_ROWS
         ));
-        // Clicks and moves stay the terminal's business (010).
-        assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Left))).is_none());
-        assert!(message_from_event(ev(MouseEventKind::Moved)).is_none());
+        assert!(matches!(
+            message_from_event(ev(MouseEventKind::Down(MouseButton::Left), 4, 7)),
+            Some(Message::MouseDown(4, 7))
+        ));
+        assert!(matches!(
+            message_from_event(ev(MouseEventKind::Drag(MouseButton::Left), 9, 8)),
+            Some(Message::MouseDrag(9, 8))
+        ));
+        assert!(matches!(
+            message_from_event(ev(MouseEventKind::Up(MouseButton::Left), 9, 8)),
+            Some(Message::MouseUp(9, 8))
+        ));
+        // Hover and secondary buttons stay ignored so they never wake or redraw the loop.
+        assert!(message_from_event(ev(MouseEventKind::Moved, 1, 2)).is_none());
+        assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Right), 1, 2)).is_none());
+        assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Middle), 1, 2)).is_none());
     }
 
     #[test]

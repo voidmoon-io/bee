@@ -49,10 +49,36 @@ fn dim_style_with(color: bool) -> Style {
     role_style_with(Role::Dim, color)
 }
 
+/// Bullet glyphs cycled by list nesting depth (0 -> `•`, 1 -> `◦`, 2 -> `▪`).
+const LIST_BULLETS: [&str; 3] = ["•", "◦", "▪"];
+
+fn bullet_for_depth(depth: usize) -> &'static str {
+    LIST_BULLETS[depth % LIST_BULLETS.len()]
+}
+
+fn heading_style_with(level: u8, color: bool) -> Style {
+    match level {
+        1 => role_style_with(Role::Info, color).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        2 => role_style_with(Role::Info, color).add_modifier(Modifier::BOLD),
+        3 => role_style_with(Role::Accent, color).add_modifier(Modifier::BOLD),
+        _ => role_style_with(Role::Accent, color).add_modifier(Modifier::ITALIC),
+    }
+}
+
+fn list_marker_style_with(color: bool) -> Style {
+    role_style_with(Role::Accent, color)
+}
+
+/// A rendered prose line paired with an optional hanging prefix repeated on wrapped continuations.
+struct ProseLine {
+    line: Line<'static>,
+    continuation: Vec<Span<'static>>,
+}
+
 #[cfg(feature = "tui")]
 mod tui_backend {
     use super::*;
-    use tui_markdown::{BuiltinCodeTheme, Options, StyleSheet};
+    use tui_markdown::{AlertKind, BuiltinCodeTheme, Options, StyleSheet};
 
     /// Bee's markdown look, expressed in semantic roles (design-system §1).
     #[derive(Debug, Clone, Copy)]
@@ -62,12 +88,17 @@ mod tui_backend {
 
     impl StyleSheet for BeeStyleSheet {
         fn heading(&self, level: u8) -> Style {
-            match level {
-                1 => role_style_with(Role::Info, self.color)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                2 => role_style_with(Role::Info, self.color).add_modifier(Modifier::BOLD),
-                _ => role_style_with(Role::Info, self.color).add_modifier(Modifier::ITALIC),
-            }
+            heading_style_with(level, self.color)
+        }
+
+        fn heading_marker(&self, _level: u8) -> &str {
+            // Render headings with hierarchy (color + bold/underline/italic + spacing) rather than
+            // leaking literal `#` / `##` / `###` markdown syntax into the terminal.
+            ""
+        }
+
+        fn code_block_fence(&self) -> &str {
+            ""
         }
 
         fn code(&self) -> Style {
@@ -82,12 +113,57 @@ mod tui_backend {
             dim_style_with(self.color).add_modifier(Modifier::ITALIC)
         }
 
+        fn list_marker(&self) -> Style {
+            list_marker_style_with(self.color)
+        }
+
         fn heading_meta(&self) -> Style {
             dim_style_with(self.color)
         }
 
         fn metadata_block(&self) -> Style {
             dim_style_with(self.color)
+        }
+
+        fn html(&self) -> Style {
+            dim_style_with(self.color)
+        }
+
+        fn math_inline(&self) -> Style {
+            role_style_with(Role::Accent, self.color).add_modifier(Modifier::ITALIC)
+        }
+
+        fn math_display(&self) -> Style {
+            role_style_with(Role::Accent, self.color)
+        }
+
+        fn footnote_ref(&self) -> Style {
+            dim_style_with(self.color).add_modifier(Modifier::ITALIC)
+        }
+
+        fn footnote_def(&self) -> Style {
+            dim_style_with(self.color)
+        }
+
+        fn alert(&self, kind: AlertKind) -> Style {
+            match kind {
+                AlertKind::Note | AlertKind::Warning => role_style_with(Role::Info, self.color),
+                AlertKind::Tip => role_style_with(Role::Success, self.color),
+                AlertKind::Important => role_style_with(Role::Accent, self.color),
+                AlertKind::Caution => role_style_with(Role::Error, self.color),
+            }
+        }
+
+        fn table_header(&self) -> Style {
+            role_style_with(Role::Info, self.color).add_modifier(Modifier::BOLD)
+        }
+
+        fn table_border(&self) -> Style {
+            dim_style_with(self.color)
+        }
+
+        fn image_alt(&self) -> Style {
+            dim_style_with(self.color).add_modifier(Modifier::ITALIC)
         }
     }
 
@@ -102,34 +178,214 @@ mod tui_backend {
         }
     }
 
-    pub(super) fn render_prose(md: &str, color: bool) -> Vec<Line<'static>> {
-        let options = Options::new(BeeStyleSheet { color }).code_theme(code_theme());
+    /// Parse a `tui-markdown` unordered list marker span (`"- "`, `"    - "`, `"- [ ] "`, `"- [x] "`).
+    /// Returns `(nesting_depth, optional_task_checked)`.
+    fn parse_tui_unordered_marker(s: &str) -> Option<(usize, Option<bool>)> {
+        let sp = s.bytes().take_while(|&b| b == b' ').count();
+        if sp % 4 != 0 {
+            return None;
+        }
+        let depth = sp / 4;
+        match &s[sp..] {
+            "- " => Some((depth, None)),
+            "- [ ] " => Some((depth, Some(false))),
+            "- [x] " => Some((depth, Some(true))),
+            _ => None,
+        }
+    }
+
+    /// Parse a `tui-markdown` ordered list marker span (`"1. "`, `"10. "`, `"    1. "`, `"   10. "`).
+    /// Returns `(nesting_depth, digits)`.
+    fn parse_tui_ordered_marker(s: &str) -> Option<(usize, &str)> {
+        let sp = s.bytes().take_while(|&b| b == b' ').count();
+        let rest = &s[sp..];
+        let digits = rest.strip_suffix(". ")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let depth = if sp == 0 {
+            0
+        } else {
+            let field = sp + digits.len();
+            if field.saturating_sub(1) % 4 != 0 {
+                return None;
+            }
+            field.saturating_sub(1) / 4
+        };
+        Some((depth, digits))
+    }
+
+    /// Normalize link URL suffixes emitted by `tui-markdown` (`label` + `" ("` + underlined `url` +
+    /// `")"`): omit redundant `(url)` when `label == url`, and style `(url)` dimly instead of as a
+    /// second underlined link.
+    fn normalize_link_spans(spans: Vec<Span<'static>>, color: bool) -> Vec<Span<'static>> {
+        let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+        let mut i = 0usize;
+        while i < spans.len() {
+            if i + 2 < spans.len()
+                && spans[i].content.as_ref() == " ("
+                && spans[i].style == Style::default()
+                && spans[i + 1]
+                    .style
+                    .add_modifier
+                    .contains(Modifier::UNDERLINED)
+                && spans[i + 2].content.as_ref() == ")"
+                && spans[i + 2].style == Style::default()
+            {
+                let url = spans[i + 1].content.as_ref();
+                let mut prev_label = String::new();
+                for s in out.iter().rev() {
+                    if s.style.add_modifier.contains(Modifier::UNDERLINED) {
+                        prev_label.insert_str(0, s.content.as_ref());
+                    } else {
+                        break;
+                    }
+                }
+                if !url.is_empty() && prev_label != url {
+                    out.push(Span::styled(format!(" ({url})"), dim_style_with(color)));
+                }
+                i += 3;
+                continue;
+            }
+            out.push(spans[i].clone());
+            i += 1;
+        }
+        out
+    }
+
+    pub(super) fn render_prose(md: &str, width: u16, color: bool) -> Vec<ProseLine> {
+        // Always parse with color=true so semantic marker styles (e.g. ordered list_marker) remain
+        // distinguishable during normalization, then strip fg/bg at the end when `color == false`.
+        let marker_style_sentinel = list_marker_style_with(true);
+        let options = Options::new(BeeStyleSheet { color: true }).code_theme(code_theme());
         let text = tui_markdown::from_str_with_options(md, &options);
-        let links = extract_markdown_links(md);
-        let mut link_idx = 0usize;
         let mut out = Vec::with_capacity(text.lines.len());
+
         for line in text.lines {
-            let line_style = line.style;
-            let mut spans = Vec::with_capacity(line.spans.len());
-            for span in line.spans {
-                let s_text = span.content.to_string();
-                let is_link = span.style.add_modifier.contains(Modifier::UNDERLINED)
-                    && !line_style.add_modifier.contains(Modifier::UNDERLINED);
-                spans.push(Span::styled(s_text.clone(), span.style));
-                if is_link {
-                    if let Some((label, url)) = links.get(link_idx) {
-                        if s_text == *label {
-                            link_idx += 1;
-                            if label != url && !url.is_empty() {
-                                spans
-                                    .push(Span::styled(format!(" ({url})"), dim_style_with(color)));
+            let mut line_style = line.style;
+            let raw_spans: Vec<Span<'static>> = line
+                .spans
+                .into_iter()
+                .filter(|s| !s.content.is_empty())
+                .map(|s| Span::styled(s.content.to_string(), s.style))
+                .collect();
+
+            // Thematic break (`---`) -> crisp dim horizontal rule.
+            if line_style == Style::default()
+                && raw_spans.len() == 1
+                && raw_spans[0].content.as_ref() == "---"
+                && raw_spans[0].style == Style::default()
+            {
+                let rule_len = usize::from(width).clamp(1, 24);
+                out.push(ProseLine {
+                    line: Line::styled(glyph::HLINE.repeat(rule_len), dim_style_with(color)),
+                    continuation: Vec::new(),
+                });
+                continue;
+            }
+
+            let spans = normalize_link_spans(raw_spans, true);
+
+            // 1. Strip leading blockquote `>` prefixes emitted by tui-markdown and replace with `│ `.
+            let mut quote_depth = 0usize;
+            let mut cursor = 0usize;
+            while cursor < spans.len() && spans[cursor].content.as_ref() == ">" {
+                quote_depth += 1;
+                cursor += 1;
+            }
+            if quote_depth > 0 && cursor < spans.len() && spans[cursor].content.as_ref() == " " {
+                cursor += 1;
+            }
+
+            let mut prefix_spans: Vec<Span<'static>> = Vec::new();
+            let mut continuation: Vec<Span<'static>> = Vec::new();
+            let mut body_spans: Vec<Span<'static>> = spans[cursor..].to_vec();
+
+            if quote_depth > 0 {
+                let q_bar = Span::styled(format!("{} ", glyph::VLINE), dim_style_with(true));
+                for _ in 0..quote_depth {
+                    prefix_spans.push(q_bar.clone());
+                    continuation.push(q_bar.clone());
+                }
+            }
+
+            // 2. Replace raw `- ` unordered markers and normalize ordered list indentation & hanging wraps
+            //    (before patching blockquote line_style onto body spans so marker style checks work inside quotes too).
+            if let Some(first) = body_spans.first() {
+                if first.style == Style::default() {
+                    if let Some((depth, task)) = parse_tui_unordered_marker(first.content.as_ref())
+                    {
+                        let indent = "  ".repeat(depth);
+                        let bullet = bullet_for_depth(depth);
+                        prefix_spans.push(Span::styled(
+                            format!("{indent}{bullet} "),
+                            list_marker_style_with(true),
+                        ));
+                        let mut hang_w = 2 * depth + 2;
+                        if let Some(checked) = task {
+                            let (box_str, box_style) = if checked {
+                                ("[x] ", role_style_with(Role::Success, true))
+                            } else {
+                                ("[ ] ", dim_style_with(true))
+                            };
+                            prefix_spans.push(Span::styled(box_str, box_style));
+                            hang_w += 4;
+                        }
+                        continuation.push(Span::raw(" ".repeat(hang_w)));
+                        body_spans.remove(0);
+                    }
+                } else if first.style == marker_style_sentinel {
+                    if let Some((depth, digits)) = parse_tui_ordered_marker(first.content.as_ref())
+                    {
+                        let indent = "  ".repeat(depth);
+                        let marker = format!("{indent}{digits}. ");
+                        let mut hang_w = display_width(&marker);
+                        prefix_spans.push(Span::styled(marker, list_marker_style_with(true)));
+                        body_spans.remove(0);
+                        // Ordered task list items emit `[ ] ` / `[x] ` as the next span.
+                        if let Some(next) = body_spans.first() {
+                            if next.style == Style::default()
+                                && matches!(next.content.as_ref(), "[ ] " | "[x] ")
+                            {
+                                let checked = next.content.as_ref() == "[x] ";
+                                let box_style = if checked {
+                                    role_style_with(Role::Success, true)
+                                } else {
+                                    dim_style_with(true)
+                                };
+                                prefix_spans
+                                    .push(Span::styled(next.content.to_string(), box_style));
+                                hang_w += 4;
+                                body_spans.remove(0);
                             }
                         }
+                        continuation.push(Span::raw(" ".repeat(hang_w)));
                     }
                 }
             }
-            let owned = Line::from(spans).style(line_style);
-            out.push(if color { owned } else { strip_colors(owned) });
+
+            if quote_depth > 0 {
+                // Apply the blockquote line style directly to body spans so `│ ` and list bullets stay un-italicized.
+                for s in &mut body_spans {
+                    s.style = line_style.patch(s.style);
+                }
+                line_style = Style::default();
+            }
+
+            let mut final_spans = prefix_spans;
+            final_spans.extend(body_spans);
+            let mut owned = Line::from(final_spans).style(line_style);
+            if !color {
+                owned = strip_colors(owned);
+                for s in &mut continuation {
+                    s.style.fg = None;
+                    s.style.bg = None;
+                }
+            }
+            out.push(ProseLine {
+                line: owned,
+                continuation,
+            });
         }
         out
     }
@@ -160,7 +416,7 @@ mod tui_backend {
             })
             .collect();
 
-        // Strip synthetic fence lines (` ```lang ` / ` ``` `) that tui-markdown emits.
+        // Strip any synthetic fence lines (` ```lang ` / ` ``` `) if present.
         let mut start = 0;
         let mut end = raw_lines.len();
         if start < end {
@@ -198,51 +454,6 @@ mod tui_backend {
     }
 }
 
-/// Extract `(label, url)` pairs for inline markdown links outside backtick spans.
-#[cfg(feature = "tui")]
-fn extract_markdown_links(md: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let bytes = md.as_bytes();
-    let mut i = 0;
-    let mut in_code = false;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            i += 1;
-            continue;
-        }
-        if in_code {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            // Skip image syntax `![alt](url)`.
-            if i > 0 && bytes[i - 1] == b'!' {
-                i += 1;
-                continue;
-            }
-            if let Some(rel_close) = md[i + 1..].find("](") {
-                let label_start = i + 1;
-                let label_end = label_start + rel_close;
-                let label = &md[label_start..label_end];
-                if !label.contains('\n') && !label.contains('[') {
-                    let url_start = label_end + 2;
-                    if let Some(rel_paren) = md[url_start..].find(')') {
-                        let url = &md[url_start..url_start + rel_paren];
-                        if !url.contains('\n') {
-                            out.push((label.to_string(), url.trim().to_string()));
-                            i = url_start + rel_paren + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 /// Render `md` into styled lines sized to `width` columns, honoring `NO_COLOR`.
 pub fn render_lines(md: &str, width: u16) -> Vec<Line<'static>> {
     render_lines_with_color(md, width, palette::is_color_enabled())
@@ -264,9 +475,9 @@ pub fn render_lines_with_color(md: &str, width: u16, color: bool) -> Vec<Line<'s
                 if text.trim().is_empty() {
                     continue;
                 }
-                let rendered = render_prose_block(&text, color);
+                let rendered = render_prose_block(&text, width, color);
                 for line in rendered {
-                    out.extend(wrap_line(line, width));
+                    out.extend(wrap_prose_line(line, width));
                 }
             }
             Block::CodeFence { lang, code, closed } => {
@@ -435,60 +646,192 @@ fn strip_colors(line: Line<'static>) -> Line<'static> {
     Line::from(spans).style(style)
 }
 
-fn render_prose_block(md: &str, color: bool) -> Vec<Line<'static>> {
+fn render_prose_block(md: &str, width: u16, color: bool) -> Vec<ProseLine> {
     #[cfg(feature = "tui")]
     {
-        tui_backend::render_prose(md, color)
+        tui_backend::render_prose(md, width, color)
     }
     #[cfg(not(feature = "tui"))]
     {
-        render_prose_fallback(md, color)
+        render_prose_fallback(md, width, color)
     }
 }
 
 /// Lightweight markdown prose renderer used when the `tui` feature (and `tui-markdown`) is off.
 #[cfg(not(feature = "tui"))]
-fn render_prose_fallback(md: &str, color: bool) -> Vec<Line<'static>> {
+fn render_prose_fallback(md: &str, width: u16, color: bool) -> Vec<ProseLine> {
     let mut out = Vec::new();
+    let mut list_indents: Vec<usize> = Vec::new();
+
     for raw in md.lines() {
         let trimmed = raw.trim_start();
         if trimmed.is_empty() {
-            out.push(Line::raw(""));
+            list_indents.clear();
+            out.push(ProseLine {
+                line: Line::raw(""),
+                continuation: Vec::new(),
+            });
             continue;
         }
         if is_thematic_break(trimmed) {
-            out.push(Line::styled(glyph::HLINE.repeat(24), dim_style_with(color)));
+            list_indents.clear();
+            let rule_len = usize::from(width).clamp(1, 24);
+            out.push(ProseLine {
+                line: Line::styled(glyph::HLINE.repeat(rule_len), dim_style_with(color)),
+                continuation: Vec::new(),
+            });
             continue;
         }
         if let Some((level, rest)) = parse_heading(trimmed) {
-            let style = match level {
-                1 => role_style_with(Role::Info, color)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                2 => role_style_with(Role::Info, color).add_modifier(Modifier::BOLD),
-                _ => role_style_with(Role::Info, color).add_modifier(Modifier::ITALIC),
-            };
-            let prefix = format!("{} ", "#".repeat(level));
-            let mut spans = vec![Span::raw(prefix)];
-            spans.extend(parse_inline_spans(rest, Style::default(), color));
-            out.push(Line::from(spans).style(style));
+            list_indents.clear();
+            if out
+                .last()
+                .is_some_and(|prev: &ProseLine| !line_is_blank(&prev.line))
+            {
+                out.push(ProseLine {
+                    line: Line::raw(""),
+                    continuation: Vec::new(),
+                });
+            }
+            let style = heading_style_with(level as u8, color);
+            let spans = parse_inline_spans(rest, Style::default(), color);
+            out.push(ProseLine {
+                line: Line::from(spans).style(style),
+                continuation: Vec::new(),
+            });
             continue;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("> ")
-            .or_else(|| trimmed.strip_prefix('>'))
-        {
+        // Blockquotes (including nested `>> `)
+        if trimmed.starts_with('>') {
+            list_indents.clear();
+            let mut quote_depth = 0usize;
+            let mut rest = trimmed;
+            while let Some(after) = rest.strip_prefix('>') {
+                quote_depth += 1;
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            let q_bar = Span::styled(format!("{} ", glyph::VLINE), dim_style_with(color));
+            let mut spans = Vec::new();
+            let mut continuation = Vec::new();
+            for _ in 0..quote_depth {
+                spans.push(q_bar.clone());
+                continuation.push(q_bar.clone());
+            }
             let style = dim_style_with(color).add_modifier(Modifier::ITALIC);
-            let mut spans = vec![Span::styled(
-                format!("{} ", glyph::VLINE),
-                dim_style_with(color),
-            )];
             spans.extend(parse_inline_spans(rest, style, color));
-            out.push(Line::from(spans));
+            out.push(ProseLine {
+                line: Line::from(spans),
+                continuation,
+            });
             continue;
         }
-        out.push(Line::from(parse_inline_spans(raw, Style::default(), color)));
+        // Unordered or ordered list items with nesting depth tracking and hanging indent.
+        let lead_spaces = raw
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum::<usize>();
+        if let Some((rest, task)) = parse_fallback_unordered(trimmed) {
+            let depth = resolve_list_depth(&mut list_indents, lead_spaces);
+            let indent = "  ".repeat(depth);
+            let bullet = bullet_for_depth(depth);
+            let mut spans = vec![Span::styled(
+                format!("{indent}{bullet} "),
+                list_marker_style_with(color),
+            )];
+            let mut hang_w = 2 * depth + 2;
+            if let Some(checked) = task {
+                let (box_str, box_style) = if checked {
+                    ("[x] ", role_style_with(Role::Success, color))
+                } else {
+                    ("[ ] ", dim_style_with(color))
+                };
+                spans.push(Span::styled(box_str, box_style));
+                hang_w += 4;
+            }
+            spans.extend(parse_inline_spans(rest, Style::default(), color));
+            out.push(ProseLine {
+                line: Line::from(spans),
+                continuation: vec![Span::raw(" ".repeat(hang_w))],
+            });
+            continue;
+        }
+        if let Some((digits, rest, task)) = parse_fallback_ordered(trimmed) {
+            let depth = resolve_list_depth(&mut list_indents, lead_spaces);
+            let indent = "  ".repeat(depth);
+            let marker = format!("{indent}{digits}. ");
+            let mut hang_w = display_width(&marker);
+            let mut spans = vec![Span::styled(marker, list_marker_style_with(color))];
+            if let Some(checked) = task {
+                let (box_str, box_style) = if checked {
+                    ("[x] ", role_style_with(Role::Success, color))
+                } else {
+                    ("[ ] ", dim_style_with(color))
+                };
+                spans.push(Span::styled(box_str, box_style));
+                hang_w += 4;
+            }
+            spans.extend(parse_inline_spans(rest, Style::default(), color));
+            out.push(ProseLine {
+                line: Line::from(spans),
+                continuation: vec![Span::raw(" ".repeat(hang_w))],
+            });
+            continue;
+        }
+
+        list_indents.clear();
+        out.push(ProseLine {
+            line: Line::from(parse_inline_spans(raw, Style::default(), color)),
+            continuation: Vec::new(),
+        });
     }
     out
+}
+
+#[cfg(not(feature = "tui"))]
+fn resolve_list_depth(stack: &mut Vec<usize>, lead_spaces: usize) -> usize {
+    while stack.last().is_some_and(|&top| lead_spaces < top) {
+        stack.pop();
+    }
+    if stack.last().copied() != Some(lead_spaces) {
+        stack.push(lead_spaces);
+    }
+    stack.len().saturating_sub(1)
+}
+
+#[cfg(not(feature = "tui"))]
+fn strip_task_prefix(s: &str) -> (&str, Option<bool>) {
+    if let Some(rest) = s.strip_prefix("[ ] ") {
+        (rest, Some(false))
+    } else if let Some(rest) = s.strip_prefix("[x] ").or_else(|| s.strip_prefix("[X] ")) {
+        (rest, Some(true))
+    } else {
+        (s, None)
+    }
+}
+
+#[cfg(not(feature = "tui"))]
+fn parse_fallback_unordered(trimmed: &str) -> Option<(&str, Option<bool>)> {
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))?;
+    Some(strip_task_prefix(rest))
+}
+
+#[cfg(not(feature = "tui"))]
+fn parse_fallback_ordered(trimmed: &str) -> Option<(&str, &str, Option<bool>)> {
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 || digits_len > 9 {
+        return None;
+    }
+    let digits = &trimmed[..digits_len];
+    let after = &trimmed[digits_len..];
+    let rest = after
+        .strip_prefix(". ")
+        .or_else(|| after.strip_prefix(") "))?;
+    let (body, task) = strip_task_prefix(rest);
+    Some((digits, body, task))
 }
 
 /// Parse inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`) into styled spans.
@@ -983,7 +1326,13 @@ fn render_table(table: &ParsedTable, width: u16, color: bool) -> Vec<Line<'stati
     let header_cells: Vec<Vec<Span<'static>>> = table
         .headers
         .iter()
-        .map(|h| parse_inline_spans(h, Style::default().add_modifier(Modifier::BOLD), color))
+        .map(|h| {
+            parse_inline_spans(
+                h,
+                role_style_with(Role::Info, color).add_modifier(Modifier::BOLD),
+                color,
+            )
+        })
         .collect();
     let body_cells: Vec<Vec<Vec<Span<'static>>>> = table
         .rows
@@ -1234,6 +1583,78 @@ pub fn wrap_line(line: Line<'_>, width: u16) -> Vec<Line<'static>> {
         .into_iter()
         .map(|spans| Line::from(spans).style(line_style))
         .collect()
+}
+
+/// Break a [`ProseLine`] into rows of at most `width` display columns, repeating `continuation` on
+/// wrapped rows so unordered lists, ordered lists, and blockquotes keep clean hanging alignment.
+fn wrap_prose_line(prose: ProseLine, width: u16) -> Vec<Line<'static>> {
+    let max_w = usize::from(width.max(1));
+    let ProseLine { line, continuation } = prose;
+    if continuation.is_empty() || line.width() <= max_w {
+        return wrap_line(line, width);
+    }
+    let cont_w = spans_width(&continuation);
+    if cont_w + 4 > max_w {
+        return wrap_line(line, width);
+    }
+    let line_style = line.style;
+    let (prefix_spans, body_spans) = split_spans_at_width(&line.spans, cont_w);
+    let body_budget = max_w - cont_w;
+    let wrapped_body = wrap_spans_display(&body_spans, body_budget);
+    wrapped_body
+        .into_iter()
+        .enumerate()
+        .map(|(i, body_row)| {
+            let mut row = if i == 0 {
+                prefix_spans.clone()
+            } else {
+                continuation.clone()
+            };
+            row.extend(body_row);
+            Line::from(row).style(line_style)
+        })
+        .collect()
+}
+
+fn split_spans_at_width(
+    spans: &[Span<'static>],
+    target_w: usize,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let mut prefix = Vec::new();
+    let mut rest = Vec::new();
+    let mut used = 0usize;
+    let mut done = false;
+    for span in spans {
+        if done || used >= target_w {
+            rest.push(span.clone());
+            continue;
+        }
+        let sw = span.width();
+        if used + sw <= target_w {
+            prefix.push(span.clone());
+            used += sw;
+        } else {
+            let mut pre = String::new();
+            let mut rem = String::new();
+            for ch in span.content.chars() {
+                let cw = char_display_width(ch);
+                if !done && used + cw <= target_w {
+                    pre.push(ch);
+                    used += cw;
+                } else {
+                    done = true;
+                    rem.push(ch);
+                }
+            }
+            if !pre.is_empty() {
+                prefix.push(Span::styled(pre, span.style));
+            }
+            if !rem.is_empty() {
+                rest.push(Span::styled(rem, span.style));
+            }
+        }
+    }
+    (prefix, rest)
 }
 
 // --- Block-buffered streaming markdown ----------------------------------------------------------
@@ -1686,12 +2107,275 @@ mod tests {
         let lines = render_lines_with_color("See [bee docs](https://example.com/bee).", 80, false);
         let text = plain_text(&lines).join("\n");
         assert!(text.contains("bee docs"), "label preserved: {text}");
-        assert!(
-            text.contains("(https://example.com/bee)"),
-            "url shown dimly: {text}"
+        assert_eq!(
+            text.matches("(https://example.com/bee)").count(),
+            1,
+            "url shown dimly exactly once (never duplicated): {text}"
+        );
+        // Self-labeled link does not repeat the identical URL in parens.
+        let same = render_lines_with_color(
+            "Visit [https://example.com](https://example.com).",
+            80,
+            false,
+        );
+        let same_text = plain_text(&same).join("\n");
+        assert_eq!(
+            same_text.matches("https://example.com").count(),
+            1,
+            "identical label/url should not repeat: {same_text}"
         );
         let ansi = render_ansi("See [bee docs](https://example.com/bee).", 80, true).join("\n");
         assert!(!ansi.contains("\x1b]8;"), "no OSC 8 hyperlinks: {ansi:?}");
+    }
+
+    #[test]
+    fn headings_render_without_raw_hashes_and_keep_visual_hierarchy() {
+        let md = "\
+# Top Heading
+
+## What went wrong
+
+### Deeper Detail
+
+#### Minor Note
+";
+        let colored = render_lines_with_color(md, 60, true);
+        let texts = plain_text(&colored);
+        for raw in ["# ", "## ", "### ", "#### "] {
+            assert!(
+                texts.iter().all(|t| !t.contains(raw)),
+                "raw markdown heading prefix {raw:?} leaked:\n{}",
+                texts.join("\n")
+            );
+        }
+        let find = |needle: &str| -> &Line<'static> {
+            let idx = texts
+                .iter()
+                .position(|t| t == needle)
+                .unwrap_or_else(|| panic!("missing heading {needle:?} in {texts:?}"));
+            &colored[idx]
+        };
+        let h1 = find("Top Heading");
+        let h2 = find("What went wrong");
+        let h3 = find("Deeper Detail");
+        let h4 = find("Minor Note");
+
+        assert!(h1
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED));
+        assert!(h2.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!h2.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(h3.style.add_modifier.contains(Modifier::BOLD));
+        assert!(h4.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(h1.style.fg.is_some() && h2.style.fg.is_some() && h3.style.fg.is_some());
+
+        // Under NO_COLOR, colors strip cleanly while weight/underline/italic survive.
+        let mono = render_lines_with_color(md, 60, false);
+        let mono_texts = plain_text(&mono);
+        assert_eq!(mono_texts, texts);
+        for line in &mono {
+            assert_eq!(line.style.fg, None);
+            for span in &line.spans {
+                assert_eq!(span.style.fg, None);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_unordered_lists_use_clean_bullets_and_hanging_indents() {
+        let md = "\
+- Top level item that is long enough to wrap cleanly onto the next row
+  - Nested bullet item that also wraps cleanly with matching indentation
+    - Deepest bullet item wrapping cleanly at third nesting level
+";
+        let lines = render_lines_with_color(md, 34, false);
+        let texts = plain_text(&lines);
+        assert!(
+            texts.iter().all(|t| !t.trim_start().starts_with("- ")),
+            "raw hyphen list marker leaked:\n{}",
+            texts.join("\n")
+        );
+        for line in &lines {
+            assert!(
+                line.width() <= 34,
+                "list row overflowed width 34 ({}): {:?}",
+                line.width(),
+                line
+            );
+        }
+
+        let top_idx = texts
+            .iter()
+            .position(|t| t.starts_with("• Top"))
+            .expect("depth 0 bullet •");
+        assert!(
+            texts[top_idx + 1].starts_with("  ") && !texts[top_idx + 1].starts_with("   "),
+            "depth 0 hanging indent should be 2 spaces:\n{}",
+            texts.join("\n")
+        );
+
+        let mid_idx = texts
+            .iter()
+            .position(|t| t.starts_with("  ◦ Nested"))
+            .expect("depth 1 bullet ◦");
+        assert!(
+            texts[mid_idx + 1].starts_with("    ") && !texts[mid_idx + 1].starts_with("     "),
+            "depth 1 hanging indent should be 4 spaces:\n{}",
+            texts.join("\n")
+        );
+
+        let deep_idx = texts
+            .iter()
+            .position(|t| t.starts_with("    ▪ Deepest"))
+            .expect("depth 2 bullet ▪");
+        assert!(
+            texts[deep_idx + 1].starts_with("      ")
+                && !texts[deep_idx + 1].starts_with("       "),
+            "depth 2 hanging indent should be 6 spaces:\n{}",
+            texts.join("\n")
+        );
+    }
+
+    #[test]
+    fn ordered_lists_wrap_with_exact_hanging_indents() {
+        let md = "\
+1. First ordered item that wraps cleanly onto a second display row
+
+Later:
+
+10. Tenth ordered item that wraps aligned past its double-digit marker
+";
+        let lines = render_lines_with_color(md, 30, false);
+        let texts = plain_text(&lines);
+        for line in &lines {
+            assert!(line.width() <= 30, "ordered row overflowed: {line:?}");
+        }
+        let first_idx = texts
+            .iter()
+            .position(|t| t.starts_with("1. First"))
+            .expect("1. marker");
+        assert!(
+            texts[first_idx + 1].starts_with("   ") && !texts[first_idx + 1].starts_with("    "),
+            "single-digit ordered hanging indent = 3 spaces:\n{}",
+            texts.join("\n")
+        );
+        let tenth_idx = texts
+            .iter()
+            .position(|t| t.starts_with("10. Tenth"))
+            .expect("10. marker");
+        assert!(
+            texts[tenth_idx + 1].starts_with("    ") && !texts[tenth_idx + 1].starts_with("     "),
+            "double-digit ordered hanging indent = 4 spaces:\n{}",
+            texts.join("\n")
+        );
+    }
+
+    #[test]
+    fn blockquotes_and_thematic_breaks_render_cleanly_with_continuation_gutter() {
+        let md = "\
+> Quoted prose that is long enough to wrap onto a second line cleanly.
+
+---
+";
+        let lines = render_lines_with_color(md, 32, false);
+        let texts = plain_text(&lines);
+        assert!(
+            texts.iter().all(|t| !t.starts_with("> ")),
+            "raw > prefix replaced by │:\n{}",
+            texts.join("\n")
+        );
+        let q_lines: Vec<&String> = texts.iter().filter(|t| t.starts_with("│ ")).collect();
+        assert!(
+            q_lines.len() >= 2,
+            "wrapped blockquote keeps │ gutter on every line:\n{}",
+            texts.join("\n")
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("───")),
+            "thematic break renders with box-drawing rule:\n{}",
+            texts.join("\n")
+        );
+    }
+
+    #[test]
+    fn escape_and_bidi_sequences_are_defanged_across_headings_lists_and_tables() {
+        let attack = "\
+## \x1b[31mEvil\x1b[0m \u{202E}heading
+
+- \x1b]52;c;cHduZWQ=\x07item
+
+| Col |
+|---|
+| \x1b[2Jcell |
+";
+        let ansi = render_ansi(attack, 60, false).join("\n");
+        assert!(!ansi.contains("\x1b[31m"), "raw SGR defanged: {ansi:?}");
+        assert!(!ansi.contains("\x1b]52;"), "raw OSC 52 defanged: {ansi:?}");
+        assert!(!ansi.contains("\x1b[2J"), "raw CSI defanged: {ansi:?}");
+        assert!(
+            !ansi.contains('\u{202E}'),
+            "raw bidi override defanged: {ansi:?}"
+        );
+    }
+
+    #[test]
+    fn task_lists_and_nested_ordered_lists_render_cleanly() {
+        let md = "\
+- [ ] Unchecked task item that wraps cleanly to the next line
+- [x] Checked task item
+  1. Nested first ordered item that wraps cleanly with hanging indent
+  2. Nested second ordered item
+";
+        let lines = render_lines_with_color(md, 34, false);
+        let texts = plain_text(&lines);
+        assert!(
+            texts.iter().all(|t| !t.trim_start().starts_with("- ")),
+            "no raw hyphen markers in task list:\n{}",
+            texts.join("\n")
+        );
+        let unchecked_idx = texts
+            .iter()
+            .position(|t| t.starts_with("• [ ] Unchecked"))
+            .expect("unchecked task bullet");
+        assert!(
+            texts[unchecked_idx + 1].starts_with("      "),
+            "task wrap aligns past `• [ ] ` (6 spaces):\n{}",
+            texts.join("\n")
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("• [x] Checked")),
+            "checked task bullet:\n{}",
+            texts.join("\n")
+        );
+        let nested_ord_idx = texts
+            .iter()
+            .position(|t| t.starts_with("  1. Nested first"))
+            .expect("nested ordered item");
+        assert!(
+            texts[nested_ord_idx + 1].starts_with("     ")
+                && !texts[nested_ord_idx + 1].starts_with("      "),
+            "nested ordered wrap aligns past `  1. ` (5 spaces):\n{}",
+            texts.join("\n")
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn list_inside_blockquote_keeps_quote_bar_and_bullet_hanging_indent() {
+        let md = "> - Quoted bullet item that is long enough to wrap onto a second row\n";
+        let lines = render_lines_with_color(md, 32, false);
+        let texts = plain_text(&lines);
+        assert!(
+            texts[0].starts_with("│ • Quoted"),
+            "quoted bullet prefix:\n{}",
+            texts.join("\n")
+        );
+        assert!(
+            texts.len() >= 2 && texts[1].starts_with("│   ") && !texts[1].starts_with("│    "),
+            "quoted bullet continuation keeps │ + 2 spaces:\n{}",
+            texts.join("\n")
+        );
     }
 
     #[test]

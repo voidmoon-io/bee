@@ -18,6 +18,10 @@ use super::app::{App, Focus, LayoutMode, TurnState};
 use super::chat::{Body, Role};
 use super::effects::{self, Chrome};
 use super::panels::{self, PanelArea};
+use super::selection::{
+    extract_row_slice, highlight_selection_in_buffer, render_line_to_buffer, ChatSelection,
+    ChatViewport,
+};
 use super::theme_bridge::{badge_style, dim_style, role_style, role_style_bold};
 use crate::render_spec::{EffectSpec, RenderSpec};
 use crate::viz::glyph;
@@ -323,24 +327,21 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
         parts
     };
 
-    // Shed the least essential hints first; help/quit (and the destructive `x`) always survive.
-    // Width accounting mirrors the span layout below: " " lead, "key label", "   " between hints.
-    let width = area.width as usize;
-    let hint_len = |parts: &[(&str, &str)]| {
-        2 + parts
-            .iter()
-            .map(|(k, l)| k.chars().count() + 1 + l.chars().count())
-            .sum::<usize>()
-            + parts.len().saturating_sub(1) * 3
-    };
-    for droppable in ["yank", "scroll", "select", "collapse", "focus"] {
-        if hint_len(&parts) <= width {
-            break;
-        }
-        parts.retain(|(_, l)| *l != droppable);
+    // Build any active status prefixes first so width accounting below keeps hints from clipping.
+    let mut prefix_spans: Vec<Span<'_>> = vec![Span::raw(" ")];
+    let mut prefix_cols: usize = 1;
+    if let Some((notice, _)) = &app.copy_notice {
+        let badge = format!("{} {notice}", glyph::CHECK);
+        prefix_cols += badge.chars().count() + 3;
+        prefix_spans.push(Span::styled(badge, role_style(ThemeRole::Success)));
+        prefix_spans.push(Span::raw("   "));
     }
-    // Key in the accent, action dimmed: scannable as chords, quiet as a whole line.
-    let mut spans = vec![Span::raw(" ")];
+    if !app.mouse_capture {
+        let badge = "mouse off (m)";
+        prefix_cols += badge.chars().count() + 3;
+        prefix_spans.push(Span::styled(badge, role_style(ThemeRole::Info)));
+        prefix_spans.push(Span::raw("   "));
+    }
     if let Some(status) = &app.status_indicator {
         let role = match status.state {
             crate::status::StatusState::Milestone | crate::status::StatusState::Success => {
@@ -352,10 +353,32 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
                 ThemeRole::Accent
             }
         };
-        let badge = format!("● {}", status.footer_text());
-        spans.push(Span::styled(badge, role_style(role)));
-        spans.push(Span::raw("   "));
+        let badge = format!("{} {}", glyph::DOT_PASS, status.footer_text());
+        prefix_cols += badge.chars().count() + 3;
+        prefix_spans.push(Span::styled(badge, role_style(role)));
+        prefix_spans.push(Span::raw("   "));
     }
+
+    // Shed the least essential hints first; help/quit (and the destructive `x`) always survive.
+    // Width accounting mirrors the span layout below: prefix + "key label" + "   " between hints.
+    let width = area.width as usize;
+    let hint_len = |parts: &[(&str, &str)]| {
+        prefix_cols
+            + 1
+            + parts
+                .iter()
+                .map(|(k, l)| k.chars().count() + 1 + l.chars().count())
+                .sum::<usize>()
+            + parts.len().saturating_sub(1) * 3
+    };
+    for droppable in ["yank", "scroll", "select", "collapse", "focus"] {
+        if hint_len(&parts) <= width {
+            break;
+        }
+        parts.retain(|(_, l)| *l != droppable);
+    }
+    // Key in the accent, action dimmed: scannable as chords, quiet as a whole line.
+    let mut spans = prefix_spans;
     for (i, (key, label)) in parts.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("   "));
@@ -581,6 +604,16 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         y = end;
     }
 
+    if let Some(selection) = app.selection {
+        highlight_selection_in_buffer(frame.buffer_mut(), area, top, selection);
+    }
+
+    // Record the rendered chat geometry so mouse clicks/drags map to exact chat-flow rows.
+    app.chat_viewport = ChatViewport {
+        area,
+        top,
+        total_rows: total,
+    };
     app.mascot_visible = mascot_visible;
     if mascot_visible {
         app.mascot_elapsed = mascot_elapsed;
@@ -754,6 +787,115 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
         out.push(Item::Line(Line::raw(""))); // blank between messages
     }
     out
+}
+
+/// Render a single absolute chat-flow row into a 1-row [`Buffer`] at the current viewport width
+/// (used for double-click word boundary detection).
+pub(crate) fn chat_row_buffer(app: &App, abs_row: usize) -> Option<Buffer> {
+    let width = app.chat_viewport.area.width.max(1);
+    let items = chat_items(app, width);
+    let mut y = 0usize;
+    for item in &items {
+        let h = usize::from(item.height());
+        let end = y.saturating_add(h);
+        if abs_row >= y && abs_row < end {
+            return match item {
+                Item::Line(l) => Some(render_line_to_buffer(l, width)),
+                Item::Cached(l) => Some(render_line_to_buffer(l, width)),
+                Item::Widget(spec, wh, _) => {
+                    let full = Rect::new(0, 0, width, (*wh).max(1));
+                    let mut scratch = Buffer::empty(full);
+                    crate::viz::buffer_render::render_into(spec, full, &mut scratch);
+                    let src_y = (abs_row - y) as u16;
+                    let mut row_buf = Buffer::empty(Rect::new(0, 0, width, 1));
+                    for x in 0..width {
+                        row_buf[(x, 0)] = scratch[(x, src_y)].clone();
+                    }
+                    Some(row_buf)
+                }
+                Item::Mascot => Some(Buffer::empty(Rect::new(0, 0, width, 1))),
+            };
+        }
+        y = end;
+    }
+    None
+}
+
+/// Extract the plain text covered by `selection` from the current chat layout, trimming trailing
+/// padding spaces on each line and handling wide/Unicode cells cleanly.
+pub(crate) fn extract_selection_text(app: &App, selection: ChatSelection) -> String {
+    if !selection.active {
+        return String::new();
+    }
+    let width = app.chat_viewport.area.width.max(1);
+    let max_col = width.saturating_sub(1);
+    let (start, end) = selection.bounds();
+    let items = chat_items(app, width);
+    let mut lines: Vec<String> = Vec::new();
+    let mut y = 0usize;
+
+    for item in &items {
+        let h = usize::from(item.height());
+        let item_end = y.saturating_add(h);
+        if item_end <= start.row {
+            y = item_end;
+            continue;
+        }
+        if y > end.row {
+            break;
+        }
+        let first_r = y.max(start.row);
+        let last_r = (item_end - 1).min(end.row);
+        match item {
+            Item::Line(l) => {
+                let buf = render_line_to_buffer(l, width);
+                let col_start = if first_r == start.row { start.col } else { 0 };
+                let col_end = if first_r == end.row {
+                    end.col.min(max_col)
+                } else {
+                    max_col
+                };
+                lines.push(extract_row_slice(&buf, 0, col_start, col_end));
+            }
+            Item::Cached(l) => {
+                let buf = render_line_to_buffer(l, width);
+                let col_start = if first_r == start.row { start.col } else { 0 };
+                let col_end = if first_r == end.row {
+                    end.col.min(max_col)
+                } else {
+                    max_col
+                };
+                lines.push(extract_row_slice(&buf, 0, col_start, col_end));
+            }
+            Item::Widget(spec, wh, _) => {
+                let full = Rect::new(0, 0, width, (*wh).max(1));
+                let mut scratch = Buffer::empty(full);
+                crate::viz::buffer_render::render_into(spec, full, &mut scratch);
+                for r in first_r..=last_r {
+                    let col_start = if r == start.row { start.col } else { 0 };
+                    let col_end = if r == end.row {
+                        end.col.min(max_col)
+                    } else {
+                        max_col
+                    };
+                    lines.push(extract_row_slice(
+                        &scratch,
+                        (r - y) as u16,
+                        col_start,
+                        col_end,
+                    ));
+                }
+            }
+            Item::Mascot => {
+                for _ in first_r..=last_r {
+                    lines.push(String::new());
+                }
+            }
+        }
+        y = item_end;
+    }
+
+    lines.join("\n")
 }
 
 /// Render the right-hand panel column (008-grid-tui, US2 T028): each live panel a bordered block
@@ -980,7 +1122,12 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         ("Tab", "cycle focus (input · chat · panels)"),
         ("p", "toggle panel overlay (narrow layouts)"),
         ("j k  Space  x", "panels focus: select · collapse · close"),
-        ("y", "yank newest message (OSC 52)"),
+        ("y", "yank selection or newest message (OSC 52)"),
+        (
+            "drag / 2×·3×",
+            "select & copy chat text (Shift+drag: native)",
+        ),
+        ("m", "toggle mouse capture (native terminal select)"),
         ("? Esc", "close this help"),
         ("Esc  Ctrl-C", "while the agent works: cancel the turn"),
         ("q  Ctrl-C", "quit (Ctrl-C twice while the agent works)"),
@@ -1777,7 +1924,10 @@ mod tests {
             "# Heading\n\nFirst **bold** block.\n\nSecond **open",
         ));
         let mid = render_settled(&mut app, 60, 16);
-        assert!(mid.contains("# Heading"), "heading visible:\n{mid}");
+        assert!(
+            mid.contains("Heading") && !mid.contains("# Heading"),
+            "heading visible without raw # marker:\n{mid}"
+        );
         assert!(
             mid.contains("First bold block."),
             "completed paragraph styled mid-stream:\n{mid}"
@@ -1961,5 +2111,233 @@ mod tests {
         let out = render(&mut app, 120, 24);
         assert!(!app.effects.is_running(), "no motion may be registered");
         assert!(out.contains("metrics"), "the panel is on screen regardless");
+    }
+
+    // --- Chat text selection, scrolling, Unicode, multi-click, and mouse capture toggle ----------
+
+    fn draw_buffer(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+        term.draw(|f| view(app, f)).expect("draw");
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn drag_select_highlights_chat_trims_padding_and_triggers_osc52_yank_with_footer_notice() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+        use ratatui::style::Modifier;
+
+        let mut app = App::new(60, 16);
+        let mut reply = ChatMessage::text(Role::Assistant, "alpha beta\n\ngamma delta");
+        reply.mark_done();
+        app.chat.push(reply);
+        let _ = draw_buffer(&mut app, 60, 16);
+
+        let chat_y = app.chat_viewport.area.y;
+        // Drag across "beta" on row 0 down through "gamma" on row 2 (includes blank row 1).
+        update(&mut app, Message::MouseDown(6, chat_y));
+        update(&mut app, Message::MouseDrag(4, chat_y + 2));
+
+        // While dragging, selected cells are highlighted with REVERSED in the rendered buffer.
+        let mid_buf = draw_buffer(&mut app, 60, 16);
+        assert!(
+            mid_buf[(6, chat_y)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "drag start cell highlighted"
+        );
+        assert!(
+            !mid_buf[(5, chat_y)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "cell before drag start not highlighted"
+        );
+        assert!(
+            mid_buf[(4, chat_y + 2)]
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "drag end cell highlighted"
+        );
+
+        // Mouse up auto-copies trimmed multi-line text via OSC 52 and shows footer confirmation.
+        update(&mut app, Message::MouseUp(4, chat_y + 2));
+        assert_eq!(app.take_yank().as_deref(), Some("beta\n\ngamma"));
+        let after = render(&mut app, 60, 16);
+        let footer = after.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("✓ copied 3 lines"),
+            "footer should confirm copy:\n{footer}"
+        );
+
+        // Reverse drag (bottom-right to top-left) extracts the exact same text.
+        update(&mut app, Message::MouseDown(4, chat_y + 2));
+        update(&mut app, Message::MouseDrag(6, chat_y));
+        update(&mut app, Message::MouseUp(6, chat_y));
+        assert_eq!(app.take_yank().as_deref(), Some("beta\n\ngamma"));
+
+        // Plain click without movement clears selection and does not yank.
+        update(&mut app, Message::MouseDown(0, chat_y));
+        update(&mut app, Message::MouseUp(0, chat_y));
+        assert!(app.selection.is_none(), "single click clears selection");
+        assert!(app.take_yank().is_none(), "single click does not copy");
+    }
+
+    #[test]
+    fn drag_select_handles_wide_unicode_and_preserves_selection_across_wheel_scroll() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+
+        let mut app = App::new(60, 14);
+        for i in 0..25 {
+            app.chat.push(ChatMessage::text(
+                Role::System,
+                format!("line-{i:02} 東京🚀 end"),
+            ));
+        }
+        let _ = draw_buffer(&mut app, 60, 14);
+
+        // Scroll up away from the bottom, re-render to update viewport `top`.
+        update(&mut app, Message::ScrollUp(6));
+        let _ = draw_buffer(&mut app, 60, 14);
+        let chat_y = app.chat_viewport.area.y;
+        let top_before = app.chat_viewport.top;
+        assert!(top_before > 0, "scrolled away from top");
+
+        // Find the first non-blank visible row (each System message adds a blank separator row).
+        let buf = draw_buffer(&mut app, 60, 14);
+        let mut target_dy = 0u16;
+        for dy in 0..app.chat_viewport.area.height {
+            let row_str: String = (0..10).map(|x| buf[(x, chat_y + dy)].symbol()).collect();
+            if row_str.starts_with("line-") {
+                target_dy = dy;
+                break;
+            }
+        }
+        let sy = chat_y + target_dy;
+        // "line-XX 東京🚀 end": "東京🚀" begins at col 8 (width 6: cols 8..=13).
+        // Start on col 9 (second cell of '東') and drag through col 13 (second cell of '🚀').
+        update(&mut app, Message::MouseDown(9, sy));
+        update(&mut app, Message::MouseDrag(13, sy));
+        update(&mut app, Message::MouseUp(13, sy));
+        assert_eq!(app.take_yank().as_deref(), Some("東京🚀"));
+
+        // Wheel-scrolling afterward preserves the anchored selection rather than clobbering it.
+        let saved_sel = app.selection;
+        update(&mut app, Message::ScrollUp(3));
+        assert_eq!(
+            app.selection, saved_sel,
+            "wheel scroll must not clobber active selection"
+        );
+    }
+
+    #[test]
+    fn double_click_selects_word_triple_click_selects_line_and_esc_clears_without_wiping_input() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+        use crossterm::event::KeyCode;
+        use std::time::{Duration, Instant};
+
+        let mut app = App::new(60, 14);
+        app.chat.push(ChatMessage::text(
+            Role::System,
+            "error: invalid_token_42 here",
+        ));
+        app.input.insert_str("keep my draft");
+        let _ = draw_buffer(&mut app, 60, 14);
+        let chat_y = app.chat_viewport.area.y;
+        let t0 = Instant::now();
+
+        // Double-click inside "invalid_token_42" (starts at col 7).
+        app.mouse_down_at(12, chat_y, t0);
+        app.mouse_up(12, chat_y);
+        app.mouse_down_at(12, chat_y, t0 + Duration::from_millis(120));
+        app.mouse_up(12, chat_y);
+        assert_eq!(app.take_yank().as_deref(), Some("invalid_token_42"));
+
+        // Triple-click within the multi-click window selects and copies the full trimmed line.
+        app.mouse_down_at(12, chat_y, t0 + Duration::from_millis(240));
+        app.mouse_up(12, chat_y);
+        assert_eq!(
+            app.take_yank().as_deref(),
+            Some("error: invalid_token_42 here")
+        );
+
+        // Esc clears selection first and leaves the user's input draft untouched.
+        update(&mut app, Message::key(KeyCode::Esc));
+        assert!(app.selection.is_none(), "Esc clears active selection");
+        assert_eq!(
+            app.input.text(),
+            "keep my draft",
+            "Esc clearing selection must not wipe typed input"
+        );
+    }
+
+    #[test]
+    fn m_toggles_mouse_capture_and_keeps_keyboard_scrolling_and_focus_working() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+        use crossterm::event::KeyCode;
+
+        let mut app = App::new(80, 16);
+        app.chat
+            .push(ChatMessage::text(Role::System, "hello world"));
+        assert!(app.mouse_capture);
+        assert_eq!(app.take_mouse_capture_change(), None);
+
+        // Switch to chat focus and toggle mouse capture off.
+        update(&mut app, Message::key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Chat);
+        update(&mut app, Message::char('m'));
+        assert!(!app.mouse_capture);
+        assert_eq!(app.take_mouse_capture_change(), Some(false));
+        assert_eq!(app.take_mouse_capture_change(), None, "drained once");
+
+        let screen = render(&mut app, 80, 16);
+        let footer = screen.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("mouse off (m)"),
+            "footer should show mouse-off escape hatch:\n{footer}"
+        );
+
+        // Keyboard scrolling and focus switching still work smoothly.
+        update(&mut app, Message::key(KeyCode::PageUp));
+        assert_eq!(app.scroll, 10);
+        update(&mut app, Message::char('m'));
+        assert!(app.mouse_capture);
+        assert_eq!(app.take_mouse_capture_change(), Some(true));
+    }
+
+    #[test]
+    fn help_overlay_blocks_mouse_selection_and_resize_clears_stale_selection() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+
+        let mut app = App::new(60, 14);
+        app.chat
+            .push(ChatMessage::text(Role::System, "selectable line"));
+        let _ = draw_buffer(&mut app, 60, 14);
+        let chat_y = app.chat_viewport.area.y;
+
+        // Help overlay blocks clicks/drags from selecting underlying chat text.
+        app.help_open = true;
+        update(&mut app, Message::MouseDown(0, chat_y));
+        update(&mut app, Message::MouseDrag(9, chat_y));
+        update(&mut app, Message::MouseUp(9, chat_y));
+        assert!(app.selection.is_none());
+        assert!(app.take_yank().is_none());
+
+        // Close help, select text, then resize -> stale selection is cleared.
+        app.help_open = false;
+        update(&mut app, Message::MouseDown(0, chat_y));
+        update(&mut app, Message::MouseDrag(9, chat_y));
+        update(&mut app, Message::MouseUp(9, chat_y));
+        assert!(app.selection.is_some());
+        assert_eq!(app.take_yank().as_deref(), Some("selectable"));
+
+        update(&mut app, Message::Resize(90, 20));
+        assert!(app.selection.is_none(), "resize clears stale selection");
     }
 }

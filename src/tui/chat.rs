@@ -352,8 +352,8 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert!(
-            done_text.contains("# Title"),
-            "heading rendered: {done_text}"
+            done_text.contains("Title") && !done_text.contains("# Title"),
+            "heading rendered without raw # marker: {done_text}"
         );
         assert!(
             done_text.contains("First bold para.") && !done_text.contains("**"),

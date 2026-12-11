@@ -17,6 +17,10 @@ use super::input::InputState;
 use super::message::Message;
 use super::overlay::Overlay;
 use super::panels::PanelRegistry;
+use super::selection::{
+    format_copy_notice, ChatPos, ChatSelection, ChatViewport, ClickTracker, SelectionMode,
+    COPY_NOTICE_TTL,
+};
 use crate::config::VisualConfig;
 use crate::render_spec::RenderSpec;
 use crate::repl::presentation::{
@@ -102,6 +106,19 @@ pub struct App {
     /// Text the user asked to yank (`y`); the event loop copies it via OSC 52 (US3 T035). Surfaced
     /// as data so the reducer stays pure — same pattern as [`App::outbox`].
     pub yank: Option<String>,
+    /// Active mouse text selection in the chat viewport (chat-flow coordinates so scroll preserves it).
+    pub selection: Option<ChatSelection>,
+    /// Chat viewport geometry captured by the latest draw pass for mouse hit-testing.
+    pub chat_viewport: ChatViewport,
+    /// Click-streak tracker for double-click (word) and triple-click (line) selection.
+    click_tracker: Option<ClickTracker>,
+    /// Brief footer confirmation shown after copying selected or yanked text (`✓ copied …`).
+    pub copy_notice: Option<(String, Instant)>,
+    /// Whether terminal mouse capture is currently enabled (`m` in chat focus toggles it off/on so
+    /// native terminal selection is always available as an escape hatch).
+    pub mouse_capture: bool,
+    /// Pending mouse-capture toggle for the event loop to apply to the terminal.
+    mouse_capture_dirty: bool,
     /// A `Ctrl-Z` suspend request; the event loop performs the SIGTSTP dance (US3 T035).
     pub suspend_requested: bool,
     /// The live tachyonfx effects (009). Empty — and permanently so — when animations are off.
@@ -204,6 +221,12 @@ impl App {
             pending_g: false,
             outbox: None,
             yank: None,
+            selection: None,
+            chat_viewport: ChatViewport::default(),
+            click_tracker: None,
+            copy_notice: None,
+            mouse_capture: true,
+            mouse_capture_dirty: false,
             suspend_requested: false,
             effects: Effects::new(),
             visual: VisualConfig::default(),
@@ -526,6 +549,141 @@ impl App {
         self.yank.take()
     }
 
+    /// Take a pending runtime mouse-capture toggle (`Some(enabled)`), if the operator toggled `m`.
+    pub fn take_mouse_capture_change(&mut self) -> Option<bool> {
+        if std::mem::take(&mut self.mouse_capture_dirty) {
+            Some(self.mouse_capture)
+        } else {
+            None
+        }
+    }
+
+    /// Clear an expired footer copy confirmation.
+    pub fn prune_copy_notice(&mut self, now: Instant) {
+        if self
+            .copy_notice
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= COPY_NOTICE_TTL)
+        {
+            self.copy_notice = None;
+        }
+    }
+
+    /// Time until the active footer copy confirmation expires, if one is visible.
+    pub(crate) fn copy_notice_tick(&self) -> Option<Duration> {
+        let (_, at) = self.copy_notice.as_ref()?;
+        Some(
+            COPY_NOTICE_TTL
+                .saturating_sub(at.elapsed())
+                .max(Duration::from_millis(16)),
+        )
+    }
+
+    /// Whether the chat viewport is unobscured and eligible for mouse text selection.
+    pub fn chat_interactive(&self) -> bool {
+        self.layout_mode != LayoutMode::TooSmall
+            && self.consent.is_none()
+            && self.question.is_none()
+            && !self.help_open
+            && !self.overlay_open()
+            && !self.overlay_active()
+    }
+
+    fn record_yank(&mut self, text: String) {
+        self.copy_notice = Some((format_copy_notice(&text), Instant::now()));
+        self.yank = Some(text);
+    }
+
+    /// Handle left mouse button press at terminal `(col, row)` with an explicit timestamp (unit-testable).
+    pub fn mouse_down_at(&mut self, col: u16, row: u16, now: Instant) {
+        if !self.chat_interactive() {
+            self.selection = None;
+            self.click_tracker = None;
+            return;
+        }
+        let Some(pos) = self.chat_viewport.hit_test(col, row) else {
+            self.selection = None;
+            self.click_tracker = None;
+            return;
+        };
+        let clicks = ClickTracker::record(&mut self.click_tracker, pos, now);
+        match clicks {
+            1 => self.selection = Some(ChatSelection::start_char(pos)),
+            2 => {
+                if let Some(buf) = super::view::chat_row_buffer(self, pos.row) {
+                    let (start_col, end_col) =
+                        super::selection::word_bounds_in_buffer(&buf, 0, pos.col);
+                    self.selection = Some(ChatSelection::start_word(pos.row, start_col, end_col));
+                } else {
+                    self.selection = Some(ChatSelection::start_char(pos));
+                }
+            }
+            _ => {
+                self.selection = Some(ChatSelection::start_line(
+                    pos.row,
+                    self.chat_viewport.area.width,
+                ));
+            }
+        }
+    }
+
+    /// Handle left mouse drag to terminal `(col, row)`.
+    pub fn mouse_drag(&mut self, col: u16, row: u16) {
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        if !sel.dragging {
+            return;
+        }
+        let Some(pos) = self.chat_viewport.clamp_drag(col, row) else {
+            return;
+        };
+        if sel.mode == SelectionMode::Line {
+            let max_col = self.chat_viewport.area.width.saturating_sub(1);
+            sel.focus = if pos.row >= sel.anchor.row {
+                ChatPos::new(pos.row, max_col)
+            } else {
+                ChatPos::new(pos.row, 0)
+            };
+        } else {
+            sel.focus = pos;
+        }
+        if sel.focus != sel.anchor {
+            sel.active = true;
+        }
+    }
+
+    /// Handle left mouse release at terminal `(col, row)`: auto-copy active selection via OSC 52,
+    /// or clear on a plain click without movement.
+    pub fn mouse_up(&mut self, col: u16, row: u16) {
+        let Some(mut sel) = self.selection else {
+            return;
+        };
+        if !sel.dragging {
+            return;
+        }
+        sel.dragging = false;
+        if sel.mode == SelectionMode::Char {
+            if let Some(pos) = self.chat_viewport.clamp_drag(col, row) {
+                if pos != sel.anchor {
+                    sel.focus = pos;
+                    sel.active = true;
+                }
+            }
+        }
+        if !sel.active {
+            self.selection = None;
+            return;
+        }
+        self.selection = Some(sel);
+        let extracted = super::view::extract_selection_text(self, sel);
+        if extracted.trim().is_empty() {
+            self.selection = None;
+        } else {
+            self.record_yank(extracted);
+        }
+    }
+
     /// Take the pending suspend request (the loop performs the SIGTSTP dance).
     pub fn take_suspend(&mut self) -> bool {
         std::mem::take(&mut self.suspend_requested)
@@ -622,6 +780,8 @@ pub fn update(app: &mut App, msg: Message) {
         Message::Resize(cols, rows) => {
             app.size = (cols, rows);
             app.layout_mode = LayoutMode::from_size(cols, rows);
+            app.selection = None;
+            app.click_tracker = None;
             app.invalidate_effects();
         }
         Message::Paste(s) => {
@@ -635,6 +795,9 @@ pub fn update(app: &mut App, msg: Message) {
         // the operator is typing or reading, because neither is a text-editing gesture.
         Message::ScrollUp(n) => app.scroll_up(n as usize),
         Message::ScrollDown(n) => app.scroll_down(n as usize),
+        Message::MouseDown(col, row) => app.mouse_down_at(col, row, Instant::now()),
+        Message::MouseDrag(col, row) => app.mouse_drag(col, row),
+        Message::MouseUp(col, row) => app.mouse_up(col, row),
         Message::Tick | Message::Suspend | Message::Resume => {}
         Message::Key(key) => handle_key(app, key),
         Message::Session(ev) => handle_session(app, *ev),
@@ -686,6 +849,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             o.dismiss(Instant::now());
             // Return before focus dispatch, so typed input survives the dismiss. A second Esc then
             // clears it as usual (US3 §2).
+            return;
+        }
+        if app.selection.is_some() {
+            app.selection = None;
             return;
         }
     }
@@ -841,8 +1008,25 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
                 app.focus = Focus::Panels;
             }
         }
-        // Yank the newest prose message to the system clipboard via OSC 52 (FR-016, US3 T035).
-        KeyCode::Char('y') => app.yank = app.newest_text(),
+        // Yank the active chat selection if one exists, otherwise the newest prose message (OSC 52).
+        KeyCode::Char('y') => {
+            if let Some(sel) = app.selection.filter(|s| s.active) {
+                let text = super::view::extract_selection_text(app, sel);
+                if !text.trim().is_empty() {
+                    app.record_yank(text);
+                }
+            } else if let Some(text) = app.newest_text() {
+                app.record_yank(text);
+            }
+        }
+        // Toggle terminal mouse capture off/on so native terminal drag-to-select is always an
+        // accessible escape hatch alongside in-app selection and Shift+drag.
+        KeyCode::Char('m') => {
+            app.mouse_capture = !app.mouse_capture;
+            app.mouse_capture_dirty = true;
+            app.selection = None;
+            app.click_tracker = None;
+        }
         // Esc closes the overlay first, then cancels an in-flight turn if one is running.
         KeyCode::Esc if app.panels_visible => app.panels_visible = false,
         KeyCode::Esc if app.exchange_running => app.cancel_requested = true,

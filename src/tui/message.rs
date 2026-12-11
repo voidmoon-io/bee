@@ -26,6 +26,12 @@ pub enum Message {
     ScrollUp(u16),
     /// Scroll the chat flow by `n` rows, back toward the newest content (wheel-down, PgDn, ↓).
     ScrollDown(u16),
+    /// Left mouse button pressed at terminal `(col, row)`.
+    MouseDown(u16, u16),
+    /// Left mouse button dragged to terminal `(col, row)`.
+    MouseDrag(u16, u16),
+    /// Left mouse button released at terminal `(col, row)`.
+    MouseUp(u16, u16),
     /// The conversation core spoke. Boxed: a `SessionEvent` carries a whole `ToolResult`/`RenderSpec`,
     /// which would otherwise inflate every `Message` (a bare `Tick`) to its size.
     Session(Box<SessionEvent>),

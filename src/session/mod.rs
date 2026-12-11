@@ -337,6 +337,12 @@ async fn build_from(
     //    below, once it is running; `set_deps` rebuilds the tools named before it.
     let run_id = format!("{}-{}", spec.label, std::process::id());
     // The struct update supplies the feature-gated fields, which a slim build does not have.
+    let hunt_checkpoint_enabled = cfg!(feature = "source")
+        && spec
+            .tools
+            .iter()
+            .chain(&grants.tools)
+            .any(|t| t == "hunt_checkpoint");
     #[allow(clippy::needless_update)]
     let deps = ToolDeps {
         ctf_flag: spec.ctf_flag.clone(),
@@ -348,6 +354,11 @@ async fn build_from(
             .then(|| skills.clone()),
         // 018: `task` is offered only when there is an agent to delegate to.
         agents: skills.agents().next().is_some().then(|| skills.clone()),
+        task_hints: crate::tools::task::TaskToolHints {
+            kernel_enforced: Some(spec.enforcement != Enforcement::Host),
+            timeout_secs: None,
+            hunt_checkpoint_enabled,
+        },
         operator: Some(spec.operator.clone()),
         #[cfg(feature = "findings")]
         ask_models: spec.models.askable(),

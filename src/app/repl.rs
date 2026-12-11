@@ -543,6 +543,17 @@ async fn repl(args: ReplArgs) -> ExitCode {
             std::sync::Arc::new(bee::breaker::ModelJudge::new(m.clone()))
                 as std::sync::Arc<dyn bee::breaker::Judge>
         });
+    // Surface the REPL's delegation timeout budget in `task`'s schema up front.
+    let delegation_timeout_secs = cfg
+        .timeout_secs
+        .max(cfg.tool_timeout_secs)
+        .max(bee::repl::DEFAULT_DELEGATION_TIMEOUT_SECS);
+    {
+        let mut deps = (**built.registry.deps()).clone();
+        deps.task_hints.timeout_secs = Some(delegation_timeout_secs);
+        built.registry.set_deps(std::sync::Arc::new(deps));
+    }
+
     let config = ReplConfig {
         // The base prompt: the TUI adds the notes for the tools the session holds, as the builder
         // did for the snapshot.
@@ -555,6 +566,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         system_prompt: built.system_prompt.clone(),
         agent_turn_budget: cfg.budget,
         tool_timeout_secs: cfg.tool_timeout_secs,
+        delegation_timeout_secs,
         policy_label: policy_label.clone(),
         // How long a model stream may send nothing before the turn is ended; 0 turns it off.
         stream_idle_secs: std::env::var("BEE_STREAM_IDLE_SECS")

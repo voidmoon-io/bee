@@ -554,6 +554,8 @@ pub struct ToolDeps {
     pub skills: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
     /// The registry holding agent definitions (018). `task` is registered only when it is set.
     pub agents: Option<std::sync::Arc<crate::skills::SkillRegistry>>,
+    /// Session-level budget, enforcement, and capability hints surfaced in `task`'s schema.
+    pub task_hints: task::TaskToolHints,
     /// The session's operator, used by interactive clarification tools (`ask_user`).
     pub operator: Option<crate::operator::Operator>,
     /// Inode-pinned external CLI grants for `consult` (`!`-prefixed entries in `policy.exec.allow`).
@@ -1231,7 +1233,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => return Ok(None),
         },
         "task" => match &deps.agents {
-            Some(agents) => Box::new(task::TaskTool::new(agents.clone())),
+            Some(agents) => Box::new(task::TaskTool::with_hints(
+                agents.clone(),
+                deps.task_hints.clone(),
+            )),
             None => return Ok(None),
         },
         #[cfg(feature = "findings")]

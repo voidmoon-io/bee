@@ -66,6 +66,11 @@ pub struct ReplModelProfile {
     pub model: Arc<dyn Model>,
 }
 
+/// Default wall-clock budget for a single `task` subagent call or parallel `task` fan-out batch
+/// in an interactive REPL (seconds). Much longer than `tool_timeout_secs` (30s) because a subagent
+/// executes multiple LLM + tool turns.
+pub const DEFAULT_DELEGATION_TIMEOUT_SECS: u64 = 300;
+
 /// Configuration for an interactive REPL session.
 pub struct ReplConfig {
     #[cfg(feature = "durable-sessions")]
@@ -81,6 +86,8 @@ pub struct ReplConfig {
     pub agent_turn_budget: u32,
     /// Per-tool-call timeout (seconds). Individual tool calls that hang are killed.
     pub tool_timeout_secs: u64,
+    /// Shared deadline for `task` delegation calls and parallel `task` fan-out batches (seconds).
+    pub delegation_timeout_secs: u64,
     /// Max retries on transient provider errors (429/5xx).
     pub max_retries: u32,
     /// How long an open model stream may send nothing before the turn is ended with an error
@@ -268,6 +275,7 @@ impl Default for ReplConfig {
                 .to_string(),
             agent_turn_budget: 0,
             tool_timeout_secs: 30,
+            delegation_timeout_secs: DEFAULT_DELEGATION_TIMEOUT_SECS,
             max_retries: 3,
             stream_idle_secs: DEFAULT_STREAM_IDLE_SECS,
             policy_label: "none".to_string(),
@@ -1448,6 +1456,10 @@ pub async fn run_exchange_with_attachments(
                             .map_or(Duration::from_secs(config.tool_timeout_secs), |op| {
                                 op.timeout().saturating_add(Duration::from_secs(extra))
                             })
+                    } else if tc.name == "task" {
+                        Duration::from_secs(
+                            config.delegation_timeout_secs.max(config.tool_timeout_secs),
+                        )
                     } else if tc.name == "bash" {
                         // bash enforces its own `timeout_secs` and keeps the output; the call's
                         // limit only has to outlast it.
@@ -1497,8 +1509,10 @@ pub async fn run_exchange_with_attachments(
                         }
                     }
                     let runner = d.deferring(false);
-                    let fan_out_deadline =
-                        Instant::now() + Duration::from_secs(config.tool_timeout_secs);
+                    let fan_out_deadline = Instant::now()
+                        + Duration::from_secs(
+                            config.delegation_timeout_secs.max(config.tool_timeout_secs),
+                        );
                     let done = crate::delegate::run_all(
                         &runner,
                         &pending,
@@ -1514,6 +1528,13 @@ pub async fn run_exchange_with_attachments(
                 }
             }
             next = seg.last().map_or(seg_end, |(at, _)| at + 1);
+
+            let is_parallel_batch = seg.len() > 1;
+            if is_parallel_batch {
+                let batch_refs: Vec<(&crate::provider::ToolCall, &crate::call::CallOutcome)> =
+                    seg.iter().map(|(at, o)| (&calls[*at], o)).collect();
+                breaker.observe_batch(&batch_refs);
+            }
 
             for (at, outcome) in seg {
                 let tc = &calls[at];
@@ -1635,7 +1656,9 @@ pub async fn run_exchange_with_attachments(
                 audit_all.extend(outcome.audit_trail().cloned());
                 recorded.push(outcome.to_recorded(tc));
 
-                breaker.observe_call(tc, &outcome);
+                if !is_parallel_batch {
+                    breaker.observe_call(tc, &outcome);
+                }
                 let signal = lock_state(config)
                     .stuck_for(config.stuck)
                     .observe(tc, &outcome);

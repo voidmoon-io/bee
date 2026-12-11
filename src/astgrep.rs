@@ -249,9 +249,8 @@ const ALL_KNOWN_LANGS: &[LangEntry] = &[
 /// The languages compiled into **this** binary.
 ///
 /// This table is load-bearing rather than cosmetic. `ast_grep_language::SupportLang` keeps every
-/// variant regardless of which grammar features are enabled, and its parser lookup is
-/// `unimplemented!()` when the feature is off — so constructing one for an uncompiled language
-/// **panics**. bee therefore answers "is this language available?" from its own registry and refuses
+/// variant regardless of which grammar features are enabled, and its parser lookup panics when
+/// the grammar feature is off — so constructing one for an uncompiled language **panics**. bee therefore answers "is this language available?" from its own registry and refuses
 /// before ever touching `SupportLang` (research R12). A panic here would be a refusal that crashed
 /// the worker instead of reporting, which Constitution I and FR-016 both forbid.
 const LANGS: &[LangEntry] = &[

@@ -1,0 +1,102 @@
+# AntiSlop configuration for Bee (https://github.com/skew202/antislop).
+#
+# Tailored to Bee's Rust codebase with zero false positives: enforces real stubs,
+# placeholder markers, deferrals, and hedging across `src/` and `crates/` without
+# flagging Bee's intentional domain terms (e.g. compaction "stub", `NotCompiledIn`
+# "stub", atomic "temporary" files, or fail-closed "incomplete" scan checks).
+
+exclude = [
+    "target/**",
+    ".scratch/**",
+    "specs/**",
+    "docs/**",
+    "tests/**",
+    "ml/**",
+    "xtask/**",
+]
+exclude_patterns = []
+file_extensions = [".rs"]
+max_file_size_kb = 1024
+
+# --- Critical Rust stubs -----------------------------------------------------
+
+[[patterns]]
+regex = 'todo!\('
+severity = "critical"
+message = "Stub: todo!() macro"
+category = "stub"
+languages = ["Rust"]
+
+[[patterns]]
+regex = 'unimplemented!\('
+severity = "critical"
+message = "Stub: unimplemented!() macro"
+category = "stub"
+languages = ["Rust"]
+
+[[patterns]]
+regex = 'dbg!\('
+severity = "high"
+message = "Debug leftover: dbg!() macro"
+category = "stub"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '(?i)\bnot\s+yet\s+implemented\b'
+severity = "critical"
+message = "Stub: code explicitly not implemented"
+category = "stub"
+languages = ["Rust"]
+
+# --- Placeholder markers -----------------------------------------------------
+
+[[patterns]]
+regex = '\bTODO\b\s*[:(]'
+severity = "medium"
+message = "Placeholder: TODO marker"
+category = "placeholder"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '\bFIXME\b\s*[:(]'
+severity = "high"
+message = "Placeholder: FIXME marker"
+category = "placeholder"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '\bHACK\b\s*[:(]'
+severity = "high"
+message = "Placeholder: HACK marker"
+category = "placeholder"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '\bXXX\b\s*[:(]'
+severity = "medium"
+message = "Placeholder: XXX marker"
+category = "placeholder"
+languages = ["Rust"]
+
+# --- Deferral & hedging language --------------------------------------------
+
+[[patterns]]
+regex = '(?i)\bfor now\b'
+severity = "medium"
+message = "Deferral: 'for now' becomes forever"
+category = "deferral"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '(?i)\b(temporary fix|quick hack|quick workaround)\b'
+severity = "high"
+message = "Deferral: temporary fix / workaround"
+category = "deferral"
+languages = ["Rust"]
+
+[[patterns]]
+regex = '(?i)\b(should work|hopefully|probably works|in theory)\b'
+severity = "medium"
+message = "Hedging: uncertain implementation comment"
+category = "hedging"
+languages = ["Rust"]

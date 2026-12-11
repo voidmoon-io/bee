@@ -38,6 +38,19 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
 
+  antislop:
+    name: antislop (Rust slop check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install antislop v0.3.0
+        run: |
+          curl -sSfL https://github.com/skew202/antislop/releases/download/v0.3.0/antislop-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C /tmp
+          install -m 0755 /tmp/antislop /usr/local/bin/antislop
+      - name: antislop --config antislop.toml src/ crates/
+        run: antislop --config antislop.toml src/ crates/
+
   clippy:
     name: clippy (-D warnings)
     runs-on: ubuntu-latest

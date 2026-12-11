@@ -706,13 +706,10 @@ impl Model for FailoverModel {
                             },
                         );
                         let err = ModelError::ContentFilter(msg);
-                        if !can_failover {
+                        if !can_failover || !self.consume_episode_retry() {
                             return Err(err);
                         }
                         last_error = Some(err);
-                        if !self.consume_episode_retry() {
-                            return Err(last_error.take().unwrap());
-                        }
                         let tail = queue.split_off(cursor);
                         for cand in candidates {
                             queue.push((cand, true, "reactive_failover"));
@@ -748,24 +745,27 @@ impl Model for FailoverModel {
                             risk.as_ref(),
                             routing_action,
                         );
-                        last_error = Some(ModelError::Transient {
+                        let transient_err = ModelError::Transient {
                             status,
                             retry_after,
-                        });
+                        };
                         let long_quota_wait =
                             status == 429 && retry_after.is_some_and(|d| d > quick_cap);
                         if long_quota_wait || attempt == max_attempts {
                             if cursor >= queue.len() {
+                                last_error = Some(transient_err);
                                 break;
                             }
                             if !self.consume_episode_retry() {
-                                return Err(last_error.take().unwrap());
+                                return Err(transient_err);
                             }
+                            last_error = Some(transient_err);
                             break;
                         }
                         if !self.consume_episode_retry() {
-                            return Err(last_error.take().unwrap());
+                            return Err(transient_err);
                         }
+                        last_error = Some(transient_err);
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
                     Err(err) => {
@@ -958,13 +958,10 @@ impl Model for FailoverModel {
                                 },
                             );
                             let err = ModelError::ContentFilter(msg);
-                            if !can_failover {
+                            if !can_failover || !self.consume_episode_retry() {
                                 return Err(err);
                             }
                             last_error = Some(err);
-                            if !self.consume_episode_retry() {
-                                return Err(last_error.take().unwrap());
-                            }
                             let tail = queue.split_off(cursor);
                             for cand in candidates {
                                 queue.push((cand, true, "reactive_failover"));
@@ -1113,13 +1110,10 @@ impl Model for FailoverModel {
                             },
                         );
                         let err = ModelError::ContentFilter(msg);
-                        if !can_failover {
+                        if !can_failover || !self.consume_episode_retry() {
                             return Err(err);
                         }
                         last_error = Some(err);
-                        if !self.consume_episode_retry() {
-                            return Err(last_error.take().unwrap());
-                        }
                         let tail = queue.split_off(cursor);
                         for cand in candidates {
                             queue.push((cand, true, "reactive_failover"));
@@ -1155,24 +1149,27 @@ impl Model for FailoverModel {
                             risk.as_ref(),
                             routing_action,
                         );
-                        last_error = Some(ModelError::Transient {
+                        let transient_err = ModelError::Transient {
                             status,
                             retry_after,
-                        });
+                        };
                         let long_quota_wait =
                             status == 429 && retry_after.is_some_and(|d| d > quick_cap);
                         if long_quota_wait || attempt == max_attempts {
                             if cursor >= queue.len() {
+                                last_error = Some(transient_err);
                                 break;
                             }
                             if !self.consume_episode_retry() {
-                                return Err(last_error.take().unwrap());
+                                return Err(transient_err);
                             }
+                            last_error = Some(transient_err);
                             break;
                         }
                         if !self.consume_episode_retry() {
-                            return Err(last_error.take().unwrap());
+                            return Err(transient_err);
                         }
+                        last_error = Some(transient_err);
                         tokio::time::sleep(Self::quick_delay(attempt, retry_after)).await;
                     }
                     Err(err) => {

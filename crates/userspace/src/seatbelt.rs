@@ -162,30 +162,29 @@ impl SeatbeltPlan {
             .collect();
 
         let mut out = String::new();
-        writeln!(out, "(version 1)").unwrap();
-        writeln!(out, "(deny default)").unwrap();
-        writeln!(out, "(allow process-fork)").unwrap();
-        writeln!(out, "(allow signal (target self))").unwrap();
-        writeln!(out, "(allow sysctl-read)").unwrap();
-        writeln!(out, "(allow mach-lookup)").unwrap();
+        let _ = writeln!(out, "(version 1)");
+        let _ = writeln!(out, "(deny default)");
+        let _ = writeln!(out, "(allow process-fork)");
+        let _ = writeln!(out, "(allow signal (target self))");
+        let _ = writeln!(out, "(allow sysctl-read)");
+        let _ = writeln!(out, "(allow mach-lookup)");
 
         // Minimal read-only runtime paths (omitted if covered by a policy DENY rule).
         for rp in MACOS_RUNTIME_RO_SUBPATHS {
             if !deny_paths.iter().any(|d| str_path_covers(d, rp)) {
-                writeln!(out, "(allow file-read* (subpath \"{}\"))", escape_sbpl(rp)).unwrap();
+                let _ = writeln!(out, "(allow file-read* (subpath \"{}\"))", escape_sbpl(rp));
             }
         }
         for rp in MACOS_RUNTIME_RO_LITERALS {
             if !deny_paths.iter().any(|d| str_path_covers(d, rp)) {
-                writeln!(out, "(allow file-read* (literal \"{}\"))", escape_sbpl(rp)).unwrap();
+                let _ = writeln!(out, "(allow file-read* (literal \"{}\"))", escape_sbpl(rp));
             }
         }
         if !deny_paths.iter().any(|d| str_path_covers(d, "/dev/null")) {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "(allow file-read* file-write* (literal \"/dev/null\"))"
-            )
-            .unwrap();
+            );
         }
 
         // Policy filesystem rules (shallowest first, last-match-wins).
@@ -197,47 +196,46 @@ impl SeatbeltPlan {
                 format!("(literal \"{escaped}\")")
             };
             if mode.is_deny() {
-                writeln!(out, "(deny file-read* file-write* {filter})").unwrap();
+                let _ = writeln!(out, "(deny file-read* file-write* {filter})");
             } else if mode.contains(AccessMode::WRITE) {
-                writeln!(out, "(allow file-read* file-write* {filter})").unwrap();
+                let _ = writeln!(out, "(allow file-read* file-write* {filter})");
             } else {
-                writeln!(out, "(deny file-write* {filter})").unwrap();
-                writeln!(out, "(allow file-read* {filter})").unwrap();
+                let _ = writeln!(out, "(deny file-write* {filter})");
+                let _ = writeln!(out, "(allow file-read* {filter})");
             }
         }
 
         // Exec rules.
         if !exec_paths.is_empty() {
-            writeln!(out, "(deny process-exec)").unwrap();
+            let _ = writeln!(out, "(deny process-exec)");
             for p in &exec_paths {
                 let escaped = escape_sbpl(p);
-                writeln!(out, "(allow file-read* (literal \"{escaped}\"))").unwrap();
-                writeln!(out, "(allow process-exec (literal \"{escaped}\"))").unwrap();
+                let _ = writeln!(out, "(allow file-read* (literal \"{escaped}\"))");
+                let _ = writeln!(out, "(allow process-exec (literal \"{escaped}\"))");
             }
         } else {
             for dir in MACOS_DEFAULT_EXEC_SUBPATHS {
                 if !deny_paths.iter().any(|d| str_path_covers(d, dir)) {
-                    writeln!(
+                    let _ = writeln!(
                         out,
                         "(allow process-exec (subpath \"{}\"))",
                         escape_sbpl(dir)
-                    )
-                    .unwrap();
+                    );
                 }
             }
             if let Some(exe) = harness_exe {
                 let exe_s = validate_sbpl_path(exe.as_os_str().as_encoded_bytes())?;
                 let escaped = escape_sbpl(&exe_s);
-                writeln!(out, "(allow file-read* (literal \"{escaped}\"))").unwrap();
-                writeln!(out, "(allow process-exec (literal \"{escaped}\"))").unwrap();
+                let _ = writeln!(out, "(allow file-read* (literal \"{escaped}\"))");
+                let _ = writeln!(out, "(allow process-exec (literal \"{escaped}\"))");
             }
         }
 
         // Network rules.
         if compiled.net.is_empty() {
-            writeln!(out, "(allow network*)").unwrap();
+            let _ = writeln!(out, "(allow network*)");
         } else {
-            writeln!(out, "(deny network-outbound)").unwrap();
+            let _ = writeln!(out, "(deny network-outbound)");
             let mut endpoints: Vec<String> = compiled
                 .net
                 .iter()
@@ -249,12 +247,11 @@ impl SeatbeltPlan {
             endpoints.sort();
             endpoints.dedup();
             for ep in endpoints {
-                writeln!(
+                let _ = writeln!(
                     out,
                     "(allow network-outbound (remote tcp \"{}\"))",
                     escape_sbpl(&ep)
-                )
-                .unwrap();
+                );
             }
         }
 

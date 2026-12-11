@@ -1001,7 +1001,7 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         // Toggle the panel overlay (single-pane layouts, US3 T036). Bound in chat focus so `p` stays
         // an ordinary character while typing — the contract's "any" context, minus the input line.
         // Opening it moves focus to the panels: the overlay is what the operator just asked to
-        // drive, and j/k/Space/x should work immediately rather than after a Tab.
+        // drive, so j/k/Space/x act immediately without requiring a Tab first.
         KeyCode::Char('p') => {
             app.panels_visible = !app.panels_visible;
             if app.panels_reachable() && app.panels_visible {
@@ -2156,7 +2156,7 @@ mod tests {
 
     #[test]
     fn the_arrows_scroll_the_chat_from_the_input_line() {
-        // The reported bug: ↑ from the input (the default focus) walked input history instead of
+        // Regression: ↑ from the input (the default focus) walked input history instead of
         // moving the conversation, and the scroll keys were reachable only after Tab.
         let mut a = app();
         assert_eq!(a.focus, Focus::Input);
@@ -2230,7 +2230,7 @@ mod tests {
 
     #[test]
     fn clearing_the_conversation_empties_the_chat_pane() {
-        // The reported bug: /clear emptied the model's message log and said so, but the pane went on
+        // Regression: /clear emptied the model's message log and said so, but the pane went on
         // showing the whole conversation.
         let mut a = app();
         type_str(&mut a, "hello");

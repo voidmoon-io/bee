@@ -153,17 +153,38 @@ impl Default for ResolvedBreaker {
 /// Trouble signal detected by [`CircuitBreaker`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TroubleSignal {
-    FailingStreak { count: u32 },
-    RepeatedDenials { count: u32 },
-    Oscillation { a: String, b: String, cycles: u32 },
-    ZeroNovelty { turns: u32 },
-    DollarBackstop { spent_usd: f64, limit_usd: f64 },
+    FailingStreak {
+        count: u32,
+        shared_cause: Option<String>,
+    },
+    RepeatedDenials {
+        count: u32,
+    },
+    Oscillation {
+        a: String,
+        b: String,
+        cycles: u32,
+    },
+    ZeroNovelty {
+        turns: u32,
+    },
+    DollarBackstop {
+        spent_usd: f64,
+        limit_usd: f64,
+    },
 }
 
 impl TroubleSignal {
     pub fn describe(&self) -> String {
         match self {
-            Self::FailingStreak { count } => format!("{count} failing tool calls in a row"),
+            Self::FailingStreak {
+                count,
+                shared_cause: Some(cause),
+            } => format!("{count} failing tool calls/batches in a row ({cause})"),
+            Self::FailingStreak {
+                count,
+                shared_cause: None,
+            } => format!("{count} failing tool calls in a row"),
             Self::RepeatedDenials { count } => format!("{count} policy denials in a row"),
             Self::Oscillation { a, b, cycles } => {
                 format!("oscillating between `{a}` and `{b}` ({cycles} cycles)")
@@ -345,6 +366,7 @@ pub struct CircuitBreaker {
     seen_outputs: HashSet<u64>,
     spend: SpendCap,
     pending_signal: Option<TroubleSignal>,
+    last_failure_cause: Option<String>,
 }
 
 impl CircuitBreaker {
@@ -365,6 +387,7 @@ impl CircuitBreaker {
             seen_outputs: HashSet::new(),
             spend,
             pending_signal: None,
+            last_failure_cause: None,
         }
     }
 
@@ -433,6 +456,7 @@ impl CircuitBreaker {
         // 1. Failing streak & denial streak (reset immediately on ANY successful call!).
         if failed {
             self.consecutive_failures += 1;
+            self.last_failure_cause = None;
             if denied {
                 self.consecutive_denials += 1;
             } else {
@@ -441,6 +465,7 @@ impl CircuitBreaker {
         } else {
             self.consecutive_failures = 0;
             self.consecutive_denials = 0;
+            self.last_failure_cause = None;
         }
 
         // 2. Novelty / real progress detection (new successful edits or new output hash).
@@ -472,9 +497,116 @@ impl CircuitBreaker {
         } else if self.consecutive_failures >= self.cfg.failing_streak {
             self.pending_signal = Some(TroubleSignal::FailingStreak {
                 count: self.consecutive_failures,
+                shared_cause: self.last_failure_cause.clone(),
             });
         } else if let Some((a, b, cycles)) = self.detect_oscillation() {
             self.pending_signal = Some(TroubleSignal::Oscillation { a, b, cycles });
+        }
+    }
+
+    /// Observe a parallel batch of concurrently executed tool calls as a single breaker event.
+    ///
+    /// A batch of N parallel calls that all fail (for instance, 10 parallel `task` calls hitting
+    /// one shared deadline) counts as **1** failing event rather than N consecutive failures, and
+    /// captures the shared cause so any eventual progress-check warning names what actually went
+    /// wrong. If any call in the batch succeeded, failing streaks reset immediately.
+    pub fn observe_batch(&mut self, batch: &[(&ToolCall, &CallOutcome)]) {
+        if !self.cfg.enabled || batch.is_empty() {
+            return;
+        }
+        if batch.len() == 1 {
+            let (call, outcome) = batch[0];
+            self.observe_call(call, outcome);
+            return;
+        }
+
+        self.turn_had_calls = true;
+        let total = batch.len();
+        let mut failed_count = 0usize;
+        let mut denied_count = 0usize;
+        let mut failure_causes: Vec<String> = Vec::new();
+        let mut tool_names: Vec<&str> = Vec::new();
+
+        for (call, outcome) in batch {
+            tool_names.push(call.name.as_str());
+            let denied = outcome.tool_denials() > 0;
+            let failed = outcome.result.is_error || outcome.timed_out || denied;
+            if failed {
+                failed_count += 1;
+                if denied {
+                    denied_count += 1;
+                }
+                failure_causes.push(normalize_failure_cause(outcome, denied));
+            } else {
+                let is_edit_progress = matches!(
+                    call.name.as_str(),
+                    "edit_file" | "write_file" | "ensure_line"
+                ) && !outcome.result.content.contains("unchanged");
+                let output_hash = hash_str(&format!("{}:{}", call.name, outcome.result.content));
+                let is_new_output = self.seen_outputs.insert(output_hash);
+                if is_edit_progress || is_new_output {
+                    self.turn_had_novelty = true;
+                    self.no_novelty_turns = 0;
+                }
+            }
+        }
+
+        let all_same_tool = tool_names.windows(2).all(|w| w[0] == w[1]);
+        let tool_label = if all_same_tool {
+            tool_names[0].to_string()
+        } else {
+            "parallel".to_string()
+        };
+
+        if failed_count == total {
+            let shared = dominant_cause(&failure_causes);
+            let cause_desc = match &shared {
+                Some(c) => format!("{failed_count}/{total} {tool_label} calls {c}"),
+                None => format!("{failed_count}/{total} {tool_label} calls failed"),
+            };
+            if self.recent_summaries.len() >= MAX_JUDGE_SUMMARIES {
+                self.recent_summaries.pop_front();
+            }
+            self.recent_summaries.push_back(CallSummary {
+                tool: format!("{tool_label} ({total} parallel)"),
+                outcome: cause_desc.clone(),
+            });
+
+            self.consecutive_failures += 1;
+            self.last_failure_cause = Some(cause_desc);
+            if denied_count == total {
+                self.consecutive_denials += 1;
+            } else {
+                self.consecutive_denials = 0;
+            }
+
+            if self.consecutive_denials >= self.cfg.denial_streak {
+                self.pending_signal = Some(TroubleSignal::RepeatedDenials {
+                    count: self.consecutive_denials,
+                });
+            } else if self.consecutive_failures >= self.cfg.failing_streak {
+                self.pending_signal = Some(TroubleSignal::FailingStreak {
+                    count: self.consecutive_failures,
+                    shared_cause: self.last_failure_cause.clone(),
+                });
+            }
+        } else {
+            // At least one call in the parallel batch succeeded: reset failure/denial streaks.
+            self.consecutive_failures = 0;
+            self.consecutive_denials = 0;
+            self.last_failure_cause = None;
+            let ok_count = total - failed_count;
+            if self.recent_summaries.len() >= MAX_JUDGE_SUMMARIES {
+                self.recent_summaries.pop_front();
+            }
+            self.recent_summaries.push_back(CallSummary {
+                tool: format!("{tool_label} ({total} parallel)"),
+                outcome: if failed_count == 0 {
+                    format!("{ok_count}/{total} ok")
+                } else {
+                    format!("{ok_count}/{total} ok, {failed_count} failed")
+                },
+            });
         }
     }
 
@@ -527,6 +659,7 @@ impl CircuitBreaker {
         self.consecutive_failures = 0;
         self.consecutive_denials = 0;
         self.no_novelty_turns = 0;
+        self.last_failure_cause = None;
         self.recent_sigs.clear();
 
         // Step 2: First trip → Warning (send reminder note to model).
@@ -654,6 +787,7 @@ impl CircuitBreaker {
         self.consecutive_failures = 0;
         self.consecutive_denials = 0;
         self.no_novelty_turns = 0;
+        self.last_failure_cause = None;
         self.recent_sigs.clear();
         if self.spend.exhausted().is_some() {
             let new_cap = self.spend.spent_usd() + self.cfg.max_spend_usd;
@@ -704,6 +838,51 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
+fn normalize_failure_cause(outcome: &CallOutcome, denied: bool) -> String {
+    if let Some(record) = &outcome.delegation {
+        if let crate::transcript::DelegationOutcome::CutShort { reason } = &record.outcome {
+            return match reason {
+                crate::transcript::CutShortReason::Deadline => {
+                    "hit the shared deadline".to_string()
+                }
+                crate::transcript::CutShortReason::Turns => "hit their turn limit".to_string(),
+                crate::transcript::CutShortReason::SharedTurns => {
+                    "exhausted the shared turn budget".to_string()
+                }
+                crate::transcript::CutShortReason::Spend => "hit their spend cap".to_string(),
+            };
+        }
+    }
+    if denied {
+        return "were denied by policy".to_string();
+    }
+    if outcome.timed_out
+        || outcome
+            .result
+            .content
+            .contains("the shared deadline was reached")
+    {
+        return "hit the shared deadline".to_string();
+    }
+    format!("failed: {}", first_line_capped(&outcome.result.content, 60))
+}
+
+fn dominant_cause(causes: &[String]) -> Option<String> {
+    if causes.is_empty() {
+        return None;
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for c in causes {
+        *counts.entry(c.as_str()).or_insert(0) += 1;
+    }
+    let (best, freq) = counts.into_iter().max_by_key(|&(_, n)| n)?;
+    if freq * 2 >= causes.len() {
+        Some(best.to_string())
+    } else {
+        None
+    }
+}
+
 fn first_line_capped(s: &str, max_chars: usize) -> String {
     let line = bee_core::safe_text::safe_line(s.lines().next().unwrap_or(""));
     let mut out = String::new();
@@ -739,5 +918,82 @@ mod tests {
                 reason: "looping on missing key".into()
             }
         );
+    }
+
+    fn failed_task_call(id: &str, msg: &str) -> (ToolCall, CallOutcome) {
+        let tc = ToolCall {
+            id: id.into(),
+            name: "task".into(),
+            arguments: serde_json::json!({ "agent": "explore", "prompt": id }),
+            signature: None,
+        };
+        let outcome = CallOutcome {
+            terminated: None,
+            result: crate::tools::ToolResult::error(msg),
+            audit: Vec::new(),
+            denied_attempt_audit: Vec::new(),
+            proxy_audit: Vec::new(),
+            proxy_events: Vec::new(),
+            denied_attempt_proxy_events: Vec::new(),
+            retried: false,
+            timed_out: false,
+            escalations: Vec::new(),
+            refused_by_hook: None,
+            delegation: Some(Box::new(crate::transcript::DelegationRecord {
+                agent: "explore".into(),
+                scope_id: String::new(),
+                enforced: false,
+                depth: 1,
+                outcome: crate::transcript::DelegationOutcome::CutShort {
+                    reason: crate::transcript::CutShortReason::Deadline,
+                },
+                turns_used: Some(6),
+                tokens_used: None,
+                audit: Vec::new(),
+                transcript: None,
+                harness: None,
+                worktree: None,
+            })),
+            pending_delegation: None,
+        };
+        (tc, outcome)
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_of_ten_deadline_failures_counts_as_one_event_with_shared_cause() {
+        let mut breaker = CircuitBreaker::new(ResolvedBreaker::default(), "audit repo");
+        let batch: Vec<(ToolCall, CallOutcome)> = (0..10)
+            .map(|i| {
+                failed_task_call(
+                    &format!("c{i}"),
+                    "subagent 'explore' — CUT SHORT: the shared deadline was reached",
+                )
+            })
+            .collect();
+        let refs: Vec<(&ToolCall, &CallOutcome)> = batch.iter().map(|(c, o)| (c, o)).collect();
+
+        // 1st parallel batch (10 failing calls) -> counts as 1 event, MUST NOT trip 4-streak warning!
+        breaker.observe_batch(&refs);
+        assert_eq!(breaker.consecutive_failures, 1);
+        assert!(matches!(
+            breaker.end_of_turn(None, None).await,
+            BreakerAction::Continue
+        ));
+
+        // 3 more failing batches -> trips on the 4th batch, naming the shared cause.
+        for _ in 0..3 {
+            breaker.observe_batch(&refs);
+        }
+        match breaker.end_of_turn(None, None).await {
+            BreakerAction::Warn(note) => {
+                assert!(
+                    note.text
+                        .contains("10/10 task calls hit the shared deadline"),
+                    "{}",
+                    note.text
+                );
+            }
+            other => panic!("expected Warn with shared cause, got {other:?}"),
+        }
     }
 }

@@ -20,18 +20,40 @@ use serde_json::json;
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::skills::SkillRegistry;
+use crate::skills::{AgentIsolation, SkillRegistry};
 use crate::tools::{DelegationRequest, TestCapRequest, Tool, ToolResult};
+
+/// Session-level context surfaced up front in the `task` tool's schema so the model can size
+/// subagent prompts and know enforcement posture before delegating.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskToolHints {
+    /// Whether subagent scopes are kernel-enforced (`Some(true)`), host/unenforced
+    /// (`Some(false)`), or unknown (`None`).
+    pub kernel_enforced: Option<bool>,
+    /// Shared wall-clock deadline in seconds for one delegation call or parallel batch, if known.
+    pub timeout_secs: Option<u64>,
+    /// Whether `hunt_checkpoint` is enabled in this session (gates `gap_id` and `max_tests`).
+    pub hunt_checkpoint_enabled: bool,
+}
 
 /// The model-facing `task` tool, over the session's discovered agent definitions.
 pub struct TaskTool {
     agents: Arc<SkillRegistry>,
+    hints: TaskToolHints,
 }
 
 impl TaskTool {
     /// Register it only when `agents` holds at least one agent definition.
     pub fn new(agents: Arc<SkillRegistry>) -> Self {
-        TaskTool { agents }
+        TaskTool {
+            agents,
+            hints: TaskToolHints::default(),
+        }
+    }
+
+    /// Construct with session-level budget, enforcement, and capability hints.
+    pub fn with_hints(agents: Arc<SkillRegistry>, hints: TaskToolHints) -> Self {
+        TaskTool { agents, hints }
     }
 
     fn names(&self) -> Vec<String> {
@@ -39,17 +61,53 @@ impl TaskTool {
     }
 }
 
-fn description(agents: &SkillRegistry) -> String {
+fn description(agents: &SkillRegistry, hints: &TaskToolHints) -> String {
     let mut d = String::from(
         "Delegate a self-contained piece of work to a subagent. The subagent runs with its own, \
          narrower capabilities and returns a written report. It does not see this conversation: \
-         put everything it needs in the prompt.\n\nAvailable agents:\n",
+         put everything it needs in the prompt.\n",
     );
+    match hints.timeout_secs {
+        Some(secs) => d.push_str(&format!(
+            "\nBudget: parallel task calls in one turn share a single {secs}s deadline; size \
+             prompts to fit each agent's turn limit and consider testing one subagent before \
+             fanning out broadly.\n"
+        )),
+        None => d.push_str(
+            "\nBudget: parallel task calls in one turn share the session deadline; size prompts \
+             to fit each agent's turn limit and consider testing one subagent before fanning out \
+             broadly.\n",
+        ),
+    }
+    match hints.kernel_enforced {
+        Some(true) => d.push_str(
+            "Enforcement: subagents run inside kernel-enforced scopes narrowed to their declared \
+             capabilities.\n",
+        ),
+        Some(false) => d.push_str(
+            "Enforcement: WARNING — this session has NO kernel scope (host mode). Subagent \
+             capability limits are validated against policy but NOT enforced by the kernel.\n",
+        ),
+        None => {}
+    }
+    d.push_str("\nAvailable agents:\n");
     for a in agents.agents() {
         // The description is the only thing the model chooses by: verbatim, never truncated.
         d.push_str("- ");
         d.push_str(&a.name);
-        d.push_str(": ");
+        let mut meta = vec![format!("max {} turns", a.turn_limit)];
+        if let Some(bytes) = a.max_task_bytes {
+            meta.push(format!("max {bytes}B prompt"));
+        }
+        if let Some(usd) = a.max_spend_usd {
+            meta.push(format!("max ${usd:.2}"));
+        }
+        if a.isolation == AgentIsolation::Worktree {
+            meta.push("worktree".to_string());
+        }
+        d.push_str(" (");
+        d.push_str(&meta.join(", "));
+        d.push_str("): ");
         d.push_str(&a.description);
         d.push('\n');
     }
@@ -99,28 +157,39 @@ impl Tool for TaskTool {
         if !names.is_empty() {
             agent["enum"] = json!(names);
         }
+        let mut props = serde_json::Map::new();
+        props.insert("agent".to_string(), agent);
+        props.insert(
+            "prompt".to_string(),
+            json!({
+                "type": "string",
+                "description": "The task, self-contained. The subagent does not see this conversation."
+            }),
+        );
+        if self.hints.hunt_checkpoint_enabled {
+            props.insert(
+                "gap_id".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "For a pivot: the gap's hunt_checkpoint receipt id. With max_tests, bee refuses the subagent's hunt_checkpoint once it has saved max_tests checkpoints with this parent_id."
+                }),
+            );
+            props.insert(
+                "max_tests".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TESTS_LIMIT,
+                    "description": "How many ideas the subagent may test against gap_id. Requires gap_id."
+                }),
+            );
+        }
         ToolSchema {
             name: "task".to_string(),
-            description: description(&self.agents),
+            description: description(&self.agents, &self.hints),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "agent": agent,
-                    "prompt": {
-                        "type": "string",
-                        "description": "The task, self-contained. The subagent does not see this conversation."
-                    },
-                    "gap_id": {
-                        "type": "string",
-                        "description": "For a pivot: the gap's hunt_checkpoint receipt id. With max_tests, bee refuses the subagent's hunt_checkpoint once it has saved max_tests checkpoints with this parent_id."
-                    },
-                    "max_tests": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TESTS_LIMIT,
-                        "description": "How many ideas the subagent may test against gap_id. Requires gap_id."
-                    }
-                },
+                "properties": props,
                 "required": ["agent", "prompt"]
             }),
         }
@@ -182,5 +251,66 @@ mod tests {
         ] {
             assert!(test_cap(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn schema_surfaces_budget_enforcement_and_gates_hunt_cap_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("explore");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("SKILL.md"),
+            "---\nname: explore\ndescription: Read-only codebase explorer.\nkind: agent\ntools: [read_file]\nturn-limit: 12\n---\nExplore safely.\n",
+        )
+        .unwrap();
+        let agents = Arc::new(SkillRegistry::discover(&[dir.path().to_path_buf()]));
+
+        // Without hunt_checkpoint: gap_id/max_tests omitted; host mode warning + budget shown.
+        let tool = TaskTool::with_hints(
+            agents.clone(),
+            TaskToolHints {
+                kernel_enforced: Some(false),
+                timeout_secs: Some(90),
+                hunt_checkpoint_enabled: false,
+            },
+        );
+        let schema = tool.schema();
+        assert!(
+            schema.description.contains("max 12 turns"),
+            "{}",
+            schema.description
+        );
+        assert!(
+            schema.description.contains("90s deadline"),
+            "{}",
+            schema.description
+        );
+        assert!(
+            schema.description.contains("NO kernel scope"),
+            "{}",
+            schema.description
+        );
+        let props = schema.parameters["properties"].as_object().unwrap();
+        assert!(!props.contains_key("gap_id"));
+        assert!(!props.contains_key("max_tests"));
+
+        // With hunt_checkpoint + kernel enforcement: gap_id/max_tests included; enforced shown.
+        let tool_enforced = TaskTool::with_hints(
+            agents,
+            TaskToolHints {
+                kernel_enforced: Some(true),
+                timeout_secs: None,
+                hunt_checkpoint_enabled: true,
+            },
+        );
+        let schema2 = tool_enforced.schema();
+        assert!(
+            schema2.description.contains("kernel-enforced scopes"),
+            "{}",
+            schema2.description
+        );
+        let props2 = schema2.parameters["properties"].as_object().unwrap();
+        assert!(props2.contains_key("gap_id"));
+        assert!(props2.contains_key("max_tests"));
     }
 }

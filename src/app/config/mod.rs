@@ -31,8 +31,9 @@ use bee_core::Policy;
 
 use file::{Layer, LoadError, Origin};
 
-/// Tools an agent gets when nothing configures otherwise. Matches what `bee-repl` has shipped:
-/// `render` is included so the agent can draw in the terminal, `search` for ripgrep over the scope.
+/// Core tools always compiled in and enabled by default when nothing restricts `[session] tools`.
+/// See [`default_tools_for`] for the full default list including compiled-in optional tool families
+/// and policy-activated tools (`http_*`, `siem_*`).
 pub const DEFAULT_TOOLS: &[&str] = &[
     "bash",
     "read_file",
@@ -44,10 +45,80 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "search",
     "render",
     "status",
+    "plan",
     "ask_user",
     "task",
     "refusal_classifier_init",
 ];
+
+/// Full default tool list for interactive and operator-configured sessions when neither `--tools`
+/// nor `[session] tools` restricts the set: every compiled-in tool family plus policy-activated
+/// `http_*` / `siem_*` tools when the active policy configures them.
+pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
+    let mut tools: Vec<String> = DEFAULT_TOOLS.iter().map(|s| (*s).to_string()).collect();
+    #[allow(unused_mut, unused_variables)]
+    let mut push = |name: &str| {
+        if !tools.iter().any(|t| t == name) {
+            tools.push(name.to_string());
+        }
+    };
+    #[cfg(feature = "fetch")]
+    push("web_fetch");
+    #[cfg(feature = "decisions")]
+    push("decision_evaluate");
+    #[cfg(feature = "findings")]
+    for name in ["record_finding", "list_findings", "receipt_get"] {
+        push(name);
+    }
+    #[cfg(feature = "astgrep")]
+    for name in ["ast_grep", "symbols"] {
+        push(name);
+    }
+    #[cfg(feature = "gitlog")]
+    push("git_log");
+    #[cfg(feature = "cvss")]
+    push("cvss");
+    #[cfg(feature = "source")]
+    for name in [
+        "source_pin",
+        "source_read",
+        "hunt_checkpoint",
+        "hunt_resume",
+    ] {
+        push(name);
+    }
+    #[cfg(feature = "repro")]
+    for name in [
+        "repro_run",
+        "lesson_propose",
+        "lesson_recheck",
+        "lesson_contradict",
+    ] {
+        push(name);
+    }
+    #[cfg(feature = "scanners")]
+    push("scan");
+    #[cfg(feature = "consult")]
+    push("consult");
+    #[cfg(feature = "intercept")]
+    if policy
+        .and_then(|p| p.http.as_ref())
+        .is_some_and(|h| !h.targets.is_empty())
+    {
+        for name in bee::tools::HTTP_TOOLS {
+            push(name);
+        }
+    }
+    #[cfg(feature = "purple")]
+    if policy.and_then(|p| p.siem.as_ref()).is_some() {
+        for name in bee::tools::SIEM_TOOLS {
+            push(name);
+        }
+    }
+    #[cfg(not(any(feature = "intercept", feature = "purple")))]
+    let _ = policy;
+    tools
+}
 /// Default per-message call cap: `0` means no flat call-count limit (governed by `[breaker]`
 /// progress circuit breaker and dollar backstop, MOON-334). Passing `--budget N` or setting
 /// `[session] budget = N` with `N > 0` still enforces an explicit call cap.
@@ -716,6 +787,10 @@ pub fn resolve_from_layers(
 
     m.siem.validate().map_err(ResolveError::Siem)?;
 
+    let tools = m
+        .tools
+        .unwrap_or_else(|| default_tools_for(policy.as_ref()));
+
     Ok(EffectiveConfig {
         provider,
         provider_path,
@@ -729,9 +804,7 @@ pub fn resolve_from_layers(
         ceiling,
         ceiling_path: m.ceiling.map(|(p, _)| p),
         mcp_config: m.mcp_config.map(|(p, _)| p),
-        tools: m
-            .tools
-            .unwrap_or_else(|| DEFAULT_TOOLS.iter().map(|s| s.to_string()).collect()),
+        tools,
         system: m.system,
         project_guidance: m.project_guidance,
         budget: m.budget.unwrap_or(DEFAULT_BUDGET),

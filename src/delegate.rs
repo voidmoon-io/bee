@@ -688,6 +688,7 @@ async fn run_inner(
                 child_escalation(parent, &req.agent, &escalation_ceiling, &derived)
             }
         }),
+        flush_grace: Some(std::time::Duration::from_secs(15)),
         ..LoopOptions::default()
     };
     let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
@@ -1607,21 +1608,70 @@ fn judge(t: &EpisodeTranscript, turn_limit: u32) -> (DelegationOutcome, String) 
     }
 }
 
-/// The report body: the finish summary, else the child's last words, else a plain statement that
-/// it produced nothing — never mistakable for "found nothing".
+/// The report body: the finish summary, else the child's last words, else a compact partial tool
+/// trail if the child actually ran tools before being cut short, else a plain statement that it
+/// produced nothing — never mistakable for "found nothing".
 fn report_body(t: &EpisodeTranscript) -> String {
     if let EpisodeStatus::Finished { summary, .. } = &t.status {
         if !summary.trim().is_empty() {
             return summary.clone();
         }
     }
-    t.turns
+    if let Some(text) = t
+        .turns
         .iter()
         .rev()
         .filter_map(|turn| turn.assistant_text.as_deref().map(str::trim))
         .find(|text| !text.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "(the subagent produced no output)".into())
+    {
+        return text.to_string();
+    }
+    if let Some(trail) = partial_tool_trail(t) {
+        return trail;
+    }
+    "(the subagent produced no output)".into()
+}
+
+/// Build a bounded summary of tool calls executed before a subagent was cut short without writing
+/// prose, so the parent knows what was already inspected instead of getting "(no output)".
+fn partial_tool_trail(t: &EpisodeTranscript) -> Option<String> {
+    const MAX_ITEMS: usize = 24;
+    const MAX_BYTES: usize = 1500;
+    let total_calls: usize = t.turns.iter().map(|turn| turn.calls.len()).sum();
+    if total_calls == 0 {
+        return None;
+    }
+    let mut items: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    for turn in &t.turns {
+        for c in &turn.calls {
+            let entry = match crate::repl::summary::target(&c.call.name, &c.call.arguments) {
+                Some(target) => format!("{} {target}", c.call.name),
+                None => c.call.name.clone(),
+            };
+            if !seen.insert(entry.clone()) {
+                continue;
+            }
+            if items.len() >= MAX_ITEMS || total_bytes + entry.len() > MAX_BYTES {
+                break;
+            }
+            total_bytes += entry.len() + 2;
+            items.push(entry);
+        }
+    }
+    let omitted = total_calls.saturating_sub(items.len());
+    let suffix = if omitted > 0 {
+        format!(" (+{omitted} more call(s))")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "(the subagent produced no final text before stopping; partial tool trail across {} \
+         turn(s): {}{suffix})",
+        t.turns.len(),
+        items.join(", ")
+    ))
 }
 
 fn outcome_label(o: &DelegationOutcome) -> &'static str {
@@ -2674,6 +2724,103 @@ mod tests {
                 .narrowed_by(DelegationLimits::default())
                 .max_spend_usd,
             Some(10.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_flushes_partial_findings_on_turn_limit_and_falls_back_to_tool_trail() {
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("notes.txt");
+        std::fs::write(&target, "suspect escapeHtml missing quotes\n").unwrap();
+
+        let agent_dir = dir.path().join("agents");
+        write_agent_def(&agent_dir, "scout", "tools: [read_file]\nturn-limit: 1\n");
+        let agents = Arc::new(SkillRegistry::discover(&[agent_dir]));
+        let parent_policy = policy(&[(dir.path().to_str().unwrap(), Access::Read)]);
+        let sandbox = Sandbox::host(vec![]);
+        let mut parent_reg = ToolRegistry::new();
+        parent_reg.register("read_file").unwrap();
+
+        let cfg = Delegation::new(agents, None);
+        let req = DelegationRequest {
+            agent: "scout".into(),
+            prompt: "Inspect notes.txt".into(),
+            test_cap: None,
+        };
+
+        // Case 1: Subagent hits turn-limit=1 after reading a file; flush turn captures partial report.
+        let model_with_flush = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "tc1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": target.to_str().unwrap() }),
+                signature: None,
+            }]),
+            // Flush turn reply (no tools offered).
+            Turn::text("Partial finding: escapeHtml in notes.txt is missing quotes."),
+        ]);
+        let delegator = Delegator::new(&cfg, &model_with_flush);
+        let done = run(
+            &delegator,
+            &req,
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &parent_reg,
+                sandbox: &sandbox,
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                call_id: "p1",
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                done.record.outcome,
+                DelegationOutcome::CutShort {
+                    reason: CutShortReason::Turns
+                }
+            ),
+            "{:?}",
+            done.record.outcome
+        );
+        assert!(
+            done.result
+                .content
+                .contains("Partial finding: escapeHtml in notes.txt is missing quotes."),
+            "{}",
+            done.result.content
+        );
+
+        // Case 2: Flush reply is empty -> fallback still emits partial tool trail instead of "(no output)".
+        let model_no_flush = MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "tc2".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": target.to_str().unwrap() }),
+                signature: None,
+            }]),
+            Turn::text(""),
+        ]);
+        let delegator2 = Delegator::new(&cfg, &model_no_flush);
+        let done2 = run(
+            &delegator2,
+            &req,
+            ParentView {
+                policy: Some(&parent_policy),
+                registry: &parent_reg,
+                sandbox: &sandbox,
+                deadline: Instant::now() + std::time::Duration::from_secs(30),
+                call_id: "p2",
+            },
+        )
+        .await;
+        assert!(
+            done2.result.content.contains("partial tool trail")
+                && done2.result.content.contains("read_file"),
+            "{}",
+            done2.result.content
         );
     }
 }

@@ -180,7 +180,12 @@ fn defaults_apply_when_nothing_configures_a_field() {
     assert_eq!(cfg.turn_limit, DEFAULT_TURN_LIMIT);
     assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
     assert_eq!(cfg.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
-    assert_eq!(cfg.tools, DEFAULT_TOOLS);
+    assert_eq!(cfg.tools, default_tools_for(None));
+    assert!(cfg.tools.contains(&"plan".to_string()));
+    #[cfg(feature = "source")]
+    assert!(cfg.tools.contains(&"hunt_checkpoint".to_string()));
+    #[cfg(feature = "findings")]
+    assert!(cfg.tools.contains(&"record_finding".to_string()));
     assert!(cfg.policy.is_none());
     assert!(cfg.system.is_none());
 }

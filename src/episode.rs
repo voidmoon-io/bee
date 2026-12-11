@@ -65,6 +65,10 @@ pub struct LoopOptions {
     pub breaker: crate::breaker::BreakerConfig,
     /// Optional advisory judge for the circuit breaker's Check step (MOON-334).
     pub judge: Option<std::sync::Arc<dyn crate::breaker::Judge>>,
+    /// When set (subagents), run one short tool-less wrap-up turn if the episode is cut short by
+    /// timeout, turn limit, or shared turn budget after executing tool calls, so partial findings
+    /// are flushed instead of discarded.
+    pub flush_grace: Option<std::time::Duration>,
 }
 
 impl Default for LoopOptions {
@@ -86,6 +90,7 @@ impl Default for LoopOptions {
             precompute_model: None,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
+            flush_grace: None,
         }
     }
 }
@@ -737,6 +742,13 @@ pub async fn run_loop(
                 }
             }
 
+            let is_parallel_batch = seg.len() > 1;
+            if is_parallel_batch {
+                let batch_refs: Vec<(&crate::provider::ToolCall, &crate::call::CallOutcome)> =
+                    seg.iter().map(|(at, o)| (&calls[*at], o)).collect();
+                breaker.observe_batch(&batch_refs);
+            }
+
             for (at, outcome) in seg {
                 let tc = &calls[at];
                 audit_trail.extend(outcome.audit_trail().cloned());
@@ -900,7 +912,7 @@ pub async fn run_loop(
                 // Identical-call streaks are already owned by `StreakTracker`; the circuit breaker
                 // watches diverse trouble signals (different failing calls, oscillation, zero
                 // novelty, and the hard dollar backstop) without duplicating identical-call notes.
-                if stuck.streak_len() <= 1 {
+                if !is_parallel_batch && stuck.streak_len() <= 1 {
                     breaker.observe_call(tc, &outcome);
                 }
             }
@@ -965,6 +977,67 @@ pub async fn run_loop(
 
     // Cancel any in-flight background precompute task on episode exit (zero orphan tasks).
     ctx.cancel_precompute();
+
+    // When a subagent is cut short by deadline or turn budget after doing real tool work, give it
+    // one short tool-less flush turn to write out partial findings before tearing down.
+    if let Some(grace) = opts.flush_grace {
+        let cut_short = matches!(
+            status,
+            EpisodeStatus::Timeout | EpisodeStatus::BudgetExhausted
+        );
+        let did_tool_work = turns.iter().any(|t| !t.calls.is_empty());
+        let convo_ready = !matches!(
+            convo.messages.last(),
+            Some(Message::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
+        );
+        let spend_ok = opts.spend.as_ref().and_then(|c| c.exhausted()).is_none();
+        if cut_short && did_tool_work && convo_ready && spend_ok && !grace.is_zero() {
+            convo.push(Message::User {
+                text: "[bee] Budget reached (deadline or turn limit). Do not call any tools. \
+                       Concisely summarize your partial findings, files inspected, and open leads \
+                       now."
+                    .to_string(),
+                attachments: Vec::new(),
+            });
+            let flush_start = Instant::now();
+            if let Ok(Ok(turn)) = tokio::time::timeout(grace, model.complete(&convo, &[])).await {
+                if let Some(rec) = &opts.metrics {
+                    rec.record(
+                        model.id(),
+                        turn.usage.unwrap_or_default(),
+                        ms_since(flush_start),
+                        None,
+                        stop_label(&turn.stop),
+                        "ok",
+                    );
+                }
+                if let (Some(cap), Some(u)) = (&opts.spend, &turn.usage) {
+                    cap.record(model.id(), u);
+                }
+                if let Some(u) = turn.usage {
+                    usage_total = Some(usage_total.map_or(u, |acc| acc + u));
+                }
+                if let Some(flushed) = turn
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    emit(opts, format!("  partial flush: {}", preview(flushed, 120)));
+                    // Attach to the last turn so `turns.len()` stays exact for deadline vs turn-limit
+                    // classification in `delegate::judge`.
+                    if let Some(last) = turns.last_mut() {
+                        last.assistant_text = Some(match last.assistant_text.take() {
+                            Some(prev) if !prev.trim().is_empty() => {
+                                format!("{}\n\n[partial flush]\n{flushed}", prev.trim())
+                            }
+                            _ => flushed.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     emit(
         opts,

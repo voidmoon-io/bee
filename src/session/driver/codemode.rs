@@ -513,14 +513,14 @@ impl Driver {
                 let args = &cursor.outer.arguments;
                 let source = args.get("source").and_then(|v| v.as_str());
                 let inputs = args.get("inputs").cloned().unwrap_or(json!({}));
-                if source.is_none_or(|s| s.len() > 32 * 1024)
-                    || !inputs.is_object()
-                    || serde_json::to_vec(&inputs)?.len() > 8 * 1024
-                {
+                let Some(source) = source.filter(|s| s.len() <= 32 * 1024) else {
+                    return self.script_finish(ToolResult::error("codemode requires source (at most 32 KiB) and object inputs (at most 8 KiB)"), output).await;
+                };
+                if !inputs.is_object() || serde_json::to_vec(&inputs)?.len() > 8 * 1024 {
                     return self.script_finish(ToolResult::error("codemode requires source (at most 32 KiB) and object inputs (at most 8 KiB)"), output).await;
                 }
                 Request::Start {
-                    source: source.unwrap().into(),
+                    source: source.into(),
                     inputs,
                     visual: false,
                 }

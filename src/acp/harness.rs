@@ -364,10 +364,7 @@ async fn drive(
         .on_receive_dispatch(
             async move |d: Dispatch<UntypedMessage, UntypedMessage>, _cx| match d {
                 Dispatch::Request(req, responder) => {
-                    lock(&s_other)
-                        .record
-                        .refused_methods
-                        .push(req.method.clone());
+                    lock(&s_other).record.refused_methods.push(req.method);
                     responder.respond_with_error(AcpError::method_not_found())
                 }
                 Dispatch::Notification(_) => Ok(()),

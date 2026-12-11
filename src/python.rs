@@ -134,7 +134,8 @@ pub fn from_json(value: Value) -> MontyObject {
             .as_i64()
             .map(MontyObject::int)
             .or_else(|| v.as_u64().map(|v| MontyObject::bigint(v.into())))
-            .unwrap_or_else(|| MontyObject::float(v.as_f64().unwrap())),
+            .or_else(|| v.as_f64().map(MontyObject::float))
+            .unwrap_or_else(|| MontyObject::string(v.to_string())),
         Value::String(v) => MontyObject::string(v),
         Value::Array(v) => MontyObject::list(v.into_iter().map(from_json)),
         Value::Object(v) => MontyObject::dict(

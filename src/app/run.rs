@@ -201,7 +201,7 @@ impl RunArgs {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("/dev/null")),
             system_prompt: cfg.system.clone().unwrap_or_else(default_system_prompt),
-            task: task.clone(),
+            task,
             turn_limit: cfg.turn_limit,
             timeout_secs: cfg.timeout_secs,
             tools: cfg.tools.clone(),

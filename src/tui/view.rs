@@ -1397,7 +1397,7 @@ mod tests {
 
     #[test]
     fn a_draft_longer_than_the_box_grows_it_and_keeps_the_end_in_view() {
-        // The bug: a 3-row box with one text row and no scroll, so everything past the first row's
+        // Regression: a 3-row box with one text row and no scroll, so everything past the first row's
         // width disappeared while the cursor sat pinned to the right edge.
         let mut app = App::new(40, 24);
         let draft: String = (0..30).map(|i| format!("w{i:02} ")).collect(); // 120 columns

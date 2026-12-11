@@ -51,7 +51,7 @@ impl Driver {
         let read_only = self.active().cancelling
             || self.time() >= operation.spec.deadline_ms
             || matches!(
-                self.state.committed().operation(id).unwrap().phase,
+                self.committed_operation(id)?.phase,
                 Phase::Cancelling { .. }
             );
         if read_only || complete {

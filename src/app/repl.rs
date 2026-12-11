@@ -486,7 +486,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         } else {
             let snap_id = history
                 .as_ref()
-                .map(|h| h.id().to_string())
+                .map(|h| h.id())
                 .unwrap_or_else(|| bee::session::history::generate_session_id("repl"));
             match bee::snapshot::SnapshotStore::open(cwd.clone(), snap_id) {
                 Ok(store) => Some(std::sync::Arc::new(std::sync::Mutex::new(store))),

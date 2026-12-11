@@ -29,21 +29,17 @@ pub fn status_grid_summary(transcripts: &[EpisodeTranscript]) -> String {
     let mut by_scenario: std::collections::HashMap<String, Vec<Status>> =
         std::collections::HashMap::new();
     for t in transcripts {
-        by_scenario.entry(t.scenario_id.clone()).or_insert_with(|| {
-            order.push(t.scenario_id.clone());
-            Vec::new()
-        });
         by_scenario
-            .get_mut(&t.scenario_id)
-            .unwrap()
+            .entry(t.scenario_id.clone())
+            .or_insert_with(|| {
+                order.push(t.scenario_id.clone());
+                Vec::new()
+            })
             .push(Status::from_episode(&t.status));
     }
     let rows: Vec<(String, Vec<Status>)> = order
         .into_iter()
-        .map(|s| {
-            let v = by_scenario.remove(&s).unwrap();
-            (s, v)
-        })
+        .filter_map(|s| by_scenario.remove(&s).map(|v| (s, v)))
         .collect();
     status_grid(&rows)
 }

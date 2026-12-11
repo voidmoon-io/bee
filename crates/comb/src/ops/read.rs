@@ -132,7 +132,7 @@ pub fn response_text(icpt: &Interceptor, id: &str) -> Result<ResponseText, OpErr
         _ => (Vec::new(), false),
     };
     Ok(ResponseText {
-        head: e.resp_head.clone(),
+        head: e.resp_head,
         body,
         complete: !evicted && !stored_truncated && !decoded_truncated,
     })

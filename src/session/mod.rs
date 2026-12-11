@@ -118,7 +118,7 @@ impl Session {
             s.shutdown().await;
         }
         self.stage("scopes");
-        self.sandbox.teardown().map_err(|e| e.to_string())
+        self.sandbox.teardown()
     }
 
     /// The delegation settings a loop over this session runs with (018): `Some` exactly when the

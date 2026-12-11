@@ -265,7 +265,7 @@ async fn run(
                 }
                 let (client_mcp, mut notices) = client_mcp(&req.mcp_servers);
                 let id = generate_session_id("acp");
-                let cwd = req.cwd.clone();
+                let cwd = req.cwd;
                 let (consent, consent_rx) = ChannelConsent::new();
                 let (questions, question_rx) = QuestionChannel::new();
                 tokio::spawn(answer_consent(cx.clone(), id.clone(), consent_rx));
@@ -389,7 +389,7 @@ async fn run(
                     Operator::interactive(consent, Arc::new(NullOutput)).with_questions(questions);
                 let request = OpenSession {
                     id: id.clone(),
-                    cwd: req.cwd.clone(),
+                    cwd: req.cwd,
                     operator,
                     client_mcp,
                 };

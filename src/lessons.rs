@@ -27,7 +27,7 @@
 //! A lesson belongs to the repository its check's source pin names (the canonical path the
 //! `source_pin` worker resolved). A report that did not run on materialized pinned source is
 //! refused: nothing would say which target it is about, and a recheck could not run it on a newer
-//! commit. HTTP-backed lessons are out of scope for now (PRD decisions).
+//! commit. HTTP-backed lessons are out of scope by design (PRD decisions).
 //!
 //! ## What is trusted
 //!

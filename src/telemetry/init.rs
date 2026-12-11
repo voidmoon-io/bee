@@ -222,7 +222,7 @@ pub fn run_init(opts: &InitOptions) -> Result<InitOutcome, String> {
         });
     }
 
-    let pdir = pipeline_dir.clone().ok_or_else(|| {
+    let pdir = pipeline_dir.ok_or_else(|| {
         "cannot locate `ml/refusal-classifier` training pipeline (pass --pipeline-dir or set BEE_REFUSAL_PIPELINE_DIR)".to_string()
     })?;
     let uv = find_uv_binary()?;

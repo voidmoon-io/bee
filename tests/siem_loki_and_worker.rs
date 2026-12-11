@@ -321,8 +321,8 @@ async fn loki_adapter_queries_maps_errors_and_never_leaks_credentials() {
     ));
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 8. export(rule) fails closed via capabilities().
-    assert!(!backend.capabilities().export_rule);
+    // 8. export(rule) is supported in M2 (Loki Ruler YAML) and rejects invalid rule definitions.
+    assert!(backend.capabilities().export_rule);
     let export_err = backend
         .export(&RuleExportRequest {
             id: "r1".into(),
@@ -332,12 +332,32 @@ async fn loki_adapter_queries_maps_errors_and_never_leaks_credentials() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(
-        export_err,
-        TelemetryError::CouldNotRun {
-            reason: CouldNotRunKind::CapabilityUnsupported { feature }
-        } if feature == "export_rule"
-    ));
+    assert!(export_err.is_failed());
+
+    let valid_rule = bee::siem::DetectionRule {
+        id: "loki-export-smoke".into(),
+        title: "Detect cat reading SA token".into(),
+        description: None,
+        source: "tetragon.process".into(),
+        severity: bee::siem::RuleSeverity::High,
+        mitre_techniques: vec!["T1552.007".into()],
+        all_of: vec![QueryFilter {
+            field: "process.executable".into(),
+            op: FilterOp::Eq,
+            value: Some("/bin/cat".into()),
+        }],
+        any_of: vec![],
+        none_of: vec![],
+        threshold: 1,
+        window_secs: 300,
+    };
+    let exported = backend
+        .export(&valid_rule.to_export_request().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(exported.format, "loki_ruler_yaml");
+    assert!(exported.content.contains("Bee_loki_export_smoke"));
+    assert!(exported.content.contains("process_exec_process_binary"));
 
     // 9. Unreachable port -> CouldNotRun(Unreachable).
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

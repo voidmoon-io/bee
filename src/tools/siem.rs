@@ -1,5 +1,5 @@
-//! Model-facing telemetry tools: `siem_sources`, `siem_query`, `siem_get`, and `siem_await`
-//! (MOON-362 / MOON-363).
+//! Model-facing telemetry tools: `siem_sources`, `siem_query`, `siem_get`, `siem_await`,
+//! `siem_rule_test`, `siem_rule_export`, and `siem_coverage` (Purple M1 + M2).
 //!
 //! Every tool enforces `[policy.siem]` before touching a backend, answers structurally in three
 //! states (`Completed`, `Unavailable`/could-not-run, `Failed`), persists observations through the
@@ -23,8 +23,10 @@ use crate::siem::join::{
 };
 use crate::siem::runtime::SiemRuntime;
 use crate::siem::{
-    execute_checked, CouldNotRunKind, JoinMeta, Observation, ObservationId, QueryFilter,
-    QueryPolicyContext, QueryRow, QueryWindow, TelemetryOutcome, TypedQuery,
+    assess_coverage, builtin_field_mapping, execute_checked, render_sigma_yaml, replay_rule,
+    CouldNotRunKind, DetectionRule, FieldMappingProfile, JoinMeta, Observation, ObservationId,
+    QueryFilter, QueryPolicyContext, QueryRow, QueryWindow, RuleReplayVerdict, TelemetryOutcome,
+    TypedQuery,
 };
 use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
 
@@ -51,6 +53,9 @@ pub(crate) fn tool(
         "siem_query" => Some(Box::new(SiemQuery { runtime, evidence })),
         "siem_get" => Some(Box::new(SiemGet { runtime })),
         "siem_await" => Some(Box::new(SiemAwait { runtime, evidence })),
+        "siem_rule_test" => Some(Box::new(SiemRuleTest { runtime })),
+        "siem_rule_export" => Some(Box::new(SiemRuleExport { runtime })),
+        "siem_coverage" => Some(Box::new(SiemCoverage { runtime, evidence })),
         _ => None,
     }
 }
@@ -980,6 +985,568 @@ impl Tool for SiemAwait {
             "latency_secs": latency.as_secs(),
             "waited_ms": waited_ms,
             "marker": action.marker,
+        });
+        ToolResult::ok(serde_json::to_string_pretty(&payload).expect("json"))
+            .with_provenance(Provenance::Harness)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for M2 rule & coverage tools
+// ---------------------------------------------------------------------------
+
+fn detection_rule_json_schema() -> serde_json::Value {
+    let filter_schema = json!({
+        "type": "object",
+        "properties": {
+            "field": {
+                "type": "string",
+                "description": "Canonical or raw field name, or `_line` for the raw log line."
+            },
+            "op": {
+                "type": "string",
+                "enum": ["eq", "neq", "contains", "not_contains", "prefix", "exists"]
+            },
+            "value": {
+                "type": "string",
+                "description": "Comparison value (omitted for `exists`)."
+            }
+        },
+        "required": ["field", "op"],
+        "additionalProperties": false
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Stable rule identifier ([A-Za-z0-9_.-])." },
+            "title": { "type": "string", "description": "Short single-line rule title." },
+            "description": { "type": "string" },
+            "source": { "type": "string", "description": "Logical telemetry source matching `[policy.siem].sources`." },
+            "severity": {
+                "type": "string",
+                "enum": ["informational", "low", "medium", "high", "critical"]
+            },
+            "mitre_techniques": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional MITRE ATT&CK technique IDs (e.g. `T1552.007`)."
+            },
+            "all_of": { "type": "array", "items": filter_schema },
+            "any_of": { "type": "array", "items": filter_schema },
+            "none_of": { "type": "array", "items": filter_schema },
+            "threshold": { "type": "integer", "minimum": 1, "description": "Minimum matching rows (default 1)." },
+            "window_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Alert window in seconds (default 300)." }
+        },
+        "required": ["id", "title", "source"],
+        "additionalProperties": false
+    })
+}
+
+#[allow(clippy::result_large_err)]
+async fn load_session_observation(
+    rt: &SiemRuntime,
+    raw_id: &str,
+    label: &str,
+) -> Result<Observation, ToolResult> {
+    let obs_id = match ObservationId::new(raw_id.trim()) {
+        Ok(id) => id,
+        Err(e) => {
+            return Err(ToolResult::invalid_args(
+                "siem",
+                format!("invalid {label} observation id '{raw_id}': {e}"),
+            ));
+        }
+    };
+    let obs = match rt.store().get_observation(&obs_id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            return Err(ToolOutcome::<()>::failed(format!(
+                "{label} observation '{obs_id}' not found in observation store"
+            ))
+            .into_tool_result(|_| String::new()));
+        }
+        Err(e) => {
+            return Err(
+                ToolOutcome::<()>::unavailable(UnavailableReason::SiemUnavailable {
+                    detail: format!("observation store error reading '{obs_id}': {e}"),
+                })
+                .into_tool_result(|_| String::new()),
+            );
+        }
+    };
+    if obs.session_id != rt.session_id() {
+        return Err(ToolOutcome::<()>::failed(format!(
+            "{label} observation '{obs_id}' belongs to a different session and cannot be cited here"
+        ))
+        .into_tool_result(|_| String::new()));
+    }
+    Ok(obs)
+}
+
+async fn resolve_profile_for_observation(
+    rt: &SiemRuntime,
+    explicit: Option<&str>,
+    obs: &Observation,
+) -> Result<Option<&'static FieldMappingProfile>, String> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return builtin_field_mapping(name)
+            .map(Some)
+            .ok_or_else(|| format!("unknown field_mapping profile '{name}'"));
+    }
+    if let Some(backend) = rt.backend(&obs.backend) {
+        if let Ok(sources) = backend.sources().await {
+            if let Some(src) = sources.into_iter().find(|s| s.name == obs.source) {
+                if let Some(ref_name) = src.field_mapping_ref.as_deref() {
+                    return Ok(builtin_field_mapping(ref_name));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// siem_rule_test
+// ---------------------------------------------------------------------------
+
+struct SiemRuleTest {
+    runtime: Option<SiemRuntime>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleTestArgs {
+    rule: DetectionRule,
+    positive_observation_id: String,
+    #[serde(default)]
+    control_observation_id: Option<String>,
+    #[serde(default)]
+    field_mapping: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SiemRuleTest {
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "siem_rule_test"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().into(),
+            description: "Deterministically replay a portable detection rule against a persisted \
+                positive telemetry observation (and optional distinct benign control observation). \
+                Returns a harness-verified verdict (`verified`, `true_positive_only`, `noisy`, \
+                `weak_join`, or `missed`) and exact match counts."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "rule": detection_rule_json_schema(),
+                    "positive_observation_id": {
+                        "type": "string",
+                        "description": "Observation id from `siem_query` capturing the positive action."
+                    },
+                    "control_observation_id": {
+                        "type": "string",
+                        "description": "Optional distinct observation id capturing benign baseline/control traffic."
+                    },
+                    "field_mapping": {
+                        "type": "string",
+                        "description": "Optional field-mapping profile override (e.g. `tetragon-v1`, `trawl-v1`, `k8s-audit-v1`)."
+                    }
+                },
+                "required": ["rule", "positive_observation_id"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let args: RuleTestArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args(self.name(), e),
+        };
+        let rt = match require_runtime(&self.runtime) {
+            Ok(rt) => rt,
+            Err(r) => return r,
+        };
+        if let Err(e) = args.rule.validate() {
+            return ToolOutcome::<()>::failed(e.to_string()).into_tool_result(|_| String::new());
+        }
+        if !rt.policy().sources.iter().any(|s| s == &args.rule.source) {
+            return ToolOutcome::<()>::unavailable(UnavailableReason::SiemOutOfScope {
+                limit: "sources".into(),
+                detail: format!(
+                    "rule source '{}' is not in [policy.siem].sources ({})",
+                    args.rule.source,
+                    rt.policy().sources.join(", ")
+                ),
+            })
+            .into_tool_result(|_| String::new());
+        }
+
+        let positive =
+            match load_session_observation(rt, &args.positive_observation_id, "positive").await {
+                Ok(obs) => obs,
+                Err(r) => return r,
+            };
+        let control = match args.control_observation_id.as_deref() {
+            Some(cid) => match load_session_observation(rt, cid, "control").await {
+                Ok(obs) => Some(obs),
+                Err(r) => return r,
+            },
+            None => None,
+        };
+        let profile =
+            match resolve_profile_for_observation(rt, args.field_mapping.as_deref(), &positive)
+                .await
+            {
+                Ok(p) => p,
+                Err(msg) => return ToolResult::invalid_args(self.name(), msg),
+            };
+
+        let report = match replay_rule(&args.rule, &positive, control.as_ref(), profile) {
+            Ok(rep) => rep,
+            Err(e) => {
+                return ToolOutcome::<()>::failed(e.to_string())
+                    .into_tool_result(|_| String::new());
+            }
+        };
+
+        let payload = json!({
+            "outcome": "completed",
+            "rule_id": report.rule_id,
+            "verdict": report.verdict.as_str(),
+            "report": report,
+        });
+        ToolResult::ok(serde_json::to_string_pretty(&payload).expect("json"))
+            .with_provenance(Provenance::Harness)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// siem_rule_export
+// ---------------------------------------------------------------------------
+
+struct SiemRuleExport {
+    runtime: Option<SiemRuntime>,
+}
+
+fn default_export_format() -> String {
+    "sigma".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleExportArgs {
+    rule: DetectionRule,
+    #[serde(default = "default_export_format")]
+    format: String,
+    #[serde(default)]
+    backend: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SiemRuleExport {
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "siem_rule_export"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().into(),
+            description: "Export a portable detection rule to Sigma YAML (`format=\"sigma\"`) or \
+                to a configured backend's native alerting format (`format=\"backend\"`, e.g. Loki \
+                Ruler YAML via `bee siem-worker`). Enforces `[policy.siem]` source and backend \
+                allowlists."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "rule": detection_rule_json_schema(),
+                    "format": {
+                        "type": "string",
+                        "enum": ["sigma", "backend"],
+                        "description": "Export target: portable `sigma` YAML (default) or `backend` native format."
+                    },
+                    "backend": {
+                        "type": "string",
+                        "description": "Target backend name when `format=\"backend\"` (optional when `[policy.siem]` allows one backend)."
+                    }
+                },
+                "required": ["rule"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let args: RuleExportArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args(self.name(), e),
+        };
+        let rt = match require_runtime(&self.runtime) {
+            Ok(rt) => rt,
+            Err(r) => return r,
+        };
+        if let Err(e) = args.rule.validate() {
+            return ToolOutcome::<()>::failed(e.to_string()).into_tool_result(|_| String::new());
+        }
+        if !rt.policy().sources.iter().any(|s| s == &args.rule.source) {
+            return ToolOutcome::<()>::unavailable(UnavailableReason::SiemOutOfScope {
+                limit: "sources".into(),
+                detail: format!(
+                    "rule source '{}' is not in [policy.siem].sources ({})",
+                    args.rule.source,
+                    rt.policy().sources.join(", ")
+                ),
+            })
+            .into_tool_result(|_| String::new());
+        }
+
+        let (backend_used, exported) = match args.format.trim() {
+            "sigma" => match render_sigma_yaml(&args.rule) {
+                Ok(exp) => (None, exp),
+                Err(e) => {
+                    return ToolOutcome::<()>::failed(e.to_string())
+                        .into_tool_result(|_| String::new());
+                }
+            },
+            "backend" => {
+                let (backend_name, backend) = match select_backend(rt, args.backend.as_deref()) {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                if let Err(crate::siem::TelemetryError::CouldNotRun { reason }) =
+                    backend.capabilities().require("export_rule")
+                {
+                    return map_could_not_run(&args.rule.source, reason);
+                }
+                let req = match args.rule.to_export_request() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolOutcome::<()>::failed(e.to_string())
+                            .into_tool_result(|_| String::new());
+                    }
+                };
+                match backend.export(&req).await {
+                    Ok(exp) => (Some(backend_name), exp),
+                    Err(crate::siem::TelemetryError::CouldNotRun { reason }) => {
+                        return map_could_not_run(&args.rule.source, reason);
+                    }
+                    Err(crate::siem::TelemetryError::Failed { reason }) => {
+                        return ToolOutcome::<()>::failed(reason)
+                            .into_tool_result(|_| String::new());
+                    }
+                }
+            }
+            other => {
+                return ToolResult::invalid_args(
+                    self.name(),
+                    format!("unsupported export format '{other}' (expected 'sigma' or 'backend')"),
+                );
+            }
+        };
+
+        let payload = json!({
+            "outcome": "completed",
+            "rule_id": args.rule.id,
+            "source": args.rule.source,
+            "backend": backend_used,
+            "format": exported.format,
+            "content": exported.content,
+        });
+        ToolResult::ok(serde_json::to_string_pretty(&payload).expect("json"))
+            .with_provenance(Provenance::Harness)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// siem_coverage
+// ---------------------------------------------------------------------------
+
+struct SiemCoverage {
+    runtime: Option<SiemRuntime>,
+    evidence: Option<EvidenceStore>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageArgs {
+    action_receipt_id: String,
+    positive_observation_id: String,
+    #[serde(default)]
+    alert_observation_id: Option<String>,
+    #[serde(default)]
+    rule_test_receipt_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SiemCoverage {
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "siem_coverage"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().into(),
+            description: "Compute a harness-verified detection coverage classification \
+                (`telemetry_blindspot`, `telemetry_only`, or `detection_verified`) from an action \
+                receipt, a persisted telemetry observation, and an optional live alert observation \
+                or `siem_rule_test` receipt."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action_receipt_id": {
+                        "type": "string",
+                        "description": "Receipt id (`sha256:...`) of the triggering purple-team action."
+                    },
+                    "positive_observation_id": {
+                        "type": "string",
+                        "description": "Observation id from `siem_query` for the action."
+                    },
+                    "alert_observation_id": {
+                        "type": "string",
+                        "description": "Optional observation id from an alert/detection source that fired on the action."
+                    },
+                    "rule_test_receipt_id": {
+                        "type": "string",
+                        "description": "Optional receipt id (`sha256:...`) from `siem_rule_test` over the same positive observation."
+                    }
+                },
+                "required": ["action_receipt_id", "positive_observation_id"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let args: CoverageArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args(self.name(), e),
+        };
+        let rt = match require_runtime(&self.runtime) {
+            Ok(rt) => rt,
+            Err(r) => return r,
+        };
+        let Some(ev_store) = &self.evidence else {
+            return ToolOutcome::<()>::unavailable(UnavailableReason::SiemUnavailable {
+                detail: "evidence store is not configured; cannot verify action_receipt_id".into(),
+            })
+            .into_tool_result(|_| String::new());
+        };
+        // Verify action receipt belongs to this session.
+        if let Err(r) = load_receipt(ev_store, &args.action_receipt_id).await {
+            return r;
+        }
+        let positive =
+            match load_session_observation(rt, &args.positive_observation_id, "positive").await {
+                Ok(obs) => obs,
+                Err(r) => return r,
+            };
+        let alert = match args.alert_observation_id.as_deref() {
+            Some(aid) => match load_session_observation(rt, aid, "alert").await {
+                Ok(obs) => Some(obs),
+                Err(r) => return r,
+            },
+            None => None,
+        };
+
+        let rule_verdict = match args.rule_test_receipt_id.as_deref() {
+            Some(rid) => {
+                let receipt = match load_receipt(ev_store, rid).await {
+                    Ok(r) => r,
+                    Err(r) => return r,
+                };
+                if receipt.tool != "siem_rule_test" {
+                    return ToolOutcome::<()>::failed(format!(
+                        "rule_test_receipt_id '{rid}' is from tool '{}', expected 'siem_rule_test'",
+                        receipt.tool
+                    ))
+                    .into_tool_result(|_| String::new());
+                }
+                if receipt.result.is_error || receipt.result.truncated {
+                    return ToolOutcome::<()>::failed(format!(
+                        "siem_rule_test receipt '{rid}' did not complete cleanly (is_error={}, truncated={})",
+                        receipt.result.is_error, receipt.result.truncated
+                    ))
+                    .into_tool_result(|_| String::new());
+                }
+                let parsed: serde_json::Value = match serde_json::from_str(&receipt.result.content)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return ToolOutcome::<()>::failed(format!(
+                            "cannot parse siem_rule_test receipt '{rid}': {e}"
+                        ))
+                        .into_tool_result(|_| String::new());
+                    }
+                };
+                let report_pos_id = parsed
+                    .get("report")
+                    .and_then(|r| r.get("positive_observation_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if report_pos_id != positive.id.as_str() {
+                    return ToolOutcome::<()>::failed(format!(
+                        "siem_rule_test receipt '{rid}' tested observation '{report_pos_id}', not '{}'",
+                        positive.id
+                    ))
+                    .into_tool_result(|_| String::new());
+                }
+                let rule_id = parsed
+                    .get("rule_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let verdict: RuleReplayVerdict = match parsed
+                    .get("verdict")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                {
+                    Some(v) => v,
+                    None => {
+                        return ToolOutcome::<()>::failed(format!(
+                            "siem_rule_test receipt '{rid}' has no valid verdict"
+                        ))
+                        .into_tool_result(|_| String::new());
+                    }
+                };
+                Some((rule_id, verdict))
+            }
+            None => None,
+        };
+
+        let assessment = match assess_coverage(
+            &args.action_receipt_id,
+            &positive,
+            alert.as_ref(),
+            rule_verdict,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolOutcome::<()>::failed(e.to_string())
+                    .into_tool_result(|_| String::new());
+            }
+        };
+
+        let payload = json!({
+            "outcome": "completed",
+            "coverage_state": assessment.state.as_str(),
+            "assessment": assessment,
         });
         ToolResult::ok(serde_json::to_string_pretty(&payload).expect("json"))
             .with_provenance(Provenance::Harness)

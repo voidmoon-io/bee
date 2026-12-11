@@ -21,8 +21,9 @@ use crate::siem_config::{LogParserKind, SiemBackendConfig, SiemSourceConfig};
 
 use super::control::ResolvedAuth;
 use super::{
-    BackendCapabilities, ExportedRule, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage,
-    QueryRow, QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
+    builtin_field_mapping, yaml_quote, BackendCapabilities, DetectionRule, ExportedRule, FilterOp,
+    LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
+    TelemetryBackend, TelemetryError,
 };
 
 /// Maximum error body snippet included in a `Failed` diagnostic (bytes).
@@ -95,7 +96,7 @@ impl TelemetryBackend for LokiBackend {
         BackendCapabilities {
             query: true,
             structured_filters: true,
-            export_rule: false,
+            export_rule: true,
         }
     }
 
@@ -103,12 +104,23 @@ impl TelemetryBackend for LokiBackend {
         Ok(self
             .sources
             .iter()
-            .map(|(src_name, src)| LogSource {
-                name: src_name.clone(),
-                backend: self.name.clone(),
-                schema_fields: src.schema_fields.clone(),
-                field_mapping_ref: src.field_mapping.clone(),
-                latency_secs: src.latency_secs,
+            .map(|(src_name, src)| {
+                let mut schema_fields = src.schema_fields.clone();
+                if let Some(profile) = src.field_mapping.as_deref().and_then(builtin_field_mapping)
+                {
+                    for canonical in profile.canonical_fields() {
+                        if !schema_fields.iter().any(|f| f == canonical) {
+                            schema_fields.push(canonical.to_string());
+                        }
+                    }
+                }
+                LogSource {
+                    name: src_name.clone(),
+                    backend: self.name.clone(),
+                    schema_fields,
+                    field_mapping_ref: src.field_mapping.clone(),
+                    latency_secs: src.latency_secs,
+                }
             })
             .collect())
     }
@@ -155,7 +167,12 @@ impl TelemetryBackend for LokiBackend {
             }
         }
 
-        let logql = build_logql(src, &native.filters)?;
+        let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
+        let translated_filters = match profile {
+            Some(p) => p.translate_filters(&native.filters),
+            None => native.filters.clone(),
+        };
+        let logql = build_logql(src, &translated_filters)?;
         let start_ns = start_dt.unix_timestamp_nanos().to_string();
         let end_ns = end_dt.unix_timestamp_nanos().to_string();
         let limit_str = limit.to_string();
@@ -191,7 +208,13 @@ impl TelemetryBackend for LokiBackend {
             return Err(map_http_status(status.as_u16(), &body_bytes));
         }
 
-        parse_loki_query_range(&native.source, src.parser, limit, &body_bytes)
+        let mut page = parse_loki_query_range(&native.source, src.parser, limit, &body_bytes)?;
+        if let Some(p) = profile {
+            for row in &mut page.rows {
+                p.normalize_row(row);
+            }
+        }
+        Ok(page)
     }
 
     async fn latency(&self, source: &str) -> Result<Duration, TelemetryError> {
@@ -204,10 +227,346 @@ impl TelemetryBackend for LokiBackend {
         Ok(Duration::from_secs(src.latency_secs))
     }
 
-    async fn export(&self, _rule: &RuleExportRequest) -> Result<ExportedRule, TelemetryError> {
+    async fn export(&self, req: &RuleExportRequest) -> Result<ExportedRule, TelemetryError> {
         self.capabilities().require("export_rule")?;
-        unreachable!("export_rule is false in M1")
+        let rule = DetectionRule::from_export_request(req)?;
+        let src = self.sources.get(&rule.source).ok_or_else(|| {
+            TelemetryError::failed(format!(
+                "unknown log source '{}' on backend '{}'",
+                rule.source, self.name
+            ))
+        })?;
+        render_loki_ruler_yaml(src, &rule)
     }
+}
+
+/// Render a validated [`DetectionRule`] as a Loki Ruler alerting rule YAML document.
+///
+/// Always starts from the operator's configured stream selector (`src.selector`), translates
+/// canonical field names through `src.field_mapping`, and escapes all LogQL / YAML literals.
+pub fn render_loki_ruler_yaml(
+    src: &SiemSourceConfig,
+    rule: &DetectionRule,
+) -> Result<ExportedRule, TelemetryError> {
+    rule.validate()?;
+    let logql = build_loki_rule_logql(src, rule)?;
+    let expr = format!(
+        "count_over_time(({logql})[{}s]) >= {}",
+        rule.window_secs, rule.threshold
+    );
+    let alert_name = sanitize_alert_name(&rule.id);
+
+    let mut out = String::new();
+    out.push_str("groups:\n");
+    out.push_str("  - name: \"bee-purple\"\n");
+    out.push_str("    rules:\n");
+    out.push_str(&format!("      - alert: {}\n", yaml_quote(&alert_name)));
+    out.push_str(&format!("        expr: {}\n", yaml_quote(&expr)));
+    out.push_str("        for: 0m\n");
+    out.push_str("        labels:\n");
+    out.push_str(&format!(
+        "          severity: {}\n",
+        yaml_quote(rule.severity.as_str())
+    ));
+    out.push_str(&format!(
+        "          bee_rule_id: {}\n",
+        yaml_quote(&rule.id)
+    ));
+    out.push_str(&format!(
+        "          bee_source: {}\n",
+        yaml_quote(&rule.source)
+    ));
+    if !rule.mitre_techniques.is_empty() {
+        let joined = rule
+            .mitre_techniques
+            .iter()
+            .map(|t| t.trim().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "          mitre_techniques: {}\n",
+            yaml_quote(&joined)
+        ));
+    }
+    out.push_str("        annotations:\n");
+    out.push_str(&format!(
+        "          summary: {}\n",
+        yaml_quote(rule.title.trim())
+    ));
+    if let Some(desc) = &rule.description {
+        if !desc.trim().is_empty() {
+            out.push_str(&format!(
+                "          description: {}\n",
+                yaml_quote(desc.trim())
+            ));
+        }
+    }
+
+    Ok(ExportedRule {
+        format: "loki_ruler_yaml".to_string(),
+        content: out,
+    })
+}
+
+/// Build a safe LogQL pipeline from a [`DetectionRule`] (supporting `all_of`, `any_of`, `none_of`).
+pub fn build_loki_rule_logql(
+    src: &SiemSourceConfig,
+    rule: &DetectionRule,
+) -> Result<String, TelemetryError> {
+    let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
+    let translate = |filters: &[QueryFilter]| -> Vec<QueryFilter> {
+        match profile {
+            Some(p) => p.translate_filters(filters),
+            None => filters.to_vec(),
+        }
+    };
+
+    let all_of = translate(&rule.all_of);
+    let any_of = translate(&rule.any_of);
+    let none_of = translate(&rule.none_of);
+
+    let mut out = src.selector.trim().to_string();
+
+    // 1. Line filters from `all_of` and negated `none_of`.
+    let mut all_fields = Vec::new();
+    for f in &all_of {
+        if f.field == "_line" {
+            append_logql_line_filter(&mut out, f)?;
+        } else {
+            all_fields.push(f.clone());
+        }
+    }
+
+    let mut none_fields = Vec::new();
+    for f in &none_of {
+        if f.field == "_line" {
+            append_negated_logql_line_filter(&mut out, f)?;
+        } else {
+            none_fields.push(f.clone());
+        }
+    }
+
+    // 2. Partition `any_of` into `_line` vs structured fields; refuse mixed `any_of` fail-closed.
+    let any_line: Vec<&QueryFilter> = any_of.iter().filter(|f| f.field == "_line").collect();
+    let any_fields: Vec<&QueryFilter> = any_of.iter().filter(|f| f.field != "_line").collect();
+    if !any_line.is_empty() && !any_fields.is_empty() {
+        return Err(TelemetryError::failed(
+            "Loki rule export cannot mix `_line` and structured fields inside `any_of`; \
+             use structured fields or split into separate rules",
+        ));
+    }
+    if !any_line.is_empty() {
+        let mut alts = Vec::with_capacity(any_line.len());
+        for f in &any_line {
+            let pat = match f.op {
+                FilterOp::Contains => escape_re2(require_filter_value(f)?),
+                FilterOp::Eq => format!("^{}$", escape_re2(require_filter_value(f)?)),
+                FilterOp::Prefix => format!("^{}", escape_re2(require_filter_value(f)?)),
+                FilterOp::Exists => ".+".to_string(),
+                FilterOp::Neq | FilterOp::NotContains => {
+                    return Err(TelemetryError::failed(
+                        "Loki rule export does not allow negative `_line` operators inside `any_of`; move exclusions to `none_of`",
+                    ));
+                }
+            };
+            alts.push(pat);
+        }
+        let combined = format!("(?:{})", alts.join("|"));
+        out.push_str(" |~ \"");
+        out.push_str(&escape_logql_string(&combined));
+        out.push('"');
+    }
+
+    // 3. Structured JSON filters (`all_of`, `any_of`, negated `none_of`).
+    if !all_fields.is_empty() || !any_fields.is_empty() || !none_fields.is_empty() {
+        if src.parser != LogParserKind::Json {
+            return Err(TelemetryError::failed(
+                "structured field filters require source parser = \"json\"",
+            ));
+        }
+        out.push_str(" | json");
+        for f in &all_fields {
+            let expr = format_logql_field_expr(f)?;
+            out.push_str(" | ");
+            out.push_str(&expr);
+        }
+        if !any_fields.is_empty() {
+            let mut exprs = Vec::with_capacity(any_fields.len());
+            for f in &any_fields {
+                exprs.push(format_logql_field_expr(f)?);
+            }
+            if exprs.len() == 1 {
+                out.push_str(" | ");
+                out.push_str(&exprs[0]);
+            } else {
+                out.push_str(" | (");
+                out.push_str(&exprs.join(" or "));
+                out.push(')');
+            }
+        }
+        for f in &none_fields {
+            let expr = format_negated_logql_field_expr(f)?;
+            out.push_str(" | ");
+            out.push_str(&expr);
+        }
+    }
+
+    Ok(out)
+}
+
+fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), TelemetryError> {
+    match f.op {
+        FilterOp::Exists => out.push_str(r#" != """#),
+        FilterOp::Contains => {
+            let val = require_filter_value(f)?;
+            out.push_str(" |= \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::NotContains => {
+            let val = require_filter_value(f)?;
+            out.push_str(" != \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::Eq => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}$", escape_re2(val));
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Neq => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}$", escape_re2(val));
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Prefix => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}", escape_re2(val));
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+    }
+    Ok(())
+}
+
+fn append_negated_logql_line_filter(
+    out: &mut String,
+    f: &QueryFilter,
+) -> Result<(), TelemetryError> {
+    match f.op {
+        FilterOp::Exists => out.push_str(r#" |~ "^$""#),
+        FilterOp::Contains => {
+            let val = require_filter_value(f)?;
+            out.push_str(" != \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::NotContains => {
+            let val = require_filter_value(f)?;
+            out.push_str(" |= \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::Eq => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}$", escape_re2(val));
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Neq => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}$", escape_re2(val));
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Prefix => {
+            let val = require_filter_value(f)?;
+            let pat = format!("^{}", escape_re2(val));
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+    }
+    Ok(())
+}
+
+fn format_logql_field_expr(f: &QueryFilter) -> Result<String, TelemetryError> {
+    let ident = sanitize_logql_field(&f.field)?;
+    Ok(match f.op {
+        FilterOp::Exists => format!(r#"{ident}!="""#),
+        FilterOp::Eq => {
+            let val = require_filter_value(f)?;
+            format!("{ident}=\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::Neq => {
+            let val = require_filter_value(f)?;
+            format!("{ident}!=\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::Contains => {
+            let val = require_filter_value(f)?;
+            let pat = format!(".*{}.*", escape_re2(val));
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::NotContains => {
+            let val = require_filter_value(f)?;
+            let pat = format!(".*{}.*", escape_re2(val));
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Prefix => {
+            let val = require_filter_value(f)?;
+            let pat = format!("{}.*", escape_re2(val));
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
+    })
+}
+
+fn format_negated_logql_field_expr(f: &QueryFilter) -> Result<String, TelemetryError> {
+    let ident = sanitize_logql_field(&f.field)?;
+    Ok(match f.op {
+        FilterOp::Exists => format!(r#"{ident}="""#),
+        FilterOp::Eq => {
+            let val = require_filter_value(f)?;
+            format!("{ident}!=\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::Neq => {
+            let val = require_filter_value(f)?;
+            format!("{ident}=\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::Contains => {
+            let val = require_filter_value(f)?;
+            let pat = format!(".*{}.*", escape_re2(val));
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::NotContains => {
+            let val = require_filter_value(f)?;
+            let pat = format!(".*{}.*", escape_re2(val));
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Prefix => {
+            let val = require_filter_value(f)?;
+            let pat = format!("{}.*", escape_re2(val));
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
+    })
+}
+
+fn sanitize_alert_name(rule_id: &str) -> String {
+    let mut out = String::from("Bee_");
+    for ch in rule_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
 }
 
 /// Build a safe LogQL query starting from the operator's fixed stream selector.
@@ -652,5 +1011,57 @@ mod tests {
         assert!(map_http_status(503, b"unavailable").is_could_not_run());
         assert!(map_http_status(504, b"gateway timeout").is_could_not_run());
         assert!(map_http_status(400, b"parse error at line 1").is_failed());
+    }
+
+    #[test]
+    fn render_loki_ruler_yaml_translates_canonical_fields_and_keeps_selector_fixed() {
+        let src = tetragon_source();
+        let rule = DetectionRule {
+            id: "purple-sa-token-read".into(),
+            title: "Read Kubernetes service account token".into(),
+            description: Some("Detects workload pods reading SA tokens.".into()),
+            source: "tetragon.process".into(),
+            severity: super::super::RuleSeverity::High,
+            mitre_techniques: vec!["T1552.007".into()],
+            all_of: vec![QueryFilter {
+                field: "process.args".into(),
+                op: FilterOp::Contains,
+                value: Some("/var/run/secrets/kubernetes.io/serviceaccount/token".into()),
+            }],
+            any_of: vec![
+                QueryFilter {
+                    field: "process.executable".into(),
+                    op: FilterOp::Contains,
+                    value: Some("cat".into()),
+                },
+                QueryFilter {
+                    field: "process.executable".into(),
+                    op: FilterOp::Contains,
+                    value: Some("sh".into()),
+                },
+            ],
+            none_of: vec![QueryFilter {
+                field: "k8s.namespace".into(),
+                op: FilterOp::Eq,
+                value: Some("kube-system".into()),
+            }],
+            threshold: 2,
+            window_secs: 180,
+        };
+        let exported = render_loki_ruler_yaml(&src, &rule).unwrap();
+        assert_eq!(exported.format, "loki_ruler_yaml");
+        assert!(exported
+            .content
+            .contains("alert: \"Bee_purple_sa_token_read\""));
+        assert!(exported.content.contains(r#"{app=\"tetragon\"} | json"#));
+        assert!(exported
+            .content
+            .contains("process_exec_process_arguments=~"));
+        assert!(exported.content.contains(" or "));
+        assert!(exported
+            .content
+            .contains(r#"process_exec_process_pod_namespace!=\"kube-system\""#));
+        assert!(exported.content.contains("[180s]) >= 2"));
+        assert!(exported.content.contains("mitre_techniques: \"T1552.007\""));
     }
 }

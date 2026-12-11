@@ -330,6 +330,35 @@ impl std::fmt::Display for ReceiptSummary {
     }
 }
 
+/// Harness-set summary of a cited telemetry observation (`siem:<observation-id>`, Purple M2).
+///
+/// Populated strictly from the session's persisted `ObservationStore` when `record_finding` runs;
+/// the model supplies only the `siem:<id>` reference, never the source, row count, or join kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiemEvidenceSummary {
+    /// Reference string (`siem:<observation-id>`).
+    pub ref_id: String,
+    pub source: String,
+    pub row_count: usize,
+    pub join_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_receipt_id: Option<String>,
+}
+
+impl std::fmt::Display for SiemEvidenceSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} source={} rows={} join={}",
+            self.ref_id, self.source, self.row_count, self.join_kind
+        )?;
+        if let Some(ref aid) = self.action_receipt_id {
+            write!(f, " action={aid}")?;
+        }
+        Ok(())
+    }
+}
+
 /// What a finding's cited evidence shows about its impact. Computed by the harness from
 /// [`ReceiptSummary`]s; the model's severity vector is a claim about impact, and this label says
 /// whether a receipt backs the claim.
@@ -384,6 +413,9 @@ pub struct Finding {
     /// recorded. Absent from entries written before this field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipts: Vec<ReceiptSummary>,
+    /// Harness-set: summary of each cited `siem:<observation-id>` telemetry observation (Purple M2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siem_observations: Vec<SiemEvidenceSummary>,
     /// Harness-set: whether a cited receipt proves impact. Computed from `receipts` when the
     /// finding is recorded and stored beside them; an older entry without it reads as asserted.
     #[serde(default)]
@@ -422,6 +454,7 @@ impl Finding {
             evidence,
             evidence_refs: Vec::new(),
             receipts: Vec::new(),
+            siem_observations: Vec::new(),
             impact: Impact::Asserted,
             source,
             severity: None,
@@ -907,6 +940,15 @@ fn fold_locked(ledger: &Ledger, storage: &Storage) -> Result<View, LedgerError> 
                         for receipt in finding.receipts {
                             if !existing.receipts.iter().any(|r| r.id == receipt.id) {
                                 existing.receipts.push(receipt);
+                            }
+                        }
+                        for obs in finding.siem_observations {
+                            if !existing
+                                .siem_observations
+                                .iter()
+                                .any(|o| o.ref_id == obs.ref_id)
+                            {
+                                existing.siem_observations.push(obs);
                             }
                         }
                         // A later sighting that cites proof upgrades the label; an unproven one

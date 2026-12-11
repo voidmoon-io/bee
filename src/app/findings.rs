@@ -186,6 +186,12 @@ fn render(
         for line in f.receipt_lines() {
             out.push_str(&format!("    evidence receipt: {}\n", safe_line(&line)));
         }
+        for obs in &f.siem_observations {
+            out.push_str(&format!(
+                "    SIEM observation: {}\n",
+                safe_line(&obs.to_string())
+            ));
+        }
         // Cited exchanges (019 US8), resolved now: one evicted or gone since reads as `missing`.
         let mut refs: Vec<&String> = f.sightings.iter().flat_map(|s| &s.evidence_refs).collect();
         refs.sort();

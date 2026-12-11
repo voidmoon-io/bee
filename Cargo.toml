@@ -547,6 +547,12 @@ name = "siem_lab_e2e"
 path = "tests/siem_lab_e2e.rs"
 required-features = ["purple"]
 
+# Purple M2: canonical field mapping, detection rule replay, Sigma/Loki export, coverage, and finding citations.
+[[test]]
+name = "siem_m2"
+path = "tests/siem_m2.rs"
+required-features = ["findings", "purple"]
+
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]
 name = "intercept_latency"

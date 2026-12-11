@@ -957,10 +957,24 @@ pub fn assess_coverage(
         positive.join.kind,
         JoinKind::HarnessMarker | JoinKind::TargetIdentity
     );
-    let alert_fired = alert.is_some_and(|a| !a.rows.is_empty());
-    let rule_verified = rule_verdict
-        .as_ref()
-        .is_some_and(|(_, v)| *v == RuleReplayVerdict::Verified);
+    let verified_basis = if strong_join {
+        if let Some(a) = alert.filter(|a| !a.rows.is_empty()) {
+            Some(format!(
+                "live alert observation '{}' ({} rows)",
+                a.id,
+                a.rows.len()
+            ))
+        } else if let Some((rid, _)) = rule_verdict
+            .as_ref()
+            .filter(|(_, v)| *v == RuleReplayVerdict::Verified)
+        {
+            Some(format!("verified detection rule '{rid}'"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let (state, detail) = if positive.rows.is_empty() {
         (
@@ -970,19 +984,7 @@ pub fn assess_coverage(
                 positive.source, action_receipt_id
             ),
         )
-    } else if strong_join && (alert_fired || rule_verified) {
-        let basis = if alert_fired {
-            format!(
-                "live alert observation '{}' ({} rows)",
-                alert.unwrap().id,
-                alert.unwrap().rows.len()
-            )
-        } else {
-            format!(
-                "verified detection rule '{}'",
-                rule_verdict.as_ref().unwrap().0
-            )
-        };
+    } else if let Some(basis) = verified_basis {
         (
             CoverageState::DetectionVerified,
             format!(

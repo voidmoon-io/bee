@@ -412,18 +412,12 @@ impl Driver {
                         deadline_ms: self.active().deadline_ms,
                     };
                     let id = self.operation(spec.clone(), true, sandbox).await?;
-                    if !matches!(
-                        self.state.committed().operation(id).unwrap().phase,
-                        Phase::Completed { .. }
-                    ) && self.state.committed().operation(id).unwrap().spec != spec
-                    {
+                    let op = self.committed_operation(id)?;
+                    if !matches!(op.phase, Phase::Completed { .. }) && op.spec != spec {
                         return Err(DriverError::Incompatible);
                     }
                     let mut streamed = false;
-                    if matches!(
-                        self.state.committed().operation(id).unwrap().phase,
-                        Phase::Ready
-                    ) {
+                    if matches!(op.phase, Phase::Ready) {
                         let turn_limit = self
                             .active()
                             .limits
@@ -514,8 +508,7 @@ impl Driver {
                         .await?;
                         streamed = true;
                     }
-                    let Phase::Completed { result, .. } =
-                        &self.state.committed().operation(id).unwrap().phase
+                    let Phase::Completed { result, .. } = &self.committed_operation(id)?.phase
                     else {
                         return Err(DriverError::Unresolved(id.0));
                     };
@@ -677,7 +670,7 @@ impl Driver {
                     };
                     let deadline = spec.deadline_ms;
                     let id = self.operation(spec, false, sandbox).await?;
-                    let phase = self.state.committed().operation(id).unwrap().phase.clone();
+                    let phase = self.committed_operation(id)?.phase.clone();
 
                     if matches!(phase, Phase::Ready) {
                         let mut refusal = if parent_call_id.is_none()
@@ -727,7 +720,7 @@ impl Driver {
                             }
                         }
                         registry.check_durable_compatibility(
-                            &self.state.committed().operation(id).unwrap().spec,
+                            &self.committed_operation(id)?.spec,
                             &self.compatibility,
                         )?;
                         let attempt = self.authorize(id).await?;
@@ -749,7 +742,7 @@ impl Driver {
                                 refusal,
                             )?
                         } else if registry.supports_journal(&call) {
-                            let spec = self.state.committed().operation(id).unwrap().spec.clone();
+                            let spec = self.committed_operation(id)?.spec.clone();
                             let limit = spec.deadline_ms;
                             let journal = self.storage.worker(attempt.clone(), spec).await?;
                             let future = registry.execute_journaled(
@@ -768,13 +761,7 @@ impl Driver {
                                 now,
                                 sandbox,
                             );
-                            let limit = self
-                                .state
-                                .committed()
-                                .operation(id)
-                                .unwrap()
-                                .spec
-                                .deadline_ms;
+                            let limit = self.committed_operation(id)?.spec.deadline_ms;
                             self.wait(future, limit, output).await??
                         };
                         sandbox.settle().await;
@@ -790,8 +777,7 @@ impl Driver {
                             .settle(&attempt, None, result.duration_ms)?;
                         self.apply(Event::Completed { attempt, result }).await?;
                     }
-                    if let Phase::Publishing { attempt, .. } =
-                        &self.state.committed().operation(id).unwrap().phase
+                    if let Phase::Publishing { attempt, .. } = &self.committed_operation(id)?.phase
                     {
                         let token = RecoveryToken {
                             activation: self.state.activation(),

@@ -931,6 +931,12 @@ impl Driver {
             }
         }
     }
+    pub(super) fn committed_operation(&self, id: OperationId) -> Result<&Operation, DriverError> {
+        self.state
+            .committed()
+            .operation(id)
+            .ok_or(DriverError::Core(core::Error::NotFound))
+    }
     async fn operation(
         &mut self,
         spec: OperationSpec,
@@ -960,7 +966,7 @@ impl Driver {
         if self.state.committed().operation(id).is_none() {
             self.apply(Event::Submit { id, spec }).await?;
         }
-        let phase = self.state.committed().operation(id).unwrap().phase.clone();
+        let phase = self.committed_operation(id)?.phase.clone();
         if let Phase::Recovering { attempt } = phase {
             let stopped = if model {
                 true
@@ -988,7 +994,7 @@ impl Driver {
             })
             .await?;
         }
-        match self.state.committed().operation(id).unwrap().phase {
+        match self.committed_operation(id)?.phase {
             Phase::Cancelling { reason, .. } | Phase::Stopped { reason, .. } => {
                 return Err(match reason {
                     core::StopReason::Deadline => DriverError::Expired,
@@ -1004,11 +1010,7 @@ impl Driver {
     }
     async fn authorize(&mut self, id: OperationId) -> Result<Attempt, DriverError> {
         let now = self.time();
-        let operation = self
-            .state
-            .committed()
-            .operation(id)
-            .ok_or(core::Error::NotFound)?;
+        let operation = self.committed_operation(id)?;
         if now < operation.spec.deadline_ms {
             let kind = operation.spec.kind;
             let refills = self.active().milestone_refills;
@@ -1034,7 +1036,7 @@ impl Driver {
             self.active_mut().wake = None;
         }
         self.apply(Event::Authorize { id, now_ms: now }).await?;
-        match &self.state.committed().operation(id).unwrap().phase {
+        match &self.committed_operation(id)?.phase {
             Phase::Running { attempt } => Ok(attempt.clone()),
             _ => Err(DriverError::Expired),
         }

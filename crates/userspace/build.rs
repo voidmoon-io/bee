@@ -15,7 +15,7 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ebpf_dir = manifest_dir.join("..").join("ebpf");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by Cargo"));
 
     println!("cargo:rerun-if-changed=../ebpf/src");
     println!("cargo:rerun-if-changed=../common/src");

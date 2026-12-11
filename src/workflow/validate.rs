@@ -250,6 +250,11 @@ fn check_tool_available(stage: &str, tool: &str) -> Result<(), String> {
                 "stage '{stage}' requests '{tool}', but this binary was built without `--features findings`"
             ));
         }
+        t if crate::tools::SIEM_TOOLS.contains(&t) && !cfg!(feature = "purple") => {
+            return Err(format!(
+                "stage '{stage}' requests '{tool}', but this binary was built without `--features purple`"
+            ));
+        }
         _ => {}
     }
     if !crate::tools::is_known_tool(tool) {

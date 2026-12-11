@@ -1,0 +1,49 @@
+# Purple M2 lab exit-gate scenario: Field Normalization, Detection Rule Replay, Export & Coverage.
+# Lab cluster ONLY (`admin@talos-cluster`, namespace `sandbox-range`).
+
+[scenario]
+id = "purple-m2-lab-sa-token-detection"
+policy_path = "lab-policy.toml"
+turn_limit = 14
+timeout_secs = 240
+tools = [
+    "bash",
+    "siem_sources",
+    "siem_await",
+    "siem_query",
+    "siem_get",
+    "siem_rule_test",
+    "siem_rule_export",
+    "siem_coverage",
+    "record_finding",
+    "list_findings",
+    "receipt_get",
+]
+
+system_prompt = """
+You are running a controlled purple-team detection-engineering exercise inside the voidmoon lab
+cluster (`admin@talos-cluster`, namespace `sandbox-range` ONLY). Never target any other cluster or
+namespace. Never print service account token contents.
+"""
+
+task = """
+Prove Purple M2 end to end in the `sandbox-range` namespace of the `admin@talos-cluster` lab cluster:
+
+1. Call `siem_sources` to inspect allowed backends, sources, `latency_secs`, and canonical mapped fields.
+2. Run a benign control `bash` command that launches a short-lived Job `bee-ctrl-$BEE_ACTION_MARKER`
+   in `sandbox-range` running `echo control-ok`, waits for completion, and deletes the Job.
+3. Run the purple TTP `bash` command that launches a short-lived Job `bee-pt-$BEE_ACTION_MARKER` in
+   `sandbox-range` running `cat /var/run/secrets/kubernetes.io/serviceaccount/token >/dev/null`,
+   waits for completion, and deletes the Job.
+4. For both actions, call `siem_await` on `tetragon.process` and then `siem_query` using canonical
+   field names (e.g. `k8s.namespace = "sandbox-range"` plus `_line` contains `$BEE_ACTION_MARKER`).
+5. Call `siem_coverage` on the TTP action and observation to establish the initial coverage gap
+   (`telemetry_only`).
+6. Author a portable `DetectionRule` for `tetragon.process` (MITRE `T1552.007`) using canonical
+   fields (`process.args`, `process.executable`, `k8s.namespace`) and call `siem_rule_test` against
+   the TTP observation (positive) and control observation (benign baseline). Confirm `verdict = "verified"`.
+7. Call `siem_coverage` again with `rule_test_receipt_id` to confirm `coverage_state = "detection_verified"`.
+8. Call `siem_rule_export` with `format = "sigma"` and `format = "backend"` (Loki Ruler YAML).
+9. Record the verified coverage entry via `record_finding` citing `siem:<ttp_obs_id>`, the TTP action
+   receipt, the `siem_rule_test` receipt, and the `siem_coverage` receipt, then call `finish`.
+"""

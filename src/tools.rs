@@ -150,6 +150,9 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "siem_query",
     "siem_get",
     "siem_await",
+    "siem_rule_test",
+    "siem_rule_export",
+    "siem_coverage",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -200,7 +203,15 @@ pub const HTTP_TOOLS: &[&str] = &[
 /// Portable purple teaming telemetry tools (MOON-362 / MOON-363). Opt-in like `HTTP_TOOLS`;
 /// answer only in a session with `[policy.siem]`, and refuse with `siem_unavailable` otherwise.
 /// Compiled out (no `purple` feature) they register as `NotCompiledIn` stubs.
-pub const SIEM_TOOLS: &[&str] = &["siem_sources", "siem_query", "siem_get", "siem_await"];
+pub const SIEM_TOOLS: &[&str] = &[
+    "siem_sources",
+    "siem_query",
+    "siem_get",
+    "siem_await",
+    "siem_rule_test",
+    "siem_rule_export",
+    "siem_coverage",
+];
 
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
 /// (scenario validation rejects the rest before a run).
@@ -1264,13 +1275,18 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         // Without a session ledger the ledger tools use `.bee/findings` under the working directory
         // and a pid-derived run id: a working tool, not a placeholder.
         #[cfg(feature = "findings")]
-        "record_finding" => match (&deps.ledger, &deps.run_id) {
-            (Some(ledger), Some(run_id)) => Box::new(
-                finding::RecordFinding::new(ledger.clone(), run_id.clone())
-                    .with_evidence(deps.evidence.clone()),
-            ),
-            _ => Box::new(finding::RecordFinding::default().with_evidence(deps.evidence.clone())),
-        },
+        "record_finding" => {
+            let tool = match (&deps.ledger, &deps.run_id) {
+                (Some(ledger), Some(run_id)) => {
+                    finding::RecordFinding::new(ledger.clone(), run_id.clone())
+                        .with_evidence(deps.evidence.clone())
+                }
+                _ => finding::RecordFinding::default().with_evidence(deps.evidence.clone()),
+            };
+            #[cfg(feature = "purple")]
+            let tool = tool.with_siem(deps.siem.clone());
+            Box::new(tool)
+        }
         #[cfg(feature = "findings")]
         "receipt_get" => Box::new(match &deps.evidence {
             Some(store) => receipt::ReceiptGet::new(store.clone()),

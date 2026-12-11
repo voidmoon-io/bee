@@ -24,6 +24,12 @@ pub use bee_core::siem::{
     ObservationSummary, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
     SiemRefusal, StoreError, TelemetryError, TelemetryOutcome, TypedQuery,
 };
+pub use bee_core::siem_rules::{
+    assess_coverage, builtin_field_mapping, evaluate_filter, evaluate_rule, render_sigma_yaml,
+    replay_rule, rule_matches_row, yaml_quote, CoverageAssessment, CoverageState, DetectionRule,
+    FieldMappingEntry, FieldMappingProfile, RuleEvalResult, RuleReplayReport, RuleReplayVerdict,
+    RuleSeverity, BUILTIN_FIELD_MAPPINGS,
+};
 pub use bee_core::CompiledSiem;
 
 pub use mock::MockBackend;

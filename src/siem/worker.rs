@@ -94,7 +94,18 @@ where
     };
 
     let names: Vec<String> = backends.keys().cloned().collect();
-    write_frame(&mut writer, &FromWorker::Ready { backends: names }).await?;
+    let capabilities = backends
+        .iter()
+        .map(|(name, backend)| (name.clone(), backend.capabilities()))
+        .collect();
+    write_frame(
+        &mut writer,
+        &FromWorker::Ready {
+            backends: names,
+            capabilities,
+        },
+    )
+    .await?;
 
     while let Some(line) = read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES).await? {
         if line.trim().is_empty() {

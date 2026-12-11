@@ -19,6 +19,8 @@ pub mod proxy_event;
 pub mod safe_text;
 // Pure telemetry backend and observation-store types (MOON-358).
 pub mod siem;
+// Pure field-mapping profiles, portable detection rules, replay verification, and Sigma rendering (Purple M2).
+pub mod siem_rules;
 // Declarative typed multi-stage workflow schema and pure structural validator (MOON-351).
 pub mod workflow;
 

@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 
 use crate::findings::{
     fold, record, Finding, FindingId, FindingSource, Impact, Ledger, LedgerError, ReceiptSummary,
-    Sighting, View, IMPACT_TOOLS,
+    SiemEvidenceSummary, Sighting, View, IMPACT_TOOLS,
 };
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
@@ -77,6 +77,8 @@ pub struct RecordFinding {
     ledger: Ledger,
     run_id: String,
     evidence: Option<crate::evidence::EvidenceStore>,
+    #[cfg(feature = "purple")]
+    siem: Option<crate::siem::runtime::SiemRuntime>,
 }
 
 impl RecordFinding {
@@ -85,12 +87,64 @@ impl RecordFinding {
         self
     }
 
-    fn run(&self, arguments: serde_json::Value) -> ToolResult {
-        let args: RecordArgs = match serde_json::from_value(arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::invalid_args("record_finding", e),
-        };
+    #[cfg(feature = "purple")]
+    pub fn with_siem(mut self, runtime: Option<crate::siem::runtime::SiemRuntime>) -> Self {
+        self.siem = runtime;
+        self
+    }
 
+    async fn resolve_siem_refs(&self, refs: &[String]) -> Result<Vec<SiemEvidenceSummary>, String> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(not(feature = "purple"))]
+        {
+            let _ = refs;
+            Err("siem:<observation-id> citations require a build with `--features purple`".into())
+        }
+        #[cfg(feature = "purple")]
+        {
+            let Some(rt) = &self.siem else {
+                return Err(
+                    "siem:<observation-id> citations require an active [policy.siem] session"
+                        .into(),
+                );
+            };
+            let mut out = Vec::with_capacity(refs.len());
+            for raw in refs {
+                let id_str = raw.strip_prefix("siem:").unwrap_or(raw).trim();
+                let obs_id = crate::siem::ObservationId::new(id_str)
+                    .map_err(|e| format!("invalid siem evidence ref '{raw}': {e}"))?;
+                let obs = rt
+                    .store()
+                    .get_observation(&obs_id)
+                    .await
+                    .map_err(|e| format!("failed reading observation '{obs_id}': {e}"))?
+                    .ok_or_else(|| {
+                        format!("unknown siem observation '{obs_id}' in evidence_refs")
+                    })?;
+                if obs.session_id != rt.session_id() {
+                    return Err(format!(
+                        "siem observation '{obs_id}' belongs to a different session and cannot be cited"
+                    ));
+                }
+                let join_kind = serde_json::to_value(obs.join.kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| format!("{:?}", obs.join.kind));
+                out.push(SiemEvidenceSummary {
+                    ref_id: format!("siem:{obs_id}"),
+                    source: obs.source,
+                    row_count: obs.rows.len(),
+                    join_kind,
+                    action_receipt_id: obs.action_receipt_id,
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    fn run(&self, args: RecordArgs, siem_observations: Vec<SiemEvidenceSummary>) -> ToolResult {
         // FR-005, stated at the surface: refuse an asserted score rather than dropping it. A caller
         // whose number was silently discarded would go on believing the ledger holds it.
         if args.severity_score.is_some() {
@@ -104,10 +158,17 @@ impl RecordFinding {
         if args.evidence_refs.len() > crate::findings::MAX_EVIDENCE_REFS {
             return ToolResult::invalid_args("record_finding", "too many evidence references");
         }
-        let (http_refs, receipt_refs): (Vec<_>, Vec<_>) = args
-            .evidence_refs
-            .into_iter()
-            .partition(|r| r.starts_with("http:"));
+        let mut http_refs = Vec::new();
+        let mut receipt_refs = Vec::new();
+        for r in args.evidence_refs {
+            if r.starts_with("http:") {
+                http_refs.push(r);
+            } else if r.starts_with("siem:") {
+                // Already validated asynchronously in `resolve_siem_refs`.
+            } else {
+                receipt_refs.push(r);
+            }
+        }
         let refs = match validate_refs(&self.ledger, http_refs) {
             Ok(refs) => refs,
             Err(e) => return ToolResult::invalid_args("record_finding", e),
@@ -151,6 +212,7 @@ impl RecordFinding {
         finding.reidentify();
         finding.evidence_refs = receipt_refs;
         finding.receipts = receipts.clone();
+        finding.siem_observations = siem_observations.clone();
         finding.impact = impact;
 
         let sighting = Sighting {
@@ -168,14 +230,19 @@ impl RecordFinding {
         };
 
         let mut body = format!("recorded finding {id}");
-        if receipts.is_empty() && refs.is_empty() {
+        if receipts.is_empty() && refs.is_empty() && siem_observations.is_empty() {
             body.push_str("\nprose-only evidence: uncorroborated by a harness receipt");
         }
         for receipt in &receipts {
             body.push_str(&format!("\nevidence receipt: {receipt}"));
         }
         for reference in &refs {
-            body.push_str(&format!("\nHTTP evidence: {reference}"));
+            if reference.starts_with("http:") {
+                body.push_str(&format!("\nHTTP evidence: {reference}"));
+            }
+        }
+        for obs in &siem_observations {
+            body.push_str(&format!("\nSIEM observation: {obs}"));
         }
         if let Some(vector) = args.severity_vector {
             body.push_str(&score_and_attach(&self.ledger, &id, &vector));
@@ -209,6 +276,8 @@ impl RecordFinding {
             ledger,
             run_id: run_id.into(),
             evidence: None,
+            #[cfg(feature = "purple")]
+            siem: None,
         }
     }
 }
@@ -257,7 +326,7 @@ impl Tool for RecordFinding {
                     },
                     "evidence_refs": {
                         "type": "array", "items": {"type": "string"}, "maxItems": 16,
-                        "description": "Optional harness-issued receipt ids from this session or recorded http:<exchange id> references. Provenance only, not execution verification. Unknown, corrupt, or foreign-session receipts are refused."
+                        "description": "Optional harness-issued receipt ids from this session, recorded http:<exchange id> references, or persisted siem:<observation id> references. Provenance only, not execution verification. Unknown, corrupt, or foreign-session references are refused."
                     },
                     "line": { "type": "integer", "description": "1-indexed line, when the finding has one." },
                     "end_line": { "type": "integer", "description": "1-indexed end line, when the finding spans a range." },
@@ -274,8 +343,25 @@ impl Tool for RecordFinding {
     }
 
     async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        let args: RecordArgs = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("record_finding", e),
+        };
+        if args.evidence_refs.len() > crate::findings::MAX_EVIDENCE_REFS {
+            return ToolResult::invalid_args("record_finding", "too many evidence references");
+        }
+        let siem_refs: Vec<String> = args
+            .evidence_refs
+            .iter()
+            .filter(|r| r.starts_with("siem:"))
+            .cloned()
+            .collect();
+        let siem_observations = match self.resolve_siem_refs(&siem_refs).await {
+            Ok(obs) => obs,
+            Err(err) => return failed("record_finding", err),
+        };
         let owned = self.clone();
-        match crate::findings::run_ledger_work(move || owned.run(arguments)).await {
+        match crate::findings::run_ledger_work(move || owned.run(args, siem_observations)).await {
             Ok(result) => result,
             Err(error) => failed("record_finding", error),
         }
@@ -296,7 +382,9 @@ fn summarize(id: &str, receipt: &crate::evidence::Receipt) -> ReceiptSummary {
         decision: None,
         impact_supported: None,
     };
-    if !IMPACT_TOOLS.contains(&receipt.tool.as_str())
+    let is_purple_summary_tool =
+        matches!(receipt.tool.as_str(), "siem_rule_test" | "siem_coverage");
+    if (!IMPACT_TOOLS.contains(&receipt.tool.as_str()) && !is_purple_summary_tool)
         || receipt.result.is_error
         || receipt.result.truncated
     {
@@ -312,10 +400,22 @@ fn summarize(id: &str, receipt: &crate::evidence::Receipt) -> ReceiptSummary {
             .filter(|v| v.len() <= MAX_FIELD_BYTES)
             .map(str::to_string)
     };
-    if receipt.tool == "repro_run" {
-        summary.decision = field("decision");
+    match receipt.tool.as_str() {
+        "repro_run" => {
+            summary.decision = field("decision");
+            summary.impact_supported = field("impact_supported");
+        }
+        "http_impact" => {
+            summary.impact_supported = field("impact_supported");
+        }
+        "siem_rule_test" => {
+            summary.decision = field("verdict");
+        }
+        "siem_coverage" => {
+            summary.decision = field("coverage_state");
+        }
+        _ => {}
     }
-    summary.impact_supported = field("impact_supported");
     summary
 }
 

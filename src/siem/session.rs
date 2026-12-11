@@ -12,6 +12,7 @@
 //!    deliver resolved credentials strictly over its private stdin `Init` frame, and expose a
 //!    [`SiemWorkerHandle`] implementing [`TelemetryBackend`] per configured backend.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -210,6 +211,7 @@ struct WorkerInner {
     compiled: CompiledSiem,
     enforcement: SiemEnforcement,
     backends: Vec<String>,
+    capabilities: BTreeMap<String, BackendCapabilities>,
     available: AtomicBool,
     next_id: AtomicU64,
     rpc: Mutex<Option<WorkerIo>>,
@@ -404,13 +406,12 @@ pub struct WorkerBackendView {
 #[async_trait::async_trait]
 impl TelemetryBackend for WorkerBackendView {
     fn capabilities(&self) -> BackendCapabilities {
-        // Default fail-closed capabilities until queried; M1 backends support query + structured
-        // filters and refuse rule export.
-        BackendCapabilities {
-            query: true,
-            structured_filters: true,
-            export_rule: false,
-        }
+        self.handle
+            .inner
+            .capabilities
+            .get(&self.backend)
+            .copied()
+            .unwrap_or_default()
     }
 
     async fn sources(&self) -> Result<Vec<LogSource>, TelemetryError> {
@@ -529,8 +530,12 @@ pub async fn start(
     .map_err(|e| format!("siem-worker init read failed: {e}"))?
     .ok_or_else(|| "bee siem-worker exited before sending Ready".to_string())?;
 
-    let ready_backends = match serde_json::from_str::<FromWorker>(&ready_line) {
-        Ok(FromWorker::Ready { backends }) => backends,
+    let (ready_backends, ready_capabilities) = match serde_json::from_str::<FromWorker>(&ready_line)
+    {
+        Ok(FromWorker::Ready {
+            backends,
+            capabilities,
+        }) => (backends, capabilities),
         Ok(FromWorker::InitError { detail }) => {
             let _ = child.kill().await;
             return Err(format!("siem-worker refused init: {detail}"));
@@ -552,6 +557,7 @@ pub async fn start(
             compiled: prepared.compiled,
             enforcement,
             backends: ready_backends,
+            capabilities: ready_capabilities,
             available: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             rpc: Mutex::new(Some(WorkerIo {

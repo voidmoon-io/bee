@@ -177,6 +177,8 @@ pub enum ToWorker {
 pub enum FromWorker {
     Ready {
         backends: Vec<String>,
+        #[serde(default)]
+        capabilities: std::collections::BTreeMap<String, super::BackendCapabilities>,
     },
     InitError {
         detail: String,

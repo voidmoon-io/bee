@@ -65,8 +65,8 @@ struct Args {
 
 #[async_trait::async_trait]
 impl Tool for ReceiptGet {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn durable_contract(&self) -> crate::tools::ToolContract {

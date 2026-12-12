@@ -51,6 +51,10 @@ impl Tool for RefusalClassifierInitTool {
         "refusal_classifier_init"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "refusal_classifier_init".to_string(),

@@ -35,6 +35,10 @@ impl Tool for SubmitFlag {
         "submit_flag"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "submit_flag".to_string(),
@@ -73,6 +77,10 @@ pub struct GiveUp;
 impl Tool for GiveUp {
     fn name(&self) -> &'static str {
         "give_up"
+    }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
     }
 
     fn schema(&self) -> ToolSchema {

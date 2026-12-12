@@ -1,0 +1,336 @@
+//! Bounded multi-runtime script execution for Bee codemode.
+//!
+//! TypeScript via PsychoScript (`bee psychoscript-worker`) is the primary runtime, with erasable
+//! TypeScript syntax, zero ambient host authority, `tools.<name>(args)` namespace bindings, native
+//! `Promise.all` atomic batching, and serializable suspend/resume checkpoints.
+//!
+//! Monty Python (`bee python-worker`, [`crate::python`]) remains available as a deprecated legacy
+//! fallback for older scripts, visual render scripts, workflows, and triggers.
+
+pub mod psychoscript;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const MAX_SOURCE: usize = 64 * 1024;
+pub const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
+pub const MAX_BATCH_CALLS: usize = 4;
+
+/// Which bounded VM executes a codemode script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLanguage {
+    /// Primary codemode runtime: erasable TypeScript / JavaScript in PsychoScript.
+    #[default]
+    #[serde(
+        alias = "ts",
+        alias = "js",
+        alias = "javascript",
+        alias = "psychoscript"
+    )]
+    TypeScript,
+    /// Deprecated legacy runtime: Monty Python subset.
+    #[serde(alias = "py")]
+    Python,
+}
+
+impl ScriptLanguage {
+    /// Parse a language tag from tool arguments (`"ts"`, `"typescript"`, `"js"`, `"javascript"`,
+    /// `"psychoscript"`, `"python"`, `"py"`). Defaults to [`ScriptLanguage::TypeScript`].
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("ts" | "typescript" | "js" | "javascript" | "psychoscript") => {
+                Ok(Self::TypeScript)
+            }
+            Some("python" | "py") => Ok(Self::Python),
+            Some(other) => Err(format!(
+                "unsupported codemode language '{other}'; use 'ts' (default) or 'python' (deprecated)"
+            )),
+        }
+    }
+
+    /// Resolve the language from an optional explicit `language` parameter and the script `source`.
+    ///
+    /// TypeScript (PsychoScript) is the default. When `language` is omitted and `source` looks
+    /// like a legacy synchronous Python codemode script (calling `call_tool`/`call_tools` without
+    /// `await`/JS keywords, or using Python-only syntax that compiles in Monty but not TS), falls
+    /// back to deprecated [`ScriptLanguage::Python`] so existing callers keep working.
+    pub fn resolve(raw: Option<&str>, source: &str) -> Result<Self, String> {
+        if raw.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return Self::parse(raw);
+        }
+        if looks_like_legacy_python(source) && crate::python::compile_check(source).is_ok() {
+            return Ok(Self::Python);
+        }
+        if psychoscript::compile_check(source).is_err()
+            && crate::python::compile_check(source).is_ok()
+        {
+            return Ok(Self::Python);
+        }
+        Ok(Self::TypeScript)
+    }
+
+    /// Whether this language is deprecated in favor of TypeScript.
+    pub const fn is_deprecated(self) -> bool {
+        matches!(self, Self::Python)
+    }
+
+    /// Stable runtime identifier stored in durable script checkpoints.
+    pub const fn runtime_id(self) -> &'static str {
+        match self {
+            Self::TypeScript => psychoscript::RUNTIME_ID,
+            Self::Python => crate::python::RUNTIME_ID,
+        }
+    }
+
+    /// Recover the language from a durable checkpoint's `runtime` field.
+    pub fn from_runtime_id(runtime: &str) -> Option<Self> {
+        if runtime == psychoscript::RUNTIME_ID || runtime.starts_with("psychoscript-") {
+            Some(Self::TypeScript)
+        } else if runtime == crate::python::RUNTIME_ID || runtime.starts_with("monty-") {
+            Some(Self::Python)
+        } else {
+            None
+        }
+    }
+
+    /// Short display label for TUI/transcript summaries.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TypeScript => "ts",
+            Self::Python => "python",
+        }
+    }
+}
+
+/// Wire request shared by `bee psychoscript-worker` and `bee python-worker`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum Request {
+    Start {
+        source: String,
+        inputs: Value,
+        #[serde(default)]
+        visual: bool,
+        /// Optional list of registered tool names exposed on the `tools` namespace for
+        /// `Object.keys(tools)` introspection in PsychoScript. Ignored by `python-worker`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+    },
+    Resume {
+        snapshot: Vec<u8>,
+        result: Value,
+    },
+}
+
+/// One tool call proposed by a suspended script.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Wire response returned by a script worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum Response {
+    Complete {
+        value: Value,
+    },
+    Call {
+        name: String,
+        arguments: Value,
+        snapshot: Vec<u8>,
+    },
+    Batch {
+        calls: Vec<ProposedCall>,
+        snapshot: Vec<u8>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Offline syntax/compile check with zero execution.
+pub fn compile_check(lang: ScriptLanguage, source: &str) -> Result<(), String> {
+    match lang {
+        ScriptLanguage::TypeScript => psychoscript::compile_check(source),
+        ScriptLanguage::Python => crate::python::compile_check(source),
+    }
+}
+
+/// Execute one step (`Start` or `Resume`) in a disposable, sandboxed worker subprocess.
+pub async fn execute(
+    lang: ScriptLanguage,
+    request: Request,
+    sandbox: &crate::Sandbox,
+) -> Result<Response, String> {
+    match lang {
+        ScriptLanguage::TypeScript => psychoscript::execute(request, sandbox).await,
+        ScriptLanguage::Python => crate::python::execute(request, sandbox).await,
+    }
+}
+
+/// Render a compact TypeScript declaration surface for the `tools` namespace in codemode prompts.
+///
+/// Much smaller than embedding raw JSON Schema objects while giving LLMs exact parameter names,
+/// required/optional markers, and primitive types.
+pub fn render_ts_catalog(tools: &[crate::provider::ToolSchema]) -> String {
+    let mut out = String::from(
+        "type ToolResult = { ok: boolean; data?: unknown; content: string; is_error: boolean; changed?: boolean; next_cursor?: unknown; exit_code?: number; receipt_id?: string; provenance?: string; failure?: { kind: string; message: string; retryable: boolean; hint?: string } };\n",
+    );
+    out.push_str("declare const inputs: Record<string, unknown>;\n");
+    out.push_str("declare const tools: {\n");
+    for tool in tools {
+        let params = render_ts_object_type(&tool.parameters);
+        let key = if is_ts_ident(&tool.name) {
+            tool.name.clone()
+        } else {
+            format!("\"{}\"", tool.name.replace('"', "\\\""))
+        };
+        out.push_str(&format!("  {key}(args: {params}): Promise<ToolResult>;\n"));
+    }
+    out.push_str("};");
+    out
+}
+
+fn is_ts_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn render_ts_object_type(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return "Record<string, unknown>".to_string();
+    };
+    if props.is_empty() {
+        return "Record<string, never>".to_string();
+    }
+    let required: std::collections::BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut fields = Vec::with_capacity(props.len());
+    for (name, prop) in props {
+        let opt = if required.contains(name.as_str()) {
+            ""
+        } else {
+            "?"
+        };
+        let ty = render_ts_value_type(prop);
+        let key = if is_ts_ident(name) {
+            name.clone()
+        } else {
+            format!("\"{}\"", name.replace('"', "\\\""))
+        };
+        fields.push(format!("{key}{opt}: {ty}"));
+    }
+    format!("{{ {} }}", fields.join("; "))
+}
+
+fn render_ts_value_type(schema: &Value) -> String {
+    if let Some(variants) = schema.get("enum").and_then(Value::as_array) {
+        let rendered: Vec<String> = variants
+            .iter()
+            .filter_map(|v| serde_json::to_string(v).ok())
+            .collect();
+        if !rendered.is_empty() {
+            return rendered.join(" | ");
+        }
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => "string".to_string(),
+        Some("integer" | "number") => "number".to_string(),
+        Some("boolean") => "boolean".to_string(),
+        Some("null") => "null".to_string(),
+        Some("array") => {
+            let item = schema
+                .get("items")
+                .map(render_ts_value_type)
+                .unwrap_or_else(|| "unknown".to_string());
+            format!("{item}[]")
+        }
+        Some("object") => render_ts_object_type(schema),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn looks_like_legacy_python(source: &str) -> bool {
+    let has_ts_js_marker = source.contains("await ")
+        || source.contains("const ")
+        || source.contains("let ")
+        || source.contains("var ")
+        || source.contains("function ")
+        || source.contains("interface ")
+        || source.contains("=>")
+        || source.contains("tools.")
+        || source.contains("Promise.")
+        || source.contains(';');
+    if has_ts_js_marker {
+        return false;
+    }
+    let has_js_return = source
+        .lines()
+        .any(|l| l.trim_start().starts_with("return ") || l.trim() == "return");
+    if has_js_return {
+        return false;
+    }
+    // Without `return` or any JS/TS markers, a script that compiles in Monty Python is a legacy
+    // implicit-final-expression Python script (e.g. `a = call_tool(...)` or `'x' * 70000`).
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn language_parsing_defaults_to_typescript_and_marks_python_deprecated() {
+        assert_eq!(ScriptLanguage::parse(None), Ok(ScriptLanguage::TypeScript));
+        assert_eq!(
+            ScriptLanguage::parse(Some("ts")),
+            Ok(ScriptLanguage::TypeScript)
+        );
+        assert_eq!(
+            ScriptLanguage::parse(Some("typescript")),
+            Ok(ScriptLanguage::TypeScript)
+        );
+        assert_eq!(
+            ScriptLanguage::parse(Some("js")),
+            Ok(ScriptLanguage::TypeScript)
+        );
+        assert!(!ScriptLanguage::TypeScript.is_deprecated());
+        assert_eq!(
+            ScriptLanguage::parse(Some("python")),
+            Ok(ScriptLanguage::Python)
+        );
+        assert!(ScriptLanguage::Python.is_deprecated());
+        assert!(ScriptLanguage::parse(Some("ruby")).is_err());
+    }
+
+    #[test]
+    fn ts_catalog_renders_compact_typed_signatures() {
+        let schemas = vec![crate::provider::ToolSchema {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+        }];
+        let dts = render_ts_catalog(&schemas);
+        assert!(dts
+            .contains("read_file(args: { offset?: number; path: string }): Promise<ToolResult>;"));
+    }
+}

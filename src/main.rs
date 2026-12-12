@@ -181,9 +181,15 @@ enum Cmd {
     #[cfg(feature = "source")]
     #[command(hide = true)]
     SourceWorker(bee::source::WorkerArgs),
-    /// Bounded Python interpreter for visual scripts and durable codemode (internal).
+    /// Bounded Python interpreter for visual scripts and legacy codemode (internal, deprecated for codemode).
     #[command(hide = true)]
     PythonWorker {
+        #[arg(long)]
+        parent: u32,
+    },
+    /// Bounded TypeScript / JavaScript interpreter (PsychoScript) for codemode (internal).
+    #[command(hide = true)]
+    PsychoscriptWorker {
         #[arg(long)]
         parent: u32,
     },
@@ -227,6 +233,7 @@ fn main() -> ExitCode {
     bee::binary::pin();
     match Cli::parse().cmd {
         Cmd::PythonWorker { parent } => bee::python::worker_main(parent),
+        Cmd::PsychoscriptWorker { parent } => bee::script::psychoscript::worker_main(parent),
         Cmd::Run(args) => app::run::main(*args),
         Cmd::Repl(args) => app::repl::main(*args),
         #[cfg(feature = "acp")]

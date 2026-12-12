@@ -61,6 +61,10 @@ impl Tool for SkillTool {
         "skill"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         let names = self.model_facing_names();
         let mut name_prop = json!({

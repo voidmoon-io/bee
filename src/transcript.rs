@@ -868,6 +868,10 @@ pub fn tool_result_from_output(
         diff: None,
         status_update: None,
         plan_event: None,
+        data: None,
+        changed: None,
+        next_cursor: None,
+        failure: None,
     }
 }
 

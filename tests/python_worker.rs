@@ -17,6 +17,7 @@ async fn continuation_preserves_locals_and_exact_integer_inputs() {
         source: source.into(),
         inputs: json!({"n": u64::MAX}),
         visual: false,
+        tools: Vec::new(),
     })
     .await
     else {
@@ -62,6 +63,7 @@ async fn visual_scripts_cannot_access_host_or_dispatch_tools() {
             source: source.into(),
             inputs: json!({}),
             visual: true,
+            tools: Vec::new(),
         })
         .await;
         assert!(
@@ -82,6 +84,7 @@ async fn malformed_snapshots_and_out_of_range_integers_fail_closed() {
             source: "2 ** 100".into(),
             inputs: json!({}),
             visual: false,
+            tools: Vec::new(),
         },
     ] {
         assert!(matches!(
@@ -146,6 +149,7 @@ async fn batch_continuation_restores_ordered_results_in_a_fresh_worker() {
         source: "n = 7\nr = call_tools([{'name': 'one', 'arguments': {}}, {'name': 'two', 'arguments': {'n': n}}])\n[n, r[0]['value'], r[1]['value']]".into(),
         inputs: json!({}),
         visual: false,
+        tools: Vec::new(),
     }).await else { panic!("expected batch") };
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].name, "one");
@@ -176,7 +180,8 @@ async fn batches_reject_invalid_requests_and_visual_dispatch() {
                 request(Request::Start {
                     source: source.into(),
                     inputs: json!({}),
-                    visual: false
+                    visual: false,
+                    tools: Vec::new(),
                 })
                 .await,
                 Response::Error { .. }
@@ -189,6 +194,7 @@ async fn batches_reject_invalid_requests_and_visual_dispatch() {
             source: "call_tools([{'name': 'bash', 'arguments': {'command': 'id'}}])".into(),
             inputs: json!({}),
             visual: true,
+            tools: Vec::new(),
         })
         .await,
         Response::Error { .. }

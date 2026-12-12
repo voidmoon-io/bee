@@ -19,6 +19,10 @@ impl Tool for StatusTool {
         "status"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "status".into(),

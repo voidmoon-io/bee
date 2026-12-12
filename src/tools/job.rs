@@ -577,6 +577,10 @@ impl Tool for JobWait {
         "job_wait"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         id_schema(
             "job_wait",
@@ -615,6 +619,10 @@ impl Tool for JobRead {
         "job_read"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         id_schema(
             "job_read",
@@ -647,6 +655,10 @@ impl Tool for JobRead {
 impl Tool for JobKill {
     fn name(&self) -> &'static str {
         "job_kill"
+    }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
     }
 
     fn schema(&self) -> ToolSchema {

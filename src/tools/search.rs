@@ -13,6 +13,7 @@ use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
 use crate::search::{worker_argv, SearchArgs};
 use crate::tools::exec::run_child;
+use crate::tools::runtime::EffectClass;
 use crate::tools::{Tool, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
 
@@ -43,8 +44,8 @@ impl Tool for Search {
         "search"
     }
 
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
     }
 
     fn schema(&self) -> ToolSchema {
@@ -89,13 +90,15 @@ impl Tool for Search {
         // The worker is this very executable, exec'd through the sandbox so it joins the scope. If we
         // cannot name our own binary there is no safe fallback (running the library here would search
         // outside the sandbox), so fail the call rather than escape the scope.
-        let exe = match std::env::current_exe() {
+        let exe = match crate::tools::exec::bee_executable() {
             Ok(p) => p.to_string_lossy().into_owned(),
             Err(e) => {
                 return ToolResult::error(format!("search: cannot locate bee executable: {e}"))
             }
         };
 
+        let pattern = args.pattern.clone();
+        let path = args.path.clone();
         let req = SearchArgs {
             path: args.path.into(),
             glob: args.glob,
@@ -103,6 +106,26 @@ impl Tool for Search {
             limit: MATCH_LIMIT,
             pattern: args.pattern,
         };
-        run_child(sandbox, &exe, &worker_argv(&req), None, DEFAULT_OUTPUT_CAP).await
+        let mut res = run_child(sandbox, &exe, &worker_argv(&req), None, DEFAULT_OUTPUT_CAP).await;
+        if !res.is_error {
+            let matches: Vec<serde_json::Value> = res
+                .content
+                .lines()
+                .filter_map(|line| {
+                    let (file, rest) = line.split_once(':')?;
+                    let (line_no, text) = rest.split_once(':')?;
+                    let line_num: u64 = line_no.parse().ok()?;
+                    Some(json!({ "path": file, "line": line_num, "text": text }))
+                })
+                .collect();
+            let count = matches.len();
+            res.data = Some(json!({
+                "pattern": pattern,
+                "path": path,
+                "matches": matches,
+                "count": count,
+            }));
+        }
+        res
     }
 }

@@ -135,6 +135,10 @@ impl Tool for AskModel {
         "ask_model"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         let aliases: Vec<&str> = self.models.iter().map(|(a, _)| a.as_str()).collect();
         ToolSchema {

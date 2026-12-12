@@ -58,8 +58,8 @@ impl Tool for AstGrepTool {
         "ast_grep"
     }
 
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn durable_contract(&self) -> ToolContract {
@@ -170,8 +170,8 @@ impl Tool for SymbolsTool {
         "symbols"
     }
 
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn durable_contract(&self) -> ToolContract {

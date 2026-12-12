@@ -128,6 +128,10 @@ impl Tool for LessonTool {
         self.name
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::IdempotentAppend
+    }
+
     fn schema(&self) -> ToolSchema {
         let (description, parameters) = match self.name {
             "lesson_propose" => (

@@ -1237,7 +1237,9 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::ToolResult { result, audit } => {
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
             let denied = audit.iter().any(|event| event.decision == "denied");
-            let failed = result.is_error || denied;
+            let is_error = result.is_error;
+            let terminal = result.terminal;
+            let failed = is_error || denied;
             app.mascot_had_error |= failed;
             app.set_mascot_mood(if failed {
                 Mood::Concerned
@@ -1253,14 +1255,11 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 }
                 None => (None, String::new(), serde_json::Value::Null, None),
             };
-            let (number, event) = app.calls.lock().expect("call ledger").finish_plain(
-                inv,
-                &name,
-                &args,
-                result.clone(),
-                audit,
-                dur,
-            );
+            let (number, event) = app
+                .calls
+                .lock()
+                .expect("call ledger")
+                .finish_plain(inv, &name, &args, *result, audit, dur);
             let card_lines = render_call_card(number, &event, dur, app.verbosity());
             let mut body_cards = Vec::new();
             let mut denial_parts = Vec::new();
@@ -1295,8 +1294,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             // MOON-331: routine tool results do NOT flash the chat pane. Terminal episode outcomes
             // keep their bee-derived pass/fail flash, and kernel denials/errors raise a bee-sourced
             // status badge that overrides any agent claim.
-            if result.terminal {
-                if result.is_error {
+            if terminal {
+                if is_error {
                     app.chrome_cues.push(Chrome::EpisodeFail);
                     app.apply_status_at(
                         crate::status::StatusUpdate::bee(
@@ -1323,7 +1322,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                     ),
                     Instant::now(),
                 );
-            } else if result.is_error {
+            } else if is_error {
                 app.apply_status_at(
                     crate::status::StatusUpdate::bee(
                         crate::status::StatusState::Error,
@@ -1463,7 +1462,9 @@ mod tests {
         update(
             &mut app,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok("fn a() {}\nfn b() {}".to_string()),
+                result: Box::new(crate::tools::ToolResult::ok(
+                    "fn a() {}\nfn b() {}".to_string(),
+                )),
                 audit: vec![],
             }),
         );
@@ -1494,7 +1495,7 @@ mod tests {
         update(
             &mut app,
             Message::session(SessionEvent::ToolResult {
-                result: failed,
+                result: Box::new(failed),
                 audit: vec![],
             }),
         );
@@ -1687,7 +1688,7 @@ mod tests {
         update(
             &mut a,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok("first"),
+                result: Box::new(crate::tools::ToolResult::ok("first")),
                 audit: vec![],
             }),
         );
@@ -1699,7 +1700,7 @@ mod tests {
         update(
             &mut a,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok("second"),
+                result: Box::new(crate::tools::ToolResult::ok("second")),
                 audit: vec![],
             }),
         );
@@ -1730,7 +1731,7 @@ mod tests {
         update(
             &mut a,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::error("denied"),
+                result: Box::new(crate::tools::ToolResult::error("denied")),
                 audit: vec![],
             }),
         );
@@ -1769,7 +1770,7 @@ mod tests {
         update(
             &mut a,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok("process exited 0"),
+                result: Box::new(crate::tools::ToolResult::ok("process exited 0")),
                 audit: vec![audit],
             }),
         );
@@ -1979,7 +1980,7 @@ mod tests {
                 arguments: serde_json::json!({ "a": ATTACK }),
             },
             SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok(ATTACK),
+                result: Box::new(crate::tools::ToolResult::ok(ATTACK)),
                 audit: Vec::new(),
             },
         ];

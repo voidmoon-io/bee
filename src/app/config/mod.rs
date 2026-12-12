@@ -46,6 +46,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "render",
     "status",
     "plan",
+    "codemode",
     "ask_user",
     "task",
     "refusal_classifier_init",

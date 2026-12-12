@@ -115,6 +115,7 @@ pub async fn run_probe(
         source: cfg.source.clone(),
         inputs,
         visual: false,
+        tools: Vec::new(),
     };
     let mut calls = Vec::new();
     let mut audit = Vec::new();

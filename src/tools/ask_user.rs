@@ -123,6 +123,10 @@ impl Tool for AskUserTool {
         "ask_user"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),

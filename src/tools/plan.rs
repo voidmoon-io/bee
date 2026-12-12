@@ -47,6 +47,10 @@ impl Tool for PlanTool {
         "plan"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ConvergentWrite
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "plan".to_string(),

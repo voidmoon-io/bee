@@ -148,6 +148,10 @@ impl Tool for TaskTool {
         "task"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         let mut agent = json!({
             "type": "string",

@@ -141,6 +141,7 @@ pub async fn evaluate(script: &str, sandbox: &crate::Sandbox) -> Result<RenderOu
             source,
             inputs: serde_json::Value::Null,
             visual: true,
+            tools: Vec::new(),
         },
         sandbox,
     )

@@ -57,7 +57,7 @@ impl ReplOutput for SessionSink {
     }
     fn tool_result(&self, result: &ToolResult, audit: &[bee_core::AuditEvent]) {
         self.emit(SessionEvent::ToolResult {
-            result: result.clone(),
+            result: Box::new(result.clone()),
             audit: audit.to_vec(),
         });
     }

@@ -1,0 +1,497 @@
+//! First-class TypeScript codemode tool (PsychoScript primary, Monty Python deprecated).
+//!
+//! Shared between regular interactive/headless sessions (`ToolRegistry` in-memory suspend/resume)
+//! and durable sessions (`src/session/driver/codemode.rs` SQLite-checkpointed suspend/resume):
+//! - Both expose the exact same TypeScript-first schema and compact `.d.ts` `tools` catalog
+//!   derived dynamically from [`EffectClass::codemode_eligible`].
+//! - Both deliver structured typed tool results (`ok`, `data`, `changed`, `next_cursor`,
+//!   `failure`, receipt-stripped `content`) so scripts never scrape receipt banners or prose.
+//! - Both enforce identical depth (`MAX_DEPTH`), invocation (`MAX_RUNS`), inner-call (`MAX_CALLS`),
+//!   and untrusted provenance propagation bounds.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::{json, Value};
+
+use crate::provider::{Provenance, ToolCall, ToolSchema};
+use crate::sandbox::Sandbox;
+use crate::script::{self, Request, Response, ScriptLanguage, MAX_BATCH_CALLS};
+use crate::tools::runtime::{format_codemode_result, EffectClass, ToolFailure};
+use crate::tools::{Tool, ToolRegistry, ToolResult};
+
+pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
+pub const MAX_INPUTS_BYTES: usize = 8 * 1024;
+pub const MAX_RUNS: u32 = 64;
+pub const MAX_CALLS: u32 = 32;
+pub const MAX_DEPTH: usize = 4;
+
+/// Placeholder `Tool` registered under `"codemode"`. Actual execution is routed through
+/// [`ToolRegistry`] so inner tool calls share the registry, sandbox, receipts, and idempotency
+/// cache without reference cycles, and durable sessions intercept `"codemode"` for SQLite
+/// checkpointing.
+pub struct CodemodeTool;
+
+#[async_trait::async_trait]
+impl Tool for CodemodeTool {
+    fn name(&self) -> &'static str {
+        "codemode"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        build_schema(&[], &[])
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::SessionControl
+    }
+
+    async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        ToolFailure::unavailable(
+            "codemode must be invoked through ToolRegistry or the durable driver",
+            None,
+        )
+        .into_tool_result()
+    }
+}
+
+/// Build the live `codemode` schema advertised to the model, embedding compact TypeScript
+/// declarations for every `EffectClass`-eligible tool currently registered in `registry`.
+pub fn build_schema(catalog: &[ToolSchema], mcp_servers: &[String]) -> ToolSchema {
+    let mcp_note = if mcp_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " MCP servers available (call via tools.mcp__<server>__<tool>(args) or call_tool; inspect schemas on demand with tools.mcp_list_tools / tools.mcp_describe_tool): {}.",
+            mcp_servers.join(", ")
+        )
+    };
+    let ts_decls = script::render_ts_catalog(catalog);
+    ToolSchema {
+        name: "codemode".into(),
+        description: format!(
+            "Run a bounded TypeScript script (PsychoScript, default) to batch, filter, and chain tool calls inside a confined zero-ambient VM (no host I/O, network, clock, or randomness). \
+Use `await tools.<name>(args)` or `await call_tool(name, args)` — every call returns a structured `ToolResult` (`{{ ok, data?, content, is_error, changed?, next_cursor?, exit_code?, receipt_id?, provenance?, failure? }}`) with receipt banners stripped so `data` can be used directly without text scraping. \
+Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ name, arguments }}, ...])` to admit 1–{MAX_BATCH_CALLS} calls atomically in one step. \
+`return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
+Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
+`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); `\"python\"` (Monty subset) is deprecated and retained only for legacy scripts.{mcp_note}\n\n```ts\n{ts_decls}\n```"
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "maxLength": MAX_SOURCE_BYTES,
+                    "description": "TypeScript (default) or legacy Python script body. In TypeScript, use top-level `await` and `return <value>`."
+                },
+                "inputs": {
+                    "type": "object",
+                    "description": "Optional JSON object bound as `inputs` in the script (at most 8 KiB)."
+                },
+                "language": {
+                    "type": "string",
+                    "enum": ["ts", "typescript", "js", "python"],
+                    "description": "Script language. Defaults to \"ts\" (TypeScript via PsychoScript). \"python\" is deprecated."
+                }
+            },
+            "required": ["source"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Validate and parse `codemode` arguments (`source`, `inputs`, `language`).
+pub struct ParsedCodemodeArgs {
+    pub source: String,
+    pub inputs: Value,
+    pub language: ScriptLanguage,
+}
+
+pub fn parse_args(args: &Value) -> Result<ParsedCodemodeArgs, ToolFailure> {
+    let Some(source) = args
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= MAX_SOURCE_BYTES)
+    else {
+        return Err(ToolFailure::invalid_args(
+            "codemode",
+            format!("requires non-empty string `source` (at most {MAX_SOURCE_BYTES} bytes)"),
+        ));
+    };
+    let inputs = args.get("inputs").cloned().unwrap_or_else(|| json!({}));
+    if !inputs.is_object() {
+        return Err(ToolFailure::invalid_args(
+            "codemode",
+            "`inputs` must be a JSON object",
+        ));
+    }
+    let inputs_len = serde_json::to_vec(&inputs)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if inputs_len > MAX_INPUTS_BYTES {
+        return Err(ToolFailure::invalid_args(
+            "codemode",
+            format!("`inputs` exceeds {MAX_INPUTS_BYTES} bytes"),
+        ));
+    }
+    let language = ScriptLanguage::resolve(args.get("language").and_then(Value::as_str), source)
+        .map_err(|msg| ToolFailure::invalid_args("codemode", msg))?;
+    Ok(ParsedCodemodeArgs {
+        source: source.to_string(),
+        inputs,
+        language,
+    })
+}
+
+/// Shared execution budget across a root `codemode` call and any nested `codemode` calls.
+struct InMemoryBudget {
+    runs: u32,
+    calls: u32,
+}
+
+fn provenance_rank(p: &Provenance) -> u8 {
+    match p {
+        Provenance::Harness => 0,
+        Provenance::Child => 1,
+        Provenance::Remote { .. } => 2,
+    }
+}
+
+pub fn merge_provenance(target: &mut Provenance, incoming: &Provenance) {
+    if provenance_rank(incoming) > provenance_rank(target) {
+        *target = incoming.clone();
+    }
+}
+
+/// Execute `codemode` in-memory for non-durable sessions (`bee repl`, `bee run`, `bee acp`).
+pub(crate) async fn execute_in_memory(
+    registry: &ToolRegistry,
+    arguments: Value,
+    sandbox: &Sandbox,
+) -> ToolResult {
+    let mut budget = InMemoryBudget { runs: 0, calls: 0 };
+    execute_in_memory_level(registry, arguments, sandbox, 1, &mut budget).await
+}
+
+fn execute_in_memory_level<'a>(
+    registry: &'a ToolRegistry,
+    arguments: Value,
+    sandbox: &'a Sandbox,
+    depth: usize,
+    budget: &'a mut InMemoryBudget,
+) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_DEPTH {
+            return ToolFailure::precondition(
+                format!("codemode nesting depth exceeded (max {MAX_DEPTH})"),
+                "Flatten nested codemode calls into a single script.",
+            )
+            .into_tool_result();
+        }
+        let parsed = match parse_args(&arguments) {
+            Ok(p) => p,
+            Err(fail) => return fail.into_tool_result(),
+        };
+        let tool_names: Vec<String> = registry
+            .codemode_catalog()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut request = Request::Start {
+            source: parsed.source,
+            inputs: parsed.inputs,
+            visual: false,
+            tools: tool_names,
+        };
+        let mut taint = Provenance::Harness;
+
+        loop {
+            if budget.runs >= MAX_RUNS {
+                return ToolFailure::precondition(
+                    format!("codemode VM invocation budget exhausted (max {MAX_RUNS})"),
+                    "Batch tool calls with Promise.all or reduce script round-trips.",
+                )
+                .into_tool_result();
+            }
+            budget.runs += 1;
+
+            let response = match script::execute(parsed.language, request, sandbox).await {
+                Ok(resp) => resp,
+                Err(msg) => {
+                    return ToolFailure::execution_failed(format!("codemode: {msg}"), true)
+                        .into_tool_result();
+                }
+            };
+
+            match response {
+                Response::Complete { value } => {
+                    let mut payload = json!({
+                        "status": "completed",
+                        "language": parsed.language.label(),
+                        "value": value,
+                    });
+                    if parsed.language.is_deprecated() {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "deprecation_warning".into(),
+                                Value::String(
+                                    "Python codemode is deprecated; prefer TypeScript (default)."
+                                        .into(),
+                                ),
+                            );
+                        }
+                    }
+                    let summary = serde_json::to_string(&payload).unwrap_or_default();
+                    let mut out = ToolResult::ok(summary);
+                    out.data = Some(value);
+                    out.provenance = taint;
+                    return out;
+                }
+                Response::Error { message } => {
+                    let mut out =
+                        ToolFailure::execution_failed(format!("codemode: {message}"), true)
+                            .into_tool_result();
+                    out.provenance = taint;
+                    return out;
+                }
+                Response::Call {
+                    name,
+                    arguments,
+                    snapshot,
+                } => {
+                    let res = dispatch_guest_call(
+                        registry, &name, arguments, sandbox, depth, budget, &mut taint,
+                    )
+                    .await;
+                    request = Request::Resume {
+                        snapshot,
+                        result: format_codemode_result(&res),
+                    };
+                }
+                Response::Batch { calls, snapshot } => {
+                    if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
+                        return ToolFailure::invalid_args(
+                            "codemode",
+                            format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
+                        )
+                        .into_tool_result();
+                    }
+                    let mut results = Vec::with_capacity(calls.len());
+                    for proposed in calls {
+                        let res = dispatch_guest_call(
+                            registry,
+                            &proposed.name,
+                            proposed.arguments,
+                            sandbox,
+                            depth,
+                            budget,
+                            &mut taint,
+                        )
+                        .await;
+                        results.push(format_codemode_result(&res));
+                    }
+                    request = Request::Resume {
+                        snapshot,
+                        result: Value::Array(results),
+                    };
+                }
+            }
+        }
+    })
+}
+
+async fn dispatch_guest_call(
+    registry: &ToolRegistry,
+    name: &str,
+    arguments: Value,
+    sandbox: &Sandbox,
+    depth: usize,
+    budget: &mut InMemoryBudget,
+    taint: &mut Provenance,
+) -> ToolResult {
+    if budget.calls >= MAX_CALLS {
+        return ToolFailure::precondition(
+            format!("codemode inner tool-call budget exhausted (max {MAX_CALLS})"),
+            "Narrow the script scope or batch fewer calls.",
+        )
+        .into_tool_result();
+    }
+    budget.calls += 1;
+
+    if name == "codemode" {
+        let res = execute_in_memory_level(registry, arguments, sandbox, depth + 1, budget).await;
+        merge_provenance(taint, &res.provenance);
+        return res;
+    }
+
+    if !registry.is_codemode_callable(name) {
+        return ToolFailure::not_granted(
+            format!("tool '{name}' is not available inside codemode"),
+            Some(
+                "Inspect the `tools` declaration in the codemode schema for available tools."
+                    .into(),
+            ),
+        )
+        .into_tool_result();
+    }
+
+    let call = ToolCall {
+        id: format!("codemode-d{depth}-c{}", budget.calls),
+        name: name.to_string(),
+        arguments,
+        signature: None,
+    };
+    let res = registry.execute(&call, sandbox).await;
+    merge_provenance(taint, &res.provenance);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::runtime::{ToolContext, TypedOutput, TypedTool, TypedToolAdapter};
+    use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EchoInput {
+        value: String,
+    }
+
+    #[derive(Serialize)]
+    struct EchoOutput {
+        upper: String,
+        calls: usize,
+    }
+
+    struct EchoAppendTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl TypedTool for EchoAppendTool {
+        type Input = EchoInput;
+        type Output = EchoOutput;
+
+        fn name(&self) -> &'static str {
+            "echo_append"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "echo_append".into(),
+                description: "Append an uppercased value idempotently.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "value": { "type": "string" } },
+                    "required": ["value"]
+                }),
+            }
+        }
+
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::IdempotentAppend
+        }
+
+        async fn execute(
+            &self,
+            input: Self::Input,
+            _ctx: &ToolContext,
+            _sandbox: &Sandbox,
+        ) -> Result<TypedOutput<Self::Output>, ToolFailure> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let upper = input.value.to_uppercase();
+            Ok(TypedOutput::ok(
+                EchoOutput {
+                    upper: upper.clone(),
+                    calls: n,
+                },
+                format!("echoed {upper}"),
+            )
+            .with_changed(true))
+        }
+    }
+
+    #[test]
+    fn codemode_schema_uses_compact_ts_declarations_and_excludes_session_control() {
+        let registry = crate::tools::registry_for(
+            &[
+                "read_file".into(),
+                "search".into(),
+                "codemode".into(),
+                "finish".into(),
+                "ask_user".into(),
+            ],
+            None,
+        );
+        let schema = registry
+            .schemas()
+            .into_iter()
+            .find(|s| s.name == "codemode")
+            .expect("codemode schema advertised");
+        assert!(schema.description.contains("read_file("));
+        assert!(schema.description.contains("search("));
+        assert!(!schema.description.contains("finish("));
+        assert!(!schema.description.contains("ask_user("));
+        assert!(!schema.description.contains("codemode("));
+    }
+
+    #[tokio::test]
+    async fn typed_tool_adapter_deduplicates_idempotent_append_calls() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::new().with(Box::new(TypedToolAdapter(EchoAppendTool {
+            calls: Arc::clone(&counter),
+        })));
+        let sandbox = Sandbox::host(Vec::new());
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "echo_append".into(),
+            arguments: json!({ "value": "hello" }),
+            signature: None,
+        };
+        let first = registry.execute(&call, &sandbox).await;
+        assert!(!first.is_error);
+        assert_eq!(first.changed, Some(true));
+        assert_eq!(first.data, Some(json!({ "upper": "HELLO", "calls": 1 })));
+
+        // Identical repeat hits central IdempotencyCache without re-executing the tool.
+        let second = registry.execute(&call, &sandbox).await;
+        assert!(!second.is_error);
+        assert_eq!(second.changed, Some(false));
+        assert_eq!(second.data, Some(json!({ "upper": "HELLO", "calls": 1 })));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        // Invalid args produce uniform ToolFailure metadata.
+        let bad = ToolCall {
+            id: "c2".into(),
+            name: "echo_append".into(),
+            arguments: json!({ "wrong": 1 }),
+            signature: None,
+        };
+        let err = registry.execute(&bad, &sandbox).await;
+        assert!(err.is_error);
+        let failure = err.failure.expect("typed ToolFailure attached");
+        assert_eq!(failure.kind, crate::tools::ToolFailureKind::InvalidArgs);
+        assert!(failure.retryable);
+    }
+
+    #[test]
+    fn parse_args_defaults_to_ts_and_falls_back_to_deprecated_python() {
+        let ts = parse_args(&json!({
+            "source": "const r = await tools.read_file({ path: 'a' }); return r.data;"
+        }))
+        .expect("ts parses");
+        assert_eq!(ts.language, ScriptLanguage::TypeScript);
+        assert!(!ts.language.is_deprecated());
+
+        let legacy_py = parse_args(&json!({
+            "source": "a = call_tool('read_file', {'path': 'a'})\na['content']"
+        }))
+        .expect("legacy python parses");
+        assert_eq!(legacy_py.language, ScriptLanguage::Python);
+        assert!(legacy_py.language.is_deprecated());
+    }
+}

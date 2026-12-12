@@ -294,6 +294,10 @@ impl Tool for RecordFinding {
         "record_finding"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::IdempotentAppend
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "record_finding".to_string(),
@@ -525,6 +529,10 @@ impl Default for ListFindings {
 impl Tool for ListFindings {
     fn name(&self) -> &'static str {
         "list_findings"
+    }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn schema(&self) -> ToolSchema {

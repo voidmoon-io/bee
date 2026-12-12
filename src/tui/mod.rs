@@ -1375,7 +1375,7 @@ mod tests {
         update(
             &mut app,
             Message::session(SessionEvent::ToolResult {
-                result: crate::tools::ToolResult::ok("pub mod render;\n"),
+                result: Box::new(crate::tools::ToolResult::ok("pub mod render;\n")),
                 audit: vec![],
             }),
         );

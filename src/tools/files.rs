@@ -16,6 +16,7 @@ use crate::fileops::{
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
 use crate::tools::exec::run_child;
+use crate::tools::runtime::EffectClass;
 use crate::tools::{Tool, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
 
@@ -148,13 +149,22 @@ struct ReadArgs {
 /// `{ path, offset?, limit? }` → `bee file-worker` with a read request on stdin.
 pub struct ReadFile;
 
+/// Extract a trailing `continue with offset=N` continuation offset from `read_file` text.
+fn extract_next_offset(content: &str) -> Option<usize> {
+    let marker = "continue with offset=";
+    let pos = content.rfind(marker)?;
+    let tail = &content[pos + marker.len()..];
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 #[async_trait::async_trait]
 impl Tool for ReadFile {
     fn name(&self) -> &'static str {
         "read_file"
     }
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
     }
     fn durable_contract(&self) -> crate::tools::ToolContract {
         read_only_contract()
@@ -194,6 +204,7 @@ impl Tool for ReadFile {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("read_file", e),
         };
+        let path = args.path.clone();
         let req = FileRequest::Read(ReadRequest {
             path: args.path,
             offset: args.offset,
@@ -201,7 +212,20 @@ impl Tool for ReadFile {
             max_bytes: Some(read_max_bytes()),
             structured_output: true,
         });
-        run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await
+        let mut res =
+            run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await;
+        if !res.is_error {
+            let next_offset = extract_next_offset(&res.content);
+            if let Some(next) = next_offset {
+                res.next_cursor = Some(json!({ "offset": next }));
+            }
+            res.data = Some(json!({
+                "path": path,
+                "text": res.content,
+                "next_offset": next_offset,
+            }));
+        }
+        res
     }
 }
 
@@ -221,6 +245,9 @@ pub struct EditFile;
 impl Tool for EditFile {
     fn name(&self) -> &'static str {
         "edit_file"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
     }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
@@ -253,6 +280,7 @@ impl Tool for EditFile {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("edit_file", e),
         };
+        let path = args.path.clone();
         let req = EditRequest {
             path: args.path,
             old_string: args.old_string,
@@ -260,7 +288,18 @@ impl Tool for EditFile {
             replace_all: args.replace_all,
             structured_output: true,
         };
-        run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await
+        let mut res =
+            run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
+        if !res.is_error {
+            let changed = !res.content.contains("unchanged");
+            res.changed = Some(changed);
+            res.data = Some(json!({
+                "path": path,
+                "changed": changed,
+                "message": res.content,
+            }));
+        }
+        res
     }
 }
 
@@ -272,6 +311,9 @@ pub struct EnsureLine;
 impl Tool for EnsureLine {
     fn name(&self) -> &'static str {
         "ensure_line"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
     }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
@@ -329,7 +371,18 @@ impl Tool for EnsureLine {
             Ok(r) => r,
             Err(e) => return ToolResult::invalid_args("ensure_line", e),
         };
-        run_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await
+        let path = req.path.clone();
+        let mut res = run_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await;
+        if !res.is_error {
+            let changed = !res.content.contains("unchanged");
+            res.changed = Some(changed);
+            res.data = Some(json!({
+                "path": path,
+                "changed": changed,
+                "message": res.content,
+            }));
+        }
+        res
     }
 }
 
@@ -347,6 +400,9 @@ pub struct WriteFile;
 impl Tool for WriteFile {
     fn name(&self) -> &'static str {
         "write_file"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
     }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
@@ -369,12 +425,24 @@ impl Tool for WriteFile {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("write_file", e),
         };
+        let path = args.path.clone();
         let req = WriteRequest {
             path: args.path,
             content: args.content,
             structured_output: true,
         };
-        run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await
+        let mut res =
+            run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await;
+        if !res.is_error {
+            let changed = !res.content.contains("unchanged");
+            res.changed = Some(changed);
+            res.data = Some(json!({
+                "path": path,
+                "changed": changed,
+                "message": res.content,
+            }));
+        }
+        res
     }
 }
 
@@ -386,8 +454,8 @@ impl Tool for ListDirectory {
     fn name(&self) -> &'static str {
         "list_directory"
     }
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
     }
     fn durable_contract(&self) -> crate::tools::ToolContract {
         read_only_contract()
@@ -406,8 +474,21 @@ impl Tool for ListDirectory {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("list_directory", e),
         };
+        let path = args.path.clone();
         let req = FileRequest::List(ListRequest { path: args.path });
-        run_file_worker("list_directory", &req, sandbox).await
+        let mut res = run_file_worker("list_directory", &req, sandbox).await;
+        if !res.is_error {
+            let entries: Vec<&str> = res
+                .content
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            res.data = Some(json!({
+                "path": path,
+                "entries": entries,
+            }));
+        }
+        res
     }
 }
 
@@ -430,8 +511,8 @@ impl Tool for Glob {
     fn name(&self) -> &'static str {
         "glob"
     }
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
     }
     fn durable_contract(&self) -> crate::tools::ToolContract {
         read_only_contract()
@@ -476,13 +557,30 @@ impl Tool for Glob {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("glob", e),
         };
+        let pattern = args.pattern.clone();
+        let path = args.path.clone().unwrap_or_else(|| ".".into());
         let req = FileRequest::Glob(GlobRequest {
             pattern: args.pattern,
             path: args.path,
             limit: args.limit,
             include_hidden: args.include_hidden.unwrap_or(false),
         });
-        run_file_worker("glob", &req, sandbox).await
+        let mut res = run_file_worker("glob", &req, sandbox).await;
+        if !res.is_error {
+            let paths: Vec<&str> = res
+                .content
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
+                .collect();
+            let count = paths.len();
+            res.data = Some(json!({
+                "pattern": pattern,
+                "path": path,
+                "paths": paths,
+                "count": count,
+            }));
+        }
+        res
     }
 }
 

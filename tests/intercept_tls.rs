@@ -435,3 +435,134 @@ fn walk(p: &Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// Read one complete HTTP/1.1 response with a Content-Length header from a keep-alive stream.
+async fn read_http_response(tls: &mut tokio_rustls::client::TlsStream<TcpStream>) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut byte))
+            .await
+            .expect("header read timed out")
+            .expect("header read io");
+        if n == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf).into_owned();
+    let cl: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if cl > 0 {
+        let mut body = vec![0u8; cl];
+        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut body))
+            .await
+            .expect("body read timed out")
+            .expect("body read io");
+        buf.extend_from_slice(&body);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn inspected_keepalive_tunnel_refuses_requests_after_credential_revocation() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    // Start a minimal keep-alive HTTP/1.1 TLS upstream (no `Connection: close` header) so hyper
+    // keeps the inspected client TLS tunnel open across multiple requests.
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https = upstream_listener.local_addr().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(ck.cert.der().to_vec())], key)
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((sock, _)) = upstream_listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut s) = acc.accept(sock).await else {
+                    return;
+                };
+                let mut req_buf = vec![0u8; 4096];
+                let _ = s.read(&mut req_buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let mut s = Session::start(
+        scope(
+            &format!(
+                "targets = [\"app.test:{}\"]\ninspect = [\"app.test\"]\ninsecure_upstream = [\"app.test\"]",
+                https.port()
+            ),
+            &[("app.test", "127.0.0.1")],
+        ),
+        &[("app.test", "127.0.0.1")],
+        &[],
+    )
+    .await;
+    let pem = s.icpt.ca_cert_pem().expect("session CA");
+    let mut tls = tls_through(
+        &mut s,
+        &format!("app.test:{}", https.port()),
+        "app.test",
+        roots_from_pem(&pem),
+    )
+    .await
+    .expect("TLS through proxy");
+
+    // Request 1 succeeds while the credential (`toolu_tls`) is live, keeping the TLS tunnel open.
+    tls.write_all(b"GET /live HTTP/1.1\r\nHost: app.test\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let first = read_http_response(&mut tls).await;
+    assert!(
+        first.starts_with("HTTP/1.1 200") && first.ends_with("ok"),
+        "expected 200 on live credential:\n{first}"
+    );
+
+    // Revoke the call's credential while the keep-alive tunnel remains open.
+    s.icpt.revoke("toolu_tls").await;
+
+    // Request 2 over the SAME already-established inspected tunnel must be refused with 407.
+    tls.write_all(b"GET /after-revoke HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let second = read_http_response(&mut tls).await;
+    assert!(
+        second.starts_with("HTTP/1.1 407"),
+        "revoked credential on keep-alive inspected tunnel must return 407:\n{second}"
+    );
+    let mut saw_refusal = false;
+    for _ in 0..50 {
+        if s.icpt
+            .take_events("toolu_tls")
+            .iter()
+            .any(|e| e.kind == bee::proxy_event::ProxyEventKind::RefusedBadCredential)
+        {
+            saw_refusal = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_refusal, "expected RefusedBadCredential proxy event");
+    upstream_task.abort();
+}

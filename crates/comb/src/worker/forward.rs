@@ -13,7 +13,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming};
@@ -32,6 +32,12 @@ use crate::diff::Edit;
 
 /// Request bodies above this are refused rather than buffered without bound.
 const MAX_FORWARD_REQUEST: usize = 64 * 1024 * 1024;
+/// Bound for upstream TCP connect and TLS handshake on forwarded/tunnelled connections.
+pub(super) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound for upstream HTTP/1.1 client handshake.
+const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound for receiving upstream HTTP response headers (TTFB).
+const UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn handle(
     worker: Arc<Worker>,
@@ -373,7 +379,7 @@ async fn relay(
     let req_body_rec = body[..body.len().min(cap)].to_vec();
     rec.req_truncated = body.len() > cap;
 
-    let fail = |rec: &mut ExchangeRecord, reason: String| {
+    let fail_with = |rec: &mut ExchangeRecord, status: StatusCode, reason: String| {
         rec.outcome = Outcome::Failed {
             reason: reason.clone(),
         };
@@ -387,43 +393,75 @@ async fn relay(
                 Vec::new(),
             ],
         );
-        text(
-            StatusCode::BAD_GATEWAY,
-            &format!("bee proxy: upstream {reason}\n"),
-        )
+        text(status, &format!("bee proxy: upstream {reason}\n"))
     };
+    let fail =
+        |rec: &mut ExchangeRecord, reason: String| fail_with(rec, StatusCode::BAD_GATEWAY, reason);
 
     let io: Box<dyn Io> = match &upstream {
-        Upstream::Plain(addr) => match tokio::net::TcpStream::connect(addr).await {
-            Ok(s) => {
+        Upstream::Plain(addr) => match tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
                 Box::new(s)
             }
-            Err(e) => return fail(&mut rec, format!("connect failed: {e}")),
+            Ok(Err(e)) => return fail(&mut rec, format!("connect failed: {e}")),
+            Err(_) => {
+                return fail_with(
+                    &mut rec,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "connect timed out after {}s",
+                        UPSTREAM_CONNECT_TIMEOUT.as_secs()
+                    ),
+                )
+            }
         },
         Upstream::Tls {
             addr,
             sni,
             insecure,
         } => {
-            let tcp = match tokio::net::TcpStream::connect(addr).await {
-                Ok(s) => s,
-                Err(e) => return fail(&mut rec, format!("connect failed: {e}")),
-            };
-            let _ = tcp.set_nodelay(true);
-            match super::raw::tls_connect(
-                tcp,
-                &super::raw::TlsUpstream {
-                    server_name: sni.clone(),
-                    insecure: *insecure,
-                },
+            let tcp = match tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                tokio::net::TcpStream::connect(addr),
             )
             .await
             {
-                Ok(t) => Box::new(t),
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return fail(&mut rec, format!("connect failed: {e}")),
+                Err(_) => {
+                    return fail_with(
+                        &mut rec,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "connect timed out after {}s",
+                            UPSTREAM_CONNECT_TIMEOUT.as_secs()
+                        ),
+                    )
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            match tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                super::raw::tls_connect(
+                    tcp,
+                    &super::raw::TlsUpstream {
+                        server_name: sni.clone(),
+                        insecure: *insecure,
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(Ok(t)) => Box::new(t),
                 // The client was offered HTTP/1.1 only; an upstream that will speak nothing else
                 // is reported as such, never silently downgraded or passed through (research R18).
-                Err(e)
+                Ok(Err(e))
                     if e.contains("NoApplicationProtocol")
                         || e.contains("no_application_protocol") =>
                 {
@@ -432,28 +470,63 @@ async fn relay(
                         "upstream_protocol_unsupported (HTTP/1.1 only)".into(),
                     )
                 }
-                Err(e) => return fail(&mut rec, e),
+                Ok(Err(e)) => return fail(&mut rec, e),
+                Err(_) => {
+                    return fail_with(
+                        &mut rec,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "TLS handshake timed out after {}s",
+                            UPSTREAM_CONNECT_TIMEOUT.as_secs()
+                        ),
+                    )
+                }
             }
         }
     };
     rec.timing.connect_ms = Some(t0.elapsed().as_millis() as u64);
-    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
-        .preserve_header_case(true)
-        .handshake::<_, Full<Bytes>>(TokioIo::new(io))
-        .await
+    let (mut sender, conn) = match tokio::time::timeout(
+        UPSTREAM_HANDSHAKE_TIMEOUT,
+        hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .handshake::<_, Full<Bytes>>(TokioIo::new(io)),
+    )
+    .await
     {
-        Ok(v) => v,
-        Err(e) => return fail(&mut rec, format!("handshake failed: {e}")),
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return fail(&mut rec, format!("handshake failed: {e}")),
+        Err(_) => {
+            return fail_with(
+                &mut rec,
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "handshake timed out after {}s",
+                    UPSTREAM_HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            )
+        }
     };
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let resp = match sender
-        .send_request(Request::from_parts(parts, Full::new(body)))
-        .await
+    let resp = match tokio::time::timeout(
+        UPSTREAM_RESPONSE_TIMEOUT,
+        sender.send_request(Request::from_parts(parts, Full::new(body))),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return fail(&mut rec, format!("request failed: {e}")),
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return fail(&mut rec, format!("request failed: {e}")),
+        Err(_) => {
+            return fail_with(
+                &mut rec,
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "response timed out after {}s",
+                    UPSTREAM_RESPONSE_TIMEOUT.as_secs()
+                ),
+            )
+        }
     };
     rec.timing.ttfb_ms = Some(t0.elapsed().as_millis() as u64);
     rec.status = Some(resp.status().as_u16());

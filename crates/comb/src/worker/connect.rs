@@ -33,6 +33,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn handle(
     worker: Arc<Worker>,
     ctx: WireCtx,
+    token: String,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let Some((host, port)) = req
@@ -109,10 +110,38 @@ pub async fn handle(
             let Ok(tls) = tokio_rustls::TlsAcceptor::from(cfg).accept(io).await else {
                 return;
             };
-            let (w, c) = (worker.clone(), ctx.clone());
+            let (w, c, tok) = (worker.clone(), ctx.clone(), token.clone());
             let svc = hyper::service::service_fn(move |req| {
-                let (w, c, h, n) = (w.clone(), c.clone(), host.clone(), name.clone());
+                let (w, c, tok, h, n) = (
+                    w.clone(),
+                    c.clone(),
+                    tok.clone(),
+                    host.clone(),
+                    name.clone(),
+                );
                 async move {
+                    // Re-verify credential liveness on every request inside an inspected HTTPS
+                    // keep-alive tunnel so a revoked per-call credential cannot be reused over an
+                    // already-established TLS connection.
+                    if w.credential(&tok).is_none() {
+                        let r = Refusal {
+                            kind: ProxyEventKind::RefusedBadCredential,
+                            host: h,
+                            port,
+                            detail: serde_json::Value::Null,
+                        };
+                        w.refuse(&r, Some(&c.call_id));
+                        let mut resp = refusal_response(&r);
+                        resp.headers_mut().insert(
+                            "proxy-authenticate",
+                            hyper::header::HeaderValue::from_static("Basic realm=\"bee\""),
+                        );
+                        resp.headers_mut().insert(
+                            hyper::header::CONNECTION,
+                            hyper::header::HeaderValue::from_static("close"),
+                        );
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
                     Ok::<_, std::convert::Infallible>(
                         super::forward::handle_inspected(w, c, h, port, n, req).await,
                     )
@@ -127,9 +156,15 @@ pub async fn handle(
 
         let outcome;
         let (mut up_n, mut down_n) = (0u64, 0u64);
-        match tokio::net::TcpStream::connect(addr).await {
-            Err(e) => outcome = format!("connect_failed: {e}"),
-            Ok(mut upstream) => {
+        match tokio::time::timeout(
+            super::forward::UPSTREAM_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Err(_) => outcome = "connect_timed_out".to_string(),
+            Ok(Err(e)) => outcome = format!("connect_failed: {e}"),
+            Ok(Ok(mut upstream)) => {
                 let _ = upstream.set_nodelay(true);
                 if upstream.write_all(&hello).await.is_err() {
                     outcome = "upstream_write_failed".to_string();

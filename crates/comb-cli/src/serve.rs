@@ -37,6 +37,7 @@ pub async fn run(opts: ServeOptions) -> Result<(), String> {
         c.args(["worker", "--session", &sid]);
         Ok(c)
     });
+    let ca_bundle_path = (!opts.http_scope.inspect.is_empty()).then(|| opts.ca_bundle.clone());
     let icpt = Interceptor::start(
         InterceptorConfig {
             session_id: opts.session_id.clone(),
@@ -48,22 +49,14 @@ pub async fn run(opts: ServeOptions) -> Result<(), String> {
             resolver: comb::sidecar::system_resolver(),
             admit: None,
             attribution: None,
+            ca_bundle: ca_bundle_path.clone(),
         },
         opts.listener,
         spawn,
     )
     .await?;
 
-    let ca_bundle = match icpt.ca_cert_pem() {
-        Some(pem) => match comb::client::write_ca_bundle(&opts.ca_bundle, &pem) {
-            Ok(()) => Some(opts.ca_bundle.clone()),
-            Err(e) => {
-                icpt.shutdown().await;
-                return Err(e);
-            }
-        },
-        None => None,
-    };
+    let ca_bundle = ca_bundle_path;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     // `Value::Null` ends the writer: the event sink keeps a sender alive inside the interceptor, so

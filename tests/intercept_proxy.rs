@@ -90,6 +90,15 @@ impl Proxy {
         resolver: HarnessResolver,
         admit: Option<Arc<dyn Admit>>,
     ) -> Proxy {
+        Proxy::start_with_options(scope, resolver, admit, None).await
+    }
+
+    async fn start_with_options(
+        scope: HttpScope,
+        resolver: HarnessResolver,
+        admit: Option<Arc<dyn Admit>>,
+        ca_bundle: Option<PathBuf>,
+    ) -> Proxy {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let session = format!("test-{}", std::process::id());
@@ -110,6 +119,7 @@ impl Proxy {
                 resolver,
                 admit,
                 attribution: None,
+                ca_bundle,
             },
             listener,
             spawn,
@@ -792,4 +802,90 @@ async fn a_dead_worker_restarts_once_then_fails_closed() {
     // A client that tries the proxy now is refused at once rather than left hanging.
     let r = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(p.addr())).await;
     assert!(matches!(r, Ok(Err(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn worker_restart_rewrites_ca_bundle_with_fresh_ca() {
+    let (_http, https, _fx) = vuln_target::start_with(true);
+    let https = https.unwrap();
+    let ca_dir = tempfile::tempdir().unwrap();
+    let bundle_path = ca_dir.path().join("ca-bundle.pem");
+    let sc = scope(
+        &format!(
+            "targets = [\"app.test:{}\"]\ninspect = [\"app.test\"]\ninsecure_upstream = [\"app.test\"]",
+            https.port(),
+        ),
+        &[("app.test", "127.0.0.1")],
+    );
+    let p = Proxy::start_with_options(
+        sc,
+        names_resolver(&[("app.test", "127.0.0.1")]),
+        None,
+        Some(bundle_path.clone()),
+    )
+    .await;
+
+    let ca_before = p.icpt.ca_cert_pem().expect("initial session CA");
+    let disk_before = std::fs::read_to_string(&bundle_path).expect("initial bundle written");
+    assert!(
+        disk_before.contains(&ca_before),
+        "initial ca-bundle.pem must contain initial CA"
+    );
+
+    let first_pid = p.icpt.worker_pid().await.unwrap();
+    p.icpt.kill_worker_for_test().await;
+    let mut restarted = false;
+    for _ in 0..200 {
+        if let Some(pid) = p.icpt.worker_pid().await {
+            if pid != first_pid && p.icpt.available().await {
+                restarted = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(restarted, "proxy worker restarted once");
+
+    let ca_after = p.icpt.ca_cert_pem().expect("restarted session CA");
+    assert_ne!(
+        ca_before, ca_after,
+        "restarted worker mints a fresh ephemeral CA"
+    );
+    let disk_after = std::fs::read_to_string(&bundle_path).expect("bundle rewritten on restart");
+    assert!(
+        disk_after.contains(&ca_after),
+        "ca-bundle.pem must be rewritten with the restarted worker's CA"
+    );
+    assert!(
+        !disk_after.contains(&ca_before),
+        "stale CA from dead worker must be replaced"
+    );
+}
+
+#[tokio::test]
+async fn unattributed_407_events_are_bounded_in_memory() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        names_resolver(&[]),
+    )
+    .await;
+
+    for _ in 0..270 {
+        let resp = through(
+            p.addr(),
+            get(&format!("http://127.0.0.1:{}/echo", http.port()), None),
+        )
+        .await;
+        assert_eq!(status(&resp), 407);
+    }
+    // Give the reader loop a moment to drain the last few frames.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let evs = p.icpt.take_events("");
+    assert!(!evs.is_empty());
+    assert!(
+        evs.len() <= 256,
+        "unattributed 407 events must stay bounded, got {}",
+        evs.len()
+    );
 }

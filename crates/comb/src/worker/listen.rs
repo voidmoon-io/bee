@@ -35,7 +35,7 @@ pub async fn serve_conn(worker: Arc<Worker>, sock: tokio::net::TcpStream) {
 
 async fn handle(worker: Arc<Worker>, req: Request<Incoming>) -> Response<ProxyBody> {
     let (host, port) = destination(&req);
-    let Some(ctx) = authenticate(&worker, &req) else {
+    let Some((ctx, token)) = authenticate(&worker, &req) else {
         let r = Refusal {
             kind: ProxyEventKind::RefusedBadCredential,
             host: host.clone(),
@@ -52,7 +52,7 @@ async fn handle(worker: Arc<Worker>, req: Request<Incoming>) -> Response<ProxyBo
     };
 
     if req.method() == Method::CONNECT {
-        return super::connect::handle(worker, ctx, req).await;
+        return super::connect::handle(worker, ctx, token, req).await;
     }
     let ws = req
         .headers()
@@ -89,13 +89,13 @@ fn destination(req: &Request<Incoming>) -> (String, u16) {
     }
 }
 
-/// The live call this request's credential belongs to.
-fn authenticate(worker: &Worker, req: &Request<Incoming>) -> Option<WireCtx> {
+/// The live call and token this request's credential belongs to.
+fn authenticate(worker: &Worker, req: &Request<Incoming>) -> Option<(WireCtx, String)> {
     let (user, token) = credentials(req)?;
     let ctx = worker.credential(&token)?;
     // The token is the secret; the call id must still agree with what it was issued to, so a token
     // can never be replayed under a different call's name.
-    (ctx.call_id == user).then_some(ctx)
+    (ctx.call_id == user).then_some((ctx, token))
 }
 
 /// `(call_id, token)` from `Proxy-Authorization: Basic …`, or from absolute-form URI userinfo.

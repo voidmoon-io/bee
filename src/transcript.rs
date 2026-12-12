@@ -359,6 +359,8 @@ pub enum NoteKind {
     StuckPolicy,
     /// The run ends only through the finish tool (025 FR-035).
     FinishRequired,
+    /// In-episode exit gate: required tools must succeed before stopping cleanly (MOON-378).
+    ExitGate,
     /// Lessons about the target from earlier episodes (harness-factory 04).
     Lessons,
 }

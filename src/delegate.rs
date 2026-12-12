@@ -667,6 +667,8 @@ async fn run_inner(
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
     };
     let child_cfg = Delegation {
         depth,

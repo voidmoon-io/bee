@@ -8,15 +8,17 @@
 //!   attenuated subagent stages, bounded `foreach` fan-out, shared `Budget` + `SpendCap`, and
 //!   atomic stage checkpoints for crash/`--resume`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
+use serde_json::Value;
 
 use bee::workflow::{
-    run_workflow, validate_workflow_file, LiveAgentExecutor, StageKind, ValidateOptions,
-    WorkflowRunOptions, WorkflowRunStatus, WorkflowStore,
+    parse_cli_input_value, run_workflow, validate_workflow_file, LiveAgentExecutor, StageKind,
+    ValidateOptions, WorkflowRunOptions, WorkflowRunStatus, WorkflowSpec, WorkflowStore,
 };
 
 use crate::app::config::{self, Flags};
@@ -49,7 +51,7 @@ pub enum WorkflowCmd {
         json: bool,
     },
     /// Execute a declarative multi-stage workflow with atomic stage checkpoints.
-    Run(WorkflowRunArgs),
+    Run(Box<WorkflowRunArgs>),
 }
 
 #[derive(Args, Debug)]
@@ -68,6 +70,18 @@ pub struct WorkflowRunArgs {
     /// Override checkpoint directory (defaults to `$XDG_STATE_HOME/bee/workflows`).
     #[arg(long)]
     pub checkpoint_dir: Option<PathBuf>,
+    /// Override directory for persisted agent stage transcripts (MOON-378).
+    #[arg(long)]
+    pub transcript_dir: Option<PathBuf>,
+    /// Working directory for workflow stages (defaults to `[workflow].workdir`, else caller cwd, MOON-379).
+    #[arg(long)]
+    pub workdir: Option<PathBuf>,
+    /// Typed runtime input override (`KEY=VALUE`, repeatable, MOON-379).
+    #[arg(long = "input", value_name = "KEY=VALUE")]
+    pub input: Vec<String>,
+    /// Runtime inputs as a JSON object string or `@path/to/inputs.json` (MOON-379).
+    #[arg(long = "input-json", value_name = "JSON|@FILE")]
+    pub input_json: Option<String>,
     /// Stable run ID for checkpointing (auto-generated if omitted).
     #[arg(long, conflicts_with = "resume")]
     pub run_id: Option<String>,
@@ -80,6 +94,12 @@ pub struct WorkflowRunArgs {
     /// Sandbox enforcement backend (`ebpf`, `landlock`, `seatbelt`, `host`).
     #[arg(long, value_name = "BACKEND")]
     pub sandbox: Option<bee_userspace::SandboxBackend>,
+    /// Accept `[policy.http]` interception enforced by the proxy alone.
+    #[arg(long)]
+    pub http_scope_advisory: bool,
+    /// Accept `[policy.siem]` telemetry worker confinement in user space only.
+    #[arg(long)]
+    pub siem_scope_advisory: bool,
     /// Write the JSON workflow report to this file instead of stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -104,7 +124,7 @@ pub fn main(args: WorkflowArgs) -> ExitCode {
                     return ExitCode::from(EX_SOFTWARE);
                 }
             };
-            runtime.block_on(run_workflow_cmd(run_args))
+            runtime.block_on(run_workflow_cmd(*run_args))
         }
     }
 }
@@ -179,6 +199,22 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             }
         };
 
+    // Parse and validate CLI `--input-json` + `--input key=value` against `[inputs]` before
+    // building any model client or sandbox scope (MOON-379).
+    let raw_inputs = match parse_workflow_inputs(&spec, args.input_json.as_deref(), &args.input) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    if let Err(errs) = spec.resolve_inputs(&raw_inputs) {
+        for e in errs {
+            eprintln!("{CMD}: {e}");
+        }
+        return ExitCode::from(EX_USAGE);
+    }
+
     let has_policy = args.policy.is_some() || spec.stages.values().any(|s| s.policy.is_some());
     let enforcement =
         match session::resolve_enforcement(has_policy, args.policy.is_some(), requested_sandbox) {
@@ -210,8 +246,14 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
 
     // Only construct an LLM model if the workflow actually contains an `agent` stage!
     let has_agent_stage = spec.stages.values().any(|s| s.kind == StageKind::Agent);
-    let (agent_executor, strip_env, delegation_max_concurrent) = if has_agent_stage {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let requests_siem = spec.stages.values().any(|s| {
+        s.tools
+            .iter()
+            .chain(s.tool.iter())
+            .any(|t| bee::tools::SIEM_TOOLS.contains(&t.as_str()))
+    });
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (agent_executor, strip_env, delegation_max_concurrent, siem) = if has_agent_stage {
         let flags = Flags {
             config: args.config.clone(),
             provider: args.provider.clone(),
@@ -231,23 +273,64 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             Err(e) => return session::fail(CMD, &e),
         };
         let mut strip = session::strip_vars(built.key_env.as_deref());
-        for p in cfg.providers.values() {
-            if !p.api_key_env.is_empty() {
-                strip.push(p.api_key_env.clone());
+        for var in &built.extra_key_envs {
+            if !strip.contains(var) {
+                strip.push(var.clone());
             }
         }
         let (_, max_conc) = cfg.delegation.resolve();
+        let context_inputs = bee::context::ContextInputs {
+            config: cfg.context,
+            provider_window: cfg.provider.context_window,
+            max_tokens: cfg.provider.max_tokens,
+        };
+        let siem_cfg = if requests_siem || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
+        {
+            cfg.siem.clone()
+        } else {
+            Default::default()
+        };
         let exec: Arc<dyn bee::workflow::AgentStageExecutor> = Arc::new(LiveAgentExecutor {
             model: Arc::from(built.model),
+            models: built.models,
+            provider_configs: cfg.providers.clone(),
             enforcement,
             strip_env: strip.clone(),
+            siem: siem_cfg.clone(),
+            context: context_inputs,
+            stuck: cfg.stuck,
+            siem_scope_advisory: args.siem_scope_advisory,
+            http_scope_advisory: args.http_scope_advisory,
         });
-        (Some(exec), strip, max_conc)
+        (Some(exec), strip, max_conc, siem_cfg)
     } else {
+        let siem_cfg = if requests_siem || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
+        {
+            let flags = Flags {
+                config: args.config.clone(),
+                ..Flags::default()
+            };
+            match config::resolve_siem(&cwd, &flags) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{CMD}: {e}");
+                    return ExitCode::from(EX_USAGE);
+                }
+            }
+        } else {
+            Default::default()
+        };
+        let mut strip = bee::sandbox::key_vars(None);
+        for var in siem_cfg.credential_env_vars() {
+            if !strip.contains(&var) {
+                strip.push(var);
+            }
+        }
         (
             None,
-            bee::sandbox::key_vars(None),
+            strip,
             bee::delegate::DEFAULT_MAX_CONCURRENT as usize,
+            siem_cfg,
         )
     };
 
@@ -270,15 +353,22 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
 
     let opts = WorkflowRunOptions {
         workflow_dir,
+        workdir: args.workdir,
+        inputs: raw_inputs,
         parent_policy,
         validate_opts,
         checkpoint_store,
+        transcript_dir: args.transcript_dir,
         run_id,
         resume,
         delegation_max_concurrent,
         agent_executor,
         enforcement,
         strip_env,
+        siem,
+        siem_scope_advisory: args.siem_scope_advisory,
+        http_scope_advisory: args.http_scope_advisory,
+        trigger_context: None,
         deterministic_registry: None,
         stop_after_stage: None,
     };
@@ -313,4 +403,46 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         WorkflowRunStatus::Blocked => ExitCode::from(bee::episode::EXIT_INCOMPLETE),
         WorkflowRunStatus::Failed | WorkflowRunStatus::Running => ExitCode::from(EX_DATAERR),
     }
+}
+
+/// Parse `--input-json <JSON|@file>` and repeatable `--input key=value` overrides into a map of
+/// typed JSON values according to `spec.inputs` (MOON-379).
+pub fn parse_workflow_inputs(
+    spec: &WorkflowSpec,
+    input_json: Option<&str>,
+    kv_pairs: &[String],
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut map = BTreeMap::new();
+    if let Some(raw_or_file) = input_json {
+        let json_text = if let Some(path) = raw_or_file.strip_prefix('@') {
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read --input-json file '{path}': {e}"))?
+        } else {
+            raw_or_file.to_string()
+        };
+        let parsed: Value =
+            serde_json::from_str(&json_text).map_err(|e| format!("invalid --input-json: {e}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "--input-json must be a JSON object".to_string())?;
+        for (k, v) in obj {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    for pair in kv_pairs {
+        let Some((key, raw_val)) = pair.split_once('=') else {
+            return Err(format!("invalid --input '{pair}': expected KEY=VALUE"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("invalid --input '{pair}': key must not be empty"));
+        }
+        let val = match spec.inputs.get(key) {
+            Some(schema) => parse_cli_input_value(&schema.kind, raw_val)
+                .map_err(|e| format!("invalid --input '{key}': {e}"))?,
+            None => Value::String(raw_val.to_string()),
+        };
+        map.insert(key.to_string(), val);
+    }
+    Ok(map)
 }

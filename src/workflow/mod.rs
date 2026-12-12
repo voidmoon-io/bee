@@ -11,16 +11,19 @@ pub mod store;
 pub mod validate;
 
 pub use bee_core::workflow::{
-    check_output_schema, evaluate_transitions, OutputSchema, StageKind, StageSpec, StageStatus,
-    TransitionRule, WorkflowSpec, WorkflowSpecError,
+    check_output_schema, effective_agent_tools, evaluate_transitions, parse_cli_input_value,
+    InputSpec, OutputSchema, StageKind, StageSpec, StageStatus, TransitionRule, WorkflowSpec,
+    WorkflowSpecError,
 };
 pub use runner::{
-    build_framed_agent_task, extract_json_output, run_workflow, AgentStageExecutor,
-    AgentStageInput, AgentStageOutput, LiveAgentExecutor, WorkflowRunError, WorkflowRunOptions,
-    WorkflowRunReport,
+    build_framed_agent_task, build_framed_agent_task_with_context, extract_json_output,
+    extract_stage_feedback, run_workflow, AgentStageExecutor, AgentStageInput, AgentStageOutput,
+    LiveAgentExecutor, WorkflowRunError, WorkflowRunOptions, WorkflowRunReport,
+    WorkflowTriggerContext,
 };
 pub use store::{
-    CheckpointError, StageRecord, WorkflowCheckpoint, WorkflowRunStatus, WorkflowStore,
+    CheckpointError, StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus,
+    WorkflowStore,
 };
 pub use validate::{
     validate_workflow, validate_workflow_file, ValidateOptions, WorkflowValidationReport,

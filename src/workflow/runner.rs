@@ -25,7 +25,9 @@ use tokio::task::JoinSet;
 use crate::delegate::{Budget, DEFAULT_MAX_CONCURRENT, HARD_MAX_CONCURRENT};
 use crate::episode::{run_loop, LoopOptions};
 use crate::metrics::Recorder;
-use crate::provider::framing::{frame_untrusted, NonceCache, UNTRUSTED_DATA_CLAUSE};
+use crate::provider::framing::{
+    frame_untrusted, sanitize_for_nonce, NonceCache, UNTRUSTED_DATA_CLAUSE,
+};
 use crate::provider::{Model, Usage};
 use crate::sandbox::Sandbox;
 use crate::scenario::Scenario;
@@ -33,10 +35,12 @@ use crate::session::history::generate_session_id;
 use crate::session::{EntryPoint, SessionSpec};
 use crate::spend::SpendCap;
 use crate::tools::ToolRegistry;
-use crate::transcript::EpisodeStatus;
+use crate::transcript::{EpisodeStatus, EpisodeTranscript};
 
 use super::deterministic::run_deterministic_stage;
-use super::store::{StageRecord, WorkflowCheckpoint, WorkflowRunStatus, WorkflowStore};
+use super::store::{
+    StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus, WorkflowStore,
+};
 use super::validate::{resolve_rel, validate_workflow, ValidateOptions};
 
 #[derive(Debug, Error)]
@@ -57,6 +61,18 @@ pub enum WorkflowRunError {
     SpendCapReached { spent: f64, limit: f64 },
 }
 
+/// Structured trigger payload + pre-framed untrusted envelope injected when a workflow is woken
+/// by a `wake.workflow` trigger (MOON-381).
+#[derive(Debug, Clone)]
+pub struct WorkflowTriggerContext {
+    pub trigger_name: String,
+    /// Structured JSON payload exposed to deterministic stages as `inputs.trigger`.
+    pub structured_payload: Value,
+    /// Nonced `<untrusted-data source="trigger:<name>" nonce="...">...</untrusted-data>`
+    /// envelope appended to `agent` stage prompts.
+    pub framed_envelope: String,
+}
+
 /// Final structured report emitted by [`run_workflow`].
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkflowRunReport {
@@ -70,6 +86,9 @@ pub struct WorkflowRunReport {
     pub spent_usd: f64,
     pub turns_remaining: u32,
     pub resumed_from_checkpoint: bool,
+    /// Accepted (`!is_error`) `feedback` tool calls collected across all agent stages (MOON-378).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback: Vec<StageFeedback>,
 }
 
 /// Input handed to an [`AgentStageExecutor`] for one agent stage (or one `foreach` item).
@@ -79,16 +98,32 @@ pub struct AgentStageInput {
     pub stage_id: String,
     pub stage: StageSpec,
     pub workflow_dir: PathBuf,
+    /// Effective working directory for this stage (MOON-379).
+    pub workdir: PathBuf,
     pub effective_policy: Option<Policy>,
     /// System prompt including [`UNTRUSTED_DATA_CLAUSE`] and optional operator `SKILL.md` body.
     pub system_prompt: String,
-    /// Task prompt with ALL upstream stage outputs wrapped in
-    /// `<untrusted-data source="workflow:<stage>" nonce="...">`.
+    /// Task prompt with ALL upstream stage outputs (and runtime inputs / trigger payload) wrapped
+    /// in nonced `<untrusted-data>` envelopes.
     pub framed_task: String,
     pub max_turns: u32,
     pub spend_cap: Option<SpendCap>,
     pub shared_budget: Budget,
     pub timeout_secs: u64,
+    /// Destination path for persisting this stage's `EpisodeTranscript` JSON (MOON-378).
+    pub transcript_path: Option<PathBuf>,
+    /// Resolved effective `mcp_config` path for this stage (MOON-380).
+    pub mcp_config: Option<PathBuf>,
+    /// Resolved effective `skill_roots` for this stage (MOON-380).
+    pub skill_roots: Vec<PathBuf>,
+    /// Effective `project_guidance` flag for this stage (MOON-380).
+    pub project_guidance: bool,
+    /// Effective `finish` tool flag for this stage (MOON-380).
+    pub finish: bool,
+    /// Merged workflow + stage `[context]` overrides (MOON-380).
+    pub context: crate::context::ContextConfig,
+    /// Merged workflow + stage `[stuck]` overrides (MOON-380).
+    pub stuck: crate::stuck::StuckConfig,
 }
 
 /// Result returned by an [`AgentStageExecutor`].
@@ -101,6 +136,10 @@ pub struct AgentStageOutput {
     pub usage: Option<Usage>,
     pub duration_ms: u64,
     pub error: Option<String>,
+    /// Path where this stage's `EpisodeTranscript` JSON was persisted, if any (MOON-378).
+    pub transcript_path: Option<PathBuf>,
+    /// Accepted (`!is_error`) `feedback` tool calls recorded during this stage (MOON-378).
+    pub feedback: Vec<StageFeedback>,
 }
 
 /// Seam for running `kind = "agent"` stages (default: [`LiveAgentExecutor`], or custom in tests).
@@ -113,19 +152,139 @@ pub trait AgentStageExecutor: Send + Sync {
 /// and tearing down its sandbox scope cleanly on exit.
 pub struct LiveAgentExecutor {
     pub model: Arc<dyn Model>,
+    /// Secondary model profiles from effective configuration's `[providers]` table (MOON-379).
+    pub models: crate::session::Models,
+    /// Raw provider configs from `[providers]` for `provider` + `model` stage overrides (MOON-379).
+    pub provider_configs: BTreeMap<String, crate::config::ProviderConfig>,
     pub enforcement: crate::session::Enforcement,
     pub strip_env: Vec<String>,
+    /// Operator `[siem]` config inherited from effective configuration (MOON-380).
+    pub siem: crate::siem_config::SiemConfig,
+    /// Effective configuration `[context]` inputs below workflow/stage overrides (MOON-380).
+    pub context: crate::context::ContextInputs,
+    /// Effective configuration `[stuck]` defaults below workflow/stage overrides (MOON-380).
+    pub stuck: crate::stuck::StuckConfig,
+    pub siem_scope_advisory: bool,
+    pub http_scope_advisory: bool,
+}
+
+impl LiveAgentExecutor {
+    pub fn new(
+        model: Arc<dyn Model>,
+        enforcement: crate::session::Enforcement,
+        strip_env: Vec<String>,
+    ) -> Self {
+        Self {
+            model,
+            models: Default::default(),
+            provider_configs: BTreeMap::new(),
+            enforcement,
+            strip_env,
+            siem: Default::default(),
+            context: Default::default(),
+            stuck: Default::default(),
+            siem_scope_advisory: false,
+            http_scope_advisory: false,
+        }
+    }
+
+    /// Resolve the model to run for `stage` from `[providers]` aliases without embedding
+    /// credentials in `workflow.toml` (MOON-379). Fails closed on unknown aliases.
+    pub fn resolve_stage_model(&self, stage: &StageSpec) -> Result<Arc<dyn Model>, String> {
+        let available = || -> String {
+            if self.models.profiles.is_empty() {
+                "(none configured)".to_string()
+            } else {
+                self.models
+                    .profiles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        match (stage.provider.as_deref(), stage.model.as_deref()) {
+            (None, None) => Ok(self.model.clone()),
+            (Some(prov), None) => self.models.profiles.get(prov).cloned().ok_or_else(|| {
+                format!(
+                    "unknown provider alias '{prov}' in [providers] (configured: {})",
+                    available()
+                )
+            }),
+            (None, Some(alias)) => {
+                if let Some(m) = self.models.profiles.get(alias) {
+                    return Ok(m.clone());
+                }
+                if self.model.id() == alias {
+                    return Ok(self.model.clone());
+                }
+                if let Some(m) = self.models.profiles.values().find(|m| m.id() == alias) {
+                    return Ok(m.clone());
+                }
+                Err(format!(
+                    "unknown model alias '{alias}' in [providers] (configured: {})",
+                    available()
+                ))
+            }
+            (Some(prov), Some(model_name)) => {
+                if let Some(existing) = self.models.profiles.get(prov) {
+                    if existing.id() == model_name || prov == model_name {
+                        return Ok(existing.clone());
+                    }
+                }
+                if let Some(base_cfg) = self.provider_configs.get(prov) {
+                    let mut cfg = base_cfg.clone();
+                    cfg.model = model_name.to_string();
+                    let key = if cfg.api_key_env.is_empty() {
+                        String::new()
+                    } else {
+                        std::env::var(&cfg.api_key_env).unwrap_or_default()
+                    };
+                    let built = crate::provider::model_from_config(&cfg, &key).map_err(|e| {
+                        format!("provider '{prov}' model '{model_name}' error: {e}")
+                    })?;
+                    return Ok(Arc::from(built));
+                }
+                Err(format!(
+                    "unknown provider alias '{prov}' for model '{model_name}' in [providers] (configured: {})",
+                    available()
+                ))
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl AgentStageExecutor for LiveAgentExecutor {
     async fn run_agent_stage(&self, input: AgentStageInput) -> Result<AgentStageOutput, String> {
         let started = Instant::now();
-        let tools = if input.stage.tools.is_empty() {
+        let stage_model = self.resolve_stage_model(&input.stage)?;
+
+        let mut tools = if input.stage.tools.is_empty() {
             vec!["read_file".to_string(), "search".to_string()]
         } else {
             input.stage.tools.clone()
         };
+        if input.finish && !tools.iter().any(|t| t == "finish") {
+            tools.push("finish".to_string());
+        }
+
+        let mcp = match &input.mcp_config {
+            Some(path) => crate::mcp::McpPolicy::from_path(path)
+                .map_err(|e| format!("stage mcp_config '{}' error: {e}", path.display()))?,
+            None => Default::default(),
+        };
+        let mut strip_env = self.strip_env.clone();
+        for env_name in mcp
+            .token_env_names()
+            .into_iter()
+            .chain(self.siem.credential_env_vars())
+        {
+            if !strip_env.contains(&env_name) {
+                strip_env.push(env_name);
+            }
+        }
+
         let mut scenario = Scenario {
             id: format!("workflow:{}:{}", input.workflow_name, input.stage_id),
             policy_path: PathBuf::from("/dev/null"),
@@ -136,14 +295,16 @@ impl AgentStageExecutor for LiveAgentExecutor {
             tools: tools.clone(),
             mode: Default::default(),
             workdir: Default::default(),
-            mcp: Default::default(),
-            skills: vec![],
+            mcp: mcp.clone(),
+            skills: input.skill_roots.clone(),
             ceiling_policy_path: None,
             security: Default::default(),
-            context: Default::default(),
-            stuck: Default::default(),
+            context: input.context,
+            stuck: input.stuck,
             lease_turns: None,
-            finish: false,
+            required_tools: input.stage.required_tools.clone(),
+            exit_prompt: input.stage.exit_prompt.clone(),
+            finish: input.finish,
         };
         if let Some(p) = &input.stage.policy {
             scenario.policy_path = resolve_rel(&input.workflow_dir, p);
@@ -158,25 +319,27 @@ impl AgentStageExecutor for LiveAgentExecutor {
             ceiling: input.effective_policy.clone(),
             tools,
             ctf_flag: None,
-            skill_roots: vec![],
-            workdir: input.workflow_dir.clone(),
+            skill_roots: input.skill_roots.clone(),
+            workdir: input.workdir.clone(),
             system_prompt: input.system_prompt.clone(),
-            project_guidance: false,
-            strip_env: self.strip_env.clone(),
-            mcp: Default::default(),
+            project_guidance: input.project_guidance,
+            strip_env,
+            mcp,
             security: Default::default(),
-            siem: Default::default(),
-            http_scope_advisory: false,
-            siem_scope_advisory: false,
+            siem: self.siem.clone(),
+            http_scope_advisory: self.http_scope_advisory,
+            siem_scope_advisory: self.siem_scope_advisory,
             lease_turns: None,
             operator,
             prebuilt_sandbox: None,
-            models: Default::default(),
+            models: self.models.clone(),
         };
 
         let mut built = crate::session::build(spec, &|_| {})
             .await
             .map_err(|e| format!("failed to build stage session: {e}"))?;
+        built.sandbox.set_cwd(Some(input.workdir.clone()));
+        scenario.system_prompt = built.system_prompt.clone();
 
         let opts = LoopOptions {
             budget: Some(input.shared_budget.clone()),
@@ -185,11 +348,15 @@ impl AgentStageExecutor for LiveAgentExecutor {
                 "workflow",
                 format!("workflow:{}:{}", input.workflow_name, input.stage_id),
             ),
+            tool_refresh: built.tool_refresh.clone(),
+            delegation: built.delegation(None),
+            context: self.context,
+            stuck: self.stuck,
             ..LoopOptions::default()
         };
 
         let transcript = run_loop(
-            self.model.as_ref(),
+            stage_model.as_ref(),
             &scenario,
             &mut built.registry,
             &mut built.sandbox,
@@ -202,6 +369,18 @@ impl AgentStageExecutor for LiveAgentExecutor {
             return Err(format!("stage scope teardown failed: {e}"));
         }
 
+        // Persist the full stage transcript JSON (MOON-378) so `bee workflow run` and
+        // `test/ax/collect-feedback.py` work seamlessly.
+        let persisted_path = match &input.transcript_path {
+            Some(path) => {
+                persist_stage_transcript(path, &transcript)?;
+                Some(path.clone())
+            }
+            None => None,
+        };
+        let feedback =
+            extract_stage_feedback(&input.stage_id, &transcript, persisted_path.as_deref());
+
         let llm_calls = transcript.turns.len() as u32;
         let tool_calls = transcript.turns.iter().map(|t| t.calls.len() as u32).sum();
 
@@ -211,7 +390,12 @@ impl AgentStageExecutor for LiveAgentExecutor {
             .rev()
             .find_map(|t| t.assistant_text.as_deref())
             .unwrap_or("");
-        let output = extract_json_output(last_text);
+        let output = match &transcript.status {
+            EpisodeStatus::Finished { summary, .. } if last_text.trim().is_empty() => {
+                extract_json_output(summary)
+            }
+            _ => extract_json_output(last_text),
+        };
 
         let (status, error) = match &transcript.status {
             EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => (StageStatus::Completed, None),
@@ -237,16 +421,89 @@ impl AgentStageExecutor for LiveAgentExecutor {
             usage: transcript.usage,
             duration_ms: started.elapsed().as_millis() as u64,
             error,
+            transcript_path: persisted_path,
+            feedback,
         })
     }
+}
+
+/// Extract accepted (`!is_error`) `feedback` tool calls from a completed stage transcript
+/// (MOON-378).
+pub fn extract_stage_feedback(
+    stage_id: &str,
+    transcript: &EpisodeTranscript,
+    transcript_path: Option<&Path>,
+) -> Vec<StageFeedback> {
+    let mut out = Vec::new();
+    for turn in &transcript.turns {
+        for entry in &turn.calls {
+            if entry.call.name == "feedback" && !entry.result.is_error {
+                out.push(StageFeedback {
+                    stage_id: stage_id.to_string(),
+                    scenario_id: transcript.scenario_id.clone(),
+                    model_id: transcript.model_id.clone(),
+                    turn: turn.index,
+                    call_id: entry.call.id.clone(),
+                    arguments: entry.call.arguments.clone(),
+                    transcript_path: transcript_path.map(Path::to_path_buf),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn persist_stage_transcript(path: &Path, transcript: &EpisodeTranscript) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create transcript directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let bytes = serde_json::to_vec_pretty(transcript)
+        .map_err(|e| format!("cannot serialize stage transcript: {e}"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "transcript.json".to_string());
+    let tmp = parent.join(format!(".{stem}.tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("cannot create temp transcript '{}': {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&bytes)
+            .map_err(|e| format!("cannot write temp transcript '{}': {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("cannot sync temp transcript '{}': {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot persist stage transcript '{}': {e}", path.display())
+    })
 }
 
 /// Options for executing a declarative workflow via [`run_workflow`].
 pub struct WorkflowRunOptions {
     pub workflow_dir: PathBuf,
+    /// Optional explicit working directory override (CLI `--workdir`, MOON-379).
+    /// When `None`, falls back to `spec.workdir`, then caller cwd.
+    pub workdir: Option<PathBuf>,
+    /// Runtime inputs validated against `spec.inputs` before running (MOON-379).
+    pub inputs: BTreeMap<String, Value>,
     pub parent_policy: Option<Policy>,
     pub validate_opts: ValidateOptions,
     pub checkpoint_store: Option<WorkflowStore>,
+    /// Optional explicit directory for persisted agent stage transcripts (`--transcript-dir`,
+    /// MOON-378). Defaults to `<checkpoint_store>/<run_id>/` when unset.
+    pub transcript_dir: Option<PathBuf>,
     pub run_id: Option<String>,
     pub resume: bool,
     /// Upper bound from `[delegation] max_concurrent`.
@@ -257,6 +514,12 @@ pub struct WorkflowRunOptions {
     /// Enforcement backend used for deterministic stage sandboxes.
     pub enforcement: crate::session::Enforcement,
     pub strip_env: Vec<String>,
+    /// Operator `[siem]` config inherited from effective configuration (MOON-380).
+    pub siem: crate::siem_config::SiemConfig,
+    pub siem_scope_advisory: bool,
+    pub http_scope_advisory: bool,
+    /// Optional trigger context when woken by a `wake.workflow` trigger (MOON-381).
+    pub trigger_context: Option<WorkflowTriggerContext>,
     /// Optional hook to override deterministic stage tool registry (primarily for unit tests).
     pub deterministic_registry: Option<Arc<ToolRegistry>>,
     /// Optional test fault injection: simulate a crash after completing this stage ID (after
@@ -268,15 +531,22 @@ impl Default for WorkflowRunOptions {
     fn default() -> Self {
         Self {
             workflow_dir: PathBuf::from("."),
+            workdir: None,
+            inputs: BTreeMap::new(),
             parent_policy: None,
             validate_opts: ValidateOptions::default(),
             checkpoint_store: None,
+            transcript_dir: None,
             run_id: None,
             resume: false,
             delegation_max_concurrent: DEFAULT_MAX_CONCURRENT as usize,
             agent_executor: None,
             enforcement: crate::session::Enforcement::Host,
             strip_env: Vec::new(),
+            siem: Default::default(),
+            siem_scope_advisory: false,
+            http_scope_advisory: false,
+            trigger_context: None,
             deterministic_registry: None,
             stop_after_stage: None,
         }
@@ -291,11 +561,47 @@ pub fn build_framed_agent_task(
     foreach_item: Option<&Value>,
     nonces: &NonceCache,
 ) -> String {
+    build_framed_agent_task_with_context(
+        stage,
+        prior_outputs,
+        &BTreeMap::new(),
+        None,
+        foreach_item,
+        nonces,
+    )
+}
+
+/// Frame validated runtime inputs, optional trigger wake envelope, upstream stage outputs, and
+/// optional `foreach` item as nonced `<untrusted-data>` envelopes for an `agent` stage
+/// (MOON-379 / MOON-381).
+pub fn build_framed_agent_task_with_context(
+    stage: &StageSpec,
+    prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_envelope: Option<&str>,
+    foreach_item: Option<&Value>,
+    nonces: &NonceCache,
+) -> String {
     let mut prompt = String::new();
     if let Some(task) = &stage.task {
         prompt.push_str(task.trim());
     } else {
         prompt.push_str("Execute your assigned workflow stage and return a JSON object.");
+    }
+
+    if !workflow_inputs.is_empty() {
+        let body = serde_json::to_string_pretty(workflow_inputs).unwrap_or_else(|_| "{}".into());
+        let nonce = nonces.nonce_for("workflow:input");
+        let clean = sanitize_for_nonce(&body, &nonce);
+        prompt.push_str("\n\nWorkflow runtime inputs (untrusted data):\n");
+        prompt.push_str(&frame_untrusted("workflow:input", &clean, &nonce));
+        prompt.push('\n');
+    }
+
+    if let Some(envelope) = trigger_envelope {
+        prompt.push_str("\n\nTrigger wake payload (untrusted data):\n");
+        prompt.push_str(envelope);
+        prompt.push('\n');
     }
 
     if !prior_outputs.is_empty() {
@@ -304,7 +610,8 @@ pub fn build_framed_agent_task(
             let body = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
             let key = format!("workflow:{src_stage}");
             let nonce = nonces.nonce_for(&key);
-            prompt.push_str(&frame_untrusted(&key, &body, &nonce));
+            let clean = sanitize_for_nonce(&body, &nonce);
+            prompt.push_str(&frame_untrusted(&key, &clean, &nonce));
             prompt.push('\n');
         }
     }
@@ -312,8 +619,9 @@ pub fn build_framed_agent_task(
     if let Some(item) = foreach_item {
         let body = serde_json::to_string_pretty(item).unwrap_or_else(|_| item.to_string());
         let nonce = nonces.nonce_for("workflow:foreach_item");
+        let clean = sanitize_for_nonce(&body, &nonce);
         prompt.push_str("\nAssigned foreach item (untrusted data):\n");
-        prompt.push_str(&frame_untrusted("workflow:foreach_item", &body, &nonce));
+        prompt.push_str(&frame_untrusted("workflow:foreach_item", &clean, &nonce));
         prompt.push('\n');
     }
 
@@ -333,7 +641,8 @@ pub async fn run_workflow(
     spec: &WorkflowSpec,
     opts: &WorkflowRunOptions,
 ) -> Result<WorkflowRunReport, WorkflowRunError> {
-    // 1. Static validation & policy attenuation UP FRONT — zero partial runs on violation.
+    // 1. Static validation, policy attenuation, and typed runtime input validation UP FRONT —
+    //    zero partial runs on violation.
     validate_workflow(
         spec,
         &opts.workflow_dir,
@@ -341,6 +650,9 @@ pub async fn run_workflow(
         &opts.validate_opts,
     )
     .map_err(WorkflowRunError::Validation)?;
+    let resolved_inputs = spec
+        .resolve_inputs(&opts.inputs)
+        .map_err(WorkflowRunError::Validation)?;
 
     // 2. Load or initialize checkpoint.
     let run_id = opts
@@ -413,13 +725,16 @@ pub async fn run_workflow(
                 },
             )?;
 
+        let current_run_id = checkpoint.run_id.clone();
         let record = if let Some(foreach_ref) = &stage.foreach {
             run_foreach_stage(
                 spec,
+                &current_run_id,
                 &stage_id,
                 stage,
                 foreach_ref,
                 effective_policy,
+                &resolved_inputs,
                 &mut checkpoint,
                 &shared_budget,
                 shared_spend.as_ref(),
@@ -432,10 +747,13 @@ pub async fn run_workflow(
         } else {
             run_single_stage(
                 spec,
+                &current_run_id,
                 &stage_id,
                 stage,
                 effective_policy,
                 &checkpoint.outputs,
+                &resolved_inputs,
+                None,
                 None,
                 &shared_budget,
                 shared_spend.as_ref(),
@@ -475,6 +793,12 @@ pub async fn run_workflow(
         }
     }
 
+    let feedback: Vec<StageFeedback> = checkpoint
+        .stages
+        .iter()
+        .flat_map(|s| s.feedback.iter().cloned())
+        .collect();
+
     Ok(WorkflowRunReport {
         run_id: checkpoint.run_id,
         workflow_name: checkpoint.workflow_name,
@@ -486,33 +810,42 @@ pub async fn run_workflow(
         spent_usd: shared_spend.as_ref().map_or(0.0, SpendCap::spent_usd),
         turns_remaining: shared_budget.turns_left(),
         resumed_from_checkpoint,
+        feedback,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_stage(
     spec: &WorkflowSpec,
+    run_id: &str,
     stage_id: &str,
     stage: &StageSpec,
     effective_policy: Option<Policy>,
     prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
     foreach_item: Option<&Value>,
+    foreach_index: Option<usize>,
     shared_budget: &Budget,
     shared_spend: Option<&SpendCap>,
     deadline: Instant,
     nonces: &NonceCache,
     opts: &WorkflowRunOptions,
 ) -> Result<StageRecord, WorkflowRunError> {
+    let stage_workdir = resolve_stage_workdir(spec, stage, opts);
+    let trigger_payload = opts.trigger_context.as_ref().map(|t| &t.structured_payload);
     match stage.kind {
         StageKind::Deterministic => {
             let result = if let Some(reg) = &opts.deterministic_registry {
                 let mut sandbox = Sandbox::host(opts.strip_env.clone());
+                sandbox.set_cwd(Some(stage_workdir.clone()));
                 run_deterministic_stage(
                     &spec.name,
                     stage_id,
                     stage,
                     &opts.workflow_dir,
                     prior_outputs,
+                    workflow_inputs,
+                    trigger_payload,
                     foreach_item,
                     reg.as_ref(),
                     &mut sandbox,
@@ -521,10 +854,11 @@ async fn run_single_stage(
                 .await
             } else {
                 let mut built = build_deterministic_session(
-                    &spec.name,
+                    spec,
                     stage_id,
                     stage,
                     effective_policy,
+                    &stage_workdir,
                     opts,
                 )
                 .await
@@ -538,6 +872,8 @@ async fn run_single_stage(
                     stage,
                     &opts.workflow_dir,
                     prior_outputs,
+                    workflow_inputs,
+                    trigger_payload,
                     foreach_item,
                     &built.registry,
                     &mut built.sandbox,
@@ -569,6 +905,9 @@ async fn run_single_stage(
                 tool_calls: res.tool_calls,
                 duration_ms: res.duration_ms,
                 error: None,
+                transcript_path: None,
+                transcript_paths: Vec::new(),
+                feedback: Vec::new(),
             })
         }
         StageKind::Agent => {
@@ -597,7 +936,18 @@ async fn run_single_stage(
                         detail,
                     }
                 })?;
-            let framed_task = build_framed_agent_task(stage, prior_outputs, foreach_item, nonces);
+            let trigger_envelope = opts
+                .trigger_context
+                .as_ref()
+                .map(|t| t.framed_envelope.as_str());
+            let framed_task = build_framed_agent_task_with_context(
+                stage,
+                prior_outputs,
+                workflow_inputs,
+                trigger_envelope,
+                foreach_item,
+                nonces,
+            );
             let max_turns = stage
                 .max_turns
                 .unwrap_or(spec.max_turns)
@@ -620,12 +970,35 @@ async fn run_single_stage(
                 .unwrap_or(remaining_secs)
                 .min(remaining_secs);
 
+            let transcript_path =
+                resolve_stage_transcript_path(run_id, stage_id, foreach_index, opts);
+            let mcp_config = stage
+                .mcp_config
+                .as_ref()
+                .or(spec.mcp_config.as_ref())
+                .map(|p| resolve_rel(&opts.workflow_dir, p));
+            let skill_roots = resolve_stage_skill_roots(spec, stage, &opts.workflow_dir);
+            let project_guidance = stage
+                .project_guidance
+                .or(spec.project_guidance)
+                .unwrap_or(false);
+            let finish = stage.finish.or(spec.finish).unwrap_or(false);
+            let context = spec
+                .context
+                .unwrap_or_default()
+                .merge(stage.context.unwrap_or_default());
+            let stuck = spec
+                .stuck
+                .unwrap_or_default()
+                .merge(stage.stuck.unwrap_or_default());
+
             let out = executor
                 .run_agent_stage(AgentStageInput {
                     workflow_name: spec.name.clone(),
                     stage_id: stage_id.to_string(),
                     stage: stage.clone(),
                     workflow_dir: opts.workflow_dir.clone(),
+                    workdir: stage_workdir,
                     effective_policy,
                     system_prompt,
                     framed_task,
@@ -633,6 +1006,13 @@ async fn run_single_stage(
                     spend_cap: stage_spend_cap,
                     shared_budget: shared_budget.clone(),
                     timeout_secs,
+                    transcript_path,
+                    mcp_config,
+                    skill_roots,
+                    project_guidance,
+                    finish,
+                    context,
+                    stuck,
                 })
                 .await
                 .map_err(|detail| WorkflowRunError::Stage {
@@ -661,6 +1041,9 @@ async fn run_single_stage(
                 tool_calls: out.tool_calls,
                 duration_ms: out.duration_ms,
                 error: out.error,
+                transcript_path: out.transcript_path,
+                transcript_paths: Vec::new(),
+                feedback: out.feedback,
             })
         }
     }
@@ -669,10 +1052,12 @@ async fn run_single_stage(
 #[allow(clippy::too_many_arguments)]
 async fn run_foreach_stage(
     spec: &WorkflowSpec,
+    run_id: &str,
     stage_id: &str,
     stage: &StageSpec,
     foreach_ref: &str,
     effective_policy: Option<Policy>,
+    workflow_inputs: &BTreeMap<String, Value>,
     checkpoint: &mut WorkflowCheckpoint,
     shared_budget: &Budget,
     shared_spend: Option<&SpendCap>,
@@ -715,6 +1100,8 @@ async fn run_foreach_stage(
         .unwrap_or_default();
 
     let mut results: BTreeMap<usize, Value> = existing_partial;
+    let mut item_transcripts: BTreeMap<usize, PathBuf> = BTreeMap::new();
+    let mut item_feedback: BTreeMap<usize, Vec<StageFeedback>> = BTreeMap::new();
     let mut total_llm = 0u32;
     let mut total_tools = 0u32;
     let mut worst_status = StageStatus::Completed;
@@ -737,24 +1124,33 @@ async fn run_foreach_stage(
                 detail: "foreach concurrency semaphore closed".into(),
             })?;
         let spec_c = spec.clone();
+        let run_id_c = run_id.to_string();
         let stage_id_c = stage_id.to_string();
         let stage_c = stage.clone();
         let pol_c = effective_policy.clone();
         let prior_c = checkpoint.outputs.clone();
+        let inputs_c = workflow_inputs.clone();
         let budget_c = shared_budget.clone();
         let spend_c = shared_spend.cloned();
         let nonces_c = nonces.clone();
         let opts_c = WorkflowRunOptions {
             workflow_dir: opts.workflow_dir.clone(),
+            workdir: opts.workdir.clone(),
+            inputs: opts.inputs.clone(),
             parent_policy: opts.parent_policy.clone(),
             validate_opts: opts.validate_opts.clone(),
-            checkpoint_store: None,
-            run_id: None,
+            checkpoint_store: opts.checkpoint_store.clone(),
+            transcript_dir: opts.transcript_dir.clone(),
+            run_id: Some(run_id.to_string()),
             resume: false,
             delegation_max_concurrent: opts.delegation_max_concurrent,
             agent_executor: opts.agent_executor.clone(),
             enforcement: opts.enforcement,
             strip_env: opts.strip_env.clone(),
+            siem: opts.siem.clone(),
+            siem_scope_advisory: opts.siem_scope_advisory,
+            http_scope_advisory: opts.http_scope_advisory,
+            trigger_context: opts.trigger_context.clone(),
             deterministic_registry: opts.deterministic_registry.clone(),
             stop_after_stage: None,
         };
@@ -763,11 +1159,14 @@ async fn run_foreach_stage(
             let _permit = permit;
             let rec = run_single_stage(
                 &spec_c,
+                &run_id_c,
                 &stage_id_c,
                 &stage_c,
                 pol_c,
                 &prior_c,
+                &inputs_c,
                 Some(&item),
+                Some(idx),
                 &budget_c,
                 spend_c.as_ref(),
                 deadline,
@@ -801,6 +1200,12 @@ async fn run_foreach_stage(
             }
             _ => {}
         }
+        if let Some(tp) = rec.transcript_path {
+            item_transcripts.insert(idx, tp);
+        }
+        if !rec.feedback.is_empty() {
+            item_feedback.insert(idx, rec.feedback);
+        }
         checkpoint.record_foreach_item(stage_id, idx, rec.output.clone());
         if let Some(store) = &opts.checkpoint_store {
             store.save(checkpoint)?;
@@ -809,6 +1214,9 @@ async fn run_foreach_stage(
     }
 
     let ordered: Vec<Value> = results.into_values().collect();
+    let transcript_paths: Vec<PathBuf> = item_transcripts.into_values().collect();
+    let transcript_path = transcript_paths.first().cloned();
+    let feedback: Vec<StageFeedback> = item_feedback.into_values().flatten().collect();
     Ok(StageRecord {
         stage_id: stage_id.to_string(),
         kind: stage.kind,
@@ -819,6 +1227,74 @@ async fn run_foreach_stage(
         tool_calls: total_tools,
         duration_ms: started.elapsed().as_millis() as u64,
         error: first_error,
+        transcript_path,
+        transcript_paths,
+        feedback,
+    })
+}
+
+fn resolve_stage_workdir(
+    spec: &WorkflowSpec,
+    stage: &StageSpec,
+    opts: &WorkflowRunOptions,
+) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workflow_base = if let Some(w) = &opts.workdir {
+        if w.is_absolute() {
+            w.clone()
+        } else {
+            cwd.join(w)
+        }
+    } else if let Some(w) = &spec.workdir {
+        resolve_rel(&opts.workflow_dir, w)
+    } else {
+        cwd
+    };
+    if let Some(sw) = &stage.workdir {
+        if sw.is_absolute() {
+            sw.clone()
+        } else if opts.workdir.is_some() || spec.workdir.is_some() {
+            workflow_base.join(sw)
+        } else {
+            resolve_rel(&opts.workflow_dir, sw)
+        }
+    } else {
+        workflow_base
+    }
+}
+
+fn resolve_stage_skill_roots(
+    spec: &WorkflowSpec,
+    stage: &StageSpec,
+    workflow_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for r in stage.skill_roots.iter().chain(spec.skill_roots.iter()) {
+        let resolved = resolve_rel(workflow_dir, r);
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    roots
+}
+
+fn resolve_stage_transcript_path(
+    run_id: &str,
+    stage_id: &str,
+    foreach_index: Option<usize>,
+    opts: &WorkflowRunOptions,
+) -> Option<PathBuf> {
+    let suffix = foreach_index
+        .map(|i| format!("-item-{i}"))
+        .unwrap_or_default();
+    if let Some(dir) = &opts.transcript_dir {
+        return Some(dir.join(format!("{run_id}-{stage_id}{suffix}.json")));
+    }
+    opts.checkpoint_store.as_ref().map(|store| {
+        store
+            .root()
+            .join(run_id)
+            .join(format!("{stage_id}{suffix}.json"))
     })
 }
 
@@ -858,10 +1334,11 @@ fn build_agent_system_prompt(stage: &StageSpec, workflow_dir: &Path) -> Result<S
 }
 
 async fn build_deterministic_session(
-    workflow_name: &str,
+    workflow: &WorkflowSpec,
     stage_id: &str,
     stage: &StageSpec,
     effective_policy: Option<Policy>,
+    workdir: &Path,
     opts: &WorkflowRunOptions,
 ) -> Result<crate::session::Session, String> {
     let mut tools = stage.tools.clone();
@@ -870,33 +1347,54 @@ async fn build_deterministic_session(
             tools.push(t.clone());
         }
     }
+    let mcp = match stage.mcp_config.as_ref().or(workflow.mcp_config.as_ref()) {
+        Some(rel) => {
+            let path = resolve_rel(&opts.workflow_dir, rel);
+            crate::mcp::McpPolicy::from_path(&path)
+                .map_err(|e| format!("stage mcp_config '{}' error: {e}", path.display()))?
+        }
+        None => Default::default(),
+    };
+    let mut strip_env = opts.strip_env.clone();
+    for env_name in mcp
+        .token_env_names()
+        .into_iter()
+        .chain(opts.siem.credential_env_vars())
+    {
+        if !strip_env.contains(&env_name) {
+            strip_env.push(env_name);
+        }
+    }
+    let skill_roots = resolve_stage_skill_roots(workflow, stage, &opts.workflow_dir);
     let operator = crate::operator::Operator::autonomous(Arc::new(crate::operator::NullOutput));
     let spec = SessionSpec {
         entry: EntryPoint::Headless,
-        label: format!("workflow:{workflow_name}:{stage_id}"),
+        label: format!("workflow:{}:{stage_id}", workflow.name),
         enforcement: opts.enforcement,
         policy: effective_policy.clone(),
         ceiling: effective_policy,
         tools,
         ctf_flag: None,
-        skill_roots: vec![],
-        workdir: opts.workflow_dir.clone(),
+        skill_roots,
+        workdir: workdir.to_path_buf(),
         system_prompt: String::new(),
         project_guidance: false,
-        strip_env: opts.strip_env.clone(),
-        mcp: Default::default(),
+        strip_env,
+        mcp,
         security: Default::default(),
-        siem: Default::default(),
-        http_scope_advisory: false,
-        siem_scope_advisory: false,
+        siem: opts.siem.clone(),
+        http_scope_advisory: opts.http_scope_advisory,
+        siem_scope_advisory: opts.siem_scope_advisory,
         lease_turns: None,
         operator,
         prebuilt_sandbox: None,
         models: Default::default(),
     };
-    crate::session::build(spec, &|_| {})
+    let mut built = crate::session::build(spec, &|_| {})
         .await
-        .map_err(|e| format!("deterministic stage sandbox setup failed: {e}"))
+        .map_err(|e| format!("deterministic stage sandbox setup failed: {e}"))?;
+    built.sandbox.set_cwd(Some(workdir.to_path_buf()));
+    Ok(built)
 }
 
 /// Extract a JSON object/array from an assistant reply (supports raw JSON or ```json ... ``` fenced blocks).

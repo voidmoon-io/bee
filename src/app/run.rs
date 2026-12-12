@@ -44,6 +44,18 @@ pub struct RunArgs {
     /// Override checkpoint directory for `--workflow` runs.
     #[arg(long, requires = "workflow")]
     pub checkpoint_dir: Option<PathBuf>,
+    /// Override directory for persisted agent stage transcripts in `--workflow` runs (MOON-378).
+    #[arg(long, requires = "workflow")]
+    pub transcript_dir: Option<PathBuf>,
+    /// Working directory for `--workflow` stages (MOON-379).
+    #[arg(long, requires = "workflow")]
+    pub workdir: Option<PathBuf>,
+    /// Typed runtime input override (`KEY=VALUE`, repeatable) for `--workflow` runs (MOON-379).
+    #[arg(long = "input", value_name = "KEY=VALUE", requires = "workflow")]
+    pub input: Vec<String>,
+    /// Runtime inputs as a JSON object string or `@file` for `--workflow` runs (MOON-379).
+    #[arg(long = "input-json", value_name = "JSON|@FILE", requires = "workflow")]
+    pub input_json: Option<String>,
     /// Resume an interrupted `--workflow` run from its last committed stage checkpoint.
     #[arg(long, requires = "workflow")]
     pub workflow_resume: Option<String>,
@@ -202,6 +214,8 @@ impl RunArgs {
         // refused ad-hoc host-mode runs that the operator had explicitly asked for.
         Ok(Scenario {
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
             context: Default::default(),
             stuck: Default::default(),
             // An ad-hoc task is an autonomous standard run: it ends through `finish` (025 US3).
@@ -263,10 +277,16 @@ async fn run(args: RunArgs) -> ExitCode {
             provider: args.provider,
             config: args.config,
             checkpoint_dir: args.checkpoint_dir,
+            transcript_dir: args.transcript_dir,
+            workdir: args.workdir,
+            input: args.input,
+            input_json: args.input_json,
             run_id: args.durable.request_id,
             resume: args.workflow_resume.or(args.durable.resume),
             host: args.host,
             sandbox: args.sandbox,
+            http_scope_advisory: args.http_scope_advisory,
+            siem_scope_advisory: args.siem_scope_advisory,
             out: args.out,
         })
         .await;

@@ -624,6 +624,18 @@ pub fn resolve_mcp_config(cwd: &Path, flags: &Flags) -> Result<Option<PathBuf>, 
     Ok(Merged::build(&layers, flags).mcp_config.map(|(p, _)| p))
 }
 
+/// Resolve operator-only `[siem]` configuration across discovered configuration files without
+/// requiring `[provider]` (for deterministic workflow stages requesting `SIEM_TOOLS`, MOON-380).
+pub fn resolve_siem(
+    cwd: &Path,
+    flags: &Flags,
+) -> Result<bee::siem_config::SiemConfig, ResolveError> {
+    let layers = file::discover(cwd, flags.config.as_deref())?;
+    let m = Merged::build(&layers, flags);
+    m.siem.validate().map_err(ResolveError::Siem)?;
+    Ok(m.siem)
+}
+
 /// Pure core of [`resolve_credits`] over already-discovered layers.
 pub fn resolve_credits_from_layers(
     layers: &[Layer],

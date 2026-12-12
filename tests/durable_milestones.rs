@@ -80,6 +80,8 @@ fn durable_scenario(tools: &[&str], turn_limit: u32) -> Scenario {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         finish: false,
         id: "milestones".into(),
         policy_path: "/dev/null".into(),

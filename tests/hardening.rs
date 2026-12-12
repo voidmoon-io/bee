@@ -28,6 +28,8 @@ fn scenario() -> Scenario {
         ceiling_policy_path: None,
         finish: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         security: Default::default(),
         context: Default::default(),
         stuck: Default::default(),

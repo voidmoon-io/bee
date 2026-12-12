@@ -371,28 +371,14 @@ pub async fn start(
             resolver,
             admit,
             attribution,
+            ca_bundle: prepared_bundle.clone(),
         },
         prepared.listener,
         spawn,
     )
     .await?;
-    // The CA bundle, when something is inspected: system roots + the session CA certificate.
-    let ca_bundle = match (&prepared_bundle, interceptor.ca_cert_pem()) {
-        (Some(path), Some(pem)) => {
-            if let Err(e) = write_ca_bundle(path, &pem) {
-                interceptor.shutdown().await;
-                return Err(e);
-            }
-            Some(path.clone())
-        }
-        (Some(_), None) => {
-            interceptor.shutdown().await;
-            return Err(
-                "the proxy worker sent no CA certificate, but [policy.http] inspects".into(),
-            );
-        }
-        _ => None,
-    };
+    // `Interceptor::start` already wrote `prepared_bundle` (and rewrites it on any worker restart).
+    let ca_bundle = prepared_bundle;
     let credentials = ProxyCredentials::new(interceptor.clone(), ca_bundle.clone());
     credentials.install(sandbox);
     sandbox.set_http_scope_hook(scope_hook(interceptor.clone(), prepared_exe));

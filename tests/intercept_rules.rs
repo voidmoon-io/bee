@@ -246,3 +246,90 @@ async fn rules_are_session_only_and_holds_are_bounded() {
         .await;
     assert_eq!(Session::json(&r)["rules"], json!([]));
 }
+
+#[tokio::test]
+async fn worker_restart_replays_active_rules_and_clears_stale_holds() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+
+    add(
+        &mut s,
+        json!({
+            "matcher": { "path_prefix": "/echo" },
+            "action": { "modify": [{ "set_header": { "name": "X-Restart-Survived", "value": "yes" } }] }
+        }),
+    )
+    .await;
+    add(
+        &mut s,
+        json!({
+            "matcher": { "path_prefix": "/hold-me" },
+            "action": { "hold": { "timeout_s": 60 } }
+        }),
+    )
+    .await;
+
+    let tok = token(&s, "c_restart").await;
+    let before = forwarded(s.icpt.port(), &tok, "c_restart", http.port(), "/echo").await;
+    assert!(
+        before
+            .to_ascii_lowercase()
+            .contains("x-restart-survived: yes"),
+        "rule should fire before restart:\n{before}"
+    );
+
+    // Park one request on the hold rule so `held` is non-empty when the worker dies.
+    let hold_port = s.icpt.port();
+    let hold_tok = tok.clone();
+    let hold_target = http.port();
+    let _held_req = tokio::spawn(async move {
+        let _ = forwarded(hold_port, &hold_tok, "c_restart", hold_target, "/hold-me").await;
+    });
+    let mut saw_hold = false;
+    for _ in 0..100 {
+        if !s.icpt.rules_and_holds().1.is_empty() {
+            saw_hold = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_hold, "expected request to be held before worker crash");
+
+    let first_pid = s.icpt.worker_pid().await.unwrap();
+    s.icpt.kill_worker_for_test().await;
+    let mut restarted = false;
+    for _ in 0..200 {
+        if let Some(pid) = s.icpt.worker_pid().await {
+            if pid != first_pid && s.icpt.available().await {
+                restarted = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(restarted, "proxy worker restarted once");
+
+    // Give `on_death` a moment to finish re-issuing credentials and replaying rules.
+    let mut after_replayed = false;
+    let mut last_resp = String::new();
+    for _ in 0..40 {
+        let resp = forwarded(s.icpt.port(), &tok, "c_restart", http.port(), "/echo").await;
+        if resp
+            .to_ascii_lowercase()
+            .contains("x-restart-survived: yes")
+        {
+            after_replayed = true;
+            break;
+        }
+        last_resp = resp;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        after_replayed,
+        "active modify rule must be replayed after worker restart; last response:\n{last_resp}"
+    );
+    assert!(
+        s.icpt.rules_and_holds().1.is_empty(),
+        "stale holds from dead worker must be cleared on restart"
+    );
+}

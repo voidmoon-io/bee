@@ -7,6 +7,9 @@
 //! (bee's kernel scope, or the host's).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CA_BUNDLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The variables a credentialed child receives.
 pub const PROXY_VARS: &[&str] = &[
@@ -68,22 +71,33 @@ pub fn write_ca_bundle(path: &Path, ca_pem: &str) -> Result<(), String> {
     .iter()
     .find_map(|p| std::fs::read_to_string(p).ok())
     .unwrap_or_default();
-    let tmp = path.with_extension("pem.tmp");
+    let seq = CA_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ca-bundle.pem");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
         .open(&tmp)
         .map_err(|e| format!("CA bundle {}: {e}", tmp.display()))?;
-    f.write_all(system.as_bytes())
-        .and_then(|_| {
-            if !system.is_empty() && !system.ends_with('\n') {
-                f.write_all(b"\n")?;
-            }
-            f.write_all(ca_pem.as_bytes())
-        })
-        .map_err(|e| format!("CA bundle: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("CA bundle: {e}"))
+    if let Err(e) = f.write_all(system.as_bytes()).and_then(|_| {
+        if !system.is_empty() && !system.ends_with('\n') {
+            f.write_all(b"\n")?;
+        }
+        f.write_all(ca_pem.as_bytes())
+    }) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("CA bundle: {e}"));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("CA bundle: {e}"));
+    }
+    Ok(())
 }
 
 /// Percent-escape what URL userinfo cannot carry raw. Provider call ids are `[A-Za-z0-9_-]`, but
@@ -108,5 +122,39 @@ mod tests {
         assert_eq!(userinfo_escape("toolu_01AbC-x"), "toolu_01AbC-x");
         assert_eq!(userinfo_escape("a:b@c"), "a%3Ab%40c");
         assert_eq!(userinfo_escape("mcp:fs"), "mcp%3Afs");
+    }
+
+    #[test]
+    fn write_ca_bundle_rewrites_atomically_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "comb-ca-bundle-test-{}-{}",
+            std::process::id(),
+            CA_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("ca-bundle.pem");
+
+        let pem1 = "-----BEGIN CERTIFICATE-----\nCERT_ONE\n-----END CERTIFICATE-----\n";
+        let pem2 = "-----BEGIN CERTIFICATE-----\nCERT_TWO\n-----END CERTIFICATE-----\n";
+        write_ca_bundle(&bundle, pem1).expect("initial bundle write");
+        let first = std::fs::read_to_string(&bundle).unwrap();
+        assert!(first.contains("CERT_ONE"));
+
+        write_ca_bundle(&bundle, pem2).expect("rewrite after restart");
+        let second = std::fs::read_to_string(&bundle).unwrap();
+        assert!(second.contains("CERT_TWO"));
+        assert!(!second.contains("CERT_ONE"));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no temp files left behind: {leftover_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

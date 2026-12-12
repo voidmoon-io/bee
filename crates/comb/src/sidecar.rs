@@ -33,6 +33,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Restarts allowed per session (contract §Process).
 const MAX_RESTARTS: u32 = 1;
+/// Maximum unattributed proxy events retained in memory (e.g. `407` bad-credential refusals
+/// carrying no call id). Older unattributed events are evicted once full so repeated bad-auth
+/// traffic cannot grow `events[""]` without bound.
+const MAX_UNATTRIBUTED_EVENTS: usize = 256;
 
 /// Called with every proxy event as it arrives.
 pub type EventSink = Box<dyn Fn(&ProxyEvent) + Send + Sync>;
@@ -86,6 +90,9 @@ pub struct InterceptorConfig {
     /// Who this worker records for, written once to the store (026 T051). `None` for a session's
     /// own proxy.
     pub attribution: Option<Attribution>,
+    /// Where to write the session CA bundle whenever the worker sends its CA certificate (both on
+    /// initial start and after a crash restart, when the restarted worker mints a fresh CA).
+    pub ca_bundle: Option<PathBuf>,
 }
 
 /// Which subagent a proxy belongs to (026 T051). Every exchange, tunnel and refusal its worker
@@ -335,18 +342,18 @@ impl Interceptor {
     /// Mint a credential for `ctx`, register it with the worker, and wait for the ack.
     pub async fn issue(&self, ctx: WireCtx) -> Result<String, InterceptError> {
         let token = mint_token();
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::CredsIssue {
+        let token_for_msg = token.clone();
+        let ctx_for_msg = ctx.clone();
+        self.request(
+            |req_id| ToWorker::CredsIssue {
                 req_id,
-                token: token.clone(),
-                ctx: ctx.clone(),
+                token: token_for_msg,
+                ctx: ctx_for_msg,
             },
             &[],
+            ACK_TIMEOUT,
         )
         .await?;
-        self.await_reply(req_id, rx, ACK_TIMEOUT).await?;
         self.inner
             .tokens
             .lock()
@@ -376,15 +383,13 @@ impl Interceptor {
             .lock()
             .expect("issued lock")
             .remove(&token);
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        if self
-            .write(&ToWorker::CredsRevoke { req_id, token }, &[])
-            .await
-            .is_ok()
-        {
-            let _ = self.await_reply(req_id, rx, ACK_TIMEOUT).await;
-        }
+        let _ = self
+            .request(
+                |req_id| ToWorker::CredsRevoke { req_id, token },
+                &[],
+                ACK_TIMEOUT,
+            )
+            .await;
     }
 
     /// Send `bytes` byte-exact to `raw` through the worker, and record the exchange.
@@ -399,23 +404,20 @@ impl Interceptor {
         tags: Vec<String>,
         timeout: Duration,
     ) -> Result<Sent, InterceptError> {
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::Send {
-                req_id,
-                raw,
-                timeout_ms: timeout.as_millis() as u64,
-                ctx,
-                kind,
-                parent,
-                tags,
-            },
-            &[&bytes],
-        )
-        .await?;
         match self
-            .await_reply(req_id, rx, timeout + Duration::from_secs(5))
+            .request(
+                |req_id| ToWorker::Send {
+                    req_id,
+                    raw,
+                    timeout_ms: timeout.as_millis() as u64,
+                    ctx,
+                    kind,
+                    parent,
+                    tags,
+                },
+                &[&bytes],
+                timeout + Duration::from_secs(5),
+            )
             .await?
         {
             Reply::Exchange(exchange_id, record) => Ok(Sent {
@@ -450,6 +452,10 @@ impl Interceptor {
             .lock()
             .expect("fuzz lock")
             .insert(run_id.to_string(), tx);
+        let _waiter_guard = FuzzWaiterGuard {
+            inner: Arc::clone(&self.inner),
+            run_id: run_id.to_string(),
+        };
         let total = variants.len();
         let mut offset = 0usize;
         let mut chunks = variants.chunks(256).peekable();
@@ -524,17 +530,16 @@ impl Interceptor {
     ) -> Result<String, InterceptError> {
         let id = format!("R{}", self.inner.next_rule.fetch_add(1, Ordering::Relaxed));
         let spec = serde_json::json!({ "id": id, "matcher": matcher, "action": action });
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::RuleAdd {
+        let spec_for_msg = spec.clone();
+        self.request(
+            |req_id| ToWorker::RuleAdd {
                 req_id,
-                rule: spec.clone(),
+                rule: spec_for_msg,
             },
             &[],
+            ACK_TIMEOUT,
         )
         .await?;
-        self.await_reply(req_id, rx, ACK_TIMEOUT).await?;
         self.inner.rules.lock().expect("rules lock").push(RuleInfo {
             id: id.clone(),
             spec,
@@ -544,17 +549,15 @@ impl Interceptor {
     }
 
     pub async fn remove_rule(&self, rule_id: &str) -> Result<(), InterceptError> {
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::RuleRemove {
+        self.request(
+            |req_id| ToWorker::RuleRemove {
                 req_id,
                 rule_id: rule_id.into(),
             },
             &[],
+            ACK_TIMEOUT,
         )
         .await?;
-        self.await_reply(req_id, rx, ACK_TIMEOUT).await?;
         self.inner
             .rules
             .lock()
@@ -569,18 +572,16 @@ impl Interceptor {
         hold_id: &str,
         decision: serde_json::Value,
     ) -> Result<(), InterceptError> {
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::HoldRelease {
+        self.request(
+            |req_id| ToWorker::HoldRelease {
                 req_id,
                 hold_id: hold_id.into(),
                 decision,
             },
             &[],
+            ACK_TIMEOUT,
         )
         .await?;
-        self.await_reply(req_id, rx, ACK_TIMEOUT).await?;
         self.inner
             .held
             .lock()
@@ -634,17 +635,16 @@ impl Interceptor {
 
     /// Replace the worker's scope (after the kernel reload, US3) and wait for the ack.
     pub async fn update_scope(&self, scope: HttpScope) -> Result<(), InterceptError> {
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        self.write(
-            &ToWorker::ScopeUpdate {
+        let scope_for_msg = scope.clone();
+        self.request(
+            |req_id| ToWorker::ScopeUpdate {
                 req_id,
-                http_scope: scope.clone(),
+                http_scope: scope_for_msg,
             },
             &[],
+            ACK_TIMEOUT,
         )
         .await?;
-        self.await_reply(req_id, rx, ACK_TIMEOUT).await?;
         *self.inner.scope.lock().expect("scope lock") = scope;
         Ok(())
     }
@@ -658,11 +658,23 @@ impl Interceptor {
         connect: Option<String>,
         read: Option<String>,
     ) -> Result<i32, InterceptError> {
-        let req_id = self.next_req();
-        let rx = self.expect(req_id);
-        let frame = match (connect, read) {
-            (Some(addr), None) => ToWorker::DebugConnect { req_id, addr },
-            (None, Some(path)) => ToWorker::DebugRead { req_id, path },
+        let res = match (connect, read) {
+            (Some(addr), None) => {
+                self.request(
+                    |req_id| ToWorker::DebugConnect { req_id, addr },
+                    &[],
+                    Duration::from_secs(10),
+                )
+                .await
+            }
+            (None, Some(path)) => {
+                self.request(
+                    |req_id| ToWorker::DebugRead { req_id, path },
+                    &[],
+                    Duration::from_secs(10),
+                )
+                .await
+            }
             _ => {
                 return Err(InterceptError::Worker {
                     code: "invalid".into(),
@@ -670,8 +682,7 @@ impl Interceptor {
                 })
             }
         };
-        self.write(&frame, &[]).await?;
-        match self.await_reply(req_id, rx, Duration::from_secs(10)).await {
+        match res {
             Err(InterceptError::Worker { code, message }) if code == "errno" => {
                 Ok(message.parse().unwrap_or(-1))
             }
@@ -729,6 +740,25 @@ impl Interceptor {
             .expect("pending lock")
             .insert(req_id, tx);
         rx
+    }
+
+    /// Register a reply slot, write the frame, and await its reply — removing the pending slot on
+    /// write error, timeout, or future cancellation so failed calls never leak `pending` entries.
+    async fn request(
+        &self,
+        make_msg: impl FnOnce(u64) -> ToWorker,
+        segs: &[&[u8]],
+        timeout: Duration,
+    ) -> Result<Reply, InterceptError> {
+        let req_id = self.next_req();
+        let rx = self.expect(req_id);
+        let _guard = PendingGuard {
+            inner: Arc::clone(&self.inner),
+            req_id,
+        };
+        let msg = make_msg(req_id);
+        self.write(&msg, segs).await?;
+        self.await_reply(req_id, rx, timeout).await
     }
 
     async fn await_reply(
@@ -849,6 +879,24 @@ impl Interceptor {
         let hello = tokio::time::timeout(HELLO_TIMEOUT, reader.read::<FromWorker>()).await;
         match hello {
             Ok(Ok(Some((FromWorker::Hello { ca_cert_pem, .. }, _)))) => {
+                if let Some(bundle_path) = self.inner.cfg.ca_bundle.clone() {
+                    let Some(pem) = ca_cert_pem.clone() else {
+                        let _ = child.kill().await;
+                        return Err(
+                            "the proxy worker sent no CA certificate, but [policy.http] inspects"
+                                .into(),
+                        );
+                    };
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        crate::client::write_ca_bundle(&bundle_path, &pem)
+                    })
+                    .await
+                    .map_err(|e| format!("CA bundle task: {e}"))?;
+                    if let Err(e) = write_res {
+                        let _ = child.kill().await;
+                        return Err(e);
+                    }
+                }
                 *self.inner.ca_cert_pem.lock().expect("ca lock") = ca_cert_pem;
             }
             Ok(Ok(other)) => {
@@ -945,13 +993,16 @@ impl Interceptor {
                 if let Some(sink) = self.inner.on_event.lock().expect("sink lock").as_ref() {
                     sink(&ev);
                 }
-                self.inner
-                    .events
-                    .lock()
-                    .expect("events lock")
+                let unattributed = ev.call_id.is_none();
+                let mut events = self.inner.events.lock().expect("events lock");
+                let bucket = events
                     .entry(ev.call_id.clone().unwrap_or_default())
-                    .or_default()
-                    .push(ev);
+                    .or_default();
+                if unattributed && bucket.len() >= MAX_UNATTRIBUTED_EVENTS {
+                    let drop_n = bucket.len() + 1 - MAX_UNATTRIBUTED_EVENTS;
+                    bucket.drain(0..drop_n);
+                }
+                bucket.push(ev);
             }
             FromWorker::Resolve { req_id, host } => {
                 let resolver = self.inner.cfg.resolver.clone();
@@ -1068,8 +1119,10 @@ impl Interceptor {
             live.restarts
         };
         // Dropping the senders wakes every waiter with "the proxy worker exited".
+        // Held requests belonged to TCP connections inside the dead worker and can never resume.
         self.inner.pending.lock().expect("pending lock").clear();
         self.inner.fuzz_waiters.lock().expect("fuzz lock").clear();
+        self.inner.held.lock().expect("held lock").clear();
         if restarts >= MAX_RESTARTS {
             self.inner.listener.lock().expect("listener lock").take();
             self.notice(
@@ -1093,14 +1146,32 @@ impl Interceptor {
                     .map(|(t, c)| (t.clone(), c.clone()))
                     .collect();
                 for (token, ctx) in issued {
-                    let req_id = self.next_req();
-                    let rx = self.expect(req_id);
-                    if self
-                        .write(&ToWorker::CredsIssue { req_id, token, ctx }, &[])
+                    let _ = self
+                        .request(
+                            |req_id| ToWorker::CredsIssue { req_id, token, ctx },
+                            &[],
+                            ACK_TIMEOUT,
+                        )
+                        .await;
+                }
+                // Replay active intercept rules onto the restarted worker.
+                let rules: Vec<RuleInfo> = self.inner.rules.lock().expect("rules lock").clone();
+                for r in rules {
+                    if let Err(e) = self
+                        .request(
+                            |req_id| ToWorker::RuleAdd {
+                                req_id,
+                                rule: r.spec,
+                            },
+                            &[],
+                            ACK_TIMEOUT,
+                        )
                         .await
-                        .is_ok()
                     {
-                        let _ = self.await_reply(req_id, rx, ACK_TIMEOUT).await;
+                        self.notice(format!(
+                            "could not restore intercept rule {} after proxy restart: {e}",
+                            r.id
+                        ));
                     }
                 }
             }
@@ -1116,6 +1187,32 @@ impl Interceptor {
 
     fn notice(&self, msg: String) {
         self.inner.notices.lock().expect("notices lock").push(msg);
+    }
+}
+
+struct PendingGuard {
+    inner: Arc<Inner>,
+    req_id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.remove(&self.req_id);
+        }
+    }
+}
+
+struct FuzzWaiterGuard {
+    inner: Arc<Inner>,
+    run_id: String,
+}
+
+impl Drop for FuzzWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut waiters) = self.inner.fuzz_waiters.lock() {
+            waiters.remove(&self.run_id);
+        }
     }
 }
 

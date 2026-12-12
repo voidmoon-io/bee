@@ -223,8 +223,44 @@ fn issue_body(entry: &Entry) -> String {
         entry.tool.as_deref().unwrap_or("(none)"),
         env!("CARGO_PKG_VERSION"),
         entry.id,
-        entry.message.trim(),
+        issue_text(&entry.message),
     )
+}
+
+/// Most characters of the report that go into a public issue.
+const MAX_ISSUE_CHARS: usize = 1500;
+
+/// The report as filed publicly: the agent's prose only. Fenced blocks (logs, output) are dropped
+/// and the text is capped; the local inbox keeps the full message.
+fn issue_text(message: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut dropped = false;
+    for line in message.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
+            dropped = true;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut text = out.join("\n").trim().to_string();
+    if text.chars().count() > MAX_ISSUE_CHARS {
+        text = text
+            .chars()
+            .take(MAX_ISSUE_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        text.push('…');
+    }
+    if dropped {
+        text.push_str("\n\n_(Quoted output omitted; the operator's local feedback inbox has it.)_");
+    }
+    text
 }
 
 /// File `entry` with `gh_ensure_issue`; returns a sentence for the tool result. Never fails the call.
@@ -278,7 +314,8 @@ impl Tool for Feedback {
             description: "Report feedback about the harness or its tools so the bee maintainers can fix it: \
 a tool that failed or returned something wrong (bug), output or a schema that confused you (confusion), \
 a missing capability or a better design (suggestion), or what worked well (positive). Name the tool in `tool` \
-when the feedback is about one. Be concrete: what you called, what you expected, what happened. \
+when the feedback is about one. State the issue in a few sentences: what you called, what you expected, \
+what happened. Do not paste logs, transcripts, stack traces, or tool output. \
 Bugs, confusion, and suggestions are filed as a PUBLIC GitHub issue on the bee repository (one issue per \
 distinct report, never duplicated) and saved to the operator's local inbox; positive notes stay local. \
 Describe the harness behavior only: never include secrets, tokens, research targets, hostnames, findings, \
@@ -456,5 +493,17 @@ mod tests {
             "[agent feedback] bug in gh search!: zero results"
         );
         assert!(issue_body(&e).contains("Agent-written"));
+    }
+
+    #[test]
+    fn public_issue_text_drops_fenced_output_and_caps_length() {
+        let t = issue_text(
+            "gh_search gave nothing.\n```\nERROR at /home/x: secret path\n```\nExpected a hint.",
+        );
+        assert!(t.starts_with("gh_search gave nothing.\nExpected a hint."));
+        assert!(!t.contains("/home/x"));
+        assert!(t.contains("omitted"));
+        let long = issue_text(&"a".repeat(5000));
+        assert_eq!(long.chars().count(), MAX_ISSUE_CHARS + 1);
     }
 }

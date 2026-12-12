@@ -104,7 +104,13 @@ impl CallEvent {
         );
         if self.call.name == "codemode" {
             if let Some(source) = self.call.arguments.get("source").and_then(|v| v.as_str()) {
-                text.push_str(&format!("\nPython:\n{source}"));
+                let lang = match crate::script::ScriptLanguage::parse(
+                    self.call.arguments.get("language").and_then(|v| v.as_str()),
+                ) {
+                    Ok(crate::script::ScriptLanguage::Python) => "Python",
+                    _ => "TypeScript",
+                };
+                text.push_str(&format!("\n{lang}:\n{source}"));
             }
         }
         match &self.outcome {
@@ -1261,5 +1267,33 @@ mod tests {
                 .any(|t| t.contains("DENIED file_open /etc/shadow")),
             "verbose includes denial: {texts:?}"
         );
+    }
+
+    #[test]
+    fn codemode_event_text_labels_typescript_by_default_and_python_when_explicit() {
+        let ts_ev = CallEvent {
+            context: CallContext::new("req", 0, "c1", None, false, 0),
+            call: ToolCall {
+                id: "c1".into(),
+                name: "codemode".into(),
+                arguments: serde_json::json!({ "source": "return 1;" }),
+                signature: None,
+            },
+            outcome: CallOutcome::Running,
+        };
+        assert!(ts_ev.text().contains("\nTypeScript:\nreturn 1;"));
+        assert!(!ts_ev.text().contains("\nPython:\n"));
+
+        let py_ev = CallEvent {
+            context: CallContext::new("req", 0, "c2", None, false, 0),
+            call: ToolCall {
+                id: "c2".into(),
+                name: "codemode".into(),
+                arguments: serde_json::json!({ "source": "1", "language": "python" }),
+                signature: None,
+            },
+            outcome: CallOutcome::Running,
+        };
+        assert!(py_ev.text().contains("\nPython:\n1"));
     }
 }

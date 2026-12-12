@@ -457,6 +457,7 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
                         )));
                     }
                     let allowed = resolve_names.is_empty()
+                        || name == "codemode"
                         || resolve_names.iter().any(|n| n == &name)
                         || name.starts_with("mcp__");
                     if !allowed {
@@ -888,5 +889,17 @@ mod tests {
         })
         .expect("evaluate");
         assert!(matches!(unknown, Response::Error { .. }), "{unknown:?}");
+
+        let nested = evaluate(Request::Start {
+            source: "return await tools.codemode({ source: 'return 1;' });".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("evaluate nested");
+        assert!(
+            matches!(nested, Response::Call { ref name, .. } if name == "codemode"),
+            "expected nested codemode call via tools.codemode, got {nested:?}"
+        );
     }
 }

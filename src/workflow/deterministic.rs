@@ -295,10 +295,7 @@ async fn run_script_stage(
                         secs: timeout_secs,
                     })?;
                 sandbox.settle().await;
-                let result = json!({
-                    "content": res.content,
-                    "is_error": res.is_error,
-                });
+                let result = crate::tools::runtime::format_codemode_result(&res);
                 request = Request::Resume {
                     snapshot,
                     result,
@@ -337,10 +334,7 @@ async fn run_script_stage(
                             secs: timeout_secs,
                         })?;
                     sandbox.settle().await;
-                    results.push(json!({
-                        "content": res.content,
-                        "is_error": res.is_error,
-                    }));
+                    results.push(crate::tools::runtime::format_codemode_result(&res));
                 }
                 request = Request::Resume {
                     snapshot,

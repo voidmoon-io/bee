@@ -784,6 +784,33 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
             }
         }
 
+        // `tool_create` needs the live registry, which only this path holds (MOON-374).
+        if tc.name == crate::tools::tool_create::NAME
+            && !from_codemode
+            && registry.contains(&tc.name)
+        {
+            let meta = CodemodeCallMeta {
+                call_id: tc.id.clone(),
+                turn: input.turn,
+                origin,
+                timeout: input.timeout,
+            };
+            let res = run_tool_create(
+                &meta,
+                &tc.arguments,
+                sandbox,
+                registry,
+                &mut esc,
+                deadline,
+                timeout_message,
+                outcome,
+            )
+            .await;
+            outcome.result = res;
+            after_tool_result(&mut esc, tc, outcome, sandbox, registry).await;
+            return;
+        }
+
         // In-memory codemode routes every inner tool call through `run_call_inner_scoped` so
         // `BeforeToolCall`/`AfterToolResult` hooks and per-call escalation apply to each inner
         // call individually, and an escalation never replays earlier script side effects.
@@ -833,25 +860,7 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
                 outcome.timed_out = false;
             }
             outcome.result = res;
-            if outcome.terminated.is_none() {
-                if let Some(e) = esc.as_mut() {
-                    if let Err(reason) = crate::grants::escalate::lifecycle_step(
-                        e.config,
-                        e.active,
-                        StepEvent::AfterToolResult {
-                            call: tc,
-                            result: &outcome.result,
-                            audit: &outcome.audit,
-                        },
-                        sandbox,
-                        registry,
-                    )
-                    .await
-                    {
-                        outcome.terminated = Some(reason);
-                    }
-                }
-            }
+            after_tool_result(&mut esc, tc, outcome, sandbox, registry).await;
             return;
         }
 
@@ -1004,6 +1013,139 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
             }
         }
     })
+}
+
+/// The `AfterToolResult` lifecycle step for a call the session ran itself (a script or
+/// `tool_create`), unless the call already stopped the loop.
+async fn after_tool_result(
+    esc: &mut Option<Escalation<'_>>,
+    tc: &ToolCall,
+    outcome: &mut CallOutcome,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+) {
+    if outcome.terminated.is_some() {
+        return;
+    }
+    if let Some(e) = esc.as_mut() {
+        if let Err(reason) = crate::grants::escalate::lifecycle_step(
+            e.config,
+            e.active,
+            StepEvent::AfterToolResult {
+                call: tc,
+                result: &outcome.result,
+                audit: &outcome.audit,
+            },
+            sandbox,
+            registry,
+        )
+        .await
+        {
+            outcome.terminated = Some(reason);
+        }
+    }
+}
+
+/// Longest test output `tool_create` echoes back, per test.
+const TOOL_CREATE_ECHO: usize = 2000;
+
+/// Run `tool_create` (MOON-374): check the definition against the live registry, register it, run
+/// its test inputs through the same per-call path a real call takes, then keep it (session scope),
+/// write it as a candidate (candidate scope), or put the registry back as it was (any failure).
+#[allow(clippy::too_many_arguments)]
+async fn run_tool_create(
+    meta: &CodemodeCallMeta,
+    arguments: &serde_json::Value,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    esc: &mut Option<Escalation<'_>>,
+    deadline: Instant,
+    timeout_message: &str,
+    outcome: &mut CallOutcome,
+) -> ToolResult {
+    use crate::plugins::PluginTool;
+    use crate::tools::tool_create::{check, created_text, Scope};
+
+    let req = match check(registry, arguments) {
+        Ok(r) => r,
+        Err(f) => return f.into_tool_result(),
+    };
+    let name = req.plugin.name.clone();
+    let previous = registry.plugin(&name);
+    registry.insert(Box::new(PluginTool::new(req.plugin.clone())));
+
+    let mut provenance = crate::provider::Provenance::Harness;
+    let mut echoes = Vec::new();
+    let mut failure = None;
+    for (i, input) in req.test_inputs.iter().enumerate() {
+        let limit = req
+            .plugin
+            .timeout_secs
+            .map(|t| (Instant::now() + Duration::from_secs(t), t))
+            .filter(|(d, _)| *d < deadline);
+        let own;
+        let (test_deadline, message) = match limit {
+            Some((d, t)) => {
+                own = format!("plugin `{name}` timed out after {t}s");
+                (d, own.as_str())
+            }
+            None => (deadline, timeout_message),
+        };
+        let mut budget = crate::tools::codemode::InMemoryBudget::new();
+        let res = run_codemode_in_call(
+            meta,
+            &name,
+            input.clone(),
+            sandbox,
+            registry,
+            esc,
+            test_deadline,
+            message,
+            outcome,
+            1,
+            &mut budget,
+        )
+        .await;
+        if limit.is_some() && Instant::now() < deadline {
+            outcome.timed_out = false;
+        }
+        crate::tools::codemode::merge_provenance(&mut provenance, &res.provenance);
+        let text: String = res.content.chars().take(TOOL_CREATE_ECHO).collect();
+        if res.is_error || outcome.timed_out || outcome.terminated.is_some() {
+            failure = Some(format!("test {} ({input}) failed: {text}", i + 1));
+            break;
+        }
+        echoes.push(text);
+    }
+
+    let keep = failure.is_none() && req.scope == Scope::Session;
+    if !keep {
+        match previous {
+            Some(p) => registry.insert(Box::new(PluginTool::new((*p).clone()))),
+            None => {
+                registry.remove(&name);
+            }
+        }
+    }
+    let mut result = if let Some(f) = failure {
+        crate::tools::runtime::ToolFailure::precondition(
+            format!("{f}\n\nNothing was created; the session's tools are as they were."),
+            "Fix the script or the inputs and call tool_create again.",
+        )
+        .into_tool_result()
+    } else if req.scope == Scope::Candidate {
+        let written = crate::plugins::user_dir()
+            .ok_or_else(|| "no plugin directory (set HOME or XDG_CONFIG_HOME)".to_string())
+            .and_then(|d| crate::plugins::candidates::propose(&d, &req.plugin, &req.test_inputs));
+        match written {
+            Ok(c) => ToolResult::ok(created_text(&req, &echoes, Some(&c))),
+            Err(e) => crate::tools::runtime::ToolFailure::unavailable(e, None).into_tool_result(),
+        }
+    } else {
+        ToolResult::ok(created_text(&req, &echoes, None))
+    };
+    result.provenance = provenance;
+    result
 }
 
 struct CodemodeCallMeta {

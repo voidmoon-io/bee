@@ -25,6 +25,8 @@ use crate::sandbox::Sandbox;
 use crate::tools::runtime::EffectClass;
 use crate::tools::{Tool, ToolResult};
 
+pub mod candidates;
+
 pub const MANIFEST: &str = "tool.toml";
 pub const RUNTIME: &str = "psychoscript";
 /// Longest script a plugin may ship (the `codemode` source limit).
@@ -38,6 +40,9 @@ pub enum Origin {
     User,
     /// `<project>/.bee/plugins`: written by whoever controls the repository.
     Project,
+    /// Written by the model this session with `tool_create` (MOON-374). Lives only in the session's
+    /// registry; a candidate the operator promotes becomes a [`Origin::User`] plugin.
+    Agent,
 }
 
 impl Origin {
@@ -45,6 +50,7 @@ impl Origin {
         match self {
             Origin::User => "user",
             Origin::Project => "project",
+            Origin::Agent => "agent",
         }
     }
 }
@@ -168,11 +174,9 @@ pub fn derive_effect(uses: &[String]) -> Result<EffectClass, String> {
 
 fn json_of(v: Option<toml::Value>, what: &str) -> Result<Option<Value>, String> {
     let Some(v) = v else { return Ok(None) };
-    let j = serde_json::to_value(v).map_err(|e| format!("{what}: {e}"))?;
-    if j.get("type").and_then(Value::as_str) != Some("object") && what == "parameters" {
-        return Err("parameters must be a JSON Schema with type = \"object\"".into());
-    }
-    Ok(Some(j))
+    serde_json::to_value(v)
+        .map(Some)
+        .map_err(|e| format!("{what}: {e}"))
 }
 
 /// Read `path` as UTF-8 text of at most `cap` bytes. Refuses a symlink or anything but a regular
@@ -196,28 +200,24 @@ fn read_regular(path: &Path, cap: usize) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "is not UTF-8".into())
 }
 
+/// A plugin's definition before validation: what a manifest and its entry script hold, or what
+/// `tool_create` was given.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub uses: Vec<String>,
+    pub parameters: Option<Value>,
+    pub output_schema: Option<Value>,
+    pub timeout_secs: Option<u64>,
+}
+
 /// Load and validate the plugin in `dir`.
 pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
     let raw =
         read_regular(&dir.join(MANIFEST), 64 * 1024).map_err(|e| format!("{MANIFEST}: {e}"))?;
     let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if !valid_name(&m.name) {
-        return Err(format!(
-            "name `{}` must be 2–48 characters of a-z, 0-9 and _, starting with a letter",
-            m.name
-        ));
-    }
-    if crate::tools::is_known_tool(&m.name)
-        || crate::tools::MCP_DISCOVERY_TOOLS.contains(&m.name.as_str())
-    {
-        return Err(format!(
-            "name `{}` is a built-in bee tool; pick another",
-            m.name
-        ));
-    }
-    if m.description.trim().is_empty() {
-        return Err("description is empty".into());
-    }
     if m.runtime != RUNTIME {
         return Err(format!(
             "runtime `{}` is not supported; Tier 1 plugins use runtime = \"{RUNTIME}\"",
@@ -237,33 +237,104 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
     }
     let source = read_regular(&dir.join(entry), MAX_SOURCE)
         .map_err(|e| format!("entry `{}`: {e}", m.entry))?;
-    crate::script::psychoscript::compile_check(&source)
-        .map_err(|e| format!("entry `{}` does not compile: {e}", m.entry))?;
-    if let Some(t) = m.timeout_secs {
+    let draft = Draft {
+        name: m.name,
+        description: m.description,
+        source,
+        uses: m.uses,
+        parameters: json_of(m.parameters, "parameters")?,
+        output_schema: json_of(m.output_schema, "output_schema")?,
+        timeout_secs: m.timeout_secs,
+    };
+    build(draft, dir, origin).map_err(|e| match e.strip_prefix("script ") {
+        Some(rest) => format!("entry `{}` {rest}", m.entry),
+        None => e,
+    })
+}
+
+/// Validate `draft` into a plugin: its name, description, script, timeout, `uses` and schemas.
+pub fn build(d: Draft, dir: &Path, origin: Origin) -> Result<Plugin, String> {
+    if !valid_name(&d.name) {
+        return Err(format!(
+            "name `{}` must be 2–48 characters of a-z, 0-9 and _, starting with a letter",
+            d.name
+        ));
+    }
+    if crate::tools::is_known_tool(&d.name)
+        || crate::tools::MCP_DISCOVERY_TOOLS.contains(&d.name.as_str())
+    {
+        return Err(format!(
+            "name `{}` is a built-in bee tool; pick another",
+            d.name
+        ));
+    }
+    if d.description.trim().is_empty() {
+        return Err("description is empty".into());
+    }
+    if d.source.len() > MAX_SOURCE {
+        return Err(format!("script exceeds {} KiB", MAX_SOURCE / 1024));
+    }
+    crate::script::psychoscript::compile_check(&d.source)
+        .map_err(|e| format!("script does not compile: {e}"))?;
+    if let Some(t) = d.timeout_secs {
         if t == 0 || t > MAX_TIMEOUT_SECS {
             return Err(format!("timeout_secs must be 1..={MAX_TIMEOUT_SECS}"));
         }
     }
-    let mut uses = m.uses;
+    let mut uses = d.uses;
     uses.sort();
     uses.dedup();
     let effect = derive_effect(&uses)?;
-    let parameters = json_of(m.parameters, "parameters")?.unwrap_or_else(
-        || serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
-    );
-    let output_schema = json_of(m.output_schema, "output_schema")?;
+    let parameters = match d.parameters {
+        Some(p) if p.get("type").and_then(Value::as_str) != Some("object") => {
+            return Err("parameters must be a JSON Schema with type = \"object\"".into())
+        }
+        Some(p) => p,
+        None => {
+            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+    };
+    if let Some(o) = &d.output_schema {
+        if !o.is_object() {
+            return Err("output_schema must be a JSON Schema object".into());
+        }
+    }
     Ok(Plugin {
-        name: m.name,
-        description: m.description.trim().to_string(),
+        name: d.name,
+        description: d.description.trim().to_string(),
         dir: dir.to_path_buf(),
         origin,
-        source,
+        source: d.source,
         uses,
         parameters,
-        output_schema,
-        timeout_secs: m.timeout_secs,
+        output_schema: d.output_schema,
+        timeout_secs: d.timeout_secs,
         effect,
     })
+}
+
+/// The `tool.toml` that [`load`] reads back as `p` (its script goes in `main.ts`).
+pub fn manifest_toml(p: &Plugin) -> Result<String, String> {
+    let mut t = toml::map::Map::new();
+    t.insert("name".into(), p.name.clone().into());
+    t.insert("description".into(), p.description.clone().into());
+    t.insert("runtime".into(), RUNTIME.into());
+    t.insert("entry".into(), "main.ts".into());
+    t.insert(
+        "uses".into(),
+        toml::Value::Array(p.uses.iter().cloned().map(Into::into).collect()),
+    );
+    if let Some(s) = p.timeout_secs {
+        t.insert("timeout_secs".into(), toml::Value::Integer(s as i64));
+    }
+    let as_toml = |v: &Value, what: &str| {
+        toml::Value::try_from(v).map_err(|e| format!("{what} cannot be written as TOML: {e}"))
+    };
+    t.insert("parameters".into(), as_toml(&p.parameters, "parameters")?);
+    if let Some(o) = &p.output_schema {
+        t.insert("output_schema".into(), as_toml(o, "output_schema")?);
+    }
+    toml::to_string(&toml::Value::Table(t)).map_err(|e| e.to_string())
 }
 
 /// Every plugin under `root` (one directory per plugin), sorted by name.
@@ -407,6 +478,10 @@ impl Plugin {
                 "[project plugin from .bee/plugins; its text comes from the repository] {}",
                 self.description
             ),
+            Origin::Agent => format!(
+                "[written this session with tool_create] {}",
+                self.description
+            ),
         };
         ToolSchema {
             name: self.name.clone(),
@@ -419,9 +494,24 @@ impl Plugin {
     pub fn floor(&self) -> Provenance {
         match self.origin {
             Origin::User => Provenance::Harness,
-            Origin::Project => Provenance::Child,
+            // The model wrote the script, possibly steered by what it read.
+            Origin::Project | Origin::Agent => Provenance::Child,
         }
     }
+}
+
+/// Tool names are `&'static str`. Each distinct plugin name is leaked once per process, however
+/// often `tool_create` redefines it.
+fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.get(name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(n);
+    n
 }
 
 /// The registry entry for a plugin. Execution goes through the codemode machinery (the registry
@@ -434,8 +524,7 @@ pub struct PluginTool {
 
 impl PluginTool {
     pub fn new(plugin: Plugin) -> Self {
-        // Tool names are `&'static str`; a session loads each plugin once.
-        let name: &'static str = Box::leak(plugin.name.clone().into_boxed_str());
+        let name = intern(&plugin.name);
         Self {
             plugin: Arc::new(plugin),
             name,

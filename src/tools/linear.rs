@@ -399,7 +399,7 @@ impl TypedTool for LinearList {
                 "properties": {
                     "kind": { "type": "string", "enum": lin::list_kind_names() },
                     "team": { "type": "string" },
-                    "state": { "type": "string" },
+                    "state": { "type": "string", "description": "A workflow state name (\"In Progress\", \"In Review\") or a state type: backlog, unstarted, started (every in-flight state, e.g. In Progress and In Review), completed, canceled, triage." },
                     "assignee": { "type": "string" },
                     "label": { "type": "string" },
                     "project": { "type": "string" },

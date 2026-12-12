@@ -1,6 +1,6 @@
 # Impact pivot: when a bug reproduces but its impact doesn't
 
-Status: in-progress. 01 merged (#81); 02–07 on feat/impact-pivot
+Status: in-progress (01–04, 06, 07 done; the live run of 05 is outstanding)
 
 ## Problem
 
@@ -119,3 +119,7 @@ limited to the codex and claude CLIs and requires interactive consent.
 ## Open
 
 - Default K (ideas tested per angle) and the angle subset when the operator doesn't pick one.
+
+## Comments
+
+- 2026-12-11 (audit against main `6312f8f`): 05's runner exists (`.scratch/impact-pivot/eval/run.py`); the paired live run needs an OpenRouter key and spend approval.

@@ -1,6 +1,6 @@
 # Paired eval: does pivoting find impact the baseline misses?
 
-Status: done (merged in PR #82, commit `7574b7b`)
+Status: done (runner merged in PR #82, commit `7574b7b`); live run outstanding
 
 ## Change
 
@@ -25,3 +25,4 @@ Use the software-factory evaluator (`.scratch/software-factory/`):
 - **Mock pipeline check passes on bee-build:** 12 runs, and the candidate delegates to
   `pivot-blocker` through a real session.
 - **The live run is not done.** It needs the OpenRouter key and spend approval.
+- 2026-12-11 (audit against main `6312f8f`): The runner and fixtures are in; the measured paired run has not happened.

@@ -1,6 +1,6 @@
 # User-configured MCP tools in durable codemode
 
-Status: ready-for-agent
+Status: ready-for-agent (partial — see Comments 2026-12-11)
 
 ## Problem
 
@@ -66,3 +66,7 @@ durable codemode script. An MCP tool reporting an ordinary error is a committed
 result; a transport failure after dispatch may be an unresolved effect. These must
 remain distinguishable. Cancel notifications are best-effort and never establish
 remote completion or rollback.
+
+## Comments
+
+- 2026-12-11 (audit against main `6312f8f`): Landed (PR #97): MCP tools in the durable codemode catalog, `NeverReplay` for interrupted calls, schema bound to the fingerprint, no overlapping MCP calls. Remaining: a transport failure or timeout after dispatch still becomes an ordinary `ToolResult::error` (`src/mcp/proxy.rs:53-68`, `:272-276`); `ToolFailureKind::Ambiguous` is never used by the proxy, although the issue required this before the guards were relaxed. Missing tests: blocking-reply fixture, committed-result reopen, lost reply, timeout/cancel, process death, schema or config change, stdio vs remote lifecycle.

@@ -22,12 +22,86 @@ use crate::siem_config::{SiemBackendConfig, SiemSourceConfig};
 
 use super::control::ResolvedAuth;
 use super::loki::{flatten_json_object, map_http_status, LokiRequestLimits};
+use super::regex_dialect::rust_regex_to_lucene;
 use super::{
-    compile_bounded_regex, parse_cidr, parse_finite_f64, parse_in_values, AlertRecord,
-    BackendCapabilities, DetectionRule, ExportedRule, FieldMappingSpec, FilterOp, LogSource,
-    NativeQuery, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
-    TelemetryBackend, TelemetryError,
+    parse_cidr, parse_finite_f64, parse_in_values, AlertRecord, BackendCapabilities, DetectionRule,
+    ExportedRule, FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage,
+    QueryRow, QueryWindow, RuleExportRequest, RuleExpr, TelemetryBackend, TelemetryError,
 };
+
+/// Canonical name of the event-time field. A field-mapping profile may map it to the source's
+/// own time field (the CloudTrail profile maps it to `eventTime`).
+const TIMESTAMP_FIELD: &str = "@timestamp";
+
+/// Maximum group buckets a Watcher export inspects per run. The composite aggregation returns
+/// only 10 buckets unless `size` is set, and a watch cannot page through more.
+const WATCHER_MAX_GROUP_BUCKETS: u32 = 10_000;
+
+/// Source fields that hold the event time for `profile` (always at least one).
+fn elastic_time_fields(profile: Option<&FieldMappingSpec>) -> Vec<String> {
+    profile
+        .map(|p| p.resolve_to_source_fields(TIMESTAMP_FIELD))
+        .filter(|paths| !paths.is_empty())
+        .unwrap_or_else(|| vec![TIMESTAMP_FIELD.to_string()])
+}
+
+/// Range clause on the event time, across every mapped time field.
+fn elastic_time_range_clause(
+    profile: Option<&FieldMappingSpec>,
+    gte: &str,
+    lte: &str,
+) -> Result<Value, TelemetryError> {
+    let fields = elastic_time_fields(profile);
+    let mut ranges = Vec::with_capacity(fields.len());
+    for field in &fields {
+        validate_elastic_field(field)?;
+        ranges.push(json!({ "range": { field: { "gte": gte, "lte": lte } } }));
+    }
+    Ok(if ranges.len() == 1 {
+        ranges.remove(0)
+    } else {
+        json!({ "bool": { "should": ranges, "minimum_should_match": 1 } })
+    })
+}
+
+/// Newest-first sort on the event time, across every mapped time field.
+fn elastic_time_sort(profile: Option<&FieldMappingSpec>) -> Value {
+    Value::Array(
+        elastic_time_fields(profile)
+            .iter()
+            .map(|field| json!({ field: { "order": "desc", "unmapped_type": "date" } }))
+            .collect(),
+    )
+}
+
+/// Render a [`RuleExpr`] as a nested Elasticsearch `bool` query.
+fn build_elastic_condition_clause(
+    expr: &RuleExpr,
+    profile: Option<&FieldMappingSpec>,
+) -> Result<Value, TelemetryError> {
+    Ok(match expr {
+        RuleExpr::Pred(f) => build_elastic_filter_clause(f, profile)?,
+        RuleExpr::Not(inner) => {
+            json!({ "bool": { "must_not": [build_elastic_condition_clause(inner, profile)?] } })
+        }
+        RuleExpr::All(items) | RuleExpr::Any(items) => {
+            if items.is_empty() {
+                return Err(TelemetryError::failed(
+                    "Elastic rule export cannot express an empty `all` / `any` group",
+                ));
+            }
+            let mut clauses = Vec::with_capacity(items.len());
+            for item in items {
+                clauses.push(build_elastic_condition_clause(item, profile)?);
+            }
+            if matches!(expr, RuleExpr::All(_)) {
+                json!({ "bool": { "filter": clauses } })
+            } else {
+                json!({ "bool": { "should": clauses, "minimum_should_match": 1 } })
+            }
+        }
+    })
+}
 
 /// [`TelemetryBackend`] implementation for Elasticsearch and OpenSearch HTTP `_search` APIs.
 pub struct ElasticBackend {
@@ -330,21 +404,18 @@ pub fn build_elastic_query_dsl(
 ) -> Result<Value, TelemetryError> {
     let _ = window.parse_bounds()?;
     let mut filter_clauses = Vec::with_capacity(filters.len() + 1);
-    filter_clauses.push(json!({
-        "range": {
-            "@timestamp": {
-                "gte": window.start,
-                "lte": window.end
-            }
-        }
-    }));
+    filter_clauses.push(elastic_time_range_clause(
+        profile,
+        &window.start,
+        &window.end,
+    )?);
     for f in filters {
         filter_clauses.push(build_elastic_filter_clause(f, profile)?);
     }
     Ok(json!({
         "size": limit,
         "track_total_hits": true,
-        "sort": [{ "@timestamp": { "order": "desc", "unmapped_type": "date" } }],
+        "sort": elastic_time_sort(profile),
         "query": {
             "bool": {
                 "filter": filter_clauses
@@ -362,16 +433,16 @@ pub fn render_elastic_watcher_json(
     rule.validate()?;
 
     let mut must_clauses = Vec::with_capacity(rule.all_of.len() + 1);
-    must_clauses.push(json!({
-        "range": {
-            "@timestamp": {
-                "gte": format!("now-{}s", rule.window_secs),
-                "lte": "now"
-            }
-        }
-    }));
+    must_clauses.push(elastic_time_range_clause(
+        profile,
+        &format!("now-{}s", rule.window_secs),
+        "now",
+    )?);
     for f in &rule.all_of {
         must_clauses.push(build_elastic_filter_clause(f, profile)?);
+    }
+    if let Some(cond) = &rule.condition {
+        must_clauses.push(build_elastic_condition_clause(cond, profile)?);
     }
 
     let mut bool_obj = serde_json::Map::new();
@@ -396,15 +467,18 @@ pub fn render_elastic_watcher_json(
 
     let mut search_body = json!({
         "size": 0,
+        "track_total_hits": true,
         "query": {
             "bool": Value::Object(bool_obj)
         }
     });
 
     let condition = if rule.group_by.is_empty() {
+        // Watcher's search input loads `hits.total` into the payload as a plain number, not as
+        // the `{ "value": .., "relation": .. }` object of the REST search response.
         json!({
             "compare": {
-                "ctx.payload.hits.total.value": {
+                "ctx.payload.hits.total": {
                     "gte": rule.threshold
                 }
             }
@@ -423,6 +497,7 @@ pub fn render_elastic_watcher_json(
         search_body["aggs"] = json!({
             "grouped_entities": {
                 "composite": {
+                    "size": WATCHER_MAX_GROUP_BUCKETS,
                     "sources": sources
                 }
             }
@@ -488,12 +563,20 @@ fn build_elastic_filter_clause(
     f: &QueryFilter,
     profile: Option<&FieldMappingSpec>,
 ) -> Result<Value, TelemetryError> {
-    if f.field == "_line" {
-        return build_elastic_field_clause("message", f);
-    }
-    let paths = profile
-        .map(|p| p.resolve_to_source_fields(&f.field))
-        .unwrap_or_else(|| vec![f.field.clone()]);
+    let paths = if f.field == "_line" {
+        // `_line` is matched with term-level queries, which only see whole values on a
+        // `keyword` / `wildcard` field. A profile may map `_line` to such a field (for example
+        // `event.original`); without one the conventional `message` field is used.
+        profile
+            .and_then(|p| p.source_paths_for("_line"))
+            .filter(|paths| !paths.is_empty())
+            .map(<[String]>::to_vec)
+            .unwrap_or_else(|| vec!["message".to_string()])
+    } else {
+        profile
+            .map(|p| p.resolve_to_source_fields(&f.field))
+            .unwrap_or_else(|| vec![f.field.clone()])
+    };
     if paths.len() == 1 {
         return build_elastic_field_clause(&paths[0], f);
     }
@@ -592,13 +675,12 @@ fn build_elastic_field_clause(path: &str, f: &QueryFilter) -> Result<Value, Tele
             json!({ "prefix": { path: { "value": v } } })
         }
         FilterOp::Regex => {
-            let v = require_val()?;
-            let _ = compile_bounded_regex(v)?;
+            // Lucene `regexp` is anchored and has no `^`, `$` or inline flags.
+            let v = rust_regex_to_lucene(require_val()?)?;
             json!({ "regexp": { path: { "value": v } } })
         }
         FilterOp::NotRegex => {
-            let v = require_val()?;
-            let _ = compile_bounded_regex(v)?;
+            let v = rust_regex_to_lucene(require_val()?)?;
             json!({ "bool": { "must_not": [{ "regexp": { path: { "value": v } } }] } })
         }
         FilterOp::In => {
@@ -867,8 +949,9 @@ mod tests {
         assert_eq!(dsl["size"], 25);
         let filters = dsl["query"]["bool"]["filter"].as_array().unwrap();
         assert_eq!(filters.len(), 5); // time range + 4 filters
+                                      // The CloudTrail profile maps the event time to `@timestamp` and `eventTime`.
         assert_eq!(
-            filters[0]["range"]["@timestamp"]["gte"],
+            filters[0]["bool"]["should"][0]["range"]["@timestamp"]["gte"],
             "2026-12-12T00:00:00Z"
         );
         let serialized = dsl.to_string();
@@ -907,6 +990,7 @@ mod tests {
                 op: FilterOp::Prefix,
                 value: Some("aws-config".into()),
             }],
+            condition: None,
             threshold: 5,
             window_secs: 300,
             group_by: vec!["source.ip".into()],
@@ -924,5 +1008,206 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(">= 5"));
+    }
+
+    fn filter(field: &str, op: FilterOp, value: &str) -> QueryFilter {
+        QueryFilter {
+            field: field.into(),
+            op,
+            value: Some(value.into()),
+        }
+    }
+
+    fn window() -> QueryWindow {
+        QueryWindow::from_rfc3339("2026-12-12T00:00:00Z", "2026-12-12T01:00:00Z").unwrap()
+    }
+
+    fn plain_source() -> SiemSourceConfig {
+        SiemSourceConfig {
+            selector: "logs-sysmon-*".into(),
+            parser: LogParserKind::Json,
+            field_mapping: None,
+            latency_secs: 5,
+            schema_fields: vec![],
+        }
+    }
+
+    fn plain_rule() -> DetectionRule {
+        DetectionRule {
+            id: "r".into(),
+            title: "r".into(),
+            description: None,
+            source: "sysmon".into(),
+            severity: super::super::RuleSeverity::Medium,
+            mitre_techniques: vec![],
+            all_of: vec![filter("EventID", FilterOp::Eq, "1")],
+            any_of: vec![],
+            none_of: vec![],
+            condition: None,
+            threshold: 3,
+            window_secs: 300,
+            group_by: vec![],
+        }
+    }
+
+    #[test]
+    fn regex_filters_are_translated_to_lucene_syntax() {
+        let dsl = build_elastic_query_dsl(
+            &[
+                filter("Image", FilterOp::Regex, r"(?i)foo$"),
+                filter("User", FilterOp::NotRegex, r"^svc_"),
+            ],
+            &window(),
+            10,
+            None,
+        )
+        .unwrap();
+        let filters = dsl["query"]["bool"]["filter"].as_array().unwrap();
+        // Lucene is anchored and has no `^`, `$` or `(?i)`: the Rust pattern verbatim would
+        // match nothing.
+        assert_eq!(
+            filters[1]["regexp"]["Image"]["value"],
+            "(.|\n)*[fF][oO][oO]"
+        );
+        assert_eq!(
+            filters[2]["bool"]["must_not"][0]["regexp"]["User"]["value"],
+            "svc_(.|\n)*"
+        );
+        let err = build_elastic_query_dsl(
+            &[filter("Image", FilterOp::Regex, r"\d+")],
+            &window(),
+            10,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be exported exactly"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn time_range_uses_the_profile_time_field() {
+        let cloudtrail = FieldMappingSpec::resolve("cloudtrail-v1", &BTreeMap::new()).unwrap();
+        let dsl = build_elastic_query_dsl(&[], &window(), 10, Some(&cloudtrail)).unwrap();
+        let ranges = dsl["query"]["bool"]["filter"][0]["bool"]["should"]
+            .as_array()
+            .expect("one range per mapped time field");
+        assert_eq!(
+            ranges[0]["range"]["@timestamp"]["gte"],
+            "2026-12-12T00:00:00Z"
+        );
+        assert_eq!(
+            ranges[1]["range"]["eventTime"]["lte"],
+            "2026-12-12T01:00:00Z"
+        );
+        assert!(dsl["sort"][1]["eventTime"].is_object());
+
+        // Without a mapped time field the default stays `@timestamp`.
+        let dsl = build_elastic_query_dsl(&[], &window(), 10, None).unwrap();
+        assert_eq!(
+            dsl["query"]["bool"]["filter"][0]["range"]["@timestamp"]["gte"],
+            "2026-12-12T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn line_filters_follow_a_profile_mapping_for_the_raw_line_field() {
+        let dsl = build_elastic_query_dsl(
+            &[filter("_line", FilterOp::Contains, "x")],
+            &window(),
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(dsl["query"]["bool"]["filter"][1]["wildcard"]["message"].is_object());
+        let custom = FieldMappingSpec::from_custom(
+            "custom",
+            BTreeMap::from([("_line".to_string(), vec!["event.original".to_string()])]),
+        );
+        let dsl = build_elastic_query_dsl(
+            &[filter("_line", FilterOp::Contains, "x")],
+            &window(),
+            10,
+            Some(&custom),
+        )
+        .unwrap();
+        assert!(dsl["query"]["bool"]["filter"][1]["wildcard"]["event.original"].is_object());
+    }
+
+    #[test]
+    fn watcher_condition_reads_integer_total_and_bounds_group_buckets() {
+        let src = plain_source();
+        let mut rule = plain_rule();
+        let v: Value = serde_json::from_str(
+            &render_elastic_watcher_json(&src, &rule, None)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        // Watcher's payload carries `hits.total` as a number; `.value` does not exist there.
+        assert_eq!(
+            v["condition"]["compare"]["ctx.payload.hits.total"]["gte"],
+            3
+        );
+        assert!(v["condition"]["compare"]
+            .get("ctx.payload.hits.total.value")
+            .is_none());
+
+        rule.group_by = vec!["host.name".into()];
+        let v: Value = serde_json::from_str(
+            &render_elastic_watcher_json(&src, &rule, None)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        // The composite aggregation returns 10 buckets unless `size` is set.
+        assert_eq!(
+            v["input"]["search"]["request"]["body"]["aggs"]["grouped_entities"]["composite"]
+                ["size"],
+            10_000
+        );
+    }
+
+    #[test]
+    fn watcher_renders_the_rule_condition_tree_as_nested_bool() {
+        let src = plain_source();
+        let mut rule = plain_rule();
+        let pred = |field: &str, value: &str| RuleExpr::Pred(filter(field, FilterOp::Eq, value));
+        // a OR (b AND NOT (c AND d))
+        rule.condition = Some(RuleExpr::Any(vec![
+            pred("a", "1"),
+            RuleExpr::All(vec![
+                pred("b", "1"),
+                RuleExpr::Not(Box::new(RuleExpr::All(vec![
+                    pred("c", "1"),
+                    pred("d", "1"),
+                ]))),
+            ]),
+        ]));
+        let v: Value = serde_json::from_str(
+            &render_elastic_watcher_json(&src, &rule, None)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        let filters = v["input"]["search"]["request"]["body"]["query"]["bool"]["filter"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            filters[2],
+            json!({ "bool": { "minimum_should_match": 1, "should": [
+                { "term": { "a": "1" } },
+                { "bool": { "filter": [
+                    { "term": { "b": "1" } },
+                    { "bool": { "must_not": [
+                        { "bool": { "filter": [
+                            { "term": { "c": "1" } },
+                            { "term": { "d": "1" } }
+                        ] } }
+                    ] } }
+                ] } }
+            ] } })
+        );
     }
 }

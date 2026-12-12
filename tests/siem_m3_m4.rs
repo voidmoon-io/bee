@@ -390,6 +390,7 @@ async fn elastic_backend_and_worker_dsl_auth_isolation_errors_and_rule_export() 
         }],
         any_of: vec![],
         none_of: vec![],
+        condition: None,
         threshold: 1,
         window_secs: 300,
         group_by: vec![],
@@ -561,6 +562,14 @@ bee-purple:
             "annotations": {
                 "summary": "Auth failures spike"
             }
+        },
+        {
+            // An always-firing alert that has nothing to do with the action.
+            "fingerprint": "am-fp-watchdog",
+            "status": { "state": "active" },
+            "startsAt": "2026-12-12T12:01:00Z",
+            "labels": { "alertname": "Watchdog", "severity": "none" },
+            "annotations": {}
         }
     ])
     .to_string();
@@ -674,6 +683,7 @@ scan_bytes = "5MiB"
         "siem_get",
         "siem_alerts",
         "siem_coverage",
+        "siem_rule_test",
     ] {
         registry.register(name).unwrap();
     }
@@ -768,7 +778,7 @@ scan_bytes = "5MiB"
     assert!(!alerts_res.is_error, "{}", alerts_res.content);
     assert!(matches!(alerts_res.provenance, Provenance::Remote { .. }));
     let alerts_data = alerts_res.data.as_ref().expect("siem_alerts data");
-    assert_eq!(alerts_data["alert_count"], 1);
+    assert_eq!(alerts_data["alert_count"], 2);
     let alert_obs_id = alerts_data["observation_id"].as_str().unwrap().to_string();
     {
         let am_reqs = am_captured.lock().unwrap();
@@ -784,12 +794,13 @@ scan_bytes = "5MiB"
         assert!(loki_reqs[0].headers.contains_key("authorization"));
     }
 
-    // 5. Feed `alert_obs_id` directly into `siem_coverage` -> `detection_verified`!
-    set_ctx(&mut sandbox, "call-cov", 6);
+    // 5. An alert observation alone names no rule under test, so active alerts (the Watchdog
+    //    included) cannot mark the action `detection_verified`.
+    set_ctx(&mut sandbox, "call-cov-unbound", 6);
     let cov_res = registry
         .execute(
             &call(
-                "call-cov",
+                "call-cov-unbound",
                 "siem_coverage",
                 json!({
                     "action_receipt_id": act_receipt,
@@ -803,7 +814,69 @@ scan_bytes = "5MiB"
         .await;
     assert!(!cov_res.is_error, "{}", cov_res.content);
     let cov_data = cov_res.data.as_ref().unwrap();
-    assert_eq!(cov_data["coverage_state"], "detection_verified");
+    assert_eq!(cov_data["coverage_state"], "telemetry_only");
+    assert_eq!(cov_data["assessment"]["alert_matched_rows"], 0);
+
+    // 6. Replaying a rule the alerts do not belong to leaves the Watchdog (and the alert of a
+    //    different rule) without effect.
+    let rule_test = |id: &'static str| {
+        json!({
+            "rule": {
+                "id": id,
+                "title": "Auth failures spike",
+                "source": "api.logfmt",
+                "all_of": [{ "field": "status", "op": "gte", "value": "400" }]
+            },
+            "positive_observation_id": pos_obs_id
+        })
+    };
+    for (step, rule_id, want_state, want_matched) in [
+        (7, "Watchdog", "telemetry_only", 0),
+        (9, "auth-bruteforce", "detection_verified", 1),
+    ] {
+        let rt_call = format!("call-rt-{rule_id}");
+        set_ctx(&mut sandbox, &rt_call, step);
+        let rt_res = registry
+            .execute(
+                &call(&rt_call, "siem_rule_test", rule_test(rule_id)),
+                &sandbox,
+            )
+            .await;
+        assert!(!rt_res.is_error, "{}", rt_res.content);
+        // No control observation: the replay alone never verifies the detection.
+        assert_eq!(
+            rt_res.data.as_ref().unwrap()["verdict"],
+            "true_positive_only"
+        );
+        let rt_receipt = rt_res.receipt_id.clone().unwrap();
+
+        let cov_call = format!("call-cov-{rule_id}");
+        set_ctx(&mut sandbox, &cov_call, step + 1);
+        let cov_res = registry
+            .execute(
+                &call(
+                    &cov_call,
+                    "siem_coverage",
+                    json!({
+                        "action_receipt_id": act_receipt,
+                        "positive_observation_id": pos_obs_id,
+                        "alert_observation_id": alert_obs_id,
+                        "rule_test_receipt_id": rt_receipt,
+                        "mitre_techniques": ["T1110"]
+                    }),
+                ),
+                &sandbox,
+            )
+            .await;
+        assert!(!cov_res.is_error, "{}", cov_res.content);
+        let cov_data = cov_res.data.as_ref().unwrap();
+        assert_eq!(cov_data["coverage_state"], want_state, "rule {rule_id}");
+        assert_eq!(
+            cov_data["assessment"]["alert_matched_rows"], want_matched,
+            "rule {rule_id}"
+        );
+        assert_eq!(cov_data["assessment"]["alert_row_count"], 2);
+    }
 
     siem_sess.shutdown().await;
 }

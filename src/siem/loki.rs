@@ -22,11 +22,12 @@ use crate::siem_config::{
 };
 
 use super::control::ResolvedAuth;
+use super::regex_dialect::{rust_regex_to_re2_full_match, rust_regex_to_re2_search};
 use super::{
-    compile_bounded_regex, parse_cidr, parse_finite_f64, parse_in_values, yaml_quote, AlertRecord,
-    BackendCapabilities, CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule,
-    FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow,
-    QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
+    parse_cidr, parse_finite_f64, parse_in_values, yaml_quote, AlertRecord, BackendCapabilities,
+    CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule, FieldMappingSpec, FilterOp,
+    LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
+    RuleExpr, TelemetryBackend, TelemetryError,
 };
 
 /// Maximum error body snippet included in a `Failed` diagnostic (bytes).
@@ -541,9 +542,10 @@ pub fn build_loki_rule_logql_with_profile(
                 FilterOp::Prefix => format!("^{}", escape_re2(require_filter_value(f)?)),
                 FilterOp::Exists => ".+".to_string(),
                 FilterOp::Regex => {
-                    let v = require_filter_value(f)?;
-                    let _ = compile_bounded_regex(v)?;
-                    format!("(?:{v})")
+                    format!(
+                        "(?:{})",
+                        rust_regex_to_re2_search(require_filter_value(f)?)?
+                    )
                 }
                 FilterOp::In => {
                     let vals = parse_in_values(require_filter_value(f)?)?;
@@ -570,8 +572,13 @@ pub fn build_loki_rule_logql_with_profile(
         out.push('"');
     }
 
-    // 3. Structured parser filters (`| json` or `| logfmt`) for `all_of`, `any_of`, negated `none_of`.
-    if !all_fields.is_empty() || !any_fields.is_empty() || !none_fields.is_empty() {
+    // 3. Structured parser filters (`| json` or `| logfmt`) for `all_of`, `any_of`, negated
+    //    `none_of`, and the `condition` tree.
+    if !all_fields.is_empty()
+        || !any_fields.is_empty()
+        || !none_fields.is_empty()
+        || rule.condition.is_some()
+    {
         let parser_stage = match src.parser {
             LogParserKind::Json => " | json",
             LogParserKind::Logfmt => " | logfmt",
@@ -606,9 +613,56 @@ pub fn build_loki_rule_logql_with_profile(
             out.push_str(" | ");
             out.push_str(&expr);
         }
+        if let Some(cond) = &rule.condition {
+            out.push_str(" | ");
+            out.push_str(&format_logql_condition(cond, false, profile)?);
+        }
     }
 
     Ok(out)
+}
+
+/// Render a [`RuleExpr`] as one LogQL label filter expression.
+///
+/// LogQL label filters have `and`, `or` and parentheses but no `not`, so negation is pushed down
+/// to the predicates with De Morgan's laws, where each operator has an exact negated form.
+fn format_logql_condition(
+    expr: &RuleExpr,
+    negated: bool,
+    profile: Option<&FieldMappingSpec>,
+) -> Result<String, TelemetryError> {
+    match expr {
+        RuleExpr::Pred(f) => {
+            if f.field == "_line" {
+                return Err(TelemetryError::failed(
+                    "Loki rule export cannot express a raw `_line` predicate inside a nested \
+                     `condition`; LogQL line filters only combine with AND at the top level",
+                ));
+            }
+            if negated {
+                format_negated_logql_field_filter(f, profile)
+            } else {
+                format_logql_field_filter(f, profile)
+            }
+        }
+        RuleExpr::Not(inner) => format_logql_condition(inner, !negated, profile),
+        RuleExpr::All(items) | RuleExpr::Any(items) => {
+            if items.is_empty() {
+                return Err(TelemetryError::failed(
+                    "Loki rule export cannot express an empty `all` / `any` group",
+                ));
+            }
+            let is_and = matches!(expr, RuleExpr::All(_)) != negated;
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(format_logql_condition(item, negated, profile)?);
+            }
+            Ok(format!(
+                "({})",
+                parts.join(if is_and { " and " } else { " or " })
+            ))
+        }
+    }
 }
 
 fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), TelemetryError> {
@@ -655,17 +709,15 @@ fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), Tel
             out.push('"');
         }
         FilterOp::Regex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
+            let pat = rust_regex_to_re2_search(require_filter_value(f)?)?;
             out.push_str(" |~ \"");
-            out.push_str(&escape_logql_string(val));
+            out.push_str(&escape_logql_string(&pat));
             out.push('"');
         }
         FilterOp::NotRegex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
+            let pat = rust_regex_to_re2_search(require_filter_value(f)?)?;
             out.push_str(" !~ \"");
-            out.push_str(&escape_logql_string(val));
+            out.push_str(&escape_logql_string(&pat));
             out.push('"');
         }
         FilterOp::In => {
@@ -733,17 +785,15 @@ fn append_negated_logql_line_filter(
             out.push('"');
         }
         FilterOp::Regex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
+            let pat = rust_regex_to_re2_search(require_filter_value(f)?)?;
             out.push_str(" !~ \"");
-            out.push_str(&escape_logql_string(val));
+            out.push_str(&escape_logql_string(&pat));
             out.push('"');
         }
         FilterOp::NotRegex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
+            let pat = rust_regex_to_re2_search(require_filter_value(f)?)?;
             out.push_str(" |~ \"");
-            out.push_str(&escape_logql_string(val));
+            out.push_str(&escape_logql_string(&pat));
             out.push('"');
         }
         FilterOp::In => {
@@ -864,14 +914,14 @@ fn format_logql_field_expr_for(field: &str, f: &QueryFilter) -> Result<String, T
             format!("{ident}=~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::Regex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
-            format!("{ident}=~\"{}\"", escape_logql_string(val))
+            // Label matchers are fully anchored; replay searches anywhere in the value.
+            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::NotRegex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
-            format!("{ident}!~\"{}\"", escape_logql_string(val))
+            // Label matchers are fully anchored; replay searches anywhere in the value.
+            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::In => {
             let vals = parse_in_values(require_filter_value(f)?)?;
@@ -939,14 +989,14 @@ fn format_negated_logql_field_expr_for(
             format!("{ident}!~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::Regex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
-            format!("{ident}!~\"{}\"", escape_logql_string(val))
+            // Label matchers are fully anchored; replay searches anywhere in the value.
+            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::NotRegex => {
-            let val = require_filter_value(f)?;
-            let _ = compile_bounded_regex(val)?;
-            format!("{ident}=~\"{}\"", escape_logql_string(val))
+            // Label matchers are fully anchored; replay searches anywhere in the value.
+            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
         }
         FilterOp::In => {
             let vals = parse_in_values(require_filter_value(f)?)?;
@@ -1340,9 +1390,16 @@ pub fn parse_logfmt_line(line: &str) -> BTreeMap<String, serde_json::Value> {
                         b'n' => s.push('\n'),
                         b'r' => s.push('\r'),
                         b't' => s.push('\t'),
-                        other => {
+                        _ => {
+                            // Unknown escape: keep the backslash and the whole escaped
+                            // character, which may be several bytes long.
                             s.push('\\');
-                            s.push(other as char);
+                            let Some(ch) = line[i..].chars().next() else {
+                                break;
+                            };
+                            s.push(ch);
+                            i += ch.len_utf8();
+                            continue;
                         }
                     }
                     i += 1;
@@ -1681,6 +1738,7 @@ mod tests {
                 op: FilterOp::Eq,
                 value: Some("kube-system".into()),
             }],
+            condition: None,
             threshold: 2,
             window_secs: 180,
             group_by: vec![],
@@ -1801,7 +1859,7 @@ mod tests {
         assert!(q.contains("status >= 400"));
         assert!(q.contains(r#"src_ip=ip("10.0.0.0/8")"#));
         assert!(q.contains(r#"level=~"(?:warn|error)""#));
-        assert!(q.contains(r#"msg!~"healthcheck""#));
+        assert!(q.contains(r#"msg!~"(?s:.*)(?:healthcheck)(?s:.*)""#));
 
         // Unsupported numeric op on raw `_line` fails closed.
         let bad = build_logql(
@@ -1813,5 +1871,118 @@ mod tests {
             }],
         );
         assert!(bad.unwrap_err().is_failed());
+    }
+
+    fn raw_json_source() -> SiemSourceConfig {
+        SiemSourceConfig {
+            selector: r#"{app="sysmon"}"#.into(),
+            parser: LogParserKind::Json,
+            field_mapping: None,
+            latency_secs: 5,
+            schema_fields: vec![],
+        }
+    }
+
+    fn filter(field: &str, op: FilterOp, value: &str) -> QueryFilter {
+        QueryFilter {
+            field: field.into(),
+            op,
+            value: Some(value.into()),
+        }
+    }
+
+    #[test]
+    fn logfmt_escape_before_multibyte_char_does_not_panic() {
+        // A backslash before a multi-byte character used to push its lead byte, advance one
+        // byte, then slice mid-character and panic the `bee siem-worker`.
+        let fields = parse_logfmt_line("msg=\"\\é\" next=1");
+        assert_eq!(fields["msg"], serde_json::json!("\\é"));
+        assert_eq!(fields["next"], serde_json::json!(1));
+        let fields = parse_logfmt_line("k=\"a\\😀b\\n\" z=ok");
+        assert_eq!(fields["k"], serde_json::json!("a\\😀b\n"));
+        assert_eq!(fields["z"], serde_json::json!("ok"));
+        for line in [
+            "msg=\"\\é",
+            "msg=\"\\",
+            "é=\"\\ñ\" ñ=é",
+            "a='\\é' b=\"\\\u{301}\"",
+            "=\"\\é\"",
+            "\\é=\\é",
+        ] {
+            let _ = parse_logfmt_line(line);
+        }
+    }
+
+    #[test]
+    fn regex_filters_keep_replay_semantics_in_logql() {
+        let src = raw_json_source();
+        let q = build_logql(
+            &src,
+            &[
+                filter("Image", FilterOp::Regex, r"(?i)\\svchost\.exe$"),
+                filter("User", FilterOp::NotRegex, "^svc_"),
+                filter("_line", FilterOp::Regex, r"^\{"),
+            ],
+        )
+        .unwrap();
+        // Loki label matchers are fully anchored, so an unpadded pattern would only match a
+        // value equal to it. Line filters are unanchored and need no padding.
+        assert!(
+            q.contains(r#"Image=~"(?s:.*)(?:\\\\(?i:svchost)\\.(?i:exe)$)(?s:.*)""#),
+            "{q}"
+        );
+        assert!(q.contains(r#"User!~"(?s:.*)(?:^svc_)(?s:.*)""#), "{q}");
+        assert!(q.contains(r#" |~ "^\\{""#), "{q}");
+
+        // A pattern RE2 cannot express exactly is an export error.
+        let err = build_logql(&src, &[filter("Image", FilterOp::Regex, r"\bcmd\b")]).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be exported exactly"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rule_condition_tree_renders_as_logql_label_expression() {
+        let src = raw_json_source();
+        let pred =
+            |field: &str, op: FilterOp, value: &str| RuleExpr::Pred(filter(field, op, value));
+        let mut rule = DetectionRule {
+            id: "tree".into(),
+            title: "tree".into(),
+            description: None,
+            source: "sysmon".into(),
+            severity: super::super::RuleSeverity::Medium,
+            mitre_techniques: vec![],
+            all_of: vec![filter("EventID", FilterOp::Eq, "1")],
+            any_of: vec![],
+            none_of: vec![],
+            // a OR (b AND NOT (c AND d))
+            condition: Some(RuleExpr::Any(vec![
+                pred("a", FilterOp::Eq, "1"),
+                RuleExpr::All(vec![
+                    pred("b", FilterOp::Eq, "1"),
+                    RuleExpr::Not(Box::new(RuleExpr::All(vec![
+                        pred("c", FilterOp::Eq, "1"),
+                        pred("d", FilterOp::Contains, "x"),
+                    ]))),
+                ]),
+            ])),
+            threshold: 1,
+            window_secs: 300,
+            group_by: vec![],
+        };
+        let q = build_loki_rule_logql(&src, &rule).unwrap();
+        assert_eq!(
+            q,
+            r#"{app="sysmon"} | json | EventID="1" | (a="1" or (b="1" and (c!="1" or d!~".*x.*")))"#
+        );
+
+        // A raw-line predicate inside the tree has no LogQL form; refuse rather than drop it.
+        rule.condition = Some(RuleExpr::Any(vec![
+            pred("a", FilterOp::Eq, "1"),
+            pred("_line", FilterOp::Contains, "x"),
+        ]));
+        assert!(build_loki_rule_logql(&src, &rule).is_err());
     }
 }

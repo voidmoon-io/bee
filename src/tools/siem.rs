@@ -29,7 +29,7 @@ use crate::siem::{
     replay_rule_multi, AlertRecord, CouldNotRunKind, CoverageRecord, CoverageState, DetectionRule,
     FieldMappingRef, FieldMappingSpec, JoinKind, JoinMeta, Observation, ObservationFilter,
     ObservationId, QueryFilter, QueryPolicyContext, QueryRow, QueryWindow, RuleReplayVerdict,
-    RuleTestRecord, TelemetryOutcome, TypedQuery,
+    RuleTestRecord, TelemetryOutcome, TypedQuery, ALERT_RULE_ID_FIELD, ALERT_STARTS_AT_FIELD,
 };
 use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
 
@@ -1125,6 +1125,10 @@ fn detection_rule_json_schema() -> serde_json::Value {
             "all_of": { "type": "array", "items": filter_schema },
             "any_of": { "type": "array", "items": filter_schema },
             "none_of": { "type": "array", "items": filter_schema },
+            "condition": {
+                "type": "object",
+                "description": "Optional boolean expression ANDed with `all_of` / `any_of` / `none_of`, for conditions they cannot express (nested OR groups, negated AND). An expression is exactly one of `{\"all\": [expr, ...]}`, `{\"any\": [expr, ...]}`, `{\"not\": expr}` or `{\"pred\": {\"field\": ..., \"op\": ..., \"value\": ...}}`."
+            },
             "threshold": { "type": "integer", "minimum": 1, "description": "Minimum matching rows (or per-group rows when `group_by` is set; default 1)." },
             "window_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Alert window in seconds (default 300)." },
             "group_by": {
@@ -1621,11 +1625,11 @@ impl Tool for SiemCoverage {
                     },
                     "alert_observation_id": {
                         "type": "string",
-                        "description": "Optional observation id from `siem_alerts` or an alert source that fired on the action."
+                        "description": "Optional observation id from `siem_alerts`. It verifies the detection only through alerts raised by the rule named in `rule_test_receipt_id` (matching `alert.rule_id`) that started inside the positive observation's query window; other active alerts are ignored."
                     },
                     "rule_test_receipt_id": {
                         "type": "string",
-                        "description": "Optional receipt id (`sha256:...`) from `siem_rule_test` over the same positive observation."
+                        "description": "Optional receipt id (`sha256:...`) from `siem_rule_test` over the same positive observation. Required for `alert_observation_id` to count, because it names the rule under test."
                     },
                     "mitre_techniques": {
                         "type": "array",
@@ -2524,7 +2528,12 @@ fn alert_to_query_row(alert: &AlertRecord, fallback_ts: &str) -> QueryRow {
         fields.insert("alert.severity".into(), json!(sev));
     }
     if let Some(rid) = &alert.rule_id {
-        fields.insert("alert.rule_id".into(), json!(rid));
+        fields.insert(ALERT_RULE_ID_FIELD.into(), json!(rid));
+    }
+    // Only a start time the backend reported: `siem_coverage` uses it to place the alert in the
+    // action's window, and the fallback row timestamp below is the query time, not evidence.
+    if let Some(started) = &alert.starts_at {
+        fields.insert(ALERT_STARTS_AT_FIELD.into(), json!(started));
     }
     for (k, v) in &alert.labels {
         fields.insert(format!("labels.{k}"), json!(v));

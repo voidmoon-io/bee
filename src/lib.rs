@@ -164,4 +164,5 @@ pub use transcript::{
     enforcement_trace, EnforcementEntry, EpisodeStatus, EpisodeTranscript, ScoreReport,
 };
 
+#[cfg(feature = "legacy-python")]
 pub mod python;

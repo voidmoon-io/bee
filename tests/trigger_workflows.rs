@@ -643,6 +643,7 @@ fn cli_trigger_validate_tick_and_status_run_without_provider_when_no_wake() {
     assert_eq!(status_json["history"].as_array().unwrap().len(), 1);
 }
 
+#[cfg(feature = "legacy-python")]
 #[tokio::test]
 async fn legacy_python_probes_still_work_via_language_field_and_py_extension() {
     let dir = tempfile::tempdir().unwrap();

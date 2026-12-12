@@ -271,7 +271,7 @@ impl Driver {
             .collect::<Result<Vec<_>, _>>()?;
         fingerprint(&(
             crate::script::psychoscript::RUNTIME_ID,
-            crate::python::RUNTIME_ID,
+            crate::script::PYTHON_RUNTIME_ID,
             contracts,
         ))
     }

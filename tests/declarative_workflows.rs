@@ -254,7 +254,7 @@ script = "function broken("
         "expected TypeScript compile error, got {errs:?}"
     );
 
-    // 4. Legacy `language = "python"` stages remain supported and compile-checked via Monty.
+    // 4. Legacy `language = "python"` stages compile-check via Monty when the build has it.
     let py_wf = root.join("legacy_py.toml");
     fs::write(
         &py_wf,
@@ -270,14 +270,23 @@ script = "{'targets': ['a.rs']}"
 "#,
     )
     .unwrap();
-    validate_workflow_file(
+    let legacy = validate_workflow_file(
         &py_wf,
         None,
         &ValidateOptions {
             skip_policy_compile: true,
         },
-    )
-    .expect("explicit legacy python workflow validates");
+    );
+    if cfg!(feature = "legacy-python") {
+        legacy.expect("explicit legacy python workflow validates");
+    } else {
+        // Without the Monty runtime a Python stage is refused offline, naming the feature.
+        let errs = legacy.unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("legacy-python")),
+            "expected the missing-runtime refusal, got {errs:?}"
+        );
+    }
 }
 
 #[tokio::test]

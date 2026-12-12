@@ -1,6 +1,6 @@
 # Visual scripting
 
-The `render` tool accepts **TypeScript by default**, interpreted by PsychoScript (`bee psychoscript-worker`), with the legacy Monty Python subset (`bee python-worker`) available as a deprecated opt-in. No CPython installation or Python packages are required for either runtime. Recorded `RenderSpec` values replay without executing the original script.
+The `render` tool accepts **TypeScript by default**, interpreted by PsychoScript (`bee psychoscript-worker`), with the legacy Monty Python subset (`bee python-worker`) available as a deprecated opt-in in builds with the `legacy-python` Cargo feature (default-off; included in `full`). A build without it refuses a Python script and says so. No CPython installation or Python packages are required for either runtime. Recorded `RenderSpec` values replay without executing the original script.
 
 ```ts
 const chart = bar_chart("File sizes");
@@ -16,7 +16,7 @@ The [drawing API supplied to the model](../src/python/visual-api.txt) lists the 
 | `language` | Runtime | Status |
 |---|---|---|
 | omitted, `ts`, `typescript`, `js`, `javascript`, `psychoscript` | PsychoScript | **Default** |
-| `python`, `py`, `monty` | Monty 1.4.0 | Deprecated; retained for older scripts |
+| `python`, `py`, `monty` | Monty 1.4.0 | Deprecated; needs `--features legacy-python` |
 
 Both runtimes implement the same builder names, widget shapes, effects, panels, grids and sprites, so a visualization can migrate without changing its structure. TypeScript uses `const`/`let`, braces, `//` comments, `True`/`False` → `true`/`false`, and `.passed(label)` as in JavaScript.
 

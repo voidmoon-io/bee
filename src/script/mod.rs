@@ -58,7 +58,7 @@ impl ScriptLanguage {
     pub const fn runtime_id(self) -> &'static str {
         match self {
             Self::TypeScript => psychoscript::RUNTIME_ID,
-            Self::Python => crate::python::RUNTIME_ID,
+            Self::Python => PYTHON_RUNTIME_ID,
         }
     }
 
@@ -66,7 +66,7 @@ impl ScriptLanguage {
     pub fn from_runtime_id(runtime: &str) -> Option<Self> {
         if runtime == psychoscript::RUNTIME_ID || runtime.starts_with("psychoscript-") {
             Some(Self::TypeScript)
-        } else if runtime == crate::python::RUNTIME_ID || runtime.starts_with("monty-") {
+        } else if runtime == PYTHON_RUNTIME_ID || runtime.starts_with("monty-") {
             Some(Self::Python)
         } else {
             None
@@ -81,6 +81,17 @@ impl ScriptLanguage {
         }
     }
 }
+
+/// Runtime identifier of the Monty Python worker. Defined here, not in [`crate::python`], because
+/// durable fingerprints and checkpoint recovery name it in every build, with or without the
+/// `legacy-python` feature.
+pub const PYTHON_RUNTIME_ID: &str = "monty-1.4.0/bee-python-2/postcard-1";
+
+/// What a Python script gets from a build without the `legacy-python` feature.
+#[cfg(not(feature = "legacy-python"))]
+pub const PYTHON_UNAVAILABLE: &str = "Python scripts are deprecated and this build has no Python \
+     runtime: rewrite the script in TypeScript (the default), or use a bee built with \
+     `--features legacy-python`";
 
 /// Wire request shared by `bee psychoscript-worker` and `bee python-worker`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,7 +150,10 @@ pub enum Response {
 pub fn compile_check(lang: ScriptLanguage, source: &str) -> Result<(), String> {
     match lang {
         ScriptLanguage::TypeScript => psychoscript::compile_check(source),
+        #[cfg(feature = "legacy-python")]
         ScriptLanguage::Python => crate::python::compile_check(source),
+        #[cfg(not(feature = "legacy-python"))]
+        ScriptLanguage::Python => Err(PYTHON_UNAVAILABLE.into()),
     }
 }
 
@@ -151,7 +165,13 @@ pub async fn execute(
 ) -> Result<Response, String> {
     match lang {
         ScriptLanguage::TypeScript => psychoscript::execute(request, sandbox).await,
+        #[cfg(feature = "legacy-python")]
         ScriptLanguage::Python => crate::python::execute(request, sandbox).await,
+        #[cfg(not(feature = "legacy-python"))]
+        ScriptLanguage::Python => {
+            let _ = (request, sandbox);
+            Err(PYTHON_UNAVAILABLE.into())
+        }
     }
 }
 

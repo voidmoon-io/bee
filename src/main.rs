@@ -32,6 +32,7 @@ fn resolve_exec_parent_cgroup(explicit: Option<&str>) -> String {
 }
 
 // Monty enforces each Python worker's memory limit through this allocator.
+#[cfg(feature = "legacy-python")]
 #[global_allocator]
 static PYTHON_ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
@@ -185,6 +186,7 @@ enum Cmd {
     #[command(hide = true)]
     SourceWorker(bee::source::WorkerArgs),
     /// Bounded Python interpreter for visual scripts and legacy codemode (internal, deprecated for codemode).
+    #[cfg(feature = "legacy-python")]
     #[command(hide = true)]
     PythonWorker {
         #[arg(long)]
@@ -235,6 +237,7 @@ fn main() -> ExitCode {
     // Before anything can replace it: every later worker spawn is checked against this file.
     bee::binary::pin();
     match Cli::parse().cmd {
+        #[cfg(feature = "legacy-python")]
         Cmd::PythonWorker { parent } => bee::python::worker_main(parent),
         Cmd::PsychoscriptWorker { parent } => bee::script::psychoscript::worker_main(parent),
         Cmd::Run(args) => app::run::main(*args),

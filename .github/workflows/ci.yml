@@ -68,6 +68,8 @@ jobs:
         run: cargo clippy --features mcp,sec,astgrep-rust --locked --all-targets -- -D warnings
       - name: clippy (headless)
         run: cargo clippy --no-default-features --locked --all-targets -- -D warnings
+      - name: clippy (legacy Python runtime)
+        run: cargo clippy --features legacy-python --locked --all-targets -- -D warnings
       - name: clippy (acp)
         run: cargo clippy --features acp,mcp,test-support --locked --all-targets -- -D warnings
       - name: clippy (production anti-slop lints)
@@ -92,6 +94,15 @@ jobs:
         run: cargo test --no-default-features --locked
       - name: test (MCP and security tools)
         run: cargo test --features mcp,sec,astgrep-rust --locked
+      - name: test (legacy Python runtime)
+        # Monty is default-off; these targets cover `language = "python"` and the render tool's
+        # Python-scripted fit/sandbox cases.
+        run: |
+          cargo test --features legacy-python --locked \
+            --test python_worker --test visual_python_api --test visual_python_effects \
+            --test effect_examples --test grid --test render_exchange --test render_sandbox \
+            --test trigger_workflows --test declarative_workflows
+          cargo test --features legacy-python,durable-sessions --locked --test durable_codemode
       - name: test (ACP agent)
         # 026: `bee acp` against a scripted ACP client; the consent cases use the scripted-audit
         # host sandbox (`test-support`).

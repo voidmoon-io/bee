@@ -1,6 +1,6 @@
 # Forge tools: native GitHub and Linear tools
 
-Status: in-progress (01–06 done; 07–08 open)
+Status: in-progress (01–07 done; 08 open)
 
 ## Problem
 
@@ -288,3 +288,19 @@ rejected → forced, and no token appeared in transcripts or `.git/`.
 
 Follow-up: agents could not `git fetch` an ssh remote from a credential-stripped bash; a
 `git_fetch` (same worker) would close that gap.
+
+### 2026-12-12 — slice 07 on `feat/forge-history`
+
+`gh_security_history {repo, since?, depth=quick|full}` in two worker batches: repo, repo-published
+advisories, releases, manifests (package.json, Cargo.toml, pyproject.toml, go.mod,
+composer.json), SECURITY.md with GitHub's fallbacks; then global advisories per inferred package
+(kept only when `source_code_location` is this repo), CVE and GHSA commit searches, security
+issue/PR search, and (full) a silent-fix search. Output: a CVE map (fix commits, reverts,
+releases, threads; GHSA ids alias to their CVE), a dated timeline with a URL per row, dependency
+updates citing CVEs kept apart, silent-fix candidates, and the policy excerpt.
+
+Live runs on expressjs/express and curl/curl filed #145–#149; all fixed: failed searches say
+"unavailable", the map takes ids from every row, CI/dependency commits (by message, bot author,
+or files touched — CI, lockfiles, requirements) are not fixes, releases without notes are named,
+the policy shows 40 lines plus a pointer, reverts are labelled, and a repo with no GitHub
+advisories says the project may publish elsewhere.

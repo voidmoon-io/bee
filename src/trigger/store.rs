@@ -6,10 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -140,6 +141,27 @@ pub struct TickHistoryEntry {
     pub workflow_status: Option<String>,
 }
 
+/// One dead-lettered event persisted in `dlq.jsonl` when an event-driven trigger fails
+/// (`probe_failed` or `wake_failed`) or is rate-limited (`rate_limit`), so the event payload is
+/// preserved rather than silently lost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadLetterEntry {
+    pub timestamp_unix: i64,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_name: Option<String>,
+    /// Why the event was dead-lettered (`"probe_failed"`, `"wake_failed"`, or `"rate_limit"`).
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_payload: Option<Value>,
+}
+
 /// Exclusive advisory lock (`flock(LOCK_EX)` on Unix) serializing ticks for one trigger so
 /// overlapping cron/event invocations cannot double-wake or clobber `cursor_state`.
 pub struct TriggerLock {
@@ -191,6 +213,10 @@ impl TriggerStore {
 
     fn history_path(&self) -> PathBuf {
         self.dir.join("history.jsonl")
+    }
+
+    fn dlq_path(&self) -> PathBuf {
+        self.dir.join("dlq.jsonl")
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -274,53 +300,201 @@ impl TriggerStore {
         })
     }
 
-    /// Append one tick audit entry to `history.jsonl`.
+    /// Append one tick audit entry to `history.jsonl` (`0o600` + `sync_data`).
     pub fn append_history(&self, entry: &TickHistoryEntry) -> Result<(), String> {
-        let mut line = serde_json::to_string(entry)
-            .map_err(|e| format!("cannot serialize trigger history entry: {e}"))?;
-        line.push('\n');
-        let path = self.history_path();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("cannot open trigger history '{}': {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("cannot append trigger history: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("cannot sync trigger history: {e}"))
+        append_jsonl(&self.history_path(), entry, "trigger history")
     }
 
-    /// Read the most recent `limit` audit entries from `history.jsonl` (newest last).
+    /// Read the most recent `limit` audit entries from `history.jsonl` (newest last) using a
+    /// bounded backwards tail scan so large history logs do not allocate unbounded memory.
     pub fn recent_history(&self, limit: usize) -> Result<Vec<TickHistoryEntry>, String> {
-        let path = self.history_path();
-        if !path.exists() || limit == 0 {
-            return Ok(Vec::new());
+        read_jsonl_tail(&self.history_path(), limit, "trigger history")
+    }
+
+    /// Append one dead-lettered event entry to `dlq.jsonl` (`0o600` + `sync_data`).
+    pub fn append_dlq(&self, entry: &DeadLetterEntry) -> Result<(), String> {
+        append_jsonl(&self.dlq_path(), entry, "trigger dlq")
+    }
+
+    /// Read the most recent `limit` dead-letter entries from `dlq.jsonl` (newest last).
+    pub fn recent_dlq(&self, limit: usize) -> Result<Vec<DeadLetterEntry>, String> {
+        read_jsonl_tail(&self.dlq_path(), limit, "trigger dlq")
+    }
+}
+
+const TAIL_CHUNK_BYTES: usize = 64 * 1024;
+
+fn append_jsonl<T: Serialize>(path: &Path, entry: &T, label: &str) -> Result<(), String> {
+    let mut line =
+        serde_json::to_string(entry).map_err(|e| format!("cannot serialize {label} entry: {e}"))?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open {label} '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("cannot append {label}: {e}"))?;
+    file.sync_data()
+        .map_err(|e| format!("cannot sync {label}: {e}"))
+}
+
+/// Read up to the last `limit` JSONL records from `path` (oldest-to-newest) by scanning backward
+/// in fixed chunks from EOF rather than reading the entire file into memory.
+fn read_jsonl_tail<T: DeserializeOwned>(
+    path: &Path,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<T>, String> {
+    if !path.exists() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file =
+        File::open(path).map_err(|e| format!("cannot read {label} '{}': {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {label} '{}': {e}", path.display()))?
+        .len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Collect chunks from EOF backward until we have seen at least `limit + 1` non-empty line
+    // boundaries (an extra boundary guarantees the earliest kept line is complete) or reached BOF.
+    let mut pos = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newlines_seen: usize = 0;
+
+    while pos > 0 {
+        let to_read = (pos as usize).min(TAIL_CHUNK_BYTES);
+        pos -= to_read as u64;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("cannot seek {label} '{}': {e}", path.display()))?;
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("cannot read {label} '{}': {e}", path.display()))?;
+        newlines_seen += buf.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+        // Stop once we have strictly more than `limit` newlines (counting a possible trailing `\n`),
+        // so after dropping any partial leading fragment we still have at least `limit` complete lines.
+        if newlines_seen > limit + 1 {
+            break;
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read trigger history '{}': {e}", path.display()))?;
-        let mut entries = Vec::new();
-        for (idx, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: TickHistoryEntry = serde_json::from_str(line).map_err(|e| {
-                format!(
-                    "corrupt trigger history line {} in '{}': {e}",
-                    idx + 1,
-                    path.display()
-                )
-            })?;
-            entries.push(entry);
+    }
+
+    chunks.reverse();
+    let total_len: usize = chunks.iter().map(Vec::len).sum();
+    let mut combined = Vec::with_capacity(total_len);
+    for chunk in chunks {
+        combined.extend_from_slice(&chunk);
+    }
+
+    // If we stopped before byte 0, drop the leading partial line up to the first `\n`.
+    let slice = if pos > 0 {
+        match combined.iter().position(|&b| b == b'\n') {
+            Some(idx) => &combined[idx + 1..],
+            None => &combined[..],
         }
-        if entries.len() > limit {
-            entries.drain(0..(entries.len() - limit));
+    } else {
+        &combined[..]
+    };
+
+    let raw_lines: Vec<&[u8]> = slice
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
+        .collect();
+    let start_idx = raw_lines.len().saturating_sub(limit);
+    let mut entries = Vec::with_capacity(raw_lines.len() - start_idx);
+    for (idx, raw) in raw_lines[start_idx..].iter().enumerate() {
+        let text = std::str::from_utf8(raw).map_err(|e| {
+            format!(
+                "corrupt UTF-8 in {label} tail entry {} in '{}': {e}",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        let entry: T = serde_json::from_str(text).map_err(|e| {
+            format!(
+                "corrupt {label} entry {} in '{}': {e}",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_history_tail_reads_bounded_window_across_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TriggerStore::open(dir.path()).unwrap();
+        // Write > 128 KiB of history (> 2 tail chunks) to exercise backwards chunking & partial-line trimming.
+        let pad = "x".repeat(400);
+        for i in 0..400 {
+            store
+                .append_history(&TickHistoryEntry {
+                    timestamp_unix: 1_700_000_000 + i,
+                    trigger: "tail-test".into(),
+                    outcome: TickOutcomeKind::CheckedNoWake,
+                    llm_called: false,
+                    reason: Some(format!("entry-{i}-{pad}")),
+                    dedup_key: None,
+                    suppressed_by: None,
+                    error: None,
+                    probe_calls: 0,
+                    probe_invocations: 1,
+                    probe_receipts: vec![],
+                    consecutive_failures: 0,
+                    failure_alert: false,
+                    wake_status: None,
+                })
+                .unwrap();
         }
-        Ok(entries)
+        let recent = store.recent_history(5).unwrap();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0].timestamp_unix, 1_700_000_395);
+        assert_eq!(recent[4].timestamp_unix, 1_700_000_399);
+        assert!(recent[4]
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("entry-399-"));
+    }
+
+    #[test]
+    fn dlq_append_and_recent_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TriggerStore::open(dir.path()).unwrap();
+        assert!(store.recent_dlq(10).unwrap().is_empty());
+
+        for i in 0..3 {
+            store
+                .append_dlq(&DeadLetterEntry {
+                    timestamp_unix: 100 + i,
+                    trigger: "evt-trig".into(),
+                    event_name: Some("github.release".into()),
+                    reason: "wake_failed".into(),
+                    error: Some(format!("err-{i}")),
+                    dedup_key: Some(format!("k-{i}")),
+                    event_payload: Some(json!({"seq": i})),
+                    probe_payload: Some(json!({"tag": format!("v{i}")})),
+                })
+                .unwrap();
+        }
+        let entries = store.recent_dlq(2).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].timestamp_unix, 101);
+        assert_eq!(entries[1].timestamp_unix, 102);
+        assert_eq!(entries[1].event_payload, Some(json!({"seq": 2})));
     }
 }

@@ -8,8 +8,9 @@ use bee::provider::mock_model::MockModel;
 use bee::provider::{Conversation, Model, ModelError, Provenance, ToolSchema, Turn};
 use bee::tools::{Tool, ToolRegistry, ToolResult};
 use bee::trigger::{
-    tick, validate_trigger_file, TickOptions, TickOutcome, TriggerSpec, TriggerStore,
-    ValidateOptions, WakeOutcome,
+    encode_hex_32, hmac_sha256, tick, validate_trigger_file, IncomingWebhookEvent, ManagedTrigger,
+    TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor, TriggerScheduler,
+    TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig, WebhookServer,
 };
 use bee::{run_episode_with, EpisodeOptions, Sandbox};
 use serde_json::{json, Value};
@@ -1234,4 +1235,726 @@ script = "return { status: 'blocked', reason: 'missing approval' };"
     assert_eq!(bhist[0].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
     assert_eq!(bhist[0].workflow_status.as_deref(), Some("blocked"));
     assert!(bhist[0].workflow_run_id.is_some());
+}
+
+#[test]
+fn validate_rejects_writable_probe_policy_while_allowing_writable_wake_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let ro_probe = write_file(
+        dir.path(),
+        "ro-probe.toml",
+        "[policy]\nname = \"ro-probe\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+    );
+    let rw_policy = write_file(
+        dir.path(),
+        "rw-policy.toml",
+        "[policy]\nname = \"rw-policy\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"write\"\n",
+    );
+
+    // Writable probe.policy MUST be rejected even when ceiling is None or allows writes.
+    let bad_probe = write_file(
+        dir.path(),
+        "bad-probe.toml",
+        &format!(
+            "[trigger]\nname = \"writable-probe\"\nschedule = \"*/5 * * * *\"\n\n\
+             [probe]\npolicy = {:?}\nscript = \"return {{ wake: false }};\"\ntools = [\"read_file\"]\n\n\
+             [wake]\npolicy = {:?}\ntask = \"Fix issue\"\n",
+            rw_policy, rw_policy
+        ),
+    );
+    let errs_no_ceiling =
+        validate_trigger_file(&bad_probe, None, &ValidateOptions::default()).unwrap_err();
+    assert!(
+        errs_no_ceiling
+            .iter()
+            .any(|e| e.contains("probe.policy") && e.contains("must be read-only")),
+        "{errs_no_ceiling:?}"
+    );
+    let errs_rw_ceiling =
+        validate_trigger_file(&bad_probe, Some(&rw_policy), &ValidateOptions::default())
+            .unwrap_err();
+    assert!(
+        errs_rw_ceiling
+            .iter()
+            .any(|e| e.contains("probe.policy") && e.contains("must be read-only")),
+        "{errs_rw_ceiling:?}"
+    );
+
+    // Read-only probe.policy paired with a writable wake.policy MUST pass.
+    let ok_trigger = write_file(
+        dir.path(),
+        "ok-trigger.toml",
+        &format!(
+            "[trigger]\nname = \"ro-probe-rw-wake\"\nschedule = \"*/5 * * * *\"\n\n\
+             [probe]\npolicy = {:?}\nscript = \"return {{ wake: false }};\"\ntools = [\"read_file\"]\n\n\
+             [wake]\npolicy = {:?}\ntask = \"Fix issue\"\n",
+            ro_probe, rw_policy
+        ),
+    );
+    let report =
+        validate_trigger_file(&ok_trigger, Some(&rw_policy), &ValidateOptions::default()).unwrap();
+    assert_eq!(report.name, "ro-probe-rw-wake");
+}
+
+#[tokio::test]
+async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = TriggerStore::open(&state_dir).unwrap();
+    let trigger_path = write_file(
+        dir.path(),
+        "event-dlq.toml",
+        "[trigger]\nname = \"evt-dlq\"\nevent = \"github.release\"\ncooldown_secs = 600\nmax_wakes_per_window = 1\nrate_window_secs = 3600\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, dedup_key: String(inputs.event.tag), reason: 'rel', payload: { tag: inputs.event.tag } };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle release\"\n",
+    );
+    let spec = TriggerSpec::from_path(&trigger_path).unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+
+    // 1. Mismatched TickOptions::event_name fails closed before probe execution.
+    let mismatch = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 0, 0),
+            event_name: Some("ci.failed".into()),
+            event: Some(json!({"tag": "v0"})),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await;
+    assert!(mismatch.is_err());
+    assert!(store.recent_dlq(10).unwrap().is_empty());
+
+    // 2. WakeFailed persists event payload to dlq.jsonl.
+    let wake_fail = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 1, 0),
+            event_name: Some("github.release".into()),
+            event: Some(json!({"tag": "v1.0"})),
+            ..Default::default()
+        },
+        |_ctx| async { Err("upstream 503".into()) },
+    )
+    .await
+    .unwrap();
+    assert!(wake_fail.dead_lettered);
+    assert!(matches!(wake_fail.outcome, TickOutcome::WakeFailed { .. }));
+
+    // 3. Successful wake consumes the 1/hour rate window.
+    let ok = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 2, 0),
+            event_name: Some("github.release".into()),
+            event: Some(json!({"tag": "v1.0"})),
+            ..Default::default()
+        },
+        |_ctx| async {
+            Ok(WakeOutcome {
+                status: "Completed".into(),
+                detail: None,
+                workflow_run_id: None,
+                workflow_status: None,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ok.dead_lettered);
+    assert!(matches!(ok.outcome, TickOutcome::Woken { .. }));
+
+    // 4. Cooldown suppression (same dedup_key) does NOT dead-letter.
+    let cooled = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 3, 0),
+            event_name: Some("github.release".into()),
+            event: Some(json!({"tag": "v1.0"})),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(!cooled.dead_lettered);
+    assert!(matches!(
+        cooled.outcome,
+        TickOutcome::Suppressed { ref by, .. } if by == "cooldown"
+    ));
+
+    // 5. Rate-limit suppression (distinct dedup_key) DOES dead-letter.
+    let limited = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 4, 0),
+            event_name: Some("github.release".into()),
+            event: Some(json!({"tag": "v2.0"})),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(limited.dead_lettered);
+    assert!(matches!(
+        limited.outcome,
+        TickOutcome::Suppressed { ref by, .. } if by == "rate_limit"
+    ));
+
+    // 6. ProbeFailed persists event payload to dlq.jsonl.
+    let broken_spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"evt-dlq\"\nevent = \"github.release\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return 'bad-verdict';\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle release\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let probe_fail = tick(
+        &broken_spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 5, 0),
+            event_name: Some("github.release".into()),
+            event: Some(json!({"tag": "v3.0"})),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(probe_fail.dead_lettered);
+    assert!(matches!(
+        probe_fail.outcome,
+        TickOutcome::ProbeFailed { .. }
+    ));
+
+    let dlq = store.recent_dlq(10).unwrap();
+    assert_eq!(dlq.len(), 3);
+    assert_eq!(dlq[0].reason, "wake_failed");
+    assert_eq!(dlq[0].event_payload, Some(json!({"tag": "v1.0"})));
+    assert_eq!(dlq[1].reason, "rate_limit");
+    assert_eq!(dlq[1].event_payload, Some(json!({"tag": "v2.0"})));
+    assert_eq!(dlq[2].reason, "probe_failed");
+    assert_eq!(dlq[2].event_payload, Some(json!({"tag": "v3.0"})));
+
+    // 7. Inspect via `bee trigger dlq --json`.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(["trigger", "dlq", "--json", "--limit", "10"])
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg(&trigger_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "dlq stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["trigger"], "evt-dlq");
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
+}
+
+struct TestHostExecutor {
+    exec_count: Arc<AtomicUsize>,
+    fail_wake: Arc<std::sync::atomic::AtomicBool>,
+    woken_events: Arc<std::sync::Mutex<Vec<(String, Option<Value>)>>>,
+}
+
+#[async_trait::async_trait]
+impl TriggerExecutor for TestHostExecutor {
+    async fn execute_tick(
+        &self,
+        spec: &TriggerSpec,
+        store: &TriggerStore,
+        opts: &TickOptions,
+    ) -> Result<TickReport, String> {
+        self.exec_count.fetch_add(1, Ordering::SeqCst);
+        let registry = ToolRegistry::new();
+        let mut sandbox = Sandbox::host(vec![]);
+        let fail = self.fail_wake.load(Ordering::SeqCst);
+        let woken = self.woken_events.clone();
+        tick(
+            spec,
+            store,
+            &registry,
+            &mut sandbox,
+            opts,
+            move |ctx| async move {
+                if fail {
+                    return Err("simulated wake failure".into());
+                }
+                woken.lock().unwrap().push((ctx.trigger_name, ctx.event));
+                Ok(WakeOutcome {
+                    status: "Completed".into(),
+                    detail: None,
+                    workflow_run_id: None,
+                    workflow_status: None,
+                })
+            },
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn scheduler_cron_firing_event_fanout_failure_recovery_and_graceful_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let cron_spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"hourly-check\"\nschedule = \"0 * * * *\"\nfailure_alert_after = 1\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'hourly' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Hourly check\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let evt_a = TriggerSpec::from_toml(
+        "[trigger]\nname = \"rel-a\"\nevent = \"github.release\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'rel-a' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Release A\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let evt_b = TriggerSpec::from_toml(
+        "[trigger]\nname = \"rel-b\"\nevent = \"github.release\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'rel-b' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Release B\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let evt_other = TriggerSpec::from_toml(
+        "[trigger]\nname = \"ci-only\"\nevent = \"ci.failed\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'ci' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"CI\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+
+    let managed = vec![
+        ManagedTrigger {
+            spec: cron_spec,
+            store: TriggerStore::open(dir.path().join("s-cron")).unwrap(),
+        },
+        ManagedTrigger {
+            spec: evt_a,
+            store: TriggerStore::open(dir.path().join("s-a")).unwrap(),
+        },
+        ManagedTrigger {
+            spec: evt_b,
+            store: TriggerStore::open(dir.path().join("s-b")).unwrap(),
+        },
+        ManagedTrigger {
+            spec: evt_other,
+            store: TriggerStore::open(dir.path().join("s-other")).unwrap(),
+        },
+    ];
+
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let fail_wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let woken_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executor = Arc::new(TestHostExecutor {
+        exec_count: exec_count.clone(),
+        fail_wake: fail_wake.clone(),
+        woken_events: woken_events.clone(),
+    });
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler = Arc::new(TriggerScheduler::new(managed, executor, Some(events_tx)).unwrap());
+
+    // 1. Skipped cron tick MUST NOT invoke executor (zero probe sandboxes constructed).
+    let skipped = scheduler.run_due_cron_at(utc(2026, 12, 6, 10, 15, 0)).await;
+    assert!(skipped.is_empty());
+    assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+
+    // 2. Due cron tick fires; failure trips FailureAlert, then next hour succeeds and emits FailureRecovered.
+    fail_wake.store(true, Ordering::SeqCst);
+    let fail_run = scheduler.run_due_cron_at(utc(2026, 12, 6, 11, 0, 0)).await;
+    assert_eq!(fail_run.len(), 1);
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+
+    // Same minute does not double-fire or invoke executor again.
+    let dup = scheduler.run_due_cron_at(utc(2026, 12, 6, 11, 0, 45)).await;
+    assert!(dup.is_empty());
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+
+    fail_wake.store(false, Ordering::SeqCst);
+    let ok_run = scheduler.run_due_cron_at(utc(2026, 12, 6, 12, 0, 0)).await;
+    assert_eq!(ok_run.len(), 1);
+    assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+    // 3. Event routing fans out strictly to matching triggers (`rel-a` & `rel-b`, NOT `ci-only`).
+    let routed = scheduler
+        .route_event("github.release", json!({"tag": "v9.0"}))
+        .await
+        .unwrap();
+    assert_eq!(routed.len(), 2);
+    let names: Vec<&str> = routed.iter().map(|r| r.trigger.as_str()).collect();
+    assert_eq!(names, vec!["rel-a", "rel-b"]);
+
+    // 4. Continuous run loop receives channel events and shuts down gracefully on watch signal.
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let sched_bg = scheduler.clone();
+    let run_handle = tokio::spawn(async move { sched_bg.run(in_rx, shut_rx).await });
+
+    in_tx
+        .send(IncomingWebhookEvent {
+            source: "ci".into(),
+            event_name: "ci.failed".into(),
+            payload: json!({"run": 77}),
+            received_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Wait briefly until `ci-only` runs, then trigger graceful shutdown.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if woken_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "ci-only")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ci-only trigger should wake via scheduler channel");
+
+    shut_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_handle)
+        .await
+        .expect("scheduler must shut down promptly")
+        .unwrap()
+        .unwrap();
+
+    // Verify typed TriggerEngineEvent stream contains alert, recovery, fan-out, and ticks.
+    drop(scheduler);
+    let mut emitted = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        emitted.push(ev);
+    }
+    assert!(emitted
+        .iter()
+        .any(|e| matches!(e, TriggerEngineEvent::ScheduledTick { .. })));
+    assert!(emitted
+        .iter()
+        .any(|e| matches!(e, TriggerEngineEvent::FailureAlert { trigger, .. } if trigger == "hourly-check")));
+    assert!(emitted
+        .iter()
+        .any(|e| matches!(e, TriggerEngineEvent::FailureRecovered { trigger, .. } if trigger == "hourly-check")));
+    assert!(emitted.iter().any(|e| matches!(
+        e,
+        TriggerEngineEvent::EventRouted {
+            event_name,
+            matched_triggers,
+            ..
+        } if event_name == "github.release" && matched_triggers.len() == 2
+    )));
+}
+
+#[tokio::test]
+async fn webhook_ingress_enforces_hmac_bearer_size_rate_limit_and_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh_trigger = TriggerSpec::from_toml(
+        "[trigger]\nname = \"gh-rel\"\nevent = \"github.release\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'gh', payload: inputs.event };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle GH release\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let ci_trigger = TriggerSpec::from_toml(
+        "[trigger]\nname = \"ci-done\"\nevent = \"ci.completed\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: false, reason: 'ok' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle CI\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executor = Arc::new(TestHostExecutor {
+        exec_count: Arc::new(AtomicUsize::new(0)),
+        fail_wake: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        woken_events: woken.clone(),
+    });
+    let managed = vec![
+        ManagedTrigger {
+            spec: gh_trigger,
+            store: TriggerStore::open(dir.path().join("gh-state")).unwrap(),
+        },
+        ManagedTrigger {
+            spec: ci_trigger,
+            store: TriggerStore::open(dir.path().join("ci-state")).unwrap(),
+        },
+    ];
+    let scheduler = Arc::new(TriggerScheduler::new(managed, executor, None).unwrap());
+
+    let webhook_cfg = WebhookConfig::from_toml(
+        r#"
+        max_body_bytes = 512
+
+        [[sources]]
+        name = "github"
+        event_header = "X-GitHub-Event"
+        event_prefix = "github"
+        rate_limit_max_requests = 20
+        rate_limit_window_secs = 60
+
+        [sources.auth]
+        kind = "hmac_sha256"
+        secret_env = "TEST_GH_SECRET"
+        header = "X-Hub-Signature-256"
+        prefix = "sha256="
+
+        [[sources]]
+        name = "ci"
+        event = "ci.completed"
+        rate_limit_max_requests = 2
+        rate_limit_window_secs = 60
+
+        [sources.auth]
+        kind = "bearer"
+        secret_env = "TEST_CI_TOKEN"
+        "#,
+    )
+    .unwrap();
+    let resolved = webhook_cfg
+        .resolve_with_env(|name| match name {
+            "TEST_GH_SECRET" => Some("super-secret-hmac-key".into()),
+            "TEST_CI_TOKEN" => Some("bearer-token-xyz".into()),
+            _ => None,
+        })
+        .unwrap();
+
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(32);
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let server = WebhookServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        resolved,
+        scheduler.event_route_counts(),
+        in_tx,
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", server.local_addr());
+
+    let server_task = tokio::spawn(server.serve(shut_rx.clone()));
+    let sched_bg = scheduler.clone();
+    let sched_task = tokio::spawn(async move { sched_bg.run(in_rx, shut_rx).await });
+
+    let client = reqwest::Client::new();
+
+    // 1. GET /healthz -> 200 OK
+    let health = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+
+    // 2. Non-webhook / control paths -> 404 Not Found (strict ADR-0004 isolation)
+    for path in ["/", "/rpc", "/api/v1/sessions", "/webhooks/github/extra"] {
+        let resp = client.post(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "path {path} must return 404");
+    }
+
+    // 3. Unknown source -> 404 Not Found
+    let unknown = client
+        .post(format!("{base}/webhooks/unknown"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    // 4. Missing auth -> 401 Unauthorized
+    let no_auth = client
+        .post(format!("{base}/webhooks/github"))
+        .header("X-GitHub-Event", "release")
+        .body(r#"{"tag":"v1.0"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), 401);
+
+    // 5. Bad HMAC -> 401 Unauthorized
+    let bad_hmac = client
+        .post(format!("{base}/webhooks/github"))
+        .header("X-GitHub-Event", "release")
+        .header(
+            "X-Hub-Signature-256",
+            "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .body(r#"{"tag":"v1.0"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hmac.status(), 401);
+
+    // 6. Oversized body (> 512 bytes) -> 413 Payload Too Large
+    let big_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(600));
+    let big_sig = format!(
+        "sha256={}",
+        encode_hex_32(&hmac_sha256(b"super-secret-hmac-key", big_body.as_bytes()))
+    );
+    let oversized = client
+        .post(format!("{base}/webhooks/github"))
+        .header("X-GitHub-Event", "release")
+        .header("X-Hub-Signature-256", big_sig)
+        .body(big_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+
+    // 7. Valid HMAC-SHA256 -> 202 Accepted + routed to `gh-rel` trigger!
+    let valid_body = br#"{"tag":"v4.2.0"}"#;
+    let valid_sig = format!(
+        "sha256={}",
+        encode_hex_32(&hmac_sha256(b"super-secret-hmac-key", valid_body))
+    );
+    let accepted = client
+        .post(format!("{base}/webhooks/github"))
+        .header("X-GitHub-Event", "release")
+        .header("X-Hub-Signature-256", valid_sig)
+        .body(valid_body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 202);
+    let acc_json: Value = accepted.json().await.unwrap();
+    assert_eq!(acc_json["accepted"], true);
+    assert_eq!(acc_json["event"], "github.release");
+    assert_eq!(acc_json["matched_triggers"], 1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if woken
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, ev)| name == "gh-rel" && *ev == Some(json!({"tag": "v4.2.0"})))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("webhook event should route through scheduler to gh-rel trigger");
+
+    // 8. Bearer auth + per-source sliding-window rate limit (2 allowed, 3rd -> 429)
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base}/webhooks/ci"))
+            .header("Authorization", "Bearer bearer-token-xyz")
+            .body(r#"{"status":"green"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202);
+    }
+    let rate_limited = client
+        .post(format!("{base}/webhooks/ci"))
+        .header("Authorization", "Bearer bearer-token-xyz")
+        .body(r#"{"status":"green"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rate_limited.status(), 429);
+
+    shut_tx.send(true).unwrap();
+    server_task.await.unwrap().unwrap();
+    sched_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn cli_trigger_watch_once_and_fail_closed_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let triggers_dir = dir.path().join("triggers");
+    let state_dir = dir.path().join("state");
+    write_file(
+        &triggers_dir,
+        "a-cron.toml",
+        "[trigger]\nname = \"watch-cron\"\nschedule = \"* * * * *\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: false, reason: 'calm' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix\"\n",
+    );
+    write_file(
+        &triggers_dir,
+        "b-event.toml",
+        "[trigger]\nname = \"watch-evt\"\nevent = \"github.release\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: false, reason: 'noop' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle\"\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_bee");
+
+    // 1. `bee trigger watch --once --host --json` runs one pass with zero provider/API keys.
+    let watch_out = std::process::Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .args(["trigger", "watch", "--host", "--once", "--quiet", "--json"])
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg(&triggers_dir)
+        .output()
+        .unwrap();
+    assert!(
+        watch_out.status.success(),
+        "watch stderr: {}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&watch_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["type"] == "scheduled_tick" && v["trigger"] == "watch-cron"),
+        "expected scheduled_tick in {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["type"] == "tick_completed" && v["report"]["llm_called"] == false),
+        "expected tick_completed in {lines:?}"
+    );
+
+    // 2. Passing `--webhook-listen` without `--webhook-config` fails closed.
+    let bad_flags = std::process::Command::new(bin)
+        .args([
+            "trigger",
+            "watch",
+            "--host",
+            "--once",
+            "--webhook-listen",
+            "127.0.0.1:0",
+        ])
+        .arg(&triggers_dir)
+        .output()
+        .unwrap();
+    assert!(!bad_flags.status.success());
+    assert!(String::from_utf8_lossy(&bad_flags.stderr)
+        .contains("--webhook-listen and --webhook-config"));
 }

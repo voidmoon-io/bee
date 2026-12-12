@@ -529,7 +529,7 @@ impl TypedTool for GhSecurityHistory {
                 let row = Row {
                     date: date(when),
                     kind: "commit",
-                    ids: ids.clone(),
+                    ids,
                     title: format!("{short} {first}"),
                     url: s(&c, "html_url").to_string(),
                 };
@@ -600,7 +600,7 @@ impl TypedTool for GhSecurityHistory {
             }
             if !revert {
                 fix_commits
-                    .entry(short.clone())
+                    .entry(short)
                     .or_insert_with(|| row.url.clone());
             }
             rows.push(Row {

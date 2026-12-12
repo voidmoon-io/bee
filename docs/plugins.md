@@ -112,3 +112,61 @@ bee plugin validate <dir>          # check one plugin: manifest, name, uses, and
 bee plugin test <name> --input '{"path":"src"}'   # run it once on the host with its uses tools
 bee doctor                         # reports plugins, and warns on uses the session does not enable
 ```
+
+## Tools agents write (`tool_create`)
+
+With `tool_create` in a session's tools, the model can write its own Tier 1 tool mid-session.
+The tool it writes is a plugin like any other: the same manifest fields, the same VM, and only
+the `uses` tools the session already has. So a created tool adds no permission. Its effect is the
+strongest of its `uses`, it can never call session-control tools or another script tool, and it
+cannot take the name of a built-in, MCP, user or project tool. Its results are marked `Child`,
+because the model wrote its script. Its description is prefixed
+`[written this session with tool_create]`.
+
+`tool_create` is opt-in. Add it to your tools:
+
+```toml
+tools = ["read_file", "search", "codemode", "tool_create"]
+```
+
+A call takes the following fields:
+
+| Field | Purpose |
+|---|---|
+| `name` | The new tool's name. |
+| `description` | What the tool does, as the model will see it. |
+| `source` | The script. |
+| `uses` | Each entry must be a bee or MCP tool the session can call from `codemode` now (not `codemode`, another plugin, or the MCP discovery tools). |
+| `parameters` | The JSON Schema for the tool's arguments. Optional. |
+| `output_schema` | The JSON Schema the result must match. Optional. |
+| `timeout_secs` | Optional. |
+| `test_inputs` | Up to 5 sets of arguments. Optional. |
+| `scope` | `session` (the default) or `candidate`. |
+
+Before anything is registered or written, each test input runs through the same per-call path
+as a real call, including hooks, escalation and the sandbox. The tests run against the draft, which
+is not registered until they pass. If one fails, times out or is cancelled, nothing changes. All
+the tests share one call budget.
+
+- **`scope = "session"`.** The tool is callable directly and from `codemode` for the rest of
+  the session, and nothing is written to disk. Calling `tool_create` again with the same name
+  replaces the tool. A session can create up to 32 tools.
+- **`scope = "candidate"`.** The tool is written to
+  `~/.config/bee/plugins/candidates/<name>/<id>/`, along with the inputs it was tested on. It is
+  not registered, and no session loads it until you promote it. At most 20 revisions of one name,
+  and 100 in all, can be pending.
+
+`tool_create` runs only in a live session. Durable sessions and `BEE_PLUGINS=off` refuse it.
+
+### Reviewing candidates
+
+```sh
+bee plugin candidates                   # each pending revision: effect, uses, test inputs, and its script (or a diff of tool.toml and main.ts against the plugin it would replace)
+bee plugin promote <name> [--id <id>] [--replace]   # make it an active user plugin; --replace moves an existing one aside
+bee plugin reject <name> [--id <id>]    # drop one revision, or all of them
+bee plugin remove <name>                # set an active user plugin aside
+```
+
+Nothing is deleted when a plugin is replaced or removed. bee moves it to
+`~/.config/bee/plugins/.removed/<name>-<time>/`, and you restore it by moving it back.
+`bee doctor` reports how many candidates are waiting for review.

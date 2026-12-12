@@ -984,7 +984,11 @@ fn check_linear_credential() -> DoctorCheck {
 fn check_plugins(session_tools: &[String]) -> Option<DoctorCheck> {
     let cwd = std::env::current_dir().ok();
     let (plugins, problems) = bee::plugins::discover(cwd.as_deref());
-    if plugins.is_empty() && problems.is_empty() {
+    // Agent-authored candidates (MOON-374) waiting for `bee plugin promote` or `reject`.
+    let pending = bee::plugins::user_dir()
+        .map(|d| bee::plugins::candidates::list(&d).len())
+        .unwrap_or(0);
+    if plugins.is_empty() && problems.is_empty() && pending == 0 {
         return None;
     }
     let mut notes: Vec<String> = problems
@@ -1023,7 +1027,7 @@ fn check_plugins(session_tools: &[String]) -> Option<DoctorCheck> {
             CheckStatus::Warn
         },
         summary: format!(
-            "{} plugin(s) load{}{}",
+            "{} plugin(s) load{}{}{}",
             plugins.len(),
             if names.is_empty() {
                 String::new()
@@ -1034,6 +1038,11 @@ fn check_plugins(session_tools: &[String]) -> Option<DoctorCheck> {
                 String::new()
             } else {
                 format!("; {} do not load", problems.len())
+            },
+            if pending == 0 {
+                String::new()
+            } else {
+                format!("; {pending} candidate(s) await review (`bee plugin candidates`)")
             }
         ),
         detail: (!notes.is_empty()).then(|| notes.join("\n")),

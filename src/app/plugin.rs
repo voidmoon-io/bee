@@ -6,6 +6,14 @@
 //!   `main.ts` compiles.
 //! - `bee plugin test <name> [--input JSON]` runs a plugin once on the host with its `uses` tools,
 //!   the same way a session runs it, and prints the result.
+//!
+//! Agent-authored candidates (MOON-374), proposed with `tool_create` scope "candidate":
+//!
+//! - `bee plugin candidates [--json]` lists them, with their script and, when one would replace an
+//!   active plugin, the diff.
+//! - `bee plugin promote <name> [--id ID] [--replace]` makes one an active user plugin.
+//! - `bee plugin reject <name> [--id ID]` drops one revision, or every revision of the name.
+//! - `bee plugin remove <name>` sets an active user plugin aside under `.removed/`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +21,8 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
-use bee::plugins::{self, Origin, Plugin};
+use bee::plugins::{self, candidates, Origin, Plugin};
+use bee::safe_text::safe_line;
 
 use crate::app::session::{EX_SOFTWARE, EX_USAGE};
 
@@ -46,6 +55,30 @@ pub enum PluginAction {
         #[arg(long)]
         input: Option<String>,
     },
+    /// List the tools agents proposed with `tool_create` scope "candidate".
+    Candidates {
+        /// One JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a candidate an active user plugin, loaded by later sessions.
+    Promote {
+        name: String,
+        /// The revision to promote. Default: the newest.
+        #[arg(long)]
+        id: Option<String>,
+        /// Move an active plugin of the same name aside under `.removed/` instead of refusing.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Drop a candidate revision, or every revision of the name.
+    Reject {
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Set an active user plugin aside under `.removed/` (move it back to restore it).
+    Remove { name: String },
 }
 
 fn effect(p: &Plugin) -> &'static str {
@@ -71,6 +104,39 @@ pub fn main(args: PluginArgs) -> ExitCode {
         PluginAction::List { json } => list(json),
         PluginAction::Validate { dir } => validate(dir),
         PluginAction::Test { name, input } => test(&name, input.as_deref()),
+        PluginAction::Candidates { json } => with_root(|root| candidates(root, json)),
+        PluginAction::Promote { name, id, replace } => {
+            with_root(
+                |root| match candidates::promote(root, &name, id.as_deref(), replace) {
+                    Ok(done) => {
+                        println!("promoted `{name}` to {}", done.plugin_dir.display());
+                        if let Some(r) = done.replaced {
+                            println!("the plugin it replaced is at {}", r.display());
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail("promote", &e),
+                },
+            )
+        }
+        PluginAction::Reject { name, id } => {
+            with_root(
+                |root| match candidates::reject(root, &name, id.as_deref()) {
+                    Ok(n) => {
+                        println!("rejected {n} revision(s) of `{name}`");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail("reject", &e),
+                },
+            )
+        }
+        PluginAction::Remove { name } => with_root(|root| match candidates::remove(root, &name) {
+            Ok(to) => {
+                println!("removed `{name}`; it is now at {}", to.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail("remove", &e),
+        }),
     }
 }
 
@@ -107,12 +173,17 @@ fn list(as_json: bool) -> ExitCode {
                 } else {
                     p.uses.join(", ")
                 },
-                p.description,
-                p.dir.display()
+                // Project plugin text comes from the repository.
+                safe_line(&p.description),
+                safe_line(&p.dir.display().to_string())
             );
         }
         for p in &problems {
-            println!("NOT LOADED  {}\n    {}", p.dir.display(), p.reason);
+            println!(
+                "NOT LOADED  {}\n    {}",
+                safe_line(&p.dir.display().to_string()),
+                safe_line(&p.reason)
+            );
         }
     }
     if problems.is_empty() {
@@ -219,4 +290,104 @@ fn test(name: &str, input: Option<&str>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn fail(what: &str, e: &str) -> ExitCode {
+    eprintln!("{CMD} {what}: {e}");
+    ExitCode::from(1)
+}
+
+fn with_root(f: impl FnOnce(&std::path::Path) -> ExitCode) -> ExitCode {
+    match plugins::user_dir() {
+        Some(root) => f(&root),
+        None => fail("", "no plugin directory: set HOME or XDG_CONFIG_HOME"),
+    }
+}
+
+fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
+    let all = candidates::list(root);
+    if all.is_empty() && !as_json {
+        println!("No candidates. Agents propose them with tool_create scope \"candidate\".");
+    }
+    for c in &all {
+        let active = plugins::load(&root.join(&c.name), Origin::User).ok();
+        if as_json {
+            let mut row = json!({
+                "name": c.name, "id": c.id, "dir": c.dir, "fixture": c.fixture,
+                "replaces_active": active.is_some(),
+            });
+            match &c.plugin {
+                Ok(p) => {
+                    row["effect"] = json!(effect(p));
+                    row["uses"] = json!(p.uses);
+                    row["description"] = json!(p.description);
+                }
+                Err(e) => row["error"] = json!(e),
+            }
+            println!("{row}");
+            continue;
+        }
+        println!("{}  {}", safe_line(&c.name), safe_line(&c.id));
+        let p = match &c.plugin {
+            Ok(p) => p,
+            Err(e) => {
+                println!(
+                    "    DOES NOT LOAD: {}\n    {}",
+                    safe_line(e),
+                    safe_line(&c.dir.display().to_string())
+                );
+                continue;
+            }
+        };
+        println!(
+            "    [{}]  uses: {}\n    {}\n    {}",
+            effect(p),
+            if p.uses.is_empty() {
+                "(none)".to_string()
+            } else {
+                p.uses.join(", ")
+            },
+            safe_line(&p.description),
+            safe_line(&c.dir.display().to_string())
+        );
+        if !c.fixture.is_empty() {
+            let inputs: Vec<String> = c
+                .fixture
+                .iter()
+                .map(|v| safe_line(&v.to_string()).into_owned())
+                .collect();
+            println!("    tested on: {}", inputs.join(", "));
+        }
+        match &active {
+            Some(a) => {
+                println!("    replaces the active plugin at {}:", a.dir.display());
+                // The manifest too: parameters, uses or the timeout can change alone.
+                let manifest = |p: &Plugin| plugins::manifest_toml(p).unwrap_or_default();
+                let diff = format!(
+                    "{}{}",
+                    bee::harness_state::unified_diff(
+                        "tool.toml",
+                        Some(&manifest(a)),
+                        Some(&manifest(p))
+                    ),
+                    bee::harness_state::unified_diff("main.ts", Some(&a.source), Some(&p.source))
+                );
+                for line in diff.lines() {
+                    println!("    {}", safe_line(line));
+                }
+            }
+            None => {
+                for line in p.source.lines() {
+                    println!("    | {}", safe_line(line));
+                }
+            }
+        }
+        println!(
+            "    promote: bee plugin promote {} --id {}{}",
+            c.name,
+            c.id,
+            if active.is_some() { " --replace" } else { "" }
+        );
+    }
+    ExitCode::SUCCESS
 }

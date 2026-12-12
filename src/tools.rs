@@ -54,6 +54,7 @@ pub mod skill;
 pub mod source;
 pub mod status;
 pub mod task;
+pub mod tool_create;
 
 // Security analysis tools (016-native-tools). Each is gated by its family's feature so a build that
 // selects none of them compiles none of them; `outcome` above is NOT gated, because the fail-closed
@@ -121,6 +122,10 @@ pub const CODEMODE_TOOLS: &[&str] = &["codemode"];
 /// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
 /// capabilities and always proposes candidates that require operator promotion.
 pub const HARNESS_STATE_TOOLS: &[&str] = &["harness_state"];
+
+/// Agent-authored script tools (`tool_create`, MOON-374). Opt-in; a created tool can only compose
+/// tools the session already holds.
+pub const PLUGIN_TOOLS: &[&str] = &["tool_create"];
 
 /// Local refusal-risk classifier initialization & retraining tool (`refusal_classifier_init`).
 pub const REFUSAL_CLASSIFIER_TOOLS: &[&str] = &["refusal_classifier_init"];
@@ -257,6 +262,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || PLAN_TOOLS.contains(&name)
         || CODEMODE_TOOLS.contains(&name)
         || HARNESS_STATE_TOOLS.contains(&name)
+        || PLUGIN_TOOLS.contains(&name)
         || REFUSAL_CLASSIFIER_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
         || CONSULT_TOOLS.contains(&name)
@@ -1439,6 +1445,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "harness_state" => Box::new(harness_state::HarnessStateTool::new(
             deps.harness_state_dir.clone(),
         )),
+        "tool_create" => Box::new(tool_create::ToolCreate),
         "refusal_classifier_init" => Box::new(refusal_classifier::RefusalClassifierInitTool),
         "ask_user" => Box::new(ask_user::AskUserTool::new(deps.operator.clone())),
         #[cfg(feature = "consult")]

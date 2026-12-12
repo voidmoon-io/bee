@@ -360,6 +360,10 @@ pub fn collect_report_from_layers(
 
         checks.push(check_tools_surface(cfg));
 
+        if cfg.tools.iter().any(|t| t.starts_with("gh_")) {
+            checks.push(check_github_credential());
+        }
+
         #[cfg(feature = "mcp")]
         if let Some(mcp_path) = &cfg.mcp_config {
             checks.push(check_mcp_config(mcp_path));
@@ -900,6 +904,49 @@ fn check_tools_surface(cfg: &EffectiveConfig) -> DoctorCheck {
                     .into(),
             ),
         }
+    }
+}
+
+/// Where the `gh_*` tools would get a credential. Never prints the token; runs no network call.
+fn check_github_credential() -> DoctorCheck {
+    let env_source = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    let source = match env_source {
+        Some(k) => Ok(k.to_string()),
+        None => match std::process::Command::new("gh")
+            .args(["auth", "token", "--hostname", "github.com"])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() && !out.stdout.trim_ascii().is_empty() => {
+                Ok("gh auth token (the gh CLI login)".to_string())
+            }
+            Ok(_) => Err("gh is installed but not logged in to github.com".to_string()),
+            Err(_) => {
+                Err("GH_TOKEN/GITHUB_TOKEN are unset and the gh CLI is not installed".to_string())
+            }
+        },
+    };
+    match source {
+        Ok(src) => DoctorCheck {
+            id: "tools.github".into(),
+            category: "tools".into(),
+            status: CheckStatus::Pass,
+            summary: format!("GitHub tools have a credential (from {src})"),
+            detail: Some(
+                "The token is held in memory and passed only to `bee forge-worker` on stdin. Under an enforcing policy, allow api.github.com:443.".into(),
+            ),
+            fix: None,
+        },
+        Err(why) => DoctorCheck {
+            id: "tools.github".into(),
+            category: "tools".into(),
+            status: CheckStatus::Warn,
+            summary: format!("GitHub tools are enabled but have no credential: {why}"),
+            detail: None,
+            fix: Some(bee::forge::creds::GITHUB_HINT.into()),
+        },
     }
 }
 

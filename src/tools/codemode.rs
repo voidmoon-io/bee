@@ -254,7 +254,11 @@ pub(crate) fn script_start(
     name: &str,
     arguments: &Value,
 ) -> Result<(ParsedCodemodeArgs, Scope), ToolFailure> {
-    script_start_for(registry.plugin(name), name, arguments)
+    script_start_for(
+        registry.plugin(name).filter(|p| p.is_script()),
+        name,
+        arguments,
+    )
 }
 
 /// [`script_start`] for an explicit plugin (`None` is `codemode`): how `tool_create` runs a draft's

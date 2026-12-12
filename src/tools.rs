@@ -1115,7 +1115,8 @@ impl ToolRegistry {
 
     /// Whether a call to `name` runs as a script: `codemode` itself, or a plugin.
     pub fn is_script_tool(&self, name: &str) -> bool {
-        (name == "codemode" && self.tools.contains_key("codemode")) || self.plugin(name).is_some()
+        (name == "codemode" && self.tools.contains_key("codemode"))
+            || self.plugin(name).is_some_and(|p| p.is_script())
     }
 
     pub fn is_codemode_callable(&self, name: &str) -> bool {

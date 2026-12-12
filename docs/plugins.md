@@ -170,3 +170,80 @@ bee plugin remove <name>                # set an active user plugin aside
 Nothing is deleted when a plugin is replaced or removed. bee moves it to
 `~/.config/bee/plugins/.removed/<name>-<time>/`, and you restore it by moving it back.
 `bee doctor` reports how many candidates are waiting for review.
+
+## Subprocess plugins (Tier 2)
+
+A subprocess plugin wraps a local script or binary as a bee tool, without an MCP server. It
+uses `runtime = "subprocess"` and a `command` instead of `main.ts`:
+
+```toml
+name = "word_count"
+description = "Count the words in a text."
+runtime = "subprocess"
+command = ["python3", "./count.py"]   # ./ entries are files in this directory
+effect_class = "read"                 # read | convergent_write | idempotent_append | external_effect | session_control
+timeout_secs = 20                     # default 60
+# recovery = "never_replay"           # the default and only value
+
+[parameters]
+type = "object"
+required = ["text"]
+[parameters.properties.text]
+type = "string"
+
+[requires]                            # optional; the same shape as a skill's
+filesystem = { "/usr/share/dict" = "read" }
+exec = ["/usr/bin/python3"]
+net = ["api.example.com:443"]
+```
+
+### The protocol
+
+bee runs the command once per call, in the session's working directory. The call's arguments,
+checked against `parameters`, go to stdin as one JSON object. The process writes one JSON object
+to stdout:
+
+```json
+{ "content": "text for the model", "data": {"any": "json"}, "changed": true,
+  "next_cursor": null, "is_error": false,
+  "failure": {"kind": "not_found", "message": "...", "retryable": true, "hint": "..."} }
+```
+
+Only `content` is required. bee reports an error in place of the reply when the process:
+
+- exits non-zero (the tail of its stderr goes in the message),
+- writes anything other than one such object,
+- writes more than 1 MiB,
+- runs past its timeout, or
+- returns `data` (or, without `data`, `content`) that fails its `output_schema`.
+
+Results are marked `Child` provenance.
+
+### What it can do
+
+- **The sandbox.** The process runs through the same spawn path as every tool child. It runs
+  inside the session's sandbox (with enforcement on, in its own cgroup under the tool scope).
+  Its environment is reduced to the inherited allowlist, so provider API keys and other secrets
+  in bee's environment never reach it.
+- **`requires`.** When the plugin is called, bee proposes its `requires`, plus read access to its
+  own directory and permission to run its program, as a grant. Like a skill's `requires`, the
+  grant is bounded by the policy ceiling and put to the operator once. Anything beyond the
+  ceiling is refused.
+- **`effect_class`.** This sets how bee treats the tool, including whether `codemode` can call
+  it. Without it, the plugin is session control: callable directly, but never from scripts.
+- **Durable sessions.** A subprocess plugin is one tool call, so durable sessions journal it
+  like any other (`never_replay`: an interrupted call is reported as unresolved, not run again).
+
+### Repository subprocess plugins are operator-only
+
+A subprocess plugin in a repository's `.bee/plugins/` would run code the repository chose, so
+bee refuses to load it until you approve it:
+
+```sh
+bee plugin approve .bee/plugins/word_count            # shows the command and what it asks for, then approves
+bee plugin approve .bee/plugins/word_count --revoke
+```
+
+Approval is pinned to the exact content: the manifest and every file the command names. Changing
+any of them needs approving again. Approvals live in
+`~/.config/bee/plugins/approved-project-plugins.json`.

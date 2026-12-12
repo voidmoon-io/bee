@@ -1146,6 +1146,51 @@ pub async fn run_child_timed(
     }
 }
 
+/// What a protocol child (a Tier 2 subprocess plugin, MOON-375) wrote and how it ended.
+pub(crate) struct ProtocolRun {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: Option<i32>,
+}
+
+/// Run `program` once through the same owned, credential-stripped spawn path as every tool child,
+/// with `input` on stdin, in `cwd`. Output past `cap` is an error rather than a truncation, so a
+/// protocol reply is never parsed from half an object. Past `budget` the process group is killed.
+pub(crate) async fn run_protocol(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    input: Vec<u8>,
+    cwd: Option<PathBuf>,
+    budget: Duration,
+    cap: usize,
+) -> Result<ProtocolRun, String> {
+    let options = CaptureOptions {
+        input: Some(input),
+        cap,
+        protocol: true,
+        cwd,
+        isolate_home: false,
+        parent_death: false,
+        stream: None,
+        keep_tail: false,
+        deadline: None,
+        env: Vec::new(),
+    };
+    match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
+        Err(_) => Err(format!("timed out after {}s", budget.as_secs())),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
+            Err(format!("wrote more than {} KiB", cap / 1024))
+        }
+        Ok(Err(e)) => Err(format!("cannot run `{program}`: {e}")),
+        Ok(Ok((status, stdout, stderr))) => Ok(ProtocolRun {
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            code: status.code(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod harness_tests {
     #[tokio::test]

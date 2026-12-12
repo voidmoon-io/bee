@@ -199,7 +199,8 @@ impl ToolRegistry {
         })();
         async move {
             let (evidence, call, attempt) = prepared?;
-            let observed = if self.plugin(&call.name).is_some() {
+            // A subprocess plugin is one leaf call and is journaled like any other tool.
+            let observed = if self.plugin(&call.name).is_some_and(|p| p.is_script()) {
                 // A plugin's inner calls would bypass the durable driver's per-call journal and
                 // hooks, so durable sessions refuse plugins rather than run them unjournaled.
                 super::ToolFailure::unavailable(

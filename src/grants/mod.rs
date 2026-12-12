@@ -85,6 +85,8 @@ pub enum GrantOrigin {
     ReactiveDenial { op: String, target: String },
     /// A loaded skill's `requires` block asked for it.
     SkillRequires { skill: String },
+    /// A subprocess plugin's `requires`, proposed before its call (MOON-375).
+    PluginRequires { plugin: String },
     /// Explicitly requested (e.g. a de-escalatable manual grant).
     Explicit,
     /// The interception proxy refused a call's request to `host:port` (019 US3).

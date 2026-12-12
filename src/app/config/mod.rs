@@ -50,6 +50,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "ask_user",
     "task",
     "refusal_classifier_init",
+    "feedback",
 ];
 
 /// Full default tool list for interactive and operator-configured sessions when neither `--tools`

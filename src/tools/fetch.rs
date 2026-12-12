@@ -45,6 +45,10 @@ impl Tool for WebFetchTool {
         "web_fetch"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn is_parallel_safe(&self) -> bool {
         true
     }

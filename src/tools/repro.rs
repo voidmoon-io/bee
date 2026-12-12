@@ -17,6 +17,10 @@ impl Tool for ReproRun {
     fn name(&self) -> &'static str {
         "repro_run"
     }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),

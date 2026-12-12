@@ -129,6 +129,10 @@ impl Tool for ScanTool {
         "scan"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn schema(&self) -> ToolSchema {
         let granted: Vec<String> = self.grants.iter().map(|g| g.name.clone()).collect();
         ToolSchema {

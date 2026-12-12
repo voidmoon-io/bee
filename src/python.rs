@@ -256,7 +256,11 @@ fn evaluate(request: Request) -> Result<Response, String> {
                 )
                 .map_err(|e| e.to_string())?
         }
-        Request::Resume { snapshot, result } => {
+        Request::Resume {
+            snapshot,
+            result,
+            tools: _,
+        } => {
             if snapshot.len() > MAX_CHECKPOINT {
                 return Err("Python checkpoint exceeds byte limit".into());
             }
@@ -420,6 +424,7 @@ mod tests {
         let done = evaluate(Request::Resume {
             snapshot,
             result: json!({"content": "counts 12 and 34", "is_error": false}),
+            tools: Vec::new(),
         })
         .unwrap();
         let Response::Complete { value } = done else {
@@ -445,6 +450,7 @@ mod tests {
         let second = evaluate(Request::Resume {
             snapshot,
             result: json!({"content": "alpha", "is_error": false}),
+            tools: Vec::new(),
         })
         .unwrap();
         let Response::Error { message } = second else {

@@ -129,7 +129,11 @@ impl Tool for LessonTool {
     }
 
     fn effect_class(&self) -> crate::tools::EffectClass {
-        crate::tools::EffectClass::IdempotentAppend
+        if self.name == "lesson_propose" {
+            crate::tools::EffectClass::IdempotentAppend
+        } else {
+            crate::tools::EffectClass::SessionControl
+        }
     }
 
     fn schema(&self) -> ToolSchema {

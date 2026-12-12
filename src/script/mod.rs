@@ -49,27 +49,6 @@ impl ScriptLanguage {
         }
     }
 
-    /// Resolve the language from an optional explicit `language` parameter and the script `source`.
-    ///
-    /// TypeScript (PsychoScript) is the default. When `language` is omitted and `source` looks
-    /// like a legacy synchronous Python codemode script (calling `call_tool`/`call_tools` without
-    /// `await`/JS keywords, or using Python-only syntax that compiles in Monty but not TS), falls
-    /// back to deprecated [`ScriptLanguage::Python`] so existing callers keep working.
-    pub fn resolve(raw: Option<&str>, source: &str) -> Result<Self, String> {
-        if raw.map(str::trim).is_some_and(|s| !s.is_empty()) {
-            return Self::parse(raw);
-        }
-        if looks_like_legacy_python(source) && crate::python::compile_check(source).is_ok() {
-            return Ok(Self::Python);
-        }
-        if psychoscript::compile_check(source).is_err()
-            && crate::python::compile_check(source).is_ok()
-        {
-            return Ok(Self::Python);
-        }
-        Ok(Self::TypeScript)
-    }
-
     /// Whether this language is deprecated in favor of TypeScript.
     pub const fn is_deprecated(self) -> bool {
         matches!(self, Self::Python)
@@ -120,6 +99,10 @@ pub enum Request {
     Resume {
         snapshot: Vec<u8>,
         result: Value,
+        /// Registered tool names kept live across resumes for `Object.keys(tools)` and
+        /// strict namespace resolution in PsychoScript. Ignored by `python-worker`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
     },
 }
 
@@ -174,25 +157,63 @@ pub async fn execute(
 
 /// Render a compact TypeScript declaration surface for the `tools` namespace in codemode prompts.
 ///
-/// Much smaller than embedding raw JSON Schema objects while giving LLMs exact parameter names,
-/// required/optional markers, and primitive types.
+/// Includes a one-line JSDoc summary and typed `ToolResult<Data>` return shapes for upgraded core
+/// tools while staying far more compact than raw JSON Schema objects.
 pub fn render_ts_catalog(tools: &[crate::provider::ToolSchema]) -> String {
     let mut out = String::from(
-        "type ToolResult = { ok: boolean; data?: unknown; content: string; is_error: boolean; changed?: boolean; next_cursor?: unknown; exit_code?: number; receipt_id?: string; provenance?: string; failure?: { kind: string; message: string; retryable: boolean; hint?: string } };\n",
+        "type ToolFailure = { kind: string; message: string; retryable: boolean; hint?: string };\n\
+type ToolResult<T = unknown> = { ok: boolean; text: string; content: string; data?: T; is_error: boolean; changed?: boolean; next_cursor?: unknown; exit_code?: number; receipt_id?: string; provenance?: string; failure?: ToolFailure };\n",
     );
     out.push_str("declare const inputs: Record<string, unknown>;\n");
     out.push_str("declare const tools: {\n");
     for tool in tools {
+        let summary = one_line_summary(&tool.description);
+        if !summary.is_empty() {
+            out.push_str(&format!("  /** {summary} */\n"));
+        }
         let params = render_ts_object_type(&tool.parameters);
+        let ret = known_return_data_type(&tool.name);
         let key = if is_ts_ident(&tool.name) {
             tool.name.clone()
         } else {
             format!("\"{}\"", tool.name.replace('"', "\\\""))
         };
-        out.push_str(&format!("  {key}(args: {params}): Promise<ToolResult>;\n"));
+        out.push_str(&format!(
+            "  {key}(args: {params}): Promise<ToolResult<{ret}>>;\n"
+        ));
     }
     out.push_str("};");
     out
+}
+
+fn one_line_summary(desc: &str) -> String {
+    let first = desc
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_once(". ")
+        .map(|(head, _)| head)
+        .unwrap_or(desc.lines().next().unwrap_or(""))
+        .trim();
+    let clean = first.replace("*/", "* /");
+    if clean.chars().count() > 110 {
+        let mut s: String = clean.chars().take(107).collect();
+        s.push_str("...");
+        s
+    } else {
+        clean
+    }
+}
+
+fn known_return_data_type(name: &str) -> &'static str {
+    match name {
+        "read_file" => "{ path: string; next_offset?: number | null }",
+        "write_file" | "edit_file" | "ensure_line" => "{ path: string; changed: boolean }",
+        "list_directory" => "{ path: string; entries: string[] }",
+        "glob" => "{ pattern: string; path: string; paths: string[]; count: number }",
+        "search" => "{ pattern: string; path: string; matches: { path: string; line: number; text: string }[]; count: number }",
+        _ => "unknown",
+    }
 }
 
 fn is_ts_ident(s: &str) -> bool {
@@ -244,6 +265,14 @@ fn render_ts_value_type(schema: &Value) -> String {
             return rendered.join(" | ");
         }
     }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(union_key).and_then(Value::as_array) {
+            let rendered: Vec<String> = branches.iter().map(render_ts_value_type).collect();
+            if !rendered.is_empty() {
+                return rendered.join(" | ");
+            }
+        }
+    }
     match schema.get("type").and_then(Value::as_str) {
         Some("string") => "string".to_string(),
         Some("integer" | "number") => "number".to_string(),
@@ -259,31 +288,6 @@ fn render_ts_value_type(schema: &Value) -> String {
         Some("object") => render_ts_object_type(schema),
         _ => "unknown".to_string(),
     }
-}
-
-fn looks_like_legacy_python(source: &str) -> bool {
-    let has_ts_js_marker = source.contains("await ")
-        || source.contains("const ")
-        || source.contains("let ")
-        || source.contains("var ")
-        || source.contains("function ")
-        || source.contains("interface ")
-        || source.contains("=>")
-        || source.contains("tools.")
-        || source.contains("Promise.")
-        || source.contains(';');
-    if has_ts_js_marker {
-        return false;
-    }
-    let has_js_return = source
-        .lines()
-        .any(|l| l.trim_start().starts_with("return ") || l.trim() == "return");
-    if has_js_return {
-        return false;
-    }
-    // Without `return` or any JS/TS markers, a script that compiles in Monty Python is a legacy
-    // implicit-final-expression Python script (e.g. `a = call_tool(...)` or `'x' * 70000`).
-    true
 }
 
 #[cfg(test)]
@@ -330,7 +334,8 @@ mod tests {
             }),
         }];
         let dts = render_ts_catalog(&schemas);
-        assert!(dts
-            .contains("read_file(args: { offset?: number; path: string }): Promise<ToolResult>;"));
+        assert!(dts.contains(
+            "read_file(args: { offset?: number; path: string }): Promise<ToolResult<{ path: string; next_offset?: number | null }>>;"
+        ));
     }
 }

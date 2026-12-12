@@ -163,17 +163,24 @@ struct WorkerBridge {
     suspender: Mutex<Option<Suspender>>,
     suspend_armed: AtomicBool,
     suspend_error: Mutex<Option<String>>,
+    suspend_err_tx: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl WorkerBridge {
     fn new(resume_result: Option<Value>) -> Arc<Self> {
+        let (suspend_err_tx, _) = tokio::sync::watch::channel(None);
         Arc::new(Self {
             pending: Mutex::new(PendingCalls::default()),
             resume: Mutex::new(resume_result.map(ResumeState::new)),
             suspender: Mutex::new(None),
             suspend_armed: AtomicBool::new(false),
             suspend_error: Mutex::new(None),
+            suspend_err_tx,
         })
+    }
+
+    fn subscribe_suspend_error(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.suspend_err_tx.subscribe()
     }
 
     fn set_suspender(&self, suspender: Suspender) {
@@ -193,11 +200,17 @@ impl WorkerBridge {
             };
             if let Some(s) = suspender {
                 if let Err(err) = s.suspend(Some(MAX_CHECKPOINT)) {
-                    let mut guard = bridge
-                        .suspend_error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(err.to_string());
+                    let msg = err.to_string();
+                    {
+                        let mut guard = bridge
+                            .suspend_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(msg.clone());
+                    }
+                    // Wake all pending `wait()` futures immediately so the worker fails fast
+                    // with the real SuspendError instead of hanging until the 3s timeout.
+                    let _ = bridge.suspend_err_tx.send(Some(msg));
                 }
             }
         });
@@ -304,8 +317,16 @@ fn make_wait_fn(
             if bridge.is_started_this_turn(&call.key()) {
                 // Yield one executor tick so sibling calls inside `Promise.all([...])` finish
                 // their synchronous `start()` phase before we suspend the VM.
+                let mut err_rx = bridge.subscribe_suspend_error();
                 tokio::task::yield_now().await;
                 bridge.arm_suspend();
+                if err_rx.wait_for(|e| e.is_some()).await.is_ok() {
+                    if let Some(msg) = err_rx.borrow().clone() {
+                        return Err(HostValue::from(HostError::new(format!(
+                            "TypeScript script could not suspend: {msg}"
+                        ))));
+                    }
+                }
                 std::future::pending::<psychoscript::HostResult>().await
             } else {
                 bridge.take_resumed(&data)
@@ -411,6 +432,7 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
             let call_tools = make_durable_batch_fn(Arc::clone(&bridge));
             let ns_bridge = Arc::clone(&bridge);
             let ns_names = Arc::clone(&tool_names);
+            let resolve_names = Arc::clone(&tool_names);
             let tools_ns = Namespace::new(
                 move |path: &[HostString]| {
                     if path.is_empty() {
@@ -429,6 +451,19 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
                         ));
                     }
                     let name = path[0].to_string_lossy().into_owned();
+                    if matches!(name.as_str(), "then" | "catch" | "finally") {
+                        return Resolved::Missing(Failure::missing(format!(
+                            "tools is a namespace, not a Promise (cannot access tools.{name})"
+                        )));
+                    }
+                    let allowed = resolve_names.is_empty()
+                        || resolve_names.iter().any(|n| n == &name)
+                        || name.starts_with("mcp__");
+                    if !allowed {
+                        return Resolved::Missing(Failure::missing(format!(
+                            "unknown tool '{name}' in tools namespace"
+                        )));
+                    }
                     Resolved::Durable(make_durable_tool_fn(Arc::clone(&ns_bridge), Some(name)))
                 },
             );
@@ -477,12 +512,16 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
             let program = runtime.program(&source, &options);
             (bridge, program)
         }
-        Request::Resume { snapshot, result } => {
+        Request::Resume {
+            snapshot,
+            result,
+            tools,
+        } => {
             if snapshot.len() > MAX_CHECKPOINT {
                 return Err("TypeScript checkpoint exceeds byte limit".into());
             }
             let bridge = WorkerBridge::new(Some(result));
-            let runtime = build_runtime(Arc::clone(&bridge), Vec::new());
+            let runtime = build_runtime(Arc::clone(&bridge), tools);
             let program = runtime
                 .resume_bytes(&snapshot)
                 .map_err(|e| format!("failed to restore TypeScript checkpoint: {e}"))?;
@@ -506,6 +545,17 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
             {
                 return Ok(Response::Error {
                     message: format!("TypeScript script could not suspend: {err}"),
+                });
+            }
+            if !bridge
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .calls
+                .is_empty()
+            {
+                return Ok(Response::Error {
+                    message: "TypeScript script returned with un-awaited tool call(s); await every tools.* / call_tool call before returning".into(),
                 });
             }
             match outcome.json() {
@@ -644,6 +694,7 @@ mod tests {
         let resp2 = evaluate(Request::Resume {
             snapshot: snap1,
             result: json!({ "ok": true, "data": { "needle": "token" } }),
+            tools: vec!["read_file".into(), "search".into()],
         })
         .expect("step 2 succeeds");
         let snap2 = match resp2 {
@@ -662,6 +713,7 @@ mod tests {
         let resp3 = evaluate(Request::Resume {
             snapshot: snap2,
             result: json!({ "ok": true, "data": { "count": 7 } }),
+            tools: vec!["read_file".into(), "search".into()],
         })
         .expect("step 3 succeeds");
         match resp3 {
@@ -704,6 +756,7 @@ mod tests {
                 { "content": "alpha" },
                 { "content": "beta" }
             ]),
+            tools: vec!["read_file".into()],
         })
         .expect("batch resume succeeds");
         match resp2 {
@@ -738,6 +791,7 @@ mod tests {
         let resp2 = evaluate(Request::Resume {
             snapshot: snap,
             result: json!([{ "data": ["src/main.rs"] }]),
+            tools: vec!["glob".into()],
         })
         .expect("call_tools resume succeeds");
         match resp2 {
@@ -766,5 +820,61 @@ mod tests {
             Response::Complete { value } => assert_eq!(value, json!(true)),
             other => panic!("expected Complete(true), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn object_keys_tools_persists_across_resume_and_rejects_unawaited_or_unknown() {
+        let step1 = evaluate(Request::Start {
+            source: r#"
+                const before = Object.keys(tools);
+                await tools.read_file({ path: "a" });
+                const after = Object.keys(tools);
+                return { before, after };
+            "#
+            .into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into(), "search".into()],
+        })
+        .expect("step 1");
+        let Response::Call { snapshot, .. } = step1 else {
+            panic!("expected Call, got {step1:?}");
+        };
+        let step2 = evaluate(Request::Resume {
+            snapshot,
+            result: json!({ "ok": true, "text": "x" }),
+            tools: vec!["read_file".into(), "search".into()],
+        })
+        .expect("step 2");
+        match step2 {
+            Response::Complete { value } => {
+                assert_eq!(
+                    value,
+                    json!({
+                        "before": ["read_file", "search"],
+                        "after": ["read_file", "search"]
+                    })
+                );
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
+
+        let unawaited = evaluate(Request::Start {
+            source: "tools.read_file({ path: 'a' }); return 1;".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("evaluate");
+        assert!(matches!(unawaited, Response::Error { .. }), "{unawaited:?}");
+
+        let unknown = evaluate(Request::Start {
+            source: "return await tools.nonexistent({});".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("evaluate");
+        assert!(matches!(unknown, Response::Error { .. }), "{unknown:?}");
     }
 }

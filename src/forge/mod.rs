@@ -134,6 +134,14 @@ impl ApiRequest {
         self
     }
 
+    pub fn patch_json(service: Service, path: impl Into<String>, body: Value) -> Self {
+        Self {
+            method: Method::Patch,
+            body: Some(body),
+            ..Self::get(service, path)
+        }
+    }
+
     pub fn post_json(service: Service, path: impl Into<String>, body: Value) -> Self {
         Self {
             method: Method::Post,

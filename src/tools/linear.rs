@@ -493,10 +493,293 @@ impl TypedTool for LinearList {
     }
 }
 
+// ── linear_edit / linear_ensure_line ─────────────────────────────────────────────────────────────
+
+pub const LINEAR_EDIT_TOOLS: &[&str] = &["linear_edit", "linear_ensure_line"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditArgs {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    pub old_string: String,
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnsureArgs {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub line: Option<String>,
+    #[serde(default)]
+    pub regexp: Option<String>,
+    #[serde(default)]
+    pub search_string: Option<String>,
+    #[serde(default)]
+    pub state: crate::fileops::LineState,
+    #[serde(default)]
+    pub insert_after: Option<String>,
+    #[serde(default)]
+    pub insert_before: Option<String>,
+}
+
+/// Fetch a Linear text field, run `op`, and store the result. Shared by both edit tools.
+async fn linear_write(
+    api: &LinearApi,
+    sandbox: &Sandbox,
+    tool: &str,
+    raw_ref: &str,
+    field: Option<&str>,
+    multiline_only: bool,
+    op: &super::remote_text::Op,
+) -> Result<TypedOutput<Value>, ToolFailure> {
+    use super::remote_text;
+    let r = lin::parse_ref(raw_ref).map_err(|e| ToolFailure::invalid_args(tool, e))?;
+    let (target, id) = lin::text_target(&r);
+    let field = field.unwrap_or(target.fields[0]);
+    if !target.fields.contains(&field) {
+        return Err(ToolFailure::invalid_args(
+            tool,
+            format!(
+                "a {} has editable fields {}",
+                target.entity,
+                target.fields.join(", ")
+            ),
+        ));
+    }
+    if multiline_only && matches!(field, "title" | "name") {
+        return Err(ToolFailure::invalid_args(
+            tool,
+            format!("{field} is a single line; use linear_edit"),
+        ));
+    }
+    let label = format!("{id} {field}");
+    let data = api
+        .query(sandbox, target.fetch, vars(&[("id", json!(id))]), id)
+        .await?;
+    let entity = data
+        .get(target.entity)
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            ToolFailure::not_found(format!(
+                "{id}: no such {}, or not visible to this key",
+                target.entity
+            ))
+        })?;
+    let uuid = entity
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(id)
+        .to_string();
+    let url = entity
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let current = entity
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let outcome = remote_text::run(tool, &label, &current, op)?;
+    let Some(new_text) = outcome.new_text else {
+        let d = remote_text::data("linear", id, field, false, &current, json!({ "url": url }));
+        return Ok(TypedOutput::ok(d, outcome.summary)
+            .with_changed(false)
+            .with_provenance(remote()));
+    };
+    if matches!(field, "title" | "name") && (new_text.trim().is_empty() || new_text.contains('\n'))
+    {
+        return Err(ToolFailure::invalid_args(
+            tool,
+            format!("a {field} must be one non-empty line"),
+        ));
+    }
+    let result = api
+        .query(
+            sandbox,
+            target.update,
+            vars(&[("id", json!(uuid)), ("input", json!({ field: new_text }))]),
+            &label,
+        )
+        .await
+        .map_err(|e| {
+            if e.kind == ToolFailureKind::ExecutionFailed {
+                // The mutation may have landed before the failure: never claim it did not.
+                ToolFailure::outcome_unknown(format!("{tool}: {label}: {}", e.message))
+            } else {
+                e
+            }
+        })?;
+    let payload = result
+        .get(target.mutation_field)
+        .cloned()
+        .unwrap_or(Value::Null);
+    if !payload
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ToolFailure::execution_failed(
+            format!("{tool}: {label}: Linear reported the update did not succeed"),
+            true,
+        ));
+    }
+    let stored = payload
+        .get(target.entity)
+        .and_then(|e| e.get(field))
+        .and_then(Value::as_str)
+        .unwrap_or(&new_text)
+        .to_string();
+    let mut summary = format!("{}\nURL: {url}", outcome.summary);
+    if stored != new_text {
+        summary
+            .push_str("\n[Linear normalized the markdown on save; re-read before the next edit]");
+    }
+    let d = remote_text::data("linear", id, field, true, &stored, json!({ "url": url }));
+    Ok(TypedOutput::ok(d, summary)
+        .with_changed(true)
+        .with_diff(remote_text::diff(&label, &current, &stored))
+        .with_provenance(remote()))
+}
+
+pub struct LinearEdit(pub LinearApi);
+
+#[async_trait::async_trait]
+impl TypedTool for LinearEdit {
+    type Input = EditArgs;
+    type Output = Value;
+
+    fn name(&self) -> &'static str {
+        "linear_edit"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+    fn schema(&self) -> ToolSchema {
+        let mut props = super::remote_text::edit_properties();
+        props["ref"] = json!({ "type": "string", "description": "Issue identifier (`MOON-123`), linear.app URL, project:<slugId>, or document:<slugId>." });
+        props["field"] = json!({ "type": "string", "enum": ["description", "title", "content", "name"],
+            "description": "Issue: description (default) or title. Document: content (default) or title. Project: content (default), description, or name." });
+        ToolSchema {
+            name: "linear_edit".into(),
+            description: "Replace exact text in a Linear issue description (or title), document, or \
+                project, like edit_file: `old_string` must match exactly and, unless `replace_all`, \
+                once. Idempotent: repeating an edit that already landed reports unchanged. The \
+                current text is fetched fresh, so an edit based on stale text fails instead of \
+                overwriting someone else's change. Use linear_read to see the text first."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": ["ref", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        a: EditArgs,
+        _ctx: &ToolContext,
+        sandbox: &Sandbox,
+    ) -> Result<TypedOutput<Value>, ToolFailure> {
+        let op = super::remote_text::Op::Edit(super::remote_text::EditArgs {
+            old_string: lin::as_stored(&a.old_string),
+            new_string: lin::as_stored(&a.new_string),
+            replace_all: a.replace_all,
+        });
+        linear_write(
+            &self.0,
+            sandbox,
+            "linear_edit",
+            &a.target,
+            a.field.as_deref(),
+            false,
+            &op,
+        )
+        .await
+    }
+}
+
+pub struct LinearEnsureLine(pub LinearApi);
+
+#[async_trait::async_trait]
+impl TypedTool for LinearEnsureLine {
+    type Input = EnsureArgs;
+    type Output = Value;
+
+    fn name(&self) -> &'static str {
+        "linear_ensure_line"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+    fn schema(&self) -> ToolSchema {
+        let mut props = super::remote_text::ensure_properties();
+        props["ref"] = json!({ "type": "string", "description": "Issue identifier (`MOON-123`), linear.app URL, project:<slugId>, or document:<slugId>." });
+        props["field"] = json!({ "type": "string", "enum": ["description", "content"], "description": "Default: the issue description, or the document/project content." });
+        ToolSchema {
+            name: "linear_ensure_line".into(),
+            description: "Make sure one line is present in, or absent from, a Linear issue \
+                description, document, or project content, like ensure_line (Ansible lineinfile): \
+                ideal for checklist items and status lines. Idempotent: running it again reports \
+                unchanged. state=present: with `regexp` or `search_string`, the last matching line \
+                becomes `line`; otherwise `line` is inserted unless an identical line exists. \
+                state=absent: removes every matching line."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": ["ref"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        a: EnsureArgs,
+        _ctx: &ToolContext,
+        sandbox: &Sandbox,
+    ) -> Result<TypedOutput<Value>, ToolFailure> {
+        let op = super::remote_text::Op::Ensure(super::remote_text::EnsureArgs {
+            line: a.line.as_deref().map(lin::as_stored),
+            regexp: a.regexp,
+            search_string: a.search_string,
+            state: a.state,
+            insert_after: a.insert_after,
+            insert_before: a.insert_before,
+        });
+        linear_write(
+            &self.0,
+            sandbox,
+            "linear_ensure_line",
+            &a.target,
+            a.field.as_deref(),
+            true,
+            &op,
+        )
+        .await
+    }
+}
+
 pub fn build(name: &str) -> Option<Box<dyn Tool>> {
     match name {
         "linear_read" => Some(Box::new(TypedToolAdapter(LinearRead(LinearApi::default())))),
         "linear_list" => Some(Box::new(TypedToolAdapter(LinearList(LinearApi::default())))),
+        "linear_edit" => Some(Box::new(TypedToolAdapter(LinearEdit(LinearApi::default())))),
+        "linear_ensure_line" => Some(Box::new(TypedToolAdapter(LinearEnsureLine(
+            LinearApi::default(),
+        )))),
         _ => None,
     }
 }
@@ -659,6 +942,68 @@ mod tests {
             body["variables"]["filter"]["and"][1]["state"]["type"]["eq"],
             "backlog"
         );
+    }
+
+    #[tokio::test]
+    async fn linear_edit_mutates_by_uuid_and_converges() {
+        let fetched = json!({"data": {"issue": {"id": "uuid-1", "identifier": "MOON-1", "url": "u", "description": "Plan\n- [ ] ship\n"}}});
+        let updated = json!({"data": {"issueUpdate": {"success": true, "issue": {"description": "Plan\n- [X] ship\n"}}}});
+        let (api, fake) = api(vec![ok(fetched), ok(updated)]);
+        let args = EditArgs {
+            target: "MOON-1".into(),
+            field: None,
+            old_string: "- [ ] ship".into(),
+            new_string: "- [x] ship".into(),
+            replace_all: false,
+        };
+        let out = LinearEdit(api)
+            .execute(args, &ToolContext::default(), &sb())
+            .await
+            .unwrap();
+        assert_eq!(out.changed, Some(true));
+        assert!(out.diff.is_some());
+        {
+            let seen = fake.seen.lock().unwrap();
+            assert_eq!(seen[1].0["variables"]["id"], "uuid-1");
+            assert_eq!(
+                seen[1].0["variables"]["input"]["description"],
+                "Plan\n- [X] ship\n"
+            );
+        }
+
+        let already = json!({"data": {"issue": {"id": "uuid-1", "identifier": "MOON-1", "url": "u", "description": "Plan\n- [X] ship\n"}}});
+        let (api, fake) = super::tests::api(vec![ok(already)]);
+        let args = EditArgs {
+            target: "MOON-1".into(),
+            field: None,
+            old_string: "- [ ] ship".into(),
+            new_string: "- [x] ship".into(),
+            replace_all: false,
+        };
+        let out = LinearEdit(api)
+            .execute(args, &ToolContext::default(), &sb())
+            .await
+            .unwrap();
+        assert_eq!(out.changed, Some(false));
+        assert_eq!(
+            fake.seen.lock().unwrap().len(),
+            1,
+            "no mutation when already applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_line_refuses_single_line_fields() {
+        let (api, _) = api(vec![]);
+        let args: EnsureArgs =
+            serde_json::from_value(json!({"ref": "MOON-1", "field": "title", "line": "x"}))
+                .unwrap();
+        // `title` is not in the ensure_line schema enum, but a model may still send it.
+        let e = LinearEnsureLine(api)
+            .execute(args, &ToolContext::default(), &sb())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ToolFailureKind::InvalidArgs);
     }
 
     #[test]

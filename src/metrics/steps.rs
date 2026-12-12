@@ -93,6 +93,10 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("gh_search", StepClass::Analysis),
     ("linear_read", StepClass::Paperwork),
     ("linear_list", StepClass::Paperwork),
+    ("linear_edit", StepClass::Paperwork),
+    ("linear_ensure_line", StepClass::Paperwork),
+    ("gh_edit", StepClass::Paperwork),
+    ("gh_ensure_line", StepClass::Paperwork),
     ("scan", StepClass::Analysis),
     // See the module doc: the transcript cannot tell a `bash` call that touched the target.
     ("bash", StepClass::Analysis),

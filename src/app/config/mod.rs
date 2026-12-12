@@ -68,13 +68,19 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
     // GitHub read tools: offered when a credential is likely (GH_TOKEN/GITHUB_TOKEN, or `gh` on
     // PATH). Listing them explicitly still works without one; they then refuse with a fix hint.
     if bee::forge::creds::github_probably_available() {
-        for name in bee::tools::GITHUB_READ_TOOLS {
+        for name in bee::tools::GITHUB_READ_TOOLS
+            .iter()
+            .chain(bee::tools::GITHUB_EDIT_TOOLS)
+        {
             push(name);
         }
     }
     // Linear read tools: offered when LINEAR_API_KEY is set or `bee auth linear` saved a key.
     if bee::forge::creds::linear_probably_available() {
-        for name in bee::tools::LINEAR_READ_TOOLS {
+        for name in bee::tools::LINEAR_READ_TOOLS
+            .iter()
+            .chain(bee::tools::LINEAR_EDIT_TOOLS)
+        {
             push(name);
         }
     }

@@ -39,6 +39,7 @@ pub mod linear;
 pub mod outcome;
 pub mod plan;
 pub mod refusal_classifier;
+pub mod remote_text;
 pub mod render;
 #[cfg(feature = "repro")]
 pub mod repro;
@@ -94,9 +95,9 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "search",
 ];
 
-pub use forge::GITHUB_READ_TOOLS;
+pub use forge::{GITHUB_EDIT_TOOLS, GITHUB_READ_TOOLS};
 pub use job::JOB_TOOLS;
-pub use linear::LINEAR_READ_TOOLS;
+pub use linear::{LINEAR_EDIT_TOOLS, LINEAR_READ_TOOLS};
 
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
 pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
@@ -256,7 +257,9 @@ pub fn is_known_tool(name: &str) -> bool {
         || HTTP_TOOLS.contains(&name)
         || SIEM_TOOLS.contains(&name)
         || GITHUB_READ_TOOLS.contains(&name)
+        || GITHUB_EDIT_TOOLS.contains(&name)
         || LINEAR_READ_TOOLS.contains(&name)
+        || LINEAR_EDIT_TOOLS.contains(&name)
         || (cfg!(feature = "vm-test") && name == "http_debug")
 }
 
@@ -1386,14 +1389,18 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             deps.operator.clone(),
         )),
         "feedback" => Box::new(feedback::Feedback),
-        "linear_read" | "linear_list" => match linear::build(name) {
-            Some(t) => t,
-            None => return Err(UnknownTool(name.to_string())),
-        },
-        "gh_read" | "gh_list" | "gh_search" => match forge::build(name) {
-            Some(t) => t,
-            None => return Err(UnknownTool(name.to_string())),
-        },
+        "linear_read" | "linear_list" | "linear_edit" | "linear_ensure_line" => {
+            match linear::build(name) {
+                Some(t) => t,
+                None => return Err(UnknownTool(name.to_string())),
+            }
+        }
+        "gh_read" | "gh_list" | "gh_search" | "gh_edit" | "gh_ensure_line" => {
+            match forge::build(name) {
+                Some(t) => t,
+                None => return Err(UnknownTool(name.to_string())),
+            }
+        }
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),
         "status" => Box::new(status::StatusTool),

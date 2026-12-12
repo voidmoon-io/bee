@@ -126,6 +126,80 @@ pub const DOCUMENT_QUERY: &str = r#"query BeeDocument($id: String!) {
   }
 }"#;
 
+/// A document whose text `linear_edit` / `linear_ensure_line` can change: how to fetch it, how to
+/// store it, and which fields hold editable text (the first is the default).
+pub struct TextTarget {
+    pub entity: &'static str,
+    pub fetch: &'static str,
+    pub update: &'static str,
+    pub mutation_field: &'static str,
+    pub fields: &'static [&'static str],
+}
+
+pub const ISSUE_TEXT: TextTarget = TextTarget {
+    entity: "issue",
+    fetch: r#"query BeeIssueText($id: String!) {
+  issue(id: $id) { id identifier url title description updatedAt }
+}"#,
+    update: r#"mutation BeeIssueUpdate($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id identifier url title description updatedAt } }
+}"#,
+    mutation_field: "issueUpdate",
+    fields: &["description", "title"],
+};
+
+pub const DOCUMENT_TEXT: TextTarget = TextTarget {
+    entity: "document",
+    fetch: r#"query BeeDocumentText($id: String!) {
+  document(id: $id) { id url title content updatedAt }
+}"#,
+    update: r#"mutation BeeDocumentUpdate($id: String!, $input: DocumentUpdateInput!) {
+  documentUpdate(id: $id, input: $input) { success document { id url title content updatedAt } }
+}"#,
+    mutation_field: "documentUpdate",
+    fields: &["content", "title"],
+};
+
+pub const PROJECT_TEXT: TextTarget = TextTarget {
+    entity: "project",
+    fetch: r#"query BeeProjectText($id: String!) {
+  project(id: $id) { id url name description content updatedAt }
+}"#,
+    update: r#"mutation BeeProjectUpdate($id: String!, $input: ProjectUpdateInput!) {
+  projectUpdate(id: $id, input: $input) { success project { id url name description content updatedAt } }
+}"#,
+    mutation_field: "projectUpdate",
+    fields: &["content", "description", "name"],
+};
+
+/// Rewrites text the way Linear stores it, so a convergent edit compares against what a later read
+/// returns: Linear saves a checked task-list item `- [x]` as `- [X]`.
+pub fn as_stored(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let body = line.trim_start();
+            let indent = &line[..line.len() - body.len()];
+            for bullet in ["- ", "* ", "+ "] {
+                if let Some(rest) = body.strip_prefix(bullet) {
+                    if let Some(rest) = rest.strip_prefix("[x]") {
+                        return format!("{indent}{bullet}[X]{rest}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn text_target(r: &LinRef) -> (&'static TextTarget, &str) {
+    match r {
+        LinRef::Issue(id) => (&ISSUE_TEXT, id),
+        LinRef::Document(id) => (&DOCUMENT_TEXT, id),
+        LinRef::Project(id) => (&PROJECT_TEXT, id),
+    }
+}
+
 /// A `linear_list` kind: its GraphQL document and the filter input type it takes (if any).
 pub struct ListKind {
     pub name: &'static str,
@@ -898,7 +972,25 @@ mod tests {
             &json!({"state": {"nmae": {"eq": "x"}}})
         )
         .is_empty());
+        assert!(!schema_check::check(
+            &schema,
+            "mutation X($id: String!) { issueUpdate(id: $id) { nope } }"
+        )
+        .is_empty());
         let mut docs: Vec<&str> = vec![ISSUE_QUERY, COMMENTS_QUERY, PROJECT_QUERY, DOCUMENT_QUERY];
+        for t in [&ISSUE_TEXT, &DOCUMENT_TEXT, &PROJECT_TEXT] {
+            docs.push(t.fetch);
+            docs.push(t.update);
+            let input = match t.entity {
+                "issue" => "IssueUpdateInput",
+                "document" => "DocumentUpdateInput",
+                _ => "ProjectUpdateInput",
+            };
+            for f in t.fields {
+                let errors = schema_check::check_input(&schema, input, &json!({ *f: "x" }));
+                assert!(errors.is_empty(), "{input}.{f}: {errors:?}");
+            }
+        }
         docs.extend(LIST_KINDS.iter().map(|k| k.query));
         for d in docs {
             let errors = schema_check::check(&schema, d);
@@ -1108,7 +1200,12 @@ mod tests {
                     errors.push(format!("unknown variable type {}", w[1]));
                 }
             }
-            let mut stack: Vec<String> = vec!["Query".into()];
+            let root = if doc.trim_start().starts_with("mutation") {
+                "Mutation"
+            } else {
+                "Query"
+            };
+            let mut stack: Vec<String> = vec![root.into()];
             let mut last_field_type: Option<String> = None;
             let mut i = start + 1;
             while i < toks.len() {
@@ -1195,5 +1292,16 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn as_stored_uppercases_checked_task_items_only() {
+        assert_eq!(as_stored("- [x] done"), "- [X] done");
+        assert_eq!(
+            as_stored("  * [x] nested\n- [ ] open"),
+            "  * [X] nested\n- [ ] open"
+        );
+        assert_eq!(as_stored("[x] not a list"), "[x] not a list");
+        assert_eq!(as_stored("- [X] already"), "- [X] already");
     }
 }

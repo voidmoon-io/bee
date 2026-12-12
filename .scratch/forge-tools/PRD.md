@@ -1,6 +1,6 @@
 # Forge tools: native GitHub and Linear tools
 
-Status: in-progress (01–03 done; 04–08 open)
+Status: in-progress (01–04 done; 05–08 open)
 
 ## Problem
 
@@ -236,3 +236,20 @@ convergent write.
   `linear_list` (issues, projects, teams, cycles, labels, states, users, documents).
 - `bee auth linear` saves a checked key (0600, hidden input); `--status`, `--remove`.
   `bee auth github` shows the GitHub source, login, and scopes. `bee doctor` reports `tools.linear`.
+
+### 2026-12-12 — slice 04 on `feat/forge-edit`
+
+`gh_edit` / `gh_ensure_line` (issue and PR body or title) and `linear_edit` / `linear_ensure_line`
+(issue, document, project text) run `fileops::apply` / `ensure_line` over the fetched text through
+the shared `tools/remote_text.rs`, then PATCH (GitHub) or mutate by UUID (Linear). A text that no
+longer matches is `PreconditionFailed` with a re-read hint; a failed GitHub PATCH is
+`outcome_unknown`.
+
+Live-tested with `bee run` (Sonnet 5.5) against throwaway MOON-376 and voidmoon-io/bee#131: edit,
+ensure, repeat ensure, repeat edit, all converge (`changed:false` on repeats). Findings fixed:
+
+- Linear stores `- [x]` as `- [X]`, so a repeated ensure re-inserted the line. Edit and ensure
+  strings now pass through `linear::as_stored` first.
+- Legacy Python codemode has no `tools.<name>` namespace; the codemode description and the
+  denial error now say to use `call_tool("name", {...})`.
+- A zero-result `gh_search` for `issues` / `pulls` now points at the other kind.

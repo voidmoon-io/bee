@@ -23,6 +23,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 1800;
 pub const OUTER_SLACK_SECS: u64 = 15;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
     command: String,
     #[serde(default)]
@@ -148,7 +149,8 @@ impl Tool for Bash {
                         "description": "Optional working directory for the command (relative paths resolve against the session working directory)."
                     }
                 },
-                "required": ["command"]
+                "required": ["command"],
+                "additionalProperties": false
             }),
         }
     }
@@ -267,6 +269,25 @@ mod tests {
             empty.content.contains("invalid arguments"),
             "{}",
             empty.content
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_rejects_unknown_fields_and_schema_forbids_additional_properties() {
+        let tool = Bash::default();
+        assert_eq!(
+            tool.schema().parameters["additionalProperties"],
+            json!(false)
+        );
+        let sb = Sandbox::host(vec![]);
+        let res = tool
+            .call(json!({"command": "echo hi", "timeout": 10}), &sb)
+            .await;
+        assert!(res.is_error);
+        assert!(
+            res.content.contains("invalid arguments"),
+            "expected invalid arguments error, got: {}",
+            res.content
         );
     }
 }

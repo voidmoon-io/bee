@@ -164,6 +164,7 @@ pub struct ReadRequest {
 
 /// One replacement entry in a multi-edit [`EditRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditItem {
     pub old_string: String,
     pub new_string: String,

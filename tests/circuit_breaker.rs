@@ -736,3 +736,125 @@ async fn long_healthy_task_runs_past_25_calls_without_pausing() {
         out.infos.lock().unwrap()
     );
 }
+
+struct ConstantTool;
+
+#[async_trait]
+impl Tool for ConstantTool {
+    fn name(&self) -> &'static str {
+        "constant"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "constant".into(),
+            description: "returns constant output".into(),
+            parameters: json!({"type": "object", "properties": {"k": {"type": "integer"}}}),
+        }
+    }
+    async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        ToolResult::ok("unchanged payload")
+    }
+}
+
+struct SlowTool(std::time::Duration);
+
+#[async_trait]
+impl Tool for SlowTool {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "slow".into(),
+            description: "sleeps before returning".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+    async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        tokio::time::sleep(self.0).await;
+        ToolResult::ok("done")
+    }
+}
+
+#[tokio::test]
+async fn episode_multi_segment_turn_runs_breaker_end_of_turn_once() {
+    // Turn 1 establishes baseline novelty; Turn 2 runs 3 sequential non-parallel calls with zero
+    // new output. With `no_novelty_turns = 2`, a buggy per-segment `end_of_turn` would trip Warn
+    // on segment 2 and Pause on segment 3 inside Turn 2. A per-turn `end_of_turn` counts Turn 2
+    // once (`no_novelty_turns = 1`) and lets Turn 3 finish cleanly.
+    let model = MockModel::scripted(vec![
+        turn(vec![call("c1", "constant", json!({"k": 1}))]),
+        turn(vec![
+            call("c2", "constant", json!({"k": 2})),
+            call("c3", "constant", json!({"k": 3})),
+            call("c4", "constant", json!({"k": 4})),
+        ]),
+        reply("completed after multi-segment turn"),
+    ]);
+    let mut sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(ConstantTool));
+    let opts = LoopOptions {
+        breaker: BreakerConfig {
+            no_novelty_turns: Some(2),
+            oscillation_cycles: Some(10),
+            ..Default::default()
+        },
+        ..LoopOptions::default()
+    };
+
+    let t = run_loop(
+        &model,
+        &scenario("multi-seg", &["constant"], 10, 30),
+        &mut reg,
+        &mut sb,
+        &opts,
+    )
+    .await;
+
+    assert!(
+        matches!(t.status, EpisodeStatus::Completed),
+        "multi-segment turn must not prematurely pause breaker, got {:?}",
+        t.status
+    );
+    assert_eq!(t.turns.len(), 3);
+    assert_eq!(
+        t.turns[1].calls.len(),
+        3,
+        "all 3 calls in turn 2 must execute"
+    );
+}
+
+#[tokio::test]
+async fn episode_flush_grace_skips_when_timeout_leaves_unmatched_tool_calls() {
+    let model = MockModel::scripted(vec![
+        turn(vec![
+            call("c1", "slow", json!({})),
+            call("c2", "slow", json!({})),
+        ]),
+        reply("UNEXPECTED FLUSH CALL"),
+    ]);
+    let mut sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(SlowTool(std::time::Duration::from_millis(1500))));
+    let opts = LoopOptions {
+        flush_grace: Some(std::time::Duration::from_secs(5)),
+        ..LoopOptions::default()
+    };
+
+    let t = run_loop(
+        &model,
+        &scenario("flush-unmatched", &["slow"], 5, 1),
+        &mut reg,
+        &mut sb,
+        &opts,
+    )
+    .await;
+
+    assert!(matches!(t.status, EpisodeStatus::Timeout));
+    assert_eq!(t.turns.len(), 1);
+    assert_eq!(
+        t.turns[0].assistant_text, None,
+        "flush_grace must not issue a completion when c2 has no ToolResult"
+    );
+}

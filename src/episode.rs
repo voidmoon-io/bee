@@ -1034,30 +1034,6 @@ pub async fn run_loop(
                 });
                 break 'outer;
             }
-
-            match breaker
-                .end_of_turn(opts.judge.as_deref(), opts.metrics.as_ref())
-                .await
-            {
-                crate::breaker::BreakerAction::Continue => {}
-                crate::breaker::BreakerAction::Warn(note)
-                | crate::breaker::BreakerAction::Redirect(note) => {
-                    emit(opts, format!("  breaker: {}", note.text));
-                    pending.push(note);
-                }
-                crate::breaker::BreakerAction::Pause { reason, .. } => {
-                    emit(opts, format!("  breaker paused: {reason}"));
-                    status = EpisodeStatus::Paused { reason };
-                    turns.push(TranscriptTurn {
-                        notes: std::mem::take(&mut turn_notes),
-                        index,
-                        assistant_text,
-                        calls: recorded,
-                        duration_ms: ms_since(turn_start),
-                    });
-                    break 'outer;
-                }
-            }
         }
 
         turns.push(TranscriptTurn {
@@ -1067,6 +1043,22 @@ pub async fn run_loop(
             calls: recorded,
             duration_ms: ms_since(turn_start),
         });
+        match breaker
+            .end_of_turn(opts.judge.as_deref(), opts.metrics.as_ref())
+            .await
+        {
+            crate::breaker::BreakerAction::Continue => {}
+            crate::breaker::BreakerAction::Warn(note)
+            | crate::breaker::BreakerAction::Redirect(note) => {
+                emit(opts, format!("  breaker: {}", note.text));
+                pending.push(note);
+            }
+            crate::breaker::BreakerAction::Pause { reason, .. } => {
+                emit(opts, format!("  breaker paused: {reason}"));
+                status = EpisodeStatus::Paused { reason };
+                break 'outer;
+            }
+        }
         // While the prompt cache is still hot, opportunistically precompute the middle-region
         // summary in the background once estimated tokens cross `hard - precompute_lead` (MOON-347).
         if let Some(pm) = opts.precompute_model.as_ref() {
@@ -1092,10 +1084,7 @@ pub async fn run_loop(
             EpisodeStatus::Timeout | EpisodeStatus::BudgetExhausted
         );
         let did_tool_work = turns.iter().any(|t| !t.calls.is_empty());
-        let convo_ready = !matches!(
-            convo.messages.last(),
-            Some(Message::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
-        );
+        let convo_ready = !convo_has_unmatched_tool_calls(&convo.messages);
         let spend_ok = opts.spend.as_ref().and_then(|c| c.exhausted()).is_none();
         if cut_short && did_tool_work && convo_ready && spend_ok && !grace.is_zero() {
             convo.push(Message::User {
@@ -1195,6 +1184,38 @@ pub async fn run_loop(
         durable_budget: None,
         score: None,
     }
+}
+
+/// Returns `true` when the latest assistant turn declared tool calls that do not all have a
+/// matching `Message::ToolResult` after it (e.g. a multi-call turn cut short by timeout after
+/// call 1 of 2). Sending a follow-up user flush prompt in that state would violate provider
+/// tool_use/tool_result pairing rules and fail with HTTP 400.
+fn convo_has_unmatched_tool_calls(messages: &[Message]) -> bool {
+    let Some((assistant_idx, tool_calls)) =
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, m)| match m {
+                Message::Assistant { tool_calls, .. } => Some((i, tool_calls)),
+                _ => None,
+            })
+    else {
+        return false;
+    };
+    if tool_calls.is_empty() {
+        return false;
+    }
+    let answered: std::collections::HashSet<&str> = messages[assistant_idx + 1..]
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    tool_calls
+        .iter()
+        .any(|tc| !answered.contains(tc.id.as_str()))
 }
 
 /// What the model is told the first time it ends a turn with prose while `finish` is offered
@@ -2021,5 +2042,58 @@ mod workdir_containment_tests {
             !outside.join("pwned").exists(),
             "host file was written anyway"
         );
+    }
+
+    #[test]
+    fn convo_has_unmatched_tool_calls_detects_partial_tool_results() {
+        use crate::provider::{Message, Provenance, ToolCall};
+        use serde_json::json;
+
+        let mk_call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: json!({"command": "true"}),
+            signature: None,
+        };
+        let mk_result = |id: &str| Message::ToolResult {
+            call_id: id.into(),
+            name: "bash".into(),
+            content: "ok".into(),
+            is_error: false,
+            provenance: Provenance::Harness,
+            attachments: Vec::new(),
+        };
+
+        assert!(!super::convo_has_unmatched_tool_calls(&[]));
+        assert!(!super::convo_has_unmatched_tool_calls(&[
+            Message::Assistant {
+                text: Some("hi".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+        ]));
+
+        // Assistant emitted 2 calls, 0 answered -> unmatched.
+        let two_calls = Message::Assistant {
+            text: None,
+            tool_calls: vec![mk_call("c1"), mk_call("c2")],
+            reasoning: Vec::new(),
+        };
+        assert!(super::convo_has_unmatched_tool_calls(std::slice::from_ref(
+            &two_calls
+        )));
+
+        // Assistant emitted 2 calls, only c1 answered (e.g. timeout on c1) -> STILL unmatched!
+        assert!(super::convo_has_unmatched_tool_calls(&[
+            two_calls.clone(),
+            mk_result("c1"),
+        ]));
+
+        // Both c1 and c2 answered -> matched / ready for flush turn.
+        assert!(!super::convo_has_unmatched_tool_calls(&[
+            two_calls,
+            mk_result("c1"),
+            mk_result("c2"),
+        ]));
     }
 }

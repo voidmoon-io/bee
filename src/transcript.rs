@@ -11,6 +11,16 @@ use crate::tools::ToolResult;
 /// Default per-tool-result output cap: 100 KB (FR-015).
 pub const DEFAULT_OUTPUT_CAP: usize = 100 * 1024;
 
+/// How every truncation marker appended to a capped tool result begins. A consumer that parses
+/// tool output line by line (`search`) recognises the marker by this, so it must stay the one
+/// spelling: build the marker with [`truncation_marker`].
+pub const TRUNCATION_MARKER_PREFIX: &str = "[truncated: ";
+
+/// The marker appended to output cut from `original` bytes down to `shown`.
+pub fn truncation_marker(original: usize, shown: usize) -> String {
+    format!("\n{TRUNCATION_MARKER_PREFIX}{original} bytes, showing {shown}]")
+}
+
 /// Truncate `content` to `cap` bytes (on a UTF-8 char boundary). Returns the (possibly shortened)
 /// string, whether it was cut, and the original byte length when it was.
 pub fn truncate(content: String, cap: usize) -> (String, bool, Option<usize>) {
@@ -20,7 +30,7 @@ pub fn truncate(content: String, cap: usize) -> (String, bool, Option<usize>) {
     let original = content.len();
     let end = char_floor(&content, cap);
     let mut out = content[..end].to_string();
-    out.push_str(&format!("\n[truncated: {original} bytes, showing {end}]"));
+    out.push_str(&truncation_marker(original, end));
     (out, true, Some(original))
 }
 

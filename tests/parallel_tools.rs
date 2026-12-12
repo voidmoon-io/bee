@@ -915,3 +915,106 @@ return res.map((r) => r.text);
         );
     }
 }
+
+/// Review follow-up: a tool registered codemode-only (an MCP server with `codemode = true`) is
+/// refused when the model calls it directly. The parallel batch used to skip that refusal, so two
+/// such calls in one turn ran while one alone was refused.
+#[tokio::test]
+async fn a_parallel_batch_refuses_direct_calls_to_codemode_only_tools() {
+    let probe = Arc::new(ConcurrencyProbe::default());
+    let mut reg = bee::tools::registry_for(&["codemode".into()], None);
+    reg.insert_codemode_only(Box::new(CodemodeParRead {
+        probe: probe.clone(),
+    }));
+    reg.insert(Box::new(ParallelTool {
+        probe: probe.clone(),
+    }));
+    let direct = |id: &str| ToolCall {
+        id: id.into(),
+        name: "cm_par_read".into(),
+        arguments: json!({ "id": id, "delay_ms": 5 }),
+        signature: None,
+    };
+    assert!(bee::call::can_parallelize(&reg, &direct("x")));
+    let mut sb = Sandbox::host(vec![]);
+
+    // One direct call: refused on the serial path (as before).
+    let single = [direct("solo")];
+    let outcomes = bee::call::run_parallel_batch(
+        bee::call::BatchInput {
+            calls: &single,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert!(outcomes[0].result.is_error);
+    assert!(
+        outcomes[0].result.content.contains("codemode-only"),
+        "{}",
+        outcomes[0].result.content
+    );
+
+    // Two direct calls and an ordinary read in one batch: the same refusal for both, and the
+    // ordinary read still runs.
+    let calls = [direct("a"), par_call("ok", 5, false), direct("b")];
+    let outcomes = bee::call::run_parallel_batch(
+        bee::call::BatchInput {
+            calls: &calls,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert_eq!(outcomes.len(), 3);
+    for idx in [0, 2] {
+        assert!(outcomes[idx].result.is_error);
+        assert!(
+            outcomes[idx].result.content.contains("codemode-only"),
+            "{}",
+            outcomes[idx].result.content
+        );
+    }
+    assert_eq!(outcomes[1].result.content, "ok:ok");
+    assert_eq!(
+        probe.events(),
+        vec!["start:ok", "end:ok"],
+        "a codemode-only tool must not run from a direct call"
+    );
+
+    // From inside a script the same tools still batch and run.
+    let call = ToolCall {
+        id: "cm".into(),
+        name: "codemode".into(),
+        arguments: json!({ "source": r#"
+const res = await Promise.all([
+    tools.cm_par_read({ id: "s1", delay_ms: 40 }),
+    tools.cm_par_read({ id: "s2", delay_ms: 40 }),
+]);
+return res.map((r) => r.text);
+"# }),
+        signature: None,
+    };
+    let outcome = bee::call::run_call(
+        bee::call::CallInput {
+            call: &call,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert!(!outcome.result.is_error, "{}", outcome.result.content);
+    assert_eq!(outcome.result.data, Some(json!(["ok:s1", "ok:s2"])));
+}

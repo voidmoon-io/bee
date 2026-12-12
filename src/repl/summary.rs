@@ -310,7 +310,8 @@ fn search_outcome(output: &str) -> String {
     if hits == 0 {
         return "no matches".to_string();
     }
-    let capped = if hits >= crate::tools::search::MATCH_LIMIT {
+    // The tool says so itself when results were cut; a count that merely equals the limit is not.
+    let capped = if output.contains("[results capped at ") {
         " (capped)"
     } else {
         ""
@@ -418,9 +419,13 @@ mod tests {
             outcome("search", &args, &ok("")).as_deref(),
             Some("no matches")
         );
-        let capped: String = (0..crate::tools::search::MATCH_LIMIT)
+        let full: String = (0..crate::tools::search::MATCH_LIMIT)
             .map(|i| format!("f.rs:{i}:x\n"))
             .collect();
+        assert!(!outcome("search", &args, &ok(&full))
+            .unwrap()
+            .ends_with("(capped)"));
+        let capped = format!("{full}[results capped at 200 matches; narrow with `glob`]\n");
         assert!(outcome("search", &args, &ok(&capped))
             .unwrap()
             .ends_with("(capped)"));

@@ -28,6 +28,9 @@ struct ChildOwner<'a> {
     child: Child,
     pgid: i32,
     cgroup: Option<PathBuf>,
+    /// Removes the invocation cgroup tree once it is empty: [`remove_cgroup_tree`], behind a
+    /// pointer so a test can stand in for cgroupfs (which needs root) and hold the removal open.
+    remove: fn(&std::path::Path) -> io::Result<()>,
     report: CleanupReport,
     /// A foreground child borrows the sandbox until it has exited, which keeps the enforcement
     /// engine alive for as long as the child can run. A background job's child is `'static`: the
@@ -50,6 +53,17 @@ fn kill_group(pgid: i32, cgroup: Option<&std::path::Path>) -> io::Result<()> {
         std::fs::write(path.join("cgroup.kill"), "1")?;
     }
     Ok(())
+}
+
+/// Whether the invocation cgroup at `path` has no process left. A cgroup that no longer exists
+/// has none: the kernel refuses to remove a populated one, so its absence means the other cleanup
+/// path (see [`ChildOwner::cleanup_async`]) already confirmed it empty and removed it.
+fn cgroup_is_empty(path: &std::path::Path) -> io::Result<bool> {
+    match std::fs::read_to_string(path.join("cgroup.events")) {
+        Ok(events) => Ok(events.lines().any(|line| line == "populated 0")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 impl ChildOwner<'_> {
@@ -92,12 +106,9 @@ impl ChildOwner<'_> {
         loop {
             let reaped = self.child.try_wait()?.is_some();
             let empty = match self.cgroup.clone() {
-                Some(path) => tokio::task::spawn_blocking(move || {
-                    let events = std::fs::read_to_string(path.join("cgroup.events"))?;
-                    Ok::<_, io::Error>(events.lines().any(|line| line == "populated 0"))
-                })
-                .await
-                .map_err(io::Error::other)??,
+                Some(path) => tokio::task::spawn_blocking(move || cgroup_is_empty(&path))
+                    .await
+                    .map_err(io::Error::other)??,
                 None => true,
             };
             if reaped && empty {
@@ -112,7 +123,13 @@ impl ChildOwner<'_> {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         if let Some(path) = self.cgroup.clone() {
-            tokio::task::spawn_blocking(move || remove_cgroup_tree(&path))
+            // Cancellation point. If this future is dropped here (a call deadline, a job's
+            // `task.abort()`), the blocking thread keeps removing the tree while `Drop` runs the
+            // synchronous `cleanup` on the same tree, because `finished` is still false. Both
+            // removals therefore treat an entry that is already gone as removed, so whichever
+            // loses the race still succeeds and the sandbox's cleanup report stays clear.
+            let remove = self.remove;
+            tokio::task::spawn_blocking(move || remove(&path))
                 .await
                 .map_err(io::Error::other)??;
         }
@@ -131,9 +148,7 @@ impl ChildOwner<'_> {
         loop {
             let reaped = self.child.try_wait()?.is_some();
             let empty = match &self.cgroup {
-                Some(path) => std::fs::read_to_string(path.join("cgroup.events"))?
-                    .lines()
-                    .any(|line| line == "populated 0"),
+                Some(path) => cgroup_is_empty(path)?,
                 None => true,
             };
             if reaped && empty {
@@ -148,20 +163,41 @@ impl ChildOwner<'_> {
             std::thread::sleep(Duration::from_millis(2));
         }
         if let Some(path) = &self.cgroup {
-            remove_cgroup_tree(path)?;
+            (self.remove)(path)?;
         }
         self.finished = true;
         Ok(())
     }
 }
 
+/// Remove the invocation cgroup `root` and the cgroups beneath it, deepest first.
+///
+/// Idempotent, and safe to run twice at once on the same tree: an entry that is already gone
+/// counts as removed. A cancelled [`ChildOwner::cleanup_async`] leaves its removal running on a
+/// blocking thread while `Drop` starts this again; without that tolerance the loser would report
+/// `ENOENT` for a tree that was in fact cleaned up, and the sandbox would refuse every later spawn.
+/// Anything else (a cgroup that is still populated, a permission error) is still an error.
 fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
+    fn gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     let mut paths = vec![root.to_path_buf()];
     let mut index = 0;
     while index < paths.len() {
-        for entry in std::fs::read_dir(&paths[index])? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
+        let Some(entries) = gone(std::fs::read_dir(&paths[index]))? else {
+            index += 1;
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = gone(entry)? else { continue };
+            let Some(file_type) = gone(entry.file_type())? else {
+                continue;
+            };
+            if file_type.is_dir() {
                 if paths.len() >= 256 {
                     return Err(io::Error::other(
                         "invocation cgroup tree exceeds cleanup bound",
@@ -173,7 +209,7 @@ fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
         index += 1;
     }
     for path in paths.iter().rev() {
-        std::fs::remove_dir(path)?;
+        gone(std::fs::remove_dir(path))?;
     }
     Ok(())
 }
@@ -545,6 +581,7 @@ fn spawn_child<'a>(
         child,
         pgid,
         cgroup,
+        remove: remove_cgroup_tree,
         report: sandbox.cleanup_report(),
         sandbox: PhantomData,
         signaled: false,
@@ -1046,7 +1083,7 @@ fn child_result(
             let shown = result.content.len();
             result
                 .content
-                .push_str(&format!("\n[truncated: {total} bytes, showing {shown}]"));
+                .push_str(&crate::transcript::truncation_marker(total, shown));
         }
         result.truncated = true;
         result.original_len = Some(total);
@@ -1292,5 +1329,152 @@ mod harness_tests {
         assert!(!ok.is_error, "{}", ok.content);
         assert_eq!(ok.content.trim(), "async-cleanup-ok");
         assert!(sb.check_cleanup().is_ok());
+    }
+
+    /// A stand-in for an invocation cgroup: a directory with the two control files cleanup reads
+    /// and writes, and one child cgroup. Real cgroupfs needs root.
+    fn fake_cgroup(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("bee-fake-cgroup-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        std::fs::write(root.join("cgroup.kill"), "").unwrap();
+        root
+    }
+
+    /// cgroupfs control files vanish with their directory; plain files do not, so drop them and
+    /// then run the real removal.
+    fn remove_fake_cgroup(root: &std::path::Path) -> std::io::Result<()> {
+        for name in ["cgroup.events", "cgroup.kill"] {
+            match std::fs::remove_file(root.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        super::remove_cgroup_tree(root)
+    }
+
+    fn owner_in(
+        cgroup: std::path::PathBuf,
+        remove: fn(&std::path::Path) -> std::io::Result<()>,
+        report: super::CleanupReport,
+    ) -> super::ChildOwner<'static> {
+        let child = super::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(super::Stdio::null())
+            .stdout(super::Stdio::null())
+            .stderr(super::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pgid = child.id().expect("pid") as i32;
+        super::ChildOwner {
+            child,
+            pgid,
+            cgroup: Some(cgroup),
+            remove,
+            report,
+            sandbox: super::PhantomData,
+            signaled: false,
+            finished: false,
+        }
+    }
+
+    #[test]
+    fn removing_a_cgroup_tree_that_is_already_gone_succeeds() {
+        let root = std::env::temp_dir().join(format!("bee-cgroup-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Never existed.
+        super::remove_cgroup_tree(&root).expect("a missing tree counts as removed");
+        // A nested tree is removed, and removing it again is still a success.
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        super::remove_cgroup_tree(&root).expect("remove nested tree");
+        assert!(!root.exists());
+        super::remove_cgroup_tree(&root).expect("second removal");
+        // A real failure is still reported: a directory that is not empty cannot be removed.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        assert!(super::remove_cgroup_tree(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The cgroup branch of both cleanup paths, without root: async completion removes the tree,
+    /// and a drop without any async cleanup removes it synchronously.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_removes_the_invocation_cgroup_on_both_paths() {
+        let report = super::CleanupReport::default();
+
+        let root = fake_cgroup("async");
+        let mut owner = owner_in(root.clone(), remove_fake_cgroup, report.clone());
+        owner.cleanup_async().await.expect("async cleanup");
+        assert!(owner.finished);
+        assert!(!root.exists(), "async cleanup removes the cgroup tree");
+        drop(owner);
+
+        let root = fake_cgroup("drop");
+        let owner = owner_in(root.clone(), remove_fake_cgroup, report.clone());
+        drop(owner);
+        assert!(!root.exists(), "drop removes the cgroup tree");
+        assert_eq!(*report.lock().unwrap(), None);
+    }
+
+    /// Finding: `cleanup_async` dropped while its blocking removal is in flight leaves that
+    /// removal running, and `Drop` then cleans the same tree synchronously. The path that finds
+    /// the tree already gone must not report a failure, or the sandbox refuses every later spawn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_async_cleanup_during_cgroup_removal_does_not_poison_the_sandbox() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 0 = not started, 1 = removal entered and waiting, 2 = released, 3 = removal finished.
+        static STAGE: AtomicU8 = AtomicU8::new(0);
+        fn held_remove(root: &std::path::Path) -> std::io::Result<()> {
+            if STAGE
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                while STAGE.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let result = remove_fake_cgroup(root);
+                STAGE.store(3, Ordering::SeqCst);
+                return result;
+            }
+            // The second caller: `Drop`'s synchronous cleanup.
+            remove_fake_cgroup(root)
+        }
+
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("cancel");
+        let mut owner = owner_in(root.clone(), held_remove, report.clone());
+
+        // Drop the cleanup future at the removal await, as a call deadline or `task.abort()` does.
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                res = owner.cleanup_async() => Some(res),
+                () = async {
+                    while STAGE.load(Ordering::SeqCst) < 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                } => None,
+            }
+        })
+        .await
+        .expect("cleanup reached the removal step");
+        assert!(cancelled.is_none(), "the future was dropped mid-removal");
+        assert!(!owner.finished);
+
+        // Let the detached thread finish deleting the tree, then run `Drop`.
+        STAGE.store(2, Ordering::SeqCst);
+        while STAGE.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(!root.exists(), "the detached removal completed");
+        drop(owner);
+        assert_eq!(
+            *report.lock().unwrap(),
+            None,
+            "a tree that is already gone is a successful cleanup"
+        );
     }
 }

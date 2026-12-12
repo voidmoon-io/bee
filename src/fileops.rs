@@ -1399,104 +1399,29 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
     0
 }
 
-/// Atomically replace `path` via a sibling temp file (`write_all` + `sync_all` + `rename`) in the
-/// same parent directory while preserving existing Unix permissions.
+/// Truncate-and-write the existing file through its own inode. Deliberately not temp+rename, for
+/// two reasons that both come from the worker running under a kernel-enforced scope it cannot see:
 ///
-/// Falls back cleanly to direct truncate-and-write when `path` is a symlink (so the symlink target
-/// is edited instead of replacing the symlink) or when creating/renaming a sibling temp file is
-/// refused by a narrow single-file scope (`PermissionDenied`) or filesystem constraint.
+/// * A grant can cover exactly this file and nothing beside it (a reactive grant is the single
+///   denied path, and a path rule matches the path itself or what lies beneath it, never a
+///   sibling). Creating `.{name}.tmp` next to the file is then denied and *audited*, and falling
+///   back afterwards does not take the denial event back: the harness would escalate for a
+///   throwaway name and tag an edit that succeeded as denied. The worker has no way to ask first
+///   without making the very attempt that is audited.
+/// * Replacing the inode changes what an edit is: it succeeds on a file the caller could not open
+///   for writing (mode `0444`, another owner) because only the directory is consulted, takes over
+///   ownership, detaches hard links, and fails outright on a bind-mounted single file.
+///
+/// The cost is that a worker killed mid-write can leave a short file. Opening for write here is
+/// also the permission check: a file the caller may not write is refused before a byte changes.
 fn write_in_place(path: &str, bytes: &[u8]) -> io::Result<()> {
-    let target = std::path::Path::new(path);
-    let is_symlink = std::fs::symlink_metadata(target)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink());
-    if is_symlink {
-        return write_in_place_direct(path, bytes);
-    }
-
-    match write_in_place_atomic(target, bytes) {
-        Ok(()) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::Unsupported
-                    | io::ErrorKind::CrossesDevices
-            ) =>
-        {
-            write_in_place_direct(path, bytes)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn write_in_place_atomic(target: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    let orig_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let base_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let pid = std::process::id();
-
-    let mut opened = None;
-    for _ in 0..16 {
-        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base_name}.bee-edit-{pid}-{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                opened = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let Some((tmp_path, mut tmp_file)) = opened else {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate unique temp file for atomic edit",
-        ));
-    };
-
-    let write_res = (|| -> io::Result<()> {
-        tmp_file.write_all(bytes)?;
-        tmp_file.sync_all()?;
-        #[cfg(unix)]
-        if let Some(perms) = orig_perms {
-            let _ = std::fs::set_permissions(&tmp_path, perms);
-        }
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn write_in_place_direct(path: &str, bytes: &[u8]) -> io::Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)?;
     f.write_all(bytes)?;
     f.flush()?;
+    // Durability is best effort: some filesystems refuse fsync, and the bytes are already written.
     let _ = f.sync_all();
     Ok(())
 }
@@ -2604,16 +2529,23 @@ mod tests {
         assert!(err.contains("5 MiB"), "{err}");
     }
 
+    /// An edit goes through the file's own inode: nothing is ever created beside it (a scope that
+    /// grants only this file would deny and audit that), and mode and hard links survive.
+    #[cfg(unix)]
     #[test]
-    fn atomic_write_in_place_preserves_unix_permissions_and_cleans_up_temp_files() {
+    fn edit_writes_through_the_same_inode_and_creates_no_sibling() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("script.sh");
         std::fs::write(&file, "#!/bin/sh\necho old\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link.sh");
+        std::fs::hard_link(&file, &link).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        // The directory itself refuses new entries, as a file-scoped grant would: an edit that
+        // needs a sibling temp file cannot succeed here (unless running as root).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
         let (code, out, err) = run_json(serde_json::json!({
             "op": "edit",
             "path": file,
@@ -2621,24 +2553,24 @@ mod tests {
             "new_string": "echo new",
             "structured_output": true,
         }));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(code, 0, "{err}");
         let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed.changed, Some(true));
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.ino(), inode, "the edit must not replace the inode");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "#!/bin/sh\necho new\n"
+            std::fs::read_to_string(&link).unwrap(),
+            "#!/bin/sh\necho new\n",
+            "a hard link still names the edited file"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o755, "atomic rename must preserve file mode");
-        }
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["script.sh"], "no leftover temp files");
+        entries.sort();
+        assert_eq!(entries, vec!["link.sh", "script.sh"], "no temp files");
     }
 
     #[test]

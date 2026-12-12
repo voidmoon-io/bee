@@ -28,9 +28,16 @@ pub const STDERR_TAIL_BYTES: usize = 4096;
 /// Bounded, thread-safe tail ring capturing a stdio MCP server's `stderr` in a background task.
 #[derive(Clone)]
 pub struct StderrTail {
-    inner: Arc<Mutex<VecDeque<u8>>>,
+    inner: Arc<Mutex<TailBuf>>,
     max_bytes: usize,
     closed: tokio::sync::watch::Receiver<bool>,
+}
+
+/// The ring and how many bytes were ever pushed into it, so a caller can ask for what arrived
+/// after a point in time ([`StderrTail::mark`]).
+struct TailBuf {
+    ring: VecDeque<u8>,
+    total: u64,
 }
 
 impl StderrTail {
@@ -39,7 +46,10 @@ impl StderrTail {
         let (tx, rx) = tokio::sync::watch::channel(false);
         (
             Self {
-                inner: Arc::new(Mutex::new(VecDeque::with_capacity(max_bytes.min(4096)))),
+                inner: Arc::new(Mutex::new(TailBuf {
+                    ring: VecDeque::with_capacity(max_bytes.min(4096)),
+                    total: 0,
+                })),
                 max_bytes,
                 closed: rx,
             },
@@ -53,29 +63,38 @@ impl StderrTail {
             return;
         }
         let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        buf.total = buf.total.saturating_add(chunk.len() as u64);
         if chunk.len() >= self.max_bytes {
-            buf.clear();
-            buf.extend(&chunk[chunk.len() - self.max_bytes..]);
+            buf.ring.clear();
+            buf.ring.extend(&chunk[chunk.len() - self.max_bytes..]);
             return;
         }
-        buf.extend(chunk);
-        let excess = buf.len().saturating_sub(self.max_bytes);
+        buf.ring.extend(chunk);
+        let excess = buf.ring.len().saturating_sub(self.max_bytes);
         if excess > 0 {
-            buf.drain(..excess);
+            buf.ring.drain(..excess);
         }
+    }
+
+    /// A position in the stream: how many bytes the server has written to stderr so far. Take it
+    /// when a call begins and pass it to [`Self::snapshot_since`] to see only that call's output.
+    pub fn mark(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).total
     }
 
     /// Return the current captured stderr tail as UTF-8 text (skipping any leading continuation
     /// bytes left behind by ring wraparound).
     pub fn snapshot(&self) -> String {
+        self.snapshot_since(0)
+    }
+
+    /// The captured tail restricted to bytes written after `mark` (still bounded by the ring), so
+    /// a line the server logged long ago is not attached to an unrelated failure.
+    pub fn snapshot_since(&self, mark: u64) -> String {
         let buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if buf.is_empty() {
-            return String::new();
-        }
-        let (a, b) = buf.as_slices();
-        let mut bytes = Vec::with_capacity(a.len() + b.len());
-        bytes.extend_from_slice(a);
-        bytes.extend_from_slice(b);
+        let fresh = usize::try_from(buf.total.saturating_sub(mark)).unwrap_or(usize::MAX);
+        let skip_old = buf.ring.len().saturating_sub(fresh);
+        let bytes: Vec<u8> = buf.ring.iter().skip(skip_old).copied().collect();
         let skip = bytes
             .iter()
             .take_while(|&&byte| byte & 0xC0 == 0x80)
@@ -96,7 +115,16 @@ impl StderrTail {
     /// Format a diagnostic suffix (`" (stderr: ...)"`) when stderr captured non-empty output,
     /// waiting up to `wait` for EOF first.
     pub async fn format_suffix_settled(&self, wait: Duration) -> String {
-        let text = self.snapshot_settled(wait).await;
+        self.format_suffix_since(0, wait).await
+    }
+
+    /// [`Self::format_suffix_settled`] for the output written after `mark` only.
+    pub async fn format_suffix_since(&self, mark: u64, wait: Duration) -> String {
+        if !*self.closed.borrow() {
+            let mut rx = self.closed.clone();
+            let _ = tokio::time::timeout(wait, rx.wait_for(|&done| done)).await;
+        }
+        let text = self.snapshot_since(mark);
         if text.is_empty() {
             String::new()
         } else {
@@ -246,5 +274,19 @@ mod tests {
         assert!(snap.ends_with("ok"), "unexpected tail: {snap:?}");
         assert!(snap.len() <= 8);
         let _ = tx.send(true);
+    }
+
+    #[test]
+    fn stderr_tail_since_a_mark_omits_older_output() {
+        let (tail, _tx) = StderrTail::new(64);
+        tail.push(b"startup banner\n");
+        let mark = tail.mark();
+        assert_eq!(tail.snapshot_since(mark), "", "nothing new yet");
+        tail.push(b"request failed\n");
+        assert_eq!(tail.snapshot_since(mark), "request failed");
+        assert_eq!(tail.snapshot(), "startup banner\nrequest failed");
+        // More new output than the ring holds: bounded by the ring, never reaching before it.
+        tail.push(&[b'x'; 100]);
+        assert_eq!(tail.snapshot_since(mark).len(), 64);
     }
 }

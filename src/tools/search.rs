@@ -178,6 +178,12 @@ impl Tool for Search {
 
 /// Parse newline-delimited JSON output from `bee search-worker --json` without ever silently
 /// swallowing truncation or unparseable trailing lines.
+///
+/// Two things can cut the results short, and they are reported differently. The harness's byte cap
+/// (`run_child`) ends the output with the shared [`crate::transcript::TRUNCATION_MARKER_PREFIX`]
+/// marker, usually after a hit cut mid-JSON. The worker's own `limit` ends it with
+/// [`crate::search::CAPPED_LINE`], and only when a further result existed: exactly `limit` results
+/// are complete, not capped.
 fn parse_search_output(
     raw: &str,
     was_truncated: bool,
@@ -192,9 +198,12 @@ fn parse_search_output(
     let mut truncation_notice: Option<String> = None;
     let mut dropped_lines = 0usize;
     let mut count = 0usize;
+    let mut hit_limit = false;
 
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        if let Ok(hit) = serde_json::from_str::<crate::search::SearchMatch>(line) {
+        if line.trim() == crate::search::CAPPED_LINE {
+            hit_limit = true;
+        } else if let Ok(hit) = serde_json::from_str::<crate::search::SearchMatch>(line) {
             if files_only {
                 rendered.push_str(&format!("{}\n", hit.path));
                 files.push(hit.path.clone());
@@ -209,14 +218,16 @@ fn parse_search_output(
                 }
                 matches.push(hit);
             }
-        } else if line.trim_start().starts_with("[output truncated") {
+        } else if line
+            .trim_start()
+            .starts_with(crate::transcript::TRUNCATION_MARKER_PREFIX)
+        {
             truncation_notice = Some(line.trim().to_string());
         } else {
             dropped_lines += 1;
         }
     }
 
-    let hit_limit = count >= limit;
     let output_truncated = was_truncated || truncation_notice.is_some() || dropped_lines > 0;
     let truncated = output_truncated || hit_limit;
 
@@ -259,33 +270,132 @@ fn parse_search_output(
 mod tests {
     use super::*;
 
+    /// What the tool really receives: the worker's own `--json` output for `pattern` under a
+    /// fresh temp tree, cut by the same helper `run_child` uses when it exceeds `cap`.
+    fn real_output(
+        files: &[(&str, String)],
+        pattern: &str,
+        files_only: bool,
+        limit: usize,
+        cap: usize,
+    ) -> (tempfile::TempDir, String, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let args = SearchArgs {
+            path: dir.path().to_path_buf(),
+            glob: String::new(),
+            ignore_case: false,
+            fixed_strings: true,
+            files_only,
+            context: 0,
+            limit,
+            json: true,
+            pattern: pattern.into(),
+        };
+        let mut buf = Vec::new();
+        crate::search::run(&args, &mut buf).expect("search runs");
+        let res = crate::transcript::tool_result_from_output(
+            String::from_utf8(buf).unwrap(),
+            Some(0),
+            false,
+            cap,
+        );
+        (dir, res.content, res.truncated)
+    }
+
     #[test]
-    fn parse_search_output_preserves_truncation_and_never_looks_empty() {
-        let raw = r#"{"path":"a.rs","line":1,"text":"match one"}
-{"path":"b.rs","line":2,"text":"cut mid-json
-[output truncated at 102400 bytes]"#;
-        let (rendered, data, truncated) =
-            parse_search_output(raw, true, "match", ".", false, MATCH_LIMIT);
-        assert!(truncated, "truncation flag must be preserved");
-        assert_eq!(data["count"], 1);
-        assert_eq!(data["truncated"], true);
-        assert!(rendered.contains("a.rs:1:match one"), "{rendered}");
+    fn parse_search_output_preserves_real_truncation_and_never_looks_empty() {
+        // 40 long matching lines, cut by the harness cap in the middle of a JSON hit.
+        let body: String = (0..40)
+            .map(|i| format!("needle {i} {}\n", "x".repeat(200)))
+            .collect();
+        let (_dir, raw, was_truncated) =
+            real_output(&[("big.txt", body.clone())], "needle", false, 1000, 2048);
+        assert!(was_truncated);
+        let marker = raw.lines().last().unwrap().to_string();
         assert!(
-            rendered.contains("[output truncated at 102400 bytes]"),
-            "truncation footer must survive parsing: {rendered}"
+            marker.starts_with(crate::transcript::TRUNCATION_MARKER_PREFIX),
+            "the harness emits the shared marker: {marker}"
         );
 
-        // Even when the very first line was cut before valid JSON finished, output must not look
+        let (rendered, data, truncated) =
+            parse_search_output(&raw, was_truncated, "needle", ".", false, 1000);
+        assert!(truncated, "truncation flag must be preserved");
+        let count = data["count"].as_u64().unwrap();
+        assert!(
+            (1..40).contains(&count),
+            "only complete hits count: {count}"
+        );
+        assert_eq!(data["truncated"], true);
+        assert!(rendered.contains("big.txt:1:needle 0"), "{rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "{marker} (showing {count} complete match(es); narrow"
+            )),
+            "the real marker, with its byte counts, must survive parsing: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[output truncated at"),
+            "the generic fallback must not replace the real marker: {rendered}"
+        );
+
+        // Even when the very first hit was cut before its JSON finished, output must not look
         // like an empty clean search.
-        let single_cut = r#"{"path":"huge.min.js","line":1,"text":"aaaa"#;
+        let (_dir, raw_zero, cut) = real_output(&[("big.txt", body)], "needle", false, 1000, 64);
+        assert!(cut);
         let (rendered_zero, data_zero, truncated_zero) =
-            parse_search_output(single_cut, true, "aaaa", ".", false, MATCH_LIMIT);
+            parse_search_output(&raw_zero, cut, "needle", ".", false, 1000);
         assert!(truncated_zero);
         assert_eq!(data_zero["count"], 0);
         assert_eq!(data_zero["truncated"], true);
         assert!(
-            rendered_zero.contains("truncated"),
+            rendered_zero.contains(crate::transcript::TRUNCATION_MARKER_PREFIX),
             "zero-complete-match truncation must be explicit: {rendered_zero}"
+        );
+    }
+
+    #[test]
+    fn exactly_limit_results_are_complete_and_one_more_is_capped() {
+        let three = "needle a\nneedle b\nneedle c\n".to_string();
+        let cap = crate::transcript::DEFAULT_OUTPUT_CAP;
+
+        // Exactly `limit` matches exist: every one is shown, nothing was cut.
+        let (_dir, raw, cut) = real_output(&[("f.txt", three.clone())], "needle", false, 3, cap);
+        let (rendered, data, truncated) = parse_search_output(&raw, cut, "needle", ".", false, 3);
+        assert_eq!(data["count"], 3);
+        assert!(!truncated, "{rendered}");
+        assert_eq!(data["truncated"], false);
+        assert!(!rendered.contains("capped"), "{rendered}");
+
+        // One more match than the limit: capped, and the surplus match is not shown.
+        let (_dir, raw, cut) = real_output(&[("f.txt", three.clone())], "needle", false, 2, cap);
+        let (rendered, data, truncated) = parse_search_output(&raw, cut, "needle", ".", false, 2);
+        assert_eq!(data["count"], 2);
+        assert!(truncated);
+        assert_eq!(data["truncated"], true);
+        assert!(
+            rendered.contains("[results capped at 2 matches;"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("needle c"), "{rendered}");
+
+        // The same for files: two matching files fill a limit of two without being capped.
+        let two_files = [("a.txt", three.clone()), ("b.txt", three.clone())];
+        let (_dir, raw, cut) = real_output(&two_files, "needle", true, 2, cap);
+        let (rendered, data, truncated) = parse_search_output(&raw, cut, "needle", ".", true, 2);
+        assert_eq!(data["count"], 2);
+        assert!(!truncated, "{rendered}");
+        assert!(!rendered.contains("capped"), "{rendered}");
+
+        let (_dir, raw, cut) = real_output(&two_files, "needle", true, 1, cap);
+        let (rendered, data, truncated) = parse_search_output(&raw, cut, "needle", ".", true, 1);
+        assert_eq!(data["count"], 1);
+        assert!(truncated);
+        assert!(
+            rendered.contains("[results capped at 1 files;"),
+            "{rendered}"
         );
     }
 
@@ -310,7 +420,7 @@ mod tests {
         assert_eq!(data["count"], 1, "context lines do not count as matches");
         assert_eq!(rendered, "a.rs-1-before\na.rs:2:hit\na.rs-3-after\n");
 
-        let files_raw = "{\"path\":\"a.rs\"}\n{\"path\":\"b.rs\"}\n";
+        let files_raw = "{\"path\":\"a.rs\"}\n{\"path\":\"b.rs\"}\n{\"capped\":true}\n";
         let (rendered_files, data_files, truncated_files) =
             parse_search_output(files_raw, false, "hit", ".", true, 2);
         assert!(truncated_files, "hitting custom limit marks truncated");

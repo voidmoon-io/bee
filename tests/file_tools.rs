@@ -777,3 +777,66 @@ return [
         );
     }
 }
+
+/// Review follow-up: an edit must not need anything beside the file. A scope that grants only the
+/// file (a reactive grant is exactly that) denies and audits a sibling temp file, so the edit goes
+/// through the file's own inode. A directory that refuses new entries stands in for that scope.
+#[cfg(unix)]
+#[test]
+fn an_edit_needs_no_create_right_in_the_directory_and_keeps_the_inode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let p = temp_file("no-sibling", b"alpha\nbeta\n");
+    let dir = p.parent().unwrap().to_path_buf();
+    let link = dir.join("hard-link.txt");
+    std::fs::hard_link(&p, &link).unwrap();
+    let inode = std::fs::metadata(&p).unwrap().ino();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (code, out, err) = edit(serde_json::json!({
+        "path": p, "old_string": "beta", "new_string": "gamma"
+    }));
+    let (line_code, _, line_err) = worker(serde_json::json!({
+        "op": "ensure_line", "path": p, "line": "delta"
+    }));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("1 replacement"), "{out}");
+    assert_eq!(line_code, 0, "stderr: {line_err}");
+    assert_eq!(std::fs::metadata(&p).unwrap().ino(), inode);
+    assert_eq!(
+        std::fs::read_to_string(&link).unwrap(),
+        "alpha\ngamma\ndelta\n",
+        "a hard link still names the edited file"
+    );
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["f.txt", "hard-link.txt"], "no temp file left");
+}
+
+/// Review follow-up: a file the caller cannot open for writing is refused, not replaced through
+/// the directory's write permission.
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_in_a_writable_directory_is_refused_unchanged() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let p = temp_file("read-only", b"alpha\nbeta\n");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&p).is_ok() {
+        return; // root ignores the mode bits; nothing to assert.
+    }
+    let inode = std::fs::metadata(&p).unwrap().ino();
+
+    let (code, _, err) = edit(serde_json::json!({
+        "path": p, "old_string": "beta", "new_string": "gamma"
+    }));
+    assert_eq!(code, 2, "stderr: {err}");
+    assert!(err.contains("writing"), "{err}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "alpha\nbeta\n");
+    let meta = std::fs::metadata(&p).unwrap();
+    assert_eq!(meta.ino(), inode);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+}

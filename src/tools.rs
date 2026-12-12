@@ -568,7 +568,8 @@ pub trait Tool: Send + Sync {
         None
     }
     /// The plugin behind this tool, if it is one ([`crate::plugins`]). The registry and
-    /// `crate::call` run a plugin as a scoped script instead of calling [`Tool::call`].
+    /// `crate::call` run a script plugin as a scoped script instead of calling [`Tool::call`]; a
+    /// subprocess plugin runs through [`Tool::call`] like any other tool.
     fn plugin(&self) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
         None
     }
@@ -1115,7 +1116,8 @@ impl ToolRegistry {
 
     /// Whether a call to `name` runs as a script: `codemode` itself, or a plugin.
     pub fn is_script_tool(&self, name: &str) -> bool {
-        (name == "codemode" && self.tools.contains_key("codemode")) || self.plugin(name).is_some()
+        (name == "codemode" && self.tools.contains_key("codemode"))
+            || self.plugin(name).is_some_and(|p| p.is_script())
     }
 
     pub fn is_codemode_callable(&self, name: &str) -> bool {

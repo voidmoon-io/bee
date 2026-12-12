@@ -422,6 +422,7 @@ async fn capture(
             keep_tail: false,
             deadline: None,
             env: Vec::new(),
+            stderr_tail: false,
         },
     )
     .await
@@ -443,6 +444,9 @@ struct CaptureOptions<'a, 'b> {
     deadline: Option<Deadline<'a>>,
     /// Extra variables for this child only, set after the sandbox restricts its environment.
     env: Vec<(String, String)>,
+    /// Keep the last bytes of stderr instead of failing when it overflows. A protocol child's
+    /// reply is on stdout; its diagnostics should never fail the call (MOON-375).
+    stderr_tail: bool,
 }
 
 /// A capture's own time limit. `fired` is set when the deadline, not the command, ended the run.
@@ -578,6 +582,7 @@ async fn capture_with(
         keep_tail,
         deadline,
         env,
+        stderr_tail,
     } = options;
     let Spawned {
         mut owner,
@@ -638,8 +643,14 @@ async fn capture_with(
         drain(
             stderr,
             err_cap,
-            if keep_tail { err_cap / 2 } else { 0 },
-            protocol,
+            if stderr_tail {
+                err_cap
+            } else if keep_tail {
+                err_cap / 2
+            } else {
+                0
+            },
+            protocol && !stderr_tail,
             stream.map(|s| (ToolStream::Stderr, s)),
         ),
         write
@@ -822,6 +833,7 @@ pub async fn run_child_with_env(
                 keep_tail: false,
                 deadline: None,
                 env,
+                stderr_tail: false,
             },
         )
         .await,
@@ -856,6 +868,7 @@ pub async fn run_child_streaming(
                 keep_tail: false,
                 deadline: None,
                 env: Vec::new(),
+                stderr_tail: false,
             },
         )
         .await,
@@ -922,6 +935,7 @@ pub async fn run_shell_streaming_with_timeout_and_cwd(
                 fired: &fired,
             }),
             env: Vec::new(),
+            stderr_tail: false,
         },
     )
     .await;
@@ -1007,6 +1021,7 @@ pub(crate) async fn run_worker(
                 keep_tail: false,
                 deadline: None,
                 env: Vec::new(),
+                stderr_tail: false,
             },
         )
         .await,
@@ -1108,6 +1123,7 @@ pub async fn run_probe(
         keep_tail: false,
         deadline: None,
         env: Vec::new(),
+        stderr_tail: false,
     };
     match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
         Err(_) => Err(ChildError::TimedOut(budget)),
@@ -1142,6 +1158,60 @@ pub async fn run_child_timed(
             stderr: String::from_utf8_lossy(&err.bytes).into_owned(),
             code: status.code(),
             success: status.success(),
+        }),
+    }
+}
+
+/// Why a protocol child produced no reply.
+pub(crate) enum ProtocolError {
+    TimedOut(Duration),
+    TooMuchOutput(usize),
+    Spawn(String),
+}
+
+/// What a protocol child (a Tier 2 subprocess plugin, MOON-375) wrote and how it ended.
+pub(crate) struct ProtocolRun {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: Option<i32>,
+}
+
+/// Run `program` once through the same owned, credential-stripped spawn path as every tool child,
+/// with `input` on stdin, in `cwd`. Output past `cap` is an error rather than a truncation, so a
+/// protocol reply is never parsed from half an object. Past `budget` the process group is killed.
+pub(crate) async fn run_protocol(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    input: Vec<u8>,
+    cwd: Option<PathBuf>,
+    budget: Duration,
+    cap: usize,
+) -> Result<ProtocolRun, ProtocolError> {
+    let options = CaptureOptions {
+        input: Some(input),
+        cap,
+        protocol: true,
+        cwd,
+        isolate_home: false,
+        parent_death: false,
+        stream: None,
+        keep_tail: false,
+        deadline: None,
+        env: Vec::new(),
+        stderr_tail: true,
+    };
+    match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
+        Err(_) => Err(ProtocolError::TimedOut(budget)),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
+            Err(ProtocolError::TooMuchOutput(cap))
+        }
+        Ok(Err(e)) => Err(ProtocolError::Spawn(format!("cannot run `{program}`: {e}"))),
+        Ok(Ok((status, stdout, stderr))) => Ok(ProtocolRun {
+            stdout: stdout.bytes,
+            // The kept head (none) then the kept tail: stderr's last 64 KiB.
+            stderr: stderr.bytes.into_iter().chain(stderr.tail).collect(),
+            code: status.code(),
         }),
     }
 }

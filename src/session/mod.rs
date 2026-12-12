@@ -378,6 +378,7 @@ async fn build_from(
     }
     // 5b. Tier 1 script plugins (MOON-373). They add no capability: each may call only tools this
     //     session already holds. A batch run stays reproducible without them.
+    let mut loaded: Vec<crate::plugins::Plugin> = Vec::new();
     if !matches!(spec.entry, EntryPoint::Batch { .. }) && crate::plugins::enabled() {
         let (plugins, problems) = crate::plugins::discover(Some(&spec.workdir));
         for p in problems {
@@ -396,12 +397,13 @@ async fn build_from(
                 ));
                 continue;
             }
+            loaded.push(p.clone());
             registry.insert(Box::new(crate::plugins::PluginTool::new(p)));
         }
     }
 
     // 6. The escalation floor is the grant-widened policy, before it moves into the scope.
-    let escalation = escalation(&spec, &grants.policy, &skills);
+    let escalation = escalation(&spec, &grants.policy, &skills, &loaded);
 
     // 7. The sandbox, and with `[policy.http]` the proxy listener and proxy scope.
     let label = parts::sanitize(&spec.label);
@@ -606,6 +608,7 @@ fn escalation(
     spec: &SessionSpec,
     floor: &bee_core::Policy,
     skills: &Arc<SkillRegistry>,
+    plugins: &[crate::plugins::Plugin],
 ) -> LoopEscalation {
     let mut ceiling = spec.ceiling.clone().unwrap_or_else(|| floor.clone());
     for s in skills.iter() {
@@ -617,7 +620,6 @@ fn escalation(
         }
     }
     let widening = spec.ceiling.is_some();
-    #[cfg_attr(not(feature = "vm-test"), allow(unused_mut))]
     let mut hooks: Vec<Box<dyn LoopHook>> = vec![
         Box::new(DenialEscalationHook { enabled: widening }),
         // 019 US3: a proxy refusal proposes exactly the refused host:port, within the ceiling's
@@ -625,6 +627,9 @@ fn escalation(
         Box::new(ProxyRefusalHook { enabled: widening }),
         Box::new(SkillEscalationHook::new(skills.clone())),
     ];
+    if let Some(h) = crate::plugins::subprocess::PluginEscalationHook::new(plugins) {
+        hooks.push(Box::new(h));
+    }
     #[cfg(feature = "vm-test")]
     if let Some(h) = crate::grants::escalate::VmReleaseHook::from_env() {
         hooks.push(Box::new(h));

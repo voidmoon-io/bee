@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use crate::siem_config::SiemBackendKind;
 
 use super::control::{FromWorker, ToWorker, WorkerBackendInit, MAX_CONTROL_LINE_BYTES};
+use super::elastic::ElasticBackend;
 use super::loki::{LokiBackend, LokiRequestLimits};
 use super::{TelemetryBackend, TelemetryError};
 
@@ -167,6 +168,25 @@ where
                 };
                 write_frame(&mut writer, &FromWorker::Export { id, result }).await?;
             }
+            ToWorker::ListAlerts {
+                id,
+                backend,
+                window,
+                limit,
+            } => {
+                let result = match lookup_backend(&backends, &backend) {
+                    Ok(b) => b.list_alerts(window.as_ref(), limit).await,
+                    Err(e) => Err(e),
+                };
+                write_frame(&mut writer, &FromWorker::ListAlerts { id, result }).await?;
+            }
+            ToWorker::ListRules { id, backend } => {
+                let result = match lookup_backend(&backends, &backend) {
+                    Ok(b) => b.list_rules().await,
+                    Err(e) => Err(e),
+                };
+                write_frame(&mut writer, &FromWorker::ListRules { id, result }).await?;
+            }
         }
     }
 
@@ -178,15 +198,24 @@ fn build_backends(
 ) -> Result<BTreeMap<String, Box<dyn TelemetryBackend>>, String> {
     let mut map: BTreeMap<String, Box<dyn TelemetryBackend>> = BTreeMap::new();
     for init in inits {
+        let limits = Some(LokiRequestLimits {
+            max_window_secs: init.max_window_secs,
+            max_rows: init.max_rows,
+        });
         let backend: Box<dyn TelemetryBackend> = match init.config.kind {
-            SiemBackendKind::Loki => Box::new(LokiBackend::new(
+            SiemBackendKind::Loki => Box::new(LokiBackend::with_field_mappings(
                 init.name.clone(),
                 init.config,
                 init.auth,
-                Some(LokiRequestLimits {
-                    max_window_secs: init.max_window_secs,
-                    max_rows: init.max_rows,
-                }),
+                limits,
+                init.field_mappings,
+            )?),
+            SiemBackendKind::Elastic => Box::new(ElasticBackend::new(
+                init.name.clone(),
+                init.config,
+                init.auth,
+                limits,
+                init.field_mappings,
             )?),
         };
         map.insert(init.name, backend);

@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::{
-    BackendCapabilities, ExportedRule, LogSource, NativeQuery, QueryPage, QueryWindow,
-    RuleExportRequest, TelemetryBackend, TelemetryError,
+    AlertRecord, BackendCapabilities, DeployedRule, ExportedRule, LogSource, NativeQuery,
+    QueryPage, QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
 };
 
 /// One query invocation recorded by [`MockBackend`].
@@ -29,6 +29,8 @@ pub struct MockBackend {
     queue: Mutex<VecDeque<Result<QueryPage, TelemetryError>>>,
     default_response: Result<QueryPage, TelemetryError>,
     export_response: Option<Result<ExportedRule, TelemetryError>>,
+    alerts_response: Option<Result<Vec<AlertRecord>, TelemetryError>>,
+    rules_response: Option<Result<Vec<DeployedRule>, TelemetryError>>,
     recorded: Mutex<Vec<RecordedQuery>>,
 }
 
@@ -47,6 +49,8 @@ impl MockBackend {
                 query: true,
                 structured_filters: true,
                 export_rule: false,
+                alert_query: false,
+                rule_list: false,
             },
             sources: Vec::new(),
             latencies: BTreeMap::new(),
@@ -57,6 +61,8 @@ impl MockBackend {
                 bytes_scanned: 0,
             }),
             export_response: None,
+            alerts_response: None,
+            rules_response: None,
             recorded: Mutex::new(Vec::new()),
         }
     }
@@ -92,6 +98,22 @@ impl MockBackend {
 
     pub fn with_export_response(mut self, response: Result<ExportedRule, TelemetryError>) -> Self {
         self.export_response = Some(response);
+        self
+    }
+
+    pub fn with_alerts_response(
+        mut self,
+        response: Result<Vec<AlertRecord>, TelemetryError>,
+    ) -> Self {
+        self.alerts_response = Some(response);
+        self
+    }
+
+    pub fn with_rules_response(
+        mut self,
+        response: Result<Vec<DeployedRule>, TelemetryError>,
+    ) -> Self {
+        self.rules_response = Some(response);
         self
     }
 
@@ -146,6 +168,27 @@ impl TelemetryBackend for MockBackend {
                 format: "mock".into(),
                 content: format!("rule {}: {}", rule.id, rule.title),
             }),
+        }
+    }
+
+    async fn list_alerts(
+        &self,
+        _window: Option<&QueryWindow>,
+        limit: u32,
+    ) -> Result<Vec<AlertRecord>, TelemetryError> {
+        self.capabilities.require("alert_query")?;
+        match &self.alerts_response {
+            Some(Ok(alerts)) => Ok(alerts.iter().take(limit as usize).cloned().collect()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn list_rules(&self) -> Result<Vec<DeployedRule>, TelemetryError> {
+        self.capabilities.require("rule_list")?;
+        match &self.rules_response {
+            Some(res) => res.clone(),
+            None => Ok(Vec::new()),
         }
     }
 }

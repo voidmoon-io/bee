@@ -575,15 +575,7 @@ async fn harness_marker_too_early_guard_siem_await_and_portable_joins() {
 
 #[test]
 fn metrics_steps_classifies_all_siem_tools_as_analysis() {
-    for name in [
-        "siem_sources",
-        "siem_query",
-        "siem_get",
-        "siem_await",
-        "siem_rule_test",
-        "siem_rule_export",
-        "siem_coverage",
-    ] {
+    for name in bee::tools::SIEM_TOOLS {
         assert_eq!(classify(name), StepClass::Analysis, "tool {name}");
     }
 }

@@ -17,13 +17,16 @@ use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::siem_config::{LogParserKind, SiemBackendConfig, SiemSourceConfig};
+use crate::siem_config::{
+    parse_http_endpoint_host_port, LogParserKind, SiemBackendConfig, SiemSourceConfig,
+};
 
 use super::control::ResolvedAuth;
 use super::{
-    builtin_field_mapping, yaml_quote, BackendCapabilities, DetectionRule, ExportedRule, FilterOp,
-    LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
-    TelemetryBackend, TelemetryError,
+    compile_bounded_regex, parse_cidr, parse_finite_f64, parse_in_values, yaml_quote, AlertRecord,
+    BackendCapabilities, CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule,
+    FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow,
+    QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
 };
 
 /// Maximum error body snippet included in a `Failed` diagnostic (bytes).
@@ -41,7 +44,9 @@ pub struct LokiBackend {
     name: String,
     endpoint: String,
     tenant_id: Option<String>,
+    alertmanager_url: Option<String>,
     sources: BTreeMap<String, SiemSourceConfig>,
+    field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     auth: ResolvedAuth,
     limits: Option<LokiRequestLimits>,
     client: reqwest::Client,
@@ -55,6 +60,17 @@ impl LokiBackend {
         auth: ResolvedAuth,
         limits: Option<LokiRequestLimits>,
     ) -> Result<Self, String> {
+        Self::with_field_mappings(name, config, auth, limits, BTreeMap::new())
+    }
+
+    /// Construct a Loki backend with operator-configured custom field-mapping profiles.
+    pub fn with_field_mappings(
+        name: impl Into<String>,
+        config: SiemBackendConfig,
+        auth: ResolvedAuth,
+        limits: Option<LokiRequestLimits>,
+        field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    ) -> Result<Self, String> {
         let name = name.into();
         config.validate(&name)?;
         // Never follow redirects: prevents credential forwarding or egress drift outside the
@@ -65,11 +81,16 @@ impl LokiBackend {
             .build()
             .map_err(|e| format!("failed to build Loki HTTP client: {e}"))?;
         let endpoint = config.endpoint.trim().trim_end_matches('/').to_string();
+        let alertmanager_url = config
+            .alertmanager_url
+            .map(|u| u.trim().trim_end_matches('/').to_string());
         Ok(Self {
             name,
             endpoint,
             tenant_id: config.tenant_id,
+            alertmanager_url,
             sources: config.sources,
+            field_mappings,
             auth,
             limits,
             client,
@@ -88,6 +109,12 @@ impl LokiBackend {
             None => req,
         }
     }
+
+    fn resolve_profile(&self, src: &SiemSourceConfig) -> Option<FieldMappingSpec> {
+        src.field_mapping
+            .as_deref()
+            .and_then(|name| FieldMappingSpec::resolve(name, &self.field_mappings))
+    }
 }
 
 #[async_trait::async_trait]
@@ -97,6 +124,8 @@ impl TelemetryBackend for LokiBackend {
             query: true,
             structured_filters: true,
             export_rule: true,
+            alert_query: self.alertmanager_url.is_some(),
+            rule_list: true,
         }
     }
 
@@ -106,8 +135,7 @@ impl TelemetryBackend for LokiBackend {
             .iter()
             .map(|(src_name, src)| {
                 let mut schema_fields = src.schema_fields.clone();
-                if let Some(profile) = src.field_mapping.as_deref().and_then(builtin_field_mapping)
-                {
+                if let Some(profile) = self.resolve_profile(src) {
                     for canonical in profile.canonical_fields() {
                         if !schema_fields.iter().any(|f| f == canonical) {
                             schema_fields.push(canonical.to_string());
@@ -167,8 +195,8 @@ impl TelemetryBackend for LokiBackend {
             }
         }
 
-        let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
-        let logql = build_logql(src, &native.filters)?;
+        let profile = self.resolve_profile(src);
+        let logql = build_logql_with_profile(src, &native.filters, profile.as_ref())?;
         let start_ns = start_dt.unix_timestamp_nanos().to_string();
         let end_ns = end_dt.unix_timestamp_nanos().to_string();
         let limit_str = limit.to_string();
@@ -201,11 +229,11 @@ impl TelemetryBackend for LokiBackend {
         })?;
 
         if !status.is_success() {
-            return Err(map_http_status(status.as_u16(), &body_bytes));
+            return Err(map_http_status("Loki", status.as_u16(), &body_bytes));
         }
 
         let mut page = parse_loki_query_range(&native.source, src.parser, limit, &body_bytes)?;
-        if let Some(p) = profile {
+        if let Some(p) = &profile {
             for row in &mut page.rows {
                 p.normalize_row(row);
             }
@@ -232,7 +260,122 @@ impl TelemetryBackend for LokiBackend {
                 rule.source, self.name
             ))
         })?;
-        render_loki_ruler_yaml(src, &rule)
+        let profile = self.resolve_profile(src);
+        render_loki_ruler_yaml_with_profile(src, &rule, profile.as_ref())
+    }
+
+    async fn list_rules(&self) -> Result<Vec<DeployedRule>, TelemetryError> {
+        self.capabilities().require("rule_list")?;
+        let url = format!("{}/loki/api/v1/rules", self.endpoint);
+        let req = self.apply_auth(self.client.get(&url).header("Accept", "application/json"));
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                TelemetryError::timed_out(format!("Loki Ruler request timed out: {e}"))
+            } else {
+                TelemetryError::unreachable(format!("Loki Ruler request failed: {e}"))
+            }
+        })?;
+        let status = resp.status();
+        let body_bytes = resp.bytes().await.map_err(|e| {
+            if e.is_timeout() {
+                TelemetryError::timed_out(format!("reading Loki Ruler response timed out: {e}"))
+            } else {
+                TelemetryError::unreachable(format!("reading Loki Ruler response failed: {e}"))
+            }
+        })?;
+        if status.as_u16() == 404 {
+            let txt = String::from_utf8_lossy(&body_bytes).to_ascii_lowercase();
+            if txt.contains("no rule groups") {
+                return Ok(Vec::new());
+            }
+        }
+        if !status.is_success() {
+            return Err(map_http_status("Loki Ruler", status.as_u16(), &body_bytes));
+        }
+        parse_loki_ruler_rules(&body_bytes)
+    }
+
+    async fn list_alerts(
+        &self,
+        window: Option<&QueryWindow>,
+        limit: u32,
+    ) -> Result<Vec<AlertRecord>, TelemetryError> {
+        self.capabilities().require("alert_query")?;
+        let Some(am_url) = self.alertmanager_url.as_deref() else {
+            return Err(TelemetryError::CouldNotRun {
+                reason: CouldNotRunKind::CapabilityUnsupported {
+                    feature: "alert_query".into(),
+                },
+            });
+        };
+        if limit == 0 {
+            return Err(TelemetryError::policy_refused(
+                "max_rows",
+                "alert query limit must be at least 1",
+            ));
+        }
+        if let Some(lim) = self.limits {
+            if let Some(w) = window {
+                let dur = w.duration_secs()?;
+                if dur > lim.max_window_secs {
+                    return Err(TelemetryError::policy_refused(
+                        "max_window",
+                        format!(
+                            "alert window {dur}s exceeds backend ceiling {}s",
+                            lim.max_window_secs
+                        ),
+                    ));
+                }
+            }
+            if limit > lim.max_rows {
+                return Err(TelemetryError::policy_refused(
+                    "max_rows",
+                    format!(
+                        "alert query limit {limit} exceeds backend row cap {}",
+                        lim.max_rows
+                    ),
+                ));
+            }
+        }
+        let bounds = match window {
+            Some(w) => Some(w.parse_bounds()?),
+            None => None,
+        };
+
+        let url = format!("{am_url}/api/v2/alerts");
+        // Only attach backend auth credentials if Alertmanager shares the same host:port as Loki
+        // (prevents forwarding Loki tokens to an unrelated host).
+        let same_origin = parse_http_endpoint_host_port(&self.endpoint).ok()
+            == parse_http_endpoint_host_port(am_url).ok();
+        let req = if same_origin {
+            self.apply_auth(self.client.get(&url))
+        } else {
+            self.client.get(&url)
+        };
+
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                TelemetryError::timed_out(format!("Alertmanager request timed out: {e}"))
+            } else {
+                TelemetryError::unreachable(format!("Alertmanager request failed: {e}"))
+            }
+        })?;
+        let status = resp.status();
+        let body_bytes = resp.bytes().await.map_err(|e| {
+            if e.is_timeout() {
+                TelemetryError::timed_out(format!("reading Alertmanager response timed out: {e}"))
+            } else {
+                TelemetryError::unreachable(format!("reading Alertmanager response failed: {e}"))
+            }
+        })?;
+        if !status.is_success() {
+            return Err(map_http_status(
+                "Alertmanager",
+                status.as_u16(),
+                &body_bytes,
+            ));
+        }
+        parse_alertmanager_alerts(&body_bytes, bounds, limit)
     }
 }
 
@@ -244,12 +387,42 @@ pub fn render_loki_ruler_yaml(
     src: &SiemSourceConfig,
     rule: &DetectionRule,
 ) -> Result<ExportedRule, TelemetryError> {
+    let profile = src
+        .field_mapping
+        .as_deref()
+        .and_then(|name| FieldMappingSpec::resolve(name, &BTreeMap::new()));
+    render_loki_ruler_yaml_with_profile(src, rule, profile.as_ref())
+}
+
+/// Render a validated [`DetectionRule`] as a Loki Ruler alerting rule YAML document using an
+/// explicitly resolved field-mapping profile (built-in or operator-configured custom).
+pub fn render_loki_ruler_yaml_with_profile(
+    src: &SiemSourceConfig,
+    rule: &DetectionRule,
+    profile: Option<&FieldMappingSpec>,
+) -> Result<ExportedRule, TelemetryError> {
     rule.validate()?;
-    let logql = build_loki_rule_logql(src, rule)?;
-    let expr = format!(
-        "count_over_time(({logql})[{}s]) >= {}",
-        rule.window_secs, rule.threshold
-    );
+    let logql = build_loki_rule_logql_with_profile(src, rule, profile)?;
+    let expr = if rule.group_by.is_empty() {
+        format!(
+            "count_over_time(({logql})[{}s]) >= {}",
+            rule.window_secs, rule.threshold
+        )
+    } else {
+        let mut labels = Vec::with_capacity(rule.group_by.len());
+        for field in &rule.group_by {
+            let resolved = profile
+                .map(|p| p.resolve_to_source_field(field))
+                .unwrap_or_else(|| field.clone());
+            labels.push(sanitize_logql_field(&resolved)?);
+        }
+        format!(
+            "sum by ({}) (count_over_time(({logql})[{}s])) >= {}",
+            labels.join(", "),
+            rule.window_secs,
+            rule.threshold
+        )
+    };
     let alert_name = sanitize_alert_name(&rule.id);
 
     let mut out = String::new();
@@ -314,8 +487,18 @@ pub fn build_loki_rule_logql(
     src: &SiemSourceConfig,
     rule: &DetectionRule,
 ) -> Result<String, TelemetryError> {
-    let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
+    let profile = src
+        .field_mapping
+        .as_deref()
+        .and_then(|name| FieldMappingSpec::resolve(name, &BTreeMap::new()));
+    build_loki_rule_logql_with_profile(src, rule, profile.as_ref())
+}
 
+pub fn build_loki_rule_logql_with_profile(
+    src: &SiemSourceConfig,
+    rule: &DetectionRule,
+    profile: Option<&FieldMappingSpec>,
+) -> Result<String, TelemetryError> {
     let mut out = src.selector.trim().to_string();
 
     // 1. Line filters from `all_of` and negated `none_of`.
@@ -351,13 +534,32 @@ pub fn build_loki_rule_logql(
         for f in &any_line {
             let pat = match f.op {
                 FilterOp::Contains => escape_re2(require_filter_value(f)?),
+                FilterOp::ContainsIgnoreCase => {
+                    format!("(?i){}", escape_re2(require_filter_value(f)?))
+                }
                 FilterOp::Eq => format!("^{}$", escape_re2(require_filter_value(f)?)),
                 FilterOp::Prefix => format!("^{}", escape_re2(require_filter_value(f)?)),
                 FilterOp::Exists => ".+".to_string(),
-                FilterOp::Neq | FilterOp::NotContains => {
+                FilterOp::Regex => {
+                    let v = require_filter_value(f)?;
+                    let _ = compile_bounded_regex(v)?;
+                    format!("(?:{v})")
+                }
+                FilterOp::In => {
+                    let vals = parse_in_values(require_filter_value(f)?)?;
+                    let inner: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
+                    format!("^(?:{})$", inner.join("|"))
+                }
+                FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => {
                     return Err(TelemetryError::failed(
                         "Loki rule export does not allow negative `_line` operators inside `any_of`; move exclusions to `none_of`",
                     ));
+                }
+                FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte | FilterOp::Cidr => {
+                    return Err(TelemetryError::failed(format!(
+                        "Loki LogQL does not support operator {:?} on raw `_line`",
+                        f.op
+                    )));
                 }
             };
             alts.push(pat);
@@ -368,14 +570,18 @@ pub fn build_loki_rule_logql(
         out.push('"');
     }
 
-    // 3. Structured JSON filters (`all_of`, `any_of`, negated `none_of`).
+    // 3. Structured parser filters (`| json` or `| logfmt`) for `all_of`, `any_of`, negated `none_of`.
     if !all_fields.is_empty() || !any_fields.is_empty() || !none_fields.is_empty() {
-        if src.parser != LogParserKind::Json {
-            return Err(TelemetryError::failed(
-                "structured field filters require source parser = \"json\"",
-            ));
-        }
-        out.push_str(" | json");
+        let parser_stage = match src.parser {
+            LogParserKind::Json => " | json",
+            LogParserKind::Logfmt => " | logfmt",
+            LogParserKind::Raw => {
+                return Err(TelemetryError::failed(
+                    "structured field filters require source parser = \"json\" or \"logfmt\"",
+                ));
+            }
+        };
+        out.push_str(parser_stage);
         for f in &all_fields {
             let expr = format_logql_field_filter(f, profile)?;
             out.push_str(" | ");
@@ -420,6 +626,13 @@ fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), Tel
             out.push_str(&escape_logql_string(val));
             out.push('"');
         }
+        FilterOp::ContainsIgnoreCase => {
+            let val = require_filter_value(f)?;
+            let pat = format!("(?i){}", escape_re2(val));
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
         FilterOp::Eq => {
             let val = require_filter_value(f)?;
             let pat = format!("^{}$", escape_re2(val));
@@ -440,6 +653,34 @@ fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), Tel
             out.push_str(" |~ \"");
             out.push_str(&escape_logql_string(&pat));
             out.push('"');
+        }
+        FilterOp::Regex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::NotRegex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::In => {
+            let vals = parse_in_values(require_filter_value(f)?)?;
+            let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
+            let pat = format!("^(?:{})$", alts.join("|"));
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte | FilterOp::Cidr => {
+            return Err(TelemetryError::failed(format!(
+                "Loki LogQL does not support operator {:?} on raw `_line`",
+                f.op
+            )));
         }
     }
     Ok(())
@@ -463,6 +704,13 @@ fn append_negated_logql_line_filter(
             out.push_str(&escape_logql_string(val));
             out.push('"');
         }
+        FilterOp::ContainsIgnoreCase => {
+            let val = require_filter_value(f)?;
+            let pat = format!("(?i){}", escape_re2(val));
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
         FilterOp::Eq => {
             let val = require_filter_value(f)?;
             let pat = format!("^{}$", escape_re2(val));
@@ -484,51 +732,101 @@ fn append_negated_logql_line_filter(
             out.push_str(&escape_logql_string(&pat));
             out.push('"');
         }
+        FilterOp::Regex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::NotRegex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            out.push_str(" |~ \"");
+            out.push_str(&escape_logql_string(val));
+            out.push('"');
+        }
+        FilterOp::In => {
+            let vals = parse_in_values(require_filter_value(f)?)?;
+            let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
+            let pat = format!("^(?:{})$", alts.join("|"));
+            out.push_str(" !~ \"");
+            out.push_str(&escape_logql_string(&pat));
+            out.push('"');
+        }
+        FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte | FilterOp::Cidr => {
+            return Err(TelemetryError::failed(format!(
+                "Loki LogQL does not support operator {:?} on raw `_line`",
+                f.op
+            )));
+        }
     }
     Ok(())
 }
 
 fn format_logql_field_filter(
     f: &QueryFilter,
-    profile: Option<&bee_core::siem_rules::FieldMappingProfile>,
+    profile: Option<&FieldMappingSpec>,
 ) -> Result<String, TelemetryError> {
     let paths = profile
         .map(|p| p.resolve_to_source_fields(&f.field))
-        .unwrap_or_else(|| vec![f.field.as_str()]);
+        .unwrap_or_else(|| vec![f.field.clone()]);
     if paths.len() == 1 {
-        return format_logql_field_expr_for(paths[0], f);
+        return format_logql_field_expr_for(&paths[0], f);
     }
     let mut exprs = Vec::with_capacity(paths.len());
-    for path in paths {
+    for path in &paths {
         exprs.push(format_logql_field_expr_for(path, f)?);
     }
     // Positive predicates match if ANY mapped source path matches; negative predicates (`!=`, `!~`)
     // match only if ALL mapped source paths satisfy the exclusion (since absent fields evaluate `""`).
     let joiner = match f.op {
-        FilterOp::Neq | FilterOp::NotContains => " and ",
-        FilterOp::Exists | FilterOp::Eq | FilterOp::Contains | FilterOp::Prefix => " or ",
+        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => " and ",
+        FilterOp::Exists
+        | FilterOp::Eq
+        | FilterOp::Contains
+        | FilterOp::ContainsIgnoreCase
+        | FilterOp::Prefix
+        | FilterOp::Regex
+        | FilterOp::In
+        | FilterOp::Gt
+        | FilterOp::Gte
+        | FilterOp::Lt
+        | FilterOp::Lte
+        | FilterOp::Cidr => " or ",
     };
     Ok(format!("({})", exprs.join(joiner)))
 }
 
 fn format_negated_logql_field_filter(
     f: &QueryFilter,
-    profile: Option<&bee_core::siem_rules::FieldMappingProfile>,
+    profile: Option<&FieldMappingSpec>,
 ) -> Result<String, TelemetryError> {
     let paths = profile
         .map(|p| p.resolve_to_source_fields(&f.field))
-        .unwrap_or_else(|| vec![f.field.as_str()]);
+        .unwrap_or_else(|| vec![f.field.clone()]);
     if paths.len() == 1 {
-        return format_negated_logql_field_expr_for(paths[0], f);
+        return format_negated_logql_field_expr_for(&paths[0], f);
     }
     let mut exprs = Vec::with_capacity(paths.len());
-    for path in paths {
+    for path in &paths {
         exprs.push(format_negated_logql_field_expr_for(path, f)?);
     }
     // De Morgan's law: NOT(p1 OR p2) == (NOT p1 AND NOT p2); NOT(p1 AND p2) == (NOT p1 OR NOT p2).
     let joiner = match f.op {
-        FilterOp::Neq | FilterOp::NotContains => " or ",
-        FilterOp::Exists | FilterOp::Eq | FilterOp::Contains | FilterOp::Prefix => " and ",
+        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => " or ",
+        FilterOp::Exists
+        | FilterOp::Eq
+        | FilterOp::Contains
+        | FilterOp::ContainsIgnoreCase
+        | FilterOp::Prefix
+        | FilterOp::Regex
+        | FilterOp::In
+        | FilterOp::Gt
+        | FilterOp::Gte
+        | FilterOp::Lt
+        | FilterOp::Lte
+        | FilterOp::Cidr => " and ",
     };
     Ok(format!("({})", exprs.join(joiner)))
 }
@@ -555,10 +853,52 @@ fn format_logql_field_expr_for(field: &str, f: &QueryFilter) -> Result<String, T
             let pat = format!(".*{}.*", escape_re2(val));
             format!("{ident}!~\"{}\"", escape_logql_string(&pat))
         }
+        FilterOp::ContainsIgnoreCase => {
+            let val = require_filter_value(f)?;
+            let pat = format!("(?i).*{}.*", escape_re2(val));
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
         FilterOp::Prefix => {
             let val = require_filter_value(f)?;
             let pat = format!("{}.*", escape_re2(val));
             format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Regex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            format!("{ident}=~\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::NotRegex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            format!("{ident}!~\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::In => {
+            let vals = parse_in_values(require_filter_value(f)?)?;
+            let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
+            let pat = format!("(?:{})", alts.join("|"));
+            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Gt => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} > {num}")
+        }
+        FilterOp::Gte => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} >= {num}")
+        }
+        FilterOp::Lt => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} < {num}")
+        }
+        FilterOp::Lte => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} <= {num}")
+        }
+        FilterOp::Cidr => {
+            let raw = require_filter_value(f)?;
+            let _ = parse_cidr(raw)?;
+            format!("{ident}=ip(\"{}\")", escape_logql_string(raw.trim()))
         }
     })
 }
@@ -588,10 +928,52 @@ fn format_negated_logql_field_expr_for(
             let pat = format!(".*{}.*", escape_re2(val));
             format!("{ident}=~\"{}\"", escape_logql_string(&pat))
         }
+        FilterOp::ContainsIgnoreCase => {
+            let val = require_filter_value(f)?;
+            let pat = format!("(?i).*{}.*", escape_re2(val));
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
         FilterOp::Prefix => {
             let val = require_filter_value(f)?;
             let pat = format!("{}.*", escape_re2(val));
             format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Regex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            format!("{ident}!~\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::NotRegex => {
+            let val = require_filter_value(f)?;
+            let _ = compile_bounded_regex(val)?;
+            format!("{ident}=~\"{}\"", escape_logql_string(val))
+        }
+        FilterOp::In => {
+            let vals = parse_in_values(require_filter_value(f)?)?;
+            let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
+            let pat = format!("(?:{})", alts.join("|"));
+            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+        }
+        FilterOp::Gt => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} <= {num}")
+        }
+        FilterOp::Gte => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} < {num}")
+        }
+        FilterOp::Lt => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} >= {num}")
+        }
+        FilterOp::Lte => {
+            let num = parse_finite_f64(require_filter_value(f)?)?;
+            format!("{ident} > {num}")
+        }
+        FilterOp::Cidr => {
+            let raw = require_filter_value(f)?;
+            let _ = parse_cidr(raw)?;
+            format!("{ident}!=ip(\"{}\")", escape_logql_string(raw.trim()))
         }
     })
 }
@@ -610,11 +992,23 @@ fn sanitize_alert_name(rule_id: &str) -> String {
 
 /// Build a safe LogQL query starting from the operator's fixed stream selector.
 ///
-/// The model never writes a stream selector; line filters and structured JSON field filters are
-/// appended strictly after the selector with full string/regex escaping.
+/// The model never writes a stream selector; line filters and structured JSON/logfmt field filters
+/// are appended strictly after the selector with full string/regex escaping.
 pub fn build_logql(
     src: &SiemSourceConfig,
     filters: &[QueryFilter],
+) -> Result<String, TelemetryError> {
+    let profile = src
+        .field_mapping
+        .as_deref()
+        .and_then(|name| FieldMappingSpec::resolve(name, &BTreeMap::new()));
+    build_logql_with_profile(src, filters, profile.as_ref())
+}
+
+pub fn build_logql_with_profile(
+    src: &SiemSourceConfig,
+    filters: &[QueryFilter],
+    profile: Option<&FieldMappingSpec>,
 ) -> Result<String, TelemetryError> {
     let mut out = src.selector.trim().to_string();
     let mut line_filters = Vec::new();
@@ -628,55 +1022,20 @@ pub fn build_logql(
     }
 
     for f in line_filters {
-        match f.op {
-            FilterOp::Exists => {
-                // Every non-empty log line satisfies `_line exists`.
-                out.push_str(r#" != """#);
-            }
-            FilterOp::Contains => {
-                let val = require_filter_value(f)?;
-                out.push_str(" |= \"");
-                out.push_str(&escape_logql_string(val));
-                out.push('"');
-            }
-            FilterOp::NotContains => {
-                let val = require_filter_value(f)?;
-                out.push_str(" != \"");
-                out.push_str(&escape_logql_string(val));
-                out.push('"');
-            }
-            FilterOp::Eq => {
-                let val = require_filter_value(f)?;
-                let pat = format!("^{}$", escape_re2(val));
-                out.push_str(" |~ \"");
-                out.push_str(&escape_logql_string(&pat));
-                out.push('"');
-            }
-            FilterOp::Neq => {
-                let val = require_filter_value(f)?;
-                let pat = format!("^{}$", escape_re2(val));
-                out.push_str(" !~ \"");
-                out.push_str(&escape_logql_string(&pat));
-                out.push('"');
-            }
-            FilterOp::Prefix => {
-                let val = require_filter_value(f)?;
-                let pat = format!("^{}", escape_re2(val));
-                out.push_str(" |~ \"");
-                out.push_str(&escape_logql_string(&pat));
-                out.push('"');
-            }
-        }
+        append_logql_line_filter(&mut out, f)?;
     }
 
     if !field_filters.is_empty() {
-        if src.parser != LogParserKind::Json {
-            return Err(TelemetryError::failed(
-                "structured field filters require source parser = \"json\"",
-            ));
-        }
-        let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
-        out.push_str(" | json");
+        let parser_stage = match src.parser {
+            LogParserKind::Json => " | json",
+            LogParserKind::Logfmt => " | logfmt",
+            LogParserKind::Raw => {
+                return Err(TelemetryError::failed(
+                    "structured field filters require source parser = \"json\" or \"logfmt\"",
+                ));
+            }
+        };
+        out.push_str(parser_stage);
         for f in field_filters {
             let expr = format_logql_field_filter(f, profile)?;
             out.push_str(" | ");
@@ -760,13 +1119,15 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-fn map_http_status(status: u16, body: &[u8]) -> TelemetryError {
+pub(crate) fn map_http_status(backend_label: &str, status: u16, body: &[u8]) -> TelemetryError {
     let snippet = error_snippet(body);
     match status {
         401 | 403 => TelemetryError::unauthorized(format!("HTTP {status}")),
         408 | 504 => TelemetryError::timed_out(format!("HTTP {status}")),
         429 | 500..=599 => TelemetryError::unreachable(format!("HTTP {status}: {snippet}")),
-        _ => TelemetryError::failed(format!("Loki rejected query (HTTP {status}): {snippet}")),
+        _ => TelemetryError::failed(format!(
+            "{backend_label} rejected query (HTTP {status}): {snippet}"
+        )),
     }
 }
 
@@ -855,12 +1216,18 @@ pub fn parse_loki_query_range(
         for [ts_ns_str, raw_line] in stream.values {
             let timestamp = format_loki_timestamp(&ts_ns_str);
             let mut fields = BTreeMap::new();
-            if parser == LogParserKind::Json {
-                if let Ok(serde_json::Value::Object(obj)) =
-                    serde_json::from_str::<serde_json::Value>(&raw_line)
-                {
-                    flatten_json_object("", &obj, &mut fields);
+            match parser {
+                LogParserKind::Json => {
+                    if let Ok(serde_json::Value::Object(obj)) =
+                        serde_json::from_str::<serde_json::Value>(&raw_line)
+                    {
+                        flatten_json_object("", &obj, &mut fields);
+                    }
                 }
+                LogParserKind::Logfmt => {
+                    fields = parse_logfmt_line(&raw_line);
+                }
+                LogParserKind::Raw => {}
             }
             for (k, v) in &stream.stream {
                 fields
@@ -899,7 +1266,7 @@ fn format_loki_timestamp(ts_ns_str: &str) -> String {
         .unwrap_or_else(|| ts_ns_str.to_string())
 }
 
-fn flatten_json_object(
+pub(crate) fn flatten_json_object(
     prefix: &str,
     obj: &serde_json::Map<String, serde_json::Value>,
     out: &mut BTreeMap<String, serde_json::Value>,
@@ -919,6 +1286,257 @@ fn flatten_json_object(
             }
         }
     }
+}
+
+/// Parse one `logfmt` line (`key=value key2="quoted \"val\"" flag`) into structured fields.
+pub fn parse_logfmt_line(line: &str) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Skip whitespace.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        // Read key up to `=` or whitespace.
+        let key_start = i;
+        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = line[key_start..i].trim();
+        if key.is_empty() {
+            if i < len && bytes[i] == b'=' {
+                i += 1;
+            }
+            continue;
+        }
+        if i >= len || bytes[i] != b'=' {
+            // Bare flag (logfmt boolean true).
+            out.insert(key.to_string(), serde_json::Value::Bool(true));
+            continue;
+        }
+        // Skip `=`.
+        i += 1;
+        if i >= len || bytes[i].is_ascii_whitespace() {
+            out.insert(key.to_string(), serde_json::Value::String(String::new()));
+            continue;
+        }
+
+        let (val_str, quoted) = if bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            while i < len {
+                let b = bytes[i];
+                if b == b'\\' && i + 1 < len {
+                    i += 1;
+                    match bytes[i] {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        other => {
+                            s.push('\\');
+                            s.push(other as char);
+                        }
+                    }
+                    i += 1;
+                } else if b == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = line[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            (s, true)
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            let mut s = String::new();
+            while i < len {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                let ch = line[i..].chars().next().unwrap();
+                s.push(ch);
+                i += ch.len_utf8();
+            }
+            (s, true)
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            (line[val_start..i].to_string(), false)
+        };
+
+        let json_val = if quoted {
+            serde_json::Value::String(val_str)
+        } else if val_str == "true" {
+            serde_json::Value::Bool(true)
+        } else if val_str == "false" {
+            serde_json::Value::Bool(false)
+        } else if let Ok(n) = val_str.parse::<i64>() {
+            serde_json::Value::Number(n.into())
+        } else if let Ok(f) = val_str.parse::<f64>() {
+            serde_json::Number::from_f64(f)
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|| serde_json::Value::String(val_str))
+        } else {
+            serde_json::Value::String(val_str)
+        };
+        out.insert(key.to_string(), json_val);
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct LokiRulerGroup {
+    name: String,
+    #[serde(default)]
+    rules: Vec<LokiRulerRule>,
+}
+
+#[derive(Deserialize)]
+struct LokiRulerRule {
+    #[serde(default)]
+    alert: Option<String>,
+    #[serde(default)]
+    record: Option<String>,
+    #[serde(default)]
+    expr: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+/// Parse Loki Ruler `GET /loki/api/v1/rules` response (YAML or JSON namespace->groups map).
+pub fn parse_loki_ruler_rules(body: &[u8]) -> Result<Vec<DeployedRule>, TelemetryError> {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(Vec::new());
+    }
+    let namespaces: BTreeMap<String, Vec<LokiRulerGroup>> =
+        serde_json::from_str(trimmed).or_else(|_| {
+            serde_yaml_ng::from_str(trimmed).map_err(|e| {
+                TelemetryError::failed(format!("invalid Loki Ruler rules response: {e}"))
+            })
+        })?;
+    let mut out = Vec::new();
+    for (ns, groups) in namespaces {
+        for group in groups {
+            let group_label = format!("{ns}/{}", group.name);
+            for rule in group.rules {
+                let name = rule
+                    .alert
+                    .or(rule.record)
+                    .unwrap_or_else(|| "unnamed".to_string());
+                let id = rule
+                    .labels
+                    .get("bee_rule_id")
+                    .cloned()
+                    .unwrap_or_else(|| format!("{group_label}:{name}"));
+                let severity = rule.labels.get("severity").cloned();
+                out.push(DeployedRule {
+                    id,
+                    name,
+                    group: Some(group_label.clone()),
+                    severity,
+                    expr: rule.expr,
+                    labels: rule.labels,
+                    annotations: rule.annotations,
+                    enabled: true,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct AlertmanagerAlert {
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+    #[serde(rename = "startsAt", default)]
+    starts_at: Option<String>,
+    #[serde(rename = "endsAt", default)]
+    ends_at: Option<String>,
+    #[serde(default)]
+    status: Option<AlertmanagerStatus>,
+}
+
+#[derive(Deserialize)]
+struct AlertmanagerStatus {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// Parse Alertmanager `GET /api/v2/alerts` JSON array into [`AlertRecord`]s.
+pub fn parse_alertmanager_alerts(
+    body: &[u8],
+    window: Option<(OffsetDateTime, OffsetDateTime)>,
+    limit: u32,
+) -> Result<Vec<AlertRecord>, TelemetryError> {
+    let raw_list: Vec<serde_json::Value> = serde_json::from_slice(body)
+        .map_err(|e| TelemetryError::failed(format!("invalid Alertmanager JSON response: {e}")))?;
+    let mut out = Vec::new();
+    for raw in raw_list {
+        let parsed: AlertmanagerAlert = serde_json::from_value(raw.clone()).map_err(|e| {
+            TelemetryError::failed(format!("invalid Alertmanager alert entry: {e}"))
+        })?;
+        if let Some((start_dt, end_dt)) = window {
+            if let Some(ref ts) = parsed.starts_at {
+                if let Ok(dt) = OffsetDateTime::parse(ts, &Rfc3339) {
+                    if dt < start_dt || dt > end_dt {
+                        continue;
+                    }
+                }
+            }
+        }
+        let name = parsed
+            .labels
+            .get("alertname")
+            .cloned()
+            .unwrap_or_else(|| "unnamed_alert".to_string());
+        let id = parsed
+            .fingerprint
+            .unwrap_or_else(|| format!("am-{}-{}", name, out.len()));
+        let state = parsed
+            .status
+            .and_then(|s| s.state)
+            .unwrap_or_else(|| "active".to_string());
+        let severity = parsed.labels.get("severity").cloned();
+        let rule_id = parsed.labels.get("bee_rule_id").cloned();
+        out.push(AlertRecord {
+            id,
+            name,
+            state,
+            severity,
+            rule_id,
+            starts_at: parsed.starts_at,
+            ends_at: parsed.ends_at,
+            labels: parsed.labels,
+            annotations: parsed.annotations,
+            raw,
+        });
+        if out.len() >= limit as usize {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1020,11 +1638,11 @@ mod tests {
 
     #[test]
     fn map_http_status_separates_could_not_run_from_failed() {
-        assert!(map_http_status(401, b"unauthorized").is_could_not_run());
-        assert!(map_http_status(403, b"forbidden").is_could_not_run());
-        assert!(map_http_status(503, b"unavailable").is_could_not_run());
-        assert!(map_http_status(504, b"gateway timeout").is_could_not_run());
-        assert!(map_http_status(400, b"parse error at line 1").is_failed());
+        assert!(map_http_status("Loki", 401, b"unauthorized").is_could_not_run());
+        assert!(map_http_status("Loki", 403, b"forbidden").is_could_not_run());
+        assert!(map_http_status("Loki", 503, b"unavailable").is_could_not_run());
+        assert!(map_http_status("Loki", 504, b"gateway timeout").is_could_not_run());
+        assert!(map_http_status("Loki", 400, b"parse error at line 1").is_failed());
     }
 
     #[test]
@@ -1061,6 +1679,7 @@ mod tests {
             }],
             threshold: 2,
             window_secs: 180,
+            group_by: vec![],
         };
         let exported = render_loki_ruler_yaml(&src, &rule).unwrap();
         assert_eq!(exported.format, "loki_ruler_yaml");
@@ -1117,5 +1736,78 @@ mod tests {
             ),
             "negative canonical filter must AND all mapped source paths: {q}"
         );
+    }
+
+    #[test]
+    fn logfmt_parser_and_extended_logql_operators() {
+        let fields = parse_logfmt_line(
+            r#"level=warn msg="auth \"failed\" for user" status=403 latency=12.5 ok=false flag src_ip=10.2.3.4"#,
+        );
+        assert_eq!(fields["level"], serde_json::json!("warn"));
+        assert_eq!(
+            fields["msg"],
+            serde_json::json!(r#"auth "failed" for user"#)
+        );
+        assert_eq!(fields["status"], serde_json::json!(403));
+        assert_eq!(fields["latency"], serde_json::json!(12.5));
+        assert_eq!(fields["ok"], serde_json::json!(false));
+        assert_eq!(fields["flag"], serde_json::json!(true));
+        assert_eq!(fields["src_ip"], serde_json::json!("10.2.3.4"));
+
+        let src = SiemSourceConfig {
+            selector: r#"{app="auth"}"#.into(),
+            parser: LogParserKind::Logfmt,
+            field_mapping: None,
+            latency_secs: 0,
+            schema_fields: vec![],
+        };
+        let q = build_logql(
+            &src,
+            &[
+                QueryFilter {
+                    field: "msg".into(),
+                    op: FilterOp::ContainsIgnoreCase,
+                    value: Some("Failed".into()),
+                },
+                QueryFilter {
+                    field: "status".into(),
+                    op: FilterOp::Gte,
+                    value: Some("400".into()),
+                },
+                QueryFilter {
+                    field: "src_ip".into(),
+                    op: FilterOp::Cidr,
+                    value: Some("10.0.0.0/8".into()),
+                },
+                QueryFilter {
+                    field: "level".into(),
+                    op: FilterOp::In,
+                    value: Some("warn,error".into()),
+                },
+                QueryFilter {
+                    field: "msg".into(),
+                    op: FilterOp::NotRegex,
+                    value: Some("healthcheck".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(q.contains("| logfmt"));
+        assert!(q.contains(r#"msg=~"(?i).*Failed.*""#));
+        assert!(q.contains("status >= 400"));
+        assert!(q.contains(r#"src_ip=ip("10.0.0.0/8")"#));
+        assert!(q.contains(r#"level=~"(?:warn|error)""#));
+        assert!(q.contains(r#"msg!~"healthcheck""#));
+
+        // Unsupported numeric op on raw `_line` fails closed.
+        let bad = build_logql(
+            &src,
+            &[QueryFilter {
+                field: "_line".into(),
+                op: FilterOp::Gt,
+                value: Some("10".into()),
+            }],
+        );
+        assert!(bad.unwrap_err().is_failed());
     }
 }

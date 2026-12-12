@@ -117,6 +117,8 @@ fn test_siem_config(endpoint: String) -> SiemConfig {
             kind: SiemBackendKind::Loki,
             endpoint,
             tenant_id: None,
+            alertmanager_url: None,
+            alert_index: None,
             timeout_secs: 10,
             auth: SiemAuthConfig::default(),
             sources,
@@ -622,6 +624,8 @@ async fn m2_fail_closed_guards_refuse_foreign_observations_same_control_and_unsu
                 query: true,
                 structured_filters: true,
                 export_rule: false,
+                alert_query: false,
+                rule_list: false,
             })
             .with_source(LogSource {
                 name: "tetragon.process".into(),

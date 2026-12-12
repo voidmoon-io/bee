@@ -123,6 +123,8 @@ fn loki_backend_config(endpoint: String, timeout_secs: u64) -> SiemBackendConfig
         kind: SiemBackendKind::Loki,
         endpoint,
         tenant_id: Some("voidmoon-lab".into()),
+        alertmanager_url: None,
+        alert_index: None,
         timeout_secs,
         auth: SiemAuthConfig {
             bearer_env: Some("BEE_TEST_LOKI_TOKEN".into()),
@@ -350,6 +352,7 @@ async fn loki_adapter_queries_maps_errors_and_never_leaks_credentials() {
         none_of: vec![],
         threshold: 1,
         window_secs: 300,
+        group_by: vec![],
     };
     let exported = backend
         .export(&valid_rule.to_export_request().unwrap())

@@ -29,6 +29,12 @@ pub struct BackendCapabilities {
     pub structured_filters: bool,
     /// Whether the backend supports exporting a detection rule (`export(rule)`).
     pub export_rule: bool,
+    /// Whether the backend supports querying live firing alerts (`list_alerts`).
+    #[serde(default)]
+    pub alert_query: bool,
+    /// Whether the backend supports listing deployed detection rules (`list_rules`).
+    #[serde(default)]
+    pub rule_list: bool,
 }
 
 impl BackendCapabilities {
@@ -38,6 +44,8 @@ impl BackendCapabilities {
             "query" => self.query,
             "structured_filters" => self.structured_filters,
             "export_rule" | "export" => self.export_rule,
+            "alert_query" | "list_alerts" => self.alert_query,
+            "rule_list" | "list_rules" => self.rule_list,
             _ => false,
         }
     }
@@ -152,6 +160,15 @@ pub enum FilterOp {
     NotContains,
     Prefix,
     Exists,
+    Regex,
+    NotRegex,
+    ContainsIgnoreCase,
+    In,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Cidr,
 }
 
 /// One typed filter predicate supplied to a telemetry backend.
@@ -242,6 +259,49 @@ pub struct RuleExportRequest {
 pub struct ExportedRule {
     pub format: String,
     pub content: String,
+}
+
+/// One live alert returned by `TelemetryBackend::list_alerts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRecord {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+    #[serde(default)]
+    pub raw: serde_json::Value,
+}
+
+/// One deployed alerting rule returned by `TelemetryBackend::list_rules`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployedRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// Why a telemetry operation could not run. Never conflatable with a clean empty result.
@@ -641,10 +701,14 @@ mod tests {
             query: true,
             structured_filters: true,
             export_rule: false,
+            alert_query: false,
+            rule_list: false,
         };
         assert!(caps.supports("query"));
         assert!(caps.supports("structured_filters"));
         assert!(!caps.supports("export_rule"));
+        assert!(!caps.supports("alert_query"));
+        assert!(!caps.supports("rule_list"));
         assert!(!caps.supports("unknown_future_feature"));
 
         assert!(caps.require("query").is_ok());

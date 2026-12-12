@@ -4,6 +4,7 @@
 //! worker process — never in CLI arguments, tool-child environment variables, transcripts, or
 //! metrics logs. Secret-bearing types implement a redacting [`std::fmt::Debug`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::siem_config::{SiemAuthConfig, SiemBackendConfig};
 
 use super::{
-    ExportedRule, LogSource, NativeQuery, QueryPage, QueryWindow, RuleExportRequest, TelemetryError,
+    AlertRecord, DeployedRule, ExportedRule, LogSource, NativeQuery, QueryPage, QueryWindow,
+    RuleExportRequest, TelemetryError,
 };
 
 /// Hard cap on one JSON control line exchanged with `bee siem-worker` (16 MiB).
@@ -122,6 +124,9 @@ pub struct WorkerBackendInit {
     pub max_window_secs: u64,
     /// Policy-enforced row cap, applied directly to outbound backend requests.
     pub max_rows: u32,
+    /// Operator-configured custom field-mapping profiles (`[siem.field_mappings.<name>]`).
+    #[serde(default)]
+    pub field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl fmt::Debug for WorkerBackendInit {
@@ -168,6 +173,17 @@ pub enum ToWorker {
         backend: String,
         rule: RuleExportRequest,
     },
+    ListAlerts {
+        id: u64,
+        backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<QueryWindow>,
+        limit: u32,
+    },
+    ListRules {
+        id: u64,
+        backend: String,
+    },
     Shutdown,
 }
 
@@ -202,6 +218,14 @@ pub enum FromWorker {
     Export {
         id: u64,
         result: Result<ExportedRule, TelemetryError>,
+    },
+    ListAlerts {
+        id: u64,
+        result: Result<Vec<AlertRecord>, TelemetryError>,
+    },
+    ListRules {
+        id: u64,
+        result: Result<Vec<DeployedRule>, TelemetryError>,
     },
     ShuttingDown,
 }

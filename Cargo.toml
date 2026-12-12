@@ -585,6 +585,12 @@ name = "siem_m2"
 path = "tests/siem_m2.rs"
 required-features = ["findings", "purple"]
 
+# Purple M3/M4: Elastic backend, logfmt, custom/enterprise field profiles, richer IR, Sigma import, live alerts, and ATT&CK matrix.
+[[test]]
+name = "siem_m3_m4"
+path = "tests/siem_m3_m4.rs"
+required-features = ["findings", "purple"]
+
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]
 name = "intercept_latency"

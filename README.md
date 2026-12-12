@@ -467,7 +467,8 @@ repository   = "."    # the source target (default: the working directory)
 ### Deterministic zero-LLM cron & event triggers (`bee trigger`)
 
 Declarative trigger specs evaluate 5-field UTC cron schedules or event payloads using a bounded
-Monty Python probe script over read-only + registered MCP tools — **guaranteed at compile time to
+TypeScript probe script via PsychoScript (or deprecated legacy Monty Python via `language = "python"`
+or `.py` files) over read-only + registered MCP tools — **guaranteed at compile time to
 make zero LLM calls** unless the probe returns `wake = true` and passes per-`dedup_key` cooldown and
 sliding-window rate-limit checks. Wake payloads are wrapped in fresh 96-bit nonced
 `<untrusted-data source="trigger:<name>">` envelopes, and both probe and wake policies are statically
@@ -481,8 +482,8 @@ attenuated against an operator ceiling:
 
 ### Declarative typed multi-stage workflows (`bee workflow`)
 
-Multi-stage TOML workflows compose **zero-LLM deterministic stages** (bounded Monty scripts or typed
-bee tools) with **attenuated subagent stages**, typed JSON `output_schema` validation, bounded
+Multi-stage TOML workflows compose **zero-LLM deterministic stages** (bounded TypeScript scripts via
+PsychoScript, deprecated legacy Monty Python via `language = "python"`, or typed bee tools) with **attenuated subagent stages**, typed JSON `output_schema` validation, bounded
 parallel `foreach` fan-outs, `<untrusted-data source="workflow:<stage>">` handoff framing, shared
 turn and USD budgets, and atomic checkpoints for crash/`--resume`:
 
@@ -492,7 +493,7 @@ turn and USD budgets, and atomic checkpoints for crash/`--resume`:
 ./target/debug/bee workflow run workflows/my-flow.toml --resume <run-id>
 ```
 
-Static validation proves DAG/FSM soundness, Monty syntax, tool/feature availability, forbidden
+Static validation proves DAG/FSM soundness, script syntax, tool/feature availability, forbidden
 finding-adjudication exclusion, and `stage_policy ⊆ parent` for every stage before any kernel scope
 or LLM client exists.
 

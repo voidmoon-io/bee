@@ -241,9 +241,11 @@ where
         spec.trigger.cooldown_secs,
         spec.trigger.rate_window_secs,
     );
+    let language = spec.probe_language()?;
     let source = spec.load_probe_source()?;
     let probe_cfg = ProbeRunConfig {
         trigger_name: spec.trigger.name.clone(),
+        language,
         source,
         state: state.cursor_state.clone(),
         event: opts.event.clone(),

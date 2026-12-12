@@ -198,7 +198,7 @@ tool = "search"
         "expected attenuation error, got {errs:?}"
     );
 
-    // 2. Valid attenuated stage policy + valid Monty script passes offline validation.
+    // 2. Valid attenuated stage policy + valid TypeScript script passes offline validation.
     let ok_wf = root.join("ok.toml");
     fs::write(
         &ok_wf,
@@ -211,7 +211,7 @@ entry = "step1"
 kind = "deterministic"
 policy = "child_ok.toml"
 tools = ["search"]
-script = "{'targets': ['a.rs']}"
+script = "return { targets: ['a.rs'] };"
 "#,
     )
     .unwrap();
@@ -226,23 +226,23 @@ script = "{'targets': ['a.rs']}"
     assert!(report.attenuated_against_parent);
     assert_eq!(report.deterministic_stages, vec!["step1".to_string()]);
 
-    // 3. Invalid Monty syntax is caught offline before any execution.
-    let bad_py = root.join("bad_py.toml");
+    // 3. Invalid TypeScript syntax is caught offline before any execution.
+    let bad_ts = root.join("bad_ts.toml");
     fs::write(
-        &bad_py,
+        &bad_ts,
         r#"
 version = 1
-name = "bad-py"
+name = "bad-ts"
 entry = "step1"
 
 [stages.step1]
 kind = "deterministic"
-script = "def broken(:"
+script = "function broken("
 "#,
     )
     .unwrap();
     let errs = validate_workflow_file(
-        &bad_py,
+        &bad_ts,
         None,
         &ValidateOptions {
             skip_policy_compile: true,
@@ -250,10 +250,34 @@ script = "def broken(:"
     )
     .unwrap_err();
     assert!(
-        errs.iter()
-            .any(|e| e.contains("Monty script compile error")),
-        "expected Monty compile error, got {errs:?}"
+        errs.iter().any(|e| e.contains("ts script compile error")),
+        "expected TypeScript compile error, got {errs:?}"
     );
+
+    // 4. Legacy `language = "python"` stages remain supported and compile-checked via Monty.
+    let py_wf = root.join("legacy_py.toml");
+    fs::write(
+        &py_wf,
+        r#"
+version = 1
+name = "legacy-py"
+entry = "step1"
+
+[stages.step1]
+kind = "deterministic"
+language = "python"
+script = "{'targets': ['a.rs']}"
+"#,
+    )
+    .unwrap();
+    validate_workflow_file(
+        &py_wf,
+        None,
+        &ValidateOptions {
+            skip_policy_compile: true,
+        },
+    )
+    .expect("explicit legacy python workflow validates");
 }
 
 #[tokio::test]
@@ -495,4 +519,74 @@ task = "stage 2"
         1,
         "stage 2 must not start once shared SpendCap is exceeded"
     );
+}
+
+#[tokio::test]
+async fn typescript_deterministic_workflow_stage_calls_tools_and_validates_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp_store = WorkflowStore::open(dir.path().join("checkpoints")).unwrap();
+
+    let toml = r#"
+version = 1
+name = "ts-det-wf"
+entry = "discover"
+max_turns = 4
+timeout_secs = 30
+
+[stages.discover]
+kind = "deterministic"
+tools = ["search"]
+script = """
+const [a, b] = await Promise.all([
+  tools.search({ query: "auth" }),
+  tools.search({ query: "crypto" }),
+]);
+const parsed = JSON.parse(String(a.content));
+return {
+  targets: parsed.targets,
+  count: parsed.targets.length,
+  second_ok: !b.is_error,
+};
+"""
+output_schema = { type = "object", required = ["targets", "count", "second_ok"], properties = { targets = "array", count = "integer", second_ok = "boolean" } }
+
+[[stages.discover.transitions]]
+when = "completed"
+to = "done"
+"#;
+
+    let spec = WorkflowSpec::from_toml(toml).unwrap();
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(ToolRegistry::new().with(Box::new(ListTargetsTool {
+        calls: search_calls.clone(),
+        targets: vec!["auth.rs".into(), "crypto.rs".into()],
+    })));
+    let agent = RecordingAgentExecutor::new();
+
+    let report = run_workflow(
+        &spec,
+        &WorkflowRunOptions {
+            workflow_dir: dir.path().to_path_buf(),
+            validate_opts: ValidateOptions {
+                skip_policy_compile: true,
+            },
+            checkpoint_store: Some(cp_store),
+            agent_executor: Some(agent.clone()),
+            deterministic_registry: Some(reg),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.status, WorkflowRunStatus::Completed);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        agent.calls.load(Ordering::SeqCst),
+        0,
+        "strictly zero LLM calls"
+    );
+    let out = &report.outputs["discover"];
+    assert_eq!(out["count"], 2);
+    assert_eq!(out["second_ok"], true);
 }

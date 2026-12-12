@@ -31,7 +31,7 @@ The `enforce` feature is **opt-in** so the default workspace build stays free of
 - `episode` & `repl` — the bee-owned turn loops, progress-based circuit breaker (`breaker`),
   context budget / spillover / precomputed compaction (`context`), milestone plans (`plan`),
   shadow workspace snapshots (`snapshot`), living lessons (`lessons`), and durable SQLite driver (`session`).
-- `workflow`, `trigger`, & `refine` — declarative multi-stage workflows, zero-LLM Monty cron/event
+- `workflow`, `trigger`, & `refine` — declarative multi-stage workflows, zero-LLM TypeScript (or legacy Monty) cron/event
   triggers, and the `$5`-capped offline refinement cycle.
 - `tui` & `acp` — the full-screen ratatui front-end (`bee repl`) and Agent Client Protocol server (`bee acp`).
 - `transcript` & `metrics` — `EpisodeTranscript`, head+tail truncation, step-class telemetry, and credit pacing.

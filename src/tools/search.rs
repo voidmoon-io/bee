@@ -149,9 +149,8 @@ fn parse_search_output(
     let truncated = output_truncated || hit_limit;
 
     if output_truncated {
-        let notice = truncation_notice.unwrap_or_else(|| {
-            format!("[output truncated at {DEFAULT_OUTPUT_CAP} bytes]")
-        });
+        let notice = truncation_notice
+            .unwrap_or_else(|| format!("[output truncated at {DEFAULT_OUTPUT_CAP} bytes]"));
         rendered.push_str(&format!(
             "{notice} (showing {count} complete match(es); narrow with `glob` or a more specific `pattern`)\n"
         ));

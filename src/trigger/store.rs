@@ -216,7 +216,10 @@ impl TriggerStore {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(format!("cannot lock trigger state '{}': {err}", path.display()));
+                return Err(format!(
+                    "cannot lock trigger state '{}': {err}",
+                    path.display()
+                ));
             }
         }
         Ok(TriggerLock { _file: file })

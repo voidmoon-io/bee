@@ -118,7 +118,11 @@ impl PayloadFiles for ScopedFiles<'_> {
     fn read_lines<'a>(&'a self, path: &'a str) -> LinesFuture<'a> {
         Box::pin(async move {
             let exe = crate::tools::exec::bee_executable()
-                .map_err(|e| CallError::Op(OpError::Failed(format!("cannot locate bee executable: {e}"))))?
+                .map_err(|e| {
+                    CallError::Op(OpError::Failed(format!(
+                        "cannot locate bee executable: {e}"
+                    )))
+                })?
                 .to_string_lossy()
                 .into_owned();
             let req = FileRequest::Read(ReadRequest {
@@ -128,8 +132,11 @@ impl PayloadFiles for ScopedFiles<'_> {
                 max_bytes: None,
                 structured_output: false,
             });
-            let body = serde_json::to_vec(&req)
-                .map_err(|e| CallError::Op(OpError::Failed(format!("encoding file-worker request: {e}"))))?;
+            let body = serde_json::to_vec(&req).map_err(|e| {
+                CallError::Op(OpError::Failed(format!(
+                    "encoding file-worker request: {e}"
+                )))
+            })?;
             let r = crate::tools::exec::run_child(
                 self.sandbox,
                 &exe,
@@ -148,9 +155,9 @@ impl PayloadFiles for ScopedFiles<'_> {
                     fuzz::MAX_FILE_BYTES
                 ))),
                 // No exit code: the child never ran — `bee` is not in this scope's exec allowlist.
-                None | Some(126) | Some(127) => {
-                    Err(CallError::NotGranted { name: "file-worker".into() })
-                }
+                None | Some(126) | Some(127) => Err(CallError::NotGranted {
+                    name: "file-worker".into(),
+                }),
                 Some(_) => Err(CallError::Op(OpError::Failed(format!(
                     "reading {path} was refused in the tool scope: {}",
                     r.content.lines().last().unwrap_or("")

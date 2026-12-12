@@ -750,7 +750,9 @@ impl std::fmt::Display for HttpMethod {
     }
 }
 
-/// Pacing and volume limits for `[policy.http]`. Every limit attenuates downward (child ≤ parent).
+/// Pacing and volume limits for `[policy.http]`. Every pacing and volume limit attenuates downward
+/// (child ≤ parent). The two upstream timeouts are not authority and are not attenuated: they only
+/// say how long the proxy waits on an upstream for traffic it forwards for other tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HttpLimits {
@@ -759,6 +761,14 @@ pub struct HttpLimits {
     pub max_requests_per_run: u32,
     pub max_body_bytes: u64,
     pub store_cap_bytes: u64,
+    /// Seconds the proxy allows for the upstream TCP connect, and again for the TLS handshake, on
+    /// forwarded and tunnelled connections.
+    pub connect_timeout_s: u32,
+    /// Seconds a forwarded request may go with neither upload progress nor response headers. The
+    /// clock restarts while the request body is still being sent, so a slow upload is not counted;
+    /// once the body is sent it is the time to the first response byte. Raise it for long-poll
+    /// endpoints. A response body that is streaming is never cut off by it.
+    pub response_timeout_s: u32,
 }
 
 impl Default for HttpLimits {
@@ -769,6 +779,8 @@ impl Default for HttpLimits {
             max_requests_per_run: 2000,
             max_body_bytes: 16 * 1024 * 1024,
             store_cap_bytes: 2 * 1024 * 1024 * 1024,
+            connect_timeout_s: 15,
+            response_timeout_s: 60,
         }
     }
 }

@@ -3,7 +3,9 @@
 //! Every request must carry a live per-call credential — `Proxy-Authorization: Basic
 //! base64(<call_id>:<token>)`, which is what clients send for `HTTP_PROXY=http://<call_id>:<token>@…`,
 //! or userinfo in an absolute-form URI. No credential, a wrong one, or one revoked when its call
-//! ended → `407` and `refused_bad_credential` (spec edge case "credential reuse"). Then:
+//! ended → `407` and `refused_bad_credential` (spec edge case "credential reuse"). Revocation also
+//! reaches what a credential already started: a CONNECT tunnel (passthrough or inspected) is closed,
+//! and a request parked on a hold is answered `407` instead of being forwarded. Then:
 //! `CONNECT` → [`super::connect`]; absolute-form → [`super::forward`]; a WebSocket upgrade → `501`
 //! (HTTP/1.1 only, research R18); anything else → `400`.
 
@@ -15,7 +17,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
 use super::scope::Refusal;
-use super::Worker;
+use super::{Revoked, Worker};
 use crate::control::{ProxyEventKind, WireCtx};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -35,7 +37,7 @@ pub async fn serve_conn(worker: Arc<Worker>, sock: tokio::net::TcpStream) {
 
 async fn handle(worker: Arc<Worker>, req: Request<Incoming>) -> Response<ProxyBody> {
     let (host, port) = destination(&req);
-    let Some((ctx, token)) = authenticate(&worker, &req) else {
+    let Some((ctx, revoked)) = authenticate(&worker, &req) else {
         let r = Refusal {
             kind: ProxyEventKind::RefusedBadCredential,
             host: host.clone(),
@@ -43,16 +45,11 @@ async fn handle(worker: Arc<Worker>, req: Request<Incoming>) -> Response<ProxyBo
             detail: serde_json::Value::Null,
         };
         worker.refuse(&r, None);
-        let mut resp = refusal_response(&r);
-        resp.headers_mut().insert(
-            "proxy-authenticate",
-            hyper::header::HeaderValue::from_static("Basic realm=\"bee\""),
-        );
-        return resp;
+        return bad_credential_response(&r);
     };
 
     if req.method() == Method::CONNECT {
-        return super::connect::handle(worker, ctx, token, req).await;
+        return super::connect::handle(worker, ctx, revoked, req).await;
     }
     let ws = req
         .headers()
@@ -66,7 +63,7 @@ async fn handle(worker: Arc<Worker>, req: Request<Incoming>) -> Response<ProxyBo
         );
     }
     if req.uri().scheme().is_some() && req.uri().authority().is_some() {
-        return super::forward::handle(worker, ctx, req).await;
+        return super::forward::handle(worker, ctx, revoked, req).await;
     }
     text(
         StatusCode::BAD_REQUEST,
@@ -89,13 +86,24 @@ fn destination(req: &Request<Incoming>) -> (String, u16) {
     }
 }
 
-/// The live call and token this request's credential belongs to.
-fn authenticate(worker: &Worker, req: &Request<Incoming>) -> Option<(WireCtx, String)> {
+/// The live call this request's credential belongs to, and the signal of that credential's
+/// revocation.
+fn authenticate(worker: &Worker, req: &Request<Incoming>) -> Option<(WireCtx, Revoked)> {
     let (user, token) = credentials(req)?;
-    let ctx = worker.credential(&token)?;
+    let (ctx, revoked) = worker.live_credential(&token)?;
     // The token is the secret; the call id must still agree with what it was issued to, so a token
     // can never be replayed under a different call's name.
-    (ctx.call_id == user).then_some((ctx, token))
+    (ctx.call_id == user).then_some((ctx, revoked))
+}
+
+/// The `407` a request gets when its credential is missing, wrong or revoked.
+pub fn bad_credential_response(r: &Refusal) -> Response<ProxyBody> {
+    let mut resp = refusal_response(r);
+    resp.headers_mut().insert(
+        "proxy-authenticate",
+        hyper::header::HeaderValue::from_static("Basic realm=\"bee\""),
+    );
+    resp
 }
 
 /// `(call_id, token)` from `Proxy-Authorization: Basic …`, or from absolute-form URI userinfo.

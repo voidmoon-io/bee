@@ -198,6 +198,8 @@ fn a_zero_limit_is_refused() {
         "max_requests_per_run",
         "max_body_bytes",
         "store_cap_bytes",
+        "connect_timeout_s",
+        "response_timeout_s",
     ] {
         let toml = with_http(&format!(
             "targets = [\"app.test:443\"]\n[policy.http.limits]\n{field} = 0"

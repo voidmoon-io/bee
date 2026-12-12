@@ -49,6 +49,10 @@ pub enum ToWorker {
     Init {
         session_id: String,
         http_scope: HttpScope,
+        /// The highest hold number an earlier worker of this session handed out; this worker's
+        /// hold ids continue after it, so they are unique across a restart. 0 for the first.
+        #[serde(default)]
+        hold_seq: u32,
     },
     /// Acked with `req_id`, and the harness waits for the ack before the call's children spawn:
     /// otherwise a child could reach the proxy before its credential exists, and get a 407.
@@ -575,6 +579,7 @@ mod tests {
             ToWorker::Init {
                 session_id: "s".into(),
                 http_scope: scope(),
+                hold_seq: 3,
             },
             ToWorker::CredsIssue {
                 req_id: 1,

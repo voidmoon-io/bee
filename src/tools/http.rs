@@ -46,8 +46,13 @@ impl Tool for HttpTool {
 
     fn effect_class(&self) -> EffectClass {
         match self.def.name {
-            "http_scope" | "http_get" | "http_history" | "http_sitemap" | "http_leads"
-            | "http_impact" => EffectClass::PureRead,
+            "http_scope" | "http_get" | "http_history" | "http_sitemap" | "http_impact" => {
+                EffectClass::PureRead
+            }
+            // `http_leads` is not a read: with the default `only_new = true` it marks every lead
+            // it returns as listed, so a second call does not return them again. Repeating it, or
+            // running two at once, loses leads — which is what `ExternalEffect` (never replayed,
+            // never run in parallel) says, and no weaker class does.
             _ => EffectClass::ExternalEffect,
         }
     }
@@ -233,12 +238,7 @@ mod tests {
             );
             let expected_read = matches!(
                 name,
-                "http_scope"
-                    | "http_get"
-                    | "http_history"
-                    | "http_sitemap"
-                    | "http_leads"
-                    | "http_impact"
+                "http_scope" | "http_get" | "http_history" | "http_sitemap" | "http_impact"
             );
             assert_eq!(
                 t.effect_class(),

@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use bee_core::policy::HttpLimits;
 
@@ -51,12 +51,37 @@ type Outgoing = (FromWorker, Vec<Vec<u8>>);
 /// A name lookup waiting for the harness's answer.
 type ResolveWaiter = oneshot::Sender<Result<scope::Resolution, String>>;
 
+/// A live credential: the call it was issued to, and the channel whose closing tells everything
+/// still running under the token that it was revoked.
+struct Cred {
+    ctx: WireCtx,
+    live: watch::Sender<()>,
+}
+
+/// Resolves when a credential is revoked. Held by whatever outlives the request that presented the
+/// token — a passthrough tunnel, an inspected connection, a request parked on a hold — so revoking
+/// the token ends it instead of leaving it to run on a credential that no longer exists.
+#[derive(Clone)]
+pub struct Revoked(watch::Receiver<()>);
+
+impl Revoked {
+    /// Wait until the credential is revoked (returns at once if it already was).
+    pub async fn wait(&mut self) {
+        // Nothing is ever sent: the only wake-up is the sender being dropped with the credential.
+        while self.0.changed().await.is_ok() {}
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+}
+
 /// State shared by every connection and control handler.
 pub struct Worker {
     pub session_id: String,
     scope: RwLock<ScopeChecker>,
     /// token → the call it was issued to. Revoked tokens are removed.
-    creds: Mutex<HashMap<String, WireCtx>>,
+    creds: Mutex<HashMap<String, Cred>>,
     out: mpsc::UnboundedSender<Outgoing>,
     resolves: Mutex<HashMap<u64, ResolveWaiter>>,
     next_req: AtomicU64,
@@ -76,12 +101,13 @@ impl Worker {
         scope: bee_core::compiler::HttpScope,
         out: mpsc::UnboundedSender<Outgoing>,
         ca: Option<mitm::SessionCa>,
+        hold_seq: u32,
     ) -> Self {
         let limits = scope.limits;
         Worker {
             ca,
             fuzz: Mutex::new(HashMap::new()),
-            rules: rules::Rules::default(),
+            rules: rules::Rules::with_hold_seq(hold_seq),
             session_id,
             scope: RwLock::new(ScopeChecker::new(scope)),
             creds: Mutex::new(HashMap::new()),
@@ -100,7 +126,25 @@ impl Worker {
 
     /// The call a credential was issued to, if it is live.
     pub fn credential(&self, token: &str) -> Option<WireCtx> {
-        self.creds.lock().expect("creds lock").get(token).cloned()
+        self.live_credential(token).map(|(ctx, _)| ctx)
+    }
+
+    /// The call a live credential was issued to, and the signal of its revocation — taken together,
+    /// so a token revoked in between is never handed a signal that can no longer fire.
+    pub fn live_credential(&self, token: &str) -> Option<(WireCtx, Revoked)> {
+        let creds = self.creds.lock().expect("creds lock");
+        let c = creds.get(token)?;
+        Some((c.ctx.clone(), Revoked(c.live.subscribe())))
+    }
+
+    /// Upstream connect (and TLS handshake) bound, from `[policy.http.limits]`.
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.limits.connect_timeout_s.max(1)))
+    }
+
+    /// How long a forwarded request may make no progress, from `[policy.http.limits]`.
+    pub fn response_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.limits.response_timeout_s.max(1)))
     }
 
     pub fn emit(&self, frame: FromWorker, segments: Vec<Vec<u8>>) {
@@ -235,14 +279,15 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut reader = FrameReader::new(ctl_in, 1 << 20);
-    let (scope, session_id) = match reader.read::<ToWorker>().await {
+    let (scope, session_id, hold_seq) = match reader.read::<ToWorker>().await {
         Ok(Some((
             ToWorker::Init {
                 http_scope,
                 session_id,
+                hold_seq,
             },
             _,
-        ))) => (http_scope, session_id),
+        ))) => (http_scope, session_id, hold_seq),
         Ok(Some(_)) => return Err("first control frame was not init".into()),
         Ok(None) => return Err("control channel closed before init".into()),
         Err(e) => return Err(e.to_string()),
@@ -273,7 +318,7 @@ where
         Some(mitm::SessionCa::generate()?)
     };
     let ca_cert_pem = ca.as_ref().map(|c| c.cert_pem().to_string());
-    let worker = Arc::new(Worker::new(session_id, scope, tx, ca));
+    let worker = Arc::new(Worker::new(session_id, scope, tx, ca, hold_seq));
     worker.emit(
         FromWorker::Hello {
             version: PROTOCOL_VERSION,
@@ -317,10 +362,19 @@ async fn control_loop<R: AsyncRead + Unpin>(
         match frame {
             ToWorker::Init { .. } => return Err("duplicate init".into()),
             ToWorker::CredsIssue { req_id, token, ctx } => {
-                worker.creds.lock().expect("creds lock").insert(token, ctx);
+                // Replacing a token's entry drops the old sender, which ends whatever was still
+                // running under the earlier issue of it.
+                let (live, _) = watch::channel(());
+                worker
+                    .creds
+                    .lock()
+                    .expect("creds lock")
+                    .insert(token, Cred { ctx, live });
                 worker.emit(FromWorker::Ack { req_id }, Vec::new());
             }
             ToWorker::CredsRevoke { req_id, token } => {
+                // Dropping the entry closes its `live` channel: tunnels, inspected connections and
+                // held requests under this token end now, not when their peers hang up.
                 worker.creds.lock().expect("creds lock").remove(&token);
                 worker.emit(FromWorker::Ack { req_id }, Vec::new());
             }

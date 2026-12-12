@@ -333,3 +333,304 @@ async fn worker_restart_replays_active_rules_and_clears_stale_holds() {
         "stale holds from dead worker must be cleared on restart"
     );
 }
+
+// ── restart replay (review of #164) ──────────────────────────────────────────────────────────────
+
+/// Pause the restart replay at every step: the receiver yields each step's name as it is reached,
+/// and a permit on the semaphore lets the replay go on.
+fn pause_replay(
+    s: &Session,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let go = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let permit = go.clone();
+    s.icpt
+        .set_replay_hook_for_test(std::sync::Arc::new(move |step| {
+            let (tx, permit) = (tx.clone(), permit.clone());
+            Box::pin(async move {
+                let _ = tx.send(step);
+                permit.acquire().await.expect("replay gate").forget();
+            })
+        }));
+    (rx, go)
+}
+
+async fn reached(rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>, step: &str) {
+    let got = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+        .await
+        .expect("the replay reaches its next step");
+    assert_eq!(got, Some(step));
+}
+
+async fn wait_available(s: &Session) {
+    for _ in 0..500 {
+        if s.icpt.available().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the proxy never became available again");
+}
+
+fn fixture_requests(fx: &vuln_target::ShutdownHandle) -> usize {
+    fx.counters
+        .requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The restarted worker accepts connections from its `hello` on. Whatever reaches it before the
+/// replay is done must be refused — never forwarded with the rule table still empty.
+#[tokio::test]
+async fn a_request_during_restart_replay_is_never_forwarded_past_its_rule() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+    let rule = add(
+        &mut s,
+        json!({ "matcher": { "path_prefix": "/search" }, "action": "drop" }),
+    )
+    .await;
+    let tok = token(&s, "c_replay").await;
+    let (mut steps, go) = pause_replay(&s);
+    let port = s.icpt.port();
+    let try_it = || forwarded(port, &tok, "c_replay", http.port(), "/search?q=x");
+
+    s.icpt.kill_worker_for_test().await;
+
+    // The new worker is up, and holds neither the rule nor the credential.
+    reached(&mut steps, "launched").await;
+    let resp = try_it().await;
+    assert!(resp.starts_with("HTTP/1.1 407"), "before the rules: {resp}");
+    assert!(!s.icpt.available().await, "not available mid-replay");
+    go.add_permits(1);
+
+    // The rule is back; the credential still is not. (Replayed the other way round, this is the
+    // window in which the request went straight through.)
+    reached(&mut steps, "rules").await;
+    let resp = try_it().await;
+    assert!(
+        resp.starts_with("HTTP/1.1 407"),
+        "before the credentials: {resp}"
+    );
+    go.add_permits(1);
+
+    reached(&mut steps, "credentials").await;
+    go.add_permits(1);
+    wait_available(&s).await;
+
+    // Restored: the credential works again, and the rule applies to it.
+    let resp = try_it().await;
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert!(resp.contains(&rule), "{resp}");
+    assert_eq!(fixture_requests(&fx), 0, "nothing ever reached the target");
+}
+
+/// A rule the restarted worker will not take back must not become a rule that silently stopped
+/// applying: the proxy stops, and the rule is no longer reported as active.
+#[tokio::test]
+async fn a_rule_that_cannot_be_restored_stops_the_proxy() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+    let rule = add(
+        &mut s,
+        json!({ "matcher": { "path_prefix": "/search" }, "action": "drop" }),
+    )
+    .await;
+    let tok = token(&s, "c_lost").await;
+    // What the harness holds for the rule is now something the worker refuses to install.
+    s.icpt.set_rule_spec_for_test(
+        &rule,
+        json!({ "id": rule, "matcher": {}, "action": { "hold": { "timeout_s": 9999 } } }),
+    );
+    let (mut steps, go) = pause_replay(&s);
+    let port = s.icpt.port();
+
+    s.icpt.kill_worker_for_test().await;
+    reached(&mut steps, "launched").await;
+    go.add_permits(8);
+
+    let mut notices = Vec::new();
+    for _ in 0..500 {
+        notices.extend(s.icpt.take_notices());
+        if notices.iter().any(|n| n.contains("could not be restored")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let said = notices
+        .iter()
+        .find(|n| n.contains("could not be restored"))
+        .unwrap_or_else(|| panic!("the failure is announced: {notices:?}"));
+    assert!(said.contains(&rule) && said.contains("stopped"), "{said}");
+
+    assert!(!s.icpt.available().await);
+    assert!(
+        s.icpt.rules_and_holds().0.is_empty(),
+        "a rule nothing enforces is not reported as active"
+    );
+    // No credential was re-issued and nothing is listening: the request cannot get through.
+    let mut refused = false;
+    for _ in 0..100 {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Err(_) => {
+                refused = true;
+                break;
+            }
+            Ok(mut c) => {
+                let req = format!(
+                    "GET http://127.0.0.1:{0}/search?q=x HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\
+                     Proxy-Authorization: Basic {1}\r\nConnection: close\r\n\r\n",
+                    http.port(),
+                    b64(&format!("c_lost:{tok}"))
+                );
+                let _ = c.write_all(req.as_bytes()).await;
+                let mut buf = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut buf)).await;
+                let resp = String::from_utf8_lossy(&buf);
+                assert!(!resp.starts_with("HTTP/1.1 200"), "{resp}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(refused, "the proxy port is closed");
+    assert_eq!(fixture_requests(&fx), 0, "nothing ever reached the target");
+}
+
+async fn wait_hold(s: &Session) -> String {
+    for _ in 0..200 {
+        if let Some(h) = s.icpt.rules_and_holds().1.first() {
+            return h.hold_id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no request was held");
+}
+
+/// A decision made about a request the dead worker held must not land on a request the new worker
+/// holds under the same id.
+#[tokio::test]
+async fn a_hold_id_is_not_reused_after_a_restart() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+    add(
+        &mut s,
+        json!({ "matcher": { "path_prefix": "/echo" }, "action": { "hold": { "timeout_s": 60 } } }),
+    )
+    .await;
+    let tok = token(&s, "c_hold").await;
+    let port = s.icpt.port();
+
+    let t = tok.clone();
+    let _before =
+        tokio::spawn(async move { forwarded(port, &t, "c_hold", http.port(), "/echo").await });
+    let stale = wait_hold(&s).await;
+    assert_eq!(stale, "H1");
+
+    let first_pid = s.icpt.worker_pid().await.unwrap();
+    s.icpt.kill_worker_for_test().await;
+    for _ in 0..500 {
+        if s.icpt.worker_pid().await.is_some_and(|p| p != first_pid) && s.icpt.available().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_available(&s).await;
+
+    // An unrelated request is held by the restarted worker.
+    let t = tok.clone();
+    let after =
+        tokio::spawn(async move { forwarded(port, &t, "c_hold", http.port(), "/echo").await });
+    let fresh = wait_hold(&s).await;
+    assert_ne!(
+        fresh, stale,
+        "the new worker must not hand out {stale} again"
+    );
+
+    // The decision the model made about the pre-crash request reaches nothing.
+    let e = s
+        .icpt
+        .release_hold(&stale, json!("forward"))
+        .await
+        .expect_err("a hold of the dead worker cannot be released");
+    assert!(e.to_string().contains("no longer held"), "{e}");
+    assert_eq!(fixture_requests(&fx), 0, "the new request is still held");
+    assert_eq!(s.icpt.rules_and_holds().1.len(), 1);
+
+    s.icpt.release_hold(&fresh, json!("drop")).await.unwrap();
+    let resp = after.await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert_eq!(fixture_requests(&fx), 0);
+}
+
+/// A request parked on a hold belongs to a call. When that call's credential is revoked the
+/// request is refused — not forwarded at the deadline, and not by a later release.
+#[tokio::test]
+async fn revoking_a_credential_refuses_its_held_request() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+    add(
+        &mut s,
+        json!({ "matcher": { "path_prefix": "/echo" }, "action": { "hold": { "timeout_s": 2 } } }),
+    )
+    .await;
+    let tok = token(&s, "c_gone").await;
+    let port = s.icpt.port();
+    let held =
+        tokio::spawn(async move { forwarded(port, &tok, "c_gone", http.port(), "/echo").await });
+    let hold = wait_hold(&s).await;
+
+    s.icpt.revoke("c_gone").await;
+
+    let resp = held.await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 407"), "{resp}");
+    for _ in 0..200 {
+        if s.icpt.rules_and_holds().1.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(s.icpt.rules_and_holds().1.is_empty(), "no longer listed");
+    let e = s
+        .icpt
+        .release_hold(&hold, json!("forward"))
+        .await
+        .expect_err("nothing left to release");
+    assert!(e.to_string().contains("no longer held"), "{e}");
+    // Past the hold's own deadline, it still was not auto-forwarded.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(fixture_requests(&fx), 0, "the held request never went out");
+}
+
+/// A call that ends while the proxy is being restored must stay ended: its token was already
+/// re-issued to the new worker, and a revoke the worker never got would leave it live for good.
+#[tokio::test]
+async fn a_revoke_during_restart_replay_is_not_lost() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let s = session(http).await;
+    let tok = token(&s, "c_ended").await;
+    let (mut steps, go) = pause_replay(&s);
+
+    s.icpt.kill_worker_for_test().await;
+    reached(&mut steps, "launched").await;
+    go.add_permits(1);
+    reached(&mut steps, "rules").await;
+    go.add_permits(1);
+    // The token is live on the new worker again, and the replay has not finished.
+    reached(&mut steps, "credentials").await;
+    let icpt = s.icpt.clone();
+    let revoke = tokio::spawn(async move { icpt.revoke("c_ended").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    go.add_permits(1);
+
+    wait_available(&s).await;
+    tokio::time::timeout(Duration::from_secs(10), revoke)
+        .await
+        .expect("the revoke completes once the replay is done")
+        .unwrap();
+    assert!(s.icpt.token_for("c_ended").is_none());
+    let resp = forwarded(s.icpt.port(), &tok, "c_ended", http.port(), "/search?q=x").await;
+    assert!(resp.starts_with("HTTP/1.1 407"), "{resp}");
+    assert_eq!(fixture_requests(&fx), 0);
+}

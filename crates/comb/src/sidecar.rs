@@ -6,12 +6,17 @@
 //! worker's name lookups, and completes pending requests. If the worker dies, every HTTP tool reports
 //! `interceptor_unavailable` and tool children reach nothing (their scope admits only the proxy
 //! port); the harness restarts it **once**, announcing it, and then gives up.
+//!
+//! A restart fails closed. The new worker is not available, and holds no credential, until every
+//! intercept rule has been restored on it: rules are replayed first, credentials last, so a request
+//! that reaches it in between is answered `407` rather than forwarded past a rule. If a rule cannot
+//! be restored the proxy is stopped for the session instead of serving without it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +42,17 @@ const MAX_RESTARTS: u32 = 1;
 /// carrying no call id). Older unattributed events are evicted once full so repeated bad-auth
 /// traffic cannot grow `events[""]` without bound.
 const MAX_UNATTRIBUTED_EVENTS: usize = 256;
+
+/// Test hook: called with the name of each restart-replay step as it is reached, and awaited
+/// before the replay goes on. `launched`: the new worker is up and nothing is restored; `rules`:
+/// every rule is back and no credential is; `credentials`: both are back, the proxy not yet
+/// available.
+#[doc(hidden)]
+pub type ReplayHook = Arc<
+    dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Called with every proxy event as it arrives.
 pub type EventSink = Box<dyn Fn(&ProxyEvent) + Send + Sync>;
@@ -154,6 +170,9 @@ struct Live {
     writer: Option<FrameWriter<ChildStdin>>,
     child: Option<Child>,
     alive: bool,
+    /// A restarted worker is up but its rules and credentials are still being restored. Only the
+    /// replay itself may write to it; everything else sees the proxy as unavailable.
+    recovering: bool,
     restarts: u32,
 }
 
@@ -188,6 +207,14 @@ struct Inner {
     /// Requests held right now (US7).
     held: Mutex<Vec<HeldInfo>>,
     next_rule: AtomicU64,
+    /// The highest hold number any worker of this session has reported. A restarted worker is
+    /// told to continue after it, so a hold id never names two requests in one session.
+    hold_seq: AtomicU32,
+    /// Serialises credential changes (`issue`, `revoke`) against the restart replay: a revoke can
+    /// neither be lost to a worker that is not accepting it yet, nor undone by the replay
+    /// re-issuing a token it had snapshotted.
+    creds_gate: tokio::sync::Mutex<()>,
+    replay_hook: Mutex<Option<ReplayHook>>,
 }
 
 /// An installed intercept rule, as the harness tracks it.
@@ -255,6 +282,7 @@ impl Interceptor {
                 writer: None,
                 child: None,
                 alive: false,
+                recovering: false,
                 restarts: 0,
             }),
             pending: Mutex::new(HashMap::new()),
@@ -271,9 +299,12 @@ impl Interceptor {
             rules: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
             next_rule: AtomicU64::new(1),
+            hold_seq: AtomicU32::new(0),
+            creds_gate: tokio::sync::Mutex::new(()),
+            replay_hook: Mutex::new(None),
         });
         let me = Interceptor { inner };
-        me.launch().await?;
+        me.launch(false).await?;
         Ok(me)
     }
 
@@ -341,6 +372,7 @@ impl Interceptor {
 
     /// Mint a credential for `ctx`, register it with the worker, and wait for the ack.
     pub async fn issue(&self, ctx: WireCtx) -> Result<String, InterceptError> {
+        let _gate = self.inner.creds_gate.lock().await;
         let token = mint_token();
         let token_for_msg = token.clone();
         let ctx_for_msg = ctx.clone();
@@ -368,7 +400,11 @@ impl Interceptor {
     }
 
     /// Revoke the credential issued for `call_id`. A dead worker has no credentials to revoke.
+    ///
+    /// Waits out a restart replay in progress: revoking in the middle of one would either reach a
+    /// worker that does not hold the token yet, or be undone when the replay re-issues it.
     pub async fn revoke(&self, call_id: &str) {
+        let _gate = self.inner.creds_gate.lock().await;
         let Some(token) = self
             .inner
             .tokens
@@ -611,8 +647,21 @@ impl Interceptor {
                     _ => Vec::new(),
                 };
                 // Count each match once: a hold on `held`; a modify or a drop on `rule_fired`. A held
-                // request later dropped by the model reports `drop_held`, which is not a new match.
-                let counts = ev.kind == K::Held || ev.detail["action"] != "drop_held";
+                // request later dropped by the model reports `drop_held`, which is not a new match;
+                // neither is a hold that ended without a decision (its credential was revoked, or
+                // its client went away), which only stops being held.
+                let action = ev.detail["action"].as_str().unwrap_or("");
+                let hold_ended = matches!(action, "hold_revoked" | "hold_abandoned");
+                if hold_ended {
+                    if let Some(h) = ev.detail["hold_id"].as_str() {
+                        self.inner
+                            .held
+                            .lock()
+                            .expect("held lock")
+                            .retain(|x| x.hold_id != h);
+                    }
+                }
+                let counts = ev.kind == K::Held || !(action == "drop_held" || hold_ended);
                 if counts {
                     let mut rules = self.inner.rules.lock().expect("rules lock");
                     for r in rules.iter_mut().filter(|r| ids.contains(&r.id)) {
@@ -696,6 +745,7 @@ impl Interceptor {
         let _ = self.write(&ToWorker::Shutdown, &[]).await;
         let mut live = self.inner.live.lock().await;
         live.alive = false;
+        live.recovering = false;
         live.writer = None;
         if let Some(mut child) = live.child.take() {
             if tokio::time::timeout(Duration::from_secs(2), child.wait())
@@ -713,6 +763,23 @@ impl Interceptor {
         let mut live = self.inner.live.lock().await;
         if let Some(child) = live.child.as_mut() {
             let _ = child.kill().await;
+        }
+    }
+
+    /// Test hook: pause the restart replay at each step (see [`ReplayHook`]).
+    #[doc(hidden)]
+    pub fn set_replay_hook_for_test(&self, hook: ReplayHook) {
+        *self.inner.replay_hook.lock().expect("replay hook lock") = Some(hook);
+    }
+
+    /// Test hook: replace the stored spec of rule `rule_id`, so that replaying it to a restarted
+    /// worker can be made to fail.
+    #[doc(hidden)]
+    pub fn set_rule_spec_for_test(&self, rule_id: &str, spec: serde_json::Value) {
+        for r in self.inner.rules.lock().expect("rules lock").iter_mut() {
+            if r.id == rule_id {
+                r.spec = spec.clone();
+            }
         }
     }
 
@@ -750,6 +817,18 @@ impl Interceptor {
         segs: &[&[u8]],
         timeout: Duration,
     ) -> Result<Reply, InterceptError> {
+        self.request_as(make_msg, segs, timeout, false).await
+    }
+
+    /// [`Self::request`]; with `replaying`, the request may go to a worker that is still being
+    /// restored (the restart replay's own frames).
+    async fn request_as(
+        &self,
+        make_msg: impl FnOnce(u64) -> ToWorker,
+        segs: &[&[u8]],
+        timeout: Duration,
+        replaying: bool,
+    ) -> Result<Reply, InterceptError> {
         let req_id = self.next_req();
         let rx = self.expect(req_id);
         let _guard = PendingGuard {
@@ -757,7 +836,7 @@ impl Interceptor {
             req_id,
         };
         let msg = make_msg(req_id);
-        self.write(&msg, segs).await?;
+        self.write_as(&msg, segs, replaying).await?;
         self.await_reply(req_id, rx, timeout).await
     }
 
@@ -786,11 +865,24 @@ impl Interceptor {
     }
 
     async fn write(&self, msg: &ToWorker, segs: &[&[u8]]) -> Result<(), InterceptError> {
+        self.write_as(msg, segs, false).await
+    }
+
+    /// Write a frame. A worker that is being restored after a restart takes frames only from the
+    /// replay (`replaying`) and for answers to its own questions; to everyone else it is not running.
+    async fn write_as(
+        &self,
+        msg: &ToWorker,
+        segs: &[&[u8]],
+        replaying: bool,
+    ) -> Result<(), InterceptError> {
         let mut live = self.inner.live.lock().await;
-        if !live.alive {
-            return Err(InterceptError::Unavailable(
-                "the proxy worker is not running".into(),
-            ));
+        if !(live.alive || (replaying && live.recovering)) {
+            return Err(InterceptError::Unavailable(if live.recovering {
+                "the proxy worker is restarting".into()
+            } else {
+                "the proxy worker is not running".into()
+            }));
         }
         let Some(w) = live.writer.as_mut() else {
             return Err(InterceptError::Unavailable(
@@ -799,6 +891,7 @@ impl Interceptor {
         };
         if let Err(e) = w.write(msg, segs).await {
             live.alive = false;
+            live.recovering = false;
             return Err(InterceptError::Unavailable(format!("control channel: {e}")));
         }
         Ok(())
@@ -807,13 +900,17 @@ impl Interceptor {
     /// Spawn the worker, hand it fd 3, send `init`, await `hello`, and start the reader. Boxed with
     /// an explicit `Send`: the reader it starts can call it again (the one restart), and a recursive
     /// `async fn` has no nameable type for the compiler to prove that of.
+    ///
+    /// With `recovering` the worker comes up unavailable (`Live::recovering`): the caller restores
+    /// its rules and credentials, and only then marks it alive.
     fn launch(
         &self,
+        recovering: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(self.launch_inner())
+        Box::pin(self.launch_inner(recovering))
     }
 
-    async fn launch_inner(&self) -> Result<(), String> {
+    async fn launch_inner(&self, recovering: bool) -> Result<(), String> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
 
@@ -867,6 +964,7 @@ impl Interceptor {
                 &ToWorker::Init {
                     session_id: self.inner.cfg.session_id.clone(),
                     http_scope: self.http_scope(),
+                    hold_seq: self.inner.hold_seq.load(Ordering::Relaxed),
                 },
                 &[],
             )
@@ -879,6 +977,14 @@ impl Interceptor {
         let hello = tokio::time::timeout(HELLO_TIMEOUT, reader.read::<FromWorker>()).await;
         match hello {
             Ok(Ok(Some((FromWorker::Hello { ca_cert_pem, .. }, _)))) => {
+                // `ca_bundle` is fixed at start while a restarted worker mints a CA from the
+                // *current* scope, so a scope whose `inspect` had been emptied since would fail
+                // here ("sent no CA certificate"). That cannot happen today: the only caller of
+                // `update_scope` is a consented grant (or its expiry), a grant's delta carries
+                // targets and methods only, and `inspect` is copied unchanged from the base
+                // policy on every recompile. Refusing to start is also the fail-closed answer if
+                // it ever does: children were told to trust a bundle that would no longer be
+                // written.
                 if let Some(bundle_path) = self.inner.cfg.ca_bundle.clone() {
                     let Some(pem) = ca_cert_pem.clone() else {
                         let _ = child.kill().await;
@@ -916,7 +1022,8 @@ impl Interceptor {
             let mut live = self.inner.live.lock().await;
             live.writer = Some(writer);
             live.child = Some(child);
-            live.alive = true;
+            live.alive = !recovering;
+            live.recovering = recovering;
         }
         let me = self.clone();
         tokio::spawn(async move { me.read_loop(reader).await });
@@ -1053,7 +1160,7 @@ impl Interceptor {
                             admitted: false,
                         },
                     };
-                    let _ = me.write(&reply, &[]).await;
+                    let _ = me.write_as(&reply, &[], true).await;
                 });
             }
             FromWorker::FuzzDone {
@@ -1083,6 +1190,9 @@ impl Interceptor {
                 summary,
                 deadline,
             } => {
+                if let Some(n) = crate::worker::rules::hold_number(&hold_id) {
+                    self.inner.hold_seq.fetch_max(n, Ordering::Relaxed);
+                }
                 self.inner.held.lock().expect("held lock").push(HeldInfo {
                     hold_id,
                     summary: bee_core::safe_text::safe_line(&summary).into_owned(),
@@ -1112,6 +1222,7 @@ impl Interceptor {
                 return; // an orderly shutdown
             }
             live.alive = false;
+            live.recovering = false;
             live.writer = None;
             if let Some(mut c) = live.child.take() {
                 let _ = c.kill().await;
@@ -1132,57 +1243,142 @@ impl Interceptor {
             );
             return;
         }
+        // From here to the end of the replay no credential may be issued or revoked: an `issue` or
+        // `revoke` already waiting on the dead worker was woken by the clear above and lets go.
+        let _gate = self.inner.creds_gate.lock().await;
         self.inner.live.lock().await.restarts += 1;
         self.notice("the HTTP interception proxy exited; restarting it once".into());
-        match self.launch().await {
+        if let Err(e) = self.launch(true).await {
+            self.inner.listener.lock().expect("listener lock").take();
+            self.notice(format!(
+                "the HTTP interception proxy could not be restarted ({e}); HTTP tools are \
+                 unavailable for the rest of this session"
+            ));
+            return;
+        }
+        match self.replay().await {
             Ok(()) => {
-                // Re-issue the credentials of calls still in flight.
-                let issued: Vec<(String, WireCtx)> = self
-                    .inner
-                    .issued
-                    .lock()
-                    .expect("issued lock")
-                    .iter()
-                    .map(|(t, c)| (t.clone(), c.clone()))
-                    .collect();
-                for (token, ctx) in issued {
-                    let _ = self
-                        .request(
-                            |req_id| ToWorker::CredsIssue { req_id, token, ctx },
-                            &[],
-                            ACK_TIMEOUT,
-                        )
-                        .await;
-                }
-                // Replay active intercept rules onto the restarted worker.
-                let rules: Vec<RuleInfo> = self.inner.rules.lock().expect("rules lock").clone();
-                for r in rules {
-                    if let Err(e) = self
-                        .request(
-                            |req_id| ToWorker::RuleAdd {
-                                req_id,
-                                rule: r.spec,
-                            },
-                            &[],
-                            ACK_TIMEOUT,
-                        )
-                        .await
-                    {
-                        self.notice(format!(
-                            "could not restore intercept rule {} after proxy restart: {e}",
-                            r.id
-                        ));
-                    }
+                let mut live = self.inner.live.lock().await;
+                // Unless the new worker died during the replay (its own reader saw to that).
+                if live.recovering {
+                    live.recovering = false;
+                    live.alive = true;
                 }
             }
-            Err(e) => {
-                self.inner.listener.lock().expect("listener lock").take();
+            Err(why) => self.stop_unrestored(why).await,
+        }
+    }
+
+    /// Restore a restarted worker: every intercept rule, then every live credential.
+    ///
+    /// The order is the guarantee. The worker accepts connections from its `hello` on, but until a
+    /// credential is re-issued it answers each one `407`; so no request can be forwarded before
+    /// the rule that should drop, hold or rewrite it is back. A rule that cannot be restored ends
+    /// the replay with no credential issued.
+    async fn replay(&self) -> Result<(), String> {
+        self.replay_step("launched").await;
+        let rules: Vec<RuleInfo> = self.inner.rules.lock().expect("rules lock").clone();
+        for r in rules {
+            self.request_as(
+                |req_id| ToWorker::RuleAdd {
+                    req_id,
+                    rule: r.spec,
+                },
+                &[],
+                ACK_TIMEOUT,
+                true,
+            )
+            .await
+            .map_err(|e| format!("intercept rule {} could not be restored ({e})", r.id))?;
+        }
+        self.replay_step("rules").await;
+        // The credentials of calls still in flight. The snapshot cannot go stale: `issue` and
+        // `revoke` wait on the gate `on_death` holds, so a token revoked before the snapshot is
+        // not in it, and one revoked after it is revoked on this worker once the replay is done.
+        let issued: Vec<(String, WireCtx)> = self
+            .inner
+            .issued
+            .lock()
+            .expect("issued lock")
+            .iter()
+            .map(|(t, c)| (t.clone(), c.clone()))
+            .collect();
+        for (token, ctx) in issued {
+            let call_id = ctx.call_id.clone();
+            // A credential that is not restored leaves its call with 407s: closed, not open.
+            if let Err(e) = self
+                .request_as(
+                    |req_id| ToWorker::CredsIssue { req_id, token, ctx },
+                    &[],
+                    ACK_TIMEOUT,
+                    true,
+                )
+                .await
+            {
                 self.notice(format!(
-                    "the HTTP interception proxy could not be restarted ({e}); HTTP tools are \
-                 unavailable for the rest of this session"
-                ))
+                    "could not restore the proxy credential of call {call_id} after the restart \
+                     ({e}); its traffic will be refused"
+                ));
             }
         }
+        self.replay_step("credentials").await;
+        Ok(())
+    }
+
+    async fn replay_step(&self, step: &'static str) {
+        let hook = self
+            .inner
+            .replay_hook
+            .lock()
+            .expect("replay hook lock")
+            .clone();
+        if let Some(hook) = hook {
+            hook(step).await;
+        }
+    }
+
+    /// The restarted worker does not hold every rule: stop it rather than let it serve. No
+    /// credential was issued to it, so nothing has been forwarded past the missing rule; stopping
+    /// keeps a later `issue` from changing that. The rules are forgotten with it, so
+    /// `rules_and_holds` does not go on reporting rules nothing enforces.
+    async fn stop_unrestored(&self, why: String) {
+        {
+            let mut live = self.inner.live.lock().await;
+            live.alive = false;
+            live.recovering = false;
+            live.writer = None;
+            if let Some(mut c) = live.child.take() {
+                let _ = c.kill().await;
+            }
+        }
+        self.inner.pending.lock().expect("pending lock").clear();
+        self.inner.held.lock().expect("held lock").clear();
+        let lost: Vec<String> = std::mem::take(&mut *self.inner.rules.lock().expect("rules lock"))
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        // Already given up on: the new worker died mid-replay and its reader announced that.
+        if self
+            .inner
+            .listener
+            .lock()
+            .expect("listener lock")
+            .take()
+            .is_none()
+        {
+            return;
+        }
+        self.notice(format!(
+            "the HTTP interception proxy was restarted, but {why}; it has been stopped rather \
+             than serve traffic without its intercept rules. HTTP tools are unavailable for the \
+             rest of this session, tool children can reach no network, and no intercept rule is \
+             active any more (was: {})",
+            if lost.is_empty() {
+                "none".to_string()
+            } else {
+                lost.join(", ")
+            }
+        ));
     }
 
     fn notice(&self, msg: String) {

@@ -43,6 +43,7 @@ fn parent_http() -> HttpPolicy {
             max_requests_per_run: 2000,
             max_body_bytes: 1 << 24,
             store_cap_bytes: 1 << 31,
+            ..HttpLimits::default()
         },
     }
 }
@@ -193,6 +194,7 @@ fn limits_le(p: HttpLimits) -> impl Strategy<Value = HttpLimits> {
                     max_requests_per_run,
                     max_body_bytes,
                     store_cap_bytes,
+                    ..HttpLimits::default()
                 }
             },
         )
@@ -247,7 +249,7 @@ proptest! {
         parent_e in subset_of(&pool()),
         child_t in subset_of(&pool()),
         child_e in subset_of(&pool()),
-        child_limits in limits_le(HttpLimits { rps: 20, concurrency: 8, max_requests_per_run: 4000, max_body_bytes: 1 << 25, store_cap_bytes: 1 << 32 }),
+        child_limits in limits_le(HttpLimits { rps: 20, concurrency: 8, max_requests_per_run: 4000, max_body_bytes: 1 << 25, store_cap_bytes: 1 << 32, ..HttpLimits::default() }),
         child_absent in any::<bool>(),
     ) {
         let parent_e: Vec<HostPort> = parent_e.into_iter().filter(|e| !parent_t.iter().any(|t| t.host == e.host)).collect();

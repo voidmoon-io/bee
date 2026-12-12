@@ -889,3 +889,150 @@ async fn unattributed_407_events_are_bounded_in_memory() {
         evs.len()
     );
 }
+
+// ── review of #164 ───────────────────────────────────────────────────────────────────────────────
+
+/// A passthrough tunnel belongs to the credential that opened it: revoking the token closes it,
+/// rather than leaving it to move bytes until one side hangs up.
+#[tokio::test]
+async fn revoking_a_credential_closes_its_open_tunnel() {
+    let (_, https, _fx) = vuln_target::start_with(true);
+    let https = https.unwrap();
+    let p = Proxy::start(
+        scope(
+            &format!(
+                "targets = [\"app.test:1\"]\negress = [\"egress.test:{}\"]",
+                https.port()
+            ),
+            &[("app.test", "127.0.0.9"), ("egress.test", "127.0.0.1")],
+        ),
+        names_resolver(&[("egress.test", "127.0.0.1")]),
+    )
+    .await;
+    let tok = p.cred("toolu_rv").await;
+    let (mut tls, _) = connect_tls(
+        p.addr(),
+        &format!("egress.test:{}", https.port()),
+        "egress.test",
+        &basic("toolu_rv", &tok),
+        None,
+    )
+    .await;
+
+    // The tunnel is open and idle: neither side is about to close it.
+    let mut b = [0u8; 64];
+    let idle = tokio::time::timeout(Duration::from_millis(300), tls.read(&mut b)).await;
+    assert!(idle.is_err(), "the tunnel stays open while the call lives");
+
+    p.icpt.revoke("toolu_rv").await;
+
+    // Closed by the proxy: EOF or a reset, promptly, with no help from the client or the upstream.
+    let closed = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut b))
+        .await
+        .expect("the tunnel closes when its credential is revoked");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+
+    let mut outcome = None;
+    for _ in 0..100 {
+        outcome = p.icpt.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT outcome FROM tunnels WHERE call_id = 'toolu_rv'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        });
+        if outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(outcome.as_deref(), Some("credential_revoked"));
+    assert!(
+        p.events("toolu_rv", ProxyEventKind::RefusedBadCredential)
+            .await
+    );
+}
+
+/// The first-byte timeout comes from `[policy.http.limits]`, and a `504` from it is recorded as a
+/// request that was sent — the upstream had it, and may have acted on it.
+#[tokio::test]
+async fn a_silent_upstream_gets_504_at_the_configured_timeout_and_is_recorded_as_sent() {
+    // An upstream that reads the whole request and then never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut c, _) = silent.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let _ = got_tx.send(());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+
+    let p = Proxy::start(
+        scope(
+            &format!(
+                "targets = [\"127.0.0.1:{port}\"]\n[policy.http.limits]\nresponse_timeout_s = 1"
+            ),
+            &[],
+        ),
+        names_resolver(&[]),
+    )
+    .await;
+    assert_eq!(p.icpt.http_scope().limits.response_timeout_s, 1);
+    assert_eq!(
+        p.icpt.http_scope().limits.connect_timeout_s,
+        15,
+        "the default stands"
+    );
+    let tok = p.cred("toolu_slow").await;
+
+    let t0 = std::time::Instant::now();
+    let resp = through(
+        p.addr(),
+        get(
+            &format!("http://127.0.0.1:{port}/order"),
+            Some(&basic("toolu_slow", &tok)),
+        ),
+    )
+    .await;
+    let took = t0.elapsed();
+    assert_eq!(status(&resp), 504, "{resp}");
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(8),
+        "the configured 1s, not the default 60s: {took:?}"
+    );
+    got_rx.await.expect("the upstream did receive the request");
+    assert!(resp.contains("sent upstream"), "{resp}");
+
+    let mut outcome = None;
+    for _ in 0..100 {
+        outcome = p.icpt.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT outcome FROM exchanges WHERE call_id = 'toolu_slow'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        });
+        if outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let outcome = outcome.expect("the exchange is recorded");
+    assert!(
+        outcome.contains("sent upstream") && outcome.contains("may have been processed"),
+        "{outcome}"
+    );
+}

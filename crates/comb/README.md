@@ -25,6 +25,10 @@ inspect = ["app.example.com"]                         # TLS-decrypted (needs the
 ```
 
 The pacing limits (`rps`, `concurrency`, `max_requests_per_run`, store cap) are the same keys bee reads.
+So are the two upstream timeouts for forwarded traffic: `connect_timeout_s` (default 15) and
+`response_timeout_s` (default 60) — how long a request may go with neither upload progress nor
+response headers. Raise the latter for long-poll endpoints; a streaming response body is never cut
+off, and a `504` from it is recorded as a request that was already sent.
 
 ## `comb serve`
 

@@ -13,24 +13,36 @@
 //! reveals whether a source exists: the body is read under a listener-wide size cap and a read
 //! timeout, then authentication runs, and an unknown source answers exactly like a known source
 //! with a wrong credential (`401`). Failed attempts are counted per peer address in their own
-//! limiter; the per-source rate limit is charged only after authentication and after the replay
-//! check, so neither an unauthenticated flood nor a replayed capture can use up a source's window.
+//! limiter; the per-source rate limit is charged last, after authentication, the replay check
+//! and validation of the event name and JSON body, and only when the event has a place in the
+//! queue. So neither an unauthenticated flood, nor a replayed capture, nor a signed request made
+//! invalid by changing its unsigned headers can use up a source's window.
 //!
 //! **Replay.** Each source remembers, for `replay_window_secs`, the digest of every signed
-//! message it accepted and (when `delivery_id_header` is set) the sender's delivery ID, and
-//! rejects a repeat with `409`. The memory is bounded and lives in this process only. Senders
-//! that sign a timestamp can be configured with `timestamp_header` + `signed_payload`, which
-//! also rejects captures older than `timestamp_tolerance_secs` across restarts.
+//! message it has seen and (when `delivery_id_header` is set) the sender's delivery ID, and
+//! rejects a repeat with `409`. A message is forgotten again only when it was turned away for a
+//! reason its sender is expected to retry (`429` rate limited, `503` queue full); one that
+//! authenticated but was malformed stays remembered. The memory is bounded and lives in this
+//! process only. Senders that sign a timestamp can be configured with `timestamp_header` +
+//! `signed_payload`, which also rejects captures older than `timestamp_tolerance_secs` across
+//! restarts; the replay memory of such a source always outlasts the period a signed timestamp
+//! stays acceptable.
+//!
+//! **Connections.** At most `max_connections` are served at once and at most
+//! `max_connections_per_peer` of them for one peer address, so one address cannot hold every
+//! slot. A connection that times out or breaks before a complete request head arrived counts as
+//! a failed attempt for its peer.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -53,6 +65,8 @@ pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 
 /// Default cap on concurrently served connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Default cap on concurrently served connections from one peer address.
+pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: usize = 32;
 /// Default time allowed for a client to send its request headers, in seconds.
 pub const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 10;
 /// Default time allowed for a client to send its request body, in seconds.
@@ -77,6 +91,20 @@ const REPLAY_MEMORY_MAX_KEYS: usize = 65_536;
 const FAILED_AUTH_MAX_TRACKED_PEERS: usize = 16_384;
 /// Longest delivery ID accepted from `delivery_id_header`.
 const MAX_DELIVERY_ID_BYTES: usize = 256;
+/// Seconds by which the replay memory of a timestamp-signed source must outlast twice the
+/// timestamp tolerance. A timestamp is acceptable for `2 * tolerance + 1` seconds (the comparison
+/// is inclusive and in whole seconds); the rest of the margin covers the wall clock, which the
+/// tolerance is measured on, being adjusted relative to the monotonic clock that ages the memory.
+const REPLAY_WINDOW_MARGIN_SECS: u64 = 60;
+/// Longest bearer token, configured or presented. Every request hashes exactly this many bytes
+/// for the bearer comparison, whatever it sent and whatever source it named.
+const MAX_BEARER_TOKEN_BYTES: usize = 4096;
+/// Longest value read from a timestamp header (a `u64` has at most 20 digits).
+const MAX_TIMESTAMP_HEADER_BYTES: usize = 20;
+
+fn default_max_connections_per_peer() -> usize {
+    DEFAULT_MAX_CONNECTIONS_PER_PEER
+}
 
 fn default_max_connections() -> usize {
     DEFAULT_MAX_CONNECTIONS
@@ -125,6 +153,12 @@ pub struct WebhookConfig {
     /// listen backlog.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Maximum concurrently served connections from one peer address (default 32); further
+    /// connections from that address are closed at once. IPv6 peers are grouped by /64. `0`
+    /// removes the per-peer cap: use that behind a reverse proxy, where every connection comes
+    /// from the proxy's address.
+    #[serde(default = "default_max_connections_per_peer")]
+    pub max_connections_per_peer: usize,
     /// Seconds a client has to send its request headers (default 10).
     #[serde(default = "default_header_read_timeout_secs")]
     pub header_read_timeout_secs: u64,
@@ -134,9 +168,10 @@ pub struct WebhookConfig {
     /// Overall lifetime of one connection in seconds (default 60).
     #[serde(default = "default_connection_timeout_secs")]
     pub connection_timeout_secs: u64,
-    /// Failed requests (bad credentials, unknown source, malformed or stalled body, replay) one
-    /// peer address may make per `auth_failure_limit_window_secs` before it is refused with
-    /// `429` without its body being read (default 30). IPv6 peers are grouped by /64. `0`
+    /// Failed requests (bad credentials, unknown source, malformed or stalled body, replay,
+    /// request head that never completed) one peer address may make per
+    /// `auth_failure_limit_window_secs` before it is refused with `429` without its body being
+    /// read (default 30). IPv6 peers are grouped by /64. `0`
     /// disables the limit: use that behind a reverse proxy, where every request shares the
     /// proxy's address and the limit would let one caller lock out the rest.
     #[serde(default = "default_auth_failure_limit_max_requests")]
@@ -184,12 +219,14 @@ pub struct WebhookSourceConfig {
     /// signature, so it supplements the signed-message digest memory rather than replacing it.
     #[serde(default)]
     pub delivery_id_header: Option<String>,
-    /// Seconds an accepted delivery is remembered so a repeat is rejected with `409`: the digest
-    /// of the signed message (the body, plus the timestamp for timestamp-signed sources) and the
+    /// Seconds a delivery is remembered so a repeat is rejected with `409`: the digest of the
+    /// signed message (the body, plus the timestamp for timestamp-signed sources) and the
     /// delivery ID when `delivery_id_header` is set. Defaults to 300 for `hmac_sha256` sources
-    /// and for any source with `delivery_id_header` (twice `timestamp_tolerance_secs` if that is
-    /// larger), and to `0` (off) for plain `bearer` sources, where a captured request already
-    /// contains the token. `0` turns replay memory off.
+    /// and for any source with `delivery_id_header`, and to `0` (off) for plain `bearer`
+    /// sources, where a captured request already contains the token. `0` turns replay memory
+    /// off. A timestamp-signed source needs at least twice `timestamp_tolerance_secs` plus 60
+    /// (the default is raised to that), so a message is still remembered for as long as its
+    /// timestamp is acceptable.
     #[serde(default)]
     pub replay_window_secs: Option<u64>,
 }
@@ -385,8 +422,9 @@ impl WebhookConfig {
                     ));
                 }
             }
-            // Twice the timestamp tolerance for timestamp-signed sources: a message stamped at
-            // the far edge of the tolerance stays acceptable for that long after first use.
+            // For timestamp-signed sources: a message stamped at the far edge of the tolerance
+            // stays acceptable for just over twice the tolerance after first use, and the memory
+            // must outlast that.
             let mut min_replay_window_secs = 0u64;
 
             let resolved_auth = match &src.auth {
@@ -425,7 +463,10 @@ impl WebhookConfig {
                         }
                     };
                     if let Some(scheme) = &timestamp {
-                        min_replay_window_secs = scheme.tolerance_secs.saturating_mul(2);
+                        min_replay_window_secs = scheme
+                            .tolerance_secs
+                            .saturating_mul(2)
+                            .saturating_add(REPLAY_WINDOW_MARGIN_SECS);
                     }
                     let secret =
                         resolve_secret(&src.name, secret_env, &mut lookup_env, &mut errors);
@@ -453,9 +494,18 @@ impl WebhookConfig {
                     let require_bearer_prefix = header_name == "authorization";
                     let secret =
                         resolve_secret(&src.name, secret_env, &mut lookup_env, &mut errors);
+                    let secret = secret.filter(|bytes| {
+                        let fits = bytes.len() <= MAX_BEARER_TOKEN_BYTES;
+                        if !fits {
+                            errors.push(format!(
+                                "webhook source '{}' bearer token must be at most {MAX_BEARER_TOKEN_BYTES} bytes",
+                                src.name
+                            ));
+                        }
+                        fits
+                    });
                     secret.map(|bytes| ResolvedAuth::Bearer {
-                        token_sha256: sha256_array(&bytes),
-                        token_len: bytes.len(),
+                        token_digest: bearer_token_digest(&bytes),
                         header: header_name,
                         require_bearer_prefix,
                     })
@@ -484,7 +534,8 @@ impl WebhookConfig {
             if replay_window_secs < min_replay_window_secs {
                 errors.push(format!(
                     "webhook source '{}' replay_window_secs must be >= {min_replay_window_secs} \
-                     (twice timestamp_tolerance_secs) for a timestamp-signed source",
+                     (twice timestamp_tolerance_secs plus {REPLAY_WINDOW_MARGIN_SECS}) for a \
+                     timestamp-signed source",
                     src.name
                 ));
             }
@@ -529,6 +580,7 @@ impl WebhookConfig {
                 listener_max_body_bytes,
                 limits: WebhookLimits {
                     max_connections: self.max_connections,
+                    max_connections_per_peer: self.max_connections_per_peer,
                     header_read_timeout: Duration::from_secs(self.header_read_timeout_secs),
                     body_read_timeout: Duration::from_secs(self.body_read_timeout_secs),
                     connection_timeout: Duration::from_secs(self.connection_timeout_secs),
@@ -536,6 +588,7 @@ impl WebhookConfig {
                 failed_auth: FailedAuthLimiter::new(
                     self.auth_failure_limit_max_requests,
                     Duration::from_secs(self.auth_failure_limit_window_secs),
+                    FAILED_AUTH_MAX_TRACKED_PEERS,
                 ),
             })
         } else {
@@ -550,6 +603,8 @@ impl WebhookConfig {
 pub struct WebhookLimits {
     /// Maximum concurrently served connections.
     pub max_connections: usize,
+    /// Maximum concurrently served connections from one peer address; `0` for no per-peer cap.
+    pub max_connections_per_peer: usize,
     /// Time a client has to send its request headers.
     pub header_read_timeout: Duration,
     /// Time a client has to send its request body.
@@ -685,8 +740,8 @@ enum ResolvedAuth {
         timestamp: Option<TimestampScheme>,
     },
     Bearer {
-        token_sha256: [u8; 32],
-        token_len: usize,
+        /// [`bearer_token_digest`] of the configured token.
+        token_digest: [u8; 32],
         header: String,
         require_bearer_prefix: bool,
     },
@@ -741,6 +796,28 @@ fn decoy_mac(body: &[u8]) {
     std::hint::black_box(hmac_sha256(DECOY_MAC_KEY, body));
 }
 
+/// Digest a bearer token for comparison. The work is the same for every input: the token's
+/// length and exactly [`MAX_BEARER_TOKEN_BYTES`] bytes (the token, cut or zero-padded to that
+/// size) are hashed. The length is part of the digest, so a longer token never matches a
+/// configured one, which is at most that long.
+fn bearer_token_digest(token: &[u8]) -> [u8; 32] {
+    let mut padded = [0u8; MAX_BEARER_TOKEN_BYTES];
+    let used = token.len().min(MAX_BEARER_TOKEN_BYTES);
+    padded[..used].copy_from_slice(&token[..used]);
+    let mut hasher = Sha256::new();
+    hasher.update((token.len() as u64).to_le_bytes());
+    hasher.update(padded);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// The bearer digest computed for requests that have no bearer token to check (unknown source,
+/// HMAC source), so every request costs one whatever it targets.
+fn decoy_bearer_digest() {
+    std::hint::black_box(bearer_token_digest(&[]));
+}
+
 impl ResolvedAuth {
     fn verify(&self, headers: &HeaderMap, body: &[u8], now_unix: i64) -> AuthOutcome {
         match self {
@@ -758,8 +835,14 @@ impl ResolvedAuth {
                         _ => Some(raw_val),
                     })
                     .and_then(decode_hex_32);
+                decoy_bearer_digest();
                 let signed_timestamp = timestamp.as_ref().and_then(|scheme| {
-                    let raw = headers.get(scheme.header.as_str())?.to_str().ok()?.trim();
+                    let value = headers.get(scheme.header.as_str())?;
+                    // Checked on the raw value so an oversized header is not scanned at all.
+                    if value.len() > MAX_TIMESTAMP_HEADER_BYTES {
+                        return None;
+                    }
+                    let raw = value.to_str().ok()?.trim();
                     let digits_only = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
                     let unix = digits_only.then(|| raw.parse::<i64>().ok()).flatten()?;
                     Some((raw, unix))
@@ -800,28 +883,25 @@ impl ResolvedAuth {
                 }
             }
             Self::Bearer {
-                token_sha256,
-                token_len,
+                token_digest,
                 header,
                 require_bearer_prefix,
             } => {
                 decoy_mac(body);
-                let Some(raw_val) = headers.get(header.as_str()).and_then(|v| v.to_str().ok())
-                else {
-                    return AuthOutcome::Invalid;
-                };
-                let token = if *require_bearer_prefix {
-                    match raw_val.strip_prefix("Bearer ") {
-                        Some(t) => t,
-                        None => return AuthOutcome::Invalid,
-                    }
-                } else {
-                    raw_val
-                };
-                let provided_hash = sha256_array(token.as_bytes());
-                let hash_eq = constant_time_eq_32(token_sha256, &provided_hash);
-                let len_eq = *token_len == token.len();
-                if hash_eq & len_eq {
+                // A missing or malformed header is digested as an empty token, so the work does
+                // not depend on what the caller sent.
+                let token = headers
+                    .get(header.as_str())
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw_val| {
+                        if *require_bearer_prefix {
+                            raw_val.strip_prefix("Bearer ")
+                        } else {
+                            Some(raw_val)
+                        }
+                    });
+                let provided_digest = bearer_token_digest(token.unwrap_or("").as_bytes());
+                if constant_time_eq_32(token_digest, &provided_digest) & token.is_some() {
                     AuthOutcome::Verified {
                         replay_digest: sha256_array(body),
                     }
@@ -842,15 +922,30 @@ enum ReplayKey {
     DeliveryId(String),
 }
 
-/// Bounded, time-windowed memory of accepted deliveries for one source.
+/// The keys one request reserved in a [`ReplayMemory`], for giving them back.
+#[derive(Debug)]
+struct ReplayReservation {
+    seqs: Vec<u64>,
+}
+
+/// Bounded, time-windowed memory of deliveries seen by one source.
+///
+/// `seen` and `order` always describe the same set of live keys: every key in `seen` has exactly
+/// one entry in `order`, under the sequence number `seen` holds for it, and the reverse.
+/// Capacity is therefore counted on live keys only.
 #[derive(Debug)]
 struct ReplayMemory {
     window: Duration,
     max_keys: usize,
-    seen: HashMap<ReplayKey, Instant>,
-    /// Insertion order, for expiry and for forgetting the oldest key when full. An entry whose
-    /// instant no longer matches `seen` was released or re-reserved and is ignored.
-    order: VecDeque<(Instant, ReplayKey)>,
+    /// Live key -> sequence number of the reservation that holds it.
+    seen: HashMap<ReplayKey, u64>,
+    /// Live reservations in the order they were made, for expiry and for forgetting the oldest
+    /// key when full.
+    order: BTreeMap<u64, (Instant, ReplayKey)>,
+    next_seq: u64,
+    /// Latest time passed to `reserve`. Times are clamped to it so `order` is chronological even
+    /// when two requests sample the clock in one order and take the lock in the other.
+    latest: Option<Instant>,
 }
 
 impl ReplayMemory {
@@ -859,46 +954,62 @@ impl ReplayMemory {
             window,
             max_keys: max_keys.max(1),
             seen: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+            latest: None,
         }
     }
 
     fn forget_oldest(&mut self) {
-        if let Some((at, key)) = self.order.pop_front() {
-            if self.seen.get(&key) == Some(&at) {
-                self.seen.remove(&key);
-            }
+        if let Some((_, (_, key))) = self.order.pop_first() {
+            self.seen.remove(&key);
         }
     }
 
-    /// Record `keys` unless any of them was already seen within the window. Returns `false`
+    /// Record `keys` unless any of them was already seen within the window. Returns `None`
     /// (recording nothing) for a repeat.
-    fn reserve(&mut self, now: Instant, keys: &[ReplayKey]) -> bool {
-        while let Some((at, _)) = self.order.front() {
+    fn reserve(&mut self, now: Instant, keys: &[ReplayKey]) -> Option<ReplayReservation> {
+        let now = self.latest.map_or(now, |latest| latest.max(now));
+        self.latest = Some(now);
+        while let Some((_, (at, _))) = self.order.first_key_value() {
             if now.duration_since(*at) < self.window {
                 break;
             }
             self.forget_oldest();
         }
         if keys.iter().any(|key| self.seen.contains_key(key)) {
-            return false;
+            return None;
         }
+        let mut seqs = Vec::with_capacity(keys.len());
         for key in keys {
+            if self.seen.contains_key(key) {
+                // The same key twice in one request: one reservation holds it.
+                continue;
+            }
             while self.order.len() >= self.max_keys {
                 self.forget_oldest();
             }
-            self.seen.insert(key.clone(), now);
-            self.order.push_back((now, key.clone()));
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.seen.insert(key.clone(), seq);
+            self.order.insert(seq, (now, key.clone()));
+            seqs.push(seq);
         }
-        true
+        debug_assert_eq!(self.seen.len(), self.order.len());
+        Some(ReplayReservation { seqs })
     }
 
-    /// Forget `keys` again: the delivery they were reserved for was not accepted after all, so
-    /// the sender's retry must not be treated as a replay.
-    fn release(&mut self, keys: &[ReplayKey]) {
-        for key in keys {
-            self.seen.remove(key);
+    /// Forget what `reservation` recorded: the delivery was turned away for a reason its sender
+    /// is expected to retry, so the retry must not be treated as a replay. Only this
+    /// reservation's own entries are removed; a key that has since expired, been evicted or been
+    /// reserved again by another request is left alone.
+    fn release(&mut self, reservation: &ReplayReservation) {
+        for seq in &reservation.seqs {
+            if let Some((_, key)) = self.order.remove(seq) {
+                self.seen.remove(&key);
+            }
         }
+        debug_assert_eq!(self.seen.len(), self.order.len());
     }
 }
 
@@ -927,14 +1038,17 @@ struct FailedAuthLimiter {
     /// `0` disables the limiter.
     max_failures: u32,
     window: Duration,
+    /// Most peers tracked at once.
+    max_tracked: usize,
     peers: Mutex<HashMap<PeerKey, (Instant, u32)>>,
 }
 
 impl FailedAuthLimiter {
-    fn new(max_failures: u32, window: Duration) -> Self {
+    fn new(max_failures: u32, window: Duration, max_tracked: usize) -> Self {
         Self {
             max_failures,
             window,
+            max_tracked: max_tracked.max(1),
             peers: Mutex::new(HashMap::new()),
         }
     }
@@ -959,12 +1073,11 @@ impl FailedAuthLimiter {
         let Ok(mut peers) = self.peers.lock() else {
             return;
         };
-        if !peers.contains_key(&peer) && peers.len() >= FAILED_AUTH_MAX_TRACKED_PEERS {
+        if !peers.contains_key(&peer) && peers.len() >= self.max_tracked {
             let window = self.window;
             peers.retain(|_, (started, _)| now.duration_since(*started) < window);
-            if peers.len() >= FAILED_AUTH_MAX_TRACKED_PEERS {
-                // Memory stays bounded even against a caller with that many addresses.
-                peers.clear();
+            if peers.len() >= self.max_tracked {
+                self.evict_some(&mut peers);
             }
         }
         let slot = peers.entry(peer).or_insert((now, 0));
@@ -972,6 +1085,78 @@ impl FailedAuthLimiter {
             *slot = (now, 0);
         }
         slot.1 = slot.1.saturating_add(1);
+    }
+
+    /// Make room when every tracked peer is still inside its window. Memory stays bounded even
+    /// against a caller with that many addresses, without lifting the block on everyone: a
+    /// sixteenth of the entries go, peers that are not blocked before blocked ones, and the
+    /// oldest window first within each group. Evicting a batch keeps the cost of this scan off
+    /// most requests.
+    fn evict_some(&self, peers: &mut HashMap<PeerKey, (Instant, u32)>) {
+        let batch = (self.max_tracked / 16).max(1).min(peers.len());
+        if batch == 0 {
+            return;
+        }
+        let mut candidates: Vec<(bool, Instant, PeerKey)> = peers
+            .iter()
+            .map(|(peer, (started, count))| (*count >= self.max_failures, *started, *peer))
+            .collect();
+        candidates
+            .select_nth_unstable_by_key(batch - 1, |(blocked, started, _)| (*blocked, *started));
+        for (_, _, peer) in &candidates[..batch] {
+            peers.remove(peer);
+        }
+    }
+}
+
+/// Count of connections being served per peer, so one address cannot hold every slot.
+#[derive(Debug, Default)]
+struct PeerConnections {
+    counts: Mutex<HashMap<PeerKey, usize>>,
+}
+
+impl PeerConnections {
+    /// Count one more connection for `peer` unless it already has `max_per_peer` (`0`: no cap).
+    /// The count is given back when the guard is dropped.
+    fn try_acquire(self: &Arc<Self>, peer: PeerKey, max_per_peer: usize) -> Option<PeerConnection> {
+        let mut counts = self.counts.lock().ok()?;
+        let count = counts.entry(peer).or_insert(0);
+        if max_per_peer != 0 && *count >= max_per_peer {
+            return None;
+        }
+        *count += 1;
+        Some(PeerConnection {
+            connections: self.clone(),
+            peer,
+        })
+    }
+}
+
+/// One counted connection of a peer.
+struct PeerConnection {
+    connections: Arc<PeerConnections>,
+    peer: PeerKey,
+}
+
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.connections.counts.lock() {
+            if let Some(count) = counts.get_mut(&self.peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
+
+/// Decrements the served-connection gauge when a connection ends.
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -997,6 +1182,9 @@ impl ResolvedWebhookSource {
         let Ok(mut window) = self.rate_window.lock() else {
             return false;
         };
+        // Keep the window chronological when two requests sample the clock in one order and
+        // take the lock in the other.
+        let now = window.back().map_or(now, |&latest| latest.max(now));
         while let Some(&front) = window.front() {
             if now.duration_since(front) >= self.rate_limit_window {
                 window.pop_front();
@@ -1061,13 +1249,35 @@ pub struct WebhookServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     limits: WebhookLimits,
+    active_connections: Arc<AtomicUsize>,
     state: Arc<WebhookServerState>,
+}
+
+/// One reading of both clocks: the monotonic one that ages the limiters and the replay memory,
+/// and the wall clock that signed timestamps are compared with.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    instant: Instant,
+    unix: i64,
+}
+
+type Clock = Arc<dyn Fn() -> Moment + Send + Sync>;
+
+fn system_clock() -> Moment {
+    Moment {
+        instant: Instant::now(),
+        unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    }
 }
 
 struct WebhookServerState {
     config: ResolvedWebhookConfig,
     event_route_counts: Arc<HashMap<String, usize>>,
     event_tx: mpsc::Sender<IncomingWebhookEvent>,
+    /// The system clocks, except in tests.
+    clock: Clock,
 }
 
 impl WebhookServer {
@@ -1088,10 +1298,12 @@ impl WebhookServer {
             listener,
             local_addr,
             limits: config.limits,
+            active_connections: Arc::new(AtomicUsize::new(0)),
             state: Arc::new(WebhookServerState {
                 config,
                 event_route_counts,
                 event_tx,
+                clock: Arc::new(system_clock),
             }),
         })
     }
@@ -1101,12 +1313,19 @@ impl WebhookServer {
         self.local_addr
     }
 
+    /// Number of accepted connections being served right now. The handle stays valid while the
+    /// server runs, so a caller (or a test) can observe the listener from outside.
+    pub fn active_connections(&self) -> Arc<AtomicUsize> {
+        self.active_connections.clone()
+    }
+
     /// Replace the connection-level bounds taken from the config. Zero values are raised to the
-    /// smallest usable bound.
+    /// smallest usable bound, except `max_connections_per_peer`, where `0` means no per-peer cap.
     pub fn with_limits(mut self, limits: WebhookLimits) -> Self {
         const MIN_TIMEOUT: Duration = Duration::from_millis(1);
         self.limits = WebhookLimits {
             max_connections: limits.max_connections.max(1),
+            max_connections_per_peer: limits.max_connections_per_peer,
             header_read_timeout: limits.header_read_timeout.max(MIN_TIMEOUT),
             body_read_timeout: limits.body_read_timeout.max(MIN_TIMEOUT),
             connection_timeout: limits.connection_timeout.max(MIN_TIMEOUT),
@@ -1117,11 +1336,15 @@ impl WebhookServer {
     /// Run the HTTP/1.1 accept loop until `shutdown_rx` signals `true`.
     ///
     /// At most `max_connections` connections are served at once; a slot is taken before
-    /// `accept`, so further connections wait in the listen backlog. Each connection serves one
-    /// request (no keep-alive) and is dropped at `connection_timeout` whatever state it is in.
+    /// `accept`, so further connections wait in the listen backlog. A connection from a peer
+    /// that already has `max_connections_per_peer` open is closed at once. Each connection
+    /// serves one request (no keep-alive) and is dropped at `connection_timeout` whatever state
+    /// it is in; one that ends by a timeout or an error before a complete request head arrived
+    /// counts as a failed attempt for its peer.
     pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), String> {
         let limits = self.limits;
         let slots = Arc::new(Semaphore::new(limits.max_connections));
+        let peer_connections = Arc::new(PeerConnections::default());
         // Accept errors since the last successful accept; only the first of a burst is logged.
         let mut accept_errors_in_burst: u64 = 0;
         loop {
@@ -1157,12 +1380,26 @@ impl WebhookServer {
                                 );
                                 accept_errors_in_burst = 0;
                             }
+                            let peer_key = PeerKey::from_ip(peer.ip());
+                            let Some(peer_connection) = peer_connections
+                                .try_acquire(peer_key, limits.max_connections_per_peer)
+                            else {
+                                // This peer holds its share of the slots already. Dropping the
+                                // stream closes it; the slot goes back for another peer.
+                                continue;
+                            };
+                            self.active_connections.fetch_add(1, Ordering::SeqCst);
+                            let active = ActiveConnection(self.active_connections.clone());
                             let state = self.state.clone();
                             tokio::spawn(async move {
-                                let _slot = slot;
+                                let _held = (slot, peer_connection, active);
                                 let io = TokioIo::new(stream);
+                                let request_seen = Arc::new(AtomicBool::new(false));
+                                let seen = request_seen.clone();
+                                let service_state = state.clone();
                                 let service = service_fn(move |req| {
-                                    let st = state.clone();
+                                    seen.store(true, Ordering::SeqCst);
+                                    let st = service_state.clone();
                                     async move {
                                         Ok::<_, std::convert::Infallible>(
                                             handle_request(req, st, peer, limits.body_read_timeout)
@@ -1176,8 +1413,18 @@ impl WebhookServer {
                                     .keep_alive(false)
                                     .serve_connection(io, service);
                                 // On the deadline the connection is dropped, closing the socket.
-                                let _ = tokio::time::timeout(limits.connection_timeout, connection)
-                                    .await;
+                                let ended =
+                                    tokio::time::timeout(limits.connection_timeout, connection)
+                                        .await;
+                                // Header read timeout, overall deadline or a broken request
+                                // head: the peer held a slot without making a request. (A
+                                // connection closed cleanly before sending anything is not
+                                // counted; TCP health checks do that.)
+                                let clean = matches!(ended, Ok(Ok(())));
+                                if !clean && !request_seen.load(Ordering::SeqCst) {
+                                    let now = (state.clock)().instant;
+                                    state.config.failed_auth.record_failure(peer_key, now);
+                                }
                             });
                         }
                         Err(e) => {
@@ -1200,18 +1447,16 @@ impl WebhookServer {
     }
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-async fn handle_request(
-    req: Request<Incoming>,
+async fn handle_request<B>(
+    req: Request<B>,
     state: Arc<WebhookServerState>,
     peer: SocketAddr,
     body_read_timeout: Duration,
-) -> Response<Full<Bytes>> {
+) -> Response<Full<Bytes>>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -1243,16 +1488,22 @@ async fn handle_request(
     // Everything from here to the authentication check behaves identically whether or not
     // `source_name` is configured: same limits, same work, same responses.
     let config = &state.config;
-    let now = Instant::now();
     let peer_key = PeerKey::from_ip(peer.ip());
+    // A failure is recorded at the time it is detected, which can be a body timeout later than
+    // the request started.
     let failed = |status: StatusCode, error: &str| {
-        config.failed_auth.record_failure(peer_key, now);
+        config
+            .failed_auth
+            .record_failure(peer_key, (state.clock)().instant);
         json_response(status, json!({"error": error}))
     };
 
     // 3. A peer that keeps failing is refused before its body is read. This limiter is separate
     //    from the per-source rate limit, which only authenticated requests are charged to.
-    if config.failed_auth.is_blocked(peer_key, now) {
+    if config
+        .failed_auth
+        .is_blocked(peer_key, (state.clock)().instant)
+    {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
             json!({"error": "too many failed requests"}),
@@ -1291,13 +1542,19 @@ async fn handle_request(
         }
     };
 
+    // The time of this request, on both clocks, taken once the body is in: reading it can take
+    // up to the body timeout, and everything below (timestamp tolerance, replay memory, rate
+    // limit) must be judged at the time it happens.
+    let now = (state.clock)();
+
     // 5. Constant-time authentication verification (HMAC-SHA256 or Bearer). An unknown source is
-    //    answered exactly like a wrong credential.
+    //    answered exactly like a wrong credential, after the same work.
     let source = config.sources.get(source_name);
     let outcome = match source {
-        Some(source) => source.auth.verify(&parts.headers, &body_bytes, unix_now()),
+        Some(source) => source.auth.verify(&parts.headers, &body_bytes, now.unix),
         None => {
             decoy_mac(&body_bytes);
+            decoy_bearer_digest();
             AuthOutcome::Invalid
         }
     };
@@ -1312,19 +1569,21 @@ async fn handle_request(
         _ => return failed(StatusCode::UNAUTHORIZED, "unauthorized"),
     };
 
+    // From here on the request is authenticated. A request that is refused as malformed still
+    // counts as a failed attempt for its peer: the event header, the delivery ID and (for
+    // body-only signatures) everything but the body are outside the MAC, so a captured request
+    // can be made malformed at will.
+
     // 6. The source's own body cap.
     if body_bytes.len() > source.max_body_bytes {
-        return json_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            json!({"error": "payload too large"}),
-        );
+        return failed(StatusCode::PAYLOAD_TOO_LARGE, "payload too large");
     }
 
-    // 7. Replay check, before the rate limit so a replayed capture cannot use up the source's
-    //    window. A repeat counts as a failed request for the peer.
-    let mut replay_keys = Vec::new();
+    // 7. Replay check, before validation and the rate limit so a replayed capture cannot use up
+    //    the source's window. A repeat counts as a failed request for the peer.
+    let mut reservation = None;
     if let Some(memory) = &source.replay {
-        replay_keys.push(ReplayKey::Digest(replay_digest));
+        let mut replay_keys = vec![ReplayKey::Digest(replay_digest)];
         if let Some(header) = &source.delivery_id_header {
             let delivery_id = parts
                 .headers
@@ -1333,28 +1592,33 @@ async fn handle_request(
                 .map(str::trim)
                 .filter(|id| !id.is_empty() && id.len() <= MAX_DELIVERY_ID_BYTES);
             let Some(delivery_id) = delivery_id else {
-                return json_response(
+                return failed(
                     StatusCode::BAD_REQUEST,
-                    json!({"error": "missing or invalid delivery id header"}),
+                    "missing or invalid delivery id header",
                 );
             };
             replay_keys.push(ReplayKey::DeliveryId(delivery_id.to_string()));
         }
-        let fresh = memory
+        reservation = memory
             .lock()
-            .is_ok_and(|mut memory| memory.reserve(now, &replay_keys));
-        if !fresh {
+            .ok()
+            .and_then(|mut memory| memory.reserve(now.instant, &replay_keys));
+        if reservation.is_none() {
             return failed(StatusCode::CONFLICT, "duplicate delivery");
         }
     }
 
-    match admit_authenticated(&state, source, &parts.headers, &body_bytes, now) {
+    match admit_authenticated(&state, source, &parts.headers, &body_bytes, now.instant) {
         Ok(response) => response,
-        Err(response) => {
-            // Not accepted: forget the delivery so the sender's retry is not a replay.
-            if let Some(memory) = &source.replay {
+        // Never valid, whoever sent it: it stays remembered, so the same signed message cannot
+        // be sent again, with the unsigned parts repaired or not.
+        Err(Rejected::Malformed(error)) => failed(StatusCode::BAD_REQUEST, error),
+        // Turned away for a reason the sender is expected to retry with the identical request:
+        // forget the delivery so the retry is not a replay.
+        Err(Rejected::Retryable(response)) => {
+            if let (Some(memory), Some(reservation)) = (&source.replay, &reservation) {
                 if let Ok(mut memory) = memory.lock() {
-                    memory.release(&replay_keys);
+                    memory.release(reservation);
                 }
             }
             response
@@ -1362,8 +1626,19 @@ async fn handle_request(
     }
 }
 
-/// Rate-limit, parse and queue an authenticated, non-replayed request. `Err` carries the
-/// response for a request that was not queued.
+/// Why an authenticated, non-replayed request was not queued.
+enum Rejected {
+    /// The request can never be accepted as sent (`400`).
+    Malformed(&'static str),
+    /// The request is valid but there is no room for it now (`429`, `503`).
+    Retryable(Response<Full<Bytes>>),
+}
+
+/// Validate, rate-limit and queue an authenticated, non-replayed request.
+///
+/// The order is what keeps the per-source rate limit for deliveries that can be queued:
+/// validation that costs the source nothing comes first, then a place in the queue is claimed,
+/// and only then is the rate limit charged.
 #[allow(clippy::result_large_err)]
 fn admit_authenticated(
     state: &WebhookServerState,
@@ -1371,27 +1646,32 @@ fn admit_authenticated(
     headers: &HeaderMap,
     body_bytes: &[u8],
     now: Instant,
-) -> Result<Response<Full<Bytes>>, Response<Full<Bytes>>> {
-    // 8. Per-source sliding-window ingress rate limit (authenticated requests only).
-    if !source.check_rate_limit(now) {
-        return Err(json_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error": "rate limit exceeded"}),
-        ));
-    }
-
-    // 9. Derive logical event name.
+) -> Result<Response<Full<Bytes>>, Rejected> {
+    // 8. Derive logical event name.
     let event_name = source
         .resolve_event_name(headers)
-        .map_err(|msg| json_response(StatusCode::BAD_REQUEST, json!({"error": msg})))?;
+        .map_err(Rejected::Malformed)?;
 
-    // 10. Strict JSON body parsing.
-    let payload: Value = serde_json::from_slice(body_bytes).map_err(|_| {
-        json_response(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "request body must be valid JSON"}),
-        )
-    })?;
+    // 9. Strict JSON body parsing.
+    let payload: Value = serde_json::from_slice(body_bytes)
+        .map_err(|_| Rejected::Malformed("request body must be valid JSON"))?;
+
+    // 10. A place in the scheduler queue, claimed before the rate limit is charged so a full
+    //     queue does not cost the sender part of its window.
+    let Ok(queue_slot) = state.event_tx.try_reserve() else {
+        return Err(Rejected::Retryable(json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "scheduler queue full or unavailable"}),
+        )));
+    };
+
+    // 11. Per-source sliding-window ingress rate limit (valid authenticated requests only).
+    if !source.check_rate_limit(now) {
+        return Err(Rejected::Retryable(json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "rate limit exceeded"}),
+        )));
+    }
 
     let matched_triggers = state
         .event_route_counts
@@ -1399,19 +1679,12 @@ fn admit_authenticated(
         .copied()
         .unwrap_or(0);
 
-    let incoming = IncomingWebhookEvent {
+    queue_slot.send(IncomingWebhookEvent {
         source: source.name.clone(),
         event_name: event_name.clone(),
         payload,
         received_at: None,
-    };
-
-    if state.event_tx.try_send(incoming).is_err() {
-        return Err(json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": "scheduler queue full or unavailable"}),
-        ));
-    }
+    });
 
     Ok(json_response(
         StatusCode::ACCEPTED,
@@ -1625,6 +1898,7 @@ mod tests {
             cfg.limits(),
             WebhookLimits {
                 max_connections: DEFAULT_MAX_CONNECTIONS,
+                max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
                 header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
                 body_read_timeout: Duration::from_secs(DEFAULT_BODY_READ_TIMEOUT_SECS),
                 connection_timeout: Duration::from_secs(DEFAULT_CONNECTION_TIMEOUT_SECS),
@@ -1680,12 +1954,18 @@ mod tests {
             "timestamp_header = \"X-Ts\"\nsigned_payload = \"{body}\""
         )
         .contains("exactly once"));
-        // The replay memory must outlast the period a signed timestamp stays acceptable.
+        // The replay memory must outlast the period a signed timestamp stays acceptable, which
+        // is one second more than twice the tolerance: exactly twice is refused.
         assert!(err_of(
-            "replay_window_secs = 60",
+            "replay_window_secs = 600",
             "timestamp_header = \"X-Ts\"\nsigned_payload = \"{timestamp}.{body}\""
         )
-        .contains("twice timestamp_tolerance_secs"));
+        .contains("twice timestamp_tolerance_secs plus 60"));
+        assert!(resolve(&with_auth(
+            "replay_window_secs = 660",
+            "timestamp_header = \"X-Ts\"\nsigned_payload = \"{timestamp}.{body}\""
+        ))
+        .is_ok());
 
         let ok = resolve(&with_auth(
             "",
@@ -1693,7 +1973,9 @@ mod tests {
         ))
         .unwrap();
         let memory = ok.sources["s"].replay.as_ref().unwrap().lock().unwrap();
-        assert_eq!(memory.window, Duration::from_secs(1800));
+        assert_eq!(memory.window, Duration::from_secs(1860));
+        // Strictly longer than the 2 * 900 + 1 seconds a timestamp can stay acceptable.
+        assert!(memory.window > Duration::from_secs(2 * 900 + 1));
     }
 
     #[test]
@@ -1724,27 +2006,91 @@ mod tests {
         let key = |n: u8| ReplayKey::Digest([n; 32]);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
 
-        assert!(memory.reserve(t0, &[key(1)]));
-        assert!(!memory.reserve(t0 + Duration::from_secs(9), &[key(1)]));
+        assert!(memory.reserve(t0, &[key(1)]).is_some());
+        assert!(memory
+            .reserve(t0 + Duration::from_secs(9), &[key(1)])
+            .is_none());
         // A repeat of any one key refuses the whole delivery and records nothing.
-        assert!(!memory.reserve(t0, &[key(2), key(1)]));
-        assert!(memory.reserve(t0, &[key(2)]));
+        assert!(memory.reserve(t0, &[key(2), key(1)]).is_none());
+        assert!(memory.reserve(t0, &[key(2)]).is_some());
         // Expired after the window.
-        assert!(memory.reserve(t0 + Duration::from_secs(10), &[key(1)]));
+        let again = memory
+            .reserve(t0 + Duration::from_secs(10), &[key(1)])
+            .unwrap();
 
         // Released keys can be reserved again straight away.
-        memory.release(&[key(1)]);
-        assert!(memory.reserve(t0 + Duration::from_secs(11), &[key(1)]));
+        memory.release(&again);
+        assert!(memory
+            .reserve(t0 + Duration::from_secs(11), &[key(1)])
+            .is_some());
 
         // Bounded: the oldest key is forgotten to make room.
         let t1 = t0 + Duration::from_secs(100);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
         for n in 1..=3 {
-            assert!(memory.reserve(t1, &[key(n)]));
+            assert!(memory.reserve(t1, &[key(n)]).is_some());
         }
         assert!(memory.seen.len() <= 2 && memory.order.len() <= 2);
-        assert!(memory.reserve(t1, &[key(1)]), "oldest key was forgotten");
-        assert!(!memory.reserve(t1, &[key(3)]));
+        assert!(
+            memory.reserve(t1, &[key(1)]).is_some(),
+            "oldest key was forgotten"
+        );
+        assert!(memory.reserve(t1, &[key(3)]).is_none());
+    }
+
+    #[test]
+    fn released_reservations_do_not_evict_live_replay_keys() {
+        let t0 = Instant::now();
+        let key = |n: u16| {
+            let mut digest = [0u8; 32];
+            digest[..2].copy_from_slice(&n.to_be_bytes());
+            ReplayKey::Digest(digest)
+        };
+        let mut memory = ReplayMemory::new(Duration::from_secs(300), 4);
+
+        // One accepted delivery, then far more reserve-and-release rounds than the memory holds
+        // (requests that authenticated and were then turned away).
+        assert!(memory.reserve(t0, &[key(0)]).is_some());
+        for n in 1..=100 {
+            let turned_away = memory.reserve(t0, &[key(n)]).unwrap();
+            memory.release(&turned_away);
+            assert_eq!(memory.order.len(), memory.seen.len());
+        }
+        assert_eq!(memory.seen.len(), 1);
+        assert!(
+            memory.reserve(t0, &[key(0)]).is_none(),
+            "the accepted delivery must still be remembered"
+        );
+    }
+
+    #[test]
+    fn release_removes_only_its_own_reservation() {
+        let t0 = Instant::now();
+        let key = ReplayKey::DeliveryId("d-1".into());
+        let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
+
+        // Request A reserves and is turned away; request B then reserves the same key and is
+        // accepted. A late or repeated release for A must not forget B's delivery.
+        let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
+        memory.release(&a);
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_some());
+        memory.release(&a);
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_none());
+
+        // The same after A's reservation expired and the key was reserved afresh.
+        let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
+        let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
+        let later = t0 + Duration::from_secs(10);
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_some());
+        memory.release(&a);
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_none());
+
+        // A time earlier than one already seen does not put the order out of sequence.
+        assert!(memory
+            .reserve(t0, &[ReplayKey::DeliveryId("d-2".into())])
+            .is_some());
+        let instants: Vec<Instant> = memory.order.values().map(|(at, _)| *at).collect();
+        assert!(instants.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]
@@ -1752,7 +2098,7 @@ mod tests {
         let t0 = Instant::now();
         let a = PeerKey::from_ip("192.0.2.1".parse().unwrap());
         let b = PeerKey::from_ip("192.0.2.2".parse().unwrap());
-        let limiter = FailedAuthLimiter::new(2, Duration::from_secs(60));
+        let limiter = FailedAuthLimiter::new(2, Duration::from_secs(60), 1024);
 
         limiter.record_failure(a, t0);
         assert!(!limiter.is_blocked(a, t0));
@@ -1773,10 +2119,435 @@ mod tests {
         assert_eq!(PeerKey::from_ip("::ffff:192.0.2.1".parse().unwrap()), a);
 
         // Disabled with 0.
-        let off = FailedAuthLimiter::new(0, Duration::from_secs(60));
+        let off = FailedAuthLimiter::new(0, Duration::from_secs(60), 1024);
         for _ in 0..100 {
             off.record_failure(a, t0);
         }
         assert!(!off.is_blocked(a, t0));
+    }
+
+    #[test]
+    fn failed_auth_limiter_keeps_blocks_when_its_table_is_full() {
+        let t0 = Instant::now();
+        let peer = |n: u32| PeerKey::V4(0x0a00_0000 + n);
+        let limiter = FailedAuthLimiter::new(2, Duration::from_secs(60), 32);
+
+        // Two blocked peers, then many more addresses than the table holds, each failing once
+        // inside the same window.
+        for blocked in [peer(1), peer(2)] {
+            limiter.record_failure(blocked, t0);
+            limiter.record_failure(blocked, t0);
+        }
+        for n in 100..1100 {
+            limiter.record_failure(peer(n), t0 + Duration::from_millis(u64::from(n)));
+        }
+        let now = t0 + Duration::from_secs(2);
+        assert!(limiter.is_blocked(peer(1), now), "block lifted by a flood");
+        assert!(limiter.is_blocked(peer(2), now), "block lifted by a flood");
+        assert!(
+            limiter.peers.lock().unwrap().len() <= 32,
+            "table is bounded"
+        );
+
+        // With nothing but blocked peers the table still stays bounded, oldest window first.
+        let limiter = FailedAuthLimiter::new(1, Duration::from_secs(60), 4);
+        for n in 0..10 {
+            limiter.record_failure(peer(n), t0 + Duration::from_millis(u64::from(n)));
+        }
+        assert!(limiter.peers.lock().unwrap().len() <= 4);
+        assert!(limiter.is_blocked(peer(9), now));
+        assert!(!limiter.is_blocked(peer(0), now));
+    }
+
+    #[test]
+    fn peer_connections_are_counted_and_given_back() {
+        let connections = Arc::new(PeerConnections::default());
+        let a = PeerKey::V4(1);
+        let b = PeerKey::V4(2);
+        let first = connections.try_acquire(a, 2).unwrap();
+        let _second = connections.try_acquire(a, 2).unwrap();
+        assert!(connections.try_acquire(a, 2).is_none());
+        assert!(connections.try_acquire(b, 2).is_some(), "another peer");
+        drop(first);
+        assert!(connections.try_acquire(a, 2).is_some());
+        // 0 is no cap.
+        let unlimited: Vec<_> = (0..100).map(|_| connections.try_acquire(b, 0)).collect();
+        assert!(unlimited.iter().all(Option::is_some));
+        drop(unlimited);
+        assert!(!connections.counts.lock().unwrap().contains_key(&b));
+    }
+
+    #[test]
+    fn bearer_digest_is_fixed_work_and_length_aware() {
+        let exact = "t".repeat(MAX_BEARER_TOKEN_BYTES);
+        let longer = "t".repeat(MAX_BEARER_TOKEN_BYTES + 1);
+        // Cut to the same bytes, told apart by length.
+        assert_ne!(
+            bearer_token_digest(exact.as_bytes()),
+            bearer_token_digest(longer.as_bytes())
+        );
+        assert_ne!(bearer_token_digest(b"a"), bearer_token_digest(b"a\0"));
+        assert_eq!(bearer_token_digest(b"abc"), bearer_token_digest(b"abc"));
+
+        // A configured token past the bound is refused up front.
+        let config = WebhookConfig::from_toml(
+            r#"
+            [[sources]]
+            name = "ci"
+            event = "ci.completed"
+            [sources.auth]
+            kind = "bearer"
+            secret_env = "S"
+            "#,
+        )
+        .unwrap();
+        let errs = config
+            .resolve_with_env(|_| Some(longer.clone()))
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("bearer token")), "{errs:?}");
+        let resolved = config.resolve_with_env(|_| Some(exact.clone())).unwrap();
+
+        // Verification: the exact token passes; a longer one, a prefix and none do not.
+        let auth = &resolved.sources["ci"].auth;
+        let check = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("authorization", value.parse().unwrap());
+            }
+            auth.verify(&headers, b"{}", 0)
+        };
+        assert!(matches!(
+            check(Some(&format!("Bearer {exact}"))),
+            AuthOutcome::Verified { .. }
+        ));
+        assert_eq!(
+            check(Some(&format!("Bearer {longer}"))),
+            AuthOutcome::Invalid
+        );
+        assert_eq!(check(Some("Bearer t")), AuthOutcome::Invalid);
+        assert_eq!(
+            check(Some(&exact)),
+            AuthOutcome::Invalid,
+            "no Bearer prefix"
+        );
+        assert_eq!(check(None), AuthOutcome::Invalid);
+    }
+
+    // ---- handle_request with an injected clock ------------------------------------------
+
+    /// A clock the test moves by hand.
+    #[derive(Clone)]
+    struct TestClock(Arc<Mutex<Moment>>);
+
+    impl TestClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Moment {
+                instant: Instant::now(),
+                unix: 1_700_000_000,
+            })))
+        }
+
+        fn now(&self) -> Moment {
+            *self.0.lock().unwrap()
+        }
+
+        fn advance(&self, secs: u64) {
+            let mut moment = self.0.lock().unwrap();
+            moment.instant += Duration::from_secs(secs);
+            moment.unix += secs as i64;
+        }
+    }
+
+    /// A request body that takes `read_secs` of the test clock's time to arrive.
+    struct SlowBody {
+        data: Option<Bytes>,
+        clock: TestClock,
+        read_secs: u64,
+    }
+
+    impl Body for SlowBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            let this = self.get_mut();
+            std::task::Poll::Ready(this.data.take().map(|data| {
+                this.clock.advance(this.read_secs);
+                Ok(hyper::body::Frame::data(data))
+            }))
+        }
+    }
+
+    struct Harness {
+        state: Arc<WebhookServerState>,
+        clock: TestClock,
+        events: mpsc::Receiver<IncomingWebhookEvent>,
+    }
+
+    fn harness(toml_text: &str, queue: usize) -> Harness {
+        let clock = TestClock::new();
+        let (event_tx, events) = mpsc::channel(queue);
+        let reader = clock.clone();
+        Harness {
+            state: Arc::new(WebhookServerState {
+                config: resolve(toml_text).unwrap(),
+                event_route_counts: Arc::new(HashMap::new()),
+                event_tx,
+                clock: Arc::new(move || reader.now()),
+            }),
+            clock,
+            events,
+        }
+    }
+
+    impl Harness {
+        /// POST `body` to `/webhooks/<source>`; the body takes `read_secs` to arrive.
+        async fn post(
+            &self,
+            source: &str,
+            headers: &[(&str, String)],
+            body: &str,
+            read_secs: u64,
+        ) -> StatusCode {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/webhooks/{source}"));
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            let request = request
+                .body(SlowBody {
+                    data: Some(Bytes::from(body.to_string())),
+                    clock: self.clock.clone(),
+                    read_secs,
+                })
+                .unwrap();
+            let peer: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+            handle_request(request, self.state.clone(), peer, Duration::from_secs(5))
+                .await
+                .status()
+        }
+    }
+
+    fn sign(message: &str) -> String {
+        encode_hex_32(&hmac_sha256(b"secret", message.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn replay_memory_ages_from_the_end_of_the_body_read() {
+        let h = harness(
+            r#"
+            [[sources]]
+            name = "s"
+            event = "s.event"
+            replay_window_secs = 15
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            "#,
+            8,
+        );
+        let body = r#"{"n":1}"#;
+        let headers = [("x-sig", sign(body))];
+
+        // The body takes 10 s to arrive; the delivery is accepted when it has.
+        assert_eq!(h.post("s", &headers, body, 10).await, StatusCode::ACCEPTED);
+        // 6 s after it was accepted (16 s after its headers arrived) it is still remembered.
+        h.clock.advance(6);
+        assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
+        // And forgotten once the window has passed since it was accepted.
+        h.clock.advance(9);
+        assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn signed_timestamp_is_judged_at_the_end_of_the_body_read() {
+        let h = harness(
+            r#"
+            [[sources]]
+            name = "s"
+            event = "s.event"
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            timestamp_header = "X-Ts"
+            signed_payload = "{timestamp}.{body}"
+            timestamp_tolerance_secs = 60
+            "#,
+            8,
+        );
+        let body = r#"{"n":1}"#;
+        // Inside the tolerance when the headers arrive, outside it when the body has.
+        let stamp = h.clock.now().unix - 55;
+        let headers = [
+            ("x-ts", stamp.to_string()),
+            ("x-sig", sign(&format!("{stamp}.{body}"))),
+        ];
+        assert_eq!(
+            h.post("s", &headers, body, 10).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn timestamp_signed_message_is_remembered_for_as_long_as_it_is_acceptable() {
+        let h = harness(
+            r#"
+            [[sources]]
+            name = "s"
+            event = "s.event"
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            timestamp_header = "X-Ts"
+            signed_payload = "{timestamp}.{body}"
+            timestamp_tolerance_secs = 900
+            "#,
+            8,
+        );
+        let body = r#"{"n":1}"#;
+        // Stamped at the far edge of the tolerance: acceptable from now for 2 * 900 seconds.
+        let stamp = h.clock.now().unix + 900;
+        let headers = [
+            ("x-ts", stamp.to_string()),
+            ("x-sig", sign(&format!("{stamp}.{body}"))),
+        ];
+        assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
+
+        // At the last second its timestamp is acceptable it must still be a known replay.
+        h.clock.advance(1800);
+        assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
+        // One second later the timestamp itself refuses it.
+        h.clock.advance(1);
+        assert_eq!(
+            h.post("s", &headers, body, 0).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_authenticated_request_is_not_charged_and_stays_remembered() {
+        let mut h = harness(
+            r#"
+            auth_failure_limit_max_requests = 0
+            [[sources]]
+            name = "s"
+            event_header = "X-Event"
+            rate_limit_max_requests = 2
+            rate_limit_window_secs = 60
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            "#,
+            1,
+        );
+        let captured = r#"{"captured":true}"#;
+        let bad_event = [("x-sig", sign(captured)), ("x-event", "no spaces".into())];
+        let good_event = [("x-sig", sign(captured)), ("x-event", "push".into())];
+
+        // A captured signed request, sent with an invalid event header (outside the MAC).
+        assert_eq!(
+            h.post("s", &bad_event, captured, 0).await,
+            StatusCode::BAD_REQUEST
+        );
+        // It is remembered: neither the same request nor a repaired one gets through again.
+        for _ in 0..5 {
+            assert_eq!(
+                h.post("s", &bad_event, captured, 0).await,
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(
+            h.post("s", &good_event, captured, 0).await,
+            StatusCode::CONFLICT
+        );
+        // The same for a signed body that is not JSON.
+        let not_json = [("x-sig", sign("not json")), ("x-event", "push".into())];
+        assert_eq!(
+            h.post("s", &not_json, "not json", 0).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            h.post("s", &not_json, "not json", 0).await,
+            StatusCode::CONFLICT
+        );
+
+        // None of that used the source's window of two. A full queue does not either, and a
+        // delivery turned away for it or for the rate limit can be retried unchanged.
+        let fresh = |n: u32| {
+            let body = format!(r#"{{"n":{n}}}"#);
+            ([("x-sig", sign(&body)), ("x-event", "push".into())], body)
+        };
+        let (headers_1, body_1) = fresh(1);
+        let (headers_2, body_2) = fresh(2);
+        let (headers_3, body_3) = fresh(3);
+        assert_eq!(
+            h.post("s", &headers_1, &body_1, 0).await,
+            StatusCode::ACCEPTED
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                h.post("s", &headers_2, &body_2, 0).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue of one is full"
+            );
+        }
+        assert_eq!(h.events.try_recv().unwrap().event_name, "s.push");
+        assert_eq!(
+            h.post("s", &headers_2, &body_2, 0).await,
+            StatusCode::ACCEPTED,
+            "retry after 503 is not a replay and the 503s were not charged"
+        );
+        h.events.try_recv().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                h.post("s", &headers_3, &body_3, 0).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        h.clock.advance(60);
+        assert_eq!(
+            h.post("s", &headers_3, &body_3, 0).await,
+            StatusCode::ACCEPTED,
+            "retry after 429 is not a replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_authenticated_requests_count_as_failures_for_the_peer() {
+        let h = harness(
+            r#"
+            auth_failure_limit_max_requests = 2
+            [[sources]]
+            name = "s"
+            event_header = "X-Event"
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            "#,
+            8,
+        );
+        for n in 0..2 {
+            let body = format!(r#"{{"n":{n}}}"#);
+            let headers = [("x-sig", sign(&body)), ("x-event", "no spaces".into())];
+            assert_eq!(
+                h.post("s", &headers, &body, 0).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let body = r#"{"n":9}"#;
+        let headers = [("x-sig", sign(body)), ("x-event", "push".into())];
+        assert_eq!(
+            h.post("s", &headers, body, 0).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 }

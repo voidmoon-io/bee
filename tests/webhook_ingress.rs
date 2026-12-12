@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +22,24 @@ struct Ingress {
     addr: SocketAddr,
     base: String,
     events: mpsc::Receiver<IncomingWebhookEvent>,
+    /// Connections the server has accepted and is serving.
+    active_connections: Arc<AtomicUsize>,
     _shutdown: watch::Sender<bool>,
+}
+
+impl Ingress {
+    /// Wait (bounded) until the server is serving exactly `count` connections.
+    async fn wait_for_connections(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.active_connections.load(Ordering::SeqCst) != count {
+            assert!(
+                Instant::now() < deadline,
+                "server is serving {} connection(s), expected {count}",
+                self.active_connections.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
 }
 
 async fn start(config_toml: &str, limits: Option<WebhookLimits>) -> Ingress {
@@ -47,11 +65,13 @@ async fn start(config_toml: &str, limits: Option<WebhookLimits>) -> Ingress {
         server = server.with_limits(limits);
     }
     let addr = server.local_addr();
+    let active_connections = server.active_connections();
     tokio::spawn(server.serve(shutdown_rx));
     Ingress {
         addr,
         base: format!("http://{addr}"),
         events,
+        active_connections,
         _shutdown: shutdown,
     }
 }
@@ -414,6 +434,7 @@ async fn timestamp_signed_source_rejects_stale_and_altered_timestamps() {
 fn fast_limits() -> WebhookLimits {
     WebhookLimits {
         max_connections: 8,
+        max_connections_per_peer: 0,
         header_read_timeout: Duration::from_secs(10),
         body_read_timeout: Duration::from_millis(200),
         connection_timeout: Duration::from_secs(10),
@@ -474,31 +495,162 @@ async fn connection_is_dropped_at_its_overall_deadline() {
 async fn concurrent_connections_are_capped() {
     let limits = WebhookLimits {
         max_connections: 1,
-        connection_timeout: Duration::from_millis(500),
         ..fast_limits()
     };
     let ingress = start(GITHUB_SOURCE, Some(limits)).await;
 
-    // One idle connection takes the only slot until its deadline. A request made over it
-    // proves the server has accepted it before the second connection is opened.
+    // One idle connection takes the only slot (its deadlines are 10 s away).
     let mut holder = TcpStream::connect(ingress.addr).await.unwrap();
     holder
         .write_all(b"POST /webhooks/github HTTP/1.1\r\nHost: bee\r\n")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ingress.wait_for_connections(1).await;
 
-    let started = Instant::now();
+    // A second connection is made (the kernel completes it in the listen backlog) and sends a
+    // whole request, but the server does not take it while the slot is held.
+    let mut waiting = TcpStream::connect(ingress.addr).await.unwrap();
+    waiting
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: bee\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first_byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(100), waiting.read(&mut first_byte));
+    assert!(
+        early.await.is_err(),
+        "second connection was answered while the only slot was held"
+    );
+    assert_eq!(ingress.active_connections.load(Ordering::SeqCst), 1);
+
+    // Giving the slot back is what lets it through.
+    drop(holder);
+    let response = read_until_closed(&mut waiting).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {response:?}"
+    );
+    ingress.wait_for_connections(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_signed_request_cannot_burn_the_source_rate_limit() {
+    let mut ingress = start(GITHUB_SOURCE, None).await;
+    let client = reqwest::Client::new();
+    let captured = r#"{"tag":"v9"}"#;
+
+    // The event header is outside the MAC: the holder of one signed request sends it with an
+    // invalid one, more often than the source's whole window of three.
+    for attempt in 0..6 {
+        let resp = post_github(&client, &ingress.base, "not valid", "captured-1", captured).await;
+        let expected = if attempt == 0 { 400 } else { 409 };
+        assert_eq!(resp.status(), expected, "attempt {attempt}");
+    }
+    // Repairing the header does not get the captured request through either.
+    let repaired = post_github(&client, &ingress.base, "release", "captured-2", captured).await;
+    assert_eq!(repaired.status(), 409);
+
+    // Genuine deliveries still have the full window.
+    for seq in 0..3 {
+        let fresh = post_github(
+            &client,
+            &ingress.base,
+            "release",
+            &format!("fresh-{seq}"),
+            &format!(r#"{{"seq":{seq}}}"#),
+        )
+        .await;
+        assert_eq!(fresh.status(), 202, "genuine delivery {seq}");
+    }
+    let mut queued = 0;
+    while ingress.events.try_recv().is_ok() {
+        queued += 1;
+    }
+    assert_eq!(queued, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_peer_cannot_hold_every_connection_slot() {
+    let limits = WebhookLimits {
+        max_connections: 4,
+        max_connections_per_peer: 2,
+        ..fast_limits()
+    };
+    let ingress = start(GITHUB_SOURCE, Some(limits)).await;
+
+    // Two connections that never finish their headers: this peer's share.
+    let mut holders = Vec::new();
+    for held in 1..=2 {
+        let mut holder = TcpStream::connect(ingress.addr).await.unwrap();
+        holder
+            .write_all(b"POST /webhooks/github HTTP/1.1\r\nHost: bee\r\n")
+            .await
+            .unwrap();
+        ingress.wait_for_connections(held).await;
+        holders.push(holder);
+    }
+
+    // A third from the same address is closed at once instead of taking a slot. (A reset
+    // counts as closed: the server may drop it before reading what was sent.)
+    let mut refused = TcpStream::connect(ingress.addr).await.unwrap();
+    let _ = refused
+        .write_all(b"POST /webhooks/github HTTP/1.1\r\nHost: bee\r\n")
+        .await;
+    let mut received = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), refused.read_to_end(&mut received))
+        .await
+        .expect("connection over the per-peer cap must be closed, not held");
+    assert!(received.is_empty(), "no response is sent: {closed:?}");
+    assert_eq!(ingress.active_connections.load(Ordering::SeqCst), 2);
+
+    // A sender at another address still gets through while both are held.
+    #[cfg(target_os = "linux")]
+    {
+        let elsewhere = reqwest::Client::builder()
+            .local_address(std::net::IpAddr::from([127, 0, 0, 2]))
+            .build()
+            .unwrap();
+        let resp = post_github(&elsewhere, &ingress.base, "release", "d-1", r#"{"n":1}"#).await;
+        assert_eq!(resp.status(), 202);
+    }
+
+    // The share is given back when a held connection ends.
+    holders.pop();
+    ingress.wait_for_connections(1).await;
     let health = reqwest::Client::new()
         .get(format!("{}/healthz", ingress.base))
         .send()
         .await
         .unwrap();
     assert_eq!(health.status(), 200);
-    assert!(
-        started.elapsed() >= Duration::from_millis(250),
-        "second connection was served while the only slot was held ({:?})",
-        started.elapsed()
-    );
-    drop(holder);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_that_never_send_a_request_head_count_as_failures() {
+    let limits = WebhookLimits {
+        header_read_timeout: Duration::from_millis(100),
+        ..fast_limits()
+    };
+    let ingress = start(
+        &format!("auth_failure_limit_max_requests = 2\n{GITHUB_SOURCE}"),
+        Some(limits),
+    )
+    .await;
+
+    // Two connections stall in their headers until the header read timeout drops them.
+    for _ in 0..2 {
+        let mut stalled = TcpStream::connect(ingress.addr).await.unwrap();
+        stalled
+            .write_all(b"POST /webhooks/github HTTP/1.1\r\nHost: bee\r\n")
+            .await
+            .unwrap();
+        read_until_closed(&mut stalled).await;
+    }
+    ingress.wait_for_connections(0).await;
+
+    // That used up the peer's failure budget: its next request is refused unread.
+    let client = reqwest::Client::new();
+    let resp = post_github(&client, &ingress.base, "release", "d-1", r#"{"n":1}"#).await;
+    assert_eq!(resp.status(), 429);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "too many failed requests");
 }

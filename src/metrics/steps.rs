@@ -91,6 +91,7 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("gh_read", StepClass::Analysis),
     ("gh_list", StepClass::Analysis),
     ("gh_search", StepClass::Analysis),
+    ("gh_security_history", StepClass::Analysis),
     ("linear_read", StepClass::Paperwork),
     ("linear_list", StepClass::Paperwork),
     ("linear_edit", StepClass::Paperwork),

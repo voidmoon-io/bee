@@ -30,6 +30,7 @@ pub mod files;
 pub mod finish;
 pub mod forge;
 pub mod gh_ensure;
+pub mod gh_history;
 pub mod git_push;
 pub mod harness_state;
 #[cfg(feature = "source")]
@@ -1423,12 +1424,15 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             Some(t) => t,
             None => return Err(UnknownTool(name.to_string())),
         },
-        "gh_read" | "gh_list" | "gh_search" | "gh_edit" | "gh_ensure_line" => {
-            match forge::build(name) {
-                Some(t) => t,
-                None => return Err(UnknownTool(name.to_string())),
-            }
-        }
+        "gh_read"
+        | "gh_list"
+        | "gh_search"
+        | "gh_security_history"
+        | "gh_edit"
+        | "gh_ensure_line" => match forge::build(name) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),
         "status" => Box::new(status::StatusTool),

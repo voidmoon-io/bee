@@ -31,7 +31,7 @@ use crate::tools::{Tool, ToolContract};
 
 /// The GitHub read tools. Opt-in: offered by default only when a credential is likely available
 /// ([`creds::github_probably_available`]).
-pub const GITHUB_READ_TOOLS: &[&str] = &["gh_read", "gh_list", "gh_search"];
+pub const GITHUB_READ_TOOLS: &[&str] = &["gh_read", "gh_list", "gh_search", "gh_security_history"];
 
 /// Pipe cap on the worker's stdout: up to [`crate::forge::MAX_CALLS_PER_RUN`] bodies, JSON-escaped.
 const WORKER_CAP: usize = 24 * 1024 * 1024;
@@ -293,7 +293,11 @@ impl Includes {
 
 /// Where else GitHub reads a community-health file (`SECURITY.md`, `CONTRIBUTING.md`, …) named at
 /// a repository's root: its `.github/` and `docs/` folders, then the owner's `.github` repository.
-fn community_health_alternatives(owner: &str, repo: &str, path: &str) -> Vec<(String, String)> {
+pub(crate) fn community_health_alternatives(
+    owner: &str,
+    repo: &str,
+    path: &str,
+) -> Vec<(String, String)> {
     const NAMES: &[&str] = &[
         "security.md",
         "contributing.md",
@@ -1803,6 +1807,7 @@ pub fn build(name: &str) -> Option<Box<dyn Tool>> {
         "gh_read" => Some(GhRead::tool()),
         "gh_list" => Some(GhList::tool()),
         "gh_search" => Some(GhSearch::tool()),
+        "gh_security_history" => Some(super::gh_history::GhSecurityHistory::tool()),
         "gh_edit" => Some(Box::new(TypedToolAdapter(GhEdit(GithubApi::default())))),
         "gh_ensure_line" => Some(Box::new(TypedToolAdapter(GhEnsureLine(
             GithubApi::default(),

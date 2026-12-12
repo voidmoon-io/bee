@@ -23,6 +23,13 @@ pub enum SessionEvent {
     ToolCall { name: String, arguments: Value },
     /// A grouped tool call presentation with a stable identity (`tool_event`, 023).
     ToolPresentation(crate::repl::presentation::CallEvent),
+    /// One live output line from the running foreground tool (`tool_output`). Already rate-limited
+    /// by the exec drain; the app keeps only the last few under the running card.
+    ToolOutput {
+        name: String,
+        stderr: bool,
+        line: String,
+    },
     /// A tool result plus its kernel audit events (`tool_result`).
     ToolResult {
         result: Box<ToolResult>,

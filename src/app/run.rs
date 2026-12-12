@@ -171,6 +171,17 @@ impl RunArgs {
     /// `--task`. The scenario file wins for scenario-shaped fields when present: it is an explicit
     /// artifact the operator named, and second-guessing it from a config file would make a
     /// checked-in scenario mean different things in different working directories.
+    /// Whether the run reads the operator's and the repository's `AGENTS.md`. An explicit
+    /// `project_guidance` setting wins. Otherwise an ad-hoc `--task` reads it, like `bee repl`:
+    /// the operator is working in their repository. A scenario file is a fixed experiment and
+    /// does not. Nor does a durable run, whose resume must rebuild the same preamble while
+    /// guidance is framed with a per-session nonce.
+    fn project_guidance(&self, configured: Option<bool>) -> bool {
+        configured.unwrap_or(
+            self.scenario.is_none() && self.task.is_some() && self.durable.session_dir.is_none(),
+        )
+    }
+
     fn resolve_scenario(&self, cfg: &EffectiveConfig, cwd: &Path) -> Result<Scenario, String> {
         if let Some(path) = &self.scenario {
             let mut scenario = Scenario::from_path(path).map_err(|e| e.to_string())?;
@@ -367,6 +378,7 @@ async fn run(args: RunArgs) -> ExitCode {
         source_worker: None,
         precompute_model: Some(model.clone()),
         extra_strip_env: session.extra_key_envs.clone(),
+        project_guidance: args.project_guidance(cfg.project_guidance),
         breaker: cfg.breaker.clone(),
         judge,
     };
@@ -831,6 +843,28 @@ mod tests {
             argv.extend(flag);
             assert!(Cli::try_parse_from(&argv).is_ok(), "{flag:?}");
         }
+    }
+
+    #[test]
+    fn an_ad_hoc_task_reads_project_guidance_and_a_scenario_or_durable_run_does_not() {
+        let run = |argv: &[&str]| Cli::parse_from(argv).run;
+        assert!(run(&["bee", "--task", "t"]).project_guidance(None));
+        assert!(!run(&["bee", "--scenario", "x.toml"]).project_guidance(None));
+        assert!(!run(&[
+            "bee",
+            "--task",
+            "t",
+            "--session-dir",
+            "d",
+            "--session-id",
+            "s",
+            "--request-id",
+            "r"
+        ])
+        .project_guidance(None));
+        // The operator's setting wins either way.
+        assert!(!run(&["bee", "--task", "t"]).project_guidance(Some(false)));
+        assert!(run(&["bee", "--scenario", "x.toml"]).project_guidance(Some(true)));
     }
 
     // 024 FR-009: `bee run --task` keeps the user's and project's MCP servers and skills, like every

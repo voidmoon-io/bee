@@ -55,6 +55,13 @@ impl ReplOutput for SessionSink {
     fn tool_event(&self, event: &crate::repl::presentation::CallEvent) {
         self.emit(SessionEvent::ToolPresentation(event.clone()));
     }
+    fn tool_output(&self, name: &str, stream: crate::tools::ToolStream, chunk: &str) {
+        self.emit(SessionEvent::ToolOutput {
+            name: name.to_string(),
+            stderr: matches!(stream, crate::tools::ToolStream::Stderr),
+            line: chunk.to_string(),
+        });
+    }
     fn tool_result(&self, result: &ToolResult, audit: &[bee_core::AuditEvent]) {
         self.emit(SessionEvent::ToolResult {
             result: Box::new(result.clone()),

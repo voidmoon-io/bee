@@ -24,10 +24,14 @@ use super::selection::{
 use crate::config::VisualConfig;
 use crate::render_spec::RenderSpec;
 use crate::repl::presentation::{
-    render_call_card, CallContext, CallEvent, CallLedger, CallOutcome, CardLineKind, InvocationId,
-    Verbosity,
+    render_call_card, CallContext, CallEvent, CallLedger, CallOutcome, CardLine, CardLineKind,
+    InvocationId, Verbosity,
 };
 use crate::tui::events::SessionEvent;
+
+/// How many live output lines stay under a running call card, and how wide each may be.
+const LIVE_TAIL_LINES: usize = 3;
+const LIVE_TAIL_COLS: usize = 200;
 use crate::viz::bee::Mood;
 
 /// Which region has keyboard focus.
@@ -1697,6 +1701,55 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 app.autoscroll();
             }
         }
+        SessionEvent::ToolOutput { name, stderr, line } => {
+            // Child output is untrusted: defang it before it becomes a card line.
+            let clean = safe_line(&line);
+            let clean = clean.trim_end();
+            if clean.is_empty() || app.verbosity() == Verbosity::Quiet {
+                return;
+            }
+            let Some(row) = app.chat.iter_mut().rev().find(|r| {
+                r.role == Role::Tool
+                    && r.tool_name.as_deref() == Some(name.as_str())
+                    && r.card_lines
+                        .first()
+                        .is_some_and(|l| l.kind == CardLineKind::Running)
+            }) else {
+                return;
+            };
+            // A running card carries no preview of its own, so every `Preview` line is tail.
+            let mut tail: Vec<CardLine> = row
+                .card_lines
+                .iter()
+                .filter(|l| l.kind == CardLineKind::Preview)
+                .cloned()
+                .collect();
+            let shown: String = clean.chars().take(LIVE_TAIL_COLS).collect();
+            tail.push(CardLine {
+                kind: CardLineKind::Preview,
+                text: if stderr {
+                    format!("    [stderr] {shown}")
+                } else {
+                    format!("    {shown}")
+                },
+            });
+            let keep = tail.len().saturating_sub(LIVE_TAIL_LINES);
+            let mut lines: Vec<CardLine> = row
+                .card_lines
+                .iter()
+                .filter(|l| l.kind != CardLineKind::Preview)
+                .cloned()
+                .collect();
+            lines.extend(tail.into_iter().skip(keep));
+            let mut updated = ChatMessage::call_card(lines);
+            updated.call_number = row.call_number;
+            updated.turn = row.turn;
+            updated.tool_name = row.tool_name.take();
+            updated.invocation = row.invocation.take();
+            updated.parent = row.parent.take();
+            *row = updated;
+            app.autoscroll();
+        }
         SessionEvent::ToolResult { result, audit } => {
             let turn = app.current_turn();
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
@@ -1965,6 +2018,60 @@ mod tests {
         assert!(
             lines[0].contains("✓ #1 read_file src/a.rs → 2 lines"),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn live_output_tails_under_the_running_card_and_the_result_replaces_it() {
+        let mut app = App::new(120, 40);
+        update(
+            &mut app,
+            Message::session(SessionEvent::ToolCall {
+                name: "bash".into(),
+                arguments: serde_json::json!({ "command": "cargo build" }),
+            }),
+        );
+        for (i, stderr) in [(1, false), (2, false), (3, true), (4, false)] {
+            update(
+                &mut app,
+                Message::session(SessionEvent::ToolOutput {
+                    name: "bash".into(),
+                    stderr,
+                    line: format!("line-{i}\u{1b}[2J"),
+                }),
+            );
+        }
+        let lines = chat_lines(&app);
+        assert_eq!(lines.len(), 1, "the tail stays inside the card: {lines:?}");
+        let rows: Vec<&str> = lines[0].lines().collect();
+        // The running line, then only the newest three lines, defanged.
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(!lines[0].contains("line-1"), "{rows:?}");
+        assert!(rows[2].contains("[stderr] line-3"), "{rows:?}");
+        assert!(rows[3].contains("line-4"), "{rows:?}");
+        assert!(!lines[0].contains('\u{1b}'), "{rows:?}");
+        // Output for a tool with no running card is dropped, not attached elsewhere.
+        update(
+            &mut app,
+            Message::session(SessionEvent::ToolOutput {
+                name: "search".into(),
+                stderr: false,
+                line: "stray".into(),
+            }),
+        );
+        assert!(!chat_lines(&app)[0].contains("stray"));
+        update(
+            &mut app,
+            Message::session(SessionEvent::ToolResult {
+                result: Box::new(crate::tools::ToolResult::ok("done".to_string())),
+                audit: vec![],
+            }),
+        );
+        let lines = chat_lines(&app);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            !lines[0].contains("line-4"),
+            "the tail goes with the result: {lines:?}"
         );
     }
 

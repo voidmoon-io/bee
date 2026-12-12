@@ -350,6 +350,7 @@ async fn capture(
             stream: None,
             keep_tail: false,
             deadline: None,
+            env: Vec::new(),
         },
     )
     .await
@@ -367,6 +368,8 @@ struct CaptureOptions<'a, 'b> {
     /// Kill the process group at this instant and return what was captured so far, rather than
     /// letting an outer timeout cancel the whole capture (which discards it). See [`Deadline`].
     deadline: Option<Deadline<'a>>,
+    /// Extra variables for this child only, set after the sandbox restricts its environment.
+    env: Vec<(String, String)>,
 }
 
 /// A capture's own time limit. `fired` is set when the deadline, not the command, ended the run.
@@ -380,6 +383,7 @@ struct SpawnOptions {
     stdin: bool,
     cwd: Option<PathBuf>,
     parent_death: bool,
+    env: Vec<(String, String)>,
 }
 
 /// A started child, its owner and its pipes.
@@ -414,6 +418,7 @@ fn spawn_child<'a>(
         stdin,
         cwd,
         parent_death,
+        env,
     } = options;
     let (command, cgroup) = sandbox
         .invocation_command(program, args)
@@ -445,6 +450,7 @@ fn spawn_child<'a>(
             .env("HOME", &cwd)
             .env("PWD", &cwd);
     }
+    command.envs(env);
     command
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -496,6 +502,7 @@ async fn capture_with(
         stream,
         keep_tail,
         deadline,
+        env,
     } = options;
     let Spawned {
         mut owner,
@@ -510,6 +517,7 @@ async fn capture_with(
             stdin: input.is_some(),
             cwd,
             parent_death,
+            env,
         },
     )?;
     let wait = async {
@@ -662,6 +670,7 @@ pub(crate) fn spawn_background(
             stdin: false,
             cwd: None,
             parent_death: true,
+            env: Vec::new(),
         },
     )?;
     Ok(BackgroundChild {
@@ -700,6 +709,38 @@ pub async fn run_child(
     run_child_streaming(sandbox, program, args, stdin_data, cap, None).await
 }
 
+/// [`run_child`] with extra environment variables for this one child. The names are the caller's:
+/// never pass a credential or anything read from the model.
+pub async fn run_child_with_env(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    env: Vec<(String, String)>,
+    cap: usize,
+) -> ToolResult {
+    child_result(
+        capture_with(
+            sandbox,
+            program,
+            args,
+            CaptureOptions {
+                input: None,
+                cap,
+                protocol: false,
+                cwd: None,
+                parent_death: false,
+                stream: None,
+                keep_tail: false,
+                deadline: None,
+                env,
+            },
+        )
+        .await,
+        program,
+        cap,
+    )
+}
+
 /// [`run_child`], optionally forwarding throttled live stdout/stderr lines to `sink`.
 /// The returned [`ToolResult`] is byte-identical to [`run_child`].
 pub async fn run_child_streaming(
@@ -724,6 +765,7 @@ pub async fn run_child_streaming(
                 stream: sink,
                 keep_tail: false,
                 deadline: None,
+                env: Vec::new(),
             },
         )
         .await,
@@ -775,6 +817,7 @@ pub async fn run_shell_streaming_with_timeout(
                 at: Instant::now() + t,
                 fired: &fired,
             }),
+            env: Vec::new(),
         },
     )
     .await;
@@ -858,6 +901,7 @@ pub(crate) async fn run_worker(
                 stream: None,
                 keep_tail: false,
                 deadline: None,
+                env: Vec::new(),
             },
         )
         .await,
@@ -957,6 +1001,7 @@ pub async fn run_probe(
         stream: None,
         keep_tail: false,
         deadline: None,
+        env: Vec::new(),
     };
     match tokio::time::timeout(budget, capture_with(sandbox, program, args, options)).await {
         Err(_) => Err(ChildError::TimedOut(budget)),
@@ -997,6 +1042,27 @@ pub async fn run_child_timed(
 
 #[cfg(test)]
 mod harness_tests {
+    #[tokio::test]
+    async fn run_child_with_env_sets_only_the_named_variables_for_that_child() {
+        use super::{run_child, run_child_with_env};
+        let sandbox = crate::Sandbox::host(Vec::new());
+        let argv = [
+            "-c".to_string(),
+            "printf %s \"${BEE_TEST_MARK:-unset}\"".to_string(),
+        ];
+        let with = run_child_with_env(
+            &sandbox,
+            "sh",
+            &argv,
+            vec![("BEE_TEST_MARK".into(), "1".into())],
+            1024,
+        )
+        .await;
+        assert_eq!(with.content, "1", "{with:?}");
+        let without = run_child(&sandbox, "sh", &argv, None, 1024).await;
+        assert_eq!(without.content, "unset", "{without:?}");
+    }
+
     #[tokio::test]
     async fn drain_streaming_matches_non_streaming_and_throttles_and_bounds() {
         use super::{drain_with_interval, ToolOutputSink, ToolStream, STREAM_LINE_MAX_BYTES};

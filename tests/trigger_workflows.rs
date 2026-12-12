@@ -9,8 +9,9 @@ use bee::provider::{Conversation, Model, ModelError, Provenance, ToolSchema, Tur
 use bee::tools::{Tool, ToolRegistry, ToolResult};
 use bee::trigger::{
     encode_hex_32, hmac_sha256, tick, validate_trigger_file, IncomingWebhookEvent, ManagedTrigger,
-    TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor, TriggerScheduler,
-    TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig, WebhookServer,
+    ShutdownSignals, TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor,
+    TriggerScheduler, TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig,
+    WebhookServer,
 };
 use bee::{run_episode_with, EpisodeOptions, Sandbox};
 use serde_json::{json, Value};
@@ -60,7 +61,7 @@ fn validate_rejects_bad_cron_bad_monty_mutating_tools_and_ceiling_exceeding_poli
     let ok_probe = write_file(
         dir.path(),
         "probe.toml",
-        "[policy]\nname = \"probe\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        "[policy]\nname = \"probe\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
     );
     let ok_action = write_file(
         dir.path(),
@@ -438,7 +439,7 @@ async fn rate_limit_window_and_schedule_gate_and_probe_failure_alerting() {
     .await
     .unwrap();
     assert!(!fail2.llm_called);
-    assert!(fail2.failure_alert);
+    assert!(fail2.failure_alert, "{fail2:?}");
     assert_eq!(fail2.consecutive_failures, 2);
     assert_eq!(store.load_state().unwrap().cursor_state["cursor"], 42);
     assert!(store.recent_history(10).unwrap().len() >= 4);
@@ -833,10 +834,10 @@ async fn overlapping_ticks_are_serialized_by_flock_without_double_wake() {
     assert!(outcomes
         .iter()
         .any(|r| matches!(r.outcome, TickOutcome::Woken { .. })));
-    assert!(outcomes.iter().any(|r| matches!(
-        r.outcome,
-        TickOutcome::Suppressed { ref by, .. } if by == "cooldown"
-    )));
+    // The overlapping tick gives up at once (it used to queue behind the lock).
+    assert!(outcomes
+        .iter()
+        .any(|r| matches!(r.outcome, TickOutcome::SkippedBusy {})));
 }
 
 #[tokio::test]
@@ -918,7 +919,7 @@ fn moon_381_validate_trigger_wake_workflow_enforces_exclusivity_and_stage_attenu
     let probe_pol = write_file(
         dir.path(),
         "probe.toml",
-        "[policy]\nname = \"probe\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        "[policy]\nname = \"probe\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
     );
     let stage_ok_pol = write_file(
         dir.path(),
@@ -1208,31 +1209,27 @@ script = "return { status: 'blocked', reason: 'missing approval' };"
     .await
     .unwrap();
 
+    // `blocked` is a designed terminal state: recorded as such, not as a failed wake.
     match &failed_rep.outcome {
-        TickOutcome::WakeFailed {
-            workflow_run_id,
-            workflow_status,
-            consecutive_failures,
-            failure_alert,
-            ..
-        } => {
-            assert!(workflow_run_id.is_some());
-            assert_eq!(workflow_status.as_deref(), Some("blocked"));
-            assert_eq!(*consecutive_failures, 1);
-            assert!(*failure_alert);
+        TickOutcome::WakeBlocked { wake_outcome, .. } => {
+            assert!(wake_outcome.workflow_run_id.is_some());
+            assert_eq!(wake_outcome.workflow_status.as_deref(), Some("blocked"));
         }
-        other => panic!("expected WakeFailed for blocked workflow, got {other:?}"),
+        other => panic!("expected WakeBlocked for blocked workflow, got {other:?}"),
     }
-    // Cursor must NOT advance when workflow blocked/failed.
+    assert_eq!(failed_rep.consecutive_failures, 0);
+    assert!(!failed_rep.failure_alert);
+    // The checkpointed run now owns the condition, so the cursor advances and nothing re-runs.
     assert!(blocked_store
         .load_state()
         .unwrap()
         .cursor_state
         .get("last_id")
-        .is_none());
+        .is_some());
     let bhist = blocked_store.recent_history(10).unwrap();
     assert_eq!(bhist.len(), 1);
-    assert_eq!(bhist[0].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
+    assert_eq!(bhist[0].outcome, bee::trigger::TickOutcomeKind::Woken);
+    assert_eq!(bhist[0].wake_status.as_deref(), Some("blocked"));
     assert_eq!(bhist[0].workflow_status.as_deref(), Some("blocked"));
     assert!(bhist[0].workflow_run_id.is_some());
 }
@@ -1243,7 +1240,7 @@ fn validate_rejects_writable_probe_policy_while_allowing_writable_wake_policy() 
     let ro_probe = write_file(
         dir.path(),
         "ro-probe.toml",
-        "[policy]\nname = \"ro-probe\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        "[policy]\nname = \"ro-probe\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
     );
     let rw_policy = write_file(
         dir.path(),
@@ -1349,14 +1346,15 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
     assert!(wake_fail.dead_lettered);
     assert!(matches!(wake_fail.outcome, TickOutcome::WakeFailed { .. }));
 
-    // 3. Successful wake consumes the 1/hour rate window.
+    // 3. The failed wake consumed the 1/hour rate window, so the retry runs an hour later;
+    //    its success consumes the next window.
     let ok = tick(
         &spec,
         &store,
         &registry,
         &mut sandbox,
         &TickOptions {
-            now: utc(2026, 12, 6, 10, 2, 0),
+            now: utc(2026, 12, 6, 11, 2, 0),
             event_name: Some("github.release".into()),
             event: Some(json!({"tag": "v1.0"})),
             ..Default::default()
@@ -1382,7 +1380,7 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
         &registry,
         &mut sandbox,
         &TickOptions {
-            now: utc(2026, 12, 6, 10, 3, 0),
+            now: utc(2026, 12, 6, 11, 3, 0),
             event_name: Some("github.release".into()),
             event: Some(json!({"tag": "v1.0"})),
             ..Default::default()
@@ -1404,7 +1402,7 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
         &registry,
         &mut sandbox,
         &TickOptions {
-            now: utc(2026, 12, 6, 10, 4, 0),
+            now: utc(2026, 12, 6, 11, 4, 0),
             event_name: Some("github.release".into()),
             event: Some(json!({"tag": "v2.0"})),
             ..Default::default()
@@ -1433,7 +1431,7 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
         &registry,
         &mut sandbox,
         &TickOptions {
-            now: utc(2026, 12, 6, 10, 5, 0),
+            now: utc(2026, 12, 6, 11, 5, 0),
             event_name: Some("github.release".into()),
             event: Some(json!({"tag": "v3.0"})),
             ..Default::default()
@@ -1615,7 +1613,12 @@ async fn scheduler_cron_firing_event_fanout_failure_recovery_and_graceful_shutdo
     let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
     let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
     let sched_bg = scheduler.clone();
-    let run_handle = tokio::spawn(async move { sched_bg.run(in_rx, shut_rx).await });
+    let run_handle = tokio::spawn(async move {
+        let mut in_rx = in_rx;
+        sched_bg
+            .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+            .await
+    });
 
     in_tx
         .send(IncomingWebhookEvent {
@@ -1763,7 +1766,12 @@ async fn webhook_ingress_enforces_hmac_bearer_size_rate_limit_and_isolation() {
 
     let server_task = tokio::spawn(server.serve(shut_rx.clone()));
     let sched_bg = scheduler.clone();
-    let sched_task = tokio::spawn(async move { sched_bg.run(in_rx, shut_rx).await });
+    let sched_task = tokio::spawn(async move {
+        let mut in_rx = in_rx;
+        sched_bg
+            .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+            .await
+    });
 
     let client = reqwest::Client::new();
 
@@ -1959,4 +1967,889 @@ fn cli_trigger_watch_once_and_fail_closed_validation() {
     assert!(!bad_flags.status.success());
     assert!(String::from_utf8_lossy(&bad_flags.stderr)
         .contains("--webhook-listen and --webhook-config"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regression tests for the trigger runner / scheduler / validation review findings.
+// ---------------------------------------------------------------------------------------------
+
+fn event_tick(now: time::OffsetDateTime) -> TickOptions {
+    TickOptions {
+        now,
+        event: Some(json!({"seq": 1})),
+        ..Default::default()
+    }
+}
+
+/// Finding 1: a wake that fails still counts against `max_wakes_per_window` and the cooldown,
+/// and is retried with backoff instead of on every tick.
+#[tokio::test]
+async fn failed_wakes_are_rate_limited_backed_off_and_keep_their_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+    let t0 = utc(2026, 12, 6, 9, 0, 0);
+    let at = |secs: i64| t0 + time::Duration::seconds(secs);
+
+    // --- Rate limit and backoff ---------------------------------------------------------------
+    let store = TriggerStore::open(dir.path().join("rate")).unwrap();
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"always-failing\"\nevent = \"x\"\nmax_wakes_per_window = 2\nrate_window_secs = 3600\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, reason: 'red', next_state: { seen: 1 } };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let failing = |wakes: Arc<AtomicUsize>| {
+        move |_ctx| async move {
+            wakes.fetch_add(1, Ordering::SeqCst);
+            Err::<WakeOutcome, String>("woken episode did not complete: Blocked".into())
+        }
+    };
+
+    let first = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &event_tick(at(0)),
+        failing(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first.outcome, TickOutcome::WakeFailed { .. }));
+    let state = store.load_state().unwrap();
+    assert_eq!(
+        state.wake_timestamps.len(),
+        1,
+        "a failed wake must be counted"
+    );
+    assert_eq!(state.consecutive_wake_failures, 1);
+
+    // 30s later the retry is still backing off: no model call, cursor and failure count held.
+    let backed_off = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &event_tick(at(30)),
+        failing(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(backed_off.outcome, TickOutcome::Suppressed { ref by, .. } if by == "backoff"),
+        "{backed_off:?}"
+    );
+    assert!(!backed_off.llm_called);
+    assert!(
+        backed_off.dead_lettered,
+        "a backed-off event must be dead-lettered"
+    );
+    assert_eq!(backed_off.consecutive_failures, 1);
+    let state = store.load_state().unwrap();
+    assert_eq!(
+        state.cursor_state,
+        json!({}),
+        "a pending retry must not advance the cursor"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // `--force` is the operator asking for the retry now; it fails again.
+    let forced = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            force: true,
+            ..event_tick(at(31))
+        },
+        failing(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(forced.outcome, TickOutcome::WakeFailed { .. }));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    // From here on every tick for the rest of the window is refused without a model call.
+    for minute in 1..=50 {
+        let r = tick(
+            &spec,
+            &store,
+            &registry,
+            &mut sandbox,
+            &event_tick(at(31 + minute * 60)),
+            failing(wakes.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(r.outcome, TickOutcome::Suppressed { ref by, .. } if by == "backoff" || by == "rate_limit"),
+            "minute {minute}: {r:?}"
+        );
+        assert!(!r.llm_called);
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        2,
+        "max_wakes_per_window = 2 must bound failing wakes"
+    );
+    assert_eq!(store.load_state().unwrap().cursor_state, json!({}));
+
+    // --- Cooldown -----------------------------------------------------------------------------
+    let store = TriggerStore::open(dir.path().join("cooldown")).unwrap();
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"cooldown-failing\"\nevent = \"x\"\ncooldown_secs = 1800\nmax_wakes_per_window = 100\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, dedup_key: 'build-7', next_state: { seen: 7 } };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &event_tick(at(0)),
+        failing(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    // Ten minutes on the backoff (60s) has passed, the cooldown (30 min) has not.
+    let cooled = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &event_tick(at(600)),
+        failing(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(cooled.outcome, TickOutcome::Suppressed { ref by, .. } if by == "cooldown"),
+        "{cooled:?}"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.load_state().unwrap().cursor_state,
+        json!({}),
+        "cooldown on a failed wake must not drop its condition"
+    );
+    // After the cooldown the condition is retried, and a success finally commits the cursor.
+    let retried = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &event_tick(at(1801)),
+        |_ctx| async {
+            Ok(WakeOutcome {
+                status: "Completed".into(),
+                ..Default::default()
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(retried.outcome, TickOutcome::Woken { .. }),
+        "{retried:?}"
+    );
+    let state = store.load_state().unwrap();
+    assert_eq!(state.cursor_state, json!({"seen": 7}));
+    assert_eq!(state.consecutive_wake_failures, 0);
+    assert_eq!(state.consecutive_failures, 0);
+}
+
+/// Finding 2: a workflow that ends `blocked` reached a designed terminal state. It is recorded
+/// as such, is not a failure, and is not re-run on the next tick.
+#[tokio::test]
+async fn blocked_workflow_wake_is_recorded_distinctly_and_not_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TriggerStore::open(dir.path().join("state")).unwrap();
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"wf-blocked\"\nschedule = \"* * * * *\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"const n = (inputs.state.n ?? 0); return { wake: n === 0, reason: 'needs triage', next_state: { n: n + 1 } };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Triage\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let blocked = |wakes: Arc<AtomicUsize>| {
+        move |_ctx| async move {
+            wakes.fetch_add(1, Ordering::SeqCst);
+            Ok(WakeOutcome {
+                status: "blocked".into(),
+                detail: Some("workflow 'triage' run r-1 (2 stage(s), status=blocked)".into()),
+                workflow_run_id: Some("r-1".into()),
+                workflow_status: Some("blocked".into()),
+            })
+        }
+    };
+
+    let first = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 9, 0, 0),
+            ..Default::default()
+        },
+        blocked(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(first.outcome, TickOutcome::WakeBlocked { .. }),
+        "{first:?}"
+    );
+    assert_eq!(first.outcome.label(), "wake_blocked");
+    assert_eq!(first.consecutive_failures, 0);
+    assert!(!first.failure_alert);
+    let state = store.load_state().unwrap();
+    assert_eq!(
+        state.cursor_state,
+        json!({"n": 1}),
+        "the condition was handed to the run"
+    );
+    assert_eq!(state.consecutive_failures, 0);
+    assert_eq!(state.consecutive_wake_failures, 0);
+    let hist = store.recent_history(10).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].outcome, bee::trigger::TickOutcomeKind::Woken);
+    assert_eq!(hist[0].wake_status.as_deref(), Some("blocked"));
+    assert_eq!(hist[0].workflow_status.as_deref(), Some("blocked"));
+    assert_eq!(hist[0].workflow_run_id.as_deref(), Some("r-1"));
+    assert!(hist[0].error.is_none());
+
+    // The next minute's tick must not start a second run of the same condition.
+    let second = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 9, 1, 0),
+            ..Default::default()
+        },
+        blocked(wakes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(second.outcome, TickOutcome::CheckedNoWake { .. }),
+        "{second:?}"
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+}
+
+/// Finding 3: a trigger wake passes no workflow inputs, so validation must refuse a workflow
+/// that requires one without a default.
+#[test]
+fn validate_rejects_wake_workflow_with_required_input_and_no_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage_policy = write_file(
+        dir.path(),
+        "stage.toml",
+        "[policy]\nname = \"stage\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+    );
+    let workflow = |name: &str, inputs: &str| {
+        write_file(
+            dir.path(),
+            &format!("{name}.toml"),
+            &format!(
+                "version = 1\nname = \"{name}\"\nentry = \"prep\"\n{inputs}\
+                 [stages.prep]\nkind = \"deterministic\"\npolicy = {stage_policy:?}\nscript = \"return {{ ok: true }};\"\n"
+            ),
+        )
+    };
+    let trigger = |name: &str, wf: &std::path::Path| {
+        write_file(
+            dir.path(),
+            &format!("trig-{name}.toml"),
+            &format!(
+                "[trigger]\nname = \"{name}\"\nevent = \"alert.fired\"\n\n\
+                 [probe]\npolicy = \"/dev/null\"\nscript = \"return {{ wake: false }};\"\ntools = []\n\n\
+                 [wake]\nworkflow = {wf:?}\n"
+            ),
+        )
+    };
+    let host = ValidateOptions {
+        skip_policy_compile: true,
+    };
+
+    let needs_input = workflow(
+        "needs-input",
+        "[inputs.target]\ntype = \"string\"\nrequired = true\n",
+    );
+    let errs =
+        validate_trigger_file(&trigger("needs-input", &needs_input), None, &host).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("requires input 'target'") && e.contains("cannot supply")),
+        "{errs:?}"
+    );
+
+    // A default, or an optional input, is fine.
+    let defaulted = workflow(
+        "defaulted",
+        "[inputs.target]\ntype = \"string\"\nrequired = true\ndefault = \"prod\"\n[inputs.note]\ntype = \"string\"\n",
+    );
+    validate_trigger_file(&trigger("defaulted", &defaulted), None, &host).unwrap();
+}
+
+/// Finding 4: "read-only" has to mean the installed policy denies writes. Read rules alone do
+/// not, observe mode does not, and a ceiling can add write rules by omission.
+#[test]
+fn validate_requires_probe_policy_that_actually_denies_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let action = write_file(
+        dir.path(),
+        "action.toml",
+        "[policy]\nname = \"action\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"write\"\n",
+    );
+    let trigger = |name: &str, probe_policy: &std::path::Path, extra_probe: &str| {
+        write_file(
+            dir.path(),
+            &format!("trig-{name}.toml"),
+            &format!(
+                "[trigger]\nname = \"{name}\"\nschedule = \"*/5 * * * *\"\n\n\
+                 [probe]\npolicy = {probe_policy:?}\nscript = \"return {{ wake: false }};\"\ntools = [\"read_file\"]\n{extra_probe}\n\
+                 [wake]\npolicy = {action:?}\ntask = \"Fix\"\n"
+            ),
+        )
+    };
+    let probe_errors = |name: &str, policy_toml: &str, ceiling: Option<&std::path::Path>| {
+        let policy = write_file(dir.path(), &format!("{name}.toml"), policy_toml);
+        validate_trigger_file(
+            &trigger(name, &policy, ""),
+            ceiling,
+            &ValidateOptions::default(),
+        )
+        .map(|r| r.warnings)
+        .map_err(|errs| errs.join("\n"))
+    };
+
+    // Read rules only: writes to every unmatched path are still allowed.
+    let errs = probe_errors(
+        "read-rules-only",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        errs.contains("probe.policy") && errs.contains("deny_unmatched_writes"),
+        "{errs}"
+    );
+
+    // No filesystem rules at all.
+    let errs = probe_errors(
+        "no-rules",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n",
+        None,
+    )
+    .unwrap_err();
+    assert!(errs.contains("deny_unmatched_writes"), "{errs}");
+
+    // Observe mode allows and audits; it blocks nothing.
+    let errs = probe_errors(
+        "observe",
+        "[policy]\nname = \"p\"\nmode = \"observe\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        errs.contains("probe.policy") && errs.contains("mode = \"enforce\""),
+        "{errs}"
+    );
+
+    // A probe policy with no filesystem rules inherits its ceiling's, write rules included.
+    let errs = probe_errors(
+        "inherits-writes",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n",
+        Some(&action),
+    )
+    .unwrap_err();
+    assert!(
+        errs.contains("grants filesystem write access")
+            && errs.contains("after ceiling attenuation"),
+        "{errs}"
+    );
+
+    // The real thing passes, and says what it leaves open.
+    let warnings = probe_errors(
+        "read-only",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\"/tmp\" = \"read\"\n",
+        None,
+    )
+    .unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("[policy.exec]")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("[policy.network]")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        bee::trigger::check_probe_policy_read_only(
+            &bee_core::Policy::from_path(&dir.path().join("read-only.toml")).unwrap()
+        ),
+        Ok(())
+    );
+
+    // A probe MCP server must name the tools the probe may call.
+    let ro = dir.path().join("read-only.toml");
+    let open_mcp = write_file(
+        dir.path(),
+        "mcp-open.toml",
+        "[mcp]\nenabled = true\n[[mcp.servers]]\nname = \"ci\"\ntransport = \"stdio\"\ncommand = \"ci-mcp\"\n",
+    );
+    let errs = validate_trigger_file(
+        &trigger("mcp-open", &ro, &format!("mcp_config = {open_mcp:?}")),
+        None,
+        &ValidateOptions::default(),
+    )
+    .unwrap_err()
+    .join("\n");
+    assert!(
+        errs.contains("server 'ci' must set `allowed_tools`"),
+        "{errs}"
+    );
+    let listed_mcp = write_file(
+        dir.path(),
+        "mcp-listed.toml",
+        "[mcp]\nenabled = true\n[[mcp.servers]]\nname = \"ci\"\ntransport = \"stdio\"\ncommand = \"ci-mcp\"\nallowed_tools = [\"get_status\"]\n",
+    );
+    validate_trigger_file(
+        &trigger("mcp-listed", &ro, &format!("mcp_config = {listed_mcp:?}")),
+        None,
+        &ValidateOptions::default(),
+    )
+    .unwrap();
+}
+
+/// An executor that fails before producing any report, as an unreadable policy, a probe session
+/// that cannot be built or a corrupt `state.json` would.
+struct BrokenExecutor;
+
+#[async_trait::async_trait]
+impl TriggerExecutor for BrokenExecutor {
+    async fn execute_tick(
+        &self,
+        _spec: &TriggerSpec,
+        _store: &TriggerStore,
+        _opts: &TickOptions,
+    ) -> Result<TickReport, String> {
+        Err("probe session setup failed: sandbox unavailable".into())
+    }
+}
+
+fn event_trigger(dir: &std::path::Path, name: &str, event: &str) -> ManagedTrigger {
+    ManagedTrigger {
+        spec: TriggerSpec::from_toml(
+            &format!(
+                "[trigger]\nname = \"{name}\"\nevent = \"{event}\"\nfailure_alert_after = 2\n\n\
+                 [probe]\npolicy = \"/dev/null\"\nscript = \"return {{ wake: true, reason: 'go' }};\"\ntools = []\n\n\
+                 [wake]\npolicy = \"/dev/null\"\ntask = \"Handle\"\n"
+            ),
+            Some(dir.to_path_buf()),
+        )
+        .unwrap(),
+        store: TriggerStore::open(dir.join(format!("state-{name}"))).unwrap(),
+    }
+}
+
+fn drain_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<TriggerEngineEvent>,
+) -> Vec<TriggerEngineEvent> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        out.push(ev);
+    }
+    out
+}
+
+/// Finding 5: a tick that errors inside the executor leaves a dead-letter entry, a failure
+/// count and a typed engine event, even when the caller drops the result.
+#[tokio::test]
+async fn scheduler_records_executor_errors_instead_of_dropping_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = event_trigger(dir.path(), "evt-broken", "github.release");
+    let store = managed.store.clone();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler =
+        TriggerScheduler::new(vec![managed], Arc::new(BrokenExecutor), Some(events_tx)).unwrap();
+
+    for seq in 1..=2 {
+        let _ = scheduler
+            .route_event("github.release", json!({"tag": format!("v{seq}")}))
+            .await;
+    }
+
+    let dlq = store.recent_dlq(10).unwrap();
+    assert_eq!(dlq.len(), 2, "{dlq:?}");
+    assert_eq!(dlq[0].reason, "tick_error");
+    assert_eq!(dlq[0].event_payload, Some(json!({"tag": "v1"})));
+    assert!(dlq[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("sandbox unavailable"));
+    assert_eq!(store.load_state().unwrap().consecutive_failures, 2);
+
+    let events = drain_events(&mut events_rx);
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TriggerEngineEvent::TickError {
+                trigger,
+                consecutive_failures,
+                dead_lettered,
+                ..
+            } => Some((trigger.as_str(), *consecutive_failures, *dead_lettered)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        vec![("evt-broken", 1, true), ("evt-broken", 2, true)]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TriggerEngineEvent::FailureAlert { trigger, consecutive_failures: 2, .. } if trigger == "evt-broken"
+    )));
+    // The event is visible on the `--json` stream under a stable tag.
+    let line = serde_json::to_value(
+        events
+            .iter()
+            .find(|e| matches!(e, TriggerEngineEvent::TickError { .. }))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(line["type"], "tick_error");
+}
+
+/// Finding 5 (related): the dead-letter write must not depend on the history write.
+#[tokio::test]
+async fn dead_letter_entry_is_written_even_when_history_cannot_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = event_trigger(dir.path(), "evt-nohist", "github.release");
+    // `history.jsonl` as a directory makes every history append fail.
+    std::fs::create_dir(managed.store.dir().join("history.jsonl")).unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+
+    let res = tick(
+        &managed.spec,
+        &managed.store,
+        &registry,
+        &mut sandbox,
+        &event_tick(utc(2026, 12, 6, 9, 0, 0)),
+        |_ctx| async { Err::<WakeOutcome, String>("provider 503".into()) },
+    )
+    .await;
+    let err = res.unwrap_err();
+    assert!(err.contains("trigger history"), "{err}");
+    let dlq = managed.store.recent_dlq(10).unwrap();
+    assert_eq!(dlq.len(), 1, "{dlq:?}");
+    assert_eq!(dlq[0].reason, "wake_failed");
+    assert_eq!(dlq[0].event_payload, Some(json!({"seq": 1})));
+}
+
+/// An executor whose tick never finishes on its own, standing in for a long wake.
+struct HangingExecutor {
+    started: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl TriggerExecutor for HangingExecutor {
+    async fn execute_tick(
+        &self,
+        _spec: &TriggerSpec,
+        _store: &TriggerStore,
+        _opts: &TickOptions,
+    ) -> Result<TickReport, String> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// Findings 6 and 7b: shutdown stays responsive while a wake is in flight. A graceful request
+/// lets it run, an abort cancels it, and either way no accepted event is dropped.
+#[tokio::test]
+async fn shutdown_aborts_in_flight_tick_and_dead_letters_queued_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = event_trigger(dir.path(), "evt-slow", "github.release");
+    let store = managed.store.clone();
+    let started = Arc::new(AtomicUsize::new(0));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler = Arc::new(
+        TriggerScheduler::new(
+            vec![managed],
+            Arc::new(HangingExecutor {
+                started: started.clone(),
+            }),
+            Some(events_tx),
+        )
+        .unwrap(),
+    );
+
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(16);
+    let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let sched_bg = scheduler.clone();
+    let run = tokio::spawn(async move {
+        let res = sched_bg
+            .run(&mut in_rx, ShutdownSignals::new(shut_rx, abort_rx))
+            .await;
+        (res, in_rx)
+    });
+
+    for seq in 1..=3 {
+        in_tx
+            .send(IncomingWebhookEvent {
+                source: "github".into(),
+                event_name: "github.release".into(),
+                payload: json!({"seq": seq}),
+                received_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first event must reach the executor");
+
+    // Graceful: the tick in flight is left to run, so the loop has not returned yet.
+    shut_tx.send(true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !run.is_finished(),
+        "a graceful stop must not cancel the wake in flight"
+    );
+
+    // Abort: the loop returns promptly even though the tick would never finish.
+    abort_tx.send(true).unwrap();
+    let (res, _in_rx) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("abort must end the run loop promptly")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "no new tick may start while stopping"
+    );
+
+    let dlq = store.recent_dlq(10).unwrap();
+    let got: Vec<(String, Value)> = dlq
+        .iter()
+        .map(|e| (e.reason.clone(), e.event_payload.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("aborted".to_string(), json!({"seq": 1})),
+            ("shutdown".to_string(), json!({"seq": 2})),
+            ("shutdown".to_string(), json!({"seq": 3})),
+        ]
+    );
+    let events = drain_events(&mut events_rx);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TriggerEngineEvent::TickAborted {
+            dead_lettered: true,
+            ..
+        }
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, TriggerEngineEvent::EventDeadLettered { .. }))
+            .count(),
+        3
+    );
+}
+
+/// Finding 6: events still queued when the scheduler is told to stop go to the dead-letter queue.
+#[tokio::test]
+async fn queued_events_are_dead_lettered_when_run_starts_already_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = event_trigger(dir.path(), "evt-queued", "github.release");
+    let store = managed.store.clone();
+    let scheduler = TriggerScheduler::new(vec![managed], Arc::new(BrokenExecutor), None).unwrap();
+
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(16);
+    for seq in 1..=2 {
+        in_tx
+            .send(IncomingWebhookEvent {
+                source: "github".into(),
+                event_name: "github.release".into(),
+                payload: json!({"seq": seq}),
+                received_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    let (_shut_tx, shut_rx) = tokio::sync::watch::channel(true);
+    scheduler
+        .run(&mut in_rx, ShutdownSignals::graceful_only(shut_rx))
+        .await
+        .unwrap();
+
+    let dlq = store.recent_dlq(10).unwrap();
+    assert_eq!(dlq.len(), 2, "{dlq:?}");
+    assert!(dlq.iter().all(|e| e.reason == "shutdown"));
+    assert_eq!(dlq[1].event_payload, Some(json!({"seq": 2})));
+}
+
+/// Finding 8: a tick that overlaps another gives up at once and says so; it does not queue
+/// behind the lock. An event it carried is dead-lettered, not lost.
+#[tokio::test]
+async fn overlapping_tick_reports_busy_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = event_trigger(dir.path(), "evt-busy", "github.release");
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+
+    // Another tick (here: the store's own exclusive lock) is in progress.
+    let held = managed.store.lock().unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_c = wakes.clone();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tick(
+            &managed.spec,
+            &managed.store,
+            &registry,
+            &mut sandbox,
+            &event_tick(utc(2026, 12, 6, 9, 0, 0)),
+            move |_ctx| async move {
+                wakes_c.fetch_add(1, Ordering::SeqCst);
+                Ok(WakeOutcome::default())
+            },
+        ),
+    )
+    .await
+    .expect("an overlapping tick must not wait for the lock")
+    .unwrap();
+    assert!(
+        matches!(report.outcome, TickOutcome::SkippedBusy {}),
+        "{report:?}"
+    );
+    assert_eq!(report.outcome.label(), "skipped_busy");
+    assert!(!report.llm_called);
+    assert!(report.dead_lettered);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(
+        managed.store.recent_history(10).unwrap().is_empty(),
+        "a busy tick must not touch state or history"
+    );
+    let dlq = managed.store.recent_dlq(10).unwrap();
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].reason, "busy");
+
+    // Once the other tick is done the trigger runs normally. `TriggerLock` releases by closing
+    // its descriptor, which a child forked by a concurrent test can briefly outlive, so wait for
+    // the lock to be observably free.
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while bee::trigger::try_lock_tick(&managed.store)
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lock must be released");
+    let report = tick(
+        &managed.spec,
+        &managed.store,
+        &registry,
+        &mut sandbox,
+        &event_tick(utc(2026, 12, 6, 9, 1, 0)),
+        |_ctx| async { Ok(WakeOutcome::default()) },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(report.outcome, TickOutcome::Woken { .. }),
+        "{report:?}"
+    );
+}
+
+/// Finding 7c: `bee trigger watch` treats SIGTERM like Ctrl-C and exits cleanly.
+#[cfg(unix)]
+#[test]
+fn cli_trigger_watch_shuts_down_cleanly_on_sigterm() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trigger_path = write_file(
+        dir.path(),
+        "yearly.toml",
+        "[trigger]\nname = \"yearly\"\nschedule = \"0 0 1 1 *\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: false };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix\"\n",
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bee"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .args(["trigger", "watch", "--host", "--json"])
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .arg(&trigger_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Give the daemon time to install its signal handlers, then ask it to stop.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "watch exited before the signal"
+    );
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("watch did not exit within 10s of SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "SIGTERM must be a clean exit: {status:?}\n{stderr}"
+    );
+    assert!(stderr.contains("shutdown requested"), "{stderr}");
 }

@@ -40,6 +40,20 @@ pub enum WorkflowRunStatus {
     Failed,
 }
 
+/// One accepted (`!is_error`) `feedback` tool call extracted from an agent stage transcript
+/// (MOON-378).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageFeedback {
+    pub stage_id: String,
+    pub scenario_id: String,
+    pub model_id: String,
+    pub turn: u32,
+    pub call_id: String,
+    pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<PathBuf>,
+}
+
 /// Persisted execution record for one completed stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageRecord {
@@ -53,6 +67,15 @@ pub struct StageRecord {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Path to the persisted `EpisodeTranscript` JSON for an `agent` stage (MOON-378).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<PathBuf>,
+    /// Per-item transcript paths when a `foreach` agent stage ran multiple items (MOON-378).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_paths: Vec<PathBuf>,
+    /// Accepted (`!is_error`) `feedback` tool calls recorded during this stage (MOON-378).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback: Vec<StageFeedback>,
 }
 
 /// Persisted checkpoint for a single workflow run.

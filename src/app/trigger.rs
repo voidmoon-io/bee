@@ -20,8 +20,12 @@ use time::OffsetDateTime;
 
 use bee::session::{EntryPoint, SessionSpec};
 use bee::trigger::{
-    tick, validate_trigger_file, TickOptions, TickOutcome, TriggerSpec, TriggerStore,
-    ValidateOptions, WakeOutcome,
+    execute_workflow_wake, tick, validate_trigger_file, TickOptions, TickOutcome, TriggerSpec,
+    TriggerStore, ValidateOptions, WakeOutcome,
+};
+use bee::workflow::{
+    LiveAgentExecutor, StageKind, ValidateOptions as WorkflowValidateOptions, WorkflowRunOptions,
+    WorkflowSpec, WorkflowStore,
 };
 use bee::{run_episode_with, EpisodeOptions, McpPolicy};
 
@@ -195,8 +199,13 @@ pub fn cmd_validate(
                 } else {
                     ""
                 };
+                let wf_note = report
+                    .workflow
+                    .as_ref()
+                    .map(|wf| format!(" [workflow '{}' ({} stage(s))]", wf.name, wf.stage_count))
+                    .unwrap_or_default();
                 println!(
-                    "trigger '{}' ({}) is valid{atten}",
+                    "trigger '{}' ({}) is valid{wf_note}{atten}",
                     report.name, report.mode
                 );
             }
@@ -517,6 +526,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
     let config_flag = args.config.clone();
     let ceiling_flag = args.ceiling_policy.clone();
     let quiet = args.quiet;
+    let workflow_store_dir = state_dir.join("workflow-runs");
 
     let report = tick(
         &spec,
@@ -527,6 +537,137 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
         |wake_ctx| async move {
             // ONLY reached when the deterministic probe fired and passed cooldown/rate-limit!
             let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
+
+            // MOON-381: `wake.workflow` executes a declarative multi-stage workflow with the
+            // framed trigger envelope + structured trigger payload.
+            if let Some(wf_path) = wake_spec.wake_workflow_path() {
+                let (wf_spec, wf_dir) = WorkflowSpec::from_path(&wf_path)
+                    .map_err(|e| format!("wake.workflow '{}' error: {e}", wf_path.display()))?;
+                let parent_policy =
+                    if is_host {
+                        None
+                    } else {
+                        match &ceiling_flag {
+                            Some(p) => Some(bee_core::Policy::from_path(p).map_err(|e| {
+                                format!("ceiling policy '{}' error: {e}", p.display())
+                            })?),
+                            None => None,
+                        }
+                    };
+                let has_agent_stage = wf_spec.stages.values().any(|s| s.kind == StageKind::Agent);
+                let requests_siem = wf_spec.stages.values().any(|s| {
+                    s.tools
+                        .iter()
+                        .chain(s.tool.iter())
+                        .any(|t| bee::tools::SIEM_TOOLS.contains(&t.as_str()))
+                });
+                let (agent_executor, strip_env, delegation_max_concurrent, siem) =
+                    if has_agent_stage {
+                        let flags = Flags {
+                            config: config_flag,
+                            provider: provider_flag,
+                            policy: None,
+                            ceiling_policy: ceiling_flag.clone(),
+                            mcp_config: None,
+                            tools: None,
+                            system: None,
+                            budget: None,
+                            turn_limit: None,
+                            timeout_secs: None,
+                            theme: None,
+                            visual_level: None,
+                            no_animation: true,
+                            sandbox: requested_sandbox,
+                        };
+                        let cfg = config::resolve(&cwd, &flags).map_err(|e| e.to_string())?;
+                        let built = session::build(&cfg, CMD).map_err(|e| e.detail)?;
+                        let mut strip = session::strip_vars(built.key_env.as_deref());
+                        for var in &built.extra_key_envs {
+                            if !strip.contains(var) {
+                                strip.push(var.clone());
+                            }
+                        }
+                        let (_, max_conc) = cfg.delegation.resolve();
+                        let context_inputs = bee::context::ContextInputs {
+                            config: cfg.context,
+                            provider_window: cfg.provider.context_window,
+                            max_tokens: cfg.provider.max_tokens,
+                        };
+                        let siem_cfg = if requests_siem
+                            || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
+                        {
+                            cfg.siem.clone()
+                        } else {
+                            Default::default()
+                        };
+                        let exec: std::sync::Arc<dyn bee::workflow::AgentStageExecutor> =
+                            std::sync::Arc::new(LiveAgentExecutor {
+                                model: std::sync::Arc::from(built.model),
+                                models: built.models,
+                                provider_configs: cfg.providers.clone(),
+                                enforcement,
+                                strip_env: strip.clone(),
+                                siem: siem_cfg.clone(),
+                                context: context_inputs,
+                                stuck: cfg.stuck,
+                                siem_scope_advisory: false,
+                                http_scope_advisory: false,
+                            });
+                        (Some(exec), strip, max_conc, siem_cfg)
+                    } else {
+                        let siem_cfg = if requests_siem
+                            || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
+                        {
+                            let flags = Flags {
+                                config: config_flag,
+                                ..Flags::default()
+                            };
+                            config::resolve_siem(&cwd, &flags).map_err(|e| e.to_string())?
+                        } else {
+                            Default::default()
+                        };
+                        let mut strip = bee::sandbox::key_vars(None);
+                        for var in siem_cfg.credential_env_vars() {
+                            if !strip.contains(&var) {
+                                strip.push(var);
+                            }
+                        }
+                        (
+                            None,
+                            strip,
+                            bee::delegate::DEFAULT_MAX_CONCURRENT as usize,
+                            siem_cfg,
+                        )
+                    };
+
+                let checkpoint_store = WorkflowStore::open(workflow_store_dir)
+                    .map_err(|e| format!("workflow checkpoint store error: {e}"))?;
+                let wf_opts = WorkflowRunOptions {
+                    workflow_dir: wf_dir,
+                    workdir: None,
+                    inputs: Default::default(),
+                    parent_policy,
+                    validate_opts: WorkflowValidateOptions {
+                        skip_policy_compile: is_host,
+                    },
+                    checkpoint_store: Some(checkpoint_store),
+                    transcript_dir: None,
+                    run_id: None,
+                    resume: false,
+                    delegation_max_concurrent,
+                    agent_executor,
+                    enforcement,
+                    strip_env,
+                    siem,
+                    siem_scope_advisory: false,
+                    http_scope_advisory: false,
+                    trigger_context: None,
+                    deterministic_registry: None,
+                    stop_after_stage: None,
+                };
+                return execute_workflow_wake(&wf_path, &wake_ctx, wf_opts).await;
+            }
+
             let flags = Flags {
                 config: config_flag,
                 provider: provider_flag,
@@ -584,6 +725,8 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
             Ok(WakeOutcome {
                 status: format!("{:?}", transcript.status),
                 detail: Some(format!("{} turn(s)", transcript.turns.len())),
+                workflow_run_id: None,
+                workflow_status: None,
             })
         },
     )

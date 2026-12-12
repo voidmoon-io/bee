@@ -305,6 +305,9 @@ pub async fn run_loop(
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");
     // Whether the one reminder to call `finish` has been sent (FR-035).
     let mut finish_reminded = false;
+    // MOON-378: in-episode exit gate tracking which `scenario.required_tools` have succeeded.
+    let mut succeeded_tools: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut exit_gate_reminders: u32 = 0;
 
     // Stuck detection (025 US2): every call is observed, in order, across turns.
     let mut stuck = match opts.stuck.merge(scenario.stuck).resolve() {
@@ -641,6 +644,7 @@ pub async fn run_loop(
                 tool_calls: Vec::new(),
                 reasoning: turn.reasoning,
             });
+            let missing_req = missing_required_tools(&scenario.required_tools, &succeeded_tools);
             // With `finish` offered, prose does not end the run: the first time, the model is told
             // how a run ends; the second time, the run ends without finishing (FR-035).
             if finish_offered {
@@ -649,7 +653,22 @@ pub async fn run_loop(
                     break;
                 }
                 finish_reminded = true;
-                pending.push(HarnessNote::new(NoteKind::FinishRequired, FINISH_REMINDER));
+                if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS {
+                    exit_gate_reminders += 1;
+                    let msg = format!(
+                        "{} {FINISH_REMINDER}",
+                        exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref())
+                    );
+                    pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
+                } else {
+                    pending.push(HarnessNote::new(NoteKind::FinishRequired, FINISH_REMINDER));
+                }
+                continue;
+            }
+            if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS {
+                exit_gate_reminders += 1;
+                let msg = exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref());
+                pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
                 continue;
             }
             status = if any_tool_called {
@@ -813,7 +832,7 @@ pub async fn run_loop(
                 breaker.observe_batch(&batch_refs);
             }
 
-            for (at, outcome) in seg {
+            for (at, mut outcome) in seg {
                 let tc = &calls[at];
                 audit_trail.extend(outcome.audit_trail().cloned());
                 if let Some(warning) = sandbox.audit_warning() {
@@ -847,6 +866,29 @@ pub async fn run_loop(
                 }
                 for ev in &outcome.proxy_events {
                     emit(opts, format!("  {}", crate::repl::render_proxy_event(ev)));
+                }
+
+                // MOON-378: record tools that succeeded (`!is_error`) and enforce `required_tools`
+                // exit gate on clean `finish(completed)` attempts while the model still holds full
+                // turn context.
+                if !outcome.result.is_error && !outcome.timed_out && tc.name != "finish" {
+                    succeeded_tools.insert(tc.name.clone());
+                }
+                if outcome.result.terminal && tc.name == "finish" {
+                    if let Some((crate::tools::finish::FinishOutcome::Completed, _)) =
+                        crate::tools::finish::parse(&tc.arguments)
+                    {
+                        let missing_req =
+                            missing_required_tools(&scenario.required_tools, &succeeded_tools);
+                        if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS
+                        {
+                            exit_gate_reminders += 1;
+                            let msg =
+                                exit_gate_reminder(&missing_req, scenario.exit_prompt.as_deref());
+                            outcome.result = crate::tools::ToolResult::error(msg.clone());
+                            pending.push(HarnessNote::new(NoteKind::ExitGate, msg));
+                        }
+                    }
                 }
 
                 // `DENIED` is the tool's own denial only — never the proxy scope's (FR-022).
@@ -1159,6 +1201,34 @@ pub async fn run_loop(
 /// (contracts/finish.md).
 pub const FINISH_REMINDER: &str = "[bee] This run ends only when you call finish. If the task is \
     done, call finish with outcome \"completed\" and a summary; otherwise continue working.";
+
+/// Maximum in-episode exit-gate reminders injected before allowing the episode to end (MOON-378).
+pub const MAX_EXIT_GATE_REMINDERS: u32 = 2;
+
+fn missing_required_tools<'a>(
+    required: &'a [String],
+    succeeded: &std::collections::BTreeSet<String>,
+) -> Vec<&'a str> {
+    let mut missing = Vec::new();
+    for tool in required {
+        if !succeeded.contains(tool.as_str()) && !missing.contains(&tool.as_str()) {
+            missing.push(tool.as_str());
+        }
+    }
+    missing
+}
+
+fn exit_gate_reminder(missing: &[&str], custom_prompt: Option<&str>) -> String {
+    let list = missing.join(", ");
+    match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prompt) => format!(
+            "[bee] Before finishing, you must still successfully invoke the following required tool(s): {list}. {prompt}"
+        ),
+        None => format!(
+            "[bee] Before finishing, you must still successfully invoke the following required tool(s): {list}. Invoke them now while you still have full context, then finish."
+        ),
+    }
+}
 
 /// The record of a call that came after a terminal one in the same turn: it was never run.
 fn not_run(call: &crate::provider::ToolCall) -> RecordedCall {
@@ -1734,6 +1804,8 @@ mod mcp_cgroup_spike {
         .unwrap();
         let scn = Scenario {
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
             context: Default::default(),
             stuck: Default::default(),
             finish: false,

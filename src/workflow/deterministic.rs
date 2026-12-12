@@ -59,6 +59,8 @@ pub async fn run_deterministic_stage(
     stage: &StageSpec,
     workflow_dir: &Path,
     prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
     foreach_item: Option<&Value>,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
@@ -74,6 +76,8 @@ pub async fn run_deterministic_stage(
             tool_name,
             stage.args.as_ref(),
             prior_outputs,
+            workflow_inputs,
+            trigger_payload,
             foreach_item,
             registry,
             sandbox,
@@ -102,6 +106,8 @@ pub async fn run_deterministic_stage(
             &source,
             stage,
             prior_outputs,
+            workflow_inputs,
+            trigger_payload,
             foreach_item,
             registry,
             sandbox,
@@ -136,6 +142,8 @@ async fn run_direct_tool(
     tool_name: &str,
     raw_args: Option<&Value>,
     prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
     foreach_item: Option<&Value>,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
@@ -156,7 +164,15 @@ async fn run_direct_tool(
         });
     }
     let args = raw_args
-        .map(|v| interpolate_value(v, prior_outputs, foreach_item))
+        .map(|v| {
+            interpolate_value(
+                v,
+                prior_outputs,
+                workflow_inputs,
+                trigger_payload,
+                foreach_item,
+            )
+        })
         .unwrap_or_else(|| json!({}));
     let call = ToolCall {
         id: format!("workflow:{stage_id}:tool:1"),
@@ -195,6 +211,8 @@ async fn run_script_stage(
     source: &str,
     stage: &StageSpec,
     prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
     foreach_item: Option<&Value>,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
@@ -212,6 +230,8 @@ async fn run_script_stage(
         "workflow": workflow_name,
         "stage": stage_id,
         "outputs": prior_outputs,
+        "workflow_inputs": workflow_inputs,
+        "trigger": trigger_payload.cloned().unwrap_or(Value::Null),
         "item": foreach_item.cloned().unwrap_or(Value::Null),
     });
 
@@ -351,10 +371,13 @@ async fn run_script_stage(
     })
 }
 
-/// Interpolate simple `{{item}}` or `{{stage.field}}` placeholders in direct tool arguments.
+/// Interpolate `{{item}}`, `{{input.<name>}}`, `{{trigger.<field>}}`, or `{{stage.field}}`
+/// placeholders in direct tool arguments.
 fn interpolate_value(
     value: &Value,
     prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
     foreach_item: Option<&Value>,
 ) -> Value {
     match value {
@@ -362,36 +385,128 @@ fn interpolate_value(
             if s == "{{item}}" {
                 return foreach_item.cloned().unwrap_or(Value::Null);
             }
+            if s == "{{trigger}}" {
+                return trigger_payload.cloned().unwrap_or(Value::Null);
+            }
             if let Some(inner) = s.strip_prefix("{{").and_then(|v| v.strip_suffix("}}")) {
                 let key = inner.trim();
-                if let Some((stage, field)) = key.split_once('.') {
-                    if let Some(out) = prior_outputs.get(stage) {
-                        if let Some(resolved) = resolve_json_field(out, field) {
-                            return resolved.clone();
-                        }
-                    }
+                if let Some(resolved) =
+                    resolve_placeholder(key, prior_outputs, workflow_inputs, trigger_payload)
+                {
+                    return resolved;
                 }
             }
             let mut rendered = s.clone();
             if let Some(item) = foreach_item {
-                let item_str = match item {
-                    Value::String(t) => t.clone(),
-                    other => other.to_string(),
-                };
-                rendered = rendered.replace("{{item}}", &item_str);
+                rendered = rendered.replace("{{item}}", &value_to_inline_string(item));
             }
+            // Replace inline `{{input.<name>}}`, `{{trigger.<field>}}`, and `{{stage.<field>}}`
+            // occurrences inside larger strings.
+            rendered = interpolate_inline_placeholders(
+                &rendered,
+                prior_outputs,
+                workflow_inputs,
+                trigger_payload,
+            );
             Value::String(rendered)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|v| interpolate_value(v, prior_outputs, foreach_item))
+                .map(|v| {
+                    interpolate_value(
+                        v,
+                        prior_outputs,
+                        workflow_inputs,
+                        trigger_payload,
+                        foreach_item,
+                    )
+                })
                 .collect(),
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), interpolate_value(v, prior_outputs, foreach_item)))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        interpolate_value(
+                            v,
+                            prior_outputs,
+                            workflow_inputs,
+                            trigger_payload,
+                            foreach_item,
+                        ),
+                    )
+                })
                 .collect(),
         ),
         other => other.clone(),
     }
+}
+
+fn value_to_inline_string(v: &Value) -> String {
+    match v {
+        Value::String(t) => t.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn resolve_placeholder(
+    key: &str,
+    prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
+) -> Option<Value> {
+    if key == "trigger" {
+        return trigger_payload.cloned();
+    }
+    if let Some(input_path) = key.strip_prefix("input.") {
+        if let Some((name, rest)) = input_path.split_once('.') {
+            return workflow_inputs
+                .get(name)
+                .and_then(|v| resolve_json_field(v, rest))
+                .cloned();
+        }
+        return workflow_inputs.get(input_path).cloned();
+    }
+    if let Some(trig_path) = key.strip_prefix("trigger.") {
+        return trigger_payload
+            .and_then(|v| resolve_json_field(v, trig_path))
+            .cloned();
+    }
+    if let Some((stage, field)) = key.split_once('.') {
+        if let Some(out) = prior_outputs.get(stage) {
+            return resolve_json_field(out, field).cloned();
+        }
+    }
+    None
+}
+
+fn interpolate_inline_placeholders(
+    input: &str,
+    prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let key = after_open[..close].trim();
+        if let Some(val) = resolve_placeholder(key, prior_outputs, workflow_inputs, trigger_payload)
+        {
+            out.push_str(&value_to_inline_string(&val));
+        } else {
+            out.push_str("{{");
+            out.push_str(&after_open[..close]);
+            out.push_str("}}");
+        }
+        rest = &after_open[close + 2..];
+    }
+    out.push_str(rest);
+    out
 }

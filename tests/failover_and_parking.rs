@@ -402,6 +402,8 @@ mod durable_quota_park {
             context: Default::default(),
             stuck: Default::default(),
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
             finish: false,
             id: "park-scenario".into(),
             policy_path: "/dev/null".into(),

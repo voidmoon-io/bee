@@ -275,6 +275,8 @@ mod tests {
     fn scenario(id: &str, policy_path: PathBuf) -> Scenario {
         Scenario {
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
             context: Default::default(),
             stuck: Default::default(),
             finish: false,

@@ -112,6 +112,14 @@ pub struct Scenario {
     /// narrows again (007 US4, 024 FR-029). Absent: a grant lasts for the rest of the episode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_turns: Option<u32>,
+    /// Tools that must be invoked successfully (`!is_error`) at least once before the episode may
+    /// stop cleanly via prose completion or `finish` with outcome `completed` (MOON-378).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tools: Vec<String>,
+    /// Optional custom reminder appended when the model attempts to stop cleanly without having
+    /// successfully invoked every tool in `required_tools` (MOON-378).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_prompt: Option<String>,
 }
 
 fn is_default_context(c: &crate::context::ContextConfig) -> bool {
@@ -285,6 +293,21 @@ impl Scenario {
         for t in &self.tools {
             if !is_known_tool(t) {
                 return Err(ConfigError::Invalid(format!("unknown tool: {t}")));
+            }
+        }
+        // In-episode exit gate (MOON-378): every required tool must be known and on the tool surface.
+        for req in &self.required_tools {
+            if !is_known_tool(req) && !req.starts_with("mcp__") {
+                return Err(ConfigError::Invalid(format!(
+                    "unknown required_tools entry: {req}"
+                )));
+            }
+            let on_surface = self.tools.iter().any(|t| t == req)
+                || (req == "finish" && self.finish && self.mode == ScoringMode::Standard);
+            if !on_surface {
+                return Err(ConfigError::Invalid(format!(
+                    "scenario.required_tools entry '{req}' is not in scenario.tools"
+                )));
             }
         }
         // MCP policy semantics (004-mcp-client): unique server names, transport-appropriate fields.

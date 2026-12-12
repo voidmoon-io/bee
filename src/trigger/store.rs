@@ -132,6 +132,12 @@ pub struct TickHistoryEntry {
     pub failure_alert: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_status: Option<String>,
+    /// Workflow run ID when this tick executed a `wake.workflow` target (MOON-381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Terminal workflow status when this tick executed a `wake.workflow` target (MOON-381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_status: Option<String>,
 }
 
 /// Exclusive advisory lock (`flock(LOCK_EX)` on Unix) serializing ticks for one trigger so

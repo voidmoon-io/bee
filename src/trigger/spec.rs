@@ -159,11 +159,15 @@ pub struct ProbeSpec {
     pub timeout_secs: u64,
 }
 
-/// Target agent configuration woken ONLY when the deterministic probe returns `wake = true`.
+/// Target agent or workflow configuration woken ONLY when the deterministic probe returns `wake = true`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeSpec {
-    /// Scenario TOML to run on wake. Mutually exclusive with inline `policy` + `task`.
+    /// Declarative multi-stage workflow TOML (or directory containing `workflow.toml`) to run on
+    /// wake (MOON-381). Mutually exclusive with `scenario` and inline `policy` + `task`.
+    #[serde(default)]
+    pub workflow: Option<PathBuf>,
+    /// Scenario TOML to run on wake. Mutually exclusive with `workflow` and inline `policy` + `task`.
     #[serde(default)]
     pub scenario: Option<PathBuf>,
     /// Action policy TOML for an inline wake task (required when `scenario` is omitted).
@@ -266,9 +270,19 @@ impl TriggerSpec {
             .map(|p| self.resolve_path(p))
     }
 
+    /// Resolved path to the optional `wake.workflow` target (MOON-381).
+    pub fn wake_workflow_path(&self) -> Option<PathBuf> {
+        self.wake.workflow.as_deref().map(|p| self.resolve_path(p))
+    }
+
     /// Resolved path to the wake action policy TOML (directly from `wake.policy` or from
     /// `wake.scenario`'s `policy_path`).
     pub fn action_policy_path(&self) -> Result<PathBuf, String> {
+        if self.wake.workflow.is_some() {
+            return Err(
+                "wake.workflow uses per-stage workflow policies, not a single action policy".into(),
+            );
+        }
         if let Some(scenario_rel) = &self.wake.scenario {
             let scenario_path = self.resolve_path(scenario_rel);
             let scenario = Scenario::from_path(&scenario_path)
@@ -279,7 +293,7 @@ impl TriggerSpec {
             .policy
             .as_deref()
             .map(|p| self.resolve_path(p))
-            .ok_or_else(|| "wake requires either `scenario` or `policy` + `task`".into())
+            .ok_or_else(|| "wake requires `workflow`, `scenario`, or `policy` + `task`".into())
     }
 
     /// Build the target [`Scenario`] for waking the agent, injecting `framed_wake_envelope`
@@ -289,6 +303,9 @@ impl TriggerSpec {
         framed_wake_envelope: &str,
         ceiling_policy_path: Option<PathBuf>,
     ) -> Result<Scenario, String> {
+        if self.wake.workflow.is_some() {
+            return Err("cannot build single wake scenario when `wake.workflow` is set".into());
+        }
         if let Some(scenario_rel) = &self.wake.scenario {
             let scenario_path = self.resolve_path(scenario_rel);
             let mut scenario = Scenario::from_path(&scenario_path)
@@ -345,6 +362,8 @@ impl TriggerSpec {
             context: Default::default(),
             stuck: Default::default(),
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
             finish: true,
         })
     }

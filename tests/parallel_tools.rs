@@ -174,6 +174,8 @@ fn test_scenario(tools: &[&str]) -> Scenario {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
     }
 }
 

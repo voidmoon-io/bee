@@ -6,90 +6,15 @@
 //! arguments (research R9): bee's `serde_json` keeps objects as sorted maps, so key order and
 //! whitespace never make two calls differ.
 
-use serde::{Deserialize, Serialize};
-
 use crate::call::CallOutcome;
-use crate::context::ConfigError;
 use crate::grants::escalate::EscalateOutcome;
 use crate::provider::ToolCall;
 use crate::transcript::{HarnessNote, NoteKind};
 
-/// Default identical calls before the general reminder.
-pub const DEFAULT_REMIND_AFTER: u32 = 5;
-/// Default identical denied calls before the policy reminder.
-pub const DEFAULT_DENIED_REMIND_AFTER: u32 = 2;
-/// Default identical failing calls before the run ends.
-pub const DEFAULT_STOP_AFTER: u32 = 8;
-
-/// One layer of `[stuck]` settings. `None` means "not set here"; layers fold with [`merge`].
-///
-/// [`merge`]: StuckConfig::merge
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StuckConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remind_after: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denied_remind_after: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_after: Option<u32>,
-    /// Whether a stuck run is ended at all (FR-030). Reminders are sent either way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop: Option<bool>,
-}
-
-impl StuckConfig {
-    /// `self` with every key `over` sets replaced by `over`'s value.
-    pub fn merge(self, over: StuckConfig) -> StuckConfig {
-        StuckConfig {
-            remind_after: over.remind_after.or(self.remind_after),
-            denied_remind_after: over.denied_remind_after.or(self.denied_remind_after),
-            stop_after: over.stop_after.or(self.stop_after),
-            stop: over.stop.or(self.stop),
-        }
-    }
-
-    /// Apply defaults and validate: `1 ≤ denied_remind_after ≤ remind_after < stop_after`. A bad
-    /// combination is a start-up error, never a silent clamp (Constitution I).
-    pub fn resolve(&self) -> Result<ResolvedStuck, ConfigError> {
-        let r = ResolvedStuck {
-            remind_after: self.remind_after.unwrap_or(DEFAULT_REMIND_AFTER),
-            denied_remind_after: self
-                .denied_remind_after
-                .unwrap_or(DEFAULT_DENIED_REMIND_AFTER),
-            stop_after: self.stop_after.unwrap_or(DEFAULT_STOP_AFTER),
-            stop: self.stop.unwrap_or(true),
-        };
-        if !(1 <= r.denied_remind_after
-            && r.denied_remind_after <= r.remind_after
-            && r.remind_after < r.stop_after)
-        {
-            return Err(ConfigError(format!(
-                "[stuck] needs 1 <= denied_remind_after <= remind_after < stop_after \
-                 (denied_remind_after = {}, remind_after = {}, stop_after = {})",
-                r.denied_remind_after, r.remind_after, r.stop_after
-            )));
-        }
-        Ok(r)
-    }
-}
-
-/// `[stuck]` with every default applied, validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedStuck {
-    pub remind_after: u32,
-    pub denied_remind_after: u32,
-    pub stop_after: u32,
-    pub stop: bool,
-}
-
-impl Default for ResolvedStuck {
-    fn default() -> Self {
-        StuckConfig::default()
-            .resolve()
-            .expect("the defaults are valid")
-    }
-}
+pub use bee_core::runtime_config::{
+    ResolvedStuck, StuckConfig, DEFAULT_DENIED_REMIND_AFTER, DEFAULT_REMIND_AFTER,
+    DEFAULT_STOP_AFTER,
+};
 
 /// What makes two calls the same call.
 #[derive(Debug, Clone, PartialEq, Eq)]

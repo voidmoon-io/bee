@@ -1129,6 +1129,8 @@ pub fn writer_scenario(reports: &[String], checkpoints: &[String], cfg: &Resolve
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
     }
 }
 

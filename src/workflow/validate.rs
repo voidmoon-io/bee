@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use bee_core::workflow::{StageKind, StageSpec, WorkflowSpec};
+use bee_core::workflow::{effective_agent_tools, StageKind, StageSpec, WorkflowSpec};
 use bee_core::Policy;
 use bee_userspace::{EnforcementPlan, SystemResolver};
 use serde::Serialize;
@@ -70,21 +70,89 @@ pub fn validate_workflow(
     let mut agent_stages = Vec::new();
     let mut stage_policies = BTreeMap::new();
 
+    // Load workflow-level MCP configuration if declared (MOON-380).
+    let workflow_mcp = match &spec.mcp_config {
+        Some(rel) => {
+            let mcp_path = resolve_rel(workflow_dir, rel);
+            match crate::mcp::McpPolicy::from_path(&mcp_path) {
+                Ok(policy) => Some((mcp_path, policy)),
+                Err(e) => {
+                    errors.push(format!(
+                        "workflow mcp_config '{}' error: {e}",
+                        mcp_path.display()
+                    ));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     for (id, stage) in &spec.stages {
         match stage.kind {
             StageKind::Deterministic => deterministic_stages.push(id.clone()),
             StageKind::Agent => agent_stages.push(id.clone()),
         }
 
-        // 1. Verify all referenced tools are known and compiled into this binary.
+        // 0. Load stage-level MCP config if declared (overrides workflow-level, MOON-380).
+        let stage_mcp_owned = match &stage.mcp_config {
+            Some(rel) => {
+                let mcp_path = resolve_rel(workflow_dir, rel);
+                match crate::mcp::McpPolicy::from_path(&mcp_path) {
+                    Ok(policy) => Some((mcp_path, policy)),
+                    Err(e) => {
+                        errors.push(format!(
+                            "stage '{id}' mcp_config '{}' error: {e}",
+                            mcp_path.display()
+                        ));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let effective_mcp = stage_mcp_owned.as_ref().or(workflow_mcp.as_ref());
+
+        // 1. Verify all referenced tools are known, compiled into this binary, and (for MCP tools)
+        //    backed by an enabled `mcp_config` declaring the target server (MOON-380).
         for tool in &stage.tools {
             if let Err(e) = check_tool_available(id, tool) {
+                errors.push(e);
+            }
+            if let Err(e) = check_mcp_tool_declared(id, tool, effective_mcp) {
                 errors.push(e);
             }
         }
         if let Some(tool) = &stage.tool {
             if let Err(e) = check_tool_available(id, tool) {
                 errors.push(e);
+            }
+            if let Err(e) = check_mcp_tool_declared(id, tool, effective_mcp) {
+                errors.push(e);
+            }
+        }
+        // 1b. Verify `required_tools` (MOON-378): known/compiled, not forbidden, present on the
+        //     stage's effective tool surface, and backed by `mcp_config` if MCP.
+        if !stage.required_tools.is_empty() {
+            let surface = effective_agent_tools(spec, stage);
+            for tool in &stage.required_tools {
+                if bee_core::workflow::FORBIDDEN_WORKFLOW_TOOLS.contains(&tool.as_str()) {
+                    errors.push(format!(
+                        "stage '{id}' required_tools includes forbidden adjudication tool '{tool}'"
+                    ));
+                }
+                if let Err(e) = check_tool_available(id, tool) {
+                    errors.push(e);
+                }
+                if let Err(e) = check_mcp_tool_declared(id, tool, effective_mcp) {
+                    errors.push(e);
+                }
+                if !surface.iter().any(|t| t == tool) {
+                    errors.push(format!(
+                        "stage '{id}' required_tools entry '{tool}' is not in the stage's effective tools surface ({})",
+                        surface.join(", ")
+                    ));
+                }
             }
         }
 
@@ -125,6 +193,7 @@ pub fn validate_workflow(
         }
 
         // 4. Static policy attenuation (`stage_policy ⊆ parent`) and compilation BEFORE any scope.
+        let mut effective_stage_policy: Option<Policy> = None;
         if let Some(policy_rel) = &stage.policy {
             let policy_path = resolve_rel(workflow_dir, policy_rel);
             match Policy::from_path(&policy_path) {
@@ -158,7 +227,8 @@ pub fn validate_workflow(
                             )),
                         }
                     }
-                    stage_policies.insert(id.clone(), effective.name);
+                    stage_policies.insert(id.clone(), effective.name.clone());
+                    effective_stage_policy = Some(effective);
                 }
                 Err(e) => errors.push(format!(
                     "stage '{id}' policy '{}' error: {e}",
@@ -168,6 +238,26 @@ pub fn validate_workflow(
         } else if let Some(ceiling) = parent {
             // Stage inherits the parent ceiling directly (trivially `parent ⊆ parent`).
             stage_policies.insert(id.clone(), ceiling.name.clone());
+            effective_stage_policy = Some(ceiling.clone());
+        }
+
+        // 5. Fail closed when SIEM tools are requested under an enforced policy that lacks
+        //    `[policy.siem]` (MOON-380).
+        if let Some(pol) = &effective_stage_policy {
+            if pol.siem.is_none() {
+                let siem_requested = stage
+                    .tools
+                    .iter()
+                    .chain(stage.tool.iter())
+                    .chain(stage.required_tools.iter())
+                    .find(|t| crate::tools::SIEM_TOOLS.contains(&t.as_str()));
+                if let Some(tool) = siem_requested {
+                    errors.push(format!(
+                        "stage '{id}' requests SIEM tool '{tool}', but its effective policy '{}' does not declare [policy.siem]",
+                        pol.name
+                    ));
+                }
+            }
         }
     }
 
@@ -284,6 +374,52 @@ fn check_tool_available(stage: &str, tool: &str) -> Result<(), String> {
     }
     if !crate::tools::is_known_tool(tool) {
         return Err(format!("stage '{stage}' references unknown tool '{tool}'"));
+    }
+    Ok(())
+}
+
+/// Fail closed if a stage references an `mcp__<server>__<tool>` name without an enabled
+/// `mcp_config` declaring that server (and allowing that tool when filtered) (MOON-380).
+fn check_mcp_tool_declared(
+    stage: &str,
+    tool: &str,
+    effective_mcp: Option<&(PathBuf, crate::mcp::McpPolicy)>,
+) -> Result<(), String> {
+    let Some(rest) = tool.strip_prefix("mcp__") else {
+        return Ok(());
+    };
+    let Some((server, bare)) = rest.split_once("__") else {
+        return Err(format!(
+            "stage '{stage}' references malformed MCP tool '{tool}' (expected 'mcp__<server>__<tool>')"
+        ));
+    };
+    if server.is_empty() || bare.is_empty() {
+        return Err(format!(
+            "stage '{stage}' references malformed MCP tool '{tool}' (expected 'mcp__<server>__<tool>')"
+        ));
+    }
+    let Some((mcp_path, mcp_policy)) = effective_mcp else {
+        return Err(format!(
+            "stage '{stage}' references MCP tool '{tool}' without a configured `mcp_config`"
+        ));
+    };
+    if !mcp_policy.enabled {
+        return Err(format!(
+            "stage '{stage}' references MCP tool '{tool}', but mcp_config '{}' has enabled = false",
+            mcp_path.display()
+        ));
+    }
+    let Some(srv) = mcp_policy.servers.iter().find(|s| s.name == server) else {
+        return Err(format!(
+            "stage '{stage}' references MCP tool '{tool}', but server '{server}' is not declared in mcp_config '{}'",
+            mcp_path.display()
+        ));
+    };
+    if bare != "list_resources" && bare != "read_resource" && !srv.tool_allowed(bare) {
+        return Err(format!(
+            "stage '{stage}' references MCP tool '{tool}', which is excluded by server '{server}' tool filter in mcp_config '{}'",
+            mcp_path.display()
+        ));
     }
     Ok(())
 }

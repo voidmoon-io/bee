@@ -535,6 +535,8 @@ mod finish_tests {
             context: Default::default(),
             stuck: Default::default(),
             lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
         }
     }
 

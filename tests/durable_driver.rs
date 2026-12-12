@@ -48,6 +48,8 @@ fn scenario() -> bee::Scenario {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         finish: false,
         id: "fixture".into(),
         policy_path: "/dev/null".into(),

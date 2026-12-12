@@ -117,6 +117,8 @@ fn test_scenario(system_prompt: &str) -> Scenario {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         finish: false,
         id: "lessons-digest".into(),
         policy_path: "/dev/null".into(),

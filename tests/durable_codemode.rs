@@ -545,6 +545,8 @@ async fn shipping_read_tool_works_through_batch_and_repl() {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         finish: false,
         id: "code".into(),
         policy_path: "/dev/null".into(),

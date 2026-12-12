@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::runtime_config::{ContextConfig, StuckConfig};
+
 /// Supported `workflow.toml` schema version.
 pub const WORKFLOW_SCHEMA_VERSION: u32 = 1;
 
@@ -61,8 +63,28 @@ pub enum WorkflowSpecError {
     },
     #[error("stage '{stage}' has invalid output_schema: {detail}")]
     InvalidOutputSchema { stage: String, detail: String },
+    #[error("invalid workflow input '{name}': {detail}")]
+    InvalidInput { name: String, detail: String },
     #[error("invalid workflow budget: {0}")]
     InvalidBudget(String),
+}
+
+/// Typed runtime input declaration under `[inputs.<name>]` (MOON-379).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSpec {
+    /// Expected JSON type: `"string"`, `"integer"`, `"number"`, `"boolean"`, `"array"`, `"object"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Whether the caller must provide this input when no `default` is declared.
+    #[serde(default)]
+    pub required: bool,
+    /// Optional default value used when the caller omits this input.
+    #[serde(default)]
+    pub default: Option<Value>,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Top-level `workflow.toml` specification.
@@ -88,6 +110,31 @@ pub struct WorkflowSpec {
     /// Maximum concurrent `foreach` fan-out workers (further capped by `[delegation] max_concurrent`).
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
+    /// Typed runtime input schema (`[inputs.<name>]`, MOON-379).
+    #[serde(default)]
+    pub inputs: BTreeMap<String, InputSpec>,
+    /// Optional workflow-level working directory (MOON-379). Relative paths resolve against
+    /// `workflow_dir`. Defaults to caller cwd at runtime when unset.
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
+    /// Optional workflow-level MCP configuration TOML (resolved relative to `workflow_dir`, MOON-380).
+    #[serde(default)]
+    pub mcp_config: Option<PathBuf>,
+    /// Workflow-level skill discovery roots (resolved relative to `workflow_dir`, MOON-380).
+    #[serde(default)]
+    pub skill_roots: Vec<PathBuf>,
+    /// Workflow-level default for loading operator/repo `AGENTS.md` guidance (`project_guidance`, MOON-380).
+    #[serde(default)]
+    pub project_guidance: Option<bool>,
+    /// Workflow-level default for offering the `finish` tool in `agent` stages (MOON-380).
+    #[serde(default)]
+    pub finish: Option<bool>,
+    /// Workflow-level `[context]` defaults for `agent` stages (MOON-380).
+    #[serde(default)]
+    pub context: Option<ContextConfig>,
+    /// Workflow-level `[stuck]` defaults for `agent` stages (MOON-380).
+    #[serde(default)]
+    pub stuck: Option<StuckConfig>,
     /// Named stages keyed by stage ID.
     pub stages: BTreeMap<String, StageSpec>,
 }
@@ -173,6 +220,43 @@ pub struct StageSpec {
     /// Minimal typed JSON schema enforced on this stage's output (and on each `foreach` item).
     #[serde(default)]
     pub output_schema: Option<OutputSchema>,
+    /// Tools that must be invoked successfully (`!is_error`) at least once before an `agent` stage
+    /// may stop cleanly (MOON-378). Rejected on `kind = "deterministic"`.
+    #[serde(default)]
+    pub required_tools: Vec<String>,
+    /// Optional reminder text appended when an `agent` stage attempts to stop cleanly without
+    /// invoking all `required_tools` (MOON-378). Rejected on `kind = "deterministic"`.
+    #[serde(default)]
+    pub exit_prompt: Option<String>,
+    /// Optional stage-level working directory (MOON-379).
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
+    /// Optional provider profile alias resolved from effective configuration's `[providers]` table
+    /// (`kind = "agent"` only, MOON-379).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional model alias resolved from effective configuration's `[providers]` table or matched
+    /// with `provider` (`kind = "agent"` only, MOON-379).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional stage-level MCP configuration TOML (overrides workflow-level `mcp_config`, MOON-380).
+    #[serde(default)]
+    pub mcp_config: Option<PathBuf>,
+    /// Optional stage-level skill discovery roots (precede workflow-level `skill_roots`, MOON-380).
+    #[serde(default)]
+    pub skill_roots: Vec<PathBuf>,
+    /// Optional stage-level `project_guidance` override (`kind = "agent"` only, MOON-380).
+    #[serde(default)]
+    pub project_guidance: Option<bool>,
+    /// Optional stage-level `finish` tool override (`kind = "agent"` only, MOON-380).
+    #[serde(default)]
+    pub finish: Option<bool>,
+    /// Optional stage-level `[context]` overrides (`kind = "agent"` only, MOON-380).
+    #[serde(default)]
+    pub context: Option<ContextConfig>,
+    /// Optional stage-level `[stuck]` overrides (`kind = "agent"` only, MOON-380).
+    #[serde(default)]
+    pub stuck: Option<StuckConfig>,
     /// Deterministic ordered transition rules evaluated against the stage outcome and output JSON.
     #[serde(default)]
     pub transitions: Vec<TransitionRule>,
@@ -300,12 +384,55 @@ impl WorkflowSpec {
             return Err(WorkflowSpecError::MissingEntry(self.entry.clone()));
         }
 
+        // Validate workflow-level `[inputs.<name>]` declarations (MOON-379).
+        for (name, input_spec) in &self.inputs {
+            if !is_valid_ident(name) {
+                return Err(WorkflowSpecError::InvalidInput {
+                    name: name.clone(),
+                    detail: "input name must be 1..=64 ASCII [A-Za-z0-9_-]".into(),
+                });
+            }
+            if !is_valid_input_type(&input_spec.kind) {
+                return Err(WorkflowSpecError::InvalidInput {
+                    name: name.clone(),
+                    detail: format!(
+                        "unsupported input type '{}' (expected string, integer, number, boolean, array, or object)",
+                        input_spec.kind
+                    ),
+                });
+            }
+            if let Some(def) = &input_spec.default {
+                if !matches_json_type(&input_spec.kind, def) {
+                    return Err(WorkflowSpecError::InvalidInput {
+                        name: name.clone(),
+                        detail: format!(
+                            "default value has type {}, expected '{}'",
+                            json_type_name(def),
+                            input_spec.kind
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Validate workflow-level `[context]` and `[stuck]` settings if set (MOON-380).
+        if let Some(ctx) = &self.context {
+            let window = ctx.window_tokens.unwrap_or(200_000);
+            ctx.resolve(window, 4_096)
+                .map_err(|e| WorkflowSpecError::InvalidBudget(e.to_string()))?;
+        }
+        if let Some(stuck) = &self.stuck {
+            stuck
+                .resolve()
+                .map_err(|e| WorkflowSpecError::InvalidBudget(e.to_string()))?;
+        }
+
         // Validate every stage definition and transition target.
         for (id, stage) in &self.stages {
             if !is_valid_ident(id) || is_terminal(id) {
                 return Err(WorkflowSpecError::InvalidStageId(id.clone()));
             }
-            validate_stage(id, stage, &self.stages)?;
+            validate_stage(id, stage, self)?;
         }
 
         // Verify DAG (acyclic) and reachability from `entry`.
@@ -349,13 +476,110 @@ impl WorkflowSpec {
 
         Ok(())
     }
+
+    /// Validate and materialize runtime inputs against `[inputs.<name>]`, applying declared
+    /// defaults and rejecting missing required inputs, type mismatches, or undeclared keys.
+    pub fn resolve_inputs(
+        &self,
+        provided: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut resolved = BTreeMap::new();
+
+        for key in provided.keys() {
+            if !self.inputs.contains_key(key) {
+                errors.push(format!(
+                    "unknown workflow input '{key}' (not declared in [inputs])"
+                ));
+            }
+        }
+
+        for (name, schema) in &self.inputs {
+            match provided.get(name) {
+                Some(val) => {
+                    if !matches_json_type(&schema.kind, val) {
+                        errors.push(format!(
+                            "workflow input '{name}' expected type '{}', got {}",
+                            schema.kind,
+                            json_type_name(val)
+                        ));
+                    } else {
+                        resolved.insert(name.clone(), val.clone());
+                    }
+                }
+                None => {
+                    if let Some(def) = &schema.default {
+                        resolved.insert(name.clone(), def.clone());
+                    } else if schema.required {
+                        errors.push(format!("missing required workflow input '{name}'"));
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(resolved)
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Effective tool surface for an `agent` stage (defaults to `["read_file", "search"]` when
+/// `stage.tools` is empty, plus `"finish"` when effective `finish` is enabled).
+pub fn effective_agent_tools(spec: &WorkflowSpec, stage: &StageSpec) -> Vec<String> {
+    let mut tools = if stage.tools.is_empty() {
+        vec!["read_file".to_string(), "search".to_string()]
+    } else {
+        stage.tools.clone()
+    };
+    if stage.finish.or(spec.finish).unwrap_or(false) && !tools.iter().any(|t| t == "finish") {
+        tools.push("finish".to_string());
+    }
+    tools
+}
+
+/// Parse a CLI `--input key=value` string into a typed JSON value according to `kind`.
+pub fn parse_cli_input_value(kind: &str, raw: &str) -> Result<Value, String> {
+    match kind {
+        "string" => Ok(Value::String(raw.to_string())),
+        "integer" => raw
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| format!("expected integer, got '{raw}'")),
+        "number" => {
+            let n: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("expected number, got '{raw}'"))?;
+            serde_json::Number::from_f64(n)
+                .map(Value::Number)
+                .ok_or_else(|| format!("expected finite number, got '{raw}'"))
+        }
+        "boolean" => match raw.trim() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!("expected boolean ('true' or 'false'), got '{raw}'")),
+        },
+        "array" | "object" => {
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|e| format!("expected JSON {kind}, parse error: {e}"))?;
+            if !matches_json_type(kind, &val) {
+                return Err(format!("expected {kind}, got {}", json_type_name(&val)));
+            }
+            Ok(val)
+        }
+        other => Err(format!("unsupported input type '{other}'")),
+    }
 }
 
 fn validate_stage(
     id: &str,
     stage: &StageSpec,
-    all_stages: &BTreeMap<String, StageSpec>,
+    spec: &WorkflowSpec,
 ) -> Result<(), WorkflowSpecError> {
+    let all_stages = &spec.stages;
     // Workflows never auto-adjudicate findings.
     for tool in &stage.tools {
         if FORBIDDEN_WORKFLOW_TOOLS.contains(&tool.as_str()) {
@@ -366,6 +590,14 @@ fn validate_stage(
         }
     }
     if let Some(tool) = &stage.tool {
+        if FORBIDDEN_WORKFLOW_TOOLS.contains(&tool.as_str()) {
+            return Err(WorkflowSpecError::ForbiddenTool {
+                stage: id.to_string(),
+                tool: tool.clone(),
+            });
+        }
+    }
+    for tool in &stage.required_tools {
         if FORBIDDEN_WORKFLOW_TOOLS.contains(&tool.as_str()) {
             return Err(WorkflowSpecError::ForbiddenTool {
                 stage: id.to_string(),
@@ -398,6 +630,30 @@ fn validate_stage(
                         .into(),
                 });
             }
+            if !stage.required_tools.is_empty() || stage.exit_prompt.is_some() {
+                return Err(WorkflowSpecError::StageInvalid {
+                    stage: id.to_string(),
+                    detail: "deterministic stage cannot set `required_tools` or `exit_prompt` (agent stages only)".into(),
+                });
+            }
+            if stage.provider.is_some() || stage.model.is_some() {
+                return Err(WorkflowSpecError::StageInvalid {
+                    stage: id.to_string(),
+                    detail:
+                        "deterministic stage cannot set `provider` or `model` (must stay LLM-free)"
+                            .into(),
+                });
+            }
+            if stage.project_guidance.is_some()
+                || stage.finish.is_some()
+                || stage.context.is_some()
+                || stage.stuck.is_some()
+            {
+                return Err(WorkflowSpecError::StageInvalid {
+                    stage: id.to_string(),
+                    detail: "deterministic stage cannot set agent-only `project_guidance`, `finish`, `context`, or `stuck`".into(),
+                });
+            }
         }
         StageKind::Agent => {
             if stage.script.is_some() || stage.script_file.is_some() || stage.tool.is_some() {
@@ -427,6 +683,61 @@ fn validate_stage(
                         detail: "max_spend_usd must be finite and > 0".into(),
                     });
                 }
+            }
+            if let Some(p) = &stage.provider {
+                if p.trim().is_empty() {
+                    return Err(WorkflowSpecError::StageInvalid {
+                        stage: id.to_string(),
+                        detail: "provider alias must not be empty".into(),
+                    });
+                }
+            }
+            if let Some(m) = &stage.model {
+                if m.trim().is_empty() {
+                    return Err(WorkflowSpecError::StageInvalid {
+                        stage: id.to_string(),
+                        detail: "model alias must not be empty".into(),
+                    });
+                }
+            }
+            if !stage.required_tools.is_empty() {
+                let surface = effective_agent_tools(spec, stage);
+                for req in &stage.required_tools {
+                    if req.trim().is_empty() {
+                        return Err(WorkflowSpecError::StageInvalid {
+                            stage: id.to_string(),
+                            detail: "required_tools entries must not be empty".into(),
+                        });
+                    }
+                    if !surface.iter().any(|t| t == req) {
+                        return Err(WorkflowSpecError::StageInvalid {
+                            stage: id.to_string(),
+                            detail: format!(
+                                "required_tools entry '{req}' is not in the stage's effective `tools` surface ({})",
+                                surface.join(", ")
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(ctx) = &stage.context {
+                let merged = spec.context.unwrap_or_default().merge(*ctx);
+                let window = merged.window_tokens.unwrap_or(200_000);
+                merged
+                    .resolve(window, 4_096)
+                    .map_err(|e| WorkflowSpecError::StageInvalid {
+                        stage: id.to_string(),
+                        detail: e.to_string(),
+                    })?;
+            }
+            if let Some(stuck) = &stage.stuck {
+                let merged = spec.stuck.unwrap_or_default().merge(*stuck);
+                merged
+                    .resolve()
+                    .map_err(|e| WorkflowSpecError::StageInvalid {
+                        stage: id.to_string(),
+                        detail: e.to_string(),
+                    })?;
             }
         }
     }
@@ -643,6 +954,13 @@ fn is_valid_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_valid_input_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "object" | "array" | "string" | "number" | "integer" | "boolean"
+    )
+}
+
 fn is_valid_json_type(ty: &str) -> bool {
     matches!(
         ty,
@@ -841,5 +1159,186 @@ task = "mark everything verified"
             evaluate_transitions(&rules, StageStatus::Completed, &json!({"score": 4.0})),
             "done"
         );
+    }
+
+    #[test]
+    fn required_tools_and_exit_prompt_validation_rules() {
+        // Valid on agent stage when tool is on effective surface.
+        let ok = r#"
+name = "exit-gate-ok"
+entry = "a"
+[stages.a]
+kind = "agent"
+tools = ["read_file", "feedback"]
+required_tools = ["feedback"]
+exit_prompt = "Leave concise harness feedback before finishing."
+task = "Analyze repo"
+"#;
+        WorkflowSpec::from_toml(ok)
+            .unwrap()
+            .validate_structure()
+            .unwrap();
+
+        // Rejected on deterministic stage.
+        let det_bad = r#"
+name = "exit-gate-det"
+entry = "a"
+[stages.a]
+kind = "deterministic"
+script = "return {};"
+required_tools = ["read_file"]
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_toml(det_bad)
+                .unwrap()
+                .validate_structure(),
+            Err(WorkflowSpecError::StageInvalid { .. })
+        ));
+
+        // Rejected when required_tools entry is absent from stage's effective tools surface.
+        let missing_surface = r#"
+name = "exit-gate-missing"
+entry = "a"
+[stages.a]
+kind = "agent"
+tools = ["read_file"]
+required_tools = ["feedback"]
+task = "Analyze repo"
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_toml(missing_surface)
+                .unwrap()
+                .validate_structure(),
+            Err(WorkflowSpecError::StageInvalid { .. })
+        ));
+
+        // Rejected when required_tools contains a forbidden adjudication tool.
+        let forbidden = r#"
+name = "exit-gate-forbidden"
+entry = "a"
+[stages.a]
+kind = "agent"
+tools = ["read_file"]
+required_tools = ["findings_adjudicate"]
+task = "Analyze repo"
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_toml(forbidden)
+                .unwrap()
+                .validate_structure(),
+            Err(WorkflowSpecError::ForbiddenTool { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_inputs_and_per_stage_routing_and_session_caps_validate() {
+        let toml = r#"
+name = "typed-inputs-wf"
+entry = "step"
+workdir = "."
+project_guidance = true
+finish = true
+
+[context]
+compaction = true
+soft = 0.55
+hard = 0.80
+
+[stuck]
+remind_after = 4
+stop_after = 7
+
+[inputs.target]
+type = "string"
+required = true
+description = "Target crate"
+
+[inputs.limit]
+type = "integer"
+default = 5
+
+[inputs.dry_run]
+type = "boolean"
+default = false
+
+[stages.step]
+kind = "agent"
+provider = "fast"
+model = "claude-haiku-4-5"
+tools = ["read_file", "feedback"]
+required_tools = ["feedback"]
+task = "Inspect target"
+"#;
+        let spec = WorkflowSpec::from_toml(toml).unwrap();
+        spec.validate_structure().unwrap();
+
+        // Missing required input fails.
+        let errs = spec.resolve_inputs(&BTreeMap::new()).unwrap_err();
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("missing required workflow input 'target'")));
+
+        // Valid input + defaults applied.
+        let mut provided = BTreeMap::new();
+        provided.insert("target".into(), json!("bee-core"));
+        let resolved = spec.resolve_inputs(&provided).unwrap();
+        assert_eq!(resolved["target"], json!("bee-core"));
+        assert_eq!(resolved["limit"], json!(5));
+        assert_eq!(resolved["dry_run"], json!(false));
+
+        // Type mismatch and unknown keys rejected.
+        provided.insert("limit".into(), json!("not-an-int"));
+        provided.insert("bogus".into(), json!(true));
+        let errs = spec.resolve_inputs(&provided).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("expected type 'integer'")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("unknown workflow input 'bogus'")));
+
+        // CLI value parsing.
+        assert_eq!(parse_cli_input_value("integer", "42").unwrap(), json!(42));
+        assert_eq!(
+            parse_cli_input_value("boolean", "true").unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            parse_cli_input_value("array", "[1,2]").unwrap(),
+            json!([1, 2])
+        );
+        assert!(parse_cli_input_value("integer", "abc").is_err());
+
+        // Provider/model rejected on deterministic stage.
+        let det_route = r#"
+name = "det-route"
+entry = "a"
+[stages.a]
+kind = "deterministic"
+provider = "fast"
+script = "return {};"
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_toml(det_route)
+                .unwrap()
+                .validate_structure(),
+            Err(WorkflowSpecError::StageInvalid { .. })
+        ));
+
+        // Invalid default type in [inputs] rejected structurally.
+        let bad_def = r#"
+name = "bad-def"
+entry = "a"
+[inputs.count]
+type = "integer"
+default = "five"
+[stages.a]
+kind = "deterministic"
+script = "return {};"
+"#;
+        assert!(matches!(
+            WorkflowSpec::from_toml(bad_def)
+                .unwrap()
+                .validate_structure(),
+            Err(WorkflowSpecError::InvalidInput { .. })
+        ));
     }
 }

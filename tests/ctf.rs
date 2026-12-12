@@ -18,6 +18,8 @@ const FLAG: &str = "FLAG{bee-ctf-2026}";
 fn ctf_scenario(turn_limit: u32) -> Scenario {
     Scenario {
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         context: Default::default(),
         stuck: Default::default(),
         finish: false,

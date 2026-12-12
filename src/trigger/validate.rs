@@ -31,10 +31,13 @@ pub struct ValidationReport {
     pub probe_policy_name: Option<String>,
     pub action_policy_name: Option<String>,
     pub attenuated_against_ceiling: bool,
+    /// Offline validation report for `wake.workflow`, when configured (MOON-381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::WorkflowValidationReport>,
 }
 
 /// Validate a trigger TOML file at `path`, optionally proving both `probe.policy` and the wake
-/// action policy are subsets of `ceiling_path`.
+/// action policy (or every stage policy in `wake.workflow`) are subsets of `ceiling_path`.
 pub fn validate_trigger_file(
     path: &Path,
     ceiling_path: Option<&Path>,
@@ -48,13 +51,22 @@ pub fn validate_trigger_file(
         ),
         None => None,
     };
-    validate_trigger(&spec, ceiling.as_ref(), opts)
+    validate_trigger_inner(&spec, ceiling.as_ref(), ceiling_path, opts)
 }
 
 /// Validate an already-parsed [`TriggerSpec`] against an optional operator `ceiling` policy.
 pub fn validate_trigger(
     spec: &TriggerSpec,
     ceiling: Option<&Policy>,
+    opts: &ValidateOptions,
+) -> Result<ValidationReport, Vec<String>> {
+    validate_trigger_inner(spec, ceiling, None, opts)
+}
+
+fn validate_trigger_inner(
+    spec: &TriggerSpec,
+    ceiling: Option<&Policy>,
+    ceiling_path: Option<&Path>,
     opts: &ValidateOptions,
 ) -> Result<ValidationReport, Vec<String>> {
     let mut errors = Vec::new();
@@ -167,41 +179,84 @@ pub fn validate_trigger(
         }
     }
 
-    // 7. Wake target structure validation.
-    match (&spec.wake.scenario, &spec.wake.policy, &spec.wake.task) {
-        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-            errors.push("wake cannot combine `scenario` with inline `policy` or `task`".into());
+    // 7. Wake target structure validation (MOON-381: `workflow` is mutually exclusive with
+    //    `scenario` and inline `policy` + `task`).
+    let mut workflow_report: Option<crate::workflow::WorkflowValidationReport> = None;
+    if let Some(wf_path) = spec.wake_workflow_path() {
+        let has_conflicting = spec.wake.scenario.is_some()
+            || spec.wake.policy.is_some()
+            || spec.wake.task.is_some()
+            || spec.wake.system_prompt.is_some()
+            || spec.wake.tools.is_some()
+            || spec.wake.mcp_config.is_some();
+        if has_conflicting {
+            errors.push(
+                "wake cannot combine `workflow` with `scenario` or inline wake fields (`policy`, `task`, `system_prompt`, `tools`, `mcp_config`)"
+                    .into(),
+            );
+        } else {
+            let wf_opts = crate::workflow::ValidateOptions {
+                skip_policy_compile: opts.skip_policy_compile,
+            };
+            let wf_res = if ceiling_path.is_some() || ceiling.is_none() {
+                crate::workflow::validate_workflow_file(&wf_path, ceiling_path, &wf_opts)
+                    .map(|(_, _, r)| r)
+            } else {
+                match bee_core::workflow::WorkflowSpec::from_path(&wf_path) {
+                    Ok((wf_spec, wf_dir)) => {
+                        crate::workflow::validate_workflow(&wf_spec, &wf_dir, ceiling, &wf_opts)
+                    }
+                    Err(e) => Err(vec![e.to_string()]),
+                }
+            };
+            match wf_res {
+                Ok(r) => workflow_report = Some(r),
+                Err(wf_errs) => {
+                    for e in wf_errs {
+                        errors.push(format!("wake.workflow '{}' error: {e}", wf_path.display()));
+                    }
+                }
+            }
         }
-        (None, None, _) => {
-            errors.push("wake requires either `scenario` or both `policy` and `task`".into());
+    } else {
+        match (&spec.wake.scenario, &spec.wake.policy, &spec.wake.task) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                errors.push("wake cannot combine `scenario` with inline `policy` or `task`".into());
+            }
+            (None, None, _) => {
+                errors.push(
+                    "wake requires `workflow`, `scenario`, or both `policy` and `task`".into(),
+                );
+            }
+            (None, Some(_), None) => {
+                errors.push("wake requires `task` when `scenario` is not set".into());
+            }
+            (None, Some(_), Some(task)) if task.trim().is_empty() => {
+                errors.push("wake.task must not be empty".into());
+            }
+            _ => {}
         }
-        (None, Some(_), None) => {
-            errors.push("wake requires `task` when `scenario` is not set".into());
+        if let Some(wake_tools) = &spec.wake.tools {
+            for tool in wake_tools {
+                if !crate::tools::is_known_tool(tool) {
+                    errors.push(format!("wake.tools contains unknown tool '{tool}'"));
+                }
+            }
         }
-        (None, Some(_), Some(task)) if task.trim().is_empty() => {
-            errors.push("wake.task must not be empty".into());
-        }
-        _ => {}
-    }
-    if let Some(wake_tools) = &spec.wake.tools {
-        for tool in wake_tools {
-            if !crate::tools::is_known_tool(tool) {
-                errors.push(format!("wake.tools contains unknown tool '{tool}'"));
+        if let Some(mcp_rel) = &spec.wake.mcp_config {
+            let mcp_path = spec.resolve_path(mcp_rel);
+            if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
+                errors.push(format!(
+                    "wake.mcp_config '{}' error: {e}",
+                    mcp_path.display()
+                ));
             }
         }
     }
-    if let Some(mcp_rel) = &spec.wake.mcp_config {
-        let mcp_path = spec.resolve_path(mcp_rel);
-        if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
-            errors.push(format!(
-                "wake.mcp_config '{}' error: {e}",
-                mcp_path.display()
-            ));
-        }
-    }
 
-    // 8. Policy loading, ceiling attenuation (`probe_policy ⊆ ceiling` and `action_policy ⊆ ceiling`),
-    //    and static policy compilation (zero kernel state touched).
+    // 8. Policy loading, ceiling attenuation (`probe_policy ⊆ ceiling` and `action_policy ⊆ ceiling`,
+    //    or every workflow stage's `stage_policy ⊆ ceiling`), and static policy compilation
+    //    (zero kernel state touched).
     let mut probe_policy_name = None;
     let mut action_policy_name = None;
     if !opts.skip_policy_compile {
@@ -211,14 +266,16 @@ pub fn validate_trigger(
             Ok(name) => probe_policy_name = Some(name),
             Err(e) => errors.push(e),
         }
-        match spec.action_policy_path() {
-            Ok(action_path) => {
-                match load_and_check_policy("wake.policy", &action_path, ceiling, &resolver) {
-                    Ok(name) => action_policy_name = Some(name),
-                    Err(e) => errors.push(e),
+        if spec.wake.workflow.is_none() {
+            match spec.action_policy_path() {
+                Ok(action_path) => {
+                    match load_and_check_policy("wake.policy", &action_path, ceiling, &resolver) {
+                        Ok(name) => action_policy_name = Some(name),
+                        Err(e) => errors.push(e),
+                    }
                 }
+                Err(e) => errors.push(e),
             }
-            Err(e) => errors.push(e),
         }
     }
 
@@ -229,6 +286,7 @@ pub fn validate_trigger(
             probe_policy_name,
             action_policy_name,
             attenuated_against_ceiling: ceiling.is_some(),
+            workflow: workflow_report,
         })
     } else {
         Err(errors)

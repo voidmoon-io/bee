@@ -48,6 +48,8 @@ fn write_policy(tag: &str, contents: &str) -> PathBuf {
 fn scenario(skills: Vec<PathBuf>) -> Scenario {
     Scenario {
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         context: Default::default(),
         stuck: Default::default(),
         finish: false,

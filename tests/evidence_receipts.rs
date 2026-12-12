@@ -233,6 +233,8 @@ async fn episode_transcript_preserves_resolvable_receipt_ids() {
         context: Default::default(),
         stuck: Default::default(),
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         finish: false,
         id: "receipts".into(),
         policy_path: "/dev/null".into(),

@@ -46,6 +46,8 @@ pub fn http_policy(targets: &[&str]) -> Policy {
 pub fn scenario(id: &str, tools: &[&str], turn_limit: u32, timeout_secs: u64) -> Scenario {
     Scenario {
         lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
         context: Default::default(),
         stuck: Default::default(),
         finish: false,

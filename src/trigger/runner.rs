@@ -2,6 +2,7 @@
 //! nonced `<untrusted-data>` framed wake dispatch (MOON-344).
 
 use std::future::Future;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,6 +11,9 @@ use time::OffsetDateTime;
 use crate::provider::framing::{frame_untrusted, sanitize_for_nonce};
 use crate::sandbox::Sandbox;
 use crate::tools::ToolRegistry;
+use crate::workflow::{
+    run_workflow, WorkflowRunOptions, WorkflowRunStatus, WorkflowSpec, WorkflowTriggerContext,
+};
 
 use super::cron::CronSchedule;
 use super::probe::{run_probe, ProbeRunConfig, ProbeToolCall};
@@ -58,12 +62,79 @@ pub struct WakeContext {
     pub framed_envelope: String,
 }
 
-/// Summary returned by the wake callback after running the target agent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Summary returned by the wake callback after running the target agent or workflow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WakeOutcome {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Workflow run ID when this wake executed a `wake.workflow` target (MOON-381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Terminal workflow status (`completed`, `blocked`, `failed`, `running`) when this wake
+    /// executed a `wake.workflow` target (MOON-381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_status: Option<String>,
+}
+
+impl WakeContext {
+    /// Convert this trigger wake context into a [`WorkflowTriggerContext`] for `wake.workflow`
+    /// execution (MOON-381): structured JSON payload for deterministic stages and the already-nonced
+    /// `<untrusted-data source="trigger:<name>" nonce="...">` envelope for `agent` stages.
+    pub fn to_workflow_trigger_context(&self) -> WorkflowTriggerContext {
+        WorkflowTriggerContext {
+            trigger_name: self.trigger_name.clone(),
+            structured_payload: json!({
+                "trigger": self.trigger_name,
+                "reason": self.reason,
+                "dedup_key": self.dedup_key,
+                "payload": self.payload,
+                "event": self.event,
+                "probe_receipts": self.probe_receipts,
+            }),
+            framed_envelope: self.framed_envelope.clone(),
+        }
+    }
+}
+
+/// Execute a `wake.workflow` target for a trigger wake (MOON-381), injecting the structured trigger
+/// payload and nonced `<untrusted-data>` envelope into `run_workflow` and returning a [`WakeOutcome`]
+/// carrying `workflow_run_id` and `workflow_status`.
+///
+/// If the workflow terminates in `failed`, `blocked`, or `running`, the returned [`WakeOutcome`]
+/// carries that `workflow_status` so [`tick`] records `WakeFailed` accounting (preserving
+/// `cursor_state` and incrementing `consecutive_failures`) while retaining `workflow_run_id` and
+/// `workflow_status` in trigger history.
+pub async fn execute_workflow_wake(
+    workflow_path: &Path,
+    wake_ctx: &WakeContext,
+    mut opts: WorkflowRunOptions,
+) -> Result<WakeOutcome, String> {
+    let (wf_spec, wf_dir) =
+        WorkflowSpec::from_path(workflow_path).map_err(|e| format!("wake.workflow error: {e}"))?;
+    opts.workflow_dir = wf_dir;
+    opts.trigger_context = Some(wake_ctx.to_workflow_trigger_context());
+    let report = run_workflow(&wf_spec, &opts)
+        .await
+        .map_err(|e| format!("wake.workflow '{}' failed: {e}", wf_spec.name))?;
+    let wf_status = match report.status {
+        WorkflowRunStatus::Completed => "completed",
+        WorkflowRunStatus::Blocked => "blocked",
+        WorkflowRunStatus::Failed => "failed",
+        WorkflowRunStatus::Running => "running",
+    };
+    let detail = format!(
+        "workflow '{}' run {} ({} stage(s), status={wf_status})",
+        report.workflow_name,
+        report.run_id,
+        report.stages.len()
+    );
+    Ok(WakeOutcome {
+        status: wf_status.to_string(),
+        detail: Some(detail),
+        workflow_run_id: Some(report.run_id),
+        workflow_status: Some(wf_status.to_string()),
+    })
 }
 
 /// Detailed outcome of one trigger tick.
@@ -111,6 +182,10 @@ pub enum TickOutcome {
         error: String,
         consecutive_failures: u32,
         failure_alert: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_status: Option<String>,
     },
 }
 
@@ -319,6 +394,8 @@ where
                     consecutive_failures: state.consecutive_failures,
                     failure_alert,
                     wake_status: None,
+                    workflow_run_id: None,
+                    workflow_status: None,
                 })?;
             }
             return Ok(TickReport {
@@ -377,6 +454,8 @@ where
                 consecutive_failures: 0,
                 failure_alert: false,
                 wake_status: None,
+                workflow_run_id: None,
+                workflow_status: None,
             })?;
         }
         return Ok(TickReport {
@@ -437,6 +516,8 @@ where
                 consecutive_failures: 0,
                 failure_alert: false,
                 wake_status: None,
+                workflow_run_id: None,
+                workflow_status: None,
             })?;
         }
         return Ok(TickReport {
@@ -495,9 +576,28 @@ where
         probe_calls: probe_res.calls,
         framed_envelope,
     };
-    let wake_outcome = match wake_fn(wake_ctx).await {
+    let wake_result = match wake_fn(wake_ctx).await {
+        Ok(outcome)
+            if matches!(
+                outcome.workflow_status.as_deref(),
+                Some("failed" | "blocked" | "running")
+            ) =>
+        {
+            let err = outcome.detail.clone().unwrap_or_else(|| {
+                format!(
+                    "wake workflow ended with status '{}'",
+                    outcome.workflow_status.as_deref().unwrap_or("failed")
+                )
+            });
+            Err((err, outcome.workflow_run_id, outcome.workflow_status))
+        }
+        Ok(outcome) => Ok(outcome),
+        Err(error) => Err((error, None, None)),
+    };
+
+    let wake_outcome = match wake_result {
         Ok(outcome) => outcome,
-        Err(error) => {
+        Err((error, workflow_run_id, workflow_status)) => {
             // Wake failed: keep `cursor_state` unchanged so the condition is not silently dropped,
             // increment `consecutive_failures`, and persist state + history for alerting/audit.
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -518,7 +618,13 @@ where
                 probe_receipts: probe_receipts.clone(),
                 consecutive_failures: state.consecutive_failures,
                 failure_alert,
-                wake_status: Some("failed".into()),
+                wake_status: Some(
+                    workflow_status
+                        .clone()
+                        .unwrap_or_else(|| "failed".to_string()),
+                ),
+                workflow_run_id: workflow_run_id.clone(),
+                workflow_status: workflow_status.clone(),
             })?;
             return Ok(TickReport {
                 trigger: spec.trigger.name.clone(),
@@ -529,6 +635,8 @@ where
                     error,
                     consecutive_failures: state.consecutive_failures,
                     failure_alert,
+                    workflow_run_id,
+                    workflow_status,
                 },
                 llm_called: true,
                 probe_calls: probe_calls_count,
@@ -566,6 +674,8 @@ where
         consecutive_failures: 0,
         failure_alert: false,
         wake_status: Some(wake_outcome.status.clone()),
+        workflow_run_id: wake_outcome.workflow_run_id.clone(),
+        workflow_status: wake_outcome.workflow_status.clone(),
     })?;
 
     Ok(TickReport {

@@ -17,6 +17,8 @@ pub mod policy;
 pub mod proxy_event;
 // Escaping for untrusted text shown in a terminal; shared by the harness and comb.
 pub mod safe_text;
+// Pure `[context]` and `[stuck]` runtime configuration types (MOON-380).
+pub mod runtime_config;
 // Pure telemetry backend and observation-store types (MOON-358).
 pub mod siem;
 // Pure field-mapping profiles, portable detection rules, replay verification, and Sigma rendering (Purple M2).

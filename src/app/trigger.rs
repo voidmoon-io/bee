@@ -366,8 +366,16 @@ fn cmd_status(
             return ExitCode::from(EX_IOERR);
         }
     };
-    let history = match store.recent_history(history_limit) {
-        Ok(h) => h,
+    let history = match store.recent_history_tail(history_limit) {
+        Ok(tail) => {
+            if tail.skipped > 0 {
+                eprintln!(
+                    "{CMD}: warning: skipped {} unreadable history line(s)",
+                    tail.skipped
+                );
+            }
+            tail.entries
+        }
         Err(e) => {
             eprintln!("{CMD}: {e}");
             return ExitCode::from(EX_IOERR);
@@ -440,8 +448,16 @@ fn cmd_dlq(
             return ExitCode::from(EX_IOERR);
         }
     };
-    let entries = match store.recent_dlq(limit) {
-        Ok(e) => e,
+    let entries = match store.recent_dlq_tail(limit) {
+        Ok(tail) => {
+            if tail.skipped > 0 {
+                eprintln!(
+                    "{CMD}: warning: skipped {} unreadable dead-letter line(s)",
+                    tail.skipped
+                );
+            }
+            tail.entries
+        }
         Err(e) => {
             eprintln!("{CMD}: {e}");
             return ExitCode::from(EX_IOERR);

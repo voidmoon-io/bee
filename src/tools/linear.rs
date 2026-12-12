@@ -51,7 +51,7 @@ impl Default for LinearApi {
     }
 }
 
-fn remote() -> Provenance {
+pub(crate) fn remote() -> Provenance {
     Provenance::Remote {
         source: "linear".into(),
     }
@@ -158,7 +158,7 @@ fn read_contract() -> ToolContract {
     }
 }
 
-fn vars(pairs: &[(&str, Value)]) -> Map<String, Value> {
+pub(crate) fn vars(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))

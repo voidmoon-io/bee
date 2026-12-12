@@ -72,6 +72,7 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
         for name in bee::tools::GITHUB_READ_TOOLS
             .iter()
             .chain(bee::tools::GITHUB_EDIT_TOOLS)
+            .chain(bee::tools::GITHUB_ENSURE_TOOLS)
         {
             push(name);
         }
@@ -81,6 +82,7 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
         for name in bee::tools::LINEAR_READ_TOOLS
             .iter()
             .chain(bee::tools::LINEAR_EDIT_TOOLS)
+            .chain(bee::tools::LINEAR_ENSURE_TOOLS)
         {
             push(name);
         }

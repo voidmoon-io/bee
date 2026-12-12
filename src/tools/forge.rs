@@ -221,20 +221,20 @@ pub fn check<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a ApiResponse, T
     })
 }
 
-fn json_of<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a Value, ToolFailure> {
+pub(crate) fn json_of<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a Value, ToolFailure> {
     check(resp, what)?
         .json()
         .ok_or_else(|| ToolFailure::execution_failed(format!("{what}: GitHub sent no JSON"), true))
 }
 
-fn array_of(resp: &ApiResponse) -> Vec<Value> {
+pub(crate) fn array_of(resp: &ApiResponse) -> Vec<Value> {
     resp.json()
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
 }
 
-fn remote(source: impl Into<String>) -> Provenance {
+pub(crate) fn remote(source: impl Into<String>) -> Provenance {
     Provenance::Remote {
         source: source.into(),
     }
@@ -815,7 +815,7 @@ pub fn next_cursor(link: Option<&str>) -> Option<String> {
     })
 }
 
-fn apply_cursor(mut req: ApiRequest, cursor: &str) -> Result<ApiRequest, ToolFailure> {
+pub(crate) fn apply_cursor(mut req: ApiRequest, cursor: &str) -> Result<ApiRequest, ToolFailure> {
     req.query.clear();
     for kv in cursor.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv
@@ -1516,7 +1516,7 @@ pub struct GhEnsureArgs {
 }
 
 /// `owner/repo#N` from a ref that names an issue or PR.
-fn issue_target(tool: &str, raw: &str) -> Result<(String, String, u64), ToolFailure> {
+pub(crate) fn issue_target(tool: &str, raw: &str) -> Result<(String, String, u64), ToolFailure> {
     match github::parse_ref(raw).map_err(|e| ToolFailure::invalid_args(tool, e))? {
         GhRef::Issue {
             owner,

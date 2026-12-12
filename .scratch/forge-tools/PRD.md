@@ -1,6 +1,6 @@
 # Forge tools: native GitHub and Linear tools
 
-Status: in-progress (01–04 done; 05–08 open)
+Status: in-progress (01–05 done; 06–08 open)
 
 ## Problem
 
@@ -253,3 +253,20 @@ ensure, repeat ensure, repeat edit, all converge (`changed:false` on repeats). F
 - Legacy Python codemode has no `tools.<name>` namespace; the codemode description and the
   denial error now say to use `call_tool("name", {...})`.
 - A zero-result `gh_search` for `issues` / `pulls` now points at the other kind.
+
+### 2026-12-12 — slice 05 on `feat/forge-ensure`
+
+`gh_ensure_comment` (with `absent`), `gh_ensure_issue`, `gh_ensure_pr`, `linear_ensure_issue`,
+`linear_ensure_comment`. Comments and issues are found again by a hidden `<!-- bee:<key> -->`
+marker; PRs by head branch. GitHub issue lookup combines search (old issues) with the newest 100
+(search-index lag); Linear's description filter is exact. Duplicate markers are `Ambiguous`; a
+lost write is `outcome_unknown` and a retry is safe. The `[github] write` allowlist is deferred
+(operator decision, 2026-12-12).
+
+The `feedback` tool now files bug/confusion/suggestion entries as a deduped GitHub issue on
+voidmoon-io/bee (label `agent-feedback`) through `gh_ensure_issue`; `BEE_FEEDBACK_REPO`
+overrides the repo, `off` disables. The first live run filed #136 (its suggestion, a visible
+`changed` flag in ensure summaries, is fixed here).
+
+Live-tested with `bee run` (Sonnet 5.5): every tool went created → unchanged → updated on
+throwaway targets (#131 comment, #134, #135, a MOON issue, MOON-376 comment).

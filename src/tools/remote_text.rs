@@ -12,6 +12,61 @@ use serde_json::{json, Value};
 use crate::fileops::{self, EditError, EditRequest, EnsureLineRequest, LineState};
 use crate::tools::runtime::{ToolFailure, ToolFailureKind};
 
+/// The hidden marker a keyed write (`gh_ensure_comment`, `gh_ensure_issue`, `linear_ensure_*`)
+/// leaves in the text it owns, so a later run finds the same comment or issue instead of adding one.
+pub fn marker(key: &str) -> String {
+    format!("<!-- bee:{key} -->")
+}
+
+/// `body` with `key`'s marker on its own last line (any old marker for `key` removed first).
+pub fn marked(body: &str, key: &str) -> String {
+    let m = marker(key);
+    let kept: Vec<&str> = body.lines().filter(|l| l.trim() != m).collect();
+    let text = kept.join("\n");
+    let text = text.trim_end();
+    if text.is_empty() {
+        m
+    } else {
+        format!("{text}\n\n{m}")
+    }
+}
+
+/// Whether `text` carries `key`'s marker.
+pub fn has_marker(text: &str, key: &str) -> bool {
+    let m = marker(key);
+    text.lines().any(|l| l.trim() == m)
+}
+
+/// A key is 1–100 characters of `A-Z a-z 0-9 . _ : / -`, so it can never close the HTML comment.
+pub fn check_key(tool: &str, key: &str) -> Result<(), ToolFailure> {
+    let ok = !key.is_empty()
+        && key.len() <= 100
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ToolFailure::invalid_args(
+            tool,
+            "key must be 1-100 characters of letters, digits, and . _ : / - (e.g. \"ci-status\" or \"finding/123\")",
+        ))
+    }
+}
+
+/// Text equal up to trailing whitespace on each line and at the end.
+pub fn same_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end()
+            .to_string()
+    };
+    norm(a) == norm(b)
+}
+
 /// `edit_file`'s arguments, minus the path (the `ref` names the document).
 #[derive(Debug, Clone, Deserialize)]
 pub struct EditArgs {
@@ -198,5 +253,19 @@ mod tests {
             .unwrap()
             .new_text
             .is_none());
+    }
+
+    #[test]
+    fn markers_round_trip_and_replace_themselves() {
+        let once = marked("hello\n", "ci");
+        assert_eq!(once, "hello\n\n<!-- bee:ci -->");
+        assert!(has_marker(&once, "ci"));
+        assert!(!has_marker(&once, "c"));
+        assert_eq!(marked(&once, "ci"), once);
+        assert_eq!(marked("", "k"), "<!-- bee:k -->");
+        assert!(check_key("t", "finding/12").is_ok());
+        assert!(check_key("t", "a-->b").is_err());
+        assert!(check_key("t", "").is_err());
+        assert!(same_text("a \nb\n\n", "a\nb"));
     }
 }

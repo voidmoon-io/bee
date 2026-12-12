@@ -166,6 +166,7 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
                     // The provider file's window and reply limit size the context budget (025); a
                     // scenario's own `[context]` is merged over them in the loop.
                     let eopts = crate::episode::EpisodeOptions {
+                        batch: true,
                         context: crate::context::ContextInputs {
                             provider_window: cfg.context_window,
                             max_tokens: cfg.max_tokens,

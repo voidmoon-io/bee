@@ -991,11 +991,14 @@ fn check_plugins(session_tools: &[String]) -> Option<DoctorCheck> {
         .iter()
         .map(|p| format!("{}: {}", p.dir.display(), p.reason))
         .collect();
+    // What a session actually registers, including tools that come with others (`job_*` with
+    // `bash`, `receipt_get` with the evidence tools).
+    let registry = bee::tools::registry_for(session_tools, None);
     for p in &plugins {
         let missing: Vec<&str> = p
             .uses
             .iter()
-            .filter(|u| !u.starts_with("mcp__") && !session_tools.contains(u))
+            .filter(|u| !u.starts_with("mcp__") && !registry.contains(u))
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {

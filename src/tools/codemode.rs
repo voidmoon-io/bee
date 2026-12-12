@@ -229,6 +229,14 @@ impl Scope {
     }
 }
 
+/// The provenance floor of a call to `name`, before its script starts: a project plugin's errors
+/// can quote its manifest, so they are never more trusted than its results.
+pub(crate) fn floor_for(registry: &ToolRegistry, name: &str) -> Provenance {
+    registry
+        .plugin(name)
+        .map_or(Provenance::Harness, |p| p.floor())
+}
+
 /// The script and scope for a call to `name`: `codemode` parses its arguments; a plugin runs its
 /// own script with the arguments as `inputs`, after checking them against its schema.
 pub(crate) fn script_start(
@@ -238,6 +246,12 @@ pub(crate) fn script_start(
 ) -> Result<(ParsedCodemodeArgs, Scope), ToolFailure> {
     let Some(plugin) = registry.plugin(name) else {
         return Ok((parse_args(arguments)?, Scope::codemode()));
+    };
+    let empty = json!({});
+    let arguments = if arguments.is_null() {
+        &empty
+    } else {
+        arguments
     };
     crate::plugins::check(&plugin.parameters, arguments, "arguments")
         .map_err(|m| ToolFailure::invalid_args(name, m))?;
@@ -250,11 +264,7 @@ pub(crate) fn script_start(
     }
     let parsed = ParsedCodemodeArgs {
         source: plugin.source.clone(),
-        inputs: if arguments.is_null() {
-            json!({})
-        } else {
-            arguments.clone()
-        },
+        inputs: arguments.clone(),
         language: ScriptLanguage::TypeScript,
     };
     Ok((
@@ -341,8 +351,13 @@ pub(crate) async fn execute_in_memory(
     let run = execute_in_memory_level(registry, name, arguments, sandbox, 1, &mut budget);
     match timeout {
         Some(t) => tokio::time::timeout(t, run).await.unwrap_or_else(|_| {
-            ToolFailure::execution_failed(format!("{name}: timed out after {}s", t.as_secs()), true)
-                .into_tool_result()
+            let mut out = ToolFailure::execution_failed(
+                format!("plugin `{name}` timed out after {}s", t.as_secs()),
+                true,
+            )
+            .into_tool_result();
+            out.provenance = floor_for(registry, name);
+            out
         }),
         None => run.await,
     }
@@ -366,7 +381,11 @@ fn execute_in_memory_level<'a>(
         }
         let (parsed, scope) = match script_start(registry, name, &arguments) {
             Ok(p) => p,
-            Err(fail) => return fail.into_tool_result(),
+            Err(fail) => {
+                let mut out = fail.into_tool_result();
+                out.provenance = floor_for(registry, name);
+                return out;
+            }
         };
         let mut request = Request::Start {
             source: parsed.source,
@@ -378,11 +397,13 @@ fn execute_in_memory_level<'a>(
 
         loop {
             if budget.runs >= MAX_RUNS {
-                return ToolFailure::precondition(
+                let mut out = ToolFailure::precondition(
                     format!("codemode VM invocation budget exhausted (max {MAX_RUNS})"),
                     "Batch tool calls with Promise.all or reduce script round-trips.",
                 )
                 .into_tool_result();
+                out.provenance = taint;
+                return out;
             }
             budget.runs += 1;
 
@@ -569,10 +590,25 @@ async fn dispatch_guest_call(
     if !scope.allows(registry, name) {
         return scope.not_allowed(name).into_tool_result();
     }
-    if name == "codemode" {
-        let res =
-            execute_in_memory_level(registry, "codemode", arguments, sandbox, depth + 1, budget)
-                .await;
+    if registry.is_script_tool(name) {
+        // `codemode` or a plugin: the nested script shares this one's budget and depth.
+        let run = execute_in_memory_level(registry, name, arguments, sandbox, depth + 1, budget);
+        let limit = registry
+            .plugin(name)
+            .and_then(|p| p.timeout_secs)
+            .map(std::time::Duration::from_secs);
+        let res = match limit {
+            Some(t) => tokio::time::timeout(t, run).await.unwrap_or_else(|_| {
+                let mut out = ToolFailure::execution_failed(
+                    format!("plugin `{name}` timed out after {}s", t.as_secs()),
+                    true,
+                )
+                .into_tool_result();
+                out.provenance = floor_for(registry, name);
+                out
+            }),
+            None => run.await,
+        };
         merge_provenance(taint, &res.provenance);
         return res;
     }

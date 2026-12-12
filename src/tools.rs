@@ -1381,14 +1381,6 @@ pub fn registry_for(enabled: &[String], flag: Option<&str>) -> ToolRegistry {
     r
 }
 
-/// Construct the built-in tool `name` from `deps`. `Ok(None)` is a known tool whose dependency is
-/// absent and which therefore registers nothing (`submit_flag` without a flag, `skill` without
-/// skills).
-// Most arms are behind a family feature, so a slim build leaves `deps` unread in several of them.
-#[cfg_attr(
-    not(all(feature = "findings", feature = "intercept")),
-    allow(unused_variables)
-)]
 /// The effect class of built-in tool `name`, built with default dependencies; `None` when bee does
 /// not know the name or builds nothing for it without its dependency.
 pub fn effect_class_of(name: &str) -> Option<runtime::EffectClass> {
@@ -1398,6 +1390,14 @@ pub fn effect_class_of(name: &str) -> Option<runtime::EffectClass> {
         .map(|t| t.effect_class())
 }
 
+/// Construct the built-in tool `name` from `deps`. `Ok(None)` is a known tool whose dependency is
+/// absent and which therefore registers nothing (`submit_flag` without a flag, `skill` without
+/// skills).
+// Most arms are behind a family feature, so a slim build leaves `deps` unread in several of them.
+#[cfg_attr(
+    not(all(feature = "findings", feature = "intercept")),
+    allow(unused_variables)
+)]
 fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTool> {
     let tool: Box<dyn Tool> = match name {
         #[cfg(feature = "decisions")]

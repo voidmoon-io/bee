@@ -175,10 +175,31 @@ fn json_of(v: Option<toml::Value>, what: &str) -> Result<Option<Value>, String> 
     Ok(Some(j))
 }
 
+/// Read `path` as UTF-8 text of at most `cap` bytes. Refuses a symlink or anything but a regular
+/// file, so a repository cannot point a plugin at a file outside it or at a device.
+fn read_regular(path: &Path, cap: usize) -> Result<String, String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("is a symlink; plugin files must be regular files".into());
+    }
+    if !meta.is_file() {
+        return Err("is not a regular file".into());
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut buf))
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("exceeds {} KiB", cap / 1024));
+    }
+    String::from_utf8(buf).map_err(|_| "is not UTF-8".into())
+}
+
 /// Load and validate the plugin in `dir`.
 pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
-    let raw = std::fs::read_to_string(dir.join(MANIFEST))
-        .map_err(|e| format!("cannot read {MANIFEST}: {e}"))?;
+    let raw =
+        read_regular(&dir.join(MANIFEST), 64 * 1024).map_err(|e| format!("{MANIFEST}: {e}"))?;
     let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if !valid_name(&m.name) {
         return Err(format!(
@@ -186,7 +207,9 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
             m.name
         ));
     }
-    if crate::tools::is_known_tool(&m.name) {
+    if crate::tools::is_known_tool(&m.name)
+        || crate::tools::MCP_DISCOVERY_TOOLS.contains(&m.name.as_str())
+    {
         return Err(format!(
             "name `{}` is a built-in bee tool; pick another",
             m.name
@@ -212,15 +235,8 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
             m.entry
         ));
     }
-    let source = std::fs::read_to_string(dir.join(entry))
-        .map_err(|e| format!("cannot read entry `{}`: {e}", m.entry))?;
-    if source.len() > MAX_SOURCE {
-        return Err(format!(
-            "entry `{}` exceeds {} KiB",
-            m.entry,
-            MAX_SOURCE / 1024
-        ));
-    }
+    let source = read_regular(&dir.join(entry), MAX_SOURCE)
+        .map_err(|e| format!("entry `{}`: {e}", m.entry))?;
     crate::script::psychoscript::compile_check(&source)
         .map_err(|e| format!("entry `{}` does not compile: {e}", m.entry))?;
     if let Some(t) = m.timeout_secs {
@@ -257,14 +273,29 @@ pub fn scan(root: &Path, origin: Origin) -> (Vec<Plugin>, Vec<Problem>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return (ok, bad);
     };
-    let mut dirs: Vec<PathBuf> = entries
+    let mut dirs: Vec<(PathBuf, bool)> = entries
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.join(MANIFEST).is_file())
+        .filter(|e| e.path().join(MANIFEST).exists())
+        .map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_symlink())))
         .collect();
     dirs.sort();
-    for dir in dirs {
+    for (dir, symlink) in dirs {
+        if symlink {
+            bad.push(Problem {
+                dir,
+                reason: "is a symlink; a plugin must be a real directory here".into(),
+            });
+            continue;
+        }
         match load(&dir, origin) {
+            Ok(p) if ok.iter().any(|o: &Plugin| o.name == p.name) => bad.push(Problem {
+                dir,
+                reason: format!(
+                    "another plugin in {} is already named `{}`",
+                    root.display(),
+                    p.name
+                ),
+            }),
             Ok(p) => ok.push(p),
             Err(reason) => bad.push(Problem { dir, reason }),
         }
@@ -318,6 +349,14 @@ pub fn check(schema: &Value, v: &Value, what: &str) -> Result<(), String> {
     if let Some(ty) = schema.get("type").and_then(Value::as_str) {
         if !type_ok(v, ty) {
             return Err(format!("{what} must be of type {ty}"));
+        }
+    }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(v) {
+            return Err(format!(
+                "{what} must be one of {}",
+                Value::Array(allowed.clone())
+            ));
         }
     }
     let Some(obj) = v.as_object() else {
@@ -415,6 +454,11 @@ impl Tool for PluginTool {
     fn effect_class(&self) -> EffectClass {
         self.plugin.effect
     }
+    /// Never batched with other calls: each inner call must pass the per-call hooks, which a
+    /// parallel batch runs only once for the outer call.
+    fn is_parallel_safe(&self) -> bool {
+        false
+    }
     fn plugin(&self) -> Option<Arc<Plugin>> {
         Some(Arc::clone(&self.plugin))
     }
@@ -483,6 +527,52 @@ type = "string"
         assert!(derive_effect(&["codemode".into()]).is_err());
         assert!(derive_effect(&["finish".into()]).is_err());
         assert!(derive_effect(&["no_such_tool".into()]).is_err());
+    }
+
+    #[test]
+    fn reserved_names_symlinks_and_duplicates_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["mcp_list_tools", "mcp_describe_tool"] {
+            let d = t.path().join(name);
+            write(&d, &OK.replace("count_todos", name), "return 1;");
+            assert!(load(&d, Origin::Project).unwrap_err().contains("built-in"));
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = t.path().join("outside.ts");
+            std::fs::write(&outside, "return 1;").unwrap();
+            let d = t.path().join("linked");
+            write(&d, OK, "return 1;");
+            std::fs::remove_file(d.join("main.ts")).unwrap();
+            std::os::unix::fs::symlink(&outside, d.join("main.ts")).unwrap();
+            assert!(load(&d, Origin::Project).unwrap_err().contains("symlink"));
+
+            let root = t.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let real = t.path().join("realdir");
+            write(&real, OK, "return 1;");
+            std::os::unix::fs::symlink(&real, root.join("via_link")).unwrap();
+            let (ok, bad) = scan(&root, Origin::Project);
+            assert!(ok.is_empty());
+            assert!(bad[0].reason.contains("symlink"), "{:?}", bad);
+        }
+
+        let root = t.path().join("dups");
+        write(&root.join("a"), OK, "return 1;");
+        write(&root.join("b"), OK, "return 2;");
+        let (ok, bad) = scan(&root, Origin::User);
+        assert_eq!(ok.len(), 1);
+        assert!(bad[0].reason.contains("another plugin"), "{:?}", bad);
+    }
+
+    #[test]
+    fn a_top_level_enum_is_checked() {
+        let s = serde_json::json!({"type": "string", "enum": ["ok", "err"]});
+        assert!(check(&s, &serde_json::json!("ok"), "result").is_ok());
+        assert!(check(&s, &serde_json::json!("maybe"), "result")
+            .unwrap_err()
+            .contains("one of"));
     }
 
     #[test]

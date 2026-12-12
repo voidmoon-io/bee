@@ -62,12 +62,15 @@ return { total: r.data.matches.length, files: byFile };
   `BeforeToolCall` hook that blocks `bash` also blocks a plugin's `bash`.
 - **Its effect is derived from `uses`.** A plugin counts as strong as the strongest tool it may
   call:
-  - only reads: a read, which may run in parallel;
+  - only reads: a read;
   - any write: a write;
   - `bash` or an MCP tool: an external effect.
 
   `uses` cannot name `codemode`, another plugin, or a session-control tool such as `finish`,
-  `ask_user` or `task`.
+  `ask_user` or `task`. A plugin call never runs in a parallel batch, so each of its inner calls
+  passes the hooks on its own.
+- **It shares a calling script's limits.** When a `codemode` script calls a plugin, the plugin
+  draws on the same call and VM-run budget, and counts as one more level of nesting.
 - **It is offered everywhere a tool is.** The model sees the plugin as a tool of its own, and
   `codemode` scripts see it in their `tools` declaration.
 - **Arguments are checked first.** Before the script runs, bee checks the call against
@@ -81,6 +84,9 @@ return { total: r.data.matches.length, files: byFile };
 | `$XDG_CONFIG_HOME/bee/plugins/<name>/` (default `~/.config/bee/plugins/`) | user | Written by you. |
 | `<project>/.bee/plugins/<name>/` | project | Written by whoever controls the repository. |
 
+Plugin files must be regular files: bee refuses a symlinked plugin directory, `tool.toml` or
+script.
+
 Project plugins have three restrictions:
 
 - They cannot shadow a user plugin or a built-in tool.
@@ -92,7 +98,7 @@ capability by shipping one.
 
 Plugins are not loaded in these cases:
 
-- `bee run --batch`, so batch runs stay reproducible.
+- `bee run --batch` (sequential or concurrent), so batch runs stay reproducible.
 - When `BEE_PLUGINS=off` (or `0` or `false`) is set.
 
 A durable session (`--durable`) refuses a plugin call with a message instead of running it. A

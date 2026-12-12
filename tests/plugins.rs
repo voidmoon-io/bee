@@ -373,3 +373,100 @@ async fn a_durable_session_refuses_a_plugin_call() {
         result.content
     );
 }
+
+/// A plugin called from a codemode script shares the script's budget: calling plugins cannot
+/// multiply the inner-call limit.
+#[tokio::test]
+async fn a_plugin_called_from_codemode_shares_its_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("f.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    let dir = plugin_dir(
+        t.path(),
+        r#"
+name = "read_many"
+description = "Read a file n times."
+uses = ["read_file"]
+[parameters]
+type = "object"
+[parameters.properties.path]
+type = "string"
+[parameters.properties.n]
+type = "integer"
+"#,
+        r#"
+let ok = 0;
+for (let i = 0; i < inputs.n; i++) {
+  const r = await tools.read_file({ path: inputs.path });
+  if (r.ok) ok++; else return { ok, stopped: r.text };
+}
+return { ok };
+"#,
+    );
+    let reg = registry_with(&["read_file", "codemode"], &dir, Origin::User);
+    let src = format!(
+        "const a = await tools.read_many({{ path: {f}, n: 20 }}); const b = await tools.read_many({{ path: {f}, n: 20 }}); return [a.data, b.data];",
+        f = json!(file)
+    );
+    let out = reg
+        .execute(
+            &call("codemode", json!({"source": src})),
+            &Sandbox::host(vec![]),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let d = out.data.unwrap();
+    // 1 + 20 calls fit the 32-call budget; the second plugin call gets the 10 that remain.
+    assert_eq!(d[0]["ok"], 20, "{d}");
+    assert!(d[1]["ok"].as_u64().unwrap() < 20, "{d}");
+    assert!(
+        d[1]["stopped"]
+            .as_str()
+            .unwrap_or("")
+            .contains("budget exhausted"),
+        "{d}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_plugin_is_never_batched_in_parallel() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(t.path(), COUNT, COUNT_TS);
+    let reg = registry_with(&["read_file"], &dir, Origin::User);
+    let c = call("count_lines", json!({"path": "x", "word": "y"}));
+    assert!(!bee::call::can_parallelize(&reg, &c));
+    assert!(bee::call::can_parallelize(
+        &reg,
+        &call("read_file", json!({"path": "x"}))
+    ));
+}
+
+/// A project plugin's argument errors quote its manifest, so they carry its Child floor; a null
+/// argument object counts as `{}`.
+#[tokio::test]
+async fn project_plugin_errors_are_child_and_null_arguments_are_empty() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(t.path(), COUNT, COUNT_TS);
+    let reg = registry_with(&["read_file"], &dir, Origin::Project);
+    let out = reg
+        .execute(
+            &call("count_lines", json!({"path": "x"})),
+            &Sandbox::host(vec![]),
+        )
+        .await;
+    assert!(out.is_error);
+    assert_eq!(out.provenance, Provenance::Child);
+
+    let t2 = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(
+        t2.path(),
+        "name = \"constant\"\ndescription = \"Return a constant.\"\n",
+        "return 7;",
+    );
+    let reg = registry_with(&[], &dir, Origin::User);
+    let out = reg
+        .execute(&call("constant", Value::Null), &Sandbox::host(vec![]))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.data, Some(json!(7)));
+}

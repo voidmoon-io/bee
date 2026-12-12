@@ -55,7 +55,11 @@ pub fn can_parallelize(registry: &ToolRegistry, call: &ToolCall) -> bool {
 /// Name-only predicate backing [`can_parallelize`], shared by codemode `Response::Batch`
 /// parallelization.
 pub(crate) fn can_parallelize_name(registry: &ToolRegistry, name: &str) -> bool {
-    registry.is_parallel_safe(name) && !registry.is_stdio_mcp(name)
+    // A script tool (a read-only plugin) is never batched: its inner calls must each pass
+    // through the per-call hooks, which a parallel batch runs only for the outer call.
+    registry.is_parallel_safe(name)
+        && !registry.is_stdio_mcp(name)
+        && !registry.is_script_tool(name)
 }
 
 /// A contiguous run of parallel-safe tool calls from one assistant turn.
@@ -719,9 +723,16 @@ async fn run_call_inner(
         deadline,
         timeout_message,
         outcome,
-        false,
+        None,
     )
     .await;
+}
+
+/// The script a call was made from: its shared budget and nesting depth. A plugin called from a
+/// `codemode` script runs inside both, so calling plugins cannot multiply the script's limits.
+pub(crate) struct Nested<'a> {
+    budget: &'a mut crate::tools::codemode::InMemoryBudget,
+    depth: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,10 +746,11 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
     deadline: Instant,
     timeout_message: &'a str,
     outcome: &'a mut CallOutcome,
-    from_codemode: bool,
+    nested: Option<Nested<'a>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         let tc = input.call;
+        let from_codemode = nested.is_some();
         if !from_codemode && registry.is_codemode_only(&tc.name) {
             outcome.result = ToolResult::error(format!(
                 "tool '{}' is configured as codemode-only; call it inside a codemode script",
@@ -776,20 +788,31 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
         // `BeforeToolCall`/`AfterToolResult` hooks and per-call escalation apply to each inner
         // call individually, and an escalation never replays earlier script side effects.
         if registry.is_script_tool(&tc.name) {
-            let mut budget = crate::tools::codemode::InMemoryBudget::new();
+            let mut own = crate::tools::codemode::InMemoryBudget::new();
+            let (budget, depth) = match nested {
+                Some(n) => (n.budget, n.depth + 1),
+                None => (&mut own, 1),
+            };
             let meta = CodemodeCallMeta {
                 call_id: tc.id.clone(),
                 turn: input.turn,
                 origin,
                 timeout: input.timeout,
             };
-            // A plugin's own timeout shortens the call's.
-            let deadline = registry
+            // A plugin's own timeout shortens the call's, and is reported as the plugin's.
+            let plugin_limit = registry
                 .plugin(&tc.name)
                 .and_then(|p| p.timeout_secs)
-                .map_or(deadline, |t| {
-                    deadline.min(Instant::now() + Duration::from_secs(t))
-                });
+                .map(|t| (Instant::now() + Duration::from_secs(t), t))
+                .filter(|(d, _)| *d < deadline);
+            let own_message;
+            let (script_deadline, script_message) = match plugin_limit {
+                Some((d, t)) => {
+                    own_message = format!("plugin `{}` timed out after {t}s", tc.name);
+                    (d, own_message.as_str())
+                }
+                None => (deadline, timeout_message),
+            };
             let res = run_codemode_in_call(
                 &meta,
                 &tc.name,
@@ -797,13 +820,18 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
                 sandbox,
                 registry,
                 &mut esc,
-                deadline,
-                timeout_message,
+                script_deadline,
+                script_message,
                 outcome,
-                1,
-                &mut budget,
+                depth,
+                budget,
             )
             .await;
+            // Hitting the plugin's own limit is the plugin failing, not the call's time running
+            // out: an enclosing script and the turn carry on.
+            if plugin_limit.is_some() && Instant::now() < deadline {
+                outcome.timed_out = false;
+            }
             outcome.result = res;
             if outcome.terminated.is_none() {
                 if let Some(e) = esc.as_mut() {
@@ -1024,7 +1052,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
             Err(fail) => {
                 return finish_codemode_result(
                     fail.into_tool_result(),
-                    crate::provider::Provenance::Harness,
+                    crate::tools::codemode::floor_for(registry, name),
                 );
             }
         };
@@ -1363,7 +1391,7 @@ async fn dispatch_codemode_inner_call<'e>(
         deadline,
         timeout_message,
         &mut inner_outcome,
-        true,
+        Some(Nested { budget, depth }),
     )
     .await;
 

@@ -381,6 +381,7 @@ async fn run(args: RunArgs) -> ExitCode {
         });
 
     let episode_options = EpisodeOptions {
+        batch: false,
         http_scope_advisory: args.http_scope_advisory,
         siem: cfg.siem.clone(),
         siem_scope_advisory: args.siem_scope_advisory,

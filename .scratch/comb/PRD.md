@@ -1,6 +1,6 @@
 # comb: bee's HTTP interceptor as its own crate, plus `combq`
 
-Status: ready-for-agent
+Status: in-progress (01–07 done; 08 lives in the offsec-code repo)
 
 ## Why
 
@@ -71,3 +71,7 @@ error.
 
 - Changing offsec-code itself (separate, after the binary exists; ask first).
 - Publishing comb to crates.io.
+
+## Comments
+
+- 2026-12-11 (audit against main `6312f8f`): The CLI differs from the PRD's literal surface: replay, fuzz and rules are tool calls over `comb serve`, with no standalone subcommands.

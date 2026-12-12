@@ -1,9 +1,9 @@
 //! Process hardening applied before a sandboxed program runs (FR-011).
 //!
-//! The **launcher** calls [`apply_hardening`] in the forked child *between fork and exec* — this is
-//! the general path that works for arbitrary tool binaries (`cargo`, `rustc`, …) that do not link
-//! bee. With the `ctor` feature, an additional constructor hardens the current process before
-//! `main()` for agents that embed bee in-process.
+//! The **launcher** strips `LD_*` on the parent `Command` and calls [`pre_exec_hardening`] in the
+//! forked child *between fork and exec* — this is the general path that works for arbitrary tool
+//! binaries (`cargo`, `rustc`, …) that do not link bee. With the `ctor` feature, an additional
+//! constructor hardens the current process before `main()` for agents that embed bee in-process.
 //!
 //! Hardening steps:
 //! * `RLIMIT_CORE = 0` — no core dumps that could leak memory.
@@ -11,7 +11,7 @@
 //! * strip `LD_*` environment variables — defeat `LD_PRELOAD`/`LD_LIBRARY_PATH` injection.
 //! * [`drop_privileges`] — `PR_SET_NO_NEW_PRIVS` plus an escape-capability drop, for tool children.
 //!
-//! The privilege drop is deliberately **not** part of [`apply_hardening`]: bee itself needs
+//! The privilege drop is deliberately **not** part of [`pre_exec_hardening`]: bee itself needs
 //! `CAP_BPF`/`CAP_SYS_ADMIN` to load the LSM programs, so only the forked tool child sheds them.
 
 use std::io;
@@ -32,17 +32,6 @@ const KEEP_CAPS: [i32; 2] = [
     1, /* CAP_DAC_OVERRIDE */
     2, /* CAP_DAC_READ_SEARCH */
 ];
-
-/// Apply all hardening steps to the **current process** (for the embedded / `#[ctor]` case, or any
-/// context that is *not* between `fork` and `exec`). Strips `LD_*` from the live environment, which
-/// takes locks and allocates — do NOT call this from a `pre_exec` hook. Launchers should instead
-/// strip `LD_*` on the `Command` in the parent and call [`pre_exec_hardening`] in the child.
-pub fn apply_hardening() -> io::Result<()> {
-    disable_core_dumps()?;
-    set_non_dumpable()?;
-    strip_ld_env();
-    Ok(())
-}
 
 /// The fork-safe subset of hardening, for use inside a `pre_exec` hook (between `fork` and `execve`).
 /// Only issues the `setrlimit`/`prctl` syscalls — both async-signal-safe — and does **not** touch the

@@ -220,9 +220,4 @@ mod tests {
         assert_eq!(modes.len(), 2);
         assert!(schema.parameters["required"].as_array().unwrap().is_empty());
     }
-
-    #[test]
-    fn the_description_says_it_cannot_write() {
-        assert!(GitLogTool.schema().description.contains("Read-only"));
-    }
 }

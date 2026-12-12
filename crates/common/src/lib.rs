@@ -103,7 +103,6 @@ pub const FLAG_EXFIL_ENFORCED: u8 = 0b0000_0100;
 pub struct AccessMode(pub u8);
 
 impl AccessMode {
-    pub const NONE: AccessMode = AccessMode(0);
     pub const READ: AccessMode = AccessMode(0b0000_0001);
     pub const WRITE: AccessMode = AccessMode(0b0000_0010);
     pub const DENY: AccessMode = AccessMode(0b1000_0000);

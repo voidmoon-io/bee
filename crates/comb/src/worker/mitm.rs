@@ -21,7 +21,6 @@ use rustls::sign::CertifiedKey;
 pub struct SessionCa {
     issuer: Issuer<'static, KeyPair>,
     cert_pem: String,
-    cert_der: Vec<u8>,
     leaves: Mutex<HashMap<String, Arc<CertifiedKey>>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -47,7 +46,6 @@ impl SessionCa {
             .map_err(|e| format!("CA cert: {e}"))?;
         Ok(SessionCa {
             cert_pem: cert.pem(),
-            cert_der: cert.der().to_vec(),
             issuer: Issuer::new(params, key),
             leaves: Mutex::new(HashMap::new()),
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
@@ -57,10 +55,6 @@ impl SessionCa {
     /// The CA certificate, PEM. Certificate only — never the key.
     pub fn cert_pem(&self) -> &str {
         &self.cert_pem
-    }
-
-    pub fn cert_der(&self) -> &[u8] {
-        &self.cert_der
     }
 
     /// A leaf for `host` (DNS name or IP literal), minted once and cached.

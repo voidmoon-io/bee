@@ -460,12 +460,6 @@ impl ToolResult {
         }
     }
 
-    /// A successful `render`-tool result committed to the **inline** target: `content` is the text
-    /// summary, `render_spec` the widget (003-visual-render, FR-023).
-    pub fn rendered(summary: impl Into<String>, spec: RenderSpec) -> Self {
-        ToolResult::rendered_to(summary, spec, RenderTarget::Inline)
-    }
-
     /// A successful `render`-tool result committed to `target` — inline (chat) or a named panel
     /// (008-grid-tui, FR-008). The model still receives only the text `summary`.
     pub fn rendered_to(summary: impl Into<String>, spec: RenderSpec, target: RenderTarget) -> Self {

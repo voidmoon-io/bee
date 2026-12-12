@@ -104,13 +104,6 @@ pub fn format_repo_guidance(file_name: &str, content: &str, nonce: &str) -> Stri
     format!("\n\n# Repository Guidance ({file_name})\n\n{framed}")
 }
 
-/// Load and format trusted operator guidance from the resolved user configuration directory, if a
-/// regular file exists there.
-pub fn load_operator_guidance() -> Option<String> {
-    let path = resolve_operator_guidance_path()?;
-    load_operator_guidance_from(&path)
-}
-
 /// Read trusted operator guidance from `path` on the host when `path` is a regular file. Missing,
 /// non-regular, binary, invalid-UTF-8, or whitespace-only files yield `None`.
 pub fn load_operator_guidance_from(path: &Path) -> Option<String> {

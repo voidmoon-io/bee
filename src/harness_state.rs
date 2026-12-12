@@ -376,11 +376,6 @@ impl StateView {
     pub fn find_revision(&self, id: &str) -> Option<&RevisionRecord> {
         self.revisions.iter().find(|r| r.id == id)
     }
-
-    /// Look up the current artifact content for `(target_kind, name)`.
-    pub fn current_artifact(&self, kind: TargetKind, name: &str) -> Option<&CurrentArtifact> {
-        self.current.get(&artifact_key(kind, name))
-    }
 }
 
 /// Durable append-only store for reversible runtime harness-state edits.

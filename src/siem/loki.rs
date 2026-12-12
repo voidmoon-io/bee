@@ -483,17 +483,6 @@ pub fn render_loki_ruler_yaml_with_profile(
 /// `process_exec`, `process_exit`, `process_kprobe`, and flat `process.binary`) expand across all
 /// mapped paths with sound boolean semantics (OR for positive matches, AND for negative matches /
 /// `none_of` exclusions).
-pub fn build_loki_rule_logql(
-    src: &SiemSourceConfig,
-    rule: &DetectionRule,
-) -> Result<String, TelemetryError> {
-    let profile = src
-        .field_mapping
-        .as_deref()
-        .and_then(|name| FieldMappingSpec::resolve(name, &BTreeMap::new()));
-    build_loki_rule_logql_with_profile(src, rule, profile.as_ref())
-}
-
 pub fn build_loki_rule_logql_with_profile(
     src: &SiemSourceConfig,
     rule: &DetectionRule,

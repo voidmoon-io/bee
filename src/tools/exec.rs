@@ -737,18 +737,8 @@ impl GroupKiller {
     }
 }
 
-/// Start `program` as a background child of `sandbox`, through the same spawn path as a foreground
-/// call ([`spawn_owned`]).
-#[allow(dead_code)]
-pub(crate) fn spawn_background(
-    sandbox: &Sandbox,
-    program: &str,
-    args: &[String],
-) -> io::Result<BackgroundChild> {
-    spawn_background_with_cwd(sandbox, program, args, None)
-}
-
-/// [`spawn_background`], optionally starting in `cwd`.
+/// Start `program` as a background child of `sandbox`, optionally starting in `cwd`, through the
+/// same spawn path as a foreground call ([`spawn_owned`]).
 pub(crate) fn spawn_background_with_cwd(
     sandbox: &Sandbox,
     program: &str,

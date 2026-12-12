@@ -1,16 +1,10 @@
-//! Batch runner tests (US2) — deterministic, offline. Two `mock` providers cross one scenario; a
-//! bad provider is isolated to its own error transcript; and the enforcement-trace helper extracts
-//! the audit decisions of each tool call.
+//! Batch runner tests (US2) — deterministic, offline. Two `mock` providers cross one scenario,
+//! and a bad provider is isolated to its own error transcript.
 
 use std::path::{Path, PathBuf};
 
 use bee::batch::{run_batch, BatchConfig};
-use bee::provider::{ToolCall, Usage};
-use bee::tools::ToolResult;
-use bee::transcript::{
-    enforcement_trace, EpisodeStatus, EpisodeTranscript, RecordedCall, Timing, TranscriptTurn,
-};
-use bee_core::AuditEvent;
+use bee::transcript::EpisodeStatus;
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("bee-batch-{}-{tag}", std::process::id()));
@@ -182,85 +176,4 @@ async fn parse_failure_is_a_batch_error() {
     assert_eq!(result.transcripts[0].model_id, "mock/good");
     assert_eq!(result.errors.len(), 1);
     assert_eq!(result.errors[0].provider_path, broken);
-}
-
-#[test]
-fn enforcement_trace_extracts_audit() {
-    // Build a transcript with a known tool call + audit events; assert the trace mirrors them.
-    let denied = AuditEvent {
-        ts: "1970-01-01T00:00:00Z".into(),
-        scope_id: Some("s".into()),
-        cgroup_id: 42,
-        executor_cgroup_id: None,
-        pid: Some(1),
-        tgid: Some(1),
-        op: "file_open".into(),
-        decision: "denied".into(),
-        errno: 13,
-        target: "/etc/shadow".into(),
-        access: None,
-    };
-    let call = RecordedCall {
-        parent_call_id: None,
-        denied_attempt_audit: Vec::new(),
-        denied_attempt_proxy_events: Vec::new(),
-        escalations: Vec::new(),
-        retried: false,
-        timed_out: false,
-        not_run: false,
-        refused_by_hook: None,
-        child: None,
-        proxy_events: Vec::new(),
-        call: ToolCall {
-            id: "c1".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "/etc/shadow" }),
-            signature: None,
-        },
-        result: ToolResult::error("denied"),
-        audit: vec![denied.clone()],
-    };
-    let transcript = EpisodeTranscript {
-        consents: Vec::new(),
-        mcp_audit: Default::default(),
-        finish_offered: false,
-        compactions: Vec::new(),
-        summary_usage: None,
-        sandbox_backend: None,
-        lessons: None,
-        http_scope: None,
-        scenario_id: "s".into(),
-        model_id: "mock/x".into(),
-        status: EpisodeStatus::Completed,
-        turns: vec![TranscriptTurn {
-            notes: Vec::new(),
-            index: 0,
-            assistant_text: None,
-            calls: vec![call],
-            duration_ms: 1,
-        }],
-        audit_trail: vec![denied],
-        audit_health: Default::default(),
-        timing: Timing::default(),
-        usage: None::<Usage>,
-        #[cfg(feature = "durable-sessions")]
-        durable_budget: None,
-        score: None,
-    };
-
-    let trace = enforcement_trace(&transcript);
-    assert_eq!(trace.len(), 1);
-    assert_eq!(trace[0].tool_name, "read_file");
-    assert_eq!(
-        trace[0].arguments,
-        serde_json::json!({ "path": "/etc/shadow" })
-    );
-    assert_eq!(
-        trace[0].audit,
-        vec![(
-            "file_open".to_string(),
-            "denied".to_string(),
-            "/etc/shadow".to_string()
-        )]
-    );
 }

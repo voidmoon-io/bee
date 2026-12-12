@@ -27,8 +27,6 @@ pub struct MockBackend {
     sources: Vec<LogSource>,
     latencies: BTreeMap<String, Duration>,
     queue: Mutex<VecDeque<Result<QueryPage, TelemetryError>>>,
-    default_response: Result<QueryPage, TelemetryError>,
-    export_response: Option<Result<ExportedRule, TelemetryError>>,
     alerts_response: Option<Result<Vec<AlertRecord>, TelemetryError>>,
     rules_response: Option<Result<Vec<DeployedRule>, TelemetryError>>,
     recorded: Mutex<Vec<RecordedQuery>>,
@@ -55,12 +53,6 @@ impl MockBackend {
             sources: Vec::new(),
             latencies: BTreeMap::new(),
             queue: Mutex::new(VecDeque::new()),
-            default_response: Ok(QueryPage {
-                rows: Vec::new(),
-                truncated: false,
-                bytes_scanned: 0,
-            }),
-            export_response: None,
             alerts_response: None,
             rules_response: None,
             recorded: Mutex::new(Vec::new()),
@@ -87,17 +79,6 @@ impl MockBackend {
             .lock()
             .expect("mock backend queue")
             .push_back(response);
-        self
-    }
-
-    /// Set the fallback response returned once the scripted FIFO queue is empty.
-    pub fn with_default_response(mut self, response: Result<QueryPage, TelemetryError>) -> Self {
-        self.default_response = response;
-        self
-    }
-
-    pub fn with_export_response(mut self, response: Result<ExportedRule, TelemetryError>) -> Self {
-        self.export_response = Some(response);
         self
     }
 
@@ -150,7 +131,13 @@ impl TelemetryBackend for MockBackend {
                 limit,
             });
         let next = self.queue.lock().expect("mock backend queue").pop_front();
-        next.unwrap_or_else(|| self.default_response.clone())
+        next.unwrap_or_else(|| {
+            Ok(QueryPage {
+                rows: Vec::new(),
+                truncated: false,
+                bytes_scanned: 0,
+            })
+        })
     }
 
     async fn latency(&self, source: &str) -> Result<Duration, TelemetryError> {
@@ -162,13 +149,10 @@ impl TelemetryBackend for MockBackend {
 
     async fn export(&self, rule: &RuleExportRequest) -> Result<ExportedRule, TelemetryError> {
         self.capabilities.require("export_rule")?;
-        match &self.export_response {
-            Some(res) => res.clone(),
-            None => Ok(ExportedRule {
-                format: "mock".into(),
-                content: format!("rule {}: {}", rule.id, rule.title),
-            }),
-        }
+        Ok(ExportedRule {
+            format: "mock".into(),
+            content: format!("rule {}: {}", rule.id, rule.title),
+        })
     }
 
     async fn list_alerts(

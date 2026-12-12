@@ -230,17 +230,6 @@ pub enum FromWorker {
     ShuttingDown,
 }
 
-/// Replace any occurrence of `secrets` in `text` with `"[REDACTED]"`.
-pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret.as_str(), "[REDACTED]");
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

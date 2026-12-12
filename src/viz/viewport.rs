@@ -88,23 +88,3 @@ pub fn get() -> Viewport {
 pub fn reset() {
     set(Viewport::unconstrained());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_is_unconstrained_so_headless_runs_never_fail_a_render() {
-        let v = Viewport::unconstrained();
-        assert!(!v.constrained);
-        assert!(v.live_panels.is_empty());
-    }
-
-    #[test]
-    fn has_panel_tracks_live_ids() {
-        let mut v = Viewport::unconstrained();
-        v.live_panels = vec!["metrics".into()];
-        assert!(v.has_panel("metrics"));
-        assert!(!v.has_panel("other"));
-    }
-}

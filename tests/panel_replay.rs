@@ -120,7 +120,6 @@ fn inline_only_transcript_reconstructs_no_panels() {
         0,
         vec![render_call("c1", RenderTarget::Inline, text("chat only"))],
     )]);
-    assert!(t.panel_updates().is_empty());
     assert!(t.replay_panels().is_empty());
 }
 
@@ -213,23 +212,4 @@ fn ttl_panels_replay_with_their_last_content() {
     let panels = t.replay_panels();
     assert_eq!(panels.len(), 1);
     assert_eq!(panels[0].spec, text("brief"));
-}
-
-#[test]
-fn panel_updates_lists_every_targeted_render_in_order() {
-    let panel = |id: &str| RenderTarget::Panel { id: id.into() };
-    let t = transcript(vec![turn(
-        0,
-        vec![
-            render_call("c1", panel("a"), text("1")),
-            render_call("c2", panel("a"), text("2")),
-            render_call("c3", panel("b"), text("3")),
-        ],
-    )]);
-    // Every update is retained (not folded) here, in call order.
-    let updates = t.panel_updates();
-    assert_eq!(updates.len(), 3);
-    assert_eq!(updates[0].id, "a");
-    assert_eq!(updates[1].spec, text("2"));
-    assert_eq!(updates[2].id, "b");
 }

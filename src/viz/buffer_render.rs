@@ -24,32 +24,6 @@ use crate::viz::theme::{self, ThemeColor};
 const MAX_WIDTH: u16 = 120;
 const MAX_HEIGHT: u16 = 40;
 
-/// Detect `(terminal_width, is_tty)`. Width comes from `TIOCGWINSZ` (via the already-present `libc`),
-/// honoring `$COLUMNS`; falls back to `(80, false)` off a tty or on ioctl failure (research D9 — no
-/// new crate).
-pub fn terminal_dims() -> (u16, bool) {
-    use std::io::IsTerminal;
-    let is_tty = std::io::stdout().is_terminal();
-    if let Some(cols) = std::env::var("COLUMNS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-    {
-        if cols > 0 {
-            return (cols, is_tty);
-        }
-    }
-    if is_tty {
-        // SAFETY: `winsize` is POD; `ioctl(TIOCGWINSZ)` only writes into it and returns 0 on success.
-        unsafe {
-            let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-                return (ws.ws_col, true);
-            }
-        }
-    }
-    (80, false)
-}
-
 /// The rows a markdown block occupies at `width`, styled where a renderer exists.
 ///
 /// With `tui` this is the real styled rendering, so height and drawing can never disagree. Headless

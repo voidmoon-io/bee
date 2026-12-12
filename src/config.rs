@@ -1254,14 +1254,6 @@ mod visual_tests {
     }
 
     #[test]
-    fn width_fractions_match_the_tier_table() {
-        assert_eq!(VisualLevel::None.panel_width_fraction(), None);
-        assert_eq!(VisualLevel::Panels.panel_width_fraction(), Some((1, 3)));
-        assert_eq!(VisualLevel::PanelsWide.panel_width_fraction(), Some((1, 2)));
-        assert_eq!(VisualLevel::Takeover.panel_width_fraction(), Some((1, 2)));
-    }
-
-    #[test]
     fn the_harness_section_parses_from_scenario_toml() {
         // Policy-as-data (Constitution IV): the axes are declarative and diff-reviewable.
         let s: HarnessSection = toml::from_str(

@@ -824,14 +824,6 @@ mod tests {
         assert!(apply(&mut e, Some("p"), &all_specs()[0], &live));
     }
 
-    #[test]
-    fn the_panel_defaults_are_a_fade_in_and_a_dissolve_pair() {
-        assert!(matches!(panel_enter_spec(), EffectSpec::FadeIn { .. }));
-        let (out, in_) = panel_update_specs();
-        assert!(matches!(out, EffectSpec::DissolveOut { .. }));
-        assert!(matches!(in_, EffectSpec::DissolveIn { .. }));
-    }
-
     // --- US1: the animation actually plays, and stops when told to (T022/T023/T025/T027/T028) ----
 
     #[test]

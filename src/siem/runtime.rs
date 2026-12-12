@@ -140,26 +140,6 @@ impl SiemRuntime {
         }
     }
 
-    pub fn with_engagement_id(self, engagement_id: impl Into<String>) -> Self {
-        let inner = &self.inner;
-        Self {
-            inner: Arc::new(RuntimeInner {
-                session_id: inner.session_id.clone(),
-                session_tag: inner.session_tag.clone(),
-                session_salt: inner.session_salt,
-                engagement_id: Some(engagement_id.into()),
-                policy: inner.policy.clone(),
-                enforcement_layer: inner.enforcement_layer.clone(),
-                backends: inner.backends.clone(),
-                field_mappings: inner.field_mappings.clone(),
-                store: inner.store.clone(),
-                scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
-                next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
-                clock: inner.clock.clone(),
-            }),
-        }
-    }
-
     pub fn session_id(&self) -> &str {
         &self.inner.session_id
     }
@@ -182,10 +162,6 @@ impl SiemRuntime {
 
     pub fn backend(&self, name: &str) -> Option<&Arc<dyn TelemetryBackend>> {
         self.inner.backends.get(name)
-    }
-
-    pub fn backend_names(&self) -> Vec<String> {
-        self.inner.backends.keys().cloned().collect()
     }
 
     pub fn field_mappings(&self) -> &BTreeMap<String, BTreeMap<String, Vec<String>>> {

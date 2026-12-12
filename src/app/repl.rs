@@ -372,15 +372,15 @@ async fn repl(args: ReplArgs) -> ExitCode {
         },
         None => bee::McpPolicy::default(),
     };
-    // Strip the provider key plus any MCP token variables from tool children (FR-018/FR-041).
+    // Strip the provider key, MCP tokens, secondary provider keys, SIEM credentials, and credit
+    // admin keys from tool children and hooks (FR-018/FR-041).
     let mut strip_env = session::strip_vars(session.key_env.as_deref());
     strip_env.extend(mcp.token_env_names());
-    strip_env.extend(
-        cfg.providers
-            .values()
-            .filter(|p| !p.api_key_env.is_empty())
-            .map(|p| p.api_key_env.clone()),
-    );
+    for var in &session.extra_key_envs {
+        if !strip_env.contains(var) {
+            strip_env.push(var.clone());
+        }
+    }
     let configured_hooks = match cfg.hooks.build_hooks(&strip_env) {
         Ok(h) => h,
         Err(e) => {

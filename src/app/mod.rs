@@ -14,6 +14,7 @@ pub mod config;
 pub mod credits;
 pub mod doctor;
 pub mod durable;
+pub mod feedback;
 #[cfg(feature = "findings")]
 pub mod findings;
 pub mod harness;

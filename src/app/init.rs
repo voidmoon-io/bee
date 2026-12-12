@@ -6,7 +6,8 @@
 //! Philosophy:
 //! - **Smooth first run:** defaults to `[sandbox] backend = "host"` and omits `[session] tools`
 //!   so every compiled-in tool (including TypeScript `codemode`, file tools, search, symbols,
-//!   git, findings) is active immediately with zero wall-of-denials friction.
+//!   git, findings, and the GitHub and Linear tools once a credential exists) is active
+//!   immediately with zero wall-of-denials friction.
 //! - **Easy hardening path:** also writes `policy-dev.toml` (read `/`, write `:project_root` &
 //!   `/tmp`, deny `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`) so opting into kernel
 //!   enforcement is one flag (`--sandbox landlock --policy ~/.config/bee/policy-dev.toml`) or
@@ -162,6 +163,7 @@ pub fn main(args: InitArgs) -> ExitCode {
                     plan.provider
                 );
             }
+            println!("{}", forge_line());
             println!("\nNext steps:");
             println!("  bee doctor        # verify your environment, config, and credentials");
             println!("  bee repl          # start an interactive session");
@@ -189,6 +191,28 @@ pub fn main(args: InitArgs) -> ExitCode {
             ExitCode::from(EX_IOERR)
         }
     }
+}
+
+/// Which forge tool families a default session will offer, and how to turn on the rest.
+fn forge_line() -> String {
+    let on = |yes: bool, how: &str| {
+        if yes {
+            "on".to_string()
+        } else {
+            format!("off ({how})")
+        }
+    };
+    format!(
+        "Forge tools: GitHub {}, Linear {}.",
+        on(
+            bee::forge::creds::github_probably_available(),
+            "run `gh auth login` or set GH_TOKEN"
+        ),
+        on(
+            bee::forge::creds::linear_probably_available(),
+            "run `bee auth linear`"
+        ),
+    )
 }
 
 #[derive(Debug)]
@@ -328,7 +352,9 @@ backend = \"{sandbox}\"
 
 {policy_block}
 # Omitting `[session] tools` enables every compiled-in tool automatically (including TypeScript
-# `codemode`, file tools, search, symbols, git, findings, and web_fetch). Uncomment to restrict:
+# `codemode`, file tools, search, symbols, git, findings, and web_fetch). The GitHub tools (gh_*,
+# git_push) join when a credential is found (`gh auth login`, or GH_TOKEN), and the Linear tools
+# (linear_*) after `bee auth linear` or with LINEAR_API_KEY set. Uncomment to restrict:
 # [session]
 # tools = [\"bash\", \"read_file\", \"write_file\", \"edit_file\", \"search\", \"glob\", \"codemode\"]
 "

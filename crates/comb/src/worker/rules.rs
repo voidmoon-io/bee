@@ -118,6 +118,13 @@ pub struct Rules {
     rules: Mutex<Vec<Arc<Rule>>>,
     holds: Mutex<HashMap<String, oneshot::Sender<HoldDecision>>>,
     next_hold: AtomicU32,
+    /// Hold numbers up to and including this one belonged to earlier workers of the session.
+    first_hold: u32,
+}
+
+/// The number in a hold id (`H7` → 7).
+pub fn hold_number(hold_id: &str) -> Option<u32> {
+    hold_id.strip_prefix('H')?.parse().ok()
 }
 
 /// A request as the rules see it.
@@ -218,6 +225,18 @@ impl Rules {
         }
     }
 
+    /// A rule table whose hold ids continue after `hold_seq`: the highest hold number an earlier
+    /// worker of this session handed out. Hold ids are then unique for the whole session, so a
+    /// decision made about a request the dead worker held can never land on a request this one
+    /// holds.
+    pub fn with_hold_seq(hold_seq: u32) -> Self {
+        Rules {
+            first_hold: hold_seq,
+            next_hold: AtomicU32::new(hold_seq),
+            ..Rules::default()
+        }
+    }
+
     /// Register a hold; the receiver yields the model's decision.
     pub fn hold(&self) -> (String, oneshot::Receiver<HoldDecision>) {
         let id = format!("H{}", self.next_hold.fetch_add(1, Ordering::Relaxed) + 1);
@@ -230,18 +249,23 @@ impl Rules {
     }
 
     /// Deliver the model's decision. `Err` if there is no such held request (already decided, or
-    /// auto-forwarded at its deadline).
+    /// auto-forwarded at its deadline), or if it was held by an earlier worker of this session.
     pub fn release(&self, hold_id: &str, decision: HoldDecision) -> Result<(), String> {
-        let tx = self
-            .holds
-            .lock()
-            .expect("holds lock")
-            .remove(hold_id)
-            .ok_or_else(|| {
-                format!("no held request {hold_id} (already released or auto-forwarded)")
-            })?;
+        let tx = self.holds.lock().expect("holds lock").remove(hold_id);
+        let Some(tx) = tx else {
+            return Err(match hold_number(hold_id) {
+                // Hold numbers start at 1: `H0` was never handed out by any worker.
+                Some(n) if (1..=self.first_hold).contains(&n) => format!(
+                    "{hold_id} is no longer held: the proxy worker that held it exited, and its \
+                     connection went with it"
+                ),
+                _ => format!(
+                    "{hold_id} is no longer held (already released, auto-forwarded, or never held)"
+                ),
+            });
+        };
         tx.send(decision)
-            .map_err(|_| format!("held request {hold_id} is gone"))
+            .map_err(|_| format!("{hold_id} is no longer held: its client went away"))
     }
 
     /// Forget a hold whose deadline passed.
@@ -427,5 +451,43 @@ mod tests {
         r.release(&id, HoldDecision::Forward).unwrap();
         assert_eq!(rx.await.unwrap(), HoldDecision::Forward);
         assert!(r.release(&id, HoldDecision::Drop).is_err());
+    }
+
+    /// A restarted worker continues the session's hold numbering, and says why an id the dead
+    /// worker handed out can no longer be released.
+    #[tokio::test]
+    async fn hold_ids_continue_after_an_earlier_worker() {
+        let first = Rules::default();
+        let (h1, _rx1) = first.hold();
+        let (h2, _rx2) = first.hold();
+        assert_eq!((h1.as_str(), h2.as_str()), ("H1", "H2"));
+
+        let restarted = Rules::with_hold_seq(2);
+        let (h3, rx3) = restarted.hold();
+        assert_eq!(h3, "H3", "never H1 again");
+        let e = restarted.release("H1", HoldDecision::Forward).unwrap_err();
+        assert!(e.contains("no longer held") && e.contains("exited"), "{e}");
+        // The decision meant for the dead worker's H1 reached nothing.
+        restarted.release(&h3, HoldDecision::Drop).unwrap();
+        assert_eq!(rx3.await.unwrap(), HoldDecision::Drop);
+        let e = restarted.release("H9", HoldDecision::Forward).unwrap_err();
+        assert!(e.contains("no longer held") && !e.contains("exited"), "{e}");
+    }
+
+    /// Review of #170: hold ids start at `H1`, so `H0` was never held by anyone — before a restart
+    /// (`first_hold` 0) or after one — and must not be blamed on a dead worker.
+    #[test]
+    fn h0_was_never_held() {
+        for rules in [Rules::default(), Rules::with_hold_seq(3)] {
+            let e = rules.release("H0", HoldDecision::Forward).unwrap_err();
+            assert!(e.contains("never held") && !e.contains("exited"), "{e}");
+        }
+        let e = Rules::with_hold_seq(3)
+            .release("H3", HoldDecision::Forward)
+            .unwrap_err();
+        assert!(
+            e.contains("exited"),
+            "the boundary itself was the dead worker's: {e}"
+        );
     }
 }

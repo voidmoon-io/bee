@@ -58,6 +58,8 @@ pub enum CompileError {
     HostRoleConflict(String),
     #[error("[policy.http.limits] {0} must be greater than zero")]
     ZeroLimit(String),
+    #[error("[policy.http.limits] {0} must be at most {1}")]
+    LimitTooLarge(String, u32),
     #[error("[policy.limits] invalid {0}: {1}")]
     InvalidLimit(String, String),
     #[error("[policy.siem] invalid configuration: {0}")]

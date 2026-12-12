@@ -19,6 +19,8 @@ pub const REMOVED: &str = ".removed";
 pub const FIXTURE: &str = "fixture.json";
 /// Revisions kept per candidate name; proposing past this is refused until the operator acts.
 pub const MAX_REVISIONS: usize = 20;
+/// Revisions pending across every name.
+pub const MAX_PENDING: usize = 100;
 
 /// One proposed revision.
 #[derive(Debug)]
@@ -34,13 +36,6 @@ pub struct Candidate {
 
 fn root(plugins: &Path) -> PathBuf {
     plugins.join(DIR)
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn new_id(p: &Plugin) -> String {
@@ -73,51 +68,116 @@ fn real_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // Dot directories are staging areas, never candidates.
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
         .collect();
     out.sort();
     out
 }
 
-/// Write `p` as a new candidate revision under `plugins`, with the inputs it was tested on.
-pub fn propose(plugins: &Path, p: &Plugin, fixture: &[Value]) -> Result<Candidate, String> {
-    let by_name = root(plugins).join(&p.name);
-    if real_dirs(&by_name).len() >= MAX_REVISIONS {
+/// Refuse anything but a plugin name before touching the disk: names are `[a-z0-9_]`, so a name
+/// that passes cannot be empty, hidden, or a path.
+fn checked(name: &str) -> Result<(), String> {
+    if super::valid_name(name) {
+        Ok(())
+    } else {
+        Err(format!("`{name}` is not a plugin name"))
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Whether a new revision of `name` may be proposed: `tool_create` checks this before it runs
+/// any test, so a refusal costs nothing.
+pub fn can_propose(plugins: &Path, name: &str) -> Result<(), String> {
+    checked(name)?;
+    let pending: usize = real_dirs(&root(plugins))
+        .iter()
+        .map(|d| real_dirs(d).len())
+        .sum();
+    if pending >= MAX_PENDING {
         return Err(format!(
-            "`{}` already has {MAX_REVISIONS} pending candidate revisions; the operator must \
-             promote or reject them first",
-            p.name
+            "{MAX_PENDING} candidate revisions are already pending; the operator must review them \
+             first"
         ));
     }
+    if real_dirs(&root(plugins).join(name)).len() >= MAX_REVISIONS {
+        return Err(format!(
+            "`{name}` already has {MAX_REVISIONS} pending candidate revisions; the operator must \
+             promote or reject them first"
+        ));
+    }
+    Ok(())
+}
+
+/// Write `files` into a fresh dot directory beside `target`, check it with `verify`, then rename
+/// it into place, so no reader ever sees a half-written plugin. `target` must not exist.
+fn stage(
+    parent: &Path,
+    target: &Path,
+    files: &[(&str, &[u8])],
+    verify: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let staging = parent.join(format!(".staging-{}-{}", std::process::id(), now_millis()));
+    std::fs::create_dir(&staging)
+        .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
+    let done = files
+        .iter()
+        .try_for_each(|(f, bytes)| std::fs::write(staging.join(f), bytes))
+        .map_err(|e| format!("cannot write {}: {e}", staging.display()))
+        .and_then(|()| verify(&staging))
+        .and_then(|()| {
+            if std::fs::symlink_metadata(target).is_ok() {
+                return Err(format!("{} already exists", target.display()));
+            }
+            std::fs::rename(&staging, target)
+                .map_err(|e| format!("cannot move into {}: {e}", target.display()))
+        });
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    done
+}
+
+/// Write `p` as a new candidate revision under `plugins`, with the inputs it was tested on.
+pub fn propose(plugins: &Path, p: &Plugin, fixture: &[Value]) -> Result<Candidate, String> {
+    can_propose(plugins, &p.name)?;
+    let by_name = root(plugins).join(&p.name);
     let id = new_id(p);
     let dir = by_name.join(&id);
     let manifest = manifest_toml(p)?;
     let fixture_json = serde_json::to_string_pretty(fixture).map_err(|e| e.to_string())?;
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(MANIFEST), &manifest)?;
-        std::fs::write(dir.join("main.ts"), &p.source)?;
-        std::fs::write(dir.join(FIXTURE), &fixture_json)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(format!("cannot write candidate {}: {e}", dir.display()));
-    }
-    // Read back what was written, so a candidate that would not load is never left behind.
-    match load(&dir, Origin::User) {
-        Ok(plugin) => Ok(Candidate {
-            name: p.name.clone(),
-            id,
-            dir,
-            plugin: Ok(plugin),
-            fixture: fixture.to_vec(),
-        }),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            Err(format!("the candidate would not load back: {e}"))
-        }
-    }
+    // A candidate that would not load back is never left behind.
+    stage(
+        &by_name,
+        &dir,
+        &[
+            (MANIFEST, manifest.as_bytes()),
+            ("main.ts", p.source.as_bytes()),
+            (FIXTURE, fixture_json.as_bytes()),
+        ],
+        |staged| {
+            load(staged, Origin::User)
+                .map(drop)
+                .map_err(|e| format!("the candidate would not load back: {e}"))
+        },
+    )?;
+    let plugin = load(&dir, Origin::User);
+    Ok(Candidate {
+        name: p.name.clone(),
+        id,
+        dir,
+        plugin,
+        fixture: fixture.to_vec(),
+    })
 }
 
 fn read_one(name: &str, dir: PathBuf) -> Candidate {
@@ -156,9 +216,7 @@ pub fn list(plugins: &Path) -> Vec<Candidate> {
 
 /// The revision `id` of candidate `name`, or its newest revision.
 pub fn find(plugins: &Path, name: &str, id: Option<&str>) -> Result<Candidate, String> {
-    if name.contains(['/', '\\']) || name.starts_with('.') {
-        return Err(format!("no candidate named `{name}`"));
-    }
+    checked(name)?;
     let revs = real_dirs(&root(plugins).join(name));
     let dir = match id {
         Some(id) => revs
@@ -178,10 +236,12 @@ fn set_aside(plugins: &Path, dir: &Path, label: &str) -> Result<PathBuf, String>
     let removed = plugins.join(REMOVED);
     std::fs::create_dir_all(&removed)
         .map_err(|e| format!("cannot create {}: {e}", removed.display()))?;
-    let mut to = removed.join(format!("{label}-{}", now_secs()));
+    let stamp = now_millis();
+    let mut to = removed.join(format!("{label}-{stamp}"));
     let mut n = 1;
-    while to.exists() {
-        to = removed.join(format!("{label}-{}-{n}", now_secs()));
+    // symlink_metadata: a dangling symlink counts as taken.
+    while std::fs::symlink_metadata(&to).is_ok() {
+        to = removed.join(format!("{label}-{stamp}-{n}"));
         n += 1;
     }
     std::fs::rename(dir, &to)
@@ -210,31 +270,39 @@ pub fn promote(
     let plugin = c
         .plugin
         .map_err(|e| format!("candidate {} does not load: {e}", c.id))?;
-    let target = plugins.join(&plugin.name);
-    let replaced = if std::fs::symlink_metadata(&target).is_ok() {
-        if !replace {
-            return Err(format!(
-                "an active plugin `{}` exists at {}; pass --replace to move it aside",
-                plugin.name,
-                target.display()
-            ));
-        }
-        Some(set_aside(plugins, &target, &plugin.name)?)
+    if plugin.name != name {
+        return Err(format!(
+            "candidate {} declares the name `{}`, not `{name}`; reject it",
+            c.id, plugin.name
+        ));
+    }
+    let target = plugins.join(name);
+    let manifest = std::fs::read(c.dir.join(MANIFEST))
+        .map_err(|e| format!("cannot read candidate {}: {e}", c.id))?;
+    let script = plugin.source.clone().into_bytes();
+    let exists = std::fs::symlink_metadata(&target).is_ok();
+    if exists && !replace {
+        return Err(format!(
+            "an active plugin `{name}` exists at {}; pass --replace to move it aside",
+            target.display()
+        ));
+    }
+    let replaced = if exists {
+        Some(set_aside(plugins, &target, name)?)
     } else {
         None
     };
-    let copy = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&target)?;
-        std::fs::copy(c.dir.join(MANIFEST), target.join(MANIFEST))?;
-        std::fs::copy(c.dir.join("main.ts"), target.join("main.ts"))?;
-        Ok(())
-    };
-    if let Err(e) = copy() {
-        let _ = std::fs::remove_dir_all(&target);
+    let installed = stage(
+        plugins,
+        &target,
+        &[(MANIFEST, &manifest), ("main.ts", &script)],
+        |staged| load(staged, Origin::User).map(drop),
+    );
+    if let Err(e) = installed {
         if let Some(r) = &replaced {
             let _ = std::fs::rename(r, &target);
         }
-        return Err(format!("cannot write {}: {e}", target.display()));
+        return Err(e);
     }
     let _ = std::fs::remove_dir_all(&c.dir);
     let _ = std::fs::remove_dir(root(plugins).join(name));
@@ -246,11 +314,12 @@ pub fn promote(
 
 /// Drop candidate `name`'s revision `id`, or every revision of it. Returns how many went.
 pub fn reject(plugins: &Path, name: &str, id: Option<&str>) -> Result<usize, String> {
+    checked(name)?;
     let gone = match id {
         Some(_) => vec![find(plugins, name, id)?.dir],
         None => {
             let all = real_dirs(&root(plugins).join(name));
-            if all.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+            if all.is_empty() {
                 return Err(format!("no candidate named `{name}`"));
             }
             all
@@ -265,9 +334,7 @@ pub fn reject(plugins: &Path, name: &str, id: Option<&str>) -> Result<usize, Str
 
 /// Move the active plugin `<plugins>/<name>/` under `.removed/`. Returns where it went.
 pub fn remove(plugins: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') || name == DIR {
-        return Err(format!("no active plugin named `{name}`"));
-    }
+    checked(name)?;
     let dir = plugins.join(name);
     if !dir.join(MANIFEST).exists() {
         return Err(format!(
@@ -348,6 +415,24 @@ mod tests {
     }
 
     #[test]
+    fn a_candidate_whose_manifest_names_another_plugin_is_not_promoted() {
+        let t = tempfile::tempdir().unwrap();
+        let c = propose(t.path(), &plugin("say_hi", "return 1;"), &[]).unwrap();
+        let m = c.dir.join(MANIFEST);
+        let text = std::fs::read_to_string(&m).unwrap();
+        std::fs::write(&m, text.replace("say_hi", "other")).unwrap();
+        let err = promote(t.path(), "say_hi", None, false).unwrap_err();
+        assert!(err.contains("declares the name `other`"), "{err}");
+        assert!(!t.path().join("other").exists());
+        // Staging directories are not candidates, and never left behind.
+        assert!(std::fs::read_dir(t.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".staging")));
+    }
+
+    #[test]
     fn reject_and_remove() {
         let t = tempfile::tempdir().unwrap();
         let c = propose(t.path(), &plugin("say_hi", "return 1;"), &[]).unwrap();
@@ -356,6 +441,12 @@ mod tests {
         assert!(list(t.path()).is_empty());
         assert!(reject(t.path(), "say_hi", None).is_err());
         assert!(find(t.path(), "../x", None).is_err());
+        // An empty name must never mean "every candidate".
+        propose(t.path(), &plugin("say_hi", "return 1;"), &[]).unwrap();
+        assert!(reject(t.path(), "", None).is_err());
+        assert!(reject(t.path(), "", Some("say_hi")).is_err());
+        assert_eq!(list(t.path()).len(), 1);
+        reject(t.path(), "say_hi", None).unwrap();
 
         propose(t.path(), &plugin("say_hi", "return 1;"), &[]).unwrap();
         promote(t.path(), "say_hi", None, false).unwrap();

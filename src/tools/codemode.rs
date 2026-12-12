@@ -223,7 +223,17 @@ impl Scope {
                     "plugin `{}` may not call '{name}': it is not in the manifest's `uses`, or this session does not offer it",
                     p.name
                 ),
-                Some(format!("Add it to `uses` in {}/tool.toml, and enable it in the session.", p.dir.display())),
+                Some(match p.origin {
+                    crate::plugins::Origin::Agent => format!(
+                        "Call tool_create again for `{}` with it in `uses` (it must be a tool you \
+                         can call from codemode).",
+                        p.name
+                    ),
+                    _ => format!(
+                        "Add it to `uses` in {}/tool.toml, and enable it in the session.",
+                        p.dir.display()
+                    ),
+                }),
             ),
         }
     }
@@ -244,7 +254,17 @@ pub(crate) fn script_start(
     name: &str,
     arguments: &Value,
 ) -> Result<(ParsedCodemodeArgs, Scope), ToolFailure> {
-    let Some(plugin) = registry.plugin(name) else {
+    script_start_for(registry.plugin(name), name, arguments)
+}
+
+/// [`script_start`] for an explicit plugin (`None` is `codemode`): how `tool_create` runs a draft's
+/// test inputs without registering it first.
+pub(crate) fn script_start_for(
+    plugin: Option<std::sync::Arc<crate::plugins::Plugin>>,
+    name: &str,
+    arguments: &Value,
+) -> Result<(ParsedCodemodeArgs, Scope), ToolFailure> {
+    let Some(plugin) = plugin else {
         return Ok((parse_args(arguments)?, Scope::codemode()));
     };
     let empty = json!({});

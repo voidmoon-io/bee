@@ -136,7 +136,7 @@ A call takes the following fields:
 | `name` | The new tool's name. |
 | `description` | What the tool does, as the model will see it. |
 | `source` | The script. |
-| `uses` | Each entry must be a tool the session can call from `codemode` now. |
+| `uses` | Each entry must be a bee or MCP tool the session can call from `codemode` now (not `codemode`, another plugin, or the MCP discovery tools). |
 | `parameters` | The JSON Schema for the tool's arguments. Optional. |
 | `output_schema` | The JSON Schema the result must match. Optional. |
 | `timeout_secs` | Optional. |
@@ -144,22 +144,25 @@ A call takes the following fields:
 | `scope` | `session` (the default) or `candidate`. |
 
 Before anything is registered or written, each test input runs through the same per-call path
-as a real call, including hooks, escalation and the sandbox. If one fails, nothing changes.
+as a real call, including hooks, escalation and the sandbox. The tests run against the draft, which
+is not registered until they pass. If one fails, times out or is cancelled, nothing changes. All
+the tests share one call budget.
 
 - **`scope = "session"`.** The tool is callable directly and from `codemode` for the rest of
   the session, and nothing is written to disk. Calling `tool_create` again with the same name
   replaces the tool. A session can create up to 32 tools.
 - **`scope = "candidate"`.** The tool is written to
   `~/.config/bee/plugins/candidates/<name>/<id>/`, along with the inputs it was tested on. It is
-  not registered, and no session loads it until you promote it.
+  not registered, and no session loads it until you promote it. At most 20 revisions of one name,
+  and 100 in all, can be pending.
 
 `tool_create` runs only in a live session. Durable sessions and `BEE_PLUGINS=off` refuse it.
 
 ### Reviewing candidates
 
 ```sh
-bee plugin candidates                   # each pending revision: effect, uses, test inputs, and its script (or a diff against the plugin it would replace)
-bee plugin promote <name> [--id <id>]   # make it an active user plugin; --replace moves an existing one aside
+bee plugin candidates                   # each pending revision: effect, uses, test inputs, and its script (or a diff of tool.toml and main.ts against the plugin it would replace)
+bee plugin promote <name> [--id <id>] [--replace]   # make it an active user plugin; --replace moves an existing one aside
 bee plugin reject <name> [--id <id>]    # drop one revision, or all of them
 bee plugin remove <name>                # set an active user plugin aside
 ```

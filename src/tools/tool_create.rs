@@ -141,6 +141,15 @@ pub fn check(registry: &ToolRegistry, arguments: &Value) -> Result<Request, Tool
         }
         None => {}
     }
+    // A candidate that could not be written is refused before any test runs.
+    if args.scope == Scope::Candidate {
+        let root = plugins::user_dir().ok_or_else(|| {
+            ToolFailure::unavailable("no plugin directory (set HOME or XDG_CONFIG_HOME)", None)
+        })?;
+        plugins::candidates::can_propose(&root, &plugin.name)
+            .and_then(|()| plugins::manifest_toml(&plugin).map(drop))
+            .map_err(|e| fail(e, "Use scope \"session\", or fix the definition."))?;
+    }
     Ok(Request {
         plugin,
         test_inputs: args.test_inputs,

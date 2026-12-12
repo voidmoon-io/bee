@@ -250,6 +250,7 @@ async fn refusals_name_the_problem() {
         (json!({"uses": ["write_file"]}), "does not offer"),
         (json!({"uses": ["codemode"]}), "codemode"),
         (json!({"source": "return (;"}), "compile"),
+        (json!({"name": "candidates"}), "must be"),
     ] {
         let out = run(
             &mut reg,

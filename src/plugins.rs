@@ -131,6 +131,8 @@ fn valid_name(n: &str) -> bool {
         && n.len() >= 2
         && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && !n.starts_with("mcp__")
+        // The candidates directory lives beside the plugin directories.
+        && n != candidates::DIR
 }
 
 fn effect_rank(e: EffectClass) -> u8 {
@@ -346,6 +348,8 @@ pub fn scan(root: &Path, origin: Origin) -> (Vec<Plugin>, Vec<Problem>) {
     };
     let mut dirs: Vec<(PathBuf, bool)> = entries
         .filter_map(Result::ok)
+        // Dot directories are staging areas or set-aside plugins, never plugins.
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter(|e| e.path().join(MANIFEST).exists())
         .map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_symlink())))
         .collect();

@@ -22,6 +22,7 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use bee::plugins::{self, candidates, Origin, Plugin};
+use bee::safe_text::safe_line;
 
 use crate::app::session::{EX_SOFTWARE, EX_USAGE};
 
@@ -172,12 +173,17 @@ fn list(as_json: bool) -> ExitCode {
                 } else {
                     p.uses.join(", ")
                 },
-                p.description,
-                p.dir.display()
+                // Project plugin text comes from the repository.
+                safe_line(&p.description),
+                safe_line(&p.dir.display().to_string())
             );
         }
         for p in &problems {
-            println!("NOT LOADED  {}\n    {}", p.dir.display(), p.reason);
+            println!(
+                "NOT LOADED  {}\n    {}",
+                safe_line(&p.dir.display().to_string()),
+                safe_line(&p.reason)
+            );
         }
     }
     if problems.is_empty() {
@@ -321,11 +327,15 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
             println!("{row}");
             continue;
         }
-        println!("{}  {}", c.name, c.id);
+        println!("{}  {}", safe_line(&c.name), safe_line(&c.id));
         let p = match &c.plugin {
             Ok(p) => p,
             Err(e) => {
-                println!("    DOES NOT LOAD: {e}\n    {}", c.dir.display());
+                println!(
+                    "    DOES NOT LOAD: {}\n    {}",
+                    safe_line(e),
+                    safe_line(&c.dir.display().to_string())
+                );
                 continue;
             }
         };
@@ -337,25 +347,38 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
             } else {
                 p.uses.join(", ")
             },
-            p.description,
-            c.dir.display()
+            safe_line(&p.description),
+            safe_line(&c.dir.display().to_string())
         );
         if !c.fixture.is_empty() {
-            let inputs: Vec<String> = c.fixture.iter().map(Value::to_string).collect();
+            let inputs: Vec<String> = c
+                .fixture
+                .iter()
+                .map(|v| safe_line(&v.to_string()).into_owned())
+                .collect();
             println!("    tested on: {}", inputs.join(", "));
         }
         match &active {
             Some(a) => {
                 println!("    replaces the active plugin at {}:", a.dir.display());
-                let diff =
-                    bee::harness_state::unified_diff("main.ts", Some(&a.source), Some(&p.source));
+                // The manifest too: parameters, uses or the timeout can change alone.
+                let manifest = |p: &Plugin| plugins::manifest_toml(p).unwrap_or_default();
+                let diff = format!(
+                    "{}{}",
+                    bee::harness_state::unified_diff(
+                        "tool.toml",
+                        Some(&manifest(a)),
+                        Some(&manifest(p))
+                    ),
+                    bee::harness_state::unified_diff("main.ts", Some(&a.source), Some(&p.source))
+                );
                 for line in diff.lines() {
-                    println!("    {line}");
+                    println!("    {}", safe_line(line));
                 }
             }
             None => {
                 for line in p.source.lines() {
-                    println!("    | {line}");
+                    println!("    | {}", safe_line(line));
                 }
             }
         }

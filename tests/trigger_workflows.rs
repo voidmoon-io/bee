@@ -1475,10 +1475,12 @@ async fn dlq_persists_event_failures_and_rate_limits_and_enforces_event_name_mat
     assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
 }
 
+type RecordedWake = (String, Option<Value>);
+
 struct TestHostExecutor {
     exec_count: Arc<AtomicUsize>,
     fail_wake: Arc<std::sync::atomic::AtomicBool>,
-    woken_events: Arc<std::sync::Mutex<Vec<(String, Option<Value>)>>>,
+    woken_events: Arc<std::sync::Mutex<Vec<RecordedWake>>>,
 }
 
 #[async_trait::async_trait]

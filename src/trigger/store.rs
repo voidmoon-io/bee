@@ -457,6 +457,8 @@ mod tests {
                     consecutive_failures: 0,
                     failure_alert: false,
                     wake_status: None,
+                    workflow_run_id: None,
+                    workflow_status: None,
                 })
                 .unwrap();
         }

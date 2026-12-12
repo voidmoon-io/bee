@@ -86,6 +86,10 @@ pub enum ToolFailureKind {
     Unavailable,
     Timeout,
     ExecutionFailed,
+    /// The call was dispatched but its reply never arrived (timeout, disconnect, cancellation).
+    /// Nothing is known about whether the effect happened: not a failure, and never retried
+    /// automatically. A durable session records it as an unresolved operation.
+    OutcomeUnknown,
 }
 
 /// Structured tool refusal/error with retryability and an actionable recovery hint.
@@ -159,6 +163,19 @@ impl ToolFailure {
             message: message.into(),
             retryable,
             hint: None,
+        }
+    }
+
+    pub fn outcome_unknown(message: impl Into<String>) -> Self {
+        Self {
+            kind: ToolFailureKind::OutcomeUnknown,
+            message: message.into(),
+            retryable: false,
+            hint: Some(
+                "The call may or may not have taken effect. Check the remote state before \
+                 calling again; do not assume it failed."
+                    .into(),
+            ),
         }
     }
 

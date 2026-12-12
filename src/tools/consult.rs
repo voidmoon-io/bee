@@ -26,7 +26,7 @@ use crate::grants::GrantOrigin;
 use crate::operator::{ConsentRequest, Operator, OperatorKind, Verdict};
 use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
-use crate::tools::exec::run_child;
+use crate::tools::exec::run_child_with_env;
 use crate::tools::outcome::{audit_failure, audit_refusal, ToolOutcome, UnavailableReason};
 use crate::tools::{Tool, ToolResult};
 
@@ -35,6 +35,8 @@ const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const MAX_CHILD_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATHS: usize = 20;
+/// Set in the consulted agent's environment, and refused when present in bee's own.
+const RECURSION_MARKER: &str = "BEE_CONSULT_ACTIVE";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 300;
@@ -571,7 +573,7 @@ impl Tool for ConsultTool {
         };
 
         // 1. Recursion guard.
-        if (self.env_reader)("BEE_CONSULT_ACTIVE").is_some() {
+        if (self.env_reader)(RECURSION_MARKER).is_some() {
             return failed("consult cannot run recursively from inside another consult call");
         }
 
@@ -638,7 +640,14 @@ impl Tool for ConsultTool {
         let started = Instant::now();
         let child = match tokio::time::timeout(
             cfg.timeout,
-            run_child(sandbox, &program, &argv, None, MAX_CHILD_CAPTURE_BYTES),
+            run_child_with_env(
+                sandbox,
+                &program,
+                &argv,
+                // A bee started by the consulted agent sees this and refuses to consult again.
+                vec![(RECURSION_MARKER.into(), "1".into())],
+                MAX_CHILD_CAPTURE_BYTES,
+            ),
         )
         .await
         {
@@ -851,6 +860,8 @@ mod tests {
             "codex",
             concat!(
                 "#!/bin/sh\n",
+                // The consulted agent must see the marker a nested bee refuses on.
+                "[ \"$BEE_CONSULT_ACTIVE\" = 1 ] || exit 7\n",
                 "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Looks solid; check line 42.\"}}'\n",
                 "printf '%s\\n' '{\"type\":\"turn.completed\",\"model\":\"gpt-5-codex\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n",
             ),
@@ -941,6 +952,22 @@ mod tests {
         assert_eq!(j2["cost_usd"], 0.02);
         // Both calls required their own consent record (no persistent lease).
         assert_eq!(op.log().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_bee_running_inside_a_consult_refuses_to_consult_again() {
+        let tool = ConsultTool::new(Vec::new(), None).with_env_reader(env_map(&[
+            ("BEE_CONSULT_ACTIVE", "1"),
+            ("BEE_CONSULT_CODEX_ENABLED", "1"),
+        ]));
+        let res = tool
+            .call(
+                json!({"backend": "codex", "question": "Review?"}),
+                &Sandbox::host(Vec::new()),
+            )
+            .await;
+        assert!(res.is_error);
+        assert!(res.content.contains("recursively"), "{}", res.content);
     }
 
     #[test]

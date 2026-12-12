@@ -58,13 +58,25 @@ fn peer_error_to_tool_result(server: &str, tool_name: &str, err: ServiceError) -
         )
     } else {
         match &err {
+            // The server answered with a JSON-RPC error: a committed result like any other.
+            ServiceError::McpError(_) => format!("MCP tool '{tool_name}': {err}"),
             ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
-                format!("MCP server '{server}' disconnected")
+                return outcome_unknown(format!(
+                    "MCP server '{server}' disconnected before '{tool_name}' replied"
+                ));
             }
-            _ => format!("MCP tool '{tool_name}': {err}"),
+            // Cancelled, timed out, or an unreadable reply: the request was sent and nothing
+            // says what the server did with it.
+            _ => return outcome_unknown(format!("MCP tool '{tool_name}': {err}")),
         }
     };
     ToolResult::error(msg)
+}
+
+/// A dispatched call with no usable reply. Distinct from a tool-reported error: the server may
+/// have performed the call, so a durable session must not treat it as a committed failure.
+fn outcome_unknown(message: String) -> ToolResult {
+    crate::tools::ToolFailure::outcome_unknown(message).into_tool_result()
 }
 
 /// Build the model-facing [`ToolSchema`] for an MCP tool, namespacing its name to
@@ -269,8 +281,8 @@ impl Tool for McpToolProxy {
                     })
             }
             Ok(Err(e)) => peer_error_to_tool_result(&self.server, self.name, e),
-            Err(_) => ToolResult::error(format!(
-                "MCP tool '{}': timed out after {}s",
+            Err(_) => outcome_unknown(format!(
+                "MCP tool '{}': no reply after {}s",
                 self.name,
                 self.timeout.as_secs()
             )),
@@ -555,6 +567,41 @@ impl Tool for McpReadResourceProxy {
 mod tests {
     use super::*;
     use rmcp::model::CallToolResult;
+
+    fn kind(result: &ToolResult) -> Option<crate::tools::ToolFailureKind> {
+        result.failure.as_ref().map(|f| f.kind)
+    }
+
+    #[test]
+    fn a_lost_reply_is_an_unknown_outcome_and_a_server_error_is_a_result() {
+        use crate::tools::ToolFailureKind::OutcomeUnknown;
+        for lost in [
+            ServiceError::TransportClosed,
+            ServiceError::Cancelled { reason: None },
+            ServiceError::Timeout {
+                timeout: Duration::from_secs(1),
+            },
+            ServiceError::UnexpectedResponse,
+        ] {
+            let result = peer_error_to_tool_result("srv", "mcp__srv__t", lost);
+            assert!(result.is_error);
+            assert_eq!(kind(&result), Some(OutcomeUnknown), "{}", result.content);
+            assert!(
+                result.content.contains("may or may not"),
+                "{}",
+                result.content
+            );
+        }
+        // The server answered: an ordinary, committed error.
+        let reported = peer_error_to_tool_result(
+            "srv",
+            "mcp__srv__t",
+            ServiceError::McpError(rmcp::model::ErrorData::internal_error("boom", None)),
+        );
+        assert!(reported.is_error);
+        assert_eq!(kind(&reported), None);
+        assert!(reported.content.contains("boom"), "{}", reported.content);
+    }
 
     #[test]
     fn maps_text_success() {

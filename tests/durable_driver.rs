@@ -1935,3 +1935,83 @@ async fn a_crash_before_an_archiving_commit_loses_neither_tail_nor_archive() {
     assert_eq!(conversation.messages.len(), (at + 2) * 2);
     assert!(archived_rows(root.path()) > 0);
 }
+
+/// A tool whose effect happens and whose reply is then lost, as an MCP transport does on a
+/// timeout or disconnect.
+struct LostReply(PathBuf);
+#[async_trait::async_trait]
+impl Tool for LostReply {
+    fn name(&self) -> &'static str {
+        "mutation"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "mutation".into(),
+            description: "fixture".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    async fn call(&self, _: serde_json::Value, _: &Sandbox) -> ToolResult {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.0.join("effects"))
+            .unwrap();
+        f.write_all(b"effect\n").unwrap();
+        bee::tools::ToolFailure::outcome_unknown("server disconnected before replying")
+            .into_tool_result()
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_recorded_unresolved_and_never_committed_or_repeated() {
+    use bee::session::durable::{Phase, UnresolvedReason};
+    let root = tempfile::tempdir().unwrap();
+    for text in [Some("investigate"), None] {
+        let running = session(root.path(), None).await;
+        let mut registry = ToolRegistry::new().with(Box::new(LostReply(root.path().into())));
+        registry.enable_evidence(running.evidence());
+        let output = Output::default();
+        let result = running
+            .run(
+                "request",
+                text,
+                "system",
+                limits(),
+                &model(),
+                &mut registry,
+                &mut Sandbox::host(vec![]),
+                &output,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::Unresolved(_))),
+            "{result:?}"
+        );
+        // The model never receives it as an ordinary tool error.
+        assert!(output.results.lock().unwrap().is_empty());
+        // The operator is told once, when the reply is lost; a reopen finds it already recorded.
+        assert_eq!(
+            output.text.lock().unwrap().contains("unresolved"),
+            text.is_some()
+        );
+        let snap = snapshot(root.path());
+        assert!(
+            snap.operations().values().any(|op| matches!(
+                op.phase,
+                Phase::Unresolved {
+                    reason: UnresolvedReason::UnknownOutcome,
+                    ..
+                }
+            )),
+            "{:?}",
+            snap.operations()
+        );
+    }
+    // Reopening and running again did not dispatch the call a second time.
+    assert_eq!(
+        std::fs::read(root.path().join("effects")).unwrap(),
+        b"effect\n"
+    );
+}

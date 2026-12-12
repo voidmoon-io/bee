@@ -765,7 +765,35 @@ impl Driver {
                                 sandbox,
                             );
                             let limit = self.committed_operation(id)?.spec.deadline_ms;
-                            self.wait(future, limit, output).await??
+                            match self.wait(future, limit, output).await? {
+                                Err(crate::tools::durable::AdapterError::OutcomeUnknown(
+                                    detail,
+                                )) => {
+                                    // A lost reply proves nothing about the effect. Committing
+                                    // it as an error would let the model, or a replay, repeat it.
+                                    output.error(&format!(
+                                        "{}: {detail}; the operation is unresolved",
+                                        call.name
+                                    ));
+                                    self.active_mut().budget.interrupt();
+                                    self.apply(Event::Interrupted {
+                                        attempt: attempt.clone(),
+                                    })
+                                    .await?;
+                                    let now_ms = self.time();
+                                    self.apply(Event::Recovered {
+                                        token: RecoveryToken {
+                                            activation: self.state.activation(),
+                                            attempt,
+                                        },
+                                        outcome: RecoveryOutcome::Unknown,
+                                        now_ms,
+                                    })
+                                    .await?;
+                                    return Err(DriverError::Unresolved(id.0));
+                                }
+                                completed => completed?,
+                            }
                         };
                         sandbox.settle().await;
                         let mcp_server = registry.mcp_server(&call.name).map(str::to_string);

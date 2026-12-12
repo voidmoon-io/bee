@@ -23,6 +23,10 @@ pub enum AdapterError {
     Expired,
     #[error("receipt does not match the committed call and result")]
     InvalidReceipt,
+    /// The tool dispatched its effect and lost the reply. Not a completion: the caller records the
+    /// operation as unresolved instead of committing a result.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
     #[error(transparent)]
     Core(#[from] Error),
     #[error(transparent)]
@@ -196,6 +200,13 @@ impl ToolRegistry {
         async move {
             let (evidence, call, attempt) = prepared?;
             let observed = self.execute_unrecorded(&call, sandbox).await;
+            if observed
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.kind == super::ToolFailureKind::OutcomeUnknown)
+            {
+                return Err(AdapterError::OutcomeUnknown(observed.content));
+            }
             Self::prepare_completion(&evidence, &attempt, &call, observed)
         }
     }

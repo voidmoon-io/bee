@@ -1277,6 +1277,9 @@ pub struct EpisodeOptions {
     pub precompute_model: Option<std::sync::Arc<dyn Model>>,
     /// Additional provider/failover key environment variables to strip from tool children.
     pub extra_strip_env: Vec<String>,
+    /// Load the operator's and the working directory's `AGENTS.md` into the preamble. Off by
+    /// default so a scenario file stays reproducible; `bee run --task` turns it on.
+    pub project_guidance: bool,
     /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
     pub breaker: crate::breaker::BreakerConfig,
     /// Optional advisory judge for the circuit breaker's Check step (MOON-334).
@@ -1615,7 +1618,7 @@ pub(crate) fn spec_from_scenario(
         siem: eopts.siem.clone(),
         workdir: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         system_prompt: scenario.system_prompt.clone(),
-        project_guidance: false,
+        project_guidance: eopts.project_guidance,
         strip_env,
         http_scope_advisory: eopts.http_scope_advisory,
         siem_scope_advisory: eopts.siem_scope_advisory,

@@ -24,6 +24,10 @@ pub struct SiemConfig {
     /// Named telemetry backends, matching `[policy.siem].backends`.
     #[serde(default)]
     pub backends: BTreeMap<String, SiemBackendConfig>,
+    /// Operator-configurable custom field-mapping profiles (`[siem.field_mappings.<name>]`),
+    /// mapping canonical field names to ordered lists of source field paths.
+    #[serde(default)]
+    pub field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 /// Supported telemetry backend adapter kinds.
@@ -31,6 +35,8 @@ pub struct SiemConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SiemBackendKind {
     Loki,
+    #[serde(alias = "elasticsearch", alias = "opensearch")]
+    Elastic,
 }
 
 /// Supported log line parsers for a configured source.
@@ -39,6 +45,7 @@ pub enum SiemBackendKind {
 pub enum LogParserKind {
     #[default]
     Json,
+    Logfmt,
     Raw,
 }
 
@@ -160,6 +167,17 @@ pub struct SiemBackendConfig {
     /// Optional multi-tenant header value (e.g. Loki `X-Scope-OrgID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Optional Alertmanager HTTP(S) base URL for querying live firing alerts (`GET /api/v2/alerts`).
+    /// Included in the confined `bee siem-worker` egress allowlist when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alertmanager_url: Option<String>,
+    /// Optional Elastic/OpenSearch index pattern storing alerts for `siem_alerts` (`_search`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "alerts_index"
+    )]
+    pub alert_index: Option<String>,
     /// Per-request HTTP timeout in seconds (default 30).
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
@@ -181,6 +199,14 @@ impl SiemBackendConfig {
         parse_http_endpoint_host_port(&self.endpoint)
     }
 
+    /// Extract the `HostPort` of `alertmanager_url`, if configured.
+    pub fn alertmanager_host_port(&self) -> Result<Option<HostPort>, String> {
+        match &self.alertmanager_url {
+            Some(url) => parse_http_endpoint_host_port(url).map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub fn validate(&self, name: &str) -> Result<(), String> {
         if name.is_empty()
             || !name
@@ -192,6 +218,14 @@ impl SiemBackendConfig {
         let _ = self
             .endpoint_host_port()
             .map_err(|e| format!("siem.backends.{name}.endpoint: {e}"))?;
+        if let Some(am_url) = &self.alertmanager_url {
+            let _ = parse_http_endpoint_host_port(am_url)
+                .map_err(|e| format!("siem.backends.{name}.alertmanager_url: {e}"))?;
+        }
+        if let Some(idx) = &self.alert_index {
+            validate_elastic_index(idx)
+                .map_err(|e| format!("siem.backends.{name}.alert_index: {e}"))?;
+        }
         if self.timeout_secs == 0 {
             return Err(format!(
                 "siem.backends.{name}.timeout_secs must be greater than zero"
@@ -226,11 +260,19 @@ impl SiemBackendConfig {
                     "siem.backends.{name}.sources.{src_name}.selector must not be empty"
                 ));
             }
-            if self.kind == SiemBackendKind::Loki && (!sel.starts_with('{') || !sel.ends_with('}'))
-            {
-                return Err(format!(
-                    "siem.backends.{name}.sources.{src_name}.selector must be a Loki stream selector '{{...}}'"
-                ));
+            match self.kind {
+                SiemBackendKind::Loki => {
+                    if !sel.starts_with('{') || !sel.ends_with('}') {
+                        return Err(format!(
+                            "siem.backends.{name}.sources.{src_name}.selector must be a Loki stream selector '{{...}}'"
+                        ));
+                    }
+                }
+                SiemBackendKind::Elastic => {
+                    validate_elastic_index(sel).map_err(|e| {
+                        format!("siem.backends.{name}.sources.{src_name}.selector: {e}")
+                    })?;
+                }
             }
         }
         Ok(())
@@ -238,10 +280,13 @@ impl SiemBackendConfig {
 }
 
 impl SiemConfig {
-    /// Merge a higher-precedence trusted layer into `self` (backend by backend).
+    /// Merge a higher-precedence trusted layer into `self` (backend by backend and profile by profile).
     pub fn merge(mut self, higher: SiemConfig) -> SiemConfig {
         for (name, cfg) in higher.backends {
             self.backends.insert(name, cfg);
+        }
+        for (name, profile) in higher.field_mappings {
+            self.field_mappings.insert(name, profile);
         }
         self
     }
@@ -249,6 +294,36 @@ impl SiemConfig {
     pub fn validate(&self) -> Result<(), String> {
         for (name, cfg) in &self.backends {
             cfg.validate(name)?;
+        }
+        for (profile_name, entries) in &self.field_mappings {
+            if profile_name.is_empty()
+                || !profile_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!(
+                    "siem.field_mappings.{profile_name}: invalid profile name"
+                ));
+            }
+            for (canonical, paths) in entries {
+                if !is_valid_field_path(canonical) {
+                    return Err(format!(
+                        "siem.field_mappings.{profile_name}.{canonical}: invalid canonical field name"
+                    ));
+                }
+                if paths.is_empty() {
+                    return Err(format!(
+                        "siem.field_mappings.{profile_name}.{canonical}: source path list must not be empty"
+                    ));
+                }
+                for path in paths {
+                    if !is_valid_field_path(path) {
+                        return Err(format!(
+                            "siem.field_mappings.{profile_name}.{canonical}: invalid source path '{path}'"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -267,8 +342,9 @@ impl SiemConfig {
         vars
     }
 
-    /// Resolve `HostPort`s for every backend listed in `allowed_backends`. Fails closed if any
-    /// policy-named backend is missing from operator configuration.
+    /// Resolve `HostPort`s for every backend listed in `allowed_backends` (including any configured
+    /// `alertmanager_url` for confined worker egress). Fails closed if any policy-named backend is
+    /// missing from operator configuration.
     pub fn endpoint_host_ports(
         &self,
         allowed_backends: &[String],
@@ -287,9 +363,43 @@ impl SiemConfig {
             if !out.contains(&hp) {
                 out.push(hp);
             }
+            if let Some(am_hp) = cfg
+                .alertmanager_host_port()
+                .map_err(|e| format!("siem.backends.{name}.alertmanager_url: {e}"))?
+            {
+                if !out.contains(&am_hp) {
+                    out.push(am_hp);
+                }
+            }
         }
         Ok(out)
     }
+}
+
+fn validate_elastic_index(index: &str) -> Result<(), String> {
+    let trimmed = index.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*' | b','))
+    {
+        return Err(format!(
+            "invalid Elastic/OpenSearch index selector '{index}' (allowed: [A-Za-z0-9._-*,], no path traversal)"
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_field_path(field: &str) -> bool {
+    !field.is_empty()
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !field.starts_with('.')
+        && !field.ends_with('.')
+        && !field.contains("..")
 }
 
 fn validate_env_var_name(backend: &str, field: &str, name: &str) -> Result<(), String> {
@@ -418,5 +528,79 @@ schema_fields = ["process.binary", "k8s.pod_name"]
             .unwrap()
             .selector = "not-a-selector".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn parses_elastic_aliases_logfmt_custom_mappings_and_alertmanager_egress() {
+        let toml_cfg = r#"
+[field_mappings.custom-app]
+"user.name" = ["actor.user", "actor.id"]
+"source.ip" = ["client.addr"]
+
+[backends.es-prod]
+kind = "elasticsearch"
+endpoint = "https://es.corp.internal:9200"
+alert_index = ".alerts-security.alerts-default"
+
+[backends.es-prod.auth]
+header_name = "Authorization"
+header_env = "BEE_ES_APIKEY"
+
+[backends.es-prod.sources."cloudtrail"]
+selector = "logs-aws.cloudtrail-*"
+field_mapping = "cloudtrail-v1"
+
+[backends.os-sec]
+kind = "opensearch"
+endpoint = "http://opensearch.internal:9200"
+
+[backends.os-sec.sources."sysmon"]
+selector = "winlogbeat-*"
+field_mapping = "sysmon-v1"
+
+[backends.loki-am]
+kind = "loki"
+endpoint = "http://loki.internal:3100"
+alertmanager_url = "http://alertmanager.internal:9093"
+
+[backends.loki-am.sources."app.logfmt"]
+selector = '{app="api"}'
+parser = "logfmt"
+field_mapping = "custom-app"
+"#;
+        let cfg: SiemConfig = toml::from_str(toml_cfg).expect("valid M3/M4 config");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.backends["es-prod"].kind, SiemBackendKind::Elastic);
+        assert_eq!(cfg.backends["os-sec"].kind, SiemBackendKind::Elastic);
+        assert_eq!(
+            cfg.backends["loki-am"].sources["app.logfmt"].parser,
+            LogParserKind::Logfmt
+        );
+        assert_eq!(
+            cfg.field_mappings["custom-app"]["user.name"],
+            vec!["actor.user", "actor.id"]
+        );
+
+        // Alertmanager URL is included in confined worker egress host:ports!
+        let eps = cfg
+            .endpoint_host_ports(&["loki-am".into(), "es-prod".into()])
+            .unwrap();
+        assert!(eps.contains(&HostPort {
+            host: "loki.internal".into(),
+            port: 3100,
+        }));
+        assert!(eps.contains(&HostPort {
+            host: "alertmanager.internal".into(),
+            port: 9093,
+        }));
+        assert!(eps.contains(&HostPort {
+            host: "es.corp.internal".into(),
+            port: 9200,
+        }));
+
+        // Bad Elastic index selector (path traversal) is rejected fail-closed.
+        let mut bad = cfg.clone();
+        bad.backends.get_mut("es-prod").unwrap().alert_index = Some("../_cat/indices".into());
+        assert!(bad.validate().is_err());
     }
 }

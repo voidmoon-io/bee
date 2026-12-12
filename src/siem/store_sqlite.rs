@@ -20,13 +20,13 @@ use sha2::{Digest, Sha256};
 
 use super::store::ObservationStore;
 use super::{
-    EntityLink, JoinKind, JoinMeta, Observation, ObservationFilter, ObservationId,
-    ObservationSlice, ObservationSummary, QueryRow, QueryWindow, SiemRefusal, StoreError,
-    TypedQuery,
+    CoverageAssessment, CoverageRecord, EntityLink, JoinKind, JoinMeta, Observation,
+    ObservationFilter, ObservationId, ObservationSlice, ObservationSummary, QueryRow, QueryWindow,
+    RuleReplayReport, RuleReplayVerdict, RuleTestRecord, SiemRefusal, StoreError, TypedQuery,
 };
 
-/// Schema version written by this build.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Schema version written by this build (v2 adds `rule_tests` and `coverage_records`).
+pub const SCHEMA_VERSION: u32 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -73,6 +73,34 @@ CREATE TABLE IF NOT EXISTS refusals (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ref_session ON refusals(session_id, seq);
+CREATE TABLE IF NOT EXISTS rule_tests (
+    seq                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                      TEXT NOT NULL UNIQUE,
+    session_id              TEXT NOT NULL,
+    engagement_id           TEXT,
+    call_id                 TEXT NOT NULL,
+    rule_id                 TEXT NOT NULL,
+    source                  TEXT NOT NULL,
+    mitre_techniques_json   TEXT NOT NULL,
+    positive_observation_id TEXT NOT NULL,
+    control_ids_json        TEXT NOT NULL,
+    verdict                 TEXT NOT NULL,
+    report_json             TEXT NOT NULL,
+    created_at              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rt_session ON rule_tests(session_id, seq);
+CREATE TABLE IF NOT EXISTS coverage_records (
+    seq                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                      TEXT NOT NULL UNIQUE,
+    session_id              TEXT NOT NULL,
+    engagement_id           TEXT,
+    call_id                 TEXT NOT NULL,
+    mitre_techniques_json   TEXT NOT NULL,
+    state                   TEXT NOT NULL,
+    assessment_json         TEXT NOT NULL,
+    created_at              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cov_session ON coverage_records(session_id, seq);
 "#;
 
 /// Local SQLite + content-addressed blob implementation of [`ObservationStore`].
@@ -143,6 +171,17 @@ impl SqliteObservationStore {
                     return Err(StoreError::Unavailable(format!(
                         "observation store schema version {parsed} is newer than supported {SCHEMA_VERSION}"
                     )));
+                }
+                if parsed < SCHEMA_VERSION {
+                    // Backwards-compatible migration: `SCHEMA` already ran idempotently with
+                    // `CREATE TABLE IF NOT EXISTS`, so bump recorded version.
+                    retry_busy(|| {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+                            params![SCHEMA_VERSION.to_string()],
+                        )
+                    })
+                    .map_err(|e| StoreError::Unavailable(format!("migrate schema_version: {e}")))?;
                 }
             }
         }
@@ -458,6 +497,200 @@ impl SqliteObservationStore {
         }
         Ok(out)
     }
+
+    fn save_rule_test_sync(&self, r: RuleTestRecord) -> Result<(), StoreError> {
+        let mitre_json = serde_json::to_string(&r.mitre_techniques)
+            .map_err(|e| StoreError::Corrupt(format!("serialize mitre_techniques: {e}")))?;
+        let control_ids_json = serde_json::to_string(&r.control_observation_ids)
+            .map_err(|e| StoreError::Corrupt(format!("serialize control_observation_ids: {e}")))?;
+        let report_json = serde_json::to_string(&r.report)
+            .map_err(|e| StoreError::Corrupt(format!("serialize rule test report: {e}")))?;
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        retry_busy(|| {
+            conn.execute(
+                "INSERT OR IGNORE INTO rule_tests (
+                    id, session_id, engagement_id, call_id, rule_id, source,
+                    mitre_techniques_json, positive_observation_id, control_ids_json,
+                    verdict, report_json, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    r.id,
+                    r.session_id,
+                    r.engagement_id,
+                    r.call_id,
+                    r.rule_id,
+                    r.source,
+                    mitre_json,
+                    r.positive_observation_id,
+                    control_ids_json,
+                    r.verdict.as_str(),
+                    report_json,
+                    r.created_at,
+                ],
+            )
+        })
+        .map_err(|e| StoreError::Io(format!("insert rule_test: {e}")))?;
+        Ok(())
+    }
+
+    fn list_rule_tests_sync(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<RuleTestRecord>, StoreError> {
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, engagement_id, call_id, rule_id, source,
+                        mitre_techniques_json, positive_observation_id, control_ids_json,
+                        verdict, report_json, created_at
+                 FROM rule_tests
+                 WHERE (?1 IS NULL OR session_id = ?1)
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| StoreError::Io(format!("prepare list_rule_tests: {e}")))?;
+        let lim = limit.map(|l| l as i64).unwrap_or(-1);
+        let mapped = stmt
+            .query_map(params![session_id, lim], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(|e| StoreError::Io(format!("query list_rule_tests: {e}")))?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (
+                id,
+                session_id,
+                engagement_id,
+                call_id,
+                rule_id,
+                source,
+                mitre_json,
+                positive_observation_id,
+                control_ids_json,
+                verdict_str,
+                report_json,
+                created_at,
+            ) = item.map_err(|e| StoreError::Io(format!("read rule_test: {e}")))?;
+            let mitre_techniques: Vec<String> = serde_json::from_str(&mitre_json)
+                .map_err(|e| StoreError::Corrupt(format!("corrupt mitre_techniques_json: {e}")))?;
+            let control_observation_ids: Vec<String> = serde_json::from_str(&control_ids_json)
+                .map_err(|e| StoreError::Corrupt(format!("corrupt control_ids_json: {e}")))?;
+            let verdict: RuleReplayVerdict = serde_json::from_value(serde_json::Value::String(
+                verdict_str.clone(),
+            ))
+            .map_err(|e| StoreError::Corrupt(format!("corrupt verdict '{verdict_str}': {e}")))?;
+            let report: RuleReplayReport = serde_json::from_str(&report_json)
+                .map_err(|e| StoreError::Corrupt(format!("corrupt report_json: {e}")))?;
+            out.push(RuleTestRecord {
+                id,
+                session_id,
+                engagement_id,
+                call_id,
+                rule_id,
+                source,
+                mitre_techniques,
+                positive_observation_id,
+                control_observation_ids,
+                verdict,
+                report,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    fn save_coverage_sync(&self, r: CoverageRecord) -> Result<(), StoreError> {
+        let mitre_json = serde_json::to_string(&r.mitre_techniques)
+            .map_err(|e| StoreError::Corrupt(format!("serialize mitre_techniques: {e}")))?;
+        let assessment_json = serde_json::to_string(&r.assessment)
+            .map_err(|e| StoreError::Corrupt(format!("serialize coverage assessment: {e}")))?;
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        retry_busy(|| {
+            conn.execute(
+                "INSERT OR IGNORE INTO coverage_records (
+                    id, session_id, engagement_id, call_id,
+                    mitre_techniques_json, state, assessment_json, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    r.id,
+                    r.session_id,
+                    r.engagement_id,
+                    r.call_id,
+                    mitre_json,
+                    r.assessment.state.as_str(),
+                    assessment_json,
+                    r.created_at,
+                ],
+            )
+        })
+        .map_err(|e| StoreError::Io(format!("insert coverage_record: {e}")))?;
+        Ok(())
+    }
+
+    fn list_coverage_sync(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CoverageRecord>, StoreError> {
+        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, engagement_id, call_id,
+                        mitre_techniques_json, assessment_json, created_at
+                 FROM coverage_records
+                 WHERE (?1 IS NULL OR session_id = ?1)
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| StoreError::Io(format!("prepare list_coverage: {e}")))?;
+        let lim = limit.map(|l| l as i64).unwrap_or(-1);
+        let mapped = stmt
+            .query_map(params![session_id, lim], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| StoreError::Io(format!("query list_coverage: {e}")))?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (id, session_id, engagement_id, call_id, mitre_json, assessment_json, created_at) =
+                item.map_err(|e| StoreError::Io(format!("read coverage_record: {e}")))?;
+            let mitre_techniques: Vec<String> = serde_json::from_str(&mitre_json)
+                .map_err(|e| StoreError::Corrupt(format!("corrupt mitre_techniques_json: {e}")))?;
+            let assessment: CoverageAssessment = serde_json::from_str(&assessment_json)
+                .map_err(|e| StoreError::Corrupt(format!("corrupt assessment_json: {e}")))?;
+            out.push(CoverageRecord {
+                id,
+                session_id,
+                engagement_id,
+                call_id,
+                mitre_techniques,
+                assessment,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
 }
 
 struct StoredObsRow {
@@ -544,6 +777,44 @@ impl ObservationStore for SqliteObservationStore {
         let this = self.clone();
         let sess = session_id.map(str::to_string);
         tokio::task::spawn_blocking(move || this.list_refusals_sync(sess.as_deref()))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn save_rule_test(&self, record: RuleTestRecord) -> Result<(), StoreError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.save_rule_test_sync(record))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn list_rule_tests(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<RuleTestRecord>, StoreError> {
+        let this = self.clone();
+        let sess = session_id.map(str::to_string);
+        tokio::task::spawn_blocking(move || this.list_rule_tests_sync(sess.as_deref(), limit))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn save_coverage(&self, record: CoverageRecord) -> Result<(), StoreError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.save_coverage_sync(record))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
+    }
+
+    async fn list_coverage(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CoverageRecord>, StoreError> {
+        let this = self.clone();
+        let sess = session_id.map(str::to_string);
+        tokio::task::spawn_blocking(move || this.list_coverage_sync(sess.as_deref(), limit))
             .await
             .map_err(|e| StoreError::Unavailable(format!("store worker panicked: {e}")))?
     }

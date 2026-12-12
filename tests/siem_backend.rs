@@ -136,6 +136,8 @@ async fn mock_backend_covers_completed_empty_could_not_run_and_failed() {
         query: true,
         structured_filters: true,
         export_rule: true,
+        alert_query: false,
+        rule_list: false,
     });
     let exported = export_backend.export(&export_req).await.unwrap();
     assert_eq!(exported.format, "mock");

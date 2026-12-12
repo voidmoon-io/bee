@@ -32,6 +32,7 @@ struct RuntimeInner {
     policy: CompiledSiem,
     enforcement_layer: String,
     backends: BTreeMap<String, Arc<dyn TelemetryBackend>>,
+    field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     store: Arc<dyn ObservationStore>,
     scanned_bytes: AtomicU64,
     next_obs_seq: AtomicU64,
@@ -60,6 +61,7 @@ impl SiemRuntime {
             backends,
             store,
         )
+        .with_field_mappings(worker.field_mappings().clone())
     }
 
     /// Construct a runtime from arbitrary [`TelemetryBackend`] and [`ObservationStore`] adapters
@@ -83,10 +85,35 @@ impl SiemRuntime {
                 policy,
                 enforcement_layer: enforcement_layer.into(),
                 backends,
+                field_mappings: BTreeMap::new(),
                 store,
                 scanned_bytes: AtomicU64::new(0),
                 next_obs_seq: AtomicU64::new(1),
                 clock: Arc::new(OffsetDateTime::now_utc),
+            }),
+        }
+    }
+
+    /// Attach operator-configured custom field-mapping profiles (`[siem.field_mappings.<name>]`).
+    pub fn with_field_mappings(
+        self,
+        field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    ) -> Self {
+        let inner = &self.inner;
+        Self {
+            inner: Arc::new(RuntimeInner {
+                session_id: inner.session_id.clone(),
+                session_tag: inner.session_tag.clone(),
+                session_salt: inner.session_salt,
+                engagement_id: inner.engagement_id.clone(),
+                policy: inner.policy.clone(),
+                enforcement_layer: inner.enforcement_layer.clone(),
+                backends: inner.backends.clone(),
+                field_mappings,
+                store: inner.store.clone(),
+                scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
+                next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
+                clock: inner.clock.clone(),
             }),
         }
     }
@@ -104,6 +131,7 @@ impl SiemRuntime {
                 policy: inner.policy.clone(),
                 enforcement_layer: inner.enforcement_layer.clone(),
                 backends: inner.backends.clone(),
+                field_mappings: inner.field_mappings.clone(),
                 store: inner.store.clone(),
                 scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
                 next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
@@ -123,6 +151,7 @@ impl SiemRuntime {
                 policy: inner.policy.clone(),
                 enforcement_layer: inner.enforcement_layer.clone(),
                 backends: inner.backends.clone(),
+                field_mappings: inner.field_mappings.clone(),
                 store: inner.store.clone(),
                 scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
                 next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
@@ -157,6 +186,10 @@ impl SiemRuntime {
 
     pub fn backend_names(&self) -> Vec<String> {
         self.inner.backends.keys().cloned().collect()
+    }
+
+    pub fn field_mappings(&self) -> &BTreeMap<String, BTreeMap<String, Vec<String>>> {
+        &self.inner.field_mappings
     }
 
     pub fn scanned_bytes(&self) -> u64 {

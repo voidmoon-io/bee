@@ -32,8 +32,8 @@ use super::control::{
 };
 use super::worker::{read_bounded_line, write_frame};
 use super::{
-    BackendCapabilities, CouldNotRunKind, ExportedRule, LogSource, NativeQuery, QueryPage,
-    QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
+    AlertRecord, BackendCapabilities, CouldNotRunKind, DeployedRule, ExportedRule, LogSource,
+    NativeQuery, QueryPage, QueryWindow, RuleExportRequest, TelemetryBackend, TelemetryError,
 };
 
 /// Operator CLI flag accepting non-kernel worker confinement. Never readable from config files.
@@ -89,6 +89,7 @@ pub struct PreparedSiem {
     pub compiled: CompiledSiem,
     pub worker_scope: CompiledPolicy,
     pub backends: Vec<WorkerBackendInit>,
+    pub field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub worker_exe: PathBuf,
 }
 
@@ -145,6 +146,7 @@ where
             auth,
             max_window_secs: compiled.max_window_secs,
             max_rows: compiled.max_rows,
+            field_mappings: config.field_mappings.clone(),
         });
     }
 
@@ -152,6 +154,7 @@ where
         compiled,
         worker_scope,
         backends,
+        field_mappings: config.field_mappings.clone(),
         worker_exe,
     }))
 }
@@ -212,6 +215,7 @@ struct WorkerInner {
     enforcement: SiemEnforcement,
     backends: Vec<String>,
     capabilities: BTreeMap<String, BackendCapabilities>,
+    field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     available: AtomicBool,
     next_id: AtomicU64,
     rpc: Mutex<Option<WorkerIo>>,
@@ -234,6 +238,10 @@ impl SiemWorkerHandle {
 
     pub fn backends(&self) -> &[String] {
         &self.inner.backends
+    }
+
+    pub fn field_mappings(&self) -> &BTreeMap<String, BTreeMap<String, Vec<String>>> {
+        &self.inner.field_mappings
     }
 
     pub fn available(&self) -> bool {
@@ -379,6 +387,45 @@ impl SiemWorkerHandle {
         }
     }
 
+    pub async fn list_alerts(
+        &self,
+        backend: &str,
+        window: Option<&QueryWindow>,
+        limit: u32,
+    ) -> Result<Vec<AlertRecord>, TelemetryError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        match self
+            .call(ToWorker::ListAlerts {
+                id,
+                backend: backend.to_string(),
+                window: window.cloned(),
+                limit,
+            })
+            .await?
+        {
+            FromWorker::ListAlerts { result, .. } => result,
+            other => Err(worker_unavailable(format!(
+                "unexpected list_alerts reply: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_rules(&self, backend: &str) -> Result<Vec<DeployedRule>, TelemetryError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        match self
+            .call(ToWorker::ListRules {
+                id,
+                backend: backend.to_string(),
+            })
+            .await?
+        {
+            FromWorker::ListRules { result, .. } => result,
+            other => Err(worker_unavailable(format!(
+                "unexpected list_rules reply: {other:?}"
+            ))),
+        }
+    }
+
     /// Gracefully stop `bee siem-worker` (or kill it if unresponsive). Idempotent.
     pub async fn shutdown(&self) {
         self.inner.available.store(false, Ordering::Release);
@@ -435,6 +482,18 @@ impl TelemetryBackend for WorkerBackendView {
 
     async fn export(&self, rule: &RuleExportRequest) -> Result<ExportedRule, TelemetryError> {
         self.handle.export(&self.backend, rule).await
+    }
+
+    async fn list_alerts(
+        &self,
+        window: Option<&QueryWindow>,
+        limit: u32,
+    ) -> Result<Vec<AlertRecord>, TelemetryError> {
+        self.handle.list_alerts(&self.backend, window, limit).await
+    }
+
+    async fn list_rules(&self) -> Result<Vec<DeployedRule>, TelemetryError> {
+        self.handle.list_rules(&self.backend).await
     }
 }
 
@@ -558,6 +617,7 @@ pub async fn start(
             enforcement,
             backends: ready_backends,
             capabilities: ready_capabilities,
+            field_mappings: prepared.field_mappings,
             available: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             rpc: Mutex::new(Some(WorkerIo {

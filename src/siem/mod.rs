@@ -4,6 +4,7 @@
 //! [`ObservationStore`] assumes SQLite or local filesystem paths.
 
 pub mod control;
+pub mod elastic;
 pub mod join;
 pub mod loki;
 pub mod mock;
@@ -19,16 +20,20 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 pub use bee_core::siem::{
-    BackendCapabilities, CouldNotRunKind, EntityLink, ExportedRule, FilterOp, JoinKind, JoinMeta,
-    LogSource, NativeQuery, Observation, ObservationFilter, ObservationId, ObservationSlice,
-    ObservationSummary, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
-    SiemRefusal, StoreError, TelemetryError, TelemetryOutcome, TypedQuery,
+    AlertRecord, BackendCapabilities, CouldNotRunKind, DeployedRule, EntityLink, ExportedRule,
+    FilterOp, JoinKind, JoinMeta, LogSource, NativeQuery, Observation, ObservationFilter,
+    ObservationId, ObservationSlice, ObservationSummary, QueryFilter, QueryPage, QueryRow,
+    QueryWindow, RuleExportRequest, SiemRefusal, StoreError, TelemetryError, TelemetryOutcome,
+    TypedQuery,
 };
 pub use bee_core::siem_rules::{
-    assess_coverage, builtin_field_mapping, evaluate_filter, evaluate_rule, render_sigma_yaml,
-    replay_rule, rule_matches_row, yaml_quote, CoverageAssessment, CoverageState, DetectionRule,
-    FieldMappingEntry, FieldMappingProfile, RuleEvalResult, RuleReplayReport, RuleReplayVerdict,
-    RuleSeverity, BUILTIN_FIELD_MAPPINGS,
+    assess_coverage, builtin_field_mapping, compile_bounded_regex, evaluate_filter,
+    evaluate_filter_mapped, evaluate_rule, evaluate_rule_mapped, ip_in_cidr,
+    is_valid_mitre_technique, parse_cidr, parse_finite_f64, parse_in_values, render_sigma_yaml,
+    replay_rule, replay_rule_multi, rule_matches_row, rule_matches_row_mapped, yaml_quote,
+    ControlReplaySummary, CoverageAssessment, CoverageRecord, CoverageState, DetectionRule,
+    FieldMappingEntry, FieldMappingProfile, FieldMappingRef, FieldMappingSpec, RuleEvalResult,
+    RuleReplayReport, RuleReplayVerdict, RuleSeverity, RuleTestRecord, BUILTIN_FIELD_MAPPINGS,
 };
 pub use bee_core::CompiledSiem;
 
@@ -62,6 +67,32 @@ pub trait TelemetryBackend: Send + Sync {
 
     /// Export a portable detection rule into the backend's native format.
     async fn export(&self, rule: &RuleExportRequest) -> Result<ExportedRule, TelemetryError>;
+
+    /// Query live firing alerts from this backend (fails closed with `CapabilityUnsupported` when
+    /// the backend lacks `alert_query`).
+    async fn list_alerts(
+        &self,
+        _window: Option<&QueryWindow>,
+        _limit: u32,
+    ) -> Result<Vec<AlertRecord>, TelemetryError> {
+        self.capabilities().require("alert_query")?;
+        Err(TelemetryError::CouldNotRun {
+            reason: CouldNotRunKind::CapabilityUnsupported {
+                feature: "alert_query".into(),
+            },
+        })
+    }
+
+    /// List deployed alerting rules on this backend (fails closed with `CapabilityUnsupported`
+    /// when the backend lacks `rule_list`).
+    async fn list_rules(&self) -> Result<Vec<DeployedRule>, TelemetryError> {
+        self.capabilities().require("rule_list")?;
+        Err(TelemetryError::CouldNotRun {
+            reason: CouldNotRunKind::CapabilityUnsupported {
+                feature: "rule_list".into(),
+            },
+        })
+    }
 }
 
 /// Context for recording policy refusals when enforcing `[policy.siem]` before dispatch.

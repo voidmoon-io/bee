@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{
-    Observation, ObservationFilter, ObservationId, ObservationSlice, ObservationSummary,
-    SiemRefusal, StoreError,
+    CoverageRecord, Observation, ObservationFilter, ObservationId, ObservationSlice,
+    ObservationSummary, RuleTestRecord, SiemRefusal, StoreError,
 };
 
 /// Async persistence seam for telemetry observations and policy refusals.
@@ -43,6 +43,26 @@ pub trait ObservationStore: Send + Sync {
     /// List recorded refusals, optionally filtered to one session.
     async fn list_refusals(&self, session_id: Option<&str>)
         -> Result<Vec<SiemRefusal>, StoreError>;
+
+    /// Persist a `siem_rule_test` evaluation record (idempotent by `id`).
+    async fn save_rule_test(&self, record: RuleTestRecord) -> Result<(), StoreError>;
+
+    /// List persisted `siem_rule_test` records, newest first.
+    async fn list_rule_tests(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<RuleTestRecord>, StoreError>;
+
+    /// Persist a `siem_coverage` classification record (idempotent by `id`).
+    async fn save_coverage(&self, record: CoverageRecord) -> Result<(), StoreError>;
+
+    /// List persisted `siem_coverage` records, newest first.
+    async fn list_coverage(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CoverageRecord>, StoreError>;
 }
 
 /// In-memory [`ObservationStore`] for fast, zero-disk unit and integration tests.
@@ -56,6 +76,8 @@ struct MemState {
     observations: BTreeMap<ObservationId, Observation>,
     order: Vec<ObservationId>,
     refusals: Vec<SiemRefusal>,
+    rule_tests: Vec<RuleTestRecord>,
+    coverage: Vec<CoverageRecord>,
 }
 
 impl InMemoryObservationStore {
@@ -173,5 +195,59 @@ impl ObservationStore for InMemoryObservationStore {
             .filter(|r| session_id.is_none_or(|s| r.session_id == s))
             .cloned()
             .collect())
+    }
+
+    async fn save_rule_test(&self, record: RuleTestRecord) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("in-memory observation store");
+        if !state.rule_tests.iter().any(|r| r.id == record.id) {
+            state.rule_tests.push(record);
+        }
+        Ok(())
+    }
+
+    async fn list_rule_tests(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<RuleTestRecord>, StoreError> {
+        let state = self.state.lock().expect("in-memory observation store");
+        let mut out: Vec<RuleTestRecord> = state
+            .rule_tests
+            .iter()
+            .rev()
+            .filter(|r| session_id.is_none_or(|s| r.session_id == s))
+            .cloned()
+            .collect();
+        if let Some(lim) = limit {
+            out.truncate(lim);
+        }
+        Ok(out)
+    }
+
+    async fn save_coverage(&self, record: CoverageRecord) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("in-memory observation store");
+        if !state.coverage.iter().any(|r| r.id == record.id) {
+            state.coverage.push(record);
+        }
+        Ok(())
+    }
+
+    async fn list_coverage(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CoverageRecord>, StoreError> {
+        let state = self.state.lock().expect("in-memory observation store");
+        let mut out: Vec<CoverageRecord> = state
+            .coverage
+            .iter()
+            .rev()
+            .filter(|r| session_id.is_none_or(|s| r.session_id == s))
+            .cloned()
+            .collect();
+        if let Some(lim) = limit {
+            out.truncate(lim);
+        }
+        Ok(out)
     }
 }

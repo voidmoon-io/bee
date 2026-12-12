@@ -173,6 +173,9 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "siem_rule_test",
     "siem_rule_export",
     "siem_coverage",
+    "siem_list",
+    "siem_coverage_matrix",
+    "siem_alerts",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -231,6 +234,9 @@ pub const SIEM_TOOLS: &[&str] = &[
     "siem_rule_test",
     "siem_rule_export",
     "siem_coverage",
+    "siem_list",
+    "siem_coverage_matrix",
+    "siem_alerts",
 ];
 
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
@@ -515,6 +521,12 @@ impl ToolResult {
     /// This result, with its content marked as coming from `provenance` (019 P1).
     pub fn with_provenance(self, provenance: Provenance) -> Self {
         ToolResult { provenance, ..self }
+    }
+
+    /// Attach a structured JSON payload for codemode and programmatic callers.
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = Some(data);
+        self
     }
 
     /// Attach a typed [`crate::plan::PlanEvent`] for front-end visibility and durable persistence

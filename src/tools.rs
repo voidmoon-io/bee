@@ -568,7 +568,8 @@ pub trait Tool: Send + Sync {
         None
     }
     /// The plugin behind this tool, if it is one ([`crate::plugins`]). The registry and
-    /// `crate::call` run a plugin as a scoped script instead of calling [`Tool::call`].
+    /// `crate::call` run a script plugin as a scoped script instead of calling [`Tool::call`]; a
+    /// subprocess plugin runs through [`Tool::call`] like any other tool.
     fn plugin(&self) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
         None
     }

@@ -127,6 +127,20 @@ fn calls(p: &Plugin) -> String {
 }
 
 fn approve(dir: &std::path::Path, revoke: bool) -> ExitCode {
+    // Revoking needs no plugin: the repository may have broken or deleted it.
+    if revoke {
+        return match subprocess::set_approval(dir, None) {
+            Ok(path) => {
+                println!(
+                    "revoked approval of {} in {}",
+                    dir.display(),
+                    path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail("approve", &e),
+        };
+    }
     // Loaded as the operator's own would be, so an unapproved project plugin can be inspected.
     let plugin = match plugins::load(dir, Origin::User) {
         Ok(p) => p,
@@ -138,30 +152,28 @@ fn approve(dir: &std::path::Path, revoke: bool) -> ExitCode {
             "only subprocess plugins need approving; script plugins add no capability",
         );
     };
-    if !revoke {
-        println!("`{}` ({})", safe_line(&plugin.name), effect(&plugin));
-        println!("  {}", calls(&plugin));
-        let r = &spec.requires;
-        for (path, access) in &r.filesystem {
-            println!("  asks for filesystem {access:?}: {}", safe_line(path));
-        }
-        for e in &r.exec {
-            println!("  asks to exec: {}", safe_line(e));
-        }
-        for n in &r.net {
-            println!("  asks for network: {}", safe_line(n));
-        }
-        println!("  fingerprint {}", spec.fingerprint);
+    println!("`{}` ({})", safe_line(&plugin.name), effect(&plugin));
+    println!("  {}", calls(&plugin));
+    let r = &spec.requires;
+    for (path, access) in &r.filesystem {
+        println!("  asks for filesystem {access:?}: {}", safe_line(path));
     }
-    match plugins::subprocess::set_approval(dir, &spec.fingerprint, revoke) {
+    for e in &r.exec {
+        println!("  asks to exec: {}", safe_line(e));
+    }
+    for n in &r.net {
+        println!("  asks for network: {}", safe_line(n));
+    }
+    println!(
+        "  approval covers every file in {} (fingerprint {}), not files outside it the command \
+         reaches",
+        dir.display(),
+        spec.fingerprint
+    );
+    match subprocess::set_approval(dir, Some(&spec.fingerprint)) {
         Ok(path) => {
             println!(
-                "{} `{}` in {}",
-                if revoke {
-                    "revoked approval of"
-                } else {
-                    "approved"
-                },
+                "approved `{}` in {}",
                 safe_line(&plugin.name),
                 path.display()
             );
@@ -422,7 +434,13 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
             Some(a) => {
                 println!("    replaces the active plugin at {}:", a.dir.display());
                 // The manifest too: parameters, uses or the timeout can change alone.
-                let manifest = |p: &Plugin| plugins::manifest_toml(p).unwrap_or_default();
+                // What is on disk, whatever kind of plugin it is.
+                let manifest = |p: &Plugin| {
+                    std::fs::read_to_string(p.dir.join(plugins::MANIFEST)).unwrap_or_default()
+                };
+                if !a.is_script() {
+                    println!("    the active plugin is a subprocess plugin: {}", calls(a));
+                }
                 let diff = format!(
                     "{}{}",
                     bee::harness_state::unified_diff(

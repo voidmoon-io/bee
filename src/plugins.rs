@@ -242,7 +242,7 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
         read_regular(&dir.join(MANIFEST), 64 * 1024).map_err(|e| format!("{MANIFEST}: {e}"))?;
     let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if m.runtime == subprocess::RUNTIME {
-        return load_subprocess(dir, origin, &raw, m);
+        return load_subprocess(dir, origin, m);
     }
     if m.runtime != RUNTIME {
         return Err(format!(
@@ -294,7 +294,7 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
 
 /// Load a Tier 2 subprocess plugin (MOON-375). A project one is refused unless the operator
 /// approved its exact content.
-fn load_subprocess(dir: &Path, origin: Origin, raw: &str, m: Manifest) -> Result<Plugin, String> {
+fn load_subprocess(dir: &Path, origin: Origin, m: Manifest) -> Result<Plugin, String> {
     if !m.uses.is_empty() {
         return Err("`uses` is for script plugins; a subprocess plugin declares `requires`".into());
     }
@@ -303,7 +303,6 @@ fn load_subprocess(dir: &Path, origin: Origin, raw: &str, m: Manifest) -> Result
     }
     let (spec, effect) = subprocess::spec(
         dir,
-        raw,
         m.command,
         m.effect_class.as_deref(),
         m.recovery.as_deref(),
@@ -408,8 +407,15 @@ fn validated(
     })
 }
 
-/// The `tool.toml` that [`load`] reads back as `p` (its script goes in `main.ts`).
+/// The `tool.toml` that [`load`] reads back as script plugin `p` (its script goes in `main.ts`).
+/// A subprocess plugin's manifest is its file on disk; this refuses one.
 pub fn manifest_toml(p: &Plugin) -> Result<String, String> {
+    if !p.is_script() {
+        return Err(format!(
+            "`{}` is a subprocess plugin; read its tool.toml",
+            p.name
+        ));
+    }
     let mut t = toml::map::Map::new();
     t.insert("name".into(), p.name.clone().into());
     t.insert("description".into(), p.description.clone().into());
@@ -479,7 +485,19 @@ pub fn discover(workdir: Option<&Path>) -> (Vec<Plugin>, Vec<Problem>) {
         None => (Vec::new(), Vec::new()),
     };
     if let Some(w) = workdir {
-        let (project, bad) = scan(&project_dir(w), Origin::Project);
+        // `.bee` or `.bee/plugins` as a symlink could borrow another repository's plugins, and
+        // with them its approvals.
+        let root = project_dir(w);
+        for d in [w.join(".bee"), root.clone()] {
+            if std::fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) {
+                problems.push(Problem {
+                    dir: d,
+                    reason: "is a symlink; project plugins load only from a real directory".into(),
+                });
+                return (plugins, problems);
+            }
+        }
+        let (project, bad) = scan(&root, Origin::Project);
         problems.extend(bad);
         for p in project {
             if plugins.iter().any(|u| u.name == p.name) {
@@ -594,6 +612,10 @@ impl Plugin {
 
     /// The least-trusted provenance this plugin's result carries, whatever its inner calls were.
     pub fn floor(&self) -> Provenance {
+        if !self.is_script() {
+            // A process's output is whatever it read: external data, whoever installed it.
+            return Provenance::Child;
+        }
         match self.origin {
             Origin::User => Provenance::Harness,
             // The model wrote the script, possibly steered by what it read.
@@ -645,8 +667,9 @@ impl Tool for PluginTool {
     fn effect_class(&self) -> EffectClass {
         self.plugin.effect
     }
-    /// Never batched with other calls: each inner call must pass the per-call hooks, which a
-    /// parallel batch runs only once for the outer call.
+    /// Never batched with other calls: a script plugin's inner calls must each pass the per-call
+    /// hooks, which a parallel batch runs only once for the outer call, and a subprocess plugin's
+    /// effects are its author's to describe, not bee's to overlap.
     fn is_parallel_safe(&self) -> bool {
         false
     }

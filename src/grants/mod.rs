@@ -157,9 +157,13 @@ fn fold_delta(policy: &mut Policy, delta: &GrantDelta) {
         };
         policy.filesystem.insert(path.clone(), raised);
     }
-    for e in &delta.exec {
-        if !policy.exec.allow.contains(e) {
-            policy.exec.allow.push(e.clone());
+    // An empty allowlist means exec is not enforced: adding a rule would turn enforcement on and
+    // deny every other program, so an exec grant there is already held.
+    if !policy.exec.allow.is_empty() {
+        for e in &delta.exec {
+            if !policy.exec.allow.contains(e) {
+                policy.exec.allow.push(e.clone());
+            }
         }
     }
     for n in &delta.net {
@@ -334,7 +338,12 @@ impl ActivePolicy {
             }
             out.filesystem.insert(path.clone(), want);
         }
-        for e in &delta.exec {
+        // With no exec allowlist, exec is unenforced and every program is already allowed.
+        for e in delta
+            .exec
+            .iter()
+            .filter(|_| !self.active.exec.allow.is_empty())
+        {
             if !self
                 .active
                 .exec
@@ -572,6 +581,30 @@ mod tests {
         assert!(ap.unmet(&fs_delta("/a", Access::Write)).is_empty());
         assert!(ap.unmet(&fs_delta("/a", Access::Read)).is_empty());
         assert!(ap.unmet(&fs_delta("/b", Access::Read)).is_empty());
+    }
+
+    #[test]
+    fn an_exec_grant_never_turns_on_an_empty_allowlist() {
+        let d = GrantDelta {
+            exec: vec!["/opt/tool/run".into()],
+            ..Default::default()
+        };
+        // No allowlist: exec is unenforced, so the grant is already held and folds to nothing.
+        let open = policy("open", &[]);
+        assert!(ActivePolicy::new(open.clone(), open.clone())
+            .unwrap()
+            .unmet(&d)
+            .is_empty());
+        let mut folded = open;
+        fold_delta(&mut folded, &d);
+        assert!(folded.exec.allow.is_empty());
+        // An enforcing allowlist: the program is missing, and folding adds it.
+        let mut strict = policy("strict", &[]);
+        strict.exec.allow.push("/bin/sh".into());
+        let ap = ActivePolicy::new(strict.clone(), strict.clone()).unwrap();
+        assert_eq!(ap.unmet(&d).exec, ["/opt/tool/run"]);
+        fold_delta(&mut strict, &d);
+        assert_eq!(strict.exec.allow, ["/bin/sh", "/opt/tool/run"]);
     }
 
     #[test]

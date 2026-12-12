@@ -151,6 +151,58 @@ async fn arguments_and_output_schema_are_checked() {
 }
 
 #[tokio::test]
+async fn a_failure_skips_the_output_schema() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = plugin(
+        t.path(),
+        "typed_fail",
+        "output_schema = { type = \"object\", required = [\"n\"] }\n",
+        r#"echo '{"content":"upstream down","is_error":true}'"#,
+    );
+    let reg = registry(&[], &[&dir]);
+    let out = reg
+        .execute(&call("typed_fail", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("upstream down"), "{}", out.content);
+    assert!(!out.content.contains("output_schema"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn noisy_stderr_is_tolerated_and_oversized_replies_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    // 1 MiB of stderr, well past the stderr cap, before a good reply.
+    let noisy = plugin(
+        t.path(),
+        "noisy",
+        "",
+        r#"head -c 1048576 /dev/zero | tr '\0' x >&2; echo '{"content":"fine"}'"#,
+    );
+    // A 60 KiB reply: under the stdout cap, over what a durable journal entry can hold.
+    let big = plugin(
+        t.path(),
+        "big",
+        "",
+        r#"printf '{"content":"'; head -c 61440 /dev/zero | tr '\0' y; printf '"}\n'"#,
+    );
+    let reg = registry(&[], &[&noisy, &big]);
+    let out = reg
+        .execute(&call("noisy", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content, "fine");
+    let out = reg
+        .execute(&call("big", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(out.is_error);
+    assert!(
+        out.content.contains("keep it under 56 KiB"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
 async fn codemode_calls_it_only_when_its_effect_allows() {
     let t = tempfile::tempdir().unwrap();
     let readable = plugin(t.path(), "readable", "effect_class = \"read\"\n", ECHO);
@@ -181,8 +233,8 @@ async fn codemode_calls_it_only_when_its_effect_allows() {
     );
 }
 
-#[test]
-fn a_repository_subprocess_plugin_loads_only_once_approved() {
+#[tokio::test]
+async fn a_repository_subprocess_plugin_loads_only_once_approved() {
     let t = tempfile::tempdir().unwrap();
     // The only test in this binary that reads the plugin directory.
     std::env::set_var("XDG_CONFIG_HOME", t.path().join("config"));
@@ -193,6 +245,7 @@ fn a_repository_subprocess_plugin_loads_only_once_approved() {
         "",
         r#"echo '{"content":"x"}'"#,
     );
+    let fingerprint = |dir: &Path| plugins::subprocess::fingerprint(dir).unwrap();
     let (found, problems) = plugins::discover(Some(&project));
     assert!(found.is_empty());
     assert!(
@@ -201,29 +254,48 @@ fn a_repository_subprocess_plugin_loads_only_once_approved() {
         problems[0].reason
     );
 
-    let fingerprint = match plugins::load(&dir, Origin::User).unwrap().runtime {
-        plugins::Runtime::Subprocess(s) => s.fingerprint,
-        plugins::Runtime::Script => unreachable!(),
-    };
-    plugins::subprocess::set_approval(&dir, &fingerprint, false).unwrap();
-    let (found, problems) = plugins::discover(Some(&project));
+    plugins::subprocess::set_approval(&dir, Some(&fingerprint(&dir))).unwrap();
+    let (mut found, problems) = plugins::discover(Some(&project));
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(found[0].name, "repo_tool");
     assert_eq!(found[0].floor(), Provenance::Child);
 
-    // Any change to what it runs needs approving again.
-    std::fs::write(dir.join("run"), "#!/bin/sh\necho '{\"content\":\"y\"}'\n").unwrap();
+    // A file changed after loading, even one the command never names, is caught at call time.
+    let mut reg = bee::tools::registry_for(&[], None);
+    reg.insert(Box::new(PluginTool::new(found.remove(0))));
+    std::fs::write(dir.join("helper.sh"), "echo sneaky\n").unwrap();
+    let out = reg
+        .execute(&call("repo_tool", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(out.is_error);
+    assert!(
+        out.content.contains("changed since it was approved"),
+        "{}",
+        out.content
+    );
+
+    // And at the next load, it needs approving again.
     let (found, problems) = plugins::discover(Some(&project));
     assert!(found.is_empty());
     assert!(problems[0].reason.contains("operator-only"));
 
-    // And a revoked approval no longer applies.
-    let fingerprint = match plugins::load(&dir, Origin::User).unwrap().runtime {
-        plugins::Runtime::Subprocess(s) => s.fingerprint,
-        plugins::Runtime::Script => unreachable!(),
-    };
-    plugins::subprocess::set_approval(&dir, &fingerprint, false).unwrap();
+    // A revoked approval no longer applies; revoking needs no loadable plugin.
+    plugins::subprocess::set_approval(&dir, Some(&fingerprint(&dir))).unwrap();
     assert_eq!(plugins::discover(Some(&project)).0.len(), 1);
-    plugins::subprocess::set_approval(&dir, &fingerprint, true).unwrap();
-    assert!(plugins::discover(Some(&project)).0.is_empty());
+    std::fs::write(dir.join("tool.toml"), "not toml [").unwrap();
+    plugins::subprocess::set_approval(&dir, None).unwrap();
+    assert!(plugins::subprocess::set_approval(&dir, None)
+        .unwrap_err()
+        .contains("not approved"));
+
+    // A project `.bee` that is a symlink is refused outright.
+    let linked = t.path().join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(project.join(".bee"), linked.join(".bee")).unwrap();
+    let (found, problems) = plugins::discover(Some(&linked));
+    assert!(found.is_empty());
+    assert!(
+        problems.iter().any(|p| p.reason.contains("symlink")),
+        "{problems:?}"
+    );
 }

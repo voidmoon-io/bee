@@ -619,23 +619,6 @@ fn escalation(
                 .or_insert(bee_core::Access::Read);
         }
     }
-    // A subprocess plugin the operator installed (or approved) may read its own directory and run
-    // its own program; what else it needs, its `requires`, stays bounded by the ceiling as written.
-    for p in plugins {
-        if let crate::plugins::Runtime::Subprocess(s) = &p.runtime {
-            if let Ok(dir) = p.dir.canonicalize() {
-                ceiling
-                    .filesystem
-                    .entry(dir.to_string_lossy().into_owned())
-                    .or_insert(bee_core::Access::Read);
-            }
-            let program = &s.command[0];
-            if std::path::Path::new(program).is_absolute() && !ceiling.exec.allow.contains(program)
-            {
-                ceiling.exec.allow.push(program.clone());
-            }
-        }
-    }
     let widening = spec.ceiling.is_some();
     let mut hooks: Vec<Box<dyn LoopHook>> = vec![
         Box::new(DenialEscalationHook { enabled: widening }),

@@ -101,8 +101,9 @@ Plugins are not loaded in these cases:
 - `bee run --batch` (sequential or concurrent), so batch runs stay reproducible.
 - When `BEE_PLUGINS=off` (or `0` or `false`) is set.
 
-A durable session (`--durable`) refuses a plugin call with a message instead of running it. A
-plugin's inner calls are not journaled yet.
+A durable session (`--durable`) refuses a script plugin call with a message instead of running
+it, because a script plugin's inner calls are not journaled yet. Subprocess plugins run in durable
+sessions (see below).
 
 ## Commands
 
@@ -123,7 +124,7 @@ cannot take the name of a built-in, MCP, user or project tool. Its results are m
 because the model wrote its script. Its description is prefixed
 `[written this session with tool_create]`.
 
-`tool_create` is opt-in. Add it to your tools:
+`tool_create` is in the default tool set. A config that lists its own `tools` must include it:
 
 ```toml
 tools = ["read_file", "search", "codemode", "tool_create"]
@@ -213,9 +214,13 @@ Only `content` is required. bee reports an error in place of the reply when the 
 
 - exits non-zero (the tail of its stderr goes in the message),
 - writes anything other than one such object,
-- writes more than 1 MiB,
+- writes more than 1 MiB to stdout, or a reply over 56 KiB (page larger results with
+  `next_cursor`),
 - runs past its timeout, or
-- returns `data` (or, without `data`, `content`) that fails its `output_schema`.
+- returns `data` (or, without `data`, `content`) that fails its `output_schema`. A reply that
+  reports a failure (`is_error` or `failure`) is not checked against the schema.
+
+stderr is never an error by itself: bee keeps its last 64 KiB and discards the rest.
 
 Results are marked `Child` provenance.
 
@@ -225,10 +230,13 @@ Results are marked `Child` provenance.
   inside the session's sandbox (with enforcement on, in its own cgroup under the tool scope).
   Its environment is reduced to the inherited allowlist, so provider API keys and other secrets
   in bee's environment never reach it.
-- **`requires`.** When the plugin is called, bee proposes its `requires`, plus read access to its
-  own directory and permission to run its program, as a grant. Like a skill's `requires`, the
-  grant is bounded by the policy ceiling and put to the operator once. Anything beyond the
-  ceiling is refused.
+- **`requires`.** When the plugin is called, bee proposes exactly its `requires` as a grant, and
+  nothing else. Like a skill's `requires`, the grant is bounded by the policy ceiling and put to
+  the operator once. Anything beyond the ceiling is refused. Under a policy that enforces
+  filesystem or exec rules, list what the plugin needs to run, such as read access to its own
+  directory and its program in `exec`, in `requires` or in the policy. An exec grant is never
+  added to an empty `exec.allow`, because that would turn exec enforcement on and deny every
+  other program.
 - **`effect_class`.** This sets how bee treats the tool, including whether `codemode` can call
   it. Without it, the plugin is session control: callable directly, but never from scripts.
 - **Durable sessions.** A subprocess plugin is one tool call, so durable sessions journal it
@@ -244,6 +252,10 @@ bee plugin approve .bee/plugins/word_count            # shows the command and wh
 bee plugin approve .bee/plugins/word_count --revoke
 ```
 
-Approval is pinned to the exact content: the manifest and every file the command names. Changing
-any of them needs approving again. Approvals live in
+Approval is pinned to the exact content of every file in the plugin's directory, including
+helpers the command does not name. Changing, adding or removing any of them needs approving
+again. bee checks this when the plugin loads and again before each call. Files outside the
+directory are not covered, so a plugin that runs `/usr/bin/python3` trusts that interpreter as
+installed. A plugin directory may not hold symlinks or hard-linked files. Revoking needs no
+loadable plugin. Approvals live in
 `~/.config/bee/plugins/approved-project-plugins.json`.

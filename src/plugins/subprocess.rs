@@ -50,8 +50,11 @@ use crate::tools::runtime::{EffectClass, ToolFailure};
 use crate::tools::ToolResult;
 
 pub const RUNTIME: &str = "subprocess";
-/// Largest reply (stdout) a subprocess plugin may write.
+/// Most stdout a subprocess plugin may write.
 pub const OUTPUT_CAP: usize = 1024 * 1024;
+/// Largest reply (its `content`, `data` and `next_cursor`, as JSON) a plugin may return. Under the
+/// durable sessions' 64 KiB result limit, so a reply that runs is a reply that can be recorded.
+pub const REPLY_CAP: usize = 56 * 1024;
 /// Timeout when the manifest sets none.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// The operator's approvals of project subprocess plugins, in the user plugin directory.
@@ -76,7 +79,7 @@ pub struct Spec {
     pub command: Vec<String>,
     /// What a call proposes as a grant: `[requires]` plus the plugin's directory and program.
     pub requires: GrantDelta,
-    /// SHA-256 of the manifest and every plugin file the command names, for approvals.
+    /// SHA-256 of every file in the plugin directory ([`fingerprint`]), for approvals.
     pub fingerprint: String,
 }
 
@@ -98,6 +101,8 @@ fn effect_named(word: Option<&str>) -> Result<EffectClass, String> {
     })
 }
 
+/// Resolve a `./` command entry to a regular file inside `dir` (already canonical). Every
+/// component is checked, so a symlinked subdirectory cannot point outside.
 fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
     let rest = rel.trim_start_matches("./");
     let p = Path::new(rest);
@@ -106,19 +111,104 @@ fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
             "`{rel}` must name a file inside the plugin directory"
         ));
     }
-    let full = dir.join(p);
-    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("`{rel}`: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("`{rel}` must be a regular file, not a symlink"));
+    let mut cur = dir.to_path_buf();
+    for c in p.components() {
+        cur.push(c);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| format!("`{rel}`: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("`{rel}` must not go through a symlink"));
+        }
     }
-    Ok(full)
+    if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_file()) {
+        return Err(format!("`{rel}` must be a regular file"));
+    }
+    if !cur.canonicalize().is_ok_and(|c| c.starts_with(dir)) {
+        return Err(format!("`{rel}` resolves outside the plugin directory"));
+    }
+    Ok(cur)
 }
 
-/// Validate a subprocess manifest's runtime fields for the plugin in `dir`. `manifest` is the raw
-/// `tool.toml`, which the fingerprint covers.
+/// Most files, and bytes, a subprocess plugin's directory may hold: the fingerprint reads them all.
+const MAX_TREE_FILES: usize = 2000;
+const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// SHA-256 over every file in the plugin directory: relative paths in sorted order with their
+/// contents, streamed. A symlink anywhere, a hard-linked file (editable through its other name),
+/// or a tree past the caps is refused, so the fingerprint covers exactly what can run.
+pub fn fingerprint(dir: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    let mut files = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+            let path = e.path();
+            let ft = e
+                .file_type()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if ft.is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; a subprocess plugin's directory must hold only real files",
+                    path.display()
+                ));
+            } else if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                files.push(path);
+            }
+            if files.len() > MAX_TREE_FILES {
+                return Err(format!(
+                    "the plugin directory holds more than {MAX_TREE_FILES} files"
+                ));
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    for f in &files {
+        use std::os::unix::fs::MetadataExt;
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap_or(f)
+            .to_string_lossy()
+            .into_owned();
+        let mut file = std::fs::File::open(f).map_err(|e| format!("{rel}: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("{rel}: {e}"))?;
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "{rel} is hard-linked elsewhere; copy it so the plugin owns its files"
+            ));
+        }
+        total += meta.len();
+        if total > MAX_TREE_BYTES {
+            return Err(format!(
+                "the plugin directory holds more than {} MiB",
+                MAX_TREE_BYTES / (1024 * 1024)
+            ));
+        }
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(meta.len().to_le_bytes());
+        loop {
+            let n = file.read(&mut buf).map_err(|e| format!("{rel}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Validate a subprocess manifest's runtime fields for the plugin in `dir`.
 pub(super) fn spec(
     dir: &Path,
-    manifest: &str,
     command: Option<Vec<String>>,
     effect_class: Option<&str>,
     recovery: Option<&str>,
@@ -129,22 +219,17 @@ pub(super) fn spec(
         return Err("recovery must be \"never_replay\" (the only policy supported)".into());
     }
     let command = command.unwrap_or_default();
-    if command.is_empty() {
+    if command.first().is_none_or(|c| c.trim().is_empty()) {
         return Err("runtime = \"subprocess\" needs `command = [\"./run\", ...]`".into());
     }
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(manifest.as_bytes());
+    let fingerprint = fingerprint(&dir)?;
     let mut resolved = Vec::with_capacity(command.len());
     for (i, part) in command.iter().enumerate() {
         if part.starts_with("./") {
             let full = inside(&dir, part)?;
-            let bytes = std::fs::read(&full).map_err(|e| format!("`{part}`: {e}"))?;
-            hasher.update((part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
-            hasher.update(Sha256::digest(&bytes));
             if i == 0 {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = std::fs::metadata(&full).map(|m| m.permissions().mode());
@@ -163,6 +248,7 @@ pub(super) fn spec(
         }
     }
 
+    // Exactly what the manifest asks for; nothing is added on the plugin's behalf.
     let mut delta = GrantDelta::default();
     let req = requires.unwrap_or_default();
     for (path, word) in &req.filesystem {
@@ -187,30 +273,25 @@ pub(super) fn spec(
         }
         delta.net.push(n.clone());
     }
-    // The plugin must be able to read its own files and run its own program.
-    delta
-        .filesystem
-        .entry(dir.to_string_lossy().into_owned())
-        .or_insert(bee_core::Access::Read);
-    if Path::new(&resolved[0]).is_absolute() && !delta.exec.contains(&resolved[0]) {
-        delta.exec.push(resolved[0].clone());
-    }
     Ok((
         Spec {
             command: resolved,
             requires: delta,
-            fingerprint: format!("{:x}", hasher.finalize()),
+            fingerprint,
         },
         effect,
     ))
 }
 
-/// The operator's approvals: canonical plugin directory -> approved fingerprint.
-fn approvals(user_dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(user_dir.join(APPROVALS))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+/// The operator's approvals: canonical plugin directory -> approved fingerprint. A file that does
+/// not parse is an error, so a write never silently drops the approvals in it.
+fn approvals(user_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = user_dir.join(APPROVALS);
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display())),
+    }
 }
 
 /// Whether the operator approved the project subprocess plugin in `dir` with this exact content.
@@ -218,23 +299,37 @@ pub fn approved(dir: &Path, fingerprint: &str) -> bool {
     let (Some(user), Ok(dir)) = (super::user_dir(), dir.canonicalize()) else {
         return false;
     };
-    approvals(&user)
-        .get(dir.to_string_lossy().as_ref())
-        .is_some_and(|f| f == fingerprint)
+    approvals(&user).is_ok_and(|a| {
+        a.get(dir.to_string_lossy().as_ref())
+            .is_some_and(|f| f == fingerprint)
+    })
 }
 
-/// Record (or, with `revoke`, drop) the operator's approval of `dir` at `fingerprint`.
-pub fn set_approval(dir: &Path, fingerprint: &str, revoke: bool) -> Result<PathBuf, String> {
+/// The key an approval is stored under: the canonical directory, or, for one that no longer
+/// exists (revoking a deleted plugin), the absolute path as given.
+fn approval_key(dir: &Path) -> Result<String, String> {
+    match dir.canonicalize() {
+        Ok(d) => Ok(d.to_string_lossy().into_owned()),
+        Err(_) => std::path::absolute(dir)
+            .map(|d| d.to_string_lossy().into_owned())
+            .map_err(|e| format!("cannot resolve {}: {e}", dir.display())),
+    }
+}
+
+/// Record the operator's approval of `dir` at `fingerprint`, or with `None` withdraw it.
+pub fn set_approval(dir: &Path, fingerprint: Option<&str>) -> Result<PathBuf, String> {
     let user = super::user_dir().ok_or("no plugin directory: set HOME or XDG_CONFIG_HOME")?;
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-    let mut all = approvals(&user);
-    let key = dir.to_string_lossy().into_owned();
-    if revoke {
-        all.remove(&key);
-    } else {
-        all.insert(key, fingerprint.to_string());
+    let mut all = approvals(&user)?;
+    let key = approval_key(dir)?;
+    match fingerprint {
+        Some(f) => {
+            all.insert(key, f.to_string());
+        }
+        None => {
+            if all.remove(&key).is_none() {
+                return Err(format!("{} is not approved", dir.display()));
+            }
+        }
     }
     std::fs::create_dir_all(&user).map_err(|e| format!("cannot create {}: {e}", user.display()))?;
     let path = user.join(APPROVALS);
@@ -290,6 +385,25 @@ pub async fn run(
         Ok(b) => b,
         Err(e) => return ToolFailure::invalid_args(name, e.to_string()).into_tool_result(),
     };
+    // A repository's plugin runs only as approved: its files are checked again now, so a change
+    // made after the session loaded it (a pull, a checkout, a write) is never run.
+    if plugin.origin == super::Origin::Project {
+        let now = fingerprint(&plugin.dir);
+        if now.as_deref().ok() != Some(spec.fingerprint.as_str())
+            || !approved(&plugin.dir, &spec.fingerprint)
+        {
+            return ToolFailure::not_granted(
+                format!(
+                    "plugin `{name}` changed since it was approved; run `bee plugin approve {}` \
+                     after reviewing it",
+                    plugin.dir.display()
+                ),
+                None,
+            )
+            .into_tool_result()
+            .with_provenance(crate::provider::Provenance::Child);
+        }
+    }
     let budget = Duration::from_secs(plugin.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
     let run = crate::tools::exec::run_protocol(
         sandbox,
@@ -301,8 +415,24 @@ pub async fn run(
         OUTPUT_CAP,
     )
     .await;
+    use crate::tools::exec::ProtocolError;
     let result = match run {
-        Err(e) => {
+        Err(ProtocolError::TimedOut(d)) => ToolFailure {
+            kind: crate::tools::runtime::ToolFailureKind::Timeout,
+            message: format!("plugin `{name}` timed out after {}s", d.as_secs()),
+            retryable: true,
+            hint: None,
+        }
+        .into_tool_result(),
+        Err(ProtocolError::TooMuchOutput(cap)) => ToolFailure::execution_failed(
+            format!(
+                "plugin `{name}` wrote more than {} KiB to stdout",
+                cap / 1024
+            ),
+            false,
+        )
+        .into_tool_result(),
+        Err(ProtocolError::Spawn(e)) => {
             ToolFailure::execution_failed(format!("plugin `{name}`: {e}"), true).into_tool_result()
         }
         Ok(r) if r.code != Some(0) => ToolFailure::execution_failed(
@@ -333,7 +463,27 @@ pub async fn run(
 }
 
 fn reply_result(plugin: &super::Plugin, reply: Reply) -> ToolResult {
-    if let (Some(schema), false) = (&plugin.output_schema, reply.is_error) {
+    let size = reply.content.len()
+        + reply.data.as_ref().map_or(0, |d| d.to_string().len())
+        + reply
+            .next_cursor
+            .as_ref()
+            .map_or(0, |c| c.to_string().len());
+    if size > REPLY_CAP {
+        return ToolFailure::execution_failed(
+            format!(
+                "plugin `{}` returned a {} KiB reply; keep it under {} KiB and page the rest \
+                 with next_cursor",
+                plugin.name,
+                size / 1024,
+                REPLY_CAP / 1024
+            ),
+            false,
+        )
+        .into_tool_result();
+    }
+    let failed = reply.is_error || reply.failure.is_some();
+    if let (Some(schema), false) = (&plugin.output_schema, failed) {
         let checked = reply
             .data
             .clone()
@@ -349,7 +499,7 @@ fn reply_result(plugin: &super::Plugin, reply: Reply) -> ToolResult {
             .into_tool_result();
         }
     }
-    let mut out = if reply.is_error || reply.failure.is_some() {
+    let mut out = if failed {
         let mut r = ToolResult::error(reply.content);
         r.failure = reply.failure.map(Box::new);
         r
@@ -418,7 +568,7 @@ mod tests {
     const BASE: &str = "name = \"wc\"\ndescription = \"Count.\"\nruntime = \"subprocess\"\n";
 
     #[test]
-    fn a_subprocess_manifest_loads_with_its_requires_and_own_directory() {
+    fn a_subprocess_manifest_loads_with_exactly_its_requires() {
         let t = plugin_dir(&format!(
             "{BASE}command = [\"./run\", \"--fast\"]\neffect_class = \"read\"\n\
              [requires]\nfilesystem = {{ \"/usr/share\" = \"read\" }}\nnet = [\"example.com:443\"]\n"
@@ -426,17 +576,19 @@ mod tests {
         let p = load(t.path(), Origin::User).unwrap();
         assert_eq!(p.effect, EffectClass::PureRead);
         assert!(!p.is_script());
+        assert_eq!(p.floor(), crate::provider::Provenance::Child);
         let crate::plugins::Runtime::Subprocess(s) = &p.runtime else {
             panic!("subprocess")
         };
         let dir = t.path().canonicalize().unwrap();
         assert_eq!(s.command[0], dir.join("run").to_string_lossy());
         assert_eq!(s.command[1], "--fast");
-        assert_eq!(s.requires.exec, [s.command[0].clone()]);
+        // Nothing is added on the plugin's behalf: no exec rule, no directory grant.
+        assert!(s.requires.exec.is_empty());
         assert_eq!(s.requires.net, ["example.com:443"]);
-        assert!(s.requires.filesystem.contains_key("/usr/share"));
-        assert!(s.requires.filesystem.contains_key(dir.to_str().unwrap()));
+        assert_eq!(s.requires.filesystem.len(), 1);
         assert_eq!(s.fingerprint.len(), 64);
+        assert!(crate::plugins::manifest_toml(&p).is_err());
     }
 
     #[test]
@@ -450,6 +602,7 @@ mod tests {
     fn bad_subprocess_manifests_say_why() {
         for (extra, want) in [
             ("", "needs `command"),
+            ("command = [\"\"]\n", "needs `command"),
             ("command = [\"./missing\"]\n", "missing"),
             (
                 "command = [\"./../etc/passwd\"]\n",
@@ -499,24 +652,40 @@ mod tests {
         assert!(load(t.path(), Origin::User)
             .unwrap_err()
             .contains("symlink"));
+        // A symlinked subdirectory cannot carry the command outside.
+        let t = plugin_dir(&format!("{BASE}command = [\"./sub/sh\"]\n"));
+        std::os::unix::fs::symlink("/bin", t.path().join("sub")).unwrap();
+        assert!(load(t.path(), Origin::User)
+            .unwrap_err()
+            .contains("symlink"));
+        // A hard-linked file could be edited through its other name.
+        let t = plugin_dir(&format!("{BASE}command = [\"./run\"]\n"));
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::hard_link(t.path().join("run"), outside.path().join("alias")).unwrap();
+        assert!(load(t.path(), Origin::User)
+            .unwrap_err()
+            .contains("hard-linked"));
     }
 
     #[test]
-    fn the_fingerprint_follows_the_files_the_command_names() {
+    fn the_fingerprint_covers_every_file_in_the_directory() {
         let t = plugin_dir(&format!("{BASE}command = [\"./run\"]\n"));
-        let fp = |d: &Path| match load(d, Origin::User).unwrap().runtime {
-            crate::plugins::Runtime::Subprocess(s) => s.fingerprint,
-            crate::plugins::Runtime::Script => unreachable!(),
-        };
-        let before = fp(t.path());
-        assert_eq!(before, fp(t.path()));
-        std::fs::write(t.path().join("run"), "#!/bin/sh\necho changed\n").unwrap();
-        assert_ne!(before, fp(t.path()));
+        let before = fingerprint(t.path()).unwrap();
+        assert_eq!(before, fingerprint(t.path()).unwrap());
+        // A helper the command never names still changes it.
+        std::fs::create_dir(t.path().join("lib")).unwrap();
+        std::fs::write(t.path().join("lib/helper.sh"), "echo hi\n").unwrap();
+        let with_helper = fingerprint(t.path()).unwrap();
+        assert_ne!(before, with_helper);
+        std::fs::write(t.path().join("lib/helper.sh"), "echo changed\n").unwrap();
+        assert_ne!(with_helper, fingerprint(t.path()).unwrap());
     }
 
     #[tokio::test]
     async fn the_escalation_hook_proposes_only_subprocess_requires() {
-        let t = plugin_dir(&format!("{BASE}command = [\"./run\"]\n"));
+        let t = plugin_dir(&format!(
+            "{BASE}command = [\"./run\"]\n[requires]\nnet = [\"example.com:443\"]\n"
+        ));
         let p = load(t.path(), Origin::User).unwrap();
         let hook = PluginEscalationHook::new([&p]).unwrap();
         let call = |name: &str| crate::provider::ToolCall {
@@ -527,7 +696,7 @@ mod tests {
         };
         let c = call("wc");
         match hook.on_event(&StepEvent::BeforeToolCall(&c)).await {
-            Flow::Escalate(d) => assert!(!d.filesystem.is_empty()),
+            Flow::Escalate(d) => assert_eq!(d.net, ["example.com:443"]),
             other => panic!("expected a grant proposal, got {other:?}"),
         }
         let c = call("read_file");

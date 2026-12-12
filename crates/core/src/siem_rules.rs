@@ -3136,7 +3136,10 @@ fn parse_yaml_seq(
         && is_yaml_seq_line(&lines[*pos].text)
     {
         let line_no = lines[*pos].line_no;
-        let rest = lines[*pos].text.strip_prefix('-').unwrap().trim_start();
+        let Some(after_dash) = lines[*pos].text.strip_prefix('-') else {
+            break;
+        };
+        let rest = after_dash.trim_start();
         let item_indent = base_indent + 2;
         *pos += 1;
 

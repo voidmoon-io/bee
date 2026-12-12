@@ -1350,7 +1350,9 @@ pub fn parse_logfmt_line(line: &str) -> BTreeMap<String, serde_json::Value> {
                     i += 1;
                     break;
                 } else {
-                    let ch = line[i..].chars().next().unwrap();
+                    let Some(ch) = line[i..].chars().next() else {
+                        break;
+                    };
                     s.push(ch);
                     i += ch.len_utf8();
                 }
@@ -1364,7 +1366,9 @@ pub fn parse_logfmt_line(line: &str) -> BTreeMap<String, serde_json::Value> {
                     i += 1;
                     break;
                 }
-                let ch = line[i..].chars().next().unwrap();
+                let Some(ch) = line[i..].chars().next() else {
+                    break;
+                };
                 s.push(ch);
                 i += ch.len_utf8();
             }

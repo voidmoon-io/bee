@@ -547,6 +547,12 @@ pub trait Tool: Send + Sync {
     fn mcp_server(&self) -> Option<&str> {
         None
     }
+    /// Whether this MCP tool runs over a local stdio transport, whose kernel audit is attributed
+    /// by server `tgid` and therefore must stay sequential. Remote MCP tools override this to
+    /// `false` so read-only remote MCP calls may execute concurrently.
+    fn is_stdio_mcp(&self) -> bool {
+        self.mcp_server().is_some()
+    }
     /// Declarative effect class governing default recovery, parallelism, idempotency, and
     /// codemode catalog membership. Defaults to [`runtime::EffectClass::SessionControl`]
     /// (fail-closed): tools must opt in explicitly to enter the guest codemode catalog.
@@ -1105,6 +1111,11 @@ impl ToolRegistry {
     /// The MCP server tool `name` forwards to, if it is an MCP tool (024 FR-027).
     pub fn mcp_server(&self, name: &str) -> Option<&str> {
         self.tools.get(name).and_then(|t| t.mcp_server())
+    }
+
+    /// Whether `name` is a local stdio MCP tool (shares per-server `tgid` audit attribution).
+    pub fn is_stdio_mcp(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.is_stdio_mcp())
     }
 
     /// The schemas for all directly advertised tools, in stable name order.

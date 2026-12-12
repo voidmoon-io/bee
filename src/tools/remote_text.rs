@@ -115,6 +115,7 @@ pub fn run(tool: &str, label: &str, text: &str, op: &Op) -> Result<Outcome, Tool
                 old_string: a.old_string.clone(),
                 new_string: a.new_string.clone(),
                 replace_all: a.replace_all,
+                edits: None,
                 structured_output: false,
             };
             match fileops::apply(text, &req) {

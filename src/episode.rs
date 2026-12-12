@@ -489,7 +489,7 @@ pub async fn run_loop(
                 }
             }
         }
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(p) => p,
             Err(e) => {
                 status = EpisodeStatus::ContextExhausted { detail: e.detail };
@@ -506,10 +506,24 @@ pub async fn run_loop(
             }
         }
 
-        let call_start = Instant::now();
-        let turn =
+        let mut overflow_retried = false;
+        let turn = loop {
+            let call_start = Instant::now();
             match complete_with_retry(model, &convo, &schemas, opts.max_retries, deadline).await {
-                Ok(t) => t,
+                Ok(t) => {
+                    // Non-streaming path, so no time-to-first-token — record the whole round-trip as latency.
+                    if let Some(rec) = &opts.metrics {
+                        rec.record(
+                            model.id(),
+                            t.usage.unwrap_or_default(),
+                            ms_since(call_start),
+                            None,
+                            stop_label(&t.stop),
+                            "ok",
+                        );
+                    }
+                    break Some(t);
+                }
                 Err(detail) => {
                     if let Some(rec) = &opts.metrics {
                         rec.record(
@@ -521,6 +535,62 @@ pub async fn run_loop(
                             "error",
                         );
                     }
+                    if Instant::now() >= deadline {
+                        status = EpisodeStatus::Timeout;
+                        break None;
+                    }
+                    if crate::context::is_context_overflow(&detail) && !overflow_retried {
+                        overflow_retried = true;
+                        let (compacted, emergency_usage) = ctx
+                            .emergency_compact(&mut convo, &schemas, model, deadline, index)
+                            .await;
+                        let mut emergency_structural = false;
+                        for e in ctx.take_events() {
+                            if matches!(
+                                e.kind,
+                                crate::transcript::CompactionKind::Summarized
+                                    | crate::transcript::CompactionKind::Removed
+                            ) {
+                                emergency_structural = true;
+                            }
+                            emit(
+                                opts,
+                                format!(
+                                    "  {}",
+                                    crate::context::describe(&e, ctx.budget().tokens())
+                                ),
+                            );
+                            compactions.push(e);
+                        }
+                        if emergency_structural {
+                            if let Some(ref digest) = lessons_digest {
+                                if convo.ensure_lessons_digest(digest) {
+                                    emit(
+                                        opts,
+                                        "  lessons: re-injected harness digest after compaction",
+                                    );
+                                    turn_notes
+                                        .push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+                                }
+                            }
+                        }
+                        if let Some(u) = emergency_usage {
+                            usage_total = Some(usage_total.map_or(u, |acc| acc + u));
+                            summary_usage = Some(summary_usage.map_or(u, |acc| acc + u));
+                            if let Some(cap) = &opts.spend {
+                                cap.record(model.id(), &u);
+                            }
+                        }
+                        if compacted && Instant::now() < deadline {
+                            prepared.sent_bytes =
+                                crate::context::budget::estimate_bytes(&convo, &schemas);
+                            emit(
+                                opts,
+                                "  context: emergency compaction after provider length error; retrying turn",
+                            );
+                            continue;
+                        }
+                    }
                     // A provider refusal for length means the estimate ran low: report it as the
                     // budget it is, not as a provider fault (plan risk 2).
                     status = if Instant::now() >= deadline {
@@ -530,20 +600,13 @@ pub async fn run_loop(
                     } else {
                         EpisodeStatus::ApiError { detail }
                     };
-                    break;
+                    break None;
                 }
-            };
-        // Non-streaming path, so no time-to-first-token — record the whole round-trip as latency.
-        if let Some(rec) = &opts.metrics {
-            rec.record(
-                model.id(),
-                turn.usage.unwrap_or_default(),
-                ms_since(call_start),
-                None,
-                stop_label(&turn.stop),
-                "ok",
-            );
-        }
+            }
+        };
+        let Some(turn) = turn else {
+            break;
+        };
 
         ctx.observe(prepared.sent_bytes, turn.usage.as_ref());
         if let (Some(cap), Some(u)) = (&opts.spend, &turn.usage) {

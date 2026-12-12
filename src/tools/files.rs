@@ -236,13 +236,18 @@ impl Tool for ReadFile {
 #[derive(Deserialize)]
 struct EditArgs {
     path: String,
-    old_string: String,
-    new_string: String,
     #[serde(default)]
-    replace_all: bool,
+    old_string: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    replace_all: Option<bool>,
+    #[serde(default)]
+    edits: Option<Vec<crate::fileops::EditItem>>,
 }
 
-/// `{ path, old_string, new_string, replace_all? }` → `bee file-worker` with an edit request on stdin.
+/// `{ path, old_string, new_string, replace_all? }` or `{ path, edits: [...] }` → `bee file-worker`
+/// with an edit request on stdin.
 pub struct EditFile;
 
 #[async_trait::async_trait]
@@ -257,25 +262,44 @@ impl Tool for EditFile {
         ToolSchema {
             name: "edit_file".to_string(),
             description:
-                "Replace an exact string in an existing file. `old_string` must match the \
-                          file exactly (including whitespace and indentation) and, unless \
-                          `replace_all` is set, exactly once — include enough surrounding lines to \
-                          make it unique. Idempotent: repeating an edit that already landed changes \
-                          nothing and reports `unchanged`. Prefer this to write_file for changing \
-                          part of a file."
+                "Replace one or more exact strings in an existing file. Pass either top-level \
+                 `old_string`/`new_string` (with optional `replace_all`) OR an ordered `edits` \
+                 array of `{ old_string, new_string, replace_all? }` applied atomically \
+                 all-or-nothing in memory before writing once. `old_string` must match the file \
+                 exactly (including whitespace and indentation) and, unless `replace_all` is set, \
+                 exactly once — include enough surrounding lines to make it unique. Idempotent: \
+                 repeating an edit that already landed changes nothing and reports `unchanged`. \
+                 Prefer this to write_file for changing part of a file."
                     .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File to edit." },
-                    "old_string": { "type": "string", "description": "Exact text to replace." },
-                    "new_string": { "type": "string", "description": "Replacement text." },
+                    "old_string": { "type": "string", "description": "Exact text to replace (mutually exclusive with `edits`)." },
+                    "new_string": { "type": "string", "description": "Replacement text (mutually exclusive with `edits`)." },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "Replace every occurrence instead of requiring exactly one."
+                        "description": "Replace every occurrence instead of requiring exactly one (mutually exclusive with `edits`)."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Ordered list of edits applied atomically in memory (mutually exclusive with top-level `old_string`/`new_string`).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string", "description": "Exact text to replace." },
+                                "new_string": { "type": "string", "description": "Replacement text." },
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": "Replace every occurrence instead of requiring exactly one."
+                                }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
                     }
                 },
-                "required": ["path", "old_string", "new_string"]
+                "required": ["path"]
             }),
         }
     }
@@ -284,14 +308,51 @@ impl Tool for EditFile {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("edit_file", e),
         };
-        let path = args.path.clone();
-        let req = EditRequest {
-            path: args.path,
-            old_string: args.old_string,
-            new_string: args.new_string,
-            replace_all: args.replace_all,
-            structured_output: true,
+        let req = match args.edits {
+            Some(edits) => {
+                if args.old_string.is_some()
+                    || args.new_string.is_some()
+                    || args.replace_all.is_some()
+                {
+                    return ToolResult::invalid_args(
+                        "edit_file",
+                        "`edits` is mutually exclusive with top-level `old_string`, `new_string`, and `replace_all`",
+                    );
+                }
+                if edits.is_empty() {
+                    return ToolResult::invalid_args(
+                        "edit_file",
+                        "`edits` must contain at least one edit",
+                    );
+                }
+                EditRequest {
+                    path: args.path.clone(),
+                    old_string: String::new(),
+                    new_string: String::new(),
+                    replace_all: false,
+                    edits: Some(edits),
+                    structured_output: true,
+                }
+            }
+            None => {
+                let (Some(old_string), Some(new_string)) = (args.old_string, args.new_string)
+                else {
+                    return ToolResult::invalid_args(
+                        "edit_file",
+                        "provide either (`old_string` and `new_string`) or `edits`",
+                    );
+                };
+                EditRequest {
+                    path: args.path.clone(),
+                    old_string,
+                    new_string,
+                    replace_all: args.replace_all.unwrap_or(false),
+                    edits: None,
+                    structured_output: true,
+                }
+            }
         };
+        let path = args.path;
         let (mut res, _, _) =
             run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
         if !res.is_error {

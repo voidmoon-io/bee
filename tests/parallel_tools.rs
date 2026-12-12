@@ -717,3 +717,199 @@ async fn repl_fans_out_consecutive_task_calls_concurrently_in_order() {
     assert!(results[1].contains("child-done:fast-1"), "{}", results[1]);
     assert!(results[2].contains("child-done:fast-2"), "{}", results[2]);
 }
+
+struct CodemodeParRead {
+    probe: Arc<ConcurrencyProbe>,
+}
+
+#[async_trait]
+impl Tool for CodemodeParRead {
+    fn name(&self) -> &'static str {
+        "cm_par_read"
+    }
+
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "cm_par_read".into(),
+            description: "parallel-safe codemode reader".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "delay_ms": { "type": "integer" },
+                    "taint": { "type": "boolean" }
+                },
+                "required": ["id"]
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        let label = arguments["id"].as_str().unwrap_or("?").to_string();
+        let delay_ms = arguments["delay_ms"].as_u64().unwrap_or(60);
+        let taint = arguments["taint"].as_bool().unwrap_or(false);
+        self.probe.enter(&label);
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        self.probe.leave(&label);
+        let mut res = ToolResult::ok(format!("ok:{label}"));
+        if taint {
+            res = res.with_provenance(bee::provider::Provenance::Remote {
+                source: "mcp:par".into(),
+            });
+        }
+        res
+    }
+}
+
+struct CodemodeBarrierWrite {
+    probe: Arc<ConcurrencyProbe>,
+    observed_in_flight: Arc<Mutex<Vec<usize>>>,
+}
+
+#[async_trait]
+impl Tool for CodemodeBarrierWrite {
+    fn name(&self) -> &'static str {
+        "cm_barrier_write"
+    }
+
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::ExternalEffect
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "cm_barrier_write".into(),
+            description: "serial barrier tool inside codemode".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        let label = arguments["id"].as_str().unwrap_or("w").to_string();
+        let in_flight = self.probe.in_flight.load(Ordering::SeqCst);
+        self.observed_in_flight.lock().unwrap().push(in_flight);
+        self.probe.enter(&label);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        self.probe.leave(&label);
+        ToolResult::ok(format!("barrier:{label}"))
+    }
+}
+
+#[tokio::test]
+async fn codemode_promise_all_parallelizes_reads_across_barriers_and_merges_provenance() {
+    let script = r#"
+const res = await Promise.all([
+    tools.cm_par_read({ id: "a", delay_ms: 80 }),
+    tools.cm_par_read({ id: "b", delay_ms: 80 }),
+    tools.cm_barrier_write({ id: "w" }),
+    tools.cm_par_read({ id: "c", delay_ms: 20, taint: true }),
+]);
+return res.map((r) => r.text);
+"#;
+
+    // 1. Exercise `execute_in_memory_level` via `ToolRegistry::execute`.
+    {
+        let probe = Arc::new(ConcurrencyProbe::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = bee::tools::registry_for(&["codemode".into()], None);
+        reg.insert(Box::new(CodemodeParRead {
+            probe: probe.clone(),
+        }));
+        reg.insert(Box::new(CodemodeBarrierWrite {
+            probe: probe.clone(),
+            observed_in_flight: observed.clone(),
+        }));
+        let sb = Sandbox::host(vec![]);
+        let res = reg
+            .execute(
+                &ToolCall {
+                    id: "cm-mem".into(),
+                    name: "codemode".into(),
+                    arguments: json!({ "source": script }),
+                    signature: None,
+                },
+                &sb,
+            )
+            .await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.data, Some(json!(["ok:a", "ok:b", "barrier:w", "ok:c"])));
+        assert!(
+            probe.max() >= 2,
+            "expected concurrent Promise.all execution in execute_in_memory_level, max={}",
+            probe.max()
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![0],
+            "barrier_write must run with zero concurrent reads in flight"
+        );
+        assert_eq!(
+            res.provenance,
+            bee::provider::Provenance::Remote {
+                source: "mcp:par".into()
+            }
+        );
+    }
+
+    // 2. Exercise `run_codemode_in_call` via `bee::call::run_call`.
+    {
+        let probe = Arc::new(ConcurrencyProbe::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = bee::tools::registry_for(&["codemode".into()], None);
+        reg.insert(Box::new(CodemodeParRead {
+            probe: probe.clone(),
+        }));
+        reg.insert(Box::new(CodemodeBarrierWrite {
+            probe: probe.clone(),
+            observed_in_flight: observed.clone(),
+        }));
+        let mut sb = Sandbox::host(vec![]);
+        let call = ToolCall {
+            id: "cm-call".into(),
+            name: "codemode".into(),
+            arguments: json!({ "source": script }),
+            signature: None,
+        };
+        let outcome = bee::call::run_call(
+            bee::call::CallInput {
+                call: &call,
+                turn: 1,
+                origin: bee::sandbox::CallOrigin::Tool,
+                timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+            },
+            &mut sb,
+            &mut reg,
+            None,
+        )
+        .await;
+        assert!(!outcome.result.is_error, "{}", outcome.result.content);
+        assert_eq!(
+            outcome.result.data,
+            Some(json!(["ok:a", "ok:b", "barrier:w", "ok:c"]))
+        );
+        assert!(
+            probe.max() >= 2,
+            "expected concurrent Promise.all execution in run_codemode_in_call, max={}",
+            probe.max()
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![0],
+            "barrier_write must run with zero concurrent reads in flight"
+        );
+        assert_eq!(
+            outcome.result.provenance,
+            bee::provider::Provenance::Remote {
+                source: "mcp:par".into()
+            }
+        );
+    }
+}

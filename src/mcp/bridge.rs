@@ -46,25 +46,39 @@ use crate::tools::ToolRegistry;
 
 use super::config::{McpServerConfig, McpTransport};
 use super::policy::McpPolicy;
-use super::proxy::{tool_schema, McpListResourcesProxy, McpReadResourceProxy, McpToolProxy};
-use super::transport::{build_remote_http_client, spawn_stdio};
+use super::proxy::{
+    is_read_only_annotation, tool_schema, McpListResourcesProxy, McpReadResourceProxy, McpToolProxy,
+};
+use super::transport::{build_remote_http_client, spawn_stdio_with_stderr, StderrTail};
 
 /// Stdio spawn + `initialize` handshake budget (NFR-005).
 const STDIO_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Remote TCP + TLS + `initialize` handshake budget (NFR-005).
 const REMOTE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A server's current tools: `(bare_name, namespaced_schema)`. Shared between the server's
-/// [`NotifyHandler`] (which refreshes it on `tools/list_changed`) and the bridge (which reads it to
-/// (re-)register proxies).
-type SharedTools = Arc<Mutex<Vec<(String, ToolSchema)>>>;
+/// One discovered MCP tool after filtering: bare name, namespaced schema, and whether its
+/// [`rmcp::model::ToolAnnotations`] mark it read-only and non-destructive.
+#[derive(Clone)]
+struct DiscoveredTool {
+    bare_name: String,
+    schema: ToolSchema,
+    read_only: bool,
+}
+
+/// A server's current tools. Shared between the server's [`NotifyHandler`] (which refreshes it on
+/// `tools/list_changed`) and the bridge (which reads it to (re-)register proxies).
+type SharedTools = Arc<Mutex<Vec<DiscoveredTool>>>;
 
 /// Apply `allowed_tools`/`denied_tools` (FR-039) and namespace the surviving schemas (FR-036).
-fn filter_tools(cfg: &McpServerConfig, tools: &[RmcpTool]) -> Vec<(String, ToolSchema)> {
+fn filter_tools(cfg: &McpServerConfig, tools: &[RmcpTool]) -> Vec<DiscoveredTool> {
     tools
         .iter()
         .filter(|t| cfg.tool_allowed(&t.name))
-        .map(|t| (t.name.to_string(), tool_schema(&cfg.name, t)))
+        .map(|t| DiscoveredTool {
+            bare_name: t.name.to_string(),
+            schema: tool_schema(&cfg.name, t),
+            read_only: is_read_only_annotation(t.annotations.as_ref()),
+        })
         .collect()
 }
 
@@ -74,15 +88,15 @@ fn filter_tools(cfg: &McpServerConfig, tools: &[RmcpTool]) -> Vec<(String, ToolS
 fn resource_tools_enabled(
     cfg: &McpServerConfig,
     has_resources: bool,
-    tools: &[(String, ToolSchema)],
+    tools: &[DiscoveredTool],
 ) -> (bool, bool) {
     if !has_resources {
         return (false, false);
     }
     let list_ok = cfg.tool_allowed("list_resources")
-        && !tools.iter().any(|(bare, _)| bare == "list_resources");
+        && !tools.iter().any(|t| t.bare_name == "list_resources");
     let read_ok =
-        cfg.tool_allowed("read_resource") && !tools.iter().any(|(bare, _)| bare == "read_resource");
+        cfg.tool_allowed("read_resource") && !tools.iter().any(|t| t.bare_name == "read_resource");
     (list_ok, read_ok)
 }
 
@@ -103,14 +117,18 @@ impl ClientHandler for NotifyHandler {
         let deadline = tokio::time::Instant::now() + STDIO_STARTUP_TIMEOUT;
         match discover_tools(&context.peer, deadline).await {
             Ok(tools) => {
-                *self.tools.lock().expect("mcp tools lock") = filter_tools(&self.cfg, &tools)
+                *self.tools.lock().expect("mcp tools lock") = filter_tools(&self.cfg, &tools);
+                self.dirty.store(true, Ordering::SeqCst);
             }
             Err(error) => {
-                self.tools.lock().expect("mcp tools lock").clear();
-                eprintln!("MCP tool refresh failed for {}: {error}", self.cfg.name);
+                // Retain the last known good tool list on transient refresh failure instead of
+                // wiping all tools for this server.
+                eprintln!(
+                    "MCP tool refresh failed for {} (retaining last known good tool list): {error}",
+                    self.cfg.name
+                );
             }
         }
-        self.dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -221,6 +239,8 @@ pub struct ConnectedServer {
     /// The stdio child's `tgid`, for attributing its kernel events in host mode (FR-027). `None`
     /// for a remote server or one that never connected.
     tgid: Option<u32>,
+    /// Bounded stderr tail captured from a stdio child process for crash/disconnect diagnostics.
+    stderr: Option<StderrTail>,
 }
 
 impl ConnectedServer {
@@ -317,6 +337,7 @@ impl McpBridge {
             let tools = srv.tools.lock().expect("mcp tools lock").clone();
             let (list_ok, read_ok) = resource_tools_enabled(&srv.config, srv.has_resources, &tools);
             let codemode = srv.config.codemode;
+            let remote = !matches!(srv.config.transport, McpTransport::Stdio);
             let insert_proxy = |registry: &mut ToolRegistry, proxy: Box<dyn crate::tools::Tool>| {
                 if codemode {
                     registry.insert_codemode_only(proxy);
@@ -324,16 +345,29 @@ impl McpBridge {
                     registry.insert(proxy);
                 }
             };
-            for (bare, schema) in tools {
-                let proxy = McpToolProxy::new(name, bare, schema, handle.peer.clone(), timeout);
+            for tool in tools {
+                let proxy = McpToolProxy::new(
+                    name,
+                    tool.bare_name,
+                    tool.schema,
+                    handle.peer.clone(),
+                    timeout,
+                )
+                .with_read_only(tool.read_only)
+                .with_remote(remote)
+                .with_stderr(srv.stderr.clone());
                 insert_proxy(registry, Box::new(proxy));
             }
             if list_ok {
-                let proxy = McpListResourcesProxy::new(name, handle.peer.clone(), timeout);
+                let proxy = McpListResourcesProxy::new(name, handle.peer.clone(), timeout)
+                    .with_remote(remote)
+                    .with_stderr(srv.stderr.clone());
                 insert_proxy(registry, Box::new(proxy));
             }
             if read_ok {
-                let proxy = McpReadResourceProxy::new(name, handle.peer.clone(), timeout);
+                let proxy = McpReadResourceProxy::new(name, handle.peer.clone(), timeout)
+                    .with_remote(remote)
+                    .with_stderr(srv.stderr.clone());
                 insert_proxy(registry, Box::new(proxy));
             }
         }
@@ -421,6 +455,7 @@ fn failed_server(cfg: &McpServerConfig, why: String) -> ConnectedServer {
         handle: None,
         child_sandbox: None,
         tgid: None,
+        stderr: None,
     }
 }
 
@@ -460,6 +495,7 @@ async fn finalize_connection(
         }),
         child_sandbox: None,
         tgid: None,
+        stderr: None,
     }
 }
 
@@ -501,28 +537,48 @@ async fn connect_stdio(
         Err(e) => return failed_server(cfg, format!("mcp scope setup failed: {e}")),
     };
     let exec_sandbox = child_sandbox.as_ref().unwrap_or(sandbox);
-    let (transport, tgid) = match spawn_stdio(exec_sandbox, cfg) {
+    let (transport, tgid, stderr) = match spawn_stdio_with_stderr(exec_sandbox, cfg) {
         Ok(t) => t,
         Err(e) => return failed_server(cfg, e),
     };
     let (handler, shared) = handler_for(cfg, dirty);
     let running = match tokio::time::timeout_at(deadline, handler.serve(transport)).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return failed_server(cfg, format!("initialize failed: {e}")),
+        Ok(Err(e)) => {
+            let suffix = stderr
+                .format_suffix_settled(Duration::from_millis(50))
+                .await;
+            return failed_server(cfg, format!("initialize failed: {e}{suffix}"));
+        }
         Err(_) => {
+            let suffix = stderr
+                .format_suffix_settled(Duration::from_millis(50))
+                .await;
             return failed_server(
                 cfg,
                 format!(
-                    "initialize timed out (>{}s)",
+                    "initialize timed out (>{}s){suffix}",
                     STDIO_STARTUP_TIMEOUT.as_secs()
                 ),
-            )
+            );
         }
     };
     let mut server = finalize_connection(cfg, running, shared, deadline).await;
-    if matches!(server.status, ServerStatus::Connected) {
-        server.tgid = tgid;
-        server.child_sandbox = child_sandbox;
+    match &mut server.status {
+        ServerStatus::Connected => {
+            server.tgid = tgid;
+            server.child_sandbox = child_sandbox;
+            server.stderr = Some(stderr);
+        }
+        ServerStatus::Failed(why) => {
+            let suffix = stderr
+                .format_suffix_settled(Duration::from_millis(50))
+                .await;
+            if !suffix.is_empty() {
+                why.push_str(&suffix);
+            }
+        }
+        ServerStatus::Disconnected => {}
     }
     server
 }
@@ -870,5 +926,160 @@ mod tests {
         assert!(reg.contains("mcp_describe_tool"));
         assert!(cm_bridge.summary().contains("[codemode]"));
         cm_bridge.teardown();
+    }
+
+    #[tokio::test]
+    async fn on_tool_list_changed_retains_last_known_good_tools_on_transient_failure() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(8192);
+        let refresh_failed = Arc::new(tokio::sync::Notify::new());
+        let refresh_failed_srv = refresh_failed.clone();
+
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            let mut lines = BufReader::new(read).lines();
+            let mut list_calls = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id") else { continue };
+                let resp = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": { "listChanged": true } },
+                            "serverInfo": { "name": "flaky", "version": "1.0" }
+                        }
+                    }),
+                    "tools/list" => {
+                        list_calls += 1;
+                        if list_calls == 1 {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "alpha",
+                                        "inputSchema": { "type": "object" },
+                                        "annotations": { "readOnlyHint": true }
+                                    }]
+                                }
+                            })
+                        } else {
+                            refresh_failed_srv.notify_one();
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32603, "message": "transient backend error" }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                if write
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = write.flush().await;
+                if req["method"] == "tools/list" && list_calls == 1 {
+                    let notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    });
+                    let _ = write.write_all(format!("{notif}\n").as_bytes()).await;
+                    let _ = write.flush().await;
+                }
+            }
+        });
+
+        let cfg = McpServerConfig {
+            name: "flaky".into(),
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: vec![],
+            env: Default::default(),
+            url: Some("https://example.invalid/mcp".into()),
+            token_env: None,
+            auth: None,
+            oauth: None,
+            allowed_tools: None,
+            denied_tools: None,
+            codemode: false,
+        };
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (handler, shared) = handler_for(&cfg, dirty.clone());
+        let running = handler.serve(client).await.unwrap();
+        let connected = finalize_connection(
+            &cfg,
+            running,
+            shared.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(connected.tool_count(), 1);
+
+        // Wait for the server to answer the refresh request with an error, then let the handler finish.
+        tokio::time::timeout(Duration::from_secs(2), refresh_failed.notified())
+            .await
+            .expect("refresh should be attempted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let kept = shared.lock().expect("mcp tools lock").clone();
+        assert_eq!(
+            kept.len(),
+            1,
+            "transient refresh failure must keep last known good tools"
+        );
+        assert_eq!(kept[0].bare_name, "alpha");
+        assert!(
+            kept[0].read_only,
+            "readOnlyHint annotation must be preserved"
+        );
+        assert!(
+            !dirty.load(Ordering::SeqCst),
+            "failed refresh should not mark bridge dirty"
+        );
+        drop(connected);
+    }
+
+    #[tokio::test]
+    async fn connect_stdio_includes_stderr_tail_on_startup_failure() {
+        let policy = McpPolicy {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                name: "broken".into(),
+                transport: McpTransport::Stdio,
+                command: Some("sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "echo 'fatal mcp boot error' >&2; exit 1".into(),
+                ],
+                env: Default::default(),
+                url: None,
+                token_env: None,
+                auth: None,
+                oauth: None,
+                allowed_tools: None,
+                denied_tools: None,
+                codemode: false,
+            }],
+            ..Default::default()
+        };
+        let bridge = McpBridge::connect(policy, &Sandbox::host(vec![])).await;
+        let (_, srv) = bridge.servers().next().expect("server recorded");
+        match srv.status() {
+            ServerStatus::Failed(why) => {
+                assert!(
+                    why.contains("fatal mcp boot error"),
+                    "expected stderr tail in startup error, got: {why}"
+                );
+            }
+            other => panic!("expected Failed status, got {other:?}"),
+        }
+        bridge.teardown();
     }
 }

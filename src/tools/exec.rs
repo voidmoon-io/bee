@@ -346,6 +346,7 @@ async fn capture(
             cap,
             protocol,
             cwd: None,
+            isolate_home: false,
             parent_death: false,
             stream: None,
             keep_tail: false,
@@ -361,6 +362,8 @@ struct CaptureOptions<'a, 'b> {
     cap: usize,
     protocol: bool,
     cwd: Option<PathBuf>,
+    /// When `true` and `cwd` is set, also redirect `HOME` and `TMPDIR` to `cwd` (probe scratch dir).
+    isolate_home: bool,
     parent_death: bool,
     stream: Option<&'a ToolOutputSink<'b>>,
     /// Keep each stream's ending as well as its start when it overflows (see [`drain`]).
@@ -382,6 +385,7 @@ struct Deadline<'a> {
 struct SpawnOptions {
     stdin: bool,
     cwd: Option<PathBuf>,
+    isolate_home: bool,
     parent_death: bool,
     env: Vec<(String, String)>,
 }
@@ -417,6 +421,7 @@ fn spawn_child<'a>(
     let SpawnOptions {
         stdin,
         cwd,
+        isolate_home,
         parent_death,
         env,
     } = options;
@@ -444,11 +449,10 @@ fn spawn_child<'a>(
         }
     }
     if let Some(cwd) = cwd {
-        command
-            .current_dir(&cwd)
-            .env("TMPDIR", &cwd)
-            .env("HOME", &cwd)
-            .env("PWD", &cwd);
+        command.current_dir(&cwd).env("PWD", &cwd);
+        if isolate_home {
+            command.env("TMPDIR", &cwd).env("HOME", &cwd);
+        }
     }
     command.envs(env);
     command
@@ -498,6 +502,7 @@ async fn capture_with(
         cap,
         protocol,
         cwd,
+        isolate_home,
         parent_death,
         stream,
         keep_tail,
@@ -516,6 +521,7 @@ async fn capture_with(
         SpawnOptions {
             stdin: input.is_some(),
             cwd,
+            isolate_home,
             parent_death,
             env,
         },
@@ -652,10 +658,21 @@ impl GroupKiller {
 
 /// Start `program` as a background child of `sandbox`, through the same spawn path as a foreground
 /// call ([`spawn_owned`]).
+#[allow(dead_code)]
 pub(crate) fn spawn_background(
     sandbox: &Sandbox,
     program: &str,
     args: &[String],
+) -> io::Result<BackgroundChild> {
+    spawn_background_with_cwd(sandbox, program, args, None)
+}
+
+/// [`spawn_background`], optionally starting in `cwd`.
+pub(crate) fn spawn_background_with_cwd(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cwd: Option<PathBuf>,
 ) -> io::Result<BackgroundChild> {
     let Spawned {
         owner,
@@ -668,7 +685,8 @@ pub(crate) fn spawn_background(
         args,
         SpawnOptions {
             stdin: false,
-            cwd: None,
+            cwd,
+            isolate_home: false,
             parent_death: true,
             env: Vec::new(),
         },
@@ -728,6 +746,7 @@ pub async fn run_child_with_env(
                 cap,
                 protocol: false,
                 cwd: None,
+                isolate_home: false,
                 parent_death: false,
                 stream: None,
                 keep_tail: false,
@@ -761,6 +780,7 @@ pub async fn run_child_streaming(
                 cap,
                 protocol: false,
                 cwd: None,
+                isolate_home: false,
                 parent_death: false,
                 stream: sink,
                 keep_tail: false,
@@ -800,6 +820,19 @@ pub async fn run_shell_streaming_with_timeout(
     sink: Option<&ToolOutputSink<'_>>,
     timeout: Option<Duration>,
 ) -> ToolResult {
+    run_shell_streaming_with_timeout_and_cwd(sandbox, program, args, cap, sink, timeout, None).await
+}
+
+/// [`run_shell_streaming_with_timeout`], optionally overriding the child's working directory.
+pub async fn run_shell_streaming_with_timeout_and_cwd(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+    timeout: Option<Duration>,
+    cwd: Option<PathBuf>,
+) -> ToolResult {
     let fired = std::sync::atomic::AtomicBool::new(false);
     let captured = capture_with(
         sandbox,
@@ -809,7 +842,8 @@ pub async fn run_shell_streaming_with_timeout(
             input: None,
             cap,
             protocol: false,
-            cwd: None,
+            cwd,
+            isolate_home: false,
             parent_death: false,
             stream: sink,
             keep_tail: true,
@@ -897,6 +931,7 @@ pub(crate) async fn run_worker(
                 cap,
                 protocol: false,
                 cwd: None,
+                isolate_home: false,
                 parent_death: true,
                 stream: None,
                 keep_tail: false,
@@ -997,6 +1032,7 @@ pub async fn run_probe(
         cap: 64 * 1024,
         protocol: true,
         cwd: Some(cwd),
+        isolate_home: true,
         parent_death: false,
         stream: None,
         keep_tail: false,

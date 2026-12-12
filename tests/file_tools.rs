@@ -284,6 +284,82 @@ async fn the_tools_run_the_worker_through_the_sandbox() {
 }
 
 #[tokio::test]
+async fn edit_file_supports_atomic_multi_edit_batch_and_rejects_conflicting_args() {
+    let p = temp_file("multi-edit", b"one\ntwo\nthree\n");
+    let registry = bee::tools::registry_for(&["edit_file".into()], None);
+    let sb = host();
+
+    // Mutually exclusive top-level old_string + edits fails validation.
+    let conflict = registry
+        .execute(
+            &bee::provider::ToolCall {
+                id: "m0".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({
+                    "path": p,
+                    "old_string": "one",
+                    "new_string": "ONE",
+                    "edits": [{ "old_string": "two", "new_string": "TWO" }]
+                }),
+                signature: None,
+            },
+            &sb,
+        )
+        .await;
+    assert!(conflict.is_error);
+    assert!(
+        conflict.content.contains("mutually exclusive"),
+        "{}",
+        conflict.content
+    );
+
+    // Atomic all-or-nothing: a failing second edit leaves the file unchanged on disk.
+    let partial_fail = registry
+        .execute(
+            &bee::provider::ToolCall {
+                id: "m1".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({
+                    "path": p,
+                    "edits": [
+                        { "old_string": "one", "new_string": "ONE" },
+                        { "old_string": "missing", "new_string": "MISSING" }
+                    ]
+                }),
+                signature: None,
+            },
+            &sb,
+        )
+        .await;
+    assert!(partial_fail.is_error);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\ntwo\nthree\n");
+
+    // Valid batch applies all edits atomically and emits one unified diff.
+    let ok = registry
+        .execute(
+            &bee::provider::ToolCall {
+                id: "m2".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({
+                    "path": p,
+                    "edits": [
+                        { "old_string": "one", "new_string": "ONE" },
+                        { "old_string": "three", "new_string": "THREE" }
+                    ]
+                }),
+                signature: None,
+            },
+            &sb,
+        )
+        .await;
+    assert!(!ok.is_error, "{}", ok.content);
+    let diff = ok.diff.as_deref().expect("single unified diff");
+    assert!(diff.contains("-one\n+ONE"), "{diff}");
+    assert!(diff.contains("-three\n+THREE"), "{diff}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "ONE\ntwo\nTHREE\n");
+}
+
+#[tokio::test]
 async fn write_and_list_run_the_worker_too() {
     let p = temp_file("tools-wl", b"");
     let dir = p.parent().unwrap().to_path_buf();

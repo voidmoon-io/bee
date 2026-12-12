@@ -294,11 +294,83 @@ fn execute_in_memory_level<'a>(
                         return out;
                     }
                     let mut results = Vec::with_capacity(calls.len());
-                    for proposed in calls {
+                    let mut i = 0usize;
+                    while i < calls.len() {
+                        let remaining_budget = MAX_CALLS.saturating_sub(budget.calls) as usize;
+                        let par_run = if remaining_budget >= 2
+                            && is_in_memory_parallel_eligible(registry, &calls[i].name)
+                        {
+                            calls[i..]
+                                .iter()
+                                .take_while(|p| is_in_memory_parallel_eligible(registry, &p.name))
+                                .count()
+                                .min(crate::call::MAX_PARALLEL_TOOLS)
+                                .min(remaining_budget)
+                        } else {
+                            0
+                        };
+
+                        if par_run >= 2 {
+                            enum SlotEntry {
+                                Done(Box<ToolResult>),
+                                Admitted {
+                                    call: ToolCall,
+                                    slot: crate::sandbox::ParallelSlot,
+                                },
+                            }
+                            let mut entries = Vec::with_capacity(par_run);
+                            for proposed in &calls[i..i + par_run] {
+                                budget.calls += 1;
+                                let call_id = format!("codemode-d{depth}-c{}", budget.calls);
+                                let call = ToolCall {
+                                    id: call_id.clone(),
+                                    name: proposed.name.clone(),
+                                    arguments: proposed.arguments.clone(),
+                                    signature: None,
+                                };
+                                let ctx = crate::sandbox::CallContext {
+                                    call_id,
+                                    turn: 0,
+                                    origin: crate::sandbox::CallOrigin::Tool,
+                                };
+                                match sandbox.parallel_slot(ctx) {
+                                    Ok(slot) => entries.push(SlotEntry::Admitted { call, slot }),
+                                    Err(e) => entries.push(SlotEntry::Done(Box::new(
+                                        ToolResult::error(format!("{}: {e}", proposed.name)),
+                                    ))),
+                                }
+                            }
+                            let futs: Vec<_> = entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    SlotEntry::Admitted { call, slot } => {
+                                        Some(registry.execute(call, &slot.sandbox))
+                                    }
+                                    SlotEntry::Done(_) => None,
+                                })
+                                .collect();
+                            let par_results = futures_util::future::join_all(futs).await;
+                            let mut par_iter = par_results.into_iter();
+                            for entry in &mut entries {
+                                let res = match entry {
+                                    SlotEntry::Admitted { slot, .. } => {
+                                        slot.cleanup();
+                                        par_iter.next().expect("one result per admitted slot")
+                                    }
+                                    SlotEntry::Done(r) => (**r).clone(),
+                                };
+                                merge_provenance(&mut taint, &res.provenance);
+                                results.push(format_codemode_result(&res));
+                            }
+                            i += par_run;
+                            continue;
+                        }
+
+                        let proposed = &calls[i];
                         let res = dispatch_guest_call(
                             registry,
                             &proposed.name,
-                            proposed.arguments,
+                            proposed.arguments.clone(),
                             sandbox,
                             depth,
                             budget,
@@ -306,6 +378,7 @@ fn execute_in_memory_level<'a>(
                         )
                         .await;
                         results.push(format_codemode_result(&res));
+                        i += 1;
                     }
                     let tools = registry
                         .codemode_catalog()
@@ -321,6 +394,12 @@ fn execute_in_memory_level<'a>(
             }
         }
     })
+}
+
+fn is_in_memory_parallel_eligible(registry: &ToolRegistry, name: &str) -> bool {
+    name != "codemode"
+        && registry.is_codemode_callable(name)
+        && crate::call::can_parallelize_name(registry, name)
 }
 
 async fn dispatch_guest_call(

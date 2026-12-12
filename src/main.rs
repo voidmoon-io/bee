@@ -105,6 +105,9 @@ enum Cmd {
     /// one reversible candidate edit, evaluate paired on frozen holdout, and emit a gate report
     /// (MOON-355; never auto-promotes).
     Refine(Box<app::refine::RefineArgs>),
+    /// Replay recorded visualizations from transcripts or export visual scripts (ANSI / HTML / SVG).
+    #[command(subcommand_required = true)]
+    Viz(app::viz::VizArgs),
     /// Print sandbox backend & kernel support diagnostics and exit (never attaches).
     Check {
         /// Check a specific backend (`ebpf`, `landlock`, `seatbelt`, `host`). Default reports all
@@ -251,6 +254,7 @@ fn main() -> ExitCode {
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Refine(args) => app::refine::main(*args),
+        Cmd::Viz(args) => app::viz::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
         Cmd::Validate {
             policy,

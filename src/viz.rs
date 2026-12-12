@@ -7,6 +7,8 @@ pub mod animator;
 pub mod background;
 pub mod bee;
 pub mod buffer_render;
+pub mod cells;
+pub mod export;
 pub mod glyph;
 pub mod grid;
 pub mod palette;

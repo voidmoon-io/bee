@@ -675,6 +675,11 @@ impl EpisodeTranscript {
                     None => out.push(PanelUpdate { id, spec }),
                 },
                 PanelOp::Remove { id } => out.retain(|p| p.id != id),
+                PanelOp::Patch { id, patch, .. } => {
+                    if let Some(existing) = out.iter_mut().find(|p| p.id == id) {
+                        let _ = existing.spec.apply_patch(patch);
+                    }
+                }
                 PanelOp::Clear => out.clear(),
             }
         }

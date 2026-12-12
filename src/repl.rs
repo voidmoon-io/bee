@@ -1783,7 +1783,7 @@ fn plural(n: u32, noun: &str) -> String {
 }
 
 /// A compact token count: `840`, `1.2k`.
-fn human_tokens(n: u32) -> String {
+pub(crate) fn human_tokens(n: u32) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {
@@ -2112,15 +2112,16 @@ pub fn render_proxy_event(ev: &crate::proxy_event::ProxyEvent) -> String {
 
 pub(crate) fn effective_system_prompt(base: &str, registry: &ToolRegistry) -> String {
     const RENDER_PRIMER: &str =
-        "You can also draw visualizations with the `render` tool: write a short Python script \
-         ending in `render(widget)` to produce bar/line charts, sparklines, tables, gauges, \
-         pass/fail dot grids, styled text, or sprites — the tool's schema lists the full \
-         drawing API. Reach for it when a chart, table, or status grid communicates results \
-         (comparisons, trends, distributions, progress, pass/fail) more clearly than plain \
-         text; keep using prose to explain. Chart and text colors resolve against the user's \
-         active color theme, so prefer semantic color names (accent, success, error, info) or \
-         the theme's palette names over raw hex. The user sees the rendered visual; you \
-         receive only a short text summary of what was drawn.";
+        "You can also draw visualizations with the `render` tool: write a short TypeScript \
+         script ending in `render(widget)` to produce bar/line charts, sparklines, tables, \
+         gauges, pass/fail dot grids, styled text, or sprites — the tool's schema lists the full \
+         drawing API. (Pass `language: \"python\"` only for legacy Monty scripts.) Reach for it \
+         when a chart, table, or status grid communicates results (comparisons, trends, \
+         distributions, progress, pass/fail) more clearly than plain text; keep using prose to \
+         explain. Chart and text colors resolve against the user's active color theme, so prefer \
+         semantic color names (accent, success, error, info) or the theme's palette names over \
+         raw hex. The user sees the rendered visual; you receive only a short text summary of \
+         what was drawn.";
     const SKILL_PRIMER: &str =
         "You have a `skill` tool that loads reusable, task-specific instructions. Its schema \
          lists the available skills and what each is for; when a task matches one, call `skill` \
@@ -2525,6 +2526,10 @@ mod tests {
         assert!(
             prompt.contains("render(widget)"),
             "should mention the render API"
+        );
+        assert!(
+            prompt.contains("TypeScript"),
+            "the primary visual runtime is TypeScript"
         );
         assert!(
             prompt.contains("active color theme"),

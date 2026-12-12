@@ -46,6 +46,12 @@ pub struct ChatMessage {
     pub parent: Option<crate::repl::presentation::InvocationId>,
     /// Session-scoped 1-based call number for compact call cards (`/show <n>`).
     pub call_number: Option<usize>,
+    /// The operator-visible turn this message belongs to, when it is a tool card. The view groups
+    /// consecutive cards with the same turn under a `turn N` header; prose and chrome leave it
+    /// `None` so a turn with no calls never gets an empty group.
+    pub turn: Option<u32>,
+    /// Tool name for compact call cards, enabling consecutive same-tool run collapsing (`read_file ×5`).
+    pub tool_name: Option<String>,
     /// Semantic per-line kinds for compact tool call cards, when this message is a card. Kept
     /// alongside `Body::Text` so plain-text consumers still see the full card text while the view
     /// colors `Success` / `Error` / `Running` / `Denial` lines through the active theme.
@@ -73,6 +79,8 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            turn: None,
+            tool_name: None,
             card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
@@ -101,6 +109,8 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            turn: None,
+            tool_name: None,
             card_lines: Vec::new(),
             stream_md,
             completed_blocks,
@@ -119,6 +129,12 @@ impl ChatMessage {
         msg
     }
 
+    /// Attach a turn number to a tool card so the view can group it. Other roles ignore it.
+    pub fn with_turn(mut self, turn: u32) -> Self {
+        self.turn = Some(turn);
+        self
+    }
+
     /// A message whose sender declared it markdown (010). Complete on arrival — it never streams.
     pub fn markdown(role: Role, s: impl Into<String>) -> Self {
         ChatMessage {
@@ -129,6 +145,8 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            turn: None,
+            tool_name: None,
             card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
@@ -145,6 +163,8 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            turn: None,
+            tool_name: None,
             card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),
@@ -161,6 +181,8 @@ impl ChatMessage {
             invocation: None,
             parent: None,
             call_number: None,
+            turn: None,
+            tool_name: None,
             card_lines: Vec::new(),
             stream_md: None,
             completed_blocks: Vec::new(),

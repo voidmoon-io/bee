@@ -86,6 +86,37 @@ pub fn spec_height(spec: &RenderSpec, width: u16) -> u16 {
             lines, max_rows, ..
         } => 2 + (lines.len() as u16).clamp(1, max_rows.unwrap_or(8).max(1)),
         RenderSpec::Table { rows, .. } => 3 + rows.len() as u16, // border(2)+header(1)+rows
+        // A telemetry board renders as a two-column table; a static surface has no session to bind
+        // to, so its values are `--` but its height is honest.
+        RenderSpec::Telemetry { metrics, .. } => 3 + metrics.len() as u16,
+        RenderSpec::Waterfall { spans, .. } => 2 + (spans.len() as u16).clamp(1, 14),
+        RenderSpec::StatBoard { stats, .. } => {
+            let cols: u16 = if width >= 28 && stats.len() > 1 { 2 } else { 1 };
+            let rows = (stats.len() as u16).max(1).div_ceil(cols);
+            2 + rows.saturating_mul(2)
+        }
+        RenderSpec::Diff { lines, .. } => 2 + (lines.len() as u16).clamp(1, 16),
+        RenderSpec::Tree { nodes, .. } => {
+            let count: usize = nodes.iter().map(|n| n.node_count()).sum();
+            2 + (count as u16).clamp(1, 18)
+        }
+        RenderSpec::Pipeline { stages, .. } => {
+            // Estimate horizontal wrap rows at `width`.
+            let inner_w = width.saturating_sub(2).max(12) as usize;
+            let mut rows: u16 = 1;
+            let mut col: usize = 0;
+            for (i, st) in stages.iter().enumerate() {
+                let chip = st.label.chars().count() + 5 + if i > 0 { 4 } else { 0 };
+                if col > 0 && col + chip > inner_w {
+                    rows = rows.saturating_add(1);
+                    col = chip;
+                } else {
+                    col += chip;
+                }
+            }
+            2 + rows.clamp(1, 6)
+        }
+        RenderSpec::Canvas { rows, .. } => 2 + (*rows).clamp(2, 28),
         RenderSpec::Layout {
             direction,
             children,
@@ -173,6 +204,20 @@ pub fn min_width(spec: &RenderSpec) -> u16 {
         // A sprite is one terminal column per pixel column (half-block packs rows, not columns).
         RenderSpec::Sprite { spec } => spec.width.max(1),
         RenderSpec::Animation { spec } => spec.frames.first().map(|f| f.width).unwrap_or(1).max(1),
+        // `metric` + value columns; the value side holds a percentage, a cost, or a token pair.
+        RenderSpec::Telemetry { metrics, .. } => metrics
+            .iter()
+            .map(|m| m.chars().count() as u16)
+            .max()
+            .unwrap_or(MIN_ANY)
+            .saturating_add(12)
+            .max(MIN_ANY),
+        RenderSpec::Waterfall { .. } => 24,
+        RenderSpec::StatBoard { .. } => 16,
+        RenderSpec::Diff { .. } => 16,
+        RenderSpec::Tree { .. } => 18,
+        RenderSpec::Pipeline { .. } => 16,
+        RenderSpec::Canvas { cols, .. } => (*cols).clamp(MIN_ANY, 48),
         _ => MIN_ANY,
     }
 }
@@ -733,6 +778,341 @@ pub fn render_into(spec: &RenderSpec, area: Rect, buf: &mut Buffer) {
                 ]))
                 .render(row, buf);
             }
+        }
+        RenderSpec::Telemetry { title, metrics } => {
+            // Static surface: no session to bind to. The TUI resolves the same spec against live
+            // `SessionStats` before calling this, so only headless/export paths see `--`.
+            let rows = metrics
+                .iter()
+                .map(|metric| crate::render_spec::Row {
+                    cells: vec![metric.clone(), "--".into()],
+                    color: None,
+                })
+                .collect();
+            let table = RenderSpec::Table {
+                title: title.clone(),
+                headers: vec!["metric".into(), "value".into()],
+                rows,
+            };
+            render_into(&table, area, buf);
+        }
+        RenderSpec::Waterfall { title, spans } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width < 8 || inner.height == 0 || spans.is_empty() {
+                return;
+            }
+            let total_ms = spans
+                .iter()
+                .map(|s| s.start_ms + s.duration_ms)
+                .fold(0.0f64, f64::max)
+                .max(1.0);
+            let label_w = (usize::from(inner.width) / 3).clamp(8, 16);
+            let dur_w = 7usize;
+            let bar_w = usize::from(inner.width).saturating_sub(label_w + dur_w + 4);
+            let visible = spans.len().min(usize::from(inner.height));
+            for (i, sp) in spans.iter().take(visible).enumerate() {
+                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+                let (mark, role) = match sp.status.as_deref() {
+                    Some("error" | "fail") => (crate::viz::glyph::CROSS, theme::Role::Error),
+                    Some("denied" | "warn" | "warning") => {
+                        (crate::viz::glyph::WARN, theme::Role::Error)
+                    }
+                    Some("running") => (crate::viz::glyph::ARROW, theme::Role::Info),
+                    Some("info") => (crate::viz::glyph::DOT_PASS, theme::Role::Accent),
+                    _ => (crate::viz::glyph::CHECK, theme::Role::Success),
+                };
+                let trimmed: String = sp.label.chars().take(label_w).collect();
+                let dur_str = if sp.duration_ms >= 1000.0 {
+                    format!("{:.1}s", sp.duration_ms / 1000.0)
+                } else {
+                    format!("{:.0}ms", sp.duration_ms)
+                };
+                let mut line_spans = vec![
+                    Span::styled(
+                        format!("{mark} "),
+                        role_fg(role).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{trimmed:<label_w$} "), role_fg(theme::Role::Text)),
+                ];
+                if bar_w >= 4 {
+                    let start_col = ((sp.start_ms / total_ms) * (bar_w as f64)).floor() as usize;
+                    let start_col = start_col.min(bar_w.saturating_sub(1));
+                    let end_col = (((sp.start_ms + sp.duration_ms) / total_ms) * (bar_w as f64))
+                        .ceil() as usize;
+                    let fill_len = end_col
+                        .saturating_sub(start_col)
+                        .max(1)
+                        .min(bar_w - start_col);
+                    let trail_len = bar_w.saturating_sub(start_col + fill_len);
+                    if start_col > 0 {
+                        line_spans.push(Span::styled(
+                            "·".repeat(start_col),
+                            role_fg(theme::Role::Dim),
+                        ));
+                    }
+                    line_spans.push(Span::styled("█".repeat(fill_len), role_fg(role)));
+                    if trail_len > 0 {
+                        line_spans.push(Span::styled(
+                            "·".repeat(trail_len),
+                            role_fg(theme::Role::Dim),
+                        ));
+                    }
+                    line_spans.push(Span::raw(" "));
+                }
+                line_spans.push(Span::styled(
+                    format!("{dur_str:>dur_w$}"),
+                    role_fg(theme::Role::Dim),
+                ));
+                Paragraph::new(Line::from(line_spans)).render(row, buf);
+            }
+        }
+        RenderSpec::StatBoard { title, stats } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width == 0 || inner.height == 0 || stats.is_empty() {
+                return;
+            }
+            let ncols: usize = if inner.width >= 28 && stats.len() > 1 {
+                2
+            } else {
+                1
+            };
+            let col_w = usize::from(inner.width) / ncols;
+            let spark_glyphs = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            for (idx, item) in stats.iter().enumerate() {
+                let c = idx % ncols;
+                let r = idx / ncols;
+                let y = inner.y.saturating_add((r as u16).saturating_mul(2));
+                if y >= inner.bottom() {
+                    break;
+                }
+                let x = inner.x.saturating_add((c * col_w) as u16);
+                let w = (col_w as u16).min(inner.right().saturating_sub(x));
+                let val_style = match &item.color {
+                    Some(name) => Style::default()
+                        .fg(color_of(name))
+                        .add_modifier(Modifier::BOLD),
+                    None => role_fg(theme::Role::Text).add_modifier(Modifier::BOLD),
+                };
+                // Row 0: label + optional mini sparkline
+                let mut top = vec![Span::styled(
+                    format!(" {}", item.label),
+                    role_fg(theme::Role::Dim),
+                )];
+                if !item.spark.is_empty() {
+                    let max_v = item.spark.iter().copied().max().unwrap_or(1).max(1);
+                    let bars: String = item
+                        .spark
+                        .iter()
+                        .take(8)
+                        .map(|&v| {
+                            let i = ((v as f64 / max_v as f64) * 7.0).round() as usize;
+                            spark_glyphs[i.min(7)]
+                        })
+                        .collect();
+                    top.push(Span::raw(" "));
+                    top.push(Span::styled(bars, role_fg(theme::Role::Accent)));
+                }
+                Paragraph::new(Line::from(top)).render(Rect::new(x, y, w, 1), buf);
+
+                // Row 1: bold KPI value + optional delta badge
+                if y + 1 < inner.bottom() {
+                    let mut bot = vec![Span::raw(" "), Span::styled(item.value.clone(), val_style)];
+                    if let Some(delta) = &item.delta {
+                        let d_role = if delta.starts_with('-') {
+                            theme::Role::Error
+                        } else if delta.starts_with('+') {
+                            theme::Role::Success
+                        } else {
+                            theme::Role::Info
+                        };
+                        bot.push(Span::raw(" "));
+                        bot.push(Span::styled(delta.clone(), role_fg(d_role)));
+                    }
+                    Paragraph::new(Line::from(bot)).render(Rect::new(x, y + 1, w, 1), buf);
+                }
+            }
+        }
+        RenderSpec::Diff { title, lines } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let visible = lines.len().min(usize::from(inner.height));
+            let max_text = usize::from(inner.width).saturating_sub(2);
+            for (i, dl) in lines.iter().take(visible).enumerate() {
+                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+                let (prefix, style) = match dl.kind.as_str() {
+                    "add" => ("+", role_fg(theme::Role::Success)),
+                    "del" => ("-", role_fg(theme::Role::Error)),
+                    "hunk" => (
+                        " ",
+                        role_fg(theme::Role::Accent).add_modifier(Modifier::BOLD),
+                    ),
+                    _ => (" ", role_fg(theme::Role::Dim)),
+                };
+                let body: String = dl.text.chars().take(max_text).collect();
+                Paragraph::new(Line::from(vec![
+                    Span::styled(prefix, style.add_modifier(Modifier::BOLD)),
+                    Span::raw(" "),
+                    Span::styled(body, style),
+                ]))
+                .render(row, buf);
+            }
+        }
+        RenderSpec::Tree { title, nodes } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let mut flat: Vec<(String, Option<&str>, &str, Option<&str>)> = Vec::new();
+            fn flatten<'a>(
+                nodes: &'a [crate::render_spec::TreeNode],
+                prefix: &str,
+                out: &mut Vec<(String, Option<&'a str>, &'a str, Option<&'a str>)>,
+            ) {
+                for (i, node) in nodes.iter().enumerate() {
+                    let last = i + 1 == nodes.len();
+                    let branch = if last { "└─ " } else { "├─ " };
+                    out.push((
+                        format!("{prefix}{branch}"),
+                        node.status.as_deref(),
+                        node.label.as_str(),
+                        node.detail.as_deref(),
+                    ));
+                    let next = format!("{prefix}{}", if last { "   " } else { "│  " });
+                    flatten(&node.children, &next, out);
+                }
+            }
+            flatten(nodes, " ", &mut flat);
+            let max_w = usize::from(inner.width);
+            for (i, (branch, status, label, detail)) in
+                flat.into_iter().take(usize::from(inner.height)).enumerate()
+            {
+                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+                let (mark, role) = match status {
+                    Some("ok" | "done" | "pass" | "success") => {
+                        (crate::viz::glyph::CHECK, theme::Role::Success)
+                    }
+                    Some("error" | "fail") => (crate::viz::glyph::CROSS, theme::Role::Error),
+                    Some("denied" | "warn" | "warning") => {
+                        (crate::viz::glyph::WARN, theme::Role::Error)
+                    }
+                    Some("running" | "active") => (crate::viz::glyph::DOT_PASS, theme::Role::Info),
+                    Some("pending" | "skip") => (crate::viz::glyph::DOT_SKIP, theme::Role::Dim),
+                    _ => (crate::viz::glyph::HEX_FILLED, theme::Role::Accent),
+                };
+                let mut spans = vec![
+                    Span::styled(branch.clone(), role_fg(theme::Role::Dim)),
+                    Span::styled(
+                        format!("{mark} "),
+                        role_fg(role).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                let used = branch.chars().count() + 2;
+                let rem = max_w.saturating_sub(used);
+                let label_s: String = label.chars().take(rem).collect();
+                let used = used + label_s.chars().count();
+                spans.push(Span::styled(label_s, role_fg(theme::Role::Text)));
+                if let Some(d) = detail {
+                    let d_rem = max_w.saturating_sub(used + 2);
+                    if d_rem >= 3 {
+                        let ds: String = d.chars().take(d_rem).collect();
+                        spans.push(Span::styled(format!("  {ds}"), role_fg(theme::Role::Dim)));
+                    }
+                }
+                Paragraph::new(Line::from(spans)).render(row, buf);
+            }
+        }
+        RenderSpec::Pipeline { title, stages } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width == 0 || inner.height == 0 || stages.is_empty() {
+                return;
+            }
+            let max_w = usize::from(inner.width);
+            let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::raw(" ")]];
+            let mut col = 1usize;
+            for (i, st) in stages.iter().enumerate() {
+                let (mark, role) = match st.status.as_str() {
+                    "done" | "ok" | "pass" | "success" => {
+                        (crate::viz::glyph::CHECK, theme::Role::Success)
+                    }
+                    "running" | "active" => (crate::viz::glyph::DOT_PASS, theme::Role::Info),
+                    "error" | "fail" => (crate::viz::glyph::CROSS, theme::Role::Error),
+                    "denied" | "warn" => (crate::viz::glyph::WARN, theme::Role::Error),
+                    _ => (crate::viz::glyph::DOT_SKIP, theme::Role::Dim),
+                };
+                let arrow_w = if i > 0 { 4 } else { 0 };
+                let chip_label = match &st.detail {
+                    Some(d) if !d.is_empty() => format!("{} ({d})", st.label),
+                    _ => st.label.clone(),
+                };
+                let chip_w = chip_label.chars().count() + 4;
+                if col > 1 && col + arrow_w + chip_w > max_w {
+                    rows.push(vec![Span::raw(" ")]);
+                    col = 1;
+                }
+                let line = rows.last_mut().expect("at least one row");
+                if i > 0 && col > 1 {
+                    line.push(Span::styled(" ─→ ", role_fg(theme::Role::Dim)));
+                    col += 4;
+                }
+                line.push(Span::styled("[", role_fg(theme::Role::Dim)));
+                line.push(Span::styled(
+                    format!("{mark} "),
+                    role_fg(role).add_modifier(Modifier::BOLD),
+                ));
+                line.push(Span::styled(
+                    chip_label,
+                    role_fg(if matches!(st.status.as_str(), "pending" | "skip") {
+                        theme::Role::Dim
+                    } else {
+                        theme::Role::Text
+                    }),
+                ));
+                line.push(Span::styled("]", role_fg(theme::Role::Dim)));
+                col += chip_w;
+            }
+            for (i, spans) in rows.into_iter().take(usize::from(inner.height)).enumerate() {
+                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+                Paragraph::new(Line::from(spans)).render(row, buf);
+            }
+        }
+        RenderSpec::Canvas {
+            title,
+            cols,
+            rows,
+            seed,
+            time,
+            layers,
+            passes,
+        } => {
+            let block = titled_block(title);
+            let inner = block.inner(area);
+            block.render(area, buf);
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let draw_w = usize::from((*cols).min(inner.width)).max(1);
+            let draw_h = usize::from((*rows).min(inner.height)).max(1);
+            let frame = crate::viz::cells::evaluate_canvas(
+                draw_w,
+                draw_h,
+                *seed,
+                *time as f32,
+                layers,
+                passes,
+            );
+            crate::viz::cells::present_frame_into(&frame, inner, buf);
         }
         RenderSpec::Table {
             title,

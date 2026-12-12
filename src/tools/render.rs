@@ -1,4 +1,4 @@
-//! Python visual scripting through the bounded Monty worker.
+//! Visual scripting through the bounded worker: TypeScript by default, deprecated Monty Python on request.
 use crate::config::VisualLevel;
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
@@ -40,6 +40,7 @@ fn summarize(outcome: &crate::render_api::RenderOutcome) -> String {
                 spec.summary_noun()
             ),
             PanelOp::Remove { id } => format!("removed panel {id:?}"),
+            PanelOp::Patch { id, .. } => format!("patched panel {id:?}"),
             PanelOp::Clear => "cleared all panels".to_string(),
         });
     }
@@ -117,7 +118,7 @@ pub fn apply_visual_gate(
                     outcome.inline = Some(spec);
                     outcome.inline_effect = effect;
                 }
-                PanelOp::Remove { .. } | PanelOp::Clear => {}
+                PanelOp::Remove { .. } | PanelOp::Patch { .. } | PanelOp::Clear => {}
             }
         }
     }
@@ -149,7 +150,12 @@ impl Tool for RenderTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "script": { "type": "string", "description": "A Python script that builds one visualization and ends with render(widget)." }
+                    "script": { "type": "string", "description": "A TypeScript (default) or Python (deprecated) script that builds one visualization and ends with render(widget)." },
+                    "language": {
+                        "type": "string",
+                        "enum": ["ts", "python"],
+                        "description": "Runtime for the script. Defaults to 'ts' (PsychoScript). 'python' is the deprecated Monty fallback."
+                    }
                 },
                 "required": ["script"]
             }),
@@ -161,8 +167,19 @@ impl Tool for RenderTool {
             Some(s) => s.to_string(),
             None => return ToolResult::invalid_args("render", "missing string field 'script'"),
         };
+        let language = match arguments.get("language") {
+            None | Some(serde_json::Value::Null) => crate::render_api::VisualLanguage::parse(None),
+            Some(value) => match value.as_str() {
+                Some(tag) => crate::render_api::VisualLanguage::parse(Some(tag)),
+                None => Err("'language' must be a string ('ts' or 'python')".to_string()),
+            },
+        };
+        let language = match language {
+            Ok(language) => language,
+            Err(message) => return ToolResult::invalid_args("render", message),
+        };
 
-        match crate::render_api::evaluate(&script, sandbox).await {
+        match crate::render_api::evaluate_with(language, &script, sandbox).await {
             Ok(outcome) => {
                 if outcome.is_empty() {
                     return ToolResult::error("render: script produced no visualization");

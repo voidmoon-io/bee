@@ -37,6 +37,9 @@ pub enum Message {
     Session(Box<SessionEvent>),
     /// Actual exchange boundaries; busy-stop only means the provider's first event arrived.
     ExchangeStarted,
+    /// Telemetry for a finished exchange, sent immediately before [`Message::ExchangeFinished`].
+    /// Boxed because a `Usage` is larger than every other message variant combined.
+    ExchangeStats(Box<crate::tui::app::ExchangeStats>),
     ExchangeFinished(crate::repl::ExchangeOutcome),
     /// Quit the session.
     Quit,

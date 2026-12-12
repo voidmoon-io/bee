@@ -1,5 +1,5 @@
 //! [`RenderSpec`] (003-visual-render, US6) — the validated, renderable output of a `render`-tool
-//! Python script. Produced by the render tool, consumed by [`crate::repl::ReplOutput::render_widget`]
+//! visual script (TypeScript by default; the deprecated Python path produces the same shapes). Produced by the render tool, consumed by [`crate::repl::ReplOutput::render_widget`]
 //! and [`crate::viz::render_to_ansi`].
 //!
 //! **This type deliberately contains NO ratatui or Monty types** (research D5): it is a pure serde
@@ -191,8 +191,256 @@ pub enum PanelOp {
     },
     /// Remove panel `id` if it exists; a no-op when it doesn't.
     Remove { id: String },
+    /// Apply an incremental delta to an existing live panel without resending the whole spec
+    /// (visualization v2). Pure serde, so transcript replay reproduces the exact patch sequence.
+    Patch {
+        id: String,
+        patch: PanelPatch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect: Option<EffectSpec>,
+    },
     /// Remove every panel.
     Clear,
+}
+
+/// One incremental update applied to a live panel via [`PanelOp::Patch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "patch", rename_all = "snake_case")]
+pub enum PanelPatch {
+    /// Replace the panel's widget entirely (escape hatch).
+    Replace { spec: RenderSpec },
+    /// Append one or more lines to a [`RenderSpec::LogTail`] panel.
+    AppendLog {
+        lines: Vec<LogLine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rows: Option<u16>,
+    },
+    /// Update a [`RenderSpec::Gauge`] panel's fraction and optional label.
+    SetGauge {
+        value: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Append points to a named series of a `LineChart` / `ScatterPlot` / `AreaChart` panel.
+    AppendPoints { series: String, points: Vec<Point> },
+    /// Append or replace rows of a [`RenderSpec::Table`] panel.
+    SetTableRows {
+        rows: Vec<Row>,
+        #[serde(default)]
+        append: bool,
+    },
+    /// Append a span to a [`RenderSpec::Waterfall`] panel.
+    AppendSpan { span: TraceSpan },
+    /// Upsert a KPI metric on a [`RenderSpec::StatBoard`] panel (matches by `label`).
+    SetStat { stat: StatItem },
+    /// Replace the content of a [`RenderSpec::Text`] or [`RenderSpec::Markdown`] panel.
+    SetText { content: String },
+    /// Update the title of any titled panel widget in place.
+    SetTitle { title: String },
+    /// Advance the `time` parameter on a [`RenderSpec::Canvas`] panel.
+    SetCanvasTime { time: f64 },
+}
+
+/// One node in a [`RenderSpec::Tree`] hierarchy (delegations, directory diffs, call trees).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<TreeNode>,
+}
+
+impl TreeNode {
+    pub fn node_count(&self) -> usize {
+        1 + self.children.iter().map(Self::node_count).sum::<usize>()
+    }
+
+    pub fn max_depth(&self) -> usize {
+        1 + self.children.iter().map(Self::max_depth).max().unwrap_or(0)
+    }
+}
+
+/// One step in a [`RenderSpec::Pipeline`] progress flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipelineStage {
+    pub label: String,
+    /// `"done"`/`"ok"`, `"running"`/`"active"`, `"error"`/`"fail"`, `"denied"`, or `"pending"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One horizontal bar in a [`RenderSpec::Waterfall`] timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub label: String,
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    /// Optional status: `"ok"`, `"error"`, `"denied"`, `"running"`, or `"info"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One KPI tile in a [`RenderSpec::StatBoard`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatItem {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spark: Vec<u64>,
+}
+
+/// One line in a [`RenderSpec::Diff`] unified diff viewer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiffLine {
+    /// `"add"`, `"del"`, `"hunk"`, or `"context"`.
+    pub kind: String,
+    pub text: String,
+}
+
+/// One node in a [`CanvasSource::Graph`] topology diagram.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    /// Normalized position in `[0.0, 1.0]`.
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// One edge between two [`GraphNode`]s.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// A deterministic procedural source for [`RenderSpec::Canvas`] (inspired by `@voidmoon/cells`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum CanvasSource {
+    Noise {
+        #[serde(default = "default_noise_scale")]
+        scale: f64,
+        #[serde(default = "default_octaves")]
+        octaves: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+    Plasma {
+        #[serde(default = "default_one_f64")]
+        freq_x: f64,
+        #[serde(default = "default_one_f64")]
+        freq_y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+    Radial {
+        #[serde(default = "default_half")]
+        cx: f64,
+        #[serde(default = "default_half")]
+        cy: f64,
+        #[serde(default = "default_radius")]
+        radius: f64,
+        #[serde(default)]
+        ring: bool,
+        #[serde(default)]
+        eclipse: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+    ScalarGrid {
+        values: Vec<Vec<f64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+    Graph {
+        nodes: Vec<GraphNode>,
+        edges: Vec<GraphEdge>,
+    },
+}
+
+fn default_noise_scale() -> f64 {
+    0.18
+}
+fn default_octaves() -> u8 {
+    3
+}
+fn default_one_f64() -> f64 {
+    1.0
+}
+fn default_half() -> f64 {
+    0.5
+}
+fn default_radius() -> f64 {
+    0.72
+}
+
+/// One composited layer in a [`RenderSpec::Canvas`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasLayer {
+    #[serde(flatten)]
+    pub source: CanvasSource,
+    #[serde(default = "default_one_f64")]
+    pub alpha: f64,
+}
+
+/// A post-processing pass on a [`RenderSpec::Canvas`] frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "pass", rename_all = "snake_case")]
+pub enum CanvasPass {
+    Levels {
+        #[serde(default = "default_one_f64")]
+        contrast: f64,
+        #[serde(default = "default_one_f64")]
+        gamma: f64,
+        #[serde(default)]
+        cutoff: f64,
+    },
+    Dither {
+        #[serde(default = "default_one_f64")]
+        strength: f64,
+    },
+    Style {
+        /// `"blocks"`, `"dots"`, `"braille"`, or `"ramp"`.
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ramp: Option<String>,
+    },
+    Contour {
+        #[serde(default = "default_contour_threshold")]
+        threshold: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+    Edge {
+        #[serde(default = "default_edge_threshold")]
+        threshold: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<String>,
+    },
+}
+
+fn default_contour_threshold() -> f64 {
+    0.18
+}
+fn default_edge_threshold() -> f64 {
+    0.22
 }
 
 /// A full-screen takeover request (009-tachyonfx-effects, FR-013a) — what `render_fullscreen` and
@@ -416,9 +664,224 @@ pub enum RenderSpec {
         gap: Option<u16>,
         cells: Vec<GridCell>,
     },
+    /// A live board of host telemetry (visualization v2). The spec carries **only metric names**, so
+    /// it records and replays without baking in stale numbers; the TUI resolves each name from the
+    /// session's own `SessionStats` at draw time. A headless/static renderer shows `--` for the
+    /// values, because there is no session to bind to.
+    Telemetry {
+        title: String,
+        metrics: Vec<String>,
+    },
+    /// Trace-native horizontal timeline of tool calls, spans, or HTTP exchanges.
+    Waterfall {
+        title: String,
+        spans: Vec<TraceSpan>,
+    },
+    /// Multi-column KPI board (label, bold value, optional delta & inline sparkline).
+    StatBoard {
+        title: String,
+        stats: Vec<StatItem>,
+    },
+    /// Unified diff viewer with monochrome-safe `+`/`-`/`@@` markers.
+    Diff {
+        title: String,
+        lines: Vec<DiffLine>,
+    },
+    /// Hierarchical tree with `├─`/`└─` connectors and per-node semantic status badges.
+    Tree {
+        title: String,
+        nodes: Vec<TreeNode>,
+    },
+    /// Multi-stage horizontal progress pipeline (`[✓ build] ─▶ [● test] ─▶ [○ deploy]`).
+    Pipeline {
+        title: String,
+        stages: Vec<PipelineStage>,
+    },
+    /// Deterministic layered cell-field compositor inspired by `@voidmoon/cells` (noise, plasma,
+    /// eclipse/radial, 2D scalar fields, node-link graphs + braille/blocks/dots/contour passes).
+    Canvas {
+        title: String,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        seed: u64,
+        #[serde(default)]
+        time: f64,
+        #[serde(default)]
+        layers: Vec<CanvasLayer>,
+        #[serde(default)]
+        passes: Vec<CanvasPass>,
+    },
 }
 
+/// Metric names a [`RenderSpec::Telemetry`] board may reference. Closed set: a typo is a validation
+/// error, not a silent `--` the model never learns about. Aliases are listed deliberately.
+pub const TELEMETRY_METRICS: &[&str] = &[
+    "turn",
+    "exchanges",
+    "calls",
+    "model_calls",
+    "tools",
+    "tool_calls",
+    "denied",
+    "denials",
+    "input_tokens",
+    "output_tokens",
+    "tokens",
+    "cost",
+    "context",
+    "context_used",
+    "context_budget",
+    "live",
+    "session_age",
+    "model",
+    "cache_read",
+    "cache_write",
+    "unpriced",
+];
+
 impl RenderSpec {
+    /// Apply an incremental [`PanelPatch`] in place. Returns `true` when the spec was updated and
+    /// `false` when the patch kind does not match this widget variant. Bounded caps (e.g. 500
+    /// elements) are kept intact so repeated patches cannot grow memory without bound.
+    pub fn apply_patch(&mut self, patch: PanelPatch) -> bool {
+        match (self, patch) {
+            (slot, PanelPatch::Replace { spec }) => {
+                *slot = spec;
+                true
+            }
+            (
+                RenderSpec::LogTail {
+                    lines, max_rows, ..
+                },
+                PanelPatch::AppendLog {
+                    lines: new_lines,
+                    max_rows: new_max,
+                },
+            ) => {
+                if let Some(m) = new_max {
+                    *max_rows = Some(m.clamp(1, 100));
+                }
+                lines.extend(new_lines);
+                let keep = usize::from(max_rows.unwrap_or(8)).max(1) * 4;
+                let cap = keep.min(200);
+                if lines.len() > cap {
+                    lines.drain(0..lines.len() - cap);
+                }
+                true
+            }
+            (
+                RenderSpec::Gauge { value, label, .. },
+                PanelPatch::SetGauge {
+                    value: new_value,
+                    label: new_label,
+                },
+            ) => {
+                if new_value.is_finite() {
+                    *value = new_value.clamp(0.0, 1.0);
+                }
+                if new_label.is_some() {
+                    *label = new_label;
+                }
+                true
+            }
+            (
+                RenderSpec::LineChart { series, .. }
+                | RenderSpec::ScatterPlot { series, .. }
+                | RenderSpec::AreaChart { series, .. },
+                PanelPatch::AppendPoints {
+                    series: name,
+                    points,
+                },
+            ) => {
+                let target = match series.iter_mut().find(|s| s.label == name) {
+                    Some(s) => s,
+                    None => {
+                        series.push(Series {
+                            label: name,
+                            points: Vec::new(),
+                        });
+                        series.last_mut().expect("just pushed")
+                    }
+                };
+                target.points.extend(points);
+                if target.points.len() > 200 {
+                    target.points.drain(0..target.points.len() - 200);
+                }
+                true
+            }
+            (
+                RenderSpec::Table { rows, .. },
+                PanelPatch::SetTableRows {
+                    rows: new_rows,
+                    append,
+                },
+            ) => {
+                if append {
+                    rows.extend(new_rows);
+                } else {
+                    *rows = new_rows;
+                }
+                if rows.len() > 200 {
+                    rows.drain(0..rows.len() - 200);
+                }
+                true
+            }
+            (RenderSpec::Waterfall { spans, .. }, PanelPatch::AppendSpan { span }) => {
+                spans.push(span);
+                if spans.len() > 100 {
+                    spans.drain(0..spans.len() - 100);
+                }
+                true
+            }
+            (RenderSpec::StatBoard { stats, .. }, PanelPatch::SetStat { stat }) => {
+                if let Some(existing) = stats.iter_mut().find(|s| s.label == stat.label) {
+                    *existing = stat;
+                } else if stats.len() < 24 {
+                    stats.push(stat);
+                } else {
+                    return false;
+                }
+                true
+            }
+            (RenderSpec::Text { content, .. }, PanelPatch::SetText { content: next })
+            | (RenderSpec::Markdown { content }, PanelPatch::SetText { content: next }) => {
+                *content = next;
+                true
+            }
+            (
+                RenderSpec::BarChart { title, .. }
+                | RenderSpec::LineChart { title, .. }
+                | RenderSpec::ScatterPlot { title, .. }
+                | RenderSpec::AreaChart { title, .. }
+                | RenderSpec::Heatmap { title, .. }
+                | RenderSpec::Sparkline { title, .. }
+                | RenderSpec::LogTail { title, .. }
+                | RenderSpec::Table { title, .. }
+                | RenderSpec::Gauge { title, .. }
+                | RenderSpec::DotGrid { title, .. }
+                | RenderSpec::Telemetry { title, .. }
+                | RenderSpec::Waterfall { title, .. }
+                | RenderSpec::StatBoard { title, .. }
+                | RenderSpec::Diff { title, .. }
+                | RenderSpec::Tree { title, .. }
+                | RenderSpec::Pipeline { title, .. }
+                | RenderSpec::Canvas { title, .. },
+                PanelPatch::SetTitle { title: next },
+            ) => {
+                *title = next;
+                true
+            }
+            (RenderSpec::Canvas { time, .. }, PanelPatch::SetCanvasTime { time: next }) => {
+                if next.is_finite() {
+                    *time = next;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Validate structural and resource bounds on this spec and any nested children (f041).
     pub fn validate(&self) -> Result<(), String> {
         match self {
@@ -436,6 +899,19 @@ impl RenderSpec {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Whether this spec (or any descendant) needs a live host binding. Front-ends use this to avoid
+    /// cloning a static tree on every frame.
+    pub fn contains_telemetry(&self) -> bool {
+        match self {
+            RenderSpec::Telemetry { .. } => true,
+            RenderSpec::Layout { children, .. } => children.iter().any(Self::contains_telemetry),
+            RenderSpec::Grid { cells, .. } => {
+                cells.iter().any(|cell| cell.content.contains_telemetry())
+            }
+            _ => false,
         }
     }
 
@@ -457,6 +933,13 @@ impl RenderSpec {
             RenderSpec::Grid { cells, .. } => cells.iter().map(|c| c.content.element_count()).sum(),
             RenderSpec::Sprite { .. } => 1,
             RenderSpec::Animation { spec } => spec.frames.len(),
+            RenderSpec::Telemetry { metrics, .. } => metrics.len(),
+            RenderSpec::Waterfall { spans, .. } => spans.len(),
+            RenderSpec::StatBoard { stats, .. } => stats.len(),
+            RenderSpec::Diff { lines, .. } => lines.len(),
+            RenderSpec::Tree { nodes, .. } => nodes.iter().map(TreeNode::node_count).sum(),
+            RenderSpec::Pipeline { stages, .. } => stages.len(),
+            RenderSpec::Canvas { layers, passes, .. } => layers.len() + passes.len(),
             _ => 0,
         }
     }
@@ -589,6 +1072,91 @@ impl RenderSpec {
                 }
                 s
             }
+            RenderSpec::Telemetry { title, metrics } => {
+                let mut s = format!("{title}\n");
+                for metric in metrics {
+                    s.push_str(&format!("  {metric}: --\n"));
+                }
+                s
+            }
+            RenderSpec::Waterfall { title, spans } => {
+                let mut s = format!("{title}\n");
+                for sp in spans {
+                    let st = sp.status.as_deref().unwrap_or("ok");
+                    s.push_str(&format!(
+                        "  [{st}] {} (+{:.0}ms, {:.0}ms)\n",
+                        sp.label, sp.start_ms, sp.duration_ms
+                    ));
+                }
+                s
+            }
+            RenderSpec::StatBoard { title, stats } => {
+                let mut s = format!("{title}\n");
+                for st in stats {
+                    match &st.delta {
+                        Some(d) => s.push_str(&format!("  {}: {} ({d})\n", st.label, st.value)),
+                        None => s.push_str(&format!("  {}: {}\n", st.label, st.value)),
+                    }
+                }
+                s
+            }
+            RenderSpec::Diff { title, lines } => {
+                let mut s = format!("{title}\n");
+                for l in lines {
+                    let p = match l.kind.as_str() {
+                        "add" => "+",
+                        "del" => "-",
+                        "hunk" => "@",
+                        _ => " ",
+                    };
+                    s.push_str(&format!("{p}{}\n", l.text));
+                }
+                s
+            }
+            RenderSpec::Tree { title, nodes } => {
+                fn walk(out: &mut String, nodes: &[TreeNode], prefix: &str) {
+                    for (i, n) in nodes.iter().enumerate() {
+                        let last = i + 1 == nodes.len();
+                        let branch = if last { "└─ " } else { "├─ " };
+                        out.push_str(&format!("{prefix}{branch}{}", n.label));
+                        if let Some(d) = &n.detail {
+                            out.push_str(&format!(" ({d})"));
+                        }
+                        out.push('\n');
+                        let next = format!("{prefix}{}", if last { "   " } else { "│  " });
+                        walk(out, &n.children, &next);
+                    }
+                }
+                let mut s = format!("{title}\n");
+                walk(&mut s, nodes, "  ");
+                s
+            }
+            RenderSpec::Pipeline { title, stages } => {
+                let chain: Vec<String> = stages
+                    .iter()
+                    .map(|st| format!("[{}: {}]", st.status, st.label))
+                    .collect();
+                format!("{title}\n  {}\n", chain.join(" -> "))
+            }
+            RenderSpec::Canvas {
+                title,
+                cols,
+                rows,
+                seed,
+                time,
+                layers,
+                passes,
+            } => {
+                let frame = crate::viz::cells::evaluate_canvas(
+                    usize::from(*cols),
+                    usize::from(*rows),
+                    *seed,
+                    *time as f32,
+                    layers,
+                    passes,
+                );
+                format!("{title}\n{}", crate::viz::cells::frame_to_text(&frame))
+            }
         }
     }
 
@@ -656,6 +1224,37 @@ impl RenderSpec {
                 rows, cols, cells, ..
             } => {
                 format!("a {rows}×{cols} grid with {} cells", cells.len())
+            }
+            RenderSpec::Telemetry { title, metrics } => {
+                format!("a telemetry board {title:?} with {} metrics", metrics.len())
+            }
+            RenderSpec::Waterfall { title, spans } => {
+                format!("a waterfall {title:?} with {} spans", spans.len())
+            }
+            RenderSpec::StatBoard { title, stats } => {
+                format!("a stat board {title:?} with {} KPIs", stats.len())
+            }
+            RenderSpec::Diff { title, lines } => {
+                format!("a diff {title:?} with {} lines", lines.len())
+            }
+            RenderSpec::Tree { title, nodes } => {
+                let count: usize = nodes.iter().map(TreeNode::node_count).sum();
+                format!("a tree {title:?} with {count} nodes")
+            }
+            RenderSpec::Pipeline { title, stages } => {
+                format!("a pipeline {title:?} with {} stages", stages.len())
+            }
+            RenderSpec::Canvas {
+                title,
+                cols,
+                rows,
+                layers,
+                ..
+            } => {
+                format!(
+                    "a {cols}×{rows} cells canvas {title:?} with {} layers",
+                    layers.len()
+                )
             }
         }
     }

@@ -8,7 +8,7 @@ use bee::render_spec::*;
 use bee::viz::buffer_render::{render_into, spec_height};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Color;
 
 const WIDTH: u16 = 60;
 const MAX_HEIGHT: u16 = 20;
@@ -371,130 +371,7 @@ pub fn run(format: &str, out_dir: Option<&Path>) -> Result<()> {
 }
 
 pub(crate) fn buffer_to_svg(buf: &Buffer, title: &str) -> String {
-    let cell_w: f32 = 8.0;
-    let cell_h: f32 = 16.0;
-    let width = buf.area.width as f32 * cell_w;
-    let height = buf.area.height as f32 * cell_h;
-    let pad = 20.0;
-    let title_h = 24.0;
-    let total_w = width + pad * 2.0;
-    let total_h = height + pad * 2.0 + title_h;
-
-    let mut svg = format!(
-        concat!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total_w} {total_h}\"",
-            // Mono first for the grid; DejaVu Sans / Noto Symbols2 cover the braille block
-            // (U+2800) charts draw with, which no common *mono* font carries — braille as tofu made
-            // every line-chart export look broken when the terminal rendering was fine. Cells are
-            // absolutely positioned, so a proportional fallback can't skew the grid.
-            " font-family=\"DejaVu Sans Mono, DejaVu Sans, Noto Sans Symbols2, monospace\"",
-            " font-size=\"13\">\n",
-            "<rect width=\"{total_w}\" height=\"{total_h}\" fill=\"#1a1a2e\" rx=\"8\"/>\n",
-            "<text x=\"{pad}\" y=\"{title_y}\" fill=\"#e5a100\" font-weight=\"bold\"",
-            " font-size=\"14\">{title}</text>\n",
-        ),
-        total_w = total_w,
-        total_h = total_h,
-        pad = pad,
-        title_y = pad + 14.0,
-        title = title,
-    );
-
-    let base_y = pad + title_h;
-    for y in buf.area.y..buf.area.bottom() {
-        for x in buf.area.x..buf.area.right() {
-            let cell = &buf[(x, y)];
-            let sym = cell.symbol();
-            if sym == " " && cell.bg == Color::Reset {
-                continue;
-            }
-
-            let px = pad + (x as f32) * cell_w;
-            let py = base_y + (y as f32) * cell_h;
-
-            // Reverse video is how the TUI marks selection; dropping it here made a focused panel
-            // export identically to an unfocused one. Swap the pair, defaulting the missing side to
-            // the page colors.
-            let reversed = cell.modifier.contains(Modifier::REVERSED);
-            let (fg, bg) = if reversed {
-                (
-                    if cell.bg == Color::Reset { Color::Rgb(0x1a, 0x1a, 0x2e) } else { cell.bg },
-                    if cell.fg == Color::Reset { Color::Rgb(0xcc, 0xcc, 0xcc) } else { cell.fg },
-                )
-            } else {
-                (cell.fg, cell.bg)
-            };
-
-            if bg != Color::Reset {
-                if let Some(hex) = color_to_hex(bg) {
-                    svg.push_str(&format!(
-                        r#"<rect x="{px}" y="{}" width="{cell_w}" height="{cell_h}" fill="{hex}"/>"#,
-                        py - cell_h + 3.0,
-                    ));
-                }
-            }
-
-            if sym != " " {
-                let fg_hex = color_to_hex(fg).unwrap_or_else(|| "#cccccc".into());
-                let weight = if cell.modifier.contains(Modifier::BOLD) {
-                    r#" font-weight="bold""#
-                } else {
-                    ""
-                };
-                let escaped = match sym {
-                    "<" => "&lt;",
-                    ">" => "&gt;",
-                    "&" => "&amp;",
-                    "\"" => "&quot;",
-                    _ => sym,
-                };
-                // Braille (U+2800..U+28FF) and the symbol block holding bee's hexagons
-                // (U+2B00..U+2BFF) get an explicit non-mono face: renderers with cairo's
-                // toy font API (cairosvg) pick ONE family per element and never fall back per
-                // glyph, so those ranges under the mono default are tofu. Per-element override is
-                // the only fallback such renderers honor; the cell is absolutely positioned anyway.
-                let needs_face = sym.chars().all(|c| {
-                    ('\u{2800}'..='\u{28ff}').contains(&c) || ('\u{2b00}'..='\u{2bff}').contains(&c)
-                });
-                let face = if needs_face {
-                    r#" font-family="DejaVu Sans, Noto Sans Symbols2""#
-                } else {
-                    ""
-                };
-                svg.push_str(&format!(
-                    r#"<text x="{px}" y="{py}" fill="{fg_hex}"{weight}{face}>{escaped}</text>"#,
-                ));
-            }
-        }
-        svg.push('\n');
-    }
-
-    svg.push_str("</svg>\n");
-    svg
-}
-
-fn color_to_hex(c: Color) -> Option<String> {
-    match c {
-        Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
-        Color::Black => Some("#000000".into()),
-        Color::Red => Some("#cc0000".into()),
-        Color::Green => Some("#00cc00".into()),
-        Color::Yellow => Some("#cccc00".into()),
-        Color::Blue => Some("#0000cc".into()),
-        Color::Magenta => Some("#cc00cc".into()),
-        Color::Cyan => Some("#00cccc".into()),
-        Color::Gray => Some("#aaaaaa".into()),
-        Color::DarkGray => Some("#555555".into()),
-        Color::LightRed => Some("#ff5555".into()),
-        Color::LightGreen => Some("#55ff55".into()),
-        Color::LightYellow => Some("#ffff55".into()),
-        Color::LightBlue => Some("#5555ff".into()),
-        Color::LightMagenta => Some("#ff55ff".into()),
-        Color::LightCyan => Some("#55ffff".into()),
-        Color::White => Some("#ffffff".into()),
-        Color::Reset => None,
-        _ => None,
-    }
+    bee::viz::export::buffer_to_svg(buf, title)
 }
 
 fn color_to_ansi_fg(c: Color) -> Option<String> {

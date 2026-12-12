@@ -192,6 +192,9 @@ pub fn dracula() -> Theme {
             ("purple", "#bd93f9"),
             ("pink", "#ff79c6"),
             ("orange", "#ffb86c"),
+            ("surface0", "#282a36"),
+            ("surface1", "#343746"),
+            ("surface2", "#44475a"),
         ]),
     }
 }
@@ -209,6 +212,9 @@ pub fn nord() -> Theme {
             ("orange", "#d08770"),
             ("purple", "#b48ead"),
             ("frost", "#5e81ac"),
+            ("surface0", "#2e3440"),
+            ("surface1", "#3b4252"),
+            ("surface2", "#434c5e"),
         ]),
     }
 }
@@ -232,6 +238,9 @@ pub fn gruvbox() -> Theme {
             ("aqua", "#8ec07c"),
             ("purple", "#d3869b"),
             ("mauve", "#d3869b"),
+            ("surface0", "#282828"),
+            ("surface1", "#3c3836"),
+            ("surface2", "#504945"),
         ]),
     }
 }
@@ -253,6 +262,9 @@ pub fn tokyo_night() -> Theme {
             ("sky", "#7dcfff"),
             ("purple", "#bb9af7"),
             ("mauve", "#bb9af7"),
+            ("surface0", "#1f2335"),
+            ("surface1", "#292e42"),
+            ("surface2", "#3b4261"),
         ]),
     }
 }
@@ -277,6 +289,9 @@ pub fn rose_pine() -> Theme {
             ("foam", "#9ccfd8"),
             ("iris", "#c4a7e7"),
             ("love", "#eb6f92"),
+            ("surface0", "#1f1d2e"),
+            ("surface1", "#26233a"),
+            ("surface2", "#403d52"),
         ]),
     }
 }

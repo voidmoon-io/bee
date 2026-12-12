@@ -361,6 +361,20 @@ pub fn load(cli: Option<&str>) -> (Theme, Option<String>) {
 // --- Active theme (process-global) -----------------------------------------------------------
 
 static ACTIVE: OnceLock<Theme> = OnceLock::new();
+/// Runtime built-in theme override (1-based index into `BUILTIN_THEMES`; 0 = use `ACTIVE`).
+/// Lets the TUI command palette switch themes live while keeping `active_theme() -> &'static Theme`
+/// lock-free and allocation-free.
+static OVERRIDE_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUILTIN_THEMES: OnceLock<Vec<Theme>> = OnceLock::new();
+
+fn builtin_table() -> &'static [Theme] {
+    BUILTIN_THEMES.get_or_init(|| {
+        themes::BUILTIN_NAMES
+            .iter()
+            .filter_map(|name| themes::builtin(name))
+            .collect()
+    })
+}
 
 /// Install the process-wide active theme. Call once at startup, before any rendering. A second call
 /// (or a call after `active_theme()` already initialized the default) is a no-op.
@@ -368,9 +382,38 @@ pub fn init_theme(theme: Theme) {
     let _ = ACTIVE.set(theme);
 }
 
+/// Switch the live theme to a built-in by name (case-insensitive). Returns the canonical theme name
+/// on success, or an error listing available built-ins. Used by the TUI command palette.
+pub fn switch_builtin_theme(name: &str) -> Result<&'static str, String> {
+    let resolved = themes::builtin(name).ok_or_else(|| {
+        format!(
+            "unknown theme '{name}'; available: {}",
+            themes::BUILTIN_NAMES.join(", ")
+        )
+    })?;
+    let table = builtin_table();
+    let idx = table
+        .iter()
+        .position(|t| t.name == resolved.name)
+        .ok_or_else(|| format!("unknown theme '{name}'"))?;
+    OVERRIDE_IDX.store(idx + 1, std::sync::atomic::Ordering::Relaxed);
+    Ok(table[idx].name.as_str())
+}
+
+/// Clear any runtime theme override (mainly for tests).
+pub fn clear_theme_override() {
+    OVERRIDE_IDX.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The process-wide active theme, defaulting to `honeycomb` if `init_theme` was never called
-/// (NFR-007: returns a `&'static Theme`, no per-call cost beyond the `OnceLock` read).
+/// (NFR-007: returns a `&'static Theme`, no per-call cost beyond an atomic/OnceLock read).
 pub fn active_theme() -> &'static Theme {
+    let idx = OVERRIDE_IDX.load(std::sync::atomic::Ordering::Relaxed);
+    if idx > 0 {
+        if let Some(t) = builtin_table().get(idx - 1) {
+            return t;
+        }
+    }
     ACTIVE.get_or_init(themes::honeycomb)
 }
 

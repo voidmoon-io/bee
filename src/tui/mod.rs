@@ -15,12 +15,15 @@ pub mod effects;
 pub mod events;
 pub mod frontend;
 pub mod input;
+pub mod layout_store;
 pub mod markdown;
 pub mod message;
 pub mod overlay;
+pub mod palette;
 pub mod panels;
 pub mod question;
 pub mod selection;
+pub mod telemetry;
 pub mod term;
 pub mod theme_bridge;
 pub mod view;
@@ -117,6 +120,10 @@ pub async fn run(
         mut ledger,
         resume_durable,
     } = open_session(&mut app, model.id(), registry, config);
+    // Load persisted Cockpit v2 dock & UI layout preferences (best-effort, never blocks startup).
+    let workdir = std::env::current_dir().ok();
+    let ui_prefs = layout_store::load(workdir.as_deref());
+    app.apply_ui_prefs(ui_prefs);
     refresh_durable_size(&mut app, config).await;
     // Active model override when the operator switches profiles via `/model <alias>`.
     let mut active_model_override: Option<Arc<dyn Model>> = None;
@@ -636,6 +643,10 @@ fn drain_intents(app: &mut App, terminal: &mut Tui) -> bool {
     if let Some(enabled) = app.take_mouse_capture_change() {
         let _ = term::set_mouse_capture(enabled);
     }
+    if app.ui_prefs_dirty {
+        app.ui_prefs_dirty = false;
+        layout_store::save_user(&app.ui_prefs);
+    }
     if app.take_suspend() {
         *terminal = term::suspend_and_resume_with_mouse(app.mouse_capture);
         return true;
@@ -737,6 +748,15 @@ async fn run_turn(
                     while let Ok(ev) = rx.try_recv() {
                         update(app, Message::session(ev));
                     }
+                    update(
+                        app,
+                        Message::ExchangeStats(Box::new(exchange_stats(
+                            &result,
+                            started.elapsed(),
+                            model.id(),
+                            config,
+                        ))),
+                    );
                     update(app, Message::ExchangeFinished(result.outcome.clone()));
                     turn_result = Some(result);
                 }
@@ -840,6 +860,41 @@ fn footer(
     }
 }
 
+/// Fold one finished exchange into the status rail's telemetry.
+///
+/// Context usage comes from the exchange's own last request (`input + cache read + cache write`),
+/// which is the most honest live number available after compaction: it is what the provider
+/// actually billed, not a byte estimate made before the compact. The budget is the manager's
+/// current ceiling. Both are absent on a run with no usage report, and the rail then omits `ctx`
+/// rather than showing a made-up zero.
+fn exchange_stats(
+    result: &crate::repl::ExchangeResult,
+    elapsed: std::time::Duration,
+    model_id: &str,
+    config: &ReplConfig,
+) -> app::ExchangeStats {
+    let context_used = result.usage.map_or(0, |usage| {
+        u64::from(usage.input_tokens)
+            + u64::from(usage.cache_read_tokens)
+            + u64::from(usage.cache_write_tokens)
+            + u64::from(usage.cache_write_1h_tokens)
+    });
+    let context_budget = lock_state(config)
+        .context
+        .as_ref()
+        .map_or(0, |ctx| u64::from(ctx.budget().tokens()));
+    app::ExchangeStats {
+        model_calls: result.model_calls,
+        usage: result.usage,
+        cost_usd: result
+            .usage
+            .and_then(|usage| crate::metrics::pricing::cost(model_id, &usage)),
+        elapsed_secs: elapsed.as_secs_f64(),
+        context_used: context_used.min(u64::from(u32::MAX)) as u32,
+        context_budget: context_budget.min(u64::from(u32::MAX)) as u32,
+    }
+}
+
 /// What a line submitted while a turn runs does. It never joins the running turn as text: a
 /// durable session admits it as steering (durable-sessions-plan.md), any other session sends it as
 /// the next turn. `/cancel` cancels in both.
@@ -938,7 +993,11 @@ pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentRecei
 fn refresh_http_pane(app: &mut App, config: &ReplConfig) {
     if let Some(source) = &config.http_pane {
         if let Some(spec) = source.refresh() {
+            let was_present = app.panels.get("http").is_some();
             app.panels.upsert("http", spec);
+            if !was_present {
+                app.panel_sel = app.panels.len().saturating_sub(1);
+            }
         }
     }
 }

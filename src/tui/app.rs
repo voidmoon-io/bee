@@ -72,6 +72,99 @@ impl LayoutMode {
     }
 }
 
+/// What one finished exchange contributes to the session's cumulative telemetry.
+///
+/// The numbers come from [`crate::repl::ExchangeResult`] at the moment the exchange ends, so the
+/// status rail reports exactly what the per-exchange footer reported rather than a second estimate.
+#[derive(Debug, Clone, Default)]
+pub struct ExchangeStats {
+    pub model_calls: u32,
+    pub usage: Option<crate::provider::Usage>,
+    /// `None` when the model is unpriced; the rail then says `unpriced` instead of inventing `$0`.
+    pub cost_usd: Option<f64>,
+    pub elapsed_secs: f64,
+    pub context_used: u32,
+    pub context_budget: u32,
+}
+
+/// Session-lifetime telemetry for the status rail (Cockpit v2).
+///
+/// This is *host* data, not a visualization spec: the model cannot forge it and does not have to
+/// re-render to keep it current. Each exchange folds its result in once; the rail rebuilds a compact
+/// line every frame from these totals plus the live tool count.
+#[derive(Debug, Clone, Default)]
+pub struct SessionStats {
+    pub exchanges: u64,
+    pub model_calls: u64,
+    pub tool_calls: u64,
+    pub denials: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+    pub unpriced: bool,
+    pub context_used: u32,
+    pub context_budget: u32,
+    pub last_elapsed_secs: f64,
+}
+
+impl SessionStats {
+    fn absorb(&mut self, delta: ExchangeStats) {
+        self.exchanges = self.exchanges.saturating_add(1);
+        self.model_calls = self
+            .model_calls
+            .saturating_add(u64::from(delta.model_calls));
+        // Tool calls and denials are counted live as their events arrive; adding the exchange's
+        // summary here would count them twice. The event stream is the single source of truth.
+        self.last_elapsed_secs = delta.elapsed_secs;
+        if delta.context_budget > 0 {
+            self.context_used = delta.context_used;
+            self.context_budget = delta.context_budget;
+        }
+        if let Some(usage) = delta.usage {
+            self.input_tokens = self
+                .input_tokens
+                .saturating_add(u64::from(usage.input_tokens));
+            self.output_tokens = self
+                .output_tokens
+                .saturating_add(u64::from(usage.output_tokens));
+            self.cache_read_tokens = self
+                .cache_read_tokens
+                .saturating_add(u64::from(usage.cache_read_tokens));
+            self.cache_write_tokens = self
+                .cache_write_tokens
+                .saturating_add(usage.total_cache_write_tokens());
+        }
+        match delta.cost_usd {
+            Some(cost) => self.cost_usd += cost,
+            // A model with usage but no price is not free; say so once rather than printing `$0`.
+            None if delta.usage.is_some() => self.unpriced = true,
+            None => {}
+        }
+    }
+}
+
+/// One sanitized operator interaction with a dock panel (visualization v2).
+///
+/// Treated strictly as untrusted display/context data (never a command): clicking a panel or
+/// pressing `a` in Dock focus records what the operator is pointing at so the next turn can
+/// answer "explain this".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiEvent {
+    pub panel: String,
+    pub element: String,
+    pub kind: &'static str,
+}
+
+/// Hit-test target recorded by `render_panels` for mouse interaction inside the dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockHit {
+    pub panel_idx: usize,
+    pub panel_id: String,
+    pub area: ratatui::layout::Rect,
+}
+
 /// The full-screen application model.
 pub struct App {
     pub chat: Vec<ChatMessage>,
@@ -147,6 +240,10 @@ pub struct App {
     pub column_shown: bool,
     /// The model the session is talking to, shown in the header. Empty when unknown (tests).
     pub model_id: String,
+    /// When this front-end opened, for the status rail's session age.
+    pub session_started: Instant,
+    /// Cumulative exchange telemetry for the status rail (Cockpit v2).
+    pub stats: SessionStats,
     /// Which panel the operator has selected while the panel column has focus (index into the
     /// registry's insertion order, clamped by every consumer — panels come and go under it).
     pub panel_sel: usize,
@@ -191,6 +288,21 @@ pub struct App {
     pub plan: Option<crate::plan::Plan>,
     /// Semantic status state raised by milestone completion (`"milestone"`, MOON-335 / MOON-331).
     pub status_state: Option<&'static str>,
+    /// Interactive fuzzy Command Palette modal (`Ctrl+K` / `:`), Cockpit v2.
+    pub palette: Option<super::palette::PaletteState>,
+    /// Operator toggle (`z` in Dock focus): maximize the active dock panel to fill the column, or
+    /// auto-split panels tightly at natural height when they fit.
+    pub dock_zoom: bool,
+    /// Call card numbers (`#n`) currently expanded inline in the chat transcript (`e` in Chat focus).
+    pub expanded_calls: std::collections::HashSet<usize>,
+    /// Bounded queue of operator interactions with dock panels (`UiEvent`, capped at 8).
+    pub ui_events: std::collections::VecDeque<UiEvent>,
+    /// Dock panel hitboxes captured by the latest draw pass for mouse clicks.
+    pub dock_hits: Vec<DockHit>,
+    /// Persisted UI layout preferences loaded from `~/.config/bee/ui.toml` / `.bee/ui.toml`.
+    pub ui_prefs: super::layout_store::UiLayoutPrefs,
+    /// True when the operator changed a persistent UI preference and the loop should flush it.
+    pub ui_prefs_dirty: bool,
 }
 
 /// A consent question: the request as the operator reads it, every capability on its own line.
@@ -240,6 +352,8 @@ impl App {
             chrome_cues: Vec::new(),
             column_shown: false,
             model_id: String::new(),
+            session_started: Instant::now(),
+            stats: SessionStats::default(),
             panel_sel: 0,
             activity: 0,
             mascot_elapsed: Duration::ZERO,
@@ -260,6 +374,13 @@ impl App {
             paused_breaker: None,
             plan: None,
             status_state: None,
+            palette: None,
+            dock_zoom: false,
+            expanded_calls: std::collections::HashSet::new(),
+            ui_events: std::collections::VecDeque::new(),
+            dock_hits: Vec::new(),
+            ui_prefs: super::layout_store::UiLayoutPrefs::default(),
+            ui_prefs_dirty: false,
         }
     }
 
@@ -280,6 +401,7 @@ impl App {
         self.visual.animations
             && self.consent.is_none()
             && self.question.is_none()
+            && self.palette.is_none()
             && self.layout_mode != LayoutMode::TooSmall
             && !self.help_open
             && !self.overlay_open()
@@ -290,6 +412,249 @@ impl App {
         (self.mascot_visible && self.mascot_motion_allowed())
             .then(|| crate::viz::bee::frame(self.mascot_mood, self.mascot_elapsed, true).1)
             .flatten()
+    }
+
+    /// Tool calls that have started and not yet produced a result. The status rail reads this
+    /// instead of the mascot's private counter.
+    pub(crate) fn running_tools(&self) -> usize {
+        self.mascot_pending_tools
+    }
+
+    /// The 1-based turn a tool card arriving right now belongs to. `stats.exchanges` counts
+    /// *finished* exchanges, so the running one is the next number.
+    pub(crate) fn current_turn(&self) -> u32 {
+        self.stats
+            .exchanges
+            .min(u64::from(u32::MAX - 1))
+            .saturating_add(1) as u32
+    }
+
+    /// Bounded sanitized detail lines for an inline-expanded tool call card (`e` in Chat focus).
+    pub(crate) fn expanded_detail_lines(&self, call_number: usize) -> Vec<String> {
+        if !self.expanded_calls.contains(&call_number) {
+            return Vec::new();
+        }
+        let Ok(ledger) = self.calls.lock() else {
+            return Vec::new();
+        };
+        let Some(card) = ledger.get(call_number) else {
+            return Vec::new();
+        };
+        let event_text = card.event.text();
+        let raw = crate::safe_text::safe_block(&event_text);
+        let mut lines: Vec<String> = raw.lines().take(12).map(str::to_string).collect();
+        let total = raw.lines().count();
+        if total > 12 {
+            lines.push(format!("… {} more lines (/show {call_number})", total - 12));
+        }
+        lines
+    }
+
+    /// Toggle inline detail expansion for the most recent tool call card in the transcript.
+    pub(crate) fn toggle_latest_call_expanded(&mut self) {
+        if let Some(num) = self
+            .chat
+            .iter()
+            .rev()
+            .find_map(|m| (m.role == Role::Tool).then_some(m.call_number).flatten())
+        {
+            if !self.expanded_calls.remove(&num) {
+                self.expanded_calls.insert(num);
+            }
+        }
+    }
+
+    /// Record a sanitized operator interaction with a panel (bounded to 8 recent events).
+    pub fn record_ui_event(&mut self, panel: &str, element: &str, kind: &'static str) {
+        let ev = UiEvent {
+            panel: crate::safe_text::safe_line(panel).into_owned(),
+            element: crate::safe_text::safe_line(element).into_owned(),
+            kind,
+        };
+        if self.ui_events.len() >= 8 {
+            self.ui_events.pop_front();
+        }
+        self.ui_events.push_back(ev);
+    }
+
+    /// Inspect the currently selected dock panel in chat: record a `UiEvent`, jump to Input focus,
+    /// and pre-seed the prompt with a clean, sanitized panel reference if the draft is empty.
+    pub fn inspect_active_panel(&mut self) {
+        let idx = self.panel_sel.min(self.panels.len().saturating_sub(1));
+        let Some(panel) = self.panels.get_at(idx) else {
+            return;
+        };
+        let id = panel.id.clone();
+        let summary = panel.spec.summary_noun();
+        self.record_ui_event(&id, &summary, "inspect");
+        let prompt = format!("About panel \"{id}\" ({summary}): ");
+        if self.input.text().is_empty() {
+            self.input.insert_str(&prompt);
+        }
+        self.panels_visible = false;
+        self.focus = Focus::Input;
+        self.copy_notice = Some((format!("inspecting {id}"), Instant::now()));
+    }
+
+    /// Snapshot current operator preferences (theme, zoom, pinned panels, dock order).
+    pub fn snapshot_ui_prefs(&mut self) {
+        self.ui_prefs.theme = Some(crate::viz::theme::active_theme().name.clone());
+        self.ui_prefs.dock_zoom = self.dock_zoom;
+        self.ui_prefs.pinned = self.panels.pinned_ids();
+        self.ui_prefs.order = self.panels.order_ids();
+        self.ui_prefs_dirty = true;
+    }
+
+    /// Apply persisted operator layout preferences loaded at session startup.
+    pub fn apply_ui_prefs(&mut self, prefs: super::layout_store::UiLayoutPrefs) {
+        self.dock_zoom = prefs.dock_zoom;
+        self.panels.apply_preferences(&prefs.pinned, &prefs.order);
+        self.ui_prefs = prefs;
+    }
+
+    /// Execute one action selected in the fuzzy Command Palette.
+    pub(crate) fn execute_palette_action(&mut self, action: super::palette::PaletteAction) {
+        use super::palette::PaletteAction;
+        match action {
+            PaletteAction::SwitchTheme(name) => match crate::viz::theme::switch_builtin_theme(name)
+            {
+                Ok(canonical) => {
+                    self.snapshot_ui_prefs();
+                    self.copy_notice = Some((format!("theme: {canonical}"), Instant::now()));
+                }
+                Err(msg) => self.system_line(msg),
+            },
+            PaletteAction::ToggleDockZoom => {
+                self.dock_zoom = !self.dock_zoom;
+                self.snapshot_ui_prefs();
+                let mode = if self.dock_zoom { "zoom" } else { "split" };
+                self.copy_notice = Some((format!("dock: {mode}"), Instant::now()));
+            }
+            PaletteAction::ToggleActivePanelPin => {
+                if !self.panels.is_empty() {
+                    let sel = self.panel_sel.min(self.panels.len().saturating_sub(1));
+                    let next = self.panels.toggle_pin_at(sel);
+                    self.panel_sel = next;
+                    self.snapshot_ui_prefs();
+                    if let Some(p) = self.panels.get_at(next) {
+                        let verb = if p.pinned { "pinned" } else { "unpinned" };
+                        self.copy_notice = Some((format!("{verb} {}", p.id), Instant::now()));
+                    }
+                }
+            }
+            PaletteAction::InspectActivePanel => {
+                self.inspect_active_panel();
+            }
+            PaletteAction::RunSlashCommand(cmd) => {
+                self.outbox = Some(cmd.to_string());
+            }
+            PaletteAction::OpenTelemetryPanel => {
+                let spec = crate::render_spec::RenderSpec::Telemetry {
+                    title: "Session".into(),
+                    metrics: vec![
+                        "turn".into(),
+                        "model".into(),
+                        "calls".into(),
+                        "tools".into(),
+                        "denied".into(),
+                        "tokens".into(),
+                        "cost".into(),
+                        "context".into(),
+                        "live".into(),
+                        "session_age".into(),
+                    ],
+                };
+                self.panels.upsert("session", spec);
+                self.panel_sel = self.panels.len().saturating_sub(1);
+                if self.layout_mode == LayoutMode::SinglePane {
+                    self.panels_visible = true;
+                }
+            }
+            PaletteAction::OpenCellsDemoPanel => {
+                use crate::render_spec::{CanvasLayer, CanvasPass, CanvasSource, RenderSpec};
+                let spec = RenderSpec::Canvas {
+                    title: "cells · eclipse".into(),
+                    cols: 42,
+                    rows: 13,
+                    seed: 7,
+                    time: 0.4,
+                    layers: vec![
+                        CanvasLayer {
+                            source: CanvasSource::Noise {
+                                scale: 0.14,
+                                octaves: 3,
+                                ink: Some("dim".into()),
+                            },
+                            alpha: 0.35,
+                        },
+                        CanvasLayer {
+                            source: CanvasSource::Radial {
+                                cx: 0.5,
+                                cy: 0.5,
+                                radius: 0.78,
+                                ring: false,
+                                eclipse: true,
+                                ink: Some("info".into()),
+                            },
+                            alpha: 1.0,
+                        },
+                    ],
+                    passes: vec![
+                        CanvasPass::Levels {
+                            contrast: 1.25,
+                            gamma: 0.9,
+                            cutoff: 0.08,
+                        },
+                        CanvasPass::Style {
+                            mode: "braille".into(),
+                            ramp: None,
+                        },
+                        CanvasPass::Edge {
+                            threshold: 0.24,
+                            ink: Some("accent".into()),
+                        },
+                    ],
+                };
+                self.panels.upsert("cells", spec);
+                self.panel_sel = self.panels.len().saturating_sub(1);
+                if self.layout_mode == LayoutMode::SinglePane {
+                    self.panels_visible = true;
+                }
+            }
+            PaletteAction::ClearPanels => {
+                self.panels.clear();
+                self.panels_visible = false;
+                if self.focus == Focus::Panels {
+                    self.focus = Focus::Input;
+                }
+            }
+            PaletteAction::CycleVerbosity => {
+                let next = self.verbosity().toggle();
+                self.verbosity.store(next.to_u8(), Ordering::Relaxed);
+                self.copy_notice = Some((format!("verbosity: {}", next.as_str()), Instant::now()));
+            }
+            PaletteAction::ToggleMouseCapture => {
+                self.mouse_capture = !self.mouse_capture;
+                self.mouse_capture_dirty = true;
+                self.selection = None;
+                self.click_tracker = None;
+            }
+            PaletteAction::ToggleAnimations => {
+                self.visual.animations = !self.visual.animations;
+                if !self.visual.animations {
+                    self.effects = Effects::new();
+                }
+                let state = if self.visual.animations { "on" } else { "off" };
+                self.copy_notice = Some((format!("motion: {state}"), Instant::now()));
+            }
+            PaletteAction::YankLastReply => {
+                if let Some(text) = self.newest_text() {
+                    self.record_yank(text);
+                }
+            }
+            PaletteAction::OpenHelp => self.help_open = true,
+            PaletteAction::Quit => self.should_quit = true,
+        }
     }
 
     fn set_mascot_mood(&mut self, mood: Mood) {
@@ -601,6 +966,31 @@ impl App {
             self.click_tracker = None;
             return;
         }
+        // Check dock hitboxes first: clicking a dock panel focuses it and records a `UiEvent`.
+        if let Some(hit) = self
+            .dock_hits
+            .iter()
+            .find(|h| {
+                col >= h.area.x && col < h.area.right() && row >= h.area.y && row < h.area.bottom()
+            })
+            .cloned()
+        {
+            self.selection = None;
+            self.click_tracker = None;
+            if hit.panel_idx < self.panels.len() {
+                self.panel_sel = hit.panel_idx;
+                self.focus = Focus::Panels;
+                let elem = self
+                    .panels
+                    .get_at(hit.panel_idx)
+                    .map(|p| p.spec.summary_noun())
+                    .unwrap_or_else(|| hit.panel_id.clone());
+                self.record_ui_event(&hit.panel_id, &elem, "click");
+                self.copy_notice =
+                    Some((format!("focused {} — press a to ask", hit.panel_id), now));
+            }
+            return;
+        }
         let Some(pos) = self.chat_viewport.hit_test(col, row) else {
             self.selection = None;
             self.click_tracker = None;
@@ -776,6 +1166,7 @@ pub fn update(app: &mut App, msg: Message) {
     match msg {
         Message::Quit => app.should_quit = true,
         Message::ExchangeStarted => app.start_exchange(),
+        Message::ExchangeStats(delta) => app.stats.absorb(*delta),
         Message::ExchangeFinished(outcome) => app.finish_exchange(outcome),
         Message::Resize(cols, rows) => {
             app.size = (cols, rows);
@@ -837,6 +1228,30 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         }
         return;
     }
+    // The fuzzy command palette modal swallows keys while open.
+    if let Some(mut pal) = app.palette.take() {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let matches_len = pal.matches().len();
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Char('c') if ctrl => return,
+            KeyCode::Enter => {
+                if let Some(action) = pal.chosen() {
+                    app.execute_palette_action(action);
+                }
+                return;
+            }
+            KeyCode::Up => pal.move_up(matches_len),
+            KeyCode::Down => pal.move_down(matches_len),
+            KeyCode::Char('p') if ctrl => pal.move_up(matches_len),
+            KeyCode::Char('n') if ctrl => pal.move_down(matches_len),
+            KeyCode::Backspace => pal.backspace(),
+            KeyCode::Char(c) if !ctrl => pal.push_char(c),
+            _ => {}
+        }
+        app.palette = Some(pal);
+        return;
+    }
     // An overlay is the most intrusive thing on screen, so Esc reaches it before focus dispatch —
     // the operator escapes a takeover from either focus, with one key, always (FR-016). It sits
     // *below* the help swallow (help is the more modal surface) and *above* the reserved Ctrl keys,
@@ -888,6 +1303,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.should_quit = true;
                 return;
             }
+            // Ctrl+K opens the Command Palette outside input (or when input is empty, preserving
+            // Emacs kill-to-line-end when the operator is editing a line).
+            KeyCode::Char('k') if app.focus != Focus::Input || app.input.text().is_empty() => {
+                app.palette = Some(super::palette::PaletteState::open());
+                return;
+            }
             _ => {}
         }
     }
@@ -907,17 +1328,48 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-/// Keys while the panel column (or overlay) has focus: vertical selection, collapse, close.
+/// Keys while the panel dock (or overlay) has focus: tab selection, zoom, collapse, close.
 fn handle_panels_key(app: &mut App, key: KeyEvent) {
     let len = app.panels.len();
     app.panel_sel = app.panel_sel.min(len.saturating_sub(1));
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.help_open = true,
-        KeyCode::Up | KeyCode::Char('k') => app.panel_sel = app.panel_sel.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => {
+        KeyCode::Char(':') => app.palette = Some(super::palette::PaletteState::open()),
+        KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+            app.panel_sel = app.panel_sel.saturating_sub(1)
+        }
+        KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
             app.panel_sel = (app.panel_sel + 1).min(len.saturating_sub(1))
         }
+        KeyCode::Char(c @ '1'..='9') => {
+            let target = (c as usize) - ('1' as usize);
+            if target < len {
+                app.panel_sel = target;
+            }
+        }
+        KeyCode::Char('z') => {
+            app.dock_zoom = !app.dock_zoom;
+            app.snapshot_ui_prefs();
+        }
+        KeyCode::Char('P') => {
+            let next = app.panels.toggle_pin_at(app.panel_sel);
+            app.panel_sel = next;
+            app.snapshot_ui_prefs();
+            if let Some(p) = app.panels.get_at(next) {
+                let verb = if p.pinned { "pinned" } else { "unpinned" };
+                app.copy_notice = Some((format!("{verb} {}", p.id), Instant::now()));
+            }
+        }
+        KeyCode::Char('[') | KeyCode::Char('<') => {
+            app.panel_sel = app.panels.move_left_at(app.panel_sel);
+            app.snapshot_ui_prefs();
+        }
+        KeyCode::Char(']') | KeyCode::Char('>') => {
+            app.panel_sel = app.panels.move_right_at(app.panel_sel);
+            app.snapshot_ui_prefs();
+        }
+        KeyCode::Char('a') => app.inspect_active_panel(),
         // Collapse is operator state: it survives the agent's upserts, so a panel the operator
         // folded away stays folded no matter how often its content refreshes.
         KeyCode::Char(' ') | KeyCode::Enter => app.panels.toggle_collapse_at(app.panel_sel),
@@ -998,6 +1450,8 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.help_open = true,
+        KeyCode::Char(':') => app.palette = Some(super::palette::PaletteState::open()),
+        KeyCode::Char('e') => app.toggle_latest_call_expanded(),
         // Toggle the panel overlay (single-pane layouts, US3 T036). Bound in chat focus so `p` stays
         // an ordinary character while typing — the contract's "any" context, minus the input line.
         // Opening it moves focus to the panels: the overlay is what the operator just asked to
@@ -1099,6 +1553,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         // a replay updates its compact card in place and a nested call sits under its enclosing
         // script. Full detail stays behind `/show <n>`.
         SessionEvent::ToolPresentation(event) => {
+            let turn = app.current_turn();
             match &event.outcome {
                 CallOutcome::Running => {
                     app.mascot_pending_tools = app.mascot_pending_tools.saturating_add(1);
@@ -1154,6 +1609,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                             ),
                         }]);
                     row.invocation = Some(parent.clone());
+                    row.turn = Some(turn);
                     app.chat.push(row);
                 }
             }
@@ -1162,6 +1618,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 row.invocation = Some(id.clone());
                 row.parent = event.context.parent.clone();
                 row.call_number = Some(number);
+                row.turn = Some(turn);
+                row.tool_name = Some(event.call.name.clone());
                 if let Some(index) = app
                     .chat
                     .iter()
@@ -1192,12 +1650,15 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 if !already {
                     let mut alert = ChatMessage::text(Role::Alert, denial);
                     alert.call_number = Some(number);
+                    alert.turn = Some(turn);
                     app.chat.push(alert);
                 }
             }
             app.autoscroll();
         }
         SessionEvent::ToolCall { name, arguments } => {
+            let turn = app.current_turn();
+            app.stats.tool_calls = app.stats.tool_calls.saturating_add(1);
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_add(1);
             app.set_mascot_mood(Mood::Working);
             let (number, invocation) = app
@@ -1230,13 +1691,19 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             if !card_lines.is_empty() {
                 let mut row = ChatMessage::call_card(card_lines);
                 row.call_number = Some(number);
+                row.turn = Some(turn);
+                row.tool_name = Some(event.call.name);
                 app.chat.push(row);
                 app.autoscroll();
             }
         }
         SessionEvent::ToolResult { result, audit } => {
+            let turn = app.current_turn();
             app.mascot_pending_tools = app.mascot_pending_tools.saturating_sub(1);
             let denied = audit.iter().any(|event| event.decision == "denied");
+            if denied {
+                app.stats.denials = app.stats.denials.saturating_add(1);
+            }
             let is_error = result.is_error;
             let terminal = result.terminal;
             let failed = is_error || denied;
@@ -1273,6 +1740,10 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             if !body_cards.is_empty() {
                 let mut row = ChatMessage::call_card(body_cards);
                 row.call_number = Some(number);
+                row.turn = Some(turn);
+                if !name.is_empty() {
+                    row.tool_name = Some(name.clone());
+                }
                 if let Some(index) = app
                     .chat
                     .iter()
@@ -1288,6 +1759,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             for denial in denial_parts {
                 let mut alert = ChatMessage::text(Role::Alert, denial);
                 alert.call_number = Some(number);
+                alert.turn = Some(turn);
                 app.chat.push(alert);
             }
             app.autoscroll();
@@ -1346,9 +1818,28 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::Overlay { spec, ttl_ms } => app.show_overlay(spec, ttl_ms, Instant::now()),
         // A targeted render: upsert into the panel column, never the chat flow (FR-008/009). Same id
         // replaces in place; the chat still shows the tool-result summary line separately.
-        SessionEvent::PanelUpdate { id, spec } => app.panels.upsert(id, spec),
+        SessionEvent::PanelUpdate { id, spec } => {
+            let was_present = app.panels.get(&id).is_some();
+            app.panels.upsert(id, spec);
+            // A brand-new panel becomes the active tab so the model's first render is visible.
+            // Updates to an existing panel leave the operator's chosen tab where it is.
+            if !was_present {
+                app.panel_sel = app.panels.len().saturating_sub(1);
+            }
+        }
         // A lifecycle effect: create/replace (with an optional TTL), remove one, or clear them all.
-        SessionEvent::PanelOp(op) => app.panels.apply(op),
+        SessionEvent::PanelOp(op) => {
+            let new_panel = match &op {
+                crate::render_spec::PanelOp::Upsert { id, .. } => {
+                    Some((id.clone(), app.panels.get(id).is_some()))
+                }
+                _ => None,
+            };
+            app.panels.apply(op);
+            if matches!(new_panel, Some((_, false))) || app.panel_sel >= app.panels.len() {
+                app.panel_sel = app.panels.len().saturating_sub(1);
+            }
+        }
         // Declared markdown (a skill's instructions): rendered styled, and never confused with the
         // Info lines around it, which are plain by nature.
         SessionEvent::Markdown(md) => {
@@ -2727,5 +3218,121 @@ mod tests {
         assert!(chat_lines(&a)
             .iter()
             .any(|l| l.contains("milestone completed (verified): m1")));
+    }
+
+    #[test]
+    fn exchange_telemetry_accumulates_and_live_tool_counts_track_the_stream() {
+        let mut a = App::new(120, 40);
+        update(
+            &mut a,
+            Message::session(SessionEvent::ToolCall {
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": "src/a.rs" }),
+            }),
+        );
+        assert_eq!(a.stats.tool_calls, 1);
+        assert_eq!(a.running_tools(), 1);
+
+        update(
+            &mut a,
+            Message::session(SessionEvent::ToolResult {
+                result: Box::new(crate::tools::ToolResult::ok("denied")),
+                audit: vec![bee_core::AuditEvent {
+                    ts: "2026-12-11T00:00:00Z".into(),
+                    scope_id: None,
+                    cgroup_id: 0,
+                    executor_cgroup_id: None,
+                    pid: None,
+                    tgid: None,
+                    op: "file_open".into(),
+                    decision: "denied".into(),
+                    errno: 13,
+                    target: "/etc/shadow".into(),
+                    access: None,
+                }],
+            }),
+        );
+        assert_eq!(a.running_tools(), 0);
+        assert_eq!(a.stats.denials, 1);
+
+        update(
+            &mut a,
+            Message::ExchangeStats(Box::new(ExchangeStats {
+                model_calls: 2,
+                usage: Some(crate::provider::Usage {
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    ..Default::default()
+                }),
+                cost_usd: Some(0.0042),
+                elapsed_secs: 1.5,
+                context_used: 1_200,
+                context_budget: 4_000,
+            })),
+        );
+        assert_eq!(a.stats.exchanges, 1);
+        assert_eq!(a.stats.model_calls, 2);
+        assert_eq!(a.stats.input_tokens, 1_000);
+        assert_eq!(a.stats.output_tokens, 200);
+        assert!((a.stats.cost_usd - 0.0042).abs() < f64::EPSILON);
+        assert_eq!(a.stats.context_used, 1_200);
+        assert_eq!(a.stats.context_budget, 4_000);
+        assert!(!a.stats.unpriced);
+    }
+
+    #[test]
+    fn a_new_panel_takes_the_active_tab_but_an_update_leaves_the_operator_tab_alone() {
+        let mut a = app();
+        for id in ["a", "b"] {
+            update(
+                &mut a,
+                Message::session(SessionEvent::PanelUpdate {
+                    id: id.into(),
+                    spec: text_spec(id),
+                }),
+            );
+        }
+        assert_eq!(a.panels.len(), 2);
+        assert_eq!(a.panel_sel, 1, "the newest panel is brought to the front");
+
+        // Updating `a` must not yank the operator away from `b`.
+        update(
+            &mut a,
+            Message::session(SessionEvent::PanelUpdate {
+                id: "a".into(),
+                spec: text_spec("a2"),
+            }),
+        );
+        assert_eq!(a.panel_sel, 1, "an update keeps the chosen tab");
+
+        update(
+            &mut a,
+            Message::session(SessionEvent::PanelOp(crate::render_spec::PanelOp::Remove {
+                id: "b".into(),
+            })),
+        );
+        assert_eq!(
+            a.panel_sel, 0,
+            "closing the active tab falls back in bounds"
+        );
+    }
+
+    #[test]
+    fn usage_without_a_price_is_reported_as_unpriced() {
+        let mut a = App::new(120, 40);
+        update(
+            &mut a,
+            Message::ExchangeStats(Box::new(ExchangeStats {
+                usage: Some(crate::provider::Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Default::default()
+                }),
+                cost_usd: None,
+                ..Default::default()
+            })),
+        );
+        assert!(a.stats.unpriced);
+        assert_eq!(a.stats.cost_usd, 0.0);
     }
 }

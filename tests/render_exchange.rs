@@ -45,7 +45,7 @@ async fn agent_render_call_draws_widget_and_summarizes_to_model() {
         Turn::calls(vec![ToolCall {
             id: "1".into(),
             name: "render".into(),
-            arguments: serde_json::json!({ "script": script }),
+            arguments: serde_json::json!({ "script": script, "language": "python" }),
             signature: None,
         }]),
         Turn::text("Rendered the chart."),

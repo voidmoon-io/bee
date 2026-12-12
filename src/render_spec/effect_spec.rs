@@ -54,7 +54,7 @@ impl EffectDirection {
     }
 }
 
-/// A declarative effect description, produced by the Python render API and resolved to a live
+/// A declarative effect description, produced by the render API and resolved to a live
 /// tachyonfx effect by `tui::effects` (contracts/effect-spec.md).
 ///
 /// Variants split into two categories that behave differently under `NO_COLOR` (FR-006):

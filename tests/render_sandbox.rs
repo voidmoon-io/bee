@@ -13,8 +13,11 @@ fn host() -> Sandbox {
 
 async fn run(script: &str) -> bee::tools::ToolResult {
     let tool = RenderTool::new();
-    tool.call(serde_json::json!({ "script": script }), &host())
-        .await
+    tool.call(
+        serde_json::json!({ "script": script, "language": "python" }),
+        &host(),
+    )
+    .await
 }
 
 #[tokio::test]

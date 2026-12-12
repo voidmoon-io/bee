@@ -1,4 +1,9 @@
-//! Python visual output validation, independent of the interpreter and renderer.
+//! Visual output validation, independent of the interpreter and renderer.
+//!
+//! The builder vocabulary is available to both bounded runtimes: TypeScript through PsychoScript
+//! (`src/script/visual.ts`, the default) and the deprecated Monty Python fallback
+//! (`src/python/visual.py`). Both produce the same pure-serde [`RenderOutcome`]; every cap, fit
+//! check, and visual-gate tier is applied here, after the script and before any session event.
 use crate::render_spec::{EffectSpec, PanelOp, RenderSpec};
 use crate::visual_gate;
 use serde::{Deserialize, Serialize};
@@ -124,35 +129,115 @@ fn validate_panel_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn evaluate(script: &str, sandbox: &crate::Sandbox) -> Result<RenderOutcome, String> {
+/// Which bounded runtime executes a visual script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualLanguage {
+    /// The primary runtime: erasable TypeScript in PsychoScript.
+    TypeScript,
+    /// The deprecated Monty Python subset, retained for older visual scripts.
+    Python,
+}
+
+impl VisualLanguage {
+    /// Parse a `render` tool language tag. Absent means TypeScript, so a model that omits the field
+    /// gets the current runtime; `python`/`py` remains available as a legacy opt-in.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("ts" | "typescript" | "js" | "javascript" | "psychoscript") => {
+                Ok(Self::TypeScript)
+            }
+            Some("python" | "py" | "monty") => Ok(Self::Python),
+            Some(other) => Err(format!(
+                "unsupported render language '{other}'; use 'ts' (default) or 'python' (deprecated)"
+            )),
+        }
+    }
+
+    /// Short display label for tool summaries and transcripts.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TypeScript => "ts",
+            Self::Python => "python",
+        }
+    }
+}
+
+/// Remove the common leading indentation a model often puts around a fenced script.
+fn dedent(script: &str) -> String {
     let indent = script
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| line.len() - line.trim_start().len())
         .min()
         .unwrap_or(0);
-    let source = script
+    script
         .lines()
         .map(|line| line.get(indent..).unwrap_or(""))
         .collect::<Vec<_>>()
-        .join("\n");
-    let response = crate::python::execute(
-        crate::python::Request::Start {
-            source,
-            inputs: serde_json::Value::Null,
-            visual: true,
-            tools: Vec::new(),
-        },
-        sandbox,
-    )
-    .await?;
-    let mut outcome: RenderOutcome = match response {
-        crate::python::Response::Complete { value } => {
-            serde_json::from_value(value).map_err(|e| e.to_string())?
+        .join("\n")
+}
+
+/// The legacy entry point: run a Python visual script. Kept for the existing visual tests and for
+/// front-ends that have not moved to [`evaluate_with`] yet.
+pub async fn evaluate(script: &str, sandbox: &crate::Sandbox) -> Result<RenderOutcome, String> {
+    evaluate_with(VisualLanguage::Python, script, sandbox).await
+}
+
+/// Run a visual script in the specified runtime and return its validated outcome.
+pub async fn evaluate_with(
+    language: VisualLanguage,
+    script: &str,
+    sandbox: &crate::Sandbox,
+) -> Result<RenderOutcome, String> {
+    let source = dedent(script);
+    let value = match language {
+        VisualLanguage::TypeScript => {
+            let response = crate::script::execute(
+                crate::script::ScriptLanguage::TypeScript,
+                crate::script::Request::Start {
+                    source,
+                    // The artwork is data, not a host capability: the worker cannot read or write
+                    // anything, it can only paint the pixels bee handed it.
+                    inputs: serde_json::json!({
+                        "__bee_sprite": crate::viz::bee::sprite(),
+                        "__bee_animation": crate::viz::bee::animation(),
+                    }),
+                    visual: true,
+                    tools: Vec::new(),
+                },
+                sandbox,
+            )
+            .await?;
+            match response {
+                crate::script::Response::Complete { value } => value,
+                crate::script::Response::Error { message } => return Err(message),
+                _ => return Err("visual scripts cannot call tools".into()),
+            }
         }
-        crate::python::Response::Error { message } => return Err(message),
-        _ => return Err("visual scripts cannot call tools".into()),
+        VisualLanguage::Python => {
+            let response = crate::python::execute(
+                crate::python::Request::Start {
+                    source,
+                    inputs: serde_json::Value::Null,
+                    visual: true,
+                    tools: Vec::new(),
+                },
+                sandbox,
+            )
+            .await?;
+            match response {
+                crate::python::Response::Complete { value } => value,
+                crate::python::Response::Error { message } => return Err(message),
+                _ => return Err("visual scripts cannot call tools".into()),
+            }
+        }
     };
+    let mut outcome: RenderOutcome = serde_json::from_value(value).map_err(|e| {
+        format!(
+            "visual script did not produce a visualization (end with render(widget), \
+             render_to(id, widget), or render_fullscreen(widget), not return): {e}"
+        )
+    })?;
     validate_outcome(&mut outcome)?;
     Ok(outcome)
 }
@@ -235,6 +320,74 @@ fn validate_spec(spec: &RenderSpec) -> Result<(), String> {
         Gauge { value, .. } if !value.is_finite() || !(0.0..=1.0).contains(value) => {
             return Err("invalid gauge".into())
         }
+        Telemetry { metrics, .. } => {
+            if metrics.len() > 12 {
+                return Err("telemetry board exceeds 12 metrics".into());
+            }
+            if let Some(bad) = metrics
+                .iter()
+                .find(|m| !crate::render_spec::TELEMETRY_METRICS.contains(&m.as_str()))
+            {
+                return Err(format!(
+                    "unknown telemetry metric {bad:?}; allowed: {}",
+                    crate::render_spec::TELEMETRY_METRICS.join(", ")
+                ));
+            }
+        }
+        Waterfall { spans, .. } => {
+            if spans.len() > 100 {
+                return Err("waterfall exceeds 100 spans".into());
+            }
+            for span in spans {
+                if !span.start_ms.is_finite()
+                    || !span.duration_ms.is_finite()
+                    || span.start_ms < 0.0
+                    || span.duration_ms < 0.0
+                {
+                    return Err("waterfall span timings must be non-negative finite numbers".into());
+                }
+            }
+        }
+        StatBoard { stats, .. } => {
+            if stats.len() > 24 {
+                return Err("stat board exceeds 24 items".into());
+            }
+        }
+        Diff { lines, .. } => {
+            if lines.len() > 200 {
+                return Err("diff exceeds 200 lines".into());
+            }
+        }
+        Tree { nodes, .. } => {
+            let count: usize = nodes.iter().map(|n| n.node_count()).sum();
+            let depth: usize = nodes.iter().map(|n| n.max_depth()).max().unwrap_or(0);
+            if count > 100 || depth > 6 {
+                return Err("tree exceeds 100 nodes or max depth 6".into());
+            }
+        }
+        Pipeline { stages, .. } => {
+            if stages.len() > 24 {
+                return Err("pipeline exceeds 24 stages".into());
+            }
+        }
+        Canvas {
+            cols,
+            rows,
+            time,
+            layers,
+            passes,
+            ..
+        } => {
+            if !(4..=120).contains(cols) || !(2..=40).contains(rows) {
+                return Err("canvas dimensions must be 4..=120 cols and 2..=40 rows".into());
+            }
+            if !time.is_finite() {
+                return Err("canvas time must be finite".into());
+            }
+            if layers.len() > 8 || passes.len() > 8 {
+                return Err("canvas exceeds 8 layers or 8 passes".into());
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -281,6 +434,21 @@ pub fn validate_outcome(outcome: &mut RenderOutcome) -> Result<(), String> {
                 }
             }
             PanelOp::Remove { id } => validate_panel_id(id)?,
+            PanelOp::Patch { id, patch, effect } => {
+                validate_panel_id(id)?;
+                if let crate::render_spec::PanelPatch::Replace { spec } = patch {
+                    validate_spec(spec)?;
+                    check_fits(spec, Some(id))?;
+                }
+                if let crate::render_spec::PanelPatch::SetGauge { value, .. } = patch {
+                    if !value.is_finite() || !(0.0..=1.0).contains(value) {
+                        return Err("invalid gauge patch value".into());
+                    }
+                }
+                if let Some(e) = effect {
+                    *e = e.clone().clamped();
+                }
+            }
             PanelOp::Clear => {}
         }
     }

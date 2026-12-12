@@ -1,6 +1,6 @@
 # Forge tools: native GitHub and Linear tools
 
-Status: in-progress (01–05 done; 06–08 open)
+Status: in-progress (01–06 done; 07–08 open)
 
 ## Problem
 
@@ -270,3 +270,21 @@ overrides the repo, `off` disables. The first live run filed #136 (its suggestio
 
 Live-tested with `bee run` (Sonnet 5.5): every tool went created → unchanged → updated on
 throwaway targets (#131 comment, #134, #135, a MOON issue, MOON-376 comment).
+
+### 2026-12-12 — slice 06 on `feat/forge-push`
+
+`git_push {branch?, remote?, dir?, set_upstream=true, force_with_lease=false}`. The tool resolves
+branch and remote on the host, refuses main/master/release/* and the remote's default branch, and
+execs `bee git-push-worker` with the token on stdin. The worker runs git with
+`GIT_ASKPASS=<bee>` (askpass mode via `BEE_ASKPASS_MODE`), the token on an inherited pipe at fd 3,
+`credential.helper=`, `core.hooksPath=/dev/null`, and a `remote.<name>.pushurl` of
+`https://github.com/<owner>/<repo>.git` (ssh remotes work). After a push it records the tracking
+ref; force pushes use an explicit `--force-with-lease=refs/heads/B:<tracking sha>`.
+
+Live runs found three bugs, all fixed: `pipe2` returned fd 3, so `dup2(3, 3)` kept CLOEXEC (#140);
+a bare `--force-with-lease` is always stale in a single-branch clone (#141); and a missing
+tracking ref after a push. The final run passed created → unchanged → main refused → non-ff
+rejected → forced, and no token appeared in transcripts or `.git/`.
+
+Follow-up: agents could not `git fetch` an ssh remote from a credential-stripped bash; a
+`git_fetch` (same worker) would close that gap.

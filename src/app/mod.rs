@@ -9,6 +9,7 @@
 // `bee acp` — bee as an Agent Client Protocol agent (026-acp).
 #[cfg(feature = "acp")]
 pub mod acp;
+pub mod auth;
 pub mod config;
 pub mod credits;
 pub mod doctor;

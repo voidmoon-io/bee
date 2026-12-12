@@ -363,6 +363,9 @@ pub fn collect_report_from_layers(
         if cfg.tools.iter().any(|t| t.starts_with("gh_")) {
             checks.push(check_github_credential());
         }
+        if cfg.tools.iter().any(|t| t.starts_with("linear_")) {
+            checks.push(check_linear_credential());
+        }
 
         #[cfg(feature = "mcp")]
         if let Some(mcp_path) = &cfg.mcp_config {
@@ -946,6 +949,28 @@ fn check_github_credential() -> DoctorCheck {
             summary: format!("GitHub tools are enabled but have no credential: {why}"),
             detail: None,
             fix: Some(bee::forge::creds::GITHUB_HINT.into()),
+        },
+    }
+}
+
+/// Where the `linear_*` tools would get a key. Reads only file metadata; no network call.
+fn check_linear_credential() -> DoctorCheck {
+    match bee::forge::creds::linear() {
+        Ok(found) => DoctorCheck {
+            id: "tools.linear".into(),
+            category: "tools".into(),
+            status: CheckStatus::Pass,
+            summary: format!("Linear tools have a key (from {})", found.source.describe()),
+            detail: Some("Run `bee auth linear --status` to check it against Linear. Under an enforcing policy, allow api.linear.app:443.".into()),
+            fix: None,
+        },
+        Err(why) => DoctorCheck {
+            id: "tools.linear".into(),
+            category: "tools".into(),
+            status: CheckStatus::Warn,
+            summary: format!("Linear tools are enabled but have no key: {why}"),
+            detail: None,
+            fix: Some(bee::forge::creds::LINEAR_HINT.into()),
         },
     }
 }

@@ -1,6 +1,6 @@
 # Forge tools: native GitHub and Linear tools
 
-Status: in-progress (01–02 done; 03–08 open)
+Status: in-progress (01–03 done; 04–08 open)
 
 ## Problem
 
@@ -33,8 +33,9 @@ research on targets**.
 ## Decisions (operator, 2026-12-12)
 
 - Research reads use the operator's **personal token**. No separate research profile for now.
-- Linear reuses the **`bee mcp login linear` OAuth sign-in** (test against `api.linear.app`;
-  `LINEAR_API_KEY` stays as the fallback).
+- Linear uses a **personal API key** (`LINEAR_API_KEY`, or saved by `bee auth linear`). The
+  `bee mcp login linear` token was tried first: api.linear.app rejects it with 401 because it is
+  scoped to mcp.linear.app (operator re-decided, 2026-12-12).
 - `gh_security_history` is **one native tool**.
 - The write allowlist is **deferred**: testing happens on WSL with the operator's token. Writes
   still never target a `gh_security_history` repository.
@@ -195,7 +196,7 @@ convergent write.
 |---|---|---|
 | 01 ✅ | `forge-worker` + credential resolution (`gh auth token`, `LINEAR_API_KEY`) + `bee auth … status` + doctor check | — |
 | 02 ✅ | `gh_read`, `gh_list`, `gh_search` with cache and typed data | 01 |
-| 03 | `linear_read`, `linear_list` | 01 |
+| 03 ✅ | `linear_read`, `linear_list` | 01 |
 | 04 | Remote-text edit engine: `gh_edit`/`gh_ensure_line`, `linear_edit`/`linear_ensure_line` with optimistic concurrency | 02, 03 |
 | 05 | Convergent writes: `gh_ensure_pr`, `gh_ensure_comment`, `gh_ensure_issue`, `linear_ensure_issue`, `linear_ensure_comment` + `[github] write` policy | 04 |
 | 06 | `git_push` with askpass-over-fd and protected branches | 01 |
@@ -204,10 +205,8 @@ convergent write.
 
 ## Open questions
 
-1. Does the `bee mcp login linear` OAuth token work against `api.linear.app/graphql`? Needs a live
-   check in slice 03.
-2. GitHub Enterprise hosts: support `[github] host` now, or later?
-3. Interception sessions: the forge worker ignores `HTTP(S)_PROXY` so the token never passes through
+1. GitHub Enterprise hosts: support `[github] host` now, or later?
+2. Interception sessions: the forge worker ignores `HTTP(S)_PROXY` so the token never passes through
    comb. Under an intercepting policy (loopback-only egress) the forge tools therefore cannot
    connect. Decide whether to add a comb pass-through that never records `Authorization`.
 
@@ -226,3 +225,14 @@ convergent write.
 - `tests/forge_live.rs` (ignored by default) ran green against api.github.com: PR with checks,
   CVE → GHSA, file at default branch, commit list with cursor, advisory search with GitHub's
   `after=` cursor, commit search.
+
+### 2026-12-12 — slice 03 on `feat/forge-linear`
+
+- `src/forge/linear.rs`: refs (`MOON-123`, linear.app URLs, `project:`/`document:` slugIds), GraphQL
+  documents, filter builder, renderers, GraphQL error classification. Every query and filter key is
+  checked against Linear's published schema by `queries_only_use_schema_fields` when
+  `LINEAR_SCHEMA` points at `packages/sdk/src/schema.graphql`.
+- `src/tools/linear.rs`: `linear_read` (issue/project/document, comments paged and in order),
+  `linear_list` (issues, projects, teams, cycles, labels, states, users, documents).
+- `bee auth linear` saves a checked key (0600, hidden input); `--status`, `--remove`.
+  `bee auth github` shows the GitHub source, login, and scopes. `bee doctor` reports `tools.linear`.

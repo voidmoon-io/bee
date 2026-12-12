@@ -35,6 +35,7 @@ pub mod hunt;
 pub mod job;
 #[cfg(feature = "repro")]
 pub mod lesson;
+pub mod linear;
 pub mod outcome;
 pub mod plan;
 pub mod refusal_classifier;
@@ -95,6 +96,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 
 pub use forge::GITHUB_READ_TOOLS;
 pub use job::JOB_TOOLS;
+pub use linear::LINEAR_READ_TOOLS;
 
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
 pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
@@ -254,6 +256,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || HTTP_TOOLS.contains(&name)
         || SIEM_TOOLS.contains(&name)
         || GITHUB_READ_TOOLS.contains(&name)
+        || LINEAR_READ_TOOLS.contains(&name)
         || (cfg!(feature = "vm-test") && name == "http_debug")
 }
 
@@ -1383,6 +1386,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             deps.operator.clone(),
         )),
         "feedback" => Box::new(feedback::Feedback),
+        "linear_read" | "linear_list" => match linear::build(name) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
         "gh_read" | "gh_list" | "gh_search" => match forge::build(name) {
             Some(t) => t,
             None => return Err(UnknownTool(name.to_string())),

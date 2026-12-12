@@ -184,8 +184,8 @@ enum Cmd {
     /// the scope, so the kernel network policy mediates every socket and no other child sees the token.
     #[command(hide = true)]
     ForgeWorker,
-    /// Internal: run one `git push` for the `git_push` tool, with the token on stdin and handed to
-    /// git only through an askpass reading an inherited pipe.
+    /// Internal: run one `git push` or `git fetch` for `git_push` / `git_fetch`, with the token on
+    /// stdin and handed to git only through an askpass reading an inherited pipe.
     #[command(hide = true)]
     GitPushWorker,
     /// Internal: run a structural (tree-sitter) search and print `path:line:text`. Same seam as

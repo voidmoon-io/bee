@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::forge::creds;
-use crate::forge::push::{PushRequest, PushResponse};
+use crate::forge::push::{GitOp, PushRequest, PushResponse};
 use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::tools::runtime::{
@@ -102,6 +102,62 @@ async fn git(sandbox: &Sandbox, dir: Option<&str>, args: &[&str]) -> Result<Stri
     }
 }
 
+/// Runs `bee git-push-worker` through the sandbox with `req` (token included) on stdin.
+async fn run_git_worker(
+    sandbox: &Sandbox,
+    tool: &str,
+    req: PushRequest,
+) -> Result<PushResponse, ToolFailure> {
+    let body = serde_json::to_vec(&req)
+        .map_err(|e| ToolFailure::execution_failed(format!("encoding request: {e}"), false))?;
+    drop(req);
+    let exe = crate::tools::exec::bee_executable().map_err(|e| {
+        ToolFailure::unavailable(format!("cannot locate bee executable: {e}"), None)
+    })?;
+    let res = crate::tools::exec::run_child(
+        sandbox,
+        &exe.to_string_lossy(),
+        &["git-push-worker".to_string()],
+        Some(body),
+        256 * 1024,
+    )
+    .await;
+    if res.is_error {
+        // The remote may have been changed before the worker died.
+        return Err(ToolFailure::outcome_unknown(format!(
+            "{tool}: worker failed: {}",
+            res.content.chars().take(300).collect::<String>()
+        )));
+    }
+    serde_json::from_str(&res.content).map_err(|_| {
+        ToolFailure::outcome_unknown(format!(
+            "{tool}: unreadable worker output; check the remote"
+        ))
+    })
+}
+
+/// The remote's `owner/repo` on github.com, from `git remote get-url`.
+async fn github_remote(
+    sandbox: &Sandbox,
+    tool: &str,
+    dir: Option<&str>,
+    remote: &str,
+) -> Result<(String, String), ToolFailure> {
+    let url = git(sandbox, dir, &["remote", "get-url", remote])
+        .await
+        .map_err(|_| {
+            ToolFailure::precondition(format!("no remote `{remote}`"), "Check `git remote -v`.")
+        })?;
+    github_slug(&url).ok_or_else(|| {
+        ToolFailure::invalid_args(
+            tool,
+            format!(
+                "remote `{remote}` is not a github.com repository; {tool} only works with GitHub"
+            ),
+        )
+    })
+}
+
 pub struct GitPush;
 
 #[async_trait::async_trait]
@@ -189,17 +245,7 @@ impl TypedTool for GitPush {
                 "Check the name with `git branch`.",
             )
         })?;
-        let url = git(sandbox, dir, &["remote", "get-url", &remote])
-            .await
-            .map_err(|_| {
-                ToolFailure::precondition(format!("no remote `{remote}`"), "Check `git remote -v`.")
-            })?;
-        let (owner, repo) = github_slug(&url).ok_or_else(|| {
-            ToolFailure::invalid_args(
-                TOOL,
-                format!("remote `{remote}` is not a github.com repository; git_push only pushes to GitHub"),
-            )
-        })?;
+        let (owner, repo) = github_remote(sandbox, TOOL, dir, &remote).await?;
         let default = git(
             sandbox,
             dir,
@@ -224,6 +270,7 @@ impl TypedTool for GitPush {
             .credential
             .secret;
         let req = PushRequest {
+            op: GitOp::Push,
             token,
             dir: a.dir.clone(),
             remote: remote.clone(),
@@ -232,30 +279,7 @@ impl TypedTool for GitPush {
             set_upstream: a.set_upstream,
             force_with_lease: a.force_with_lease,
         };
-        let body = serde_json::to_vec(&req)
-            .map_err(|e| ToolFailure::execution_failed(format!("encoding request: {e}"), false))?;
-        drop(req);
-        let exe = crate::tools::exec::bee_executable().map_err(|e| {
-            ToolFailure::unavailable(format!("cannot locate bee executable: {e}"), None)
-        })?;
-        let res = crate::tools::exec::run_child(
-            sandbox,
-            &exe.to_string_lossy(),
-            &["git-push-worker".to_string()],
-            Some(body),
-            256 * 1024,
-        )
-        .await;
-        if res.is_error {
-            // The push may have happened before the worker died.
-            return Err(ToolFailure::outcome_unknown(format!(
-                "git_push: worker failed: {}",
-                res.content.chars().take(300).collect::<String>()
-            )));
-        }
-        let resp: PushResponse = serde_json::from_str(&res.content).map_err(|_| {
-            ToolFailure::outcome_unknown("git_push: unreadable worker output; check the remote")
-        })?;
+        let resp = run_git_worker(sandbox, TOOL, req).await?;
         let out = resp.output.trim().to_string();
         let slug = format!("{owner}/{repo}");
         if resp.exit_code != 0 {
@@ -263,12 +287,12 @@ impl TypedTool for GitPush {
             return Err(if lower.contains("stale info") {
                 ToolFailure::precondition(
                         format!("force_with_lease refused: bee has no current record of `{remote}/{branch}`:\n{out}"),
-                        "The lease only protects commits you have seen. Fetch the branch first (git fetch <remote> <branch>), check what it holds, then push again.",
+                        "The lease only protects commits you have seen. Fetch the branch first with git_fetch, check what it holds, then push again.",
                     )
             } else if lower.contains("rejected") || lower.contains("non-fast-forward") {
                 ToolFailure::precondition(
                     format!("push of `{branch}` to {slug} was rejected:\n{out}"),
-                    "The remote has commits you lack: fetch and rebase (bash), then push again. Use force_with_lease only to overwrite your own branch.",
+                    "The remote has commits you lack: git_fetch the branch, rebase onto it in bash, then push again. Use force_with_lease only to overwrite your own branch.",
                 )
             } else if lower.contains("authentication failed")
                 || lower.contains("403")
@@ -316,6 +340,254 @@ impl TypedTool for GitPush {
 
 pub fn build() -> Box<dyn Tool> {
     Box::new(TypedToolAdapter(GitPush))
+}
+
+// ── git_fetch ────────────────────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchArgs {
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// `refname sha` for every ref under `prefix`.
+async fn refs_under(
+    sandbox: &Sandbox,
+    dir: Option<&str>,
+    prefix: &str,
+) -> std::collections::BTreeMap<String, String> {
+    git(
+        sandbox,
+        dir,
+        &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+    )
+    .await
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.split_once(' '))
+    .map(|(r, s)| (r.to_string(), s.to_string()))
+    .collect()
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+pub struct GitFetch;
+
+#[async_trait::async_trait]
+impl TypedTool for GitFetch {
+    type Input = FetchArgs;
+    type Output = Value;
+
+    fn name(&self) -> &'static str {
+        "git_fetch"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "git_fetch".into(),
+            description: "Fetch from a GitHub remote using the operator's GitHub credential (bash                 children have no credentials, so `git fetch` in bash fails for private repos and                 ssh remotes). Updates only the remote-tracking refs (origin/<branch>); it never                 touches your branches or working tree, so merge or rebase in bash afterwards.                 Reports which tracking refs moved and, for one branch, how far your local branch                 is ahead of or behind it."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "branch": {"type": "string", "description": "Remote branch to fetch. Default: every branch."},
+                    "remote": {"type": "string", "description": "Remote name. Default: origin."},
+                    "dir": {"type": "string", "description": "Repository directory. Default: the working directory."}
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        a: FetchArgs,
+        _ctx: &ToolContext,
+        sandbox: &Sandbox,
+    ) -> Result<TypedOutput<Value>, ToolFailure> {
+        const TOOL: &str = "git_fetch";
+        let dir = a.dir.as_deref();
+        let remote = a.remote.clone().unwrap_or_else(|| "origin".into());
+        if !valid_name(&remote) || remote.contains('/') {
+            return Err(ToolFailure::invalid_args(
+                TOOL,
+                "remote must be a remote name, e.g. origin",
+            ));
+        }
+        let branch = a
+            .branch
+            .as_deref()
+            .map(|b| b.trim().trim_start_matches("refs/heads/").to_string())
+            .unwrap_or_default();
+        if !branch.is_empty() && !valid_name(&branch) {
+            return Err(ToolFailure::invalid_args(
+                TOOL,
+                format!("`{branch}` is not a branch name"),
+            ));
+        }
+        git(sandbox, dir, &["rev-parse", "--git-dir"])
+            .await
+            .map_err(|e| {
+                ToolFailure::precondition(format!("not a git repository: {e}"), "Pass dir.")
+            })?;
+        let (owner, repo) = github_remote(sandbox, TOOL, dir, &remote).await?;
+        let slug = format!("{owner}/{repo}");
+        let prefix = if branch.is_empty() {
+            format!("refs/remotes/{remote}/")
+        } else {
+            format!("refs/remotes/{remote}/{branch}")
+        };
+        let before = refs_under(sandbox, dir, &prefix).await;
+        // A public repository fetches without a credential, so a missing one is not fatal here.
+        let token = match creds::github().await {
+            Ok(c) => c.credential.secret,
+            Err(_) => String::new(),
+        };
+        let had_token = !token.is_empty();
+        let req = PushRequest {
+            op: GitOp::Fetch,
+            token,
+            dir: a.dir.clone(),
+            remote: remote.clone(),
+            branch: branch.clone(),
+            push_url: format!("https://github.com/{owner}/{repo}.git"),
+            set_upstream: false,
+            force_with_lease: false,
+        };
+        let resp = run_git_worker(sandbox, TOOL, req).await?;
+        let out = resp.output.trim().to_string();
+        if resp.exit_code != 0 {
+            let lower = out.to_ascii_lowercase();
+            return Err(if lower.contains("couldn't find remote ref") {
+                ToolFailure::precondition(
+                    format!("{slug} has no branch `{branch}`"),
+                    "Check the name with gh_list (kind: branches), or omit branch to fetch all.",
+                )
+            } else if lower.contains("authentication failed")
+                || lower.contains("could not read password")
+                || lower.contains("repository not found")
+                || lower.contains("403")
+            {
+                if had_token {
+                    creds::forget_github();
+                }
+                ToolFailure::not_granted(
+                    format!("GitHub refused the fetch from {slug}:\n{out}"),
+                    Some(if had_token {
+                        "The token cannot read this repository. `bee auth github` shows it.".into()
+                    } else {
+                        creds::GITHUB_HINT.into()
+                    }),
+                )
+            } else {
+                ToolFailure::execution_failed(
+                    format!("git fetch failed ({}):\n{out}", resp.exit_code),
+                    true,
+                )
+            });
+        }
+        let after = refs_under(sandbox, dir, &prefix).await;
+        let mut moved = Vec::new();
+        for (r, sha) in &after {
+            let name = r
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or(r);
+            match before.get(r) {
+                Some(old) if old == sha => {}
+                Some(old) => moved.push(json!({"branch": name, "from": old, "to": sha})),
+                None => moved.push(json!({"branch": name, "from": null, "to": sha})),
+            }
+        }
+        let changed = !moved.is_empty();
+        let mut data = json!({
+            "repo": slug, "remote": remote, "branches": after.len(), "moved": moved,
+        });
+        let mut summary = if branch.is_empty() {
+            let new = moved.iter().filter(|m| m["from"].is_null()).count();
+            format!(
+                "fetched {} branch(es) from {slug}: {} updated, {new} new (changed: {changed})",
+                after.len(),
+                moved.len() - new
+            )
+        } else {
+            let to = after.get(&prefix).map(String::as_str).unwrap_or("");
+            data["branch"] = json!(branch);
+            data["sha"] = json!(to);
+            let what = match before.get(&prefix) {
+                None => format!("new at {}", short(to)),
+                Some(old) if old == to => format!("unchanged at {}", short(to)),
+                Some(old) => format!("{} -> {}", short(old), short(to)),
+            };
+            format!("fetched `{remote}/{branch}` from {slug}: {what} (changed: {changed})")
+        };
+        for m in moved.iter().take(20).filter(|_| branch.is_empty()) {
+            let from = m["from"].as_str().map(short).unwrap_or("new");
+            let to = m["to"].as_str().map(short).unwrap_or("");
+            summary.push_str(&format!(
+                "\n  {remote}/{}: {from} -> {to}",
+                m["branch"].as_str().unwrap_or("")
+            ));
+        }
+        if branch.is_empty() && moved.len() > 20 {
+            summary.push_str(&format!("\n  [{} more]", moved.len() - 20));
+        }
+        if !branch.is_empty()
+            && git(
+                sandbox,
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .await
+            .is_ok()
+        {
+            if let Ok(counts) = git(
+                sandbox,
+                dir,
+                &[
+                    "rev-list",
+                    "--left-right",
+                    "--count",
+                    &format!("refs/heads/{branch}...{prefix}"),
+                ],
+            )
+            .await
+            {
+                let mut it = counts
+                    .split_whitespace()
+                    .filter_map(|n| n.parse::<u64>().ok());
+                if let (Some(ahead), Some(behind)) = (it.next(), it.next()) {
+                    data["ahead"] = json!(ahead);
+                    data["behind"] = json!(behind);
+                    summary.push_str(&format!(
+                        "\nlocal `{branch}` is {ahead} ahead, {behind} behind `{remote}/{branch}`"
+                    ));
+                }
+            }
+        }
+        Ok(TypedOutput::ok(data, summary)
+            .with_changed(changed)
+            .with_provenance(Provenance::Remote {
+                source: format!("github:{slug}"),
+            }))
+    }
+}
+
+pub fn build_fetch() -> Box<dyn Tool> {
+    Box::new(TypedToolAdapter(GitFetch))
 }
 
 #[cfg(test)]

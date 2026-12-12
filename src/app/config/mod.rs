@@ -73,7 +73,7 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
             .iter()
             .chain(bee::tools::GITHUB_EDIT_TOOLS)
             .chain(bee::tools::GITHUB_ENSURE_TOOLS)
-            .chain(&["git_push"])
+            .chain(&["git_push", "git_fetch"])
         {
             push(name);
         }

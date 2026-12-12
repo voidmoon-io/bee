@@ -141,6 +141,17 @@ fn approve(dir: &std::path::Path, revoke: bool) -> ExitCode {
             Err(e) => fail("approve", &e),
         };
     }
+    // A symlink would approve its target while showing this name; discovery refuses it anyway.
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return fail(
+            "approve",
+            &format!(
+                "{} is a symlink; approve the real directory",
+                safe_line(&dir.display().to_string())
+            ),
+        );
+    }
+    let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     // Loaded as the operator's own would be, so an unapproved project plugin can be inspected.
     let plugin = match plugins::load(dir, Origin::User) {
         Ok(p) => p,
@@ -167,7 +178,7 @@ fn approve(dir: &std::path::Path, revoke: bool) -> ExitCode {
     println!(
         "  approval covers every file in {} (fingerprint {}), not files outside it the command \
          reaches",
-        dir.display(),
+        safe_line(&shown.display().to_string()),
         spec.fingerprint
     );
     match subprocess::set_approval(dir, Some(&spec.fingerprint)) {

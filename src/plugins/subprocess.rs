@@ -26,9 +26,9 @@
 //! "failure": { "kind", "message", "retryable", "hint" } }`, every field but `content` optional.
 //! Exiting non-zero, writing anything else, or writing more than [`OUTPUT_CAP`] is an error.
 //!
-//! **Authority.** The plugin adds none by itself. `requires` (filesystem, exec, net, as in a
-//! skill) plus the plugin's own directory and command is proposed as a grant when it is called,
-//! bounded by the policy ceiling and put to the operator like a skill's. Its effect class is
+//! **Authority.** The plugin adds none by itself. Its `requires` (filesystem, exec, net, as in a
+//! skill), and nothing more, is proposed as a grant when it is called, bounded by the policy
+//! ceiling and put to the operator like a skill's. Its effect class is
 //! declared, and defaults to session control, which keeps it out of codemode.
 //!
 //! **Trust.** A subprocess plugin in a repository's `.bee/plugins/` would run code the repository
@@ -77,7 +77,7 @@ pub(super) struct RequiresManifest {
 pub struct Spec {
     /// The program then its arguments, `./` entries resolved inside the plugin directory.
     pub command: Vec<String>,
-    /// What a call proposes as a grant: `[requires]` plus the plugin's directory and program.
+    /// What a call proposes as a grant: exactly `[requires]`.
     pub requires: GrantDelta,
     /// SHA-256 of every file in the plugin directory ([`fingerprint`]), for approvals.
     pub fingerprint: String,
@@ -128,19 +128,22 @@ fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
-/// Most files, and bytes, a subprocess plugin's directory may hold: the fingerprint reads them all.
-const MAX_TREE_FILES: usize = 2000;
+/// Most entries (files and directories), and bytes, a subprocess plugin's directory may hold: the
+/// fingerprint reads them all.
+const MAX_TREE_ENTRIES: usize = 2000;
 const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// SHA-256 over every file in the plugin directory: relative paths in sorted order with their
 /// contents, streamed. A symlink anywhere, a hard-linked file (editable through its other name),
-/// or a tree past the caps is refused, so the fingerprint covers exactly what can run.
+/// anything but a regular file or directory, or a tree past the caps is refused, so the fingerprint
+/// covers exactly what can run.
 pub fn fingerprint(dir: &Path) -> Result<String, String> {
     use std::io::Read;
     let root = dir
         .canonicalize()
         .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
     let mut files = Vec::new();
+    let mut entries_seen = 0usize;
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() {
         let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -159,10 +162,17 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
                 stack.push(path);
             } else if ft.is_file() {
                 files.push(path);
-            }
-            if files.len() > MAX_TREE_FILES {
+            } else {
                 return Err(format!(
-                    "the plugin directory holds more than {MAX_TREE_FILES} files"
+                    "{} is not a regular file or directory; a subprocess plugin's directory must \
+                     hold only real files",
+                    path.display()
+                ));
+            }
+            entries_seen += 1;
+            if entries_seen > MAX_TREE_ENTRIES {
+                return Err(format!(
+                    "the plugin directory holds more than {MAX_TREE_ENTRIES} entries"
                 ));
             }
         }
@@ -172,20 +182,28 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     for f in &files {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let rel = f
             .strip_prefix(&root)
             .unwrap_or(f)
             .to_string_lossy()
             .into_owned();
-        let mut file = std::fs::File::open(f).map_err(|e| format!("{rel}: {e}"))?;
+        // No following a symlink swapped in since the walk, and no blocking on a FIFO.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(f)
+            .map_err(|e| format!("{rel}: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("{rel}: {e}"))?;
-        if meta.nlink() > 1 {
+        if !meta.is_file() {
+            return Err(format!("{rel} is not a regular file"));
+        }
+        if meta.nlink() != 1 {
             return Err(format!(
                 "{rel} is hard-linked elsewhere; copy it so the plugin owns its files"
             ));
         }
-        total += meta.len();
+        total = total.saturating_add(meta.len());
         if total > MAX_TREE_BYTES {
             return Err(format!(
                 "the plugin directory holds more than {} MiB",
@@ -195,12 +213,19 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
         hasher.update((rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
         hasher.update(meta.len().to_le_bytes());
+        // Exactly the length committed above: a file that changes size mid-read is refused.
+        let mut limited = file.take(meta.len());
+        let mut read = 0u64;
         loop {
-            let n = file.read(&mut buf).map_err(|e| format!("{rel}: {e}"))?;
+            let n = limited.read(&mut buf).map_err(|e| format!("{rel}: {e}"))?;
             if n == 0 {
                 break;
             }
+            read += n as u64;
             hasher.update(&buf[..n]);
+        }
+        if read != meta.len() {
+            return Err(format!("{rel} changed while it was read"));
         }
     }
     Ok(format!("{:x}", hasher.finalize()))
@@ -305,22 +330,49 @@ pub fn approved(dir: &Path, fingerprint: &str) -> bool {
     })
 }
 
-/// The key an approval is stored under: the canonical directory, or, for one that no longer
-/// exists (revoking a deleted plugin), the absolute path as given.
-fn approval_key(dir: &Path) -> Result<String, String> {
-    match dir.canonicalize() {
-        Ok(d) => Ok(d.to_string_lossy().into_owned()),
-        Err(_) => std::path::absolute(dir)
-            .map(|d| d.to_string_lossy().into_owned())
-            .map_err(|e| format!("cannot resolve {}: {e}", dir.display())),
+/// The key an approval is stored under: the canonical directory. Approving needs the directory to
+/// exist. Revoking one that no longer does resolves the path as `canonicalize` would have: lexically
+/// normalized, its longest existing ancestor canonicalized, the rest re-appended.
+fn approval_key(dir: &Path, must_exist: bool) -> Result<String, String> {
+    if let Ok(d) = dir.canonicalize() {
+        return Ok(d.to_string_lossy().into_owned());
     }
+    if must_exist {
+        return Err(format!("cannot resolve {}", dir.display()));
+    }
+    let abs =
+        std::path::absolute(dir).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    let mut normal = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::CurDir => {}
+            other => normal.push(other),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut base = normal.as_path();
+    let resolved = loop {
+        if let Ok(b) = base.canonicalize() {
+            break b;
+        }
+        let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
+            break base.to_path_buf();
+        };
+        rest.push(name.to_os_string());
+        base = parent;
+    };
+    let key = rest.iter().rev().fold(resolved, |p, n| p.join(n));
+    Ok(key.to_string_lossy().into_owned())
 }
 
 /// Record the operator's approval of `dir` at `fingerprint`, or with `None` withdraw it.
 pub fn set_approval(dir: &Path, fingerprint: Option<&str>) -> Result<PathBuf, String> {
     let user = super::user_dir().ok_or("no plugin directory: set HOME or XDG_CONFIG_HOME")?;
     let mut all = approvals(&user)?;
-    let key = approval_key(dir)?;
+    let key = approval_key(dir, fingerprint.is_some())?;
     match fingerprint {
         Some(f) => {
             all.insert(key, f.to_string());
@@ -388,14 +440,17 @@ pub async fn run(
     // A repository's plugin runs only as approved: its files are checked again now, so a change
     // made after the session loaded it (a pull, a checkout, a write) is never run.
     if plugin.origin == super::Origin::Project {
-        let now = fingerprint(&plugin.dir);
-        if now.as_deref().ok() != Some(spec.fingerprint.as_str())
-            || !approved(&plugin.dir, &spec.fingerprint)
-        {
+        let why = if fingerprint(&plugin.dir).as_deref().ok() != Some(spec.fingerprint.as_str()) {
+            Some("changed since it was approved")
+        } else if !approved(&plugin.dir, &spec.fingerprint) {
+            Some("is no longer approved")
+        } else {
+            None
+        };
+        if let Some(why) = why {
             return ToolFailure::not_granted(
                 format!(
-                    "plugin `{name}` changed since it was approved; run `bee plugin approve {}` \
-                     after reviewing it",
+                    "plugin `{name}` {why}; run `bee plugin approve {}` after reviewing it",
                     plugin.dir.display()
                 ),
                 None,
@@ -463,12 +518,22 @@ pub async fn run(
 }
 
 fn reply_result(plugin: &super::Plugin, reply: Reply) -> ToolResult {
-    let size = reply.content.len()
-        + reply.data.as_ref().map_or(0, |d| d.to_string().len())
-        + reply
-            .next_cursor
-            .as_ref()
-            .map_or(0, |c| c.to_string().len());
+    // Serialized sizes, as the journal will store them: escaping can multiply raw text.
+    let json_len = |v: Result<String, serde_json::Error>| v.map_or(usize::MAX, |s| s.len());
+    let size = json_len(serde_json::to_string(&reply.content))
+        .saturating_add(reply.data.as_ref().map_or(0, |d| d.to_string().len()))
+        .saturating_add(
+            reply
+                .next_cursor
+                .as_ref()
+                .map_or(0, |c| c.to_string().len()),
+        )
+        .saturating_add(
+            reply
+                .failure
+                .as_ref()
+                .map_or(0, |f| json_len(serde_json::to_string(f))),
+        );
     if size > REPLY_CAP {
         return ToolFailure::execution_failed(
             format!(
@@ -679,6 +744,14 @@ mod tests {
         assert_ne!(before, with_helper);
         std::fs::write(t.path().join("lib/helper.sh"), "echo changed\n").unwrap();
         assert_ne!(with_helper, fingerprint(t.path()).unwrap());
+        // A FIFO is neither hashed nor ignored: it is refused.
+        let fifo = t.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert!(fingerprint(t.path())
+            .unwrap_err()
+            .contains("not a regular file"));
     }
 
     #[tokio::test]

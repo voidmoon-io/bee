@@ -185,7 +185,34 @@ async fn noisy_stderr_is_tolerated_and_oversized_replies_are_refused() {
         "",
         r#"printf '{"content":"'; head -c 61440 /dev/zero | tr '\0' y; printf '"}\n'"#,
     );
-    let reg = registry(&[], &[&noisy, &big]);
+    // A failing run's stderr tail survives the noise in front of it.
+    let noisy_fail = plugin(
+        t.path(),
+        "noisy_fail",
+        "",
+        r#"head -c 1048576 /dev/zero | tr '\0' x >&2; echo >&2; echo the-real-reason >&2; exit 2"#,
+    );
+    // The cap counts a failure's message too, as serialized.
+    let big_failure = plugin(
+        t.path(),
+        "big_failure",
+        "",
+        r#"printf '{"content":"","failure":{"kind":"execution_failed","retryable":false,"message":"'; head -c 61440 /dev/zero | tr '\0' z; printf '"}}\n'"#,
+    );
+    let reg = registry(&[], &[&noisy, &big, &noisy_fail, &big_failure]);
+    let out = reg
+        .execute(&call("big_failure", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(
+        out.content.contains("keep it under 56 KiB"),
+        "{}",
+        out.content
+    );
+    let out = reg
+        .execute(&call("noisy_fail", json!({})), &Sandbox::host(vec![]))
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("the-real-reason"), "{}", out.content);
     let out = reg
         .execute(&call("noisy", json!({})), &Sandbox::host(vec![]))
         .await;
@@ -287,6 +314,34 @@ async fn a_repository_subprocess_plugin_loads_only_once_approved() {
     assert!(plugins::subprocess::set_approval(&dir, None)
         .unwrap_err()
         .contains("not approved"));
+
+    // Revoking a deleted plugin through a non-canonical path still finds its approval.
+    plugins::subprocess::set_approval(&dir, Some(&fingerprint(&dir))).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let roundabout = plugins::project_dir(&project)
+        .join("..")
+        .join("plugins")
+        .join("repo_tool");
+    plugins::subprocess::set_approval(&roundabout, None).unwrap();
+    // Approving needs the directory to exist.
+    assert!(plugins::subprocess::set_approval(&dir, Some("abc")).is_err());
+
+    // A corrupt approvals file is an error to write over, and approves nothing.
+    let dir = plugin(
+        &plugins::project_dir(&project),
+        "repo_tool",
+        "",
+        r#"echo '{"content":"x"}'"#,
+    );
+    plugins::subprocess::set_approval(&dir, Some(&fingerprint(&dir))).unwrap();
+    let approvals = t
+        .path()
+        .join("config/bee/plugins")
+        .join(plugins::subprocess::APPROVALS);
+    std::fs::write(&approvals, "{ not json").unwrap();
+    assert!(plugins::subprocess::set_approval(&dir, Some(&fingerprint(&dir))).is_err());
+    assert!(plugins::discover(Some(&project)).0.is_empty());
+    std::fs::remove_file(&approvals).unwrap();
 
     // A project `.bee` that is a symlink is refused outright.
     let linked = t.path().join("linked");

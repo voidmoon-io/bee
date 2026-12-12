@@ -489,7 +489,7 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
         Request::Start {
             source,
             inputs,
-            visual: _,
+            visual,
             tools,
         } => {
             if source.trim().is_empty() {
@@ -504,6 +504,18 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
             if !inputs.is_object() {
                 return Err("inputs must be a JSON object".into());
             }
+            // A visual script gets the builder prelude, then its own source, then the commit that
+            // returns the accumulated outcome. Top-level `return` remains legal inside a script, but
+            // a visual script is expected to end with render(...) rather than return a value.
+            let source = if visual {
+                format!(
+                    "{}\n{}\nreturn __bee_output;\n",
+                    include_str!("visual.ts"),
+                    source
+                )
+            } else {
+                source
+            };
             let bridge = WorkerBridge::new(None);
             let runtime = build_runtime(Arc::clone(&bridge), tools);
             let options = ProgramOptions::new()

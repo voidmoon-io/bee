@@ -141,7 +141,7 @@ fn sprite_rasterizes_into_a_buffer_cell() {
 async fn run(script: &str) -> bee::tools::ToolResult {
     RenderTool::new()
         .call(
-            serde_json::json!({ "script": script }),
+            serde_json::json!({ "script": script, "language": "python" }),
             &bee::sandbox::Sandbox::host(Vec::new()),
         )
         .await

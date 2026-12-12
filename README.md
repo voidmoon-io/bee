@@ -152,8 +152,9 @@ to start a new session.
 
 ### Model-owned panels, visuals & themes
 
-Visual scripts use **Python via Monty**, with bounded execution in a disposable `bee python-worker`
-process. Rhai is no longer supported; see the [Python drawing API and migration guide](docs/python-visuals.md).
+Visual scripts use **TypeScript via PsychoScript** by default, with bounded execution in a
+disposable `bee psychoscript-worker` process; `language: "python"` still runs the deprecated Monty
+fallback. Rhai is no longer supported. See the [visual scripting guide](docs/python-visuals.md).
 
 The agent can address a rendered widget (tables, gauges, sparklines, line/bar/area/scatter charts,
 heatmaps, dot grids, log tails, sprites, and N×M `grid()` dashboards) to a named side panel with
@@ -702,7 +703,9 @@ detection, cgroup resource limits) and never silently downgrade.
 
 * [`CONTEXT.md`](CONTEXT.md) — ubiquitous domain vocabulary
 * [`docs/design-system.md`](docs/design-system.md) — TUI visual language, semantic roles, mascot & motion axes
-* [`docs/python-visuals.md`](docs/python-visuals.md) — Monty Python visual scripting API and sandbox limits
+* [`docs/tui-cockpit-v2.md`](docs/tui-cockpit-v2.md) — the Cockpit v2 frame: status rail, turn cards, dock, palette
+* [`docs/agentic-visualization-v2.md`](docs/agentic-visualization-v2.md) — live panel protocol, bindings, interaction, layout ownership
+* [`docs/python-visuals.md`](docs/python-visuals.md) — visual scripting API (TypeScript default, Python legacy) and sandbox limits
 * [`docs/harness-library.md`](docs/harness-library.md) — harness architecture, build modes, and credential isolation
 * [`docs/hardening.md`](docs/hardening.md) — execution, subprocess, cgroup, MCP, and storage guarantees
 * [`docs/durable-sessions-plan.md`](docs/durable-sessions-plan.md) — durable SQLite session architecture and recovery

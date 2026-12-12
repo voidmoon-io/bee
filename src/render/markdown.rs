@@ -178,41 +178,34 @@ mod tui_backend {
         }
     }
 
-    /// Parse a `tui-markdown` unordered list marker span (`"- "`, `"    - "`, `"- [ ] "`, `"- [x] "`).
-    /// Returns `(nesting_depth, optional_task_checked)`.
+    /// Ascending order of list indentation depth: `tui-markdown` may emit the leading spaces as a
+    /// separate span from the marker (`"  "` then `"  - "`), so the caller adds both before the
+    /// four-space depth step is applied.
+    fn marker_spaces(s: &str) -> usize {
+        s.bytes().take_while(|&b| b == b' ').count()
+    }
+
+    /// Parse a `tui-markdown` unordered list marker span (`"- "`, `"  - "`, `"- [ ] "`).
+    /// Returns `(leading_spaces, optional_task_checked)`; the caller supplies the rest of the indent.
     fn parse_tui_unordered_marker(s: &str) -> Option<(usize, Option<bool>)> {
-        let sp = s.bytes().take_while(|&b| b == b' ').count();
-        if sp % 4 != 0 {
-            return None;
-        }
-        let depth = sp / 4;
+        let sp = marker_spaces(s);
         match &s[sp..] {
-            "- " => Some((depth, None)),
-            "- [ ] " => Some((depth, Some(false))),
-            "- [x] " => Some((depth, Some(true))),
+            "- " => Some((sp, None)),
+            "- [ ] " => Some((sp, Some(false))),
+            "- [x] " => Some((sp, Some(true))),
             _ => None,
         }
     }
 
-    /// Parse a `tui-markdown` ordered list marker span (`"1. "`, `"10. "`, `"    1. "`, `"   10. "`).
-    /// Returns `(nesting_depth, digits)`.
+    /// Parse a `tui-markdown` ordered list marker span (`"1. "`, `"  10. "`).
+    /// Returns `(leading_spaces, digits)`; the caller supplies the rest of the indent.
     fn parse_tui_ordered_marker(s: &str) -> Option<(usize, &str)> {
-        let sp = s.bytes().take_while(|&b| b == b' ').count();
-        let rest = &s[sp..];
-        let digits = rest.strip_suffix(". ")?;
+        let sp = marker_spaces(s);
+        let digits = s[sp..].strip_suffix(". ")?;
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let depth = if sp == 0 {
-            0
-        } else {
-            let field = sp + digits.len();
-            if field.saturating_sub(1) % 4 != 0 {
-                return None;
-            }
-            field.saturating_sub(1) / 4
-        };
-        Some((depth, digits))
+        Some((sp, digits))
     }
 
     /// Normalize link URL suffixes emitted by `tui-markdown` (`label` + `" ("` + underlined `url` +
@@ -311,55 +304,96 @@ mod tui_backend {
 
             // 2. Replace raw `- ` unordered markers and normalize ordered list indentation & hanging wraps
             //    (before patching blockquote line_style onto body spans so marker style checks work inside quotes too).
-            if let Some(first) = body_spans.first() {
+            //
+            // `tui-markdown` 0.3.15 emits the leading indent as its own span (`"  "`, `"    "`) before
+            // the marker (`"- "`), where 0.3.12 emitted one span (`"  - "`). Collect the pure-space
+            // spans first and only consume them when a marker follows; an indented non-list line
+            // keeps its spaces.
+            let mut lead_end = 0usize;
+            let mut lead_spaces = 0usize;
+            while let Some(span) = body_spans.get(lead_end) {
+                if span.style == Style::default()
+                    && !span.content.is_empty()
+                    && span.content.chars().all(|c| c == ' ')
+                {
+                    lead_spaces += span.content.chars().count();
+                    lead_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(first) = body_spans.get(lead_end) {
                 if first.style == Style::default() {
-                    if let Some((depth, task)) = parse_tui_unordered_marker(first.content.as_ref())
+                    if let Some((marker_sp, marker_task)) =
+                        parse_tui_unordered_marker(first.content.as_ref())
                     {
-                        let indent = "  ".repeat(depth);
-                        let bullet = bullet_for_depth(depth);
-                        prefix_spans.push(Span::styled(
-                            format!("{indent}{bullet} "),
-                            list_marker_style_with(true),
-                        ));
-                        let mut hang_w = 2 * depth + 2;
-                        if let Some(checked) = task {
-                            let (box_str, box_style) = if checked {
-                                ("[x] ", role_style_with(Role::Success, true))
-                            } else {
-                                ("[ ] ", dim_style_with(true))
+                        let total = lead_spaces + marker_sp;
+                        if total.is_multiple_of(4) {
+                            let depth = total / 4;
+                            let indent = "  ".repeat(depth);
+                            let bullet = bullet_for_depth(depth);
+                            body_spans.drain(0..=lead_end);
+                            prefix_spans.push(Span::styled(
+                                format!("{indent}{bullet} "),
+                                list_marker_style_with(true),
+                            ));
+                            let mut hang_w = 2 * depth + 2;
+                            // A task box may be inside the marker span or the span after it.
+                            let (task, inline_box) = match marker_task {
+                                Some(checked) => (Some(checked), true),
+                                None => match body_spans.first().map(|s| s.content.as_ref()) {
+                                    Some("[ ] ") => (Some(false), false),
+                                    Some("[x] ") => (Some(true), false),
+                                    _ => (None, false),
+                                },
                             };
-                            prefix_spans.push(Span::styled(box_str, box_style));
-                            hang_w += 4;
+                            if let Some(checked) = task {
+                                let (box_str, box_style) = if checked {
+                                    ("[x] ", role_style_with(Role::Success, true))
+                                } else {
+                                    ("[ ] ", dim_style_with(true))
+                                };
+                                prefix_spans.push(Span::styled(box_str, box_style));
+                                hang_w += 4;
+                                if !inline_box {
+                                    body_spans.remove(0);
+                                }
+                            }
+                            continuation.push(Span::raw(" ".repeat(hang_w)));
                         }
-                        continuation.push(Span::raw(" ".repeat(hang_w)));
-                        body_spans.remove(0);
                     }
                 } else if first.style == marker_style_sentinel {
-                    if let Some((depth, digits)) = parse_tui_ordered_marker(first.content.as_ref())
+                    if let Some((marker_sp, digits)) =
+                        parse_tui_ordered_marker(first.content.as_ref())
                     {
-                        let indent = "  ".repeat(depth);
-                        let marker = format!("{indent}{digits}. ");
-                        let mut hang_w = display_width(&marker);
-                        prefix_spans.push(Span::styled(marker, list_marker_style_with(true)));
-                        body_spans.remove(0);
-                        // Ordered task list items emit `[ ] ` / `[x] ` as the next span.
-                        if let Some(next) = body_spans.first() {
-                            if next.style == Style::default()
-                                && matches!(next.content.as_ref(), "[ ] " | "[x] ")
-                            {
-                                let checked = next.content.as_ref() == "[x] ";
-                                let box_style = if checked {
-                                    role_style_with(Role::Success, true)
-                                } else {
-                                    dim_style_with(true)
-                                };
-                                prefix_spans
-                                    .push(Span::styled(next.content.to_string(), box_style));
-                                hang_w += 4;
-                                body_spans.remove(0);
+                        let digits = digits.to_string();
+                        let total = lead_spaces + marker_sp;
+                        if total.is_multiple_of(4) {
+                            let depth = total / 4;
+                            body_spans.drain(0..=lead_end);
+                            let indent = "  ".repeat(depth);
+                            let marker = format!("{indent}{digits}. ");
+                            let mut hang_w = display_width(&marker);
+                            prefix_spans.push(Span::styled(marker, list_marker_style_with(true)));
+                            // Ordered task list items emit `[ ] ` / `[x] ` as the next span.
+                            if let Some(next) = body_spans.first() {
+                                if next.style == Style::default()
+                                    && matches!(next.content.as_ref(), "[ ] " | "[x] ")
+                                {
+                                    let checked = next.content.as_ref() == "[x] ";
+                                    let box_style = if checked {
+                                        role_style_with(Role::Success, true)
+                                    } else {
+                                        dim_style_with(true)
+                                    };
+                                    prefix_spans
+                                        .push(Span::styled(next.content.to_string(), box_style));
+                                    hang_w += 4;
+                                    body_spans.remove(0);
+                                }
                             }
+                            continuation.push(Span::raw(" ".repeat(hang_w)));
                         }
-                        continuation.push(Span::raw(" ".repeat(hang_w)));
                     }
                 }
             }

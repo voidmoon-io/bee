@@ -59,6 +59,8 @@ class Widget:
         self.data["lines"].append({"text": text, "level": level})
     def max_rows(self, value):
         self.data["max_rows"] = max(1, min(100, value))
+    def metric(self, name):
+        self.data["metrics"].append(str(name))
     def add(self, widget):
         if self.data["kind"] == "animation":
             frames = self.data["spec"]["frames"]
@@ -110,6 +112,7 @@ def markdown(content): return Widget("markdown", content=content)
 def ascii_art(lines): return Widget("ascii_art", lines=lines)
 def separator(): return Widget("separator")
 def log_tail(title): return Widget("log_tail", title=title, lines=[], max_rows=8)
+def telemetry(title): return Widget("telemetry", title=title, metrics=[])
 def vsplit(): return Widget("layout", direction="vertical", children=[])
 def hsplit(): return Widget("layout", direction="horizontal", children=[])
 def grid(rows, cols):

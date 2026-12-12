@@ -164,6 +164,17 @@ impl ContextManager {
         &self.budget
     }
 
+    /// The manager's current estimate of what this conversation plus tool schemas costs, using the
+    /// same byte-per-token ratio its own budget checks use. Read-only: observing a real provider
+    /// response still recalibrates through [`observe`](Self::observe).
+    pub fn estimate_tokens(
+        &self,
+        convo: &crate::provider::Conversation,
+        tools: &[crate::provider::ToolSchema],
+    ) -> u32 {
+        budget::estimate_tokens(convo, tools, self.ratio)
+    }
+
     pub fn config(&self) -> &ResolvedContext {
         &self.cfg
     }

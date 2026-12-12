@@ -44,6 +44,73 @@ pub fn badge_style(role: Role) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Surface background tone from the active theme's extended palette (`surface0` for bars/rails,
+/// `surface1` for elevated keycaps/pills). Returns `None` on basic-ANSI themes (`honeycomb`) and
+/// under `NO_COLOR` so monochrome and 16-color terminals stay clean.
+pub fn surface_bg() -> Option<Color> {
+    if !palette::is_color_enabled() {
+        return None;
+    }
+    theme::active_theme()
+        .extended("surface0")
+        .map(theme_to_ratatui_color)
+}
+
+/// Slightly lighter elevated surface (`surface1`), for active chips, keycaps, and palette selection.
+pub fn elevated_bg() -> Option<Color> {
+    if !palette::is_color_enabled() {
+        return None;
+    }
+    theme::active_theme()
+        .extended("surface1")
+        .or_else(|| theme::active_theme().extended("surface0"))
+        .map(theme_to_ratatui_color)
+}
+
+/// Style for a semantic role painted onto the chrome surface band (header/telemetry/footer).
+pub fn surface_style(role: Role) -> Style {
+    let base = role_style(role);
+    match surface_bg() {
+        Some(bg) => base.bg(bg),
+        None => base,
+    }
+}
+
+/// A compact pill/chip on the elevated surface (e.g. `2 DENIED`, active dock tab, focus tag).
+pub fn pill_style(role: Role) -> Style {
+    if !palette::is_color_enabled() {
+        return Style::default().add_modifier(Modifier::BOLD);
+    }
+    let base = role_style_bold(role);
+    match elevated_bg() {
+        Some(bg) => base.bg(bg),
+        None => base,
+    }
+}
+
+/// A keycap chip in the footer / command palette (`Ctrl+K`, `Enter`, `Tab`).
+pub fn keycap_style() -> Style {
+    if !palette::is_color_enabled() {
+        return Style::default().add_modifier(Modifier::BOLD);
+    }
+    let base = role_style_bold(Role::Accent);
+    match elevated_bg() {
+        Some(bg) => base.bg(bg),
+        None => base,
+    }
+}
+
+/// Subtle hairline border color (`surface2` on truecolor themes, else `Role::Dim`).
+pub fn subtle_border_style() -> Style {
+    if !palette::is_color_enabled() {
+        return Style::default();
+    }
+    match theme::active_theme().extended("surface2") {
+        Some(c) => Style::default().fg(theme_to_ratatui_color(c)),
+        None => dim_style(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -334,6 +334,8 @@ pub enum CardLineKind {
     Detail,
     Denial,
     Audit,
+    DiffAdd,
+    DiffDel,
 }
 
 /// One pre-sanitized line of a compact call card.
@@ -341,6 +343,80 @@ pub enum CardLineKind {
 pub struct CardLine {
     pub kind: CardLineKind,
     pub text: String,
+}
+
+/// Compact inline diff preview for successful `edit_file` / `write_file` cards (Cockpit v2).
+/// Shows up to 3 removed and 3 added lines so file edits are legible without opening `/show`.
+fn compact_edit_diff(indent: &str, tool: &str, args: &serde_json::Value) -> Vec<CardLine> {
+    let mut out = Vec::new();
+    let clip = |s: &str| {
+        let clean = safe_line(s);
+        let truncated: String = clean.chars().take(72).collect();
+        if clean.chars().count() > 72 {
+            format!("{truncated}…")
+        } else {
+            truncated
+        }
+    };
+    if tool == "edit_file" {
+        let old = args
+            .get("old_string")
+            .or_else(|| args.get("old_text"))
+            .or_else(|| args.get("old"))
+            .and_then(|v| v.as_str());
+        let new = args
+            .get("new_string")
+            .or_else(|| args.get("new_text"))
+            .or_else(|| args.get("new"))
+            .and_then(|v| v.as_str());
+        if let Some(old_s) = old {
+            let old_lines: Vec<&str> = old_s.lines().collect();
+            for line in old_lines.iter().take(3) {
+                out.push(CardLine {
+                    kind: CardLineKind::DiffDel,
+                    text: format!("{indent}  - {}", clip(line)),
+                });
+            }
+            if old_lines.len() > 3 {
+                out.push(CardLine {
+                    kind: CardLineKind::Preview,
+                    text: format!("{indent}  … -{} more line(s)", old_lines.len() - 3),
+                });
+            }
+        }
+        if let Some(new_s) = new {
+            let new_lines: Vec<&str> = new_s.lines().collect();
+            for line in new_lines.iter().take(3) {
+                out.push(CardLine {
+                    kind: CardLineKind::DiffAdd,
+                    text: format!("{indent}  + {}", clip(line)),
+                });
+            }
+            if new_lines.len() > 3 {
+                out.push(CardLine {
+                    kind: CardLineKind::Preview,
+                    text: format!("{indent}  … +{} more line(s)", new_lines.len() - 3),
+                });
+            }
+        }
+    } else if tool == "write_file" {
+        if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+            let new_lines: Vec<&str> = content.lines().collect();
+            for line in new_lines.iter().take(3) {
+                out.push(CardLine {
+                    kind: CardLineKind::DiffAdd,
+                    text: format!("{indent}  + {}", clip(line)),
+                });
+            }
+            if new_lines.len() > 3 {
+                out.push(CardLine {
+                    kind: CardLineKind::Preview,
+                    text: format!("{indent}  … +{} more line(s)", new_lines.len() - 3),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Format a call card according to `verbosity`. Every line is sanitized via [`safe_line`] /
@@ -485,6 +561,14 @@ pub fn render_call_card(
                                     text: format!("{indent}  (/show {number} for full output)"),
                                 });
                             }
+                        } else if verbosity == Verbosity::Normal
+                            && matches!(event.call.name.as_str(), "edit_file" | "write_file")
+                        {
+                            lines.extend(compact_edit_diff(
+                                &indent,
+                                &event.call.name,
+                                &event.call.arguments,
+                            ));
                         }
                     }
                 }

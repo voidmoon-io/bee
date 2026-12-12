@@ -22,7 +22,10 @@ use super::selection::{
     extract_row_slice, highlight_selection_in_buffer, render_line_to_buffer, ChatSelection,
     ChatViewport,
 };
-use super::theme_bridge::{badge_style, dim_style, role_style, role_style_bold};
+use super::theme_bridge::{
+    badge_style, dim_style, keycap_style, pill_style, role_style, role_style_bold,
+    subtle_border_style, surface_bg, surface_style,
+};
 use crate::render_spec::{EffectSpec, RenderSpec};
 use crate::viz::glyph;
 use crate::viz::theme::Role as ThemeRole;
@@ -37,20 +40,27 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
 
     if app.layout_mode == LayoutMode::TooSmall {
         app.mascot_visible = false;
+        app.dock_hits.clear();
         too_small(frame, area);
         return;
     }
+    app.dock_hits.clear();
 
-    // header (1) · chat (fill) · input (grows with its text, bordered) · footer (1)
+    // status rail (identity + telemetry, 2 rows) · chat (fill) · input (grows with its text,
+    // bordered) · footer (1). The rail is fixed-height so the chat pane does not shift when a
+    // token count gains a digit; the region order is the same at every size and in every mode.
     let [header, chat, input, footer] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Min(1),
         Constraint::Length(input_height(app, area.width, area.height)),
         Constraint::Length(1),
     ])
     .areas(area);
 
-    render_header(app, frame, header);
+    let [identity, telemetry] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(header);
+    render_header(app, frame, identity);
+    render_status_rail(app, frame, telemetry);
     // In TwoPane with live panels, split a right-hand panel column off the chat area (FR-012); with
     // no panels (US1) chat keeps the full width, so the US1 layout is untouched.
     if app.layout_mode == LayoutMode::TwoPane && !app.panels.is_empty() {
@@ -82,12 +92,16 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     // than queued forever: a cue describes a moment, and a moment that has passed is not owed.
     play_chrome(app, header, chat, footer);
 
-    // Single-pane layouts have no panel column, so `p` overlays the panels above chat (US3 T036).
+    // Single-pane layouts have no side dock, so `p` opens a bottom sheet anchored directly above
+    // the input box (never covering the input line, header, or footer).
     if app.overlay_open() {
-        render_panel_overlay(app, frame, area);
+        render_panel_overlay(app, frame, chat);
     }
     if app.help_open {
         render_help(frame, area);
+    }
+    if let Some(pal) = &app.palette {
+        super::palette::render(frame, area, pal);
     }
     if let Some(modal) = &app.question {
         super::question::render(frame, area, modal);
@@ -164,36 +178,49 @@ fn render_takeover(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     overlay.register(&mut app.effects, area, &app.visual);
 }
 
-/// The single-pane panel overlay (US3 T036): panels stacked in a bordered popup over the chat, so a
-/// narrow terminal can still see model-owned output. Toggled with `p`, closed with `p`/`Esc`.
+/// The single-pane dock bottom sheet (Cockpit v2): anchored cleanly at the bottom of `chat` right
+/// above the input line so the operator can inspect panels *and* keep typing on an 80×24 terminal.
+/// Toggled with `p`, closed with `p`/`Esc`.
 fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
-    let w = area.width.saturating_sub(4).clamp(20, 72);
-    // Sized to the panels it holds (label row + content each, plus the popup border), not to the
-    // screen: a popup showing one gauge over a 40-row terminal was a window of empty space.
-    let content: u16 = app
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+    let w = area.width;
+    let active = app.panel_sel.min(app.panels.len().saturating_sub(1));
+    let content = app
         .panels
-        .iter()
-        .map(|(_, spec)| {
-            crate::viz::buffer_render::spec_height(spec, w.saturating_sub(3)).saturating_add(1)
+        .get_at(active)
+        .map(|panel| {
+            let height = if panel.collapsed {
+                1
+            } else {
+                crate::viz::buffer_render::spec_height(&panel.spec, w.saturating_sub(4))
+            };
+            height.saturating_add(1) // tab strip / label row
         })
-        .sum();
-    let h = content
-        .saturating_add(2)
-        .clamp(5, area.height.saturating_sub(4).max(5));
-    let popup = center(area, w, h);
-    frame.render_widget(Clear, popup);
+        .unwrap_or(3);
+    let max_h = area.height.saturating_sub(2).max(5).min(area.height);
+    let h = content.saturating_add(2).clamp(5, max_h);
+    let sheet = Rect::new(area.x, area.bottom().saturating_sub(h), w, h);
+    frame.render_widget(Clear, sheet);
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(role_style(ThemeRole::Info))
+        .border_style(role_style(ThemeRole::Accent))
         .title(Span::styled(
-            format!(" panels ({}) ", app.panels.len()),
-            role_style_bold(ThemeRole::Info),
+            format!(" dock ({}) ", app.panels.len()),
+            role_style_bold(ThemeRole::Accent),
         ))
-        .title_bottom(Span::styled(" p/Esc close ", dim_style()));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+        .title_bottom(Span::styled(
+            " j/k tab · P pin · a ask · p/Esc close ",
+            dim_style(),
+        ));
+    if let Some(bg) = surface_bg() {
+        block = block.style(Style::default().bg(bg));
+    }
+    let inner = block.inner(sheet);
+    frame.render_widget(block, sheet);
     if inner.width > 0 && inner.height > 0 {
         render_panels(app, frame, inner);
     }
@@ -218,15 +245,44 @@ fn working_comb(phase: usize, animated: bool) -> String {
     }
 }
 
+fn paint_surface_row(frame: &mut Frame<'_>, area: Rect) {
+    if let Some(bg) = surface_bg() {
+        let buf = frame.buffer_mut();
+        for x in area.left()..area.right() {
+            for y in area.top()..area.bottom() {
+                buf[(x, y)].set_bg(bg);
+            }
+        }
+    }
+}
+
 fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
+    paint_surface_row(frame, area);
     let mut left = vec![Span::styled(" bee ", badge_style(ThemeRole::Info))];
     if !app.model_id.is_empty() {
-        left.push(Span::styled(format!("  {}", app.model_id), dim_style()));
+        left.push(Span::styled(
+            format!("  {}", app.model_id),
+            surface_style(ThemeRole::Text),
+        ));
     }
     if let Some(plan_summary) = app.plan.as_ref().and_then(|p| p.compact_status_line()) {
+        left.push(Span::styled("  ", surface_style(ThemeRole::Dim)));
         left.push(Span::styled(
-            format!("  ·  {plan_summary}"),
-            role_style(ThemeRole::Info),
+            format!(" {plan_summary} "),
+            pill_style(ThemeRole::Info),
+        ));
+    }
+    // Show the active focus region as a quiet cockpit pill on wide terminals.
+    if area.width >= 72 {
+        let (focus_label, focus_role) = match app.focus {
+            Focus::Input => ("INPUT", ThemeRole::Dim),
+            Focus::Chat => ("CHAT", ThemeRole::Accent),
+            Focus::Panels => ("DOCK", ThemeRole::Accent),
+        };
+        left.push(Span::styled("  ", surface_style(ThemeRole::Dim)));
+        left.push(Span::styled(
+            format!(" {focus_label} "),
+            pill_style(focus_role),
         ));
     }
     let mut right: Vec<Span<'_>> = Vec::new();
@@ -243,13 +299,13 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
                     app.mascot_mood.label()
                 }
             ),
-            role_style(ThemeRole::Info),
+            surface_style(ThemeRole::Info),
         ));
     }
     if let Some((bytes, limit)) = app.durable_size {
         right.push(Span::styled(
             format!("{} ", durable_size_label(bytes, limit)),
-            role_style(durable_size_role(bytes, limit)),
+            surface_style(durable_size_role(bytes, limit)),
         ));
     }
     if app.turn == TurnState::Idle && app.mascot_mood != crate::viz::bee::Mood::Idle {
@@ -260,12 +316,12 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
         };
         right.push(Span::styled(
             format!("{} ", app.mascot_mood.label()),
-            role_style(role),
+            surface_style(role),
         ));
     }
     // Reserve the status first so a long model name cannot hide it on narrow terminals.
     if !right.is_empty() {
-        right.insert(0, Span::raw(" "));
+        right.insert(0, Span::styled(" ", surface_style(ThemeRole::Dim)));
     }
     let right = Line::from(right);
     let status_width = right.width().min(usize::from(area.width)) as u16;
@@ -273,6 +329,202 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(status_width)]).areas(area);
     frame.render_widget(Paragraph::new(Line::from(left)), context);
     frame.render_widget(Paragraph::new(right), status);
+}
+
+/// Render the 8-cell visual context bar (`ctx ████░░░░ 41%`) with distinct filled/unfilled track
+/// styling on wide terminals, falling back to plain `ctx 41%` when narrow.
+fn push_context_spans(spans: &mut Vec<Span<'static>>, pct: u64, role: ThemeRole, wide: bool) {
+    if !wide {
+        spans.push(Span::styled(format!("ctx {pct}%"), surface_style(role)));
+        return;
+    }
+    let cells = 8usize;
+    let filled = (((pct.min(100) as usize) * cells + 50) / 100).min(cells);
+    spans.push(Span::styled("ctx ", surface_style(ThemeRole::Dim)));
+    if filled > 0 {
+        spans.push(Span::styled("█".repeat(filled), surface_style(role)));
+    }
+    if cells > filled {
+        spans.push(Span::styled(
+            "░".repeat(cells - filled),
+            surface_style(ThemeRole::Dim),
+        ));
+    }
+    spans.push(Span::styled(format!(" {pct}%"), surface_style(role)));
+}
+
+/// The status rail's second row: cumulative exchange telemetry and live tool activity.
+///
+/// Everything here is host-derived — counts and costs from finished exchanges, context usage from
+/// the same estimator the budget uses, and the live tool count from the event stream. The model
+/// neither supplies nor can forge it, which is the point: a dashboard the agent has to re-render is
+/// not a status line.
+///
+/// Segments are dropped by priority, never clipped mid-value. A narrow terminal keeps `turn`, the
+/// context percentage, and spend; `cached`, session age, and the live count are the first to go.
+fn render_status_rail(app: &App, frame: &mut Frame<'_>, area: Rect) {
+    paint_surface_row(frame, area);
+    struct Seg {
+        text: String,
+        role: ThemeRole,
+        priority: u8,
+        pill: bool,
+        ctx_pct: Option<u64>,
+    }
+    let stats = &app.stats;
+    let wide = area.width >= 76;
+    let mut segs: Vec<Seg> = vec![Seg {
+        text: format!("turn {}", stats.exchanges),
+        role: ThemeRole::Info,
+        priority: 100,
+        pill: false,
+        ctx_pct: None,
+    }];
+    let push = |segs: &mut Vec<Seg>, text: String, role: ThemeRole, priority: u8, pill: bool| {
+        segs.push(Seg {
+            text,
+            role,
+            priority,
+            pill,
+            ctx_pct: None,
+        });
+    };
+    if stats.context_budget > 0 {
+        let pct =
+            ((u64::from(stats.context_used) * 100) / u64::from(stats.context_budget)).min(999);
+        let role = match pct {
+            90.. => ThemeRole::Error,
+            75..=89 => ThemeRole::Info,
+            _ => ThemeRole::Success,
+        };
+        let label = if wide {
+            format!("ctx ████████ {pct}%")
+        } else {
+            format!("ctx {pct}%")
+        };
+        segs.push(Seg {
+            text: label,
+            role,
+            priority: 95,
+            pill: false,
+            ctx_pct: Some(pct),
+        });
+    }
+    if stats.unpriced {
+        push(&mut segs, "unpriced".into(), ThemeRole::Info, 85, false);
+    } else if stats.cost_usd > 0.0 {
+        push(
+            &mut segs,
+            format!("${:.4}", stats.cost_usd),
+            ThemeRole::Info,
+            90,
+            false,
+        );
+    }
+    if stats.denials > 0 {
+        push(
+            &mut segs,
+            format!(" {} denied ", stats.denials),
+            ThemeRole::Error,
+            88,
+            true,
+        );
+    }
+    if stats.model_calls > 0 {
+        push(
+            &mut segs,
+            format!("{} calls", stats.model_calls),
+            ThemeRole::Dim,
+            80,
+            false,
+        );
+    }
+    if stats.input_tokens > 0 || stats.output_tokens > 0 {
+        push(
+            &mut segs,
+            format!(
+                "{}→{} tok",
+                crate::repl::human_tokens(stats.input_tokens.min(u64::from(u32::MAX)) as u32),
+                crate::repl::human_tokens(stats.output_tokens.min(u64::from(u32::MAX)) as u32)
+            ),
+            ThemeRole::Dim,
+            70,
+            false,
+        );
+    }
+    if stats.tool_calls > 0 {
+        push(
+            &mut segs,
+            format!("{} tools", stats.tool_calls),
+            ThemeRole::Dim,
+            60,
+            false,
+        );
+    }
+    if app.running_tools() > 0 {
+        push(
+            &mut segs,
+            format!(" {} live ", app.running_tools()),
+            ThemeRole::Accent,
+            55,
+            true,
+        );
+    }
+    if stats.cache_read_tokens > 0 {
+        push(
+            &mut segs,
+            format!(
+                "{} cached",
+                crate::repl::human_tokens(stats.cache_read_tokens.min(u64::from(u32::MAX)) as u32)
+            ),
+            ThemeRole::Dim,
+            30,
+            false,
+        );
+    }
+    push(
+        &mut segs,
+        super::telemetry::human_age(app.session_started.elapsed().as_secs()),
+        ThemeRole::Dim,
+        40,
+        false,
+    );
+
+    // Width budget: leading space + values + three-column separators. Drop the lowest-priority
+    // segment until the line fits, so a value is never cut in half.
+    let width = usize::from(area.width);
+    let line_width = |segs: &[Seg]| {
+        1 + segs.iter().map(|s| s.text.chars().count()).sum::<usize>()
+            + segs.len().saturating_sub(1) * 3
+    };
+    while segs.len() > 1 && line_width(&segs) > width {
+        let Some((idx, _)) = segs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, segment)| (segment.priority, std::cmp::Reverse(segment.text.len())))
+        else {
+            break;
+        };
+        segs.remove(idx);
+    }
+
+    let mut spans = vec![Span::styled(" ", surface_style(ThemeRole::Dim))];
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", surface_style(ThemeRole::Dim)));
+        }
+        if let Some(pct) = seg.ctx_pct {
+            push_context_spans(&mut spans, pct, seg.role, wide);
+        } else {
+            let st = if seg.pill {
+                pill_style(seg.role)
+            } else {
+                surface_style(seg.role)
+            };
+            spans.push(Span::styled(seg.text.clone(), st));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// A durable session's conversation size against its limit, for the header: `durable 3.2/64 MiB`,
@@ -299,17 +551,22 @@ fn durable_size_role(bytes: u64, limit: u64) -> ThemeRole {
 }
 
 fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
+    paint_surface_row(frame, area);
     // The most useful keys (contracts/keybindings.md), trimmed to what actually fits so a narrow
     // terminal never truncates mid-hint. `p` is advertised only where the overlay is the *only* way
     // to see panels — exactly the case where it matters most.
-    // Hints follow the focus: the panel column has its own verbs, and advertising Enter-to-send
-    // while j/k/Space/x are what the keys actually do would be the footer lying.
+    // Hints follow the focus: the panel dock has its own verbs, and advertising Enter-to-send
+    // while j/k/Space/z/x are what the keys actually do would be the footer lying.
     let mut parts: Vec<(&str, &str)> = if app.focus == Focus::Panels {
         vec![
-            ("j/k", "select"),
+            ("j/k", "tab"),
+            ("P", "pin"),
+            ("a", "ask"),
+            ("z", "zoom"),
             ("Space", "collapse"),
             ("x", "close"),
             ("Tab", "focus"),
+            ("^K", "palette"),
             ("?", "help"),
             ("q", "quit"),
         ]
@@ -319,6 +576,7 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
             ("Enter", "send"),
             ("↑↓/PgUp·Dn", "scroll"),
             ("Tab", "focus"),
+            ("^K", "palette"),
         ];
         if show_p {
             parts.push(("p", "panels"));
@@ -328,19 +586,19 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
     };
 
     // Build any active status prefixes first so width accounting below keeps hints from clipping.
-    let mut prefix_spans: Vec<Span<'_>> = vec![Span::raw(" ")];
+    let mut prefix_spans: Vec<Span<'_>> = vec![Span::styled(" ", surface_style(ThemeRole::Dim))];
     let mut prefix_cols: usize = 1;
     if let Some((notice, _)) = &app.copy_notice {
         let badge = format!("{} {notice}", glyph::CHECK);
         prefix_cols += badge.chars().count() + 3;
-        prefix_spans.push(Span::styled(badge, role_style(ThemeRole::Success)));
-        prefix_spans.push(Span::raw("   "));
+        prefix_spans.push(Span::styled(badge, surface_style(ThemeRole::Success)));
+        prefix_spans.push(Span::styled("   ", surface_style(ThemeRole::Dim)));
     }
     if !app.mouse_capture {
         let badge = "mouse off (m)";
         prefix_cols += badge.chars().count() + 3;
-        prefix_spans.push(Span::styled(badge, role_style(ThemeRole::Info)));
-        prefix_spans.push(Span::raw("   "));
+        prefix_spans.push(Span::styled(badge, surface_style(ThemeRole::Info)));
+        prefix_spans.push(Span::styled("   ", surface_style(ThemeRole::Dim)));
     }
     if let Some(status) = &app.status_indicator {
         let role = match status.state {
@@ -355,8 +613,8 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
         };
         let badge = format!("{} {}", glyph::DOT_PASS, status.footer_text());
         prefix_cols += badge.chars().count() + 3;
-        prefix_spans.push(Span::styled(badge, role_style(role)));
-        prefix_spans.push(Span::raw("   "));
+        prefix_spans.push(Span::styled(badge, surface_style(role)));
+        prefix_spans.push(Span::styled("   ", surface_style(ThemeRole::Dim)));
     }
 
     // Shed the least essential hints first; help/quit (and the destructive `x`) always survive.
@@ -371,20 +629,33 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
                 .sum::<usize>()
             + parts.len().saturating_sub(1) * 3
     };
-    for droppable in ["yank", "scroll", "select", "collapse", "focus"] {
+    for droppable in [
+        "palette", "pin", "ask", "zoom", "yank", "scroll", "select", "collapse", "focus",
+    ] {
         if hint_len(&parts) <= width {
             break;
         }
         parts.retain(|(_, l)| *l != droppable);
     }
-    // Key in the accent, action dimmed: scannable as chords, quiet as a whole line.
+    // Keycap chip + dim action: scannable as chords, quiet as a whole line.
     let mut spans = prefix_spans;
     for (i, (key, label)) in parts.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::raw("   "));
+            spans.push(Span::styled("   ", surface_style(ThemeRole::Dim)));
         }
-        spans.push(Span::styled(*key, role_style(ThemeRole::Accent)));
-        spans.push(Span::styled(format!(" {label}"), dim_style()));
+        spans.push(Span::styled(*key, keycap_style()));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            surface_style(ThemeRole::Dim),
+        ));
+    }
+    let theme_name = crate::viz::theme::active_theme().name.as_str();
+    let used = hint_len(&parts);
+    let theme_tag = format!(" {theme_name} ");
+    if used + theme_tag.chars().count() + 2 <= width {
+        let gap = width.saturating_sub(used + theme_tag.chars().count());
+        spans.push(Span::styled(" ".repeat(gap), surface_style(ThemeRole::Dim)));
+        spans.push(Span::styled(theme_tag, surface_style(ThemeRole::Dim)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -639,7 +910,9 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             .viewport_content_length(height);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .style(dim_style())
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .style(subtle_border_style())
                 .thumb_style(role_style(ThemeRole::Accent))
                 .begin_symbol(None)
                 .end_symbol(None),
@@ -691,16 +964,157 @@ fn blit_widget(
     }
 }
 
+/// What one turn's tool cards say at a glance: how many calls, how many failed.
+#[derive(Default, Clone, Copy)]
+struct TurnSummary {
+    calls: usize,
+    failed: usize,
+}
+
+fn turn_summaries(app: &App) -> std::collections::HashMap<u32, TurnSummary> {
+    let mut out: std::collections::HashMap<u32, TurnSummary> = std::collections::HashMap::new();
+    for msg in &app.chat {
+        let Some(turn) = msg.turn else { continue };
+        if msg.role != Role::Tool || msg.call_number.is_none() {
+            continue;
+        }
+        let entry = out.entry(turn).or_default();
+        entry.calls += 1;
+        if msg.card_lines.iter().any(|line| {
+            matches!(
+                line.kind,
+                crate::repl::presentation::CardLineKind::Error
+                    | crate::repl::presentation::CardLineKind::Denial
+            )
+        }) {
+            entry.failed += 1;
+        }
+    }
+    out
+}
+
+/// One rule-separated header above a group of tool cards: `╭─ turn 3 · 4 calls · 1 failed ─────`.
+/// Derived, never stored, so it stays correct when a running card is replaced by its result.
+fn turn_header_line(turn: u32, summary: TurnSummary, width: u16) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled("╭─ ", subtle_border_style()),
+        Span::styled(format!("turn {turn}"), role_style_bold(ThemeRole::Accent)),
+    ];
+    if summary.calls > 0 {
+        spans.push(Span::styled(
+            format!(
+                " · {} call{}",
+                summary.calls,
+                if summary.calls == 1 { "" } else { "s" }
+            ),
+            dim_style(),
+        ));
+    }
+    if summary.failed > 0 {
+        spans.push(Span::styled(
+            format!(" · {} failed", summary.failed),
+            role_style_bold(ThemeRole::Error),
+        ));
+    }
+    spans.push(Span::raw(" "));
+    let used = Line::from(spans.clone()).width();
+    let fill = usize::from(width).saturating_sub(used + 1);
+    if fill > 0 {
+        spans.push(Span::styled(
+            glyph::HLINE.repeat(fill),
+            subtle_border_style(),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Closing rail for a grouped turn card (`╰────────────────────`).
+fn turn_footer_line(width: u16) -> Line<'static> {
+    let fill = usize::from(width).saturating_sub(2);
+    Line::from(vec![
+        Span::styled("╰", subtle_border_style()),
+        Span::styled(glyph::HLINE.repeat(fill), subtle_border_style()),
+    ])
+}
+
+/// True when `msg` is a compact single-line successful call card eligible for run collapsing.
+fn is_collapsible_success(app: &App, msg: &super::chat::ChatMessage) -> bool {
+    msg.role == Role::Tool
+        && msg.turn.is_some()
+        && msg.tool_name.is_some()
+        && msg.card_lines.len() == 1
+        && msg.card_lines[0].kind == crate::repl::presentation::CardLineKind::Success
+        && msg
+            .call_number
+            .is_none_or(|n| !app.expanded_calls.contains(&n))
+}
+
 /// Lay the chat out into row-units (see [`Item`]). Text wraps to the pane width; widgets get their
 /// natural rendered height, capped so one chart can't fill the pane.
 fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
     let mut out: Vec<Item<'_>> = Vec::new();
     let wrap_w = width.max(8) as usize;
-    for msg in &app.chat {
+    let turns = turn_summaries(app);
+    let mut active_turn: Option<u32> = None;
+    let msg_count = app.chat.len();
+    let collapse_enabled = app.verbosity() != crate::repl::presentation::Verbosity::Verbose;
+    let mut idx = 0usize;
+    while idx < msg_count {
+        let msg = &app.chat[idx];
+        // Group tool cards by their exchange under a vertical rail.
+        if let Some(turn) = msg.turn {
+            if active_turn != Some(turn) {
+                let summary = turns.get(&turn).copied().unwrap_or_default();
+                out.push(Item::Line(turn_header_line(turn, summary, width)));
+                active_turn = Some(turn);
+            }
+        } else {
+            active_turn = None;
+        }
+        // Collapse ≥3 consecutive successful single-line cards of the same tool in the same turn.
+        if collapse_enabled && is_collapsible_success(app, msg) {
+            let mut end = idx + 1;
+            while end < msg_count
+                && is_collapsible_success(app, &app.chat[end])
+                && app.chat[end].turn == msg.turn
+                && app.chat[end].tool_name == msg.tool_name
+            {
+                end += 1;
+            }
+            let run_len = end - idx;
+            if run_len >= 3 {
+                let tool = msg.tool_name.as_deref().unwrap_or("tool");
+                let first_num = msg.call_number.unwrap_or(0);
+                let last_num = app.chat[end - 1].call_number.unwrap_or(first_num);
+                let range = if first_num > 0 && last_num > first_num {
+                    format!("  #{first_num}..#{last_num}")
+                } else {
+                    String::new()
+                };
+                out.push(Item::Line(Line::from(vec![
+                    Span::styled("│ ", subtle_border_style()),
+                    Span::styled(
+                        format!("{} {tool} ×{run_len}", glyph::CHECK),
+                        role_style(ThemeRole::Success),
+                    ),
+                    Span::styled(format!("{range}  (e to expand)"), dim_style()),
+                ])));
+                let next_turn = app.chat.get(end).and_then(|m| m.turn);
+                if end == msg_count || next_turn != msg.turn {
+                    out.push(Item::Line(turn_footer_line(width)));
+                    out.push(Item::Line(Line::raw("")));
+                    active_turn = None;
+                }
+                idx = end;
+                continue;
+            }
+        }
+        let next_turn = app.chat.get(idx + 1).and_then(|m| m.turn);
         // Markdown, already rendered by the refresh pass — borrowed rather than rebuilt.
         if let Some(lines) = msg.cached_markdown(width) {
             out.extend(lines.iter().map(Item::Cached));
             out.push(Item::Line(Line::raw("")));
+            idx += 1;
             continue;
         }
         // Streaming assistant prose: completed top-level blocks render as styled markdown while
@@ -721,8 +1135,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 }
             }
             out.push(Item::Line(Line::raw("")));
+            idx += 1;
             continue;
         }
+        let in_turn_group = msg.turn.is_some();
         match &msg.body {
             // Finished assistant prose renders as markdown (010): the model writes it either way, so
             // showing it raw just litters the pane with `#` and `**`. Still-streaming prose stays
@@ -744,10 +1160,40 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 );
             }
             Body::Text(_) if !msg.card_lines.is_empty() => {
+                let rail_w = if in_turn_group { 2 } else { 0 };
+                let body_w = wrap_w.saturating_sub(rail_w).max(4);
                 for card_line in &msg.card_lines {
                     let style = card_line_style(card_line.kind);
-                    for wl in textwrap::wrap(&card_line.text, wrap_w.max(4)) {
-                        out.push(Item::Line(Line::styled(wl.into_owned(), style)));
+                    for wl in textwrap::wrap(&card_line.text, body_w) {
+                        if in_turn_group {
+                            out.push(Item::Line(Line::from(vec![
+                                Span::styled("│ ", subtle_border_style()),
+                                Span::styled(wl.into_owned(), style),
+                            ])));
+                        } else {
+                            out.push(Item::Line(Line::styled(wl.into_owned(), style)));
+                        }
+                    }
+                }
+                if let Some(num) = msg.call_number {
+                    let expanded = app.expanded_detail_lines(num);
+                    if !expanded.is_empty() {
+                        let detail_w = body_w.saturating_sub(2).max(4);
+                        for dl in expanded {
+                            for wl in textwrap::wrap(&dl, detail_w) {
+                                if in_turn_group {
+                                    out.push(Item::Line(Line::from(vec![
+                                        Span::styled("│   ", subtle_border_style()),
+                                        Span::styled(wl.into_owned(), dim_style()),
+                                    ])));
+                                } else {
+                                    out.push(Item::Line(Line::styled(
+                                        format!("  {wl}"),
+                                        dim_style(),
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -758,20 +1204,24 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 // one block. Everything else is unmarked — tool lines already carry ▸/✓/✗ from the
                 // reducer, and marking every row marks nothing.
                 let user = msg.role == Role::User;
-                let body_w = if user {
+                let body_w = if user || in_turn_group {
                     wrap_w.saturating_sub(2)
                 } else {
                     wrap_w
                 };
                 for (i, wl) in textwrap::wrap(t, body_w.max(4)).into_iter().enumerate() {
-                    let line = match (user, i) {
-                        (true, 0) => Line::from(vec![
+                    let line = match (user, in_turn_group, i) {
+                        (true, _, 0) => Line::from(vec![
                             Span::styled("❯ ", role_style(ThemeRole::Accent)),
                             Span::styled(wl.into_owned(), style),
                         ]),
-                        (true, _) => {
+                        (true, _, _) => {
                             Line::from(vec![Span::raw("  "), Span::styled(wl.into_owned(), style)])
                         }
+                        (false, true, _) => Line::from(vec![
+                            Span::styled("│ ", subtle_border_style()),
+                            Span::styled(wl.into_owned(), style),
+                        ]),
                         _ => Line::styled(wl.into_owned(), style),
                     };
                     out.push(Item::Line(line));
@@ -784,7 +1234,19 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 out.push(Item::Widget(spec, h, effect.as_ref()));
             }
         }
+        // Keep sibling calls inside the same turn tight (no blank gap between them); close the
+        // rail cleanly once the turn group ends.
+        let continues_same_turn = in_turn_group && idx + 1 < msg_count && next_turn == msg.turn;
+        if continues_same_turn {
+            idx += 1;
+            continue;
+        }
+        if in_turn_group {
+            out.push(Item::Line(turn_footer_line(width)));
+            active_turn = None;
+        }
         out.push(Item::Line(Line::raw(""))); // blank between messages
+        idx += 1;
     }
     out
 }
@@ -959,130 +1421,365 @@ pub fn viewport_for(app: &App) -> crate::viz::viewport::Viewport {
     }
 }
 
-/// Draw the panel column, then let each panel claim the transition it owes (009 T018/T019).
+/// Draw the right-hand panel dock, then let each rendered panel claim its tachyonfx transition.
 ///
-/// Registration happens here rather than at upsert time because a transition needs the panel's
-/// `Rect`, which only exists after this function has laid the column out. The outgoing snapshot for
-/// the *next* update is taken from this frame's buffer on the way out.
+/// Smart Hybrid Dock (Cockpit v2):
+/// - Crisp left hairline separator (`│`), accent when focused so focus is unmistakable.
+/// - With multiple panels, if `!dock_zoom` and `len <= 4` and every panel fits at its natural
+///   content height, all panels render stacked tightly — zero empty 20-row voids.
+/// - On overflow or when zoomed (`z`), switches seamlessly to a tabbed dock (`1..9` / `j/k`) where
+///   the active panel owns the column and nothing is hidden behind `+N more`.
 fn render_panels(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
-    // A zero-width column is what `visual_level = none` produces (its cap is 0). Panels should never
-    // reach the TUI at that level — the gate routes them inline — but drawing into no space is a
-    // no-op either way, so this stays a guard rather than an assertion.
     if app.panels.is_empty() || area.height == 0 || area.width == 0 {
         return;
     }
-    // Size each panel to its *content* (label + natural widget height) rather than splitting the
-    // column evenly. An even split starved every panel once a few accumulated — 13 panels in 28 rows
-    // left each with 3 rows showing a title and nothing else. Greedy top-down allocation keeps early
-    // panels legible and reports the overflow honestly instead of silently squeezing everything.
-    //
-    // No box around the panel: nearly every widget draws its own titled border, so a panel border
-    // put two frames between the column edge and the data — the exact nesting the clutter audit
-    // caps at one. The panel's id becomes a one-row gutter label (`▍ id`) above the widget instead.
-    let inner_w = area.width.saturating_sub(1).max(1);
-    let mut y = area.y;
-    let mut shown = 0usize;
-    // Where each panel landed, so the transition pass below can register against the real Rect
-    // without re-deriving the greedy layout.
-    let mut placed: Vec<(String, PanelArea)> = Vec::new();
-
     let focused = app.focus == Focus::Panels;
-    let sel = app.panel_sel.min(app.panels.len().saturating_sub(1));
-    let entries: Vec<(String, bool)> = app
+
+    // Subtle left hairline divider between chat and dock (lights up in accent when dock has focus).
+    let dock_area = if area.width > 3 {
+        let div_style = if focused {
+            role_style(ThemeRole::Accent)
+        } else {
+            subtle_border_style()
+        };
+        let buf = frame.buffer_mut();
+        for y in area.top()..area.bottom() {
+            let cell = &mut buf[(area.x, y)];
+            cell.set_symbol("│");
+            cell.set_style(div_style);
+        }
+        Rect {
+            x: area.x + 1,
+            width: area.width - 1,
+            ..area
+        }
+    } else {
+        area
+    };
+
+    if app.panels.len() > 1 {
+        render_hybrid_dock(app, frame, dock_area);
+        return;
+    }
+
+    let inner_w = dock_area.width.saturating_sub(1).max(1);
+    let mut placed: Vec<(String, PanelArea)> = Vec::new();
+    let (id, collapsed, pinned) = {
+        let p = app.panels.get_at(0).expect("panel exists");
+        (p.id.clone(), p.collapsed, p.pinned)
+    };
+    let original = app.panels.get(&id).expect("panel exists this frame");
+    let resolved = original
+        .contains_telemetry()
+        .then(|| super::telemetry::resolve(app, original));
+    let spec = resolved.as_ref().unwrap_or(original);
+    let h = if collapsed {
+        1
+    } else if app.dock_zoom {
+        dock_area.height.max(MIN_PANEL_ROWS)
+    } else {
+        let desired = crate::viz::buffer_render::spec_height(spec, inner_w).saturating_add(1);
+        desired.clamp(MIN_PANEL_ROWS, dock_area.height)
+    };
+    let rect = Rect::new(dock_area.x, dock_area.y, dock_area.width, h);
+    app.dock_hits.push(super::app::DockHit {
+        panel_idx: 0,
+        panel_id: id.clone(),
+        area: rect,
+    });
+    let marker = if collapsed {
+        glyph::HEX
+    } else {
+        glyph::HEX_FILLED
+    };
+    let label_rect = Rect::new(rect.x, rect.y, rect.width, 1);
+    paint_surface_row(frame, label_rect);
+    let rv = |s: Style| {
+        if focused {
+            s.add_modifier(ratatui::style::Modifier::REVERSED)
+        } else {
+            s
+        }
+    };
+    let mut label = vec![
+        Span::styled(" ", surface_style(ThemeRole::Dim)),
+        Span::styled(marker, rv(surface_style(ThemeRole::Info))),
+    ];
+    if pinned {
+        label.push(Span::styled(" ◆", rv(surface_style(ThemeRole::Info))));
+    }
+    label.push(Span::styled(
+        format!(" {id}"),
+        rv(pill_style(ThemeRole::Accent)),
+    ));
+    if collapsed {
+        label.push(Span::styled(" ⋯", rv(surface_style(ThemeRole::Dim))));
+    }
+    frame.render_widget(Paragraph::new(Line::from(label)), label_rect);
+    if !collapsed && h > 1 {
+        let inner = Rect::new(rect.x + 1, rect.y + 1, inner_w, h - 1);
+        if inner.width > 0 && inner.height > 0 {
+            crate::viz::buffer_render::render_into(spec, inner, frame.buffer_mut());
+        }
+        placed.push((id, PanelArea { outer: rect, inner }));
+    }
+
+    let visual = app.visual;
+    for (pid, at) in placed {
+        if let Some(panel) = app.panels.get_mut(&pid) {
+            panels::register_transition(panel, &mut app.effects, at, visual);
+            panels::snapshot_render(panel, at.inner, frame.buffer_mut());
+        }
+    }
+}
+
+/// Smart Hybrid Dock: numbered tab strip on top + either tight auto-split stacking (when ≤4 panels
+/// fit comfortably) or single active-tab view (on overflow or manual zoom `z`).
+fn render_hybrid_dock(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+    let entries: Vec<(String, bool, bool)> = app
         .panels
         .iter_panels()
-        .map(|p| (p.id.clone(), p.collapsed))
+        .map(|p| (p.id.clone(), p.collapsed, p.pinned))
         .collect();
+    let len = entries.len();
+    let active = app.panel_sel.min(len.saturating_sub(1));
+    app.panel_sel = active;
+    let focused = app.focus == Focus::Panels;
+    let inner_w = area.width.saturating_sub(1).max(1);
 
-    for (i, (id, collapsed)) in entries.iter().enumerate() {
-        let spec = app.panels.get(id).expect("panel exists this frame");
-        let remaining = area.bottom().saturating_sub(y);
-        // A collapsed panel is exactly its label row; an expanded one needs label + content.
-        let need = if *collapsed { 1 } else { MIN_PANEL_ROWS };
-        // Keep a row free for the "+N more" note if this isn't the last panel and space is tight.
-        let more_after = entries.len() - shown > 1;
-        let reserve = u16::from(more_after && remaining <= need + 1);
-        if remaining.saturating_sub(reserve) < need {
-            break;
-        }
-        let h = if *collapsed {
-            1
-        } else {
-            let desired = crate::viz::buffer_render::spec_height(spec, inner_w).saturating_add(1);
-            desired.clamp(MIN_PANEL_ROWS, remaining - reserve)
-        };
-        let rect = Rect::new(area.x, y, area.width, h);
+    let content = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
 
-        // The comb cell is bee's bullet: honey marker, accent id — the same two-tone the header
-        // badge establishes. Filled comb = expanded, hollow = collapsed; reverse video marks the
-        // selection while the column has focus (the one universally-supported selection signal).
-        let marker = if *collapsed {
-            glyph::HEX
-        } else {
-            glyph::HEX_FILLED
-        };
-        let selected = focused && i == sel;
-        let rv = |s: Style| {
-            if selected {
-                s.add_modifier(ratatui::style::Modifier::REVERSED)
+    // Measure natural heights to decide whether auto-split fits cleanly without clipping.
+    let heights: Vec<u16> = entries
+        .iter()
+        .map(|(id, collapsed, _)| {
+            if *collapsed {
+                1
             } else {
-                s
+                let original = app.panels.get(id).expect("panel exists");
+                let resolved = original
+                    .contains_telemetry()
+                    .then(|| super::telemetry::resolve(app, original));
+                let spec = resolved.as_ref().unwrap_or(original);
+                crate::viz::buffer_render::spec_height(spec, inner_w).max(MIN_PANEL_ROWS - 1)
             }
+        })
+        .collect();
+    // In split mode each panel gets its content height + 1 subtle label row (first panel shares
+    // the tab strip, subsequent panels get a 1-row `⬢ id` header).
+    let split_needed: u16 = heights.iter().copied().sum::<u16>() + (len.saturating_sub(1) as u16);
+    let use_split = !app.dock_zoom && len <= 4 && split_needed <= content.height;
+
+    // Render top dock tab strip on surface_bg().
+    let strip_rect = Rect::new(area.x, area.y, area.width, 1);
+    paint_surface_row(frame, strip_rect);
+
+    let mode_badge = if app.dock_zoom {
+        " zoom "
+    } else if use_split {
+        " split "
+    } else {
+        ""
+    };
+    let badge_w = mode_badge.chars().count();
+    let strip_budget = usize::from(area.width).saturating_sub(badge_w + 1);
+
+    let tab_text = |i: usize| {
+        let marker = if entries[i].2 {
+            "◆"
+        } else if entries[i].1 {
+            glyph::HEX
+        } else if i == active {
+            glyph::HEX_FILLED
+        } else {
+            glyph::HEX
         };
-        let mut label = vec![
-            Span::styled(marker, rv(role_style(ThemeRole::Info))),
-            Span::styled(format!(" {id}"), rv(role_style_bold(ThemeRole::Accent))),
-        ];
-        if *collapsed {
-            label.push(Span::styled(" ⋯", rv(dim_style())));
+        format!("{marker} {}:{}", i + 1, entries[i].0)
+    };
+    let full_width: usize = entries
+        .iter()
+        .enumerate()
+        .map(|(i, _)| tab_text(i).chars().count() + 2)
+        .sum::<usize>()
+        + len.saturating_sub(1);
+
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(" ", surface_style(ThemeRole::Dim))];
+    let mut used = 1usize;
+    if full_width <= strip_budget {
+        for (i, (id, _, _)) in entries.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" ", surface_style(ThemeRole::Dim)));
+                used += 1;
+            }
+            let selected = i == active;
+            let text = format!(" {} ", tab_text(i));
+            let tab_w = text.chars().count();
+            app.dock_hits.push(super::app::DockHit {
+                panel_idx: i,
+                panel_id: id.clone(),
+                area: Rect::new(
+                    strip_rect.x.saturating_add(used as u16),
+                    strip_rect.y,
+                    tab_w as u16,
+                    1,
+                ),
+            });
+            used += tab_w;
+            let mut style = if selected {
+                pill_style(ThemeRole::Accent)
+            } else {
+                surface_style(ThemeRole::Dim)
+            };
+            if selected && focused {
+                style = style.add_modifier(ratatui::style::Modifier::REVERSED);
+            }
+            spans.push(Span::styled(text, style));
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(label)),
-            Rect::new(rect.x, rect.y, rect.width, 1),
-        );
-        if !collapsed {
-            let inner = Rect::new(rect.x + 1, rect.y + 1, inner_w, h - 1);
-            if inner.width > 0 && inner.height > 0 {
+    } else {
+        let mut style = pill_style(ThemeRole::Accent);
+        if focused {
+            style = style.add_modifier(ratatui::style::Modifier::REVERSED);
+        }
+        let head = format!(" {} ", tab_text(active));
+        let pos = format!(" {}/{} · j/k", active + 1, len);
+        used += head.chars().count() + pos.chars().count();
+        spans.push(Span::styled(head, style));
+        spans.push(Span::styled(pos, surface_style(ThemeRole::Dim)));
+    }
+    if !mode_badge.is_empty() && used + badge_w <= usize::from(area.width) {
+        let gap = usize::from(area.width).saturating_sub(used + badge_w);
+        spans.push(Span::styled(" ".repeat(gap), surface_style(ThemeRole::Dim)));
+        spans.push(Span::styled(
+            mode_badge.to_string(),
+            surface_style(ThemeRole::Dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), strip_rect);
+
+    if content.height == 0 || content.width == 0 {
+        return;
+    }
+
+    let mut placed: Vec<(String, PanelArea)> = Vec::new();
+    if use_split {
+        let mut y = content.y;
+        for (i, (id, collapsed, pinned)) in entries.iter().enumerate() {
+            let remaining = content.bottom().saturating_sub(y);
+            if remaining == 0 {
+                break;
+            }
+            let panel_top = y;
+            // Show a compact gutter label for every panel after the first (or if collapsed).
+            if i > 0 || *collapsed {
+                let is_sel = focused && i == active;
+                let m = if *pinned {
+                    "◆"
+                } else if *collapsed {
+                    glyph::HEX
+                } else {
+                    glyph::HEX_FILLED
+                };
+                let mut lstyle = if is_sel {
+                    pill_style(ThemeRole::Accent)
+                } else {
+                    dim_style()
+                };
+                if is_sel {
+                    lstyle = lstyle.add_modifier(ratatui::style::Modifier::REVERSED);
+                }
+                let mut row_spans = vec![Span::raw(" "), Span::styled(format!("{m} {id}"), lstyle)];
+                if *collapsed {
+                    row_spans.push(Span::styled(" ⋯", dim_style()));
+                }
+                frame.render_widget(
+                    Paragraph::new(Line::from(row_spans)),
+                    Rect::new(content.x, y, content.width, 1),
+                );
+                y = y.saturating_add(1);
+                if *collapsed {
+                    app.dock_hits.push(super::app::DockHit {
+                        panel_idx: i,
+                        panel_id: id.clone(),
+                        area: Rect::new(content.x, panel_top, content.width, 1),
+                    });
+                    continue;
+                }
+            }
+            let h = heights[i].min(content.bottom().saturating_sub(y));
+            if h == 0 {
+                break;
+            }
+            let inner = Rect::new(content.x.saturating_add(1), y, inner_w, h);
+            let outer = Rect::new(content.x, y, content.width, h);
+            app.dock_hits.push(super::app::DockHit {
+                panel_idx: i,
+                panel_id: id.clone(),
+                area: Rect::new(content.x, panel_top, content.width, (y + h) - panel_top),
+            });
+            {
+                let original = app.panels.get(id).expect("panel exists");
+                let resolved = original
+                    .contains_telemetry()
+                    .then(|| super::telemetry::resolve(app, original));
+                let spec = resolved.as_ref().unwrap_or(original);
                 crate::viz::buffer_render::render_into(spec, inner, frame.buffer_mut());
             }
-            // Collapsed panels register no transition and snapshot nothing — there is no content
-            // region for an effect to play over.
-            placed.push((id.to_string(), PanelArea { outer: rect, inner }));
+            placed.push((id.clone(), PanelArea { outer, inner }));
+            y = y.saturating_add(h);
         }
-        y += h;
-        shown += 1;
+    } else {
+        let (id, collapsed, _) = &entries[active];
+        if *collapsed {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(" ⋯ {id} collapsed — Space to open"),
+                    dim_style(),
+                )),
+                Rect::new(content.x, content.y, content.width, 1),
+            );
+            return;
+        }
+        let h = if app.dock_zoom {
+            content.height
+        } else {
+            heights[active].clamp(MIN_PANEL_ROWS, content.height)
+        };
+        let inner = Rect::new(content.x.saturating_add(1), content.y, inner_w, h);
+        let outer = Rect::new(content.x, content.y, content.width, h);
+        app.dock_hits.push(super::app::DockHit {
+            panel_idx: active,
+            panel_id: id.clone(),
+            area: outer,
+        });
+        {
+            let original = app.panels.get(id).expect("panel exists this frame");
+            let resolved = original
+                .contains_telemetry()
+                .then(|| super::telemetry::resolve(app, original));
+            let spec = resolved.as_ref().unwrap_or(original);
+            crate::viz::buffer_render::render_into(spec, inner, frame.buffer_mut());
+        }
+        placed.push((id.clone(), PanelArea { outer, inner }));
     }
 
-    // Now that every panel has a Rect: register whatever transition it owes, then snapshot the
-    // content it just drew as the outgoing half of its *next* update (FR-003, FR-004).
     let visual = app.visual;
     for (id, at) in placed {
-        let Some(panel) = app.panels.get_mut(&id) else {
-            continue;
-        };
-        panels::register_transition(panel, &mut app.effects, at, visual);
-        panels::snapshot_render(panel, at.inner, frame.buffer_mut());
-    }
-
-    // Tell the truth about anything that didn't fit, and point at the way to reclaim space.
-    let hidden = app.panels.len() - shown;
-    if hidden > 0 {
-        let note_y = area.bottom().saturating_sub(1).max(area.y);
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                format!(" +{hidden} more — remove_panel()/clear_panels() "),
-                dim_style(),
-            )),
-            Rect::new(area.x, note_y, area.width, 1),
-        );
+        if let Some(panel) = app.panels.get_mut(&id) {
+            panels::register_transition(panel, &mut app.effects, at, visual);
+            panels::snapshot_render(panel, at.inner, frame.buffer_mut());
+        }
     }
 }
 
 fn card_line_style(kind: crate::repl::presentation::CardLineKind) -> Style {
     use crate::repl::presentation::CardLineKind;
     match kind {
-        CardLineKind::Success => role_style(ThemeRole::Success),
-        CardLineKind::Error => role_style(ThemeRole::Error),
+        CardLineKind::Success | CardLineKind::DiffAdd => role_style(ThemeRole::Success),
+        CardLineKind::Error | CardLineKind::DiffDel => role_style(ThemeRole::Error),
         CardLineKind::Denial => role_style_bold(ThemeRole::Error),
         CardLineKind::Running => role_style(ThemeRole::Info),
         CardLineKind::Preview | CardLineKind::Detail | CardLineKind::Audit => dim_style(),
@@ -1119,9 +1816,13 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         ("Ctrl-P/N", "previous / next input history"),
         ("PgUp PgDn", "page the chat"),
         ("gg G", "top / bottom"),
-        ("Tab", "cycle focus (input · chat · panels)"),
+        ("Tab", "cycle focus (input · chat · dock)"),
+        ("Ctrl-K  :", "open command palette (themes, dock, viz)"),
+        ("e", "chat focus: expand/collapse latest tool call"),
         ("p", "toggle panel overlay (narrow layouts)"),
-        ("j k  Space  x", "panels focus: select · collapse · close"),
+        ("j k h l 1-9", "dock focus: switch tab"),
+        ("P  [ ]  a", "dock focus: pin · reorder · ask about panel"),
+        ("z  Space  x", "dock focus: zoom · collapse · close"),
         ("y", "yank selection or newest message (OSC 52)"),
         (
             "drag / 2×·3×",
@@ -1396,6 +2097,241 @@ mod tests {
     }
 
     #[test]
+    fn the_status_rail_reports_live_telemetry_and_sheds_segments_on_a_narrow_terminal() {
+        let mut app = App::new(120, 24);
+        app.stats = crate::tui::app::SessionStats {
+            exchanges: 3,
+            model_calls: 7,
+            tool_calls: 11,
+            denials: 2,
+            input_tokens: 12_345,
+            output_tokens: 678,
+            cache_read_tokens: 4_096,
+            cost_usd: 0.0123,
+            context_used: 41,
+            context_budget: 100,
+            ..Default::default()
+        };
+        let out = render(&mut app, 120, 24);
+        let rail = out.lines().nth(1).expect("status rail row");
+        assert!(rail.contains("turn 3"), "{rail}");
+        assert!(rail.contains("ctx ") && rail.contains("41%"), "{rail}");
+        assert!(
+            rail.contains('█') && rail.contains('░'),
+            "visual ctx bar: {rail}"
+        );
+        assert!(rail.contains("$0.0123"), "{rail}");
+        assert!(rail.contains("2 denied"), "{rail}");
+        assert!(rail.contains("11 tools"), "{rail}");
+        assert!(rail.contains("12.3k→678 tok"), "{rail}");
+
+        // Narrow: the rail still fits, never clipping a value mid-number. The low-priority
+        // segments (`cached`, session age) go first.
+        let narrow = render(&mut app, 40, 24);
+        let rail = narrow.lines().nth(1).expect("status rail row");
+        assert!(rail.contains("turn 3"), "{rail}");
+        assert!(rail.contains("ctx 41%"), "{rail}");
+        assert!(!rail.contains("cached"), "{rail}");
+        assert!(
+            rail.chars().count() <= 40,
+            "rail must fit the terminal, got {} cols: {rail}",
+            rail.chars().count()
+        );
+    }
+
+    #[test]
+    fn hybrid_dock_splits_tight_panels_and_zooms_on_demand() {
+        let mut app = App::new(120, 30);
+        app.panels.upsert(
+            "suites",
+            RenderSpec::Table {
+                title: "Suites".into(),
+                headers: vec!["suite".into(), "pass".into()],
+                rows: vec![crate::render_spec::Row {
+                    cells: vec!["unit".into(), "142".into()],
+                    color: None,
+                }],
+            },
+        );
+        app.panels.upsert(
+            "rps",
+            RenderSpec::Sparkline {
+                title: "req/s".into(),
+                data: vec![4, 7, 12, 9, 15],
+            },
+        );
+        let split = render_settled(&mut app, 120, 30);
+        assert!(split.contains("Suites"), "first panel visible:\n{split}");
+        assert!(
+            split.contains("req/s"),
+            "second panel visible in split:\n{split}"
+        );
+        assert!(split.contains("split"), "split badge shown:\n{split}");
+
+        app.dock_zoom = true;
+        let zoomed = render_settled(&mut app, 120, 30);
+        assert!(zoomed.contains("zoom"), "zoom badge shown:\n{zoomed}");
+        assert!(zoomed.contains("Suites"), "active panel shown:\n{zoomed}");
+        assert!(
+            !zoomed.contains("req/s"),
+            "inactive panel hidden when zoomed:\n{zoomed}"
+        );
+    }
+
+    #[test]
+    fn consecutive_same_tool_calls_collapse_and_edit_diffs_render_inside_turn_card() {
+        use crate::repl::presentation::{CardLine, CardLineKind};
+        let mut app = App::new(90, 24);
+        for i in 1..=4 {
+            let mut card = ChatMessage::call_card(vec![CardLine {
+                kind: CardLineKind::Success,
+                text: format!("✓ #{i} read_file src/f{i}.rs → 10 lines"),
+            }])
+            .with_turn(3);
+            card.call_number = Some(i);
+            card.tool_name = Some("read_file".into());
+            app.chat.push(card);
+        }
+        let mut edit = ChatMessage::call_card(vec![
+            CardLine {
+                kind: CardLineKind::Success,
+                text: "✓ #5 edit_file src/tui/view.rs → +1 −1".into(),
+            },
+            CardLine {
+                kind: CardLineKind::DiffDel,
+                text: "  - Constraint::Length(1),".into(),
+            },
+            CardLine {
+                kind: CardLineKind::DiffAdd,
+                text: "  + Constraint::Length(2),".into(),
+            },
+        ])
+        .with_turn(3);
+        edit.call_number = Some(5);
+        edit.tool_name = Some("edit_file".into());
+        app.chat.push(edit);
+
+        let out = render(&mut app, 90, 24);
+        assert!(out.contains("read_file ×4"), "run should collapse:\n{out}");
+        assert!(out.contains("#1..#4"), "range shown:\n{out}");
+        assert!(out.contains("- Constraint::Length(1),"), "diff del:\n{out}");
+        assert!(out.contains("+ Constraint::Length(2),"), "diff add:\n{out}");
+    }
+
+    #[test]
+    fn clicking_a_dock_panel_focuses_it_and_records_a_ui_event() {
+        let mut app = App::new(120, 24);
+        app.panels.upsert(
+            "trace",
+            RenderSpec::Text {
+                content: "span 1".into(),
+                style: None,
+                bold: false,
+                dim: false,
+            },
+        );
+        let _ = render_settled(&mut app, 120, 24);
+        let hit = app
+            .dock_hits
+            .first()
+            .cloned()
+            .expect("dock hitbox recorded");
+        app.mouse_down_at(hit.area.x + 1, hit.area.y + 1, std::time::Instant::now());
+        assert_eq!(app.focus, Focus::Panels);
+        assert_eq!(app.ui_events.len(), 1);
+        assert_eq!(app.ui_events[0].panel, "trace");
+        assert_eq!(app.ui_events[0].kind, "click");
+    }
+
+    #[test]
+    fn command_palette_renders_centered_over_the_cockpit() {
+        let mut app = App::new(100, 26);
+        app.palette = Some(crate::tui::palette::PaletteState::open());
+        let out = render(&mut app, 100, 26);
+        assert!(out.contains("command palette"), "{out}");
+        assert!(out.contains("telemetry"), "{out}");
+    }
+
+    #[test]
+    fn tool_cards_group_under_a_derived_turn_header() {
+        use crate::repl::presentation::{CardLine, CardLineKind};
+        let mut app = App::new(80, 24);
+        let mut first = ChatMessage::call_card(vec![CardLine {
+            kind: CardLineKind::Success,
+            text: "✓ read_file src/a.rs → 3 lines".into(),
+        }])
+        .with_turn(1);
+        first.call_number = Some(1);
+        let mut second = ChatMessage::call_card(vec![CardLine {
+            kind: CardLineKind::Error,
+            text: "✗ bash cargo test → exit 1".into(),
+        }])
+        .with_turn(1);
+        second.call_number = Some(2);
+        let mut third = ChatMessage::call_card(vec![CardLine {
+            kind: CardLineKind::Success,
+            text: "✓ search needle → 1 hit".into(),
+        }])
+        .with_turn(2);
+        third.call_number = Some(3);
+        app.chat.extend([first, second, third]);
+
+        let out = render(&mut app, 80, 24);
+        assert!(out.contains("turn 1"), "{out}");
+        assert!(out.contains("2 calls"), "{out}");
+        assert!(out.contains("1 failed"), "{out}");
+        assert!(out.contains("turn 2"), "{out}");
+        assert_eq!(
+            out.match_indices("turn 1").count(),
+            1,
+            "the header appears once per turn, not per card:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_telemetry_panel_resolves_live_values_without_an_upsert() {
+        let mut app = App::new(120, 30);
+        app.stats = crate::tui::app::SessionStats {
+            exchanges: 4,
+            input_tokens: 2_000,
+            output_tokens: 400,
+            cost_usd: 0.02,
+            context_used: 50,
+            context_budget: 100,
+            ..Default::default()
+        };
+        app.panels.upsert(
+            "session",
+            RenderSpec::Telemetry {
+                title: "Session".into(),
+                metrics: vec!["turn".into(), "cost".into(), "context".into()],
+            },
+        );
+        let out = render_settled(&mut app, 120, 30);
+        assert!(out.contains("Session"), "panel title missing:\n{out}");
+        assert!(out.contains("turn"), "metric label missing:\n{out}");
+        assert!(out.contains("$0.0200"), "live spend missing:\n{out}");
+        assert!(out.contains("50%"), "live context missing:\n{out}");
+        // The stored spec stays a binding: the next frame can resolve different numbers without
+        // the agent sending another upsert.
+        assert!(matches!(
+            app.panels.get("session"),
+            Some(RenderSpec::Telemetry { .. })
+        ));
+    }
+
+    #[test]
+    fn the_status_rail_says_unpriced_rather_than_printing_zero_dollars() {
+        let mut app = App::new(120, 24);
+        app.stats.unpriced = true;
+        app.stats.input_tokens = 10;
+        let out = render(&mut app, 120, 24);
+        let rail = out.lines().nth(1).expect("status rail row");
+        assert!(rail.contains("unpriced"), "{rail}");
+        assert!(!rail.contains("$0.0000"), "{rail}");
+    }
+
+    #[test]
     fn a_draft_longer_than_the_box_grows_it_and_keeps_the_end_in_view() {
         // Regression: a 3-row box with one text row and no scroll, so everything past the first row's
         // width disappeared while the cursor sat pinned to the right edge.
@@ -1622,9 +2558,9 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_panels_report_what_is_hidden() {
-        // Many panels no longer get squeezed to unreadable 3-row slivers in silence: the ones that
-        // fit render at content height, and the column says how many are hidden.
+    fn many_panels_become_a_tabbed_dock_instead_of_overflowing() {
+        // The dock never squeezes panels into unreadable slivers or hides them behind `+N more`:
+        // it shows the active tab and reports the cycle position (`j/k`).
         let mut app = App::new(120, 24);
         for i in 0..12 {
             app.panels.upsert(
@@ -1640,11 +2576,21 @@ mod tests {
             );
         }
         let out = render_settled(&mut app, 120, 24);
-        assert!(out.contains("more"), "overflow note missing:\n{out}");
+        assert!(out.contains("panel-0"), "active tab missing:\n{out}");
+        assert!(out.contains("1/12"), "cycle position missing:\n{out}");
+        assert!(out.contains("j/k"), "cycle hint missing:\n{out}");
+        assert!(out.contains("t0"), "active panel content missing:\n{out}");
         assert!(
-            out.contains("remove_panel") || out.contains("clear_panels"),
-            "note should point at the way to reclaim space:\n{out}"
+            !out.contains("t11"),
+            "inactive panels must not be squeezed into the column:\n{out}"
         );
+        assert!(!out.contains("more"), "no overflow note in a dock:\n{out}");
+
+        app.panel_sel = 1;
+        let next = render_settled(&mut app, 120, 24);
+        assert!(next.contains("panel-1"), "tab switch:\n{next}");
+        assert!(next.contains("2/12"), "cycle position moved:\n{next}");
+        assert!(next.contains("t1"), "selected content:\n{next}");
     }
 
     // --- US3 (T032): responsive layouts, the overlay, and NO_COLOR --------------------------------

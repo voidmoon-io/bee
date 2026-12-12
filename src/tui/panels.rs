@@ -70,6 +70,9 @@ pub struct Panel {
     /// upserts replace the spec but never unfold a panel — the agent doesn't get to override what
     /// the operator chose not to look at.
     pub collapsed: bool,
+    /// Pinned by the operator (`P` in dock focus). Pinned panels stay first in the dock and survive
+    /// agent `clear_panels()` calls — operator ownership beats agent cleanup.
+    pub pinned: bool,
 }
 
 /// The ordered set of live panels. `Default` is empty (US1 has none).
@@ -104,7 +107,20 @@ impl PanelRegistry {
                 }
             }
             PanelOp::Remove { id } => self.remove(&id),
-            PanelOp::Clear => self.clear(),
+            PanelOp::Patch { id, patch, effect } => {
+                if let Some(p) = self.get_mut(&id) {
+                    if p.spec.apply_patch(patch) {
+                        if p.pending != Some(Transition::Enter) {
+                            p.pending = Some(Transition::Update);
+                        }
+                        p.fx.started.get_or_insert(now);
+                        if let Some(e) = effect {
+                            p.fx.requested = Some(e);
+                        }
+                    }
+                }
+            }
+            PanelOp::Clear => self.clear_unpinned(),
         }
     }
 
@@ -153,6 +169,7 @@ impl PanelRegistry {
                     ..EffectSlot::default()
                 },
                 collapsed: false,
+                pinned: false,
             }),
         }
     }
@@ -178,6 +195,80 @@ impl PanelRegistry {
         if let Some(p) = self.panels.get_mut(idx) {
             p.collapsed = !p.collapsed;
         }
+    }
+
+    /// Toggle operator pin on the panel at `idx`. Pinned panels move to the pinned prefix of the
+    /// dock and return the panel's new index so focus follows cleanly.
+    pub fn toggle_pin_at(&mut self, idx: usize) -> usize {
+        if idx >= self.panels.len() {
+            return idx;
+        }
+        let now_pinned = !self.panels[idx].pinned;
+        self.panels[idx].pinned = now_pinned;
+        let panel = self.panels.remove(idx);
+        let pinned_end = self.panels.iter().take_while(|p| p.pinned).count();
+        self.panels.insert(pinned_end, panel);
+        pinned_end
+    }
+
+    /// Reorder the panel at `idx` one slot toward the start (`[` in dock focus).
+    pub fn move_left_at(&mut self, idx: usize) -> usize {
+        if idx == 0 || idx >= self.panels.len() {
+            return idx;
+        }
+        if self.panels[idx].pinned != self.panels[idx - 1].pinned {
+            return idx;
+        }
+        self.panels.swap(idx, idx - 1);
+        idx - 1
+    }
+
+    /// Reorder the panel at `idx` one slot toward the end (`]` in dock focus).
+    pub fn move_right_at(&mut self, idx: usize) -> usize {
+        if idx + 1 >= self.panels.len() {
+            return idx;
+        }
+        if self.panels[idx].pinned != self.panels[idx + 1].pinned {
+            return idx;
+        }
+        self.panels.swap(idx, idx + 1);
+        idx + 1
+    }
+
+    /// Apply persisted operator pin + order preferences to currently live panels.
+    pub fn apply_preferences(&mut self, pinned: &[String], order: &[String]) {
+        for p in &mut self.panels {
+            if pinned.iter().any(|id| id == &p.id) {
+                p.pinned = true;
+            }
+        }
+        self.panels.sort_by_key(|p| {
+            let pin_rank = if p.pinned { 0usize } else { 1usize };
+            let ord_rank = order
+                .iter()
+                .position(|id| id == &p.id)
+                .unwrap_or(usize::MAX);
+            (pin_rank, ord_rank)
+        });
+    }
+
+    /// Remove every *unpinned* panel (agent `clear_panels()`). Operator-pinned panels survive.
+    pub fn clear_unpinned(&mut self) {
+        self.panels.retain(|p| p.pinned);
+    }
+
+    /// Current pinned panel ids in dock order (for persisting `ui.toml`).
+    pub fn pinned_ids(&self) -> Vec<String> {
+        self.panels
+            .iter()
+            .filter(|p| p.pinned)
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    /// Current panel ids in dock order (for persisting `ui.toml`).
+    pub fn order_ids(&self) -> Vec<String> {
+        self.panels.iter().map(|p| p.id.clone()).collect()
     }
 
     /// Remove the panel at `idx` (insertion order); a no-op out of range.
@@ -211,6 +302,11 @@ impl PanelRegistry {
     }
 
     /// The current spec for `id`, if a panel by that name exists.
+    /// The panel at insertion-order `idx`, or `None` when the registry shrank under the caller.
+    pub fn get_at(&self, idx: usize) -> Option<&Panel> {
+        self.panels.get(idx)
+    }
+
     pub fn get(&self, id: &str) -> Option<&RenderSpec> {
         self.panels.iter().find(|p| p.id == id).map(|p| &p.spec)
     }
@@ -724,5 +820,59 @@ mod tests {
             off
         ));
         assert!(!e.is_running());
+    }
+
+    #[test]
+    fn pin_reorder_and_clear_unpinned_preserve_operator_ownership() {
+        let mut r = PanelRegistry::new();
+        r.upsert("a", text("A"));
+        r.upsert("b", text("B"));
+        r.upsert("c", text("C"));
+
+        let idx = r.toggle_pin_at(2);
+        assert_eq!(idx, 0);
+        assert_eq!(r.order_ids(), vec!["c", "a", "b"]);
+        assert_eq!(r.pinned_ids(), vec!["c"]);
+
+        assert_eq!(r.move_right_at(1), 2);
+        assert_eq!(r.order_ids(), vec!["c", "b", "a"]);
+
+        r.apply(PanelOp::Clear);
+        assert_eq!(r.order_ids(), vec!["c"]);
+    }
+
+    #[test]
+    fn apply_patch_updates_panel_in_place() {
+        use crate::render_spec::{LogLine, PanelPatch};
+        let mut r = PanelRegistry::new();
+        r.upsert(
+            "logs",
+            RenderSpec::LogTail {
+                title: "Events".into(),
+                lines: vec![LogLine {
+                    text: "started".into(),
+                    level: Some("info".into()),
+                }],
+                max_rows: Some(8),
+            },
+        );
+        r.apply(PanelOp::Patch {
+            id: "logs".into(),
+            patch: PanelPatch::AppendLog {
+                lines: vec![LogLine {
+                    text: "blocked".into(),
+                    level: Some("error".into()),
+                }],
+                max_rows: None,
+            },
+            effect: None,
+        });
+        match r.get("logs") {
+            Some(RenderSpec::LogTail { lines, .. }) => {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].text, "blocked");
+            }
+            other => panic!("expected patched LogTail, got {other:?}"),
+        }
     }
 }

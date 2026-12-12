@@ -350,7 +350,9 @@ pub fn run(theme_name: &str, out_dir: Option<&Path>, gif_path: Option<&Path>) ->
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: ToolResult::ok("src/auth/session.rs:84: verify_token(&req.bearer)?\n1 match"),
+            result: Box::new(ToolResult::ok(
+                "src/auth/session.rs:84: verify_token(&req.bearer)?\n1 match",
+            )),
             audit: vec![],
         }),
     );
@@ -370,7 +372,9 @@ pub fn run(theme_name: &str, out_dir: Option<&Path>, gif_path: Option<&Path>) ->
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: ToolResult::error("EACCES: permission denied by eBPF-LSM policy"),
+            result: Box::new(ToolResult::error(
+                "EACCES: permission denied by eBPF-LSM policy",
+            )),
             audit: vec![audit_denied("file_open", "/etc/shadow", Some("read"))],
         }),
     );
@@ -436,7 +440,7 @@ pub fn run(theme_name: &str, out_dir: Option<&Path>, gif_path: Option<&Path>) ->
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: ToolResult::ok("363 passed; 0 failed; 0 ignored (4.2s)"),
+            result: Box::new(ToolResult::ok("363 passed; 0 failed; 0 ignored (4.2s)")),
             audit: vec![],
         }),
     );

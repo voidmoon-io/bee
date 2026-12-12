@@ -130,9 +130,20 @@ The reusable chrome pieces, all built from the tokens + glyphs above:
 | **Rules / splits** | `─` `│`, `vsplit`/`hsplit` (max depth 4) | layout separators |
 | **Grid** | `grid(rows, cols)` → cells hold any widget; spans union tracks | model-defined N×M dashboards ([plan](./grid-tui-plan.md)) |
 
-Render widgets — charts, gauges, tables, dot grids, sprites, grids — are authored in Python
-([Python drawing API](./python-visuals.md), `render_api`) and validated into a pure-serde `RenderSpec`. The full component pipeline and the
-grid system live in [the grid TUI plan](./grid-tui-plan.md).
+Render widgets — charts, gauges, tables, dot grids, sprites, grids — are authored in TypeScript by
+default ([visual scripting API](./python-visuals.md), `render_api`) and validated into a pure-serde
+`RenderSpec`; the deprecated Monty Python fallback builds the same shapes. The full component
+pipeline and the grid system live in [the grid TUI plan](./grid-tui-plan.md).
+
+The frame has a two-row status rail (Cockpit v2): identity and model state on the first row,
+host-derived telemetry on the second — turn, calls, tools, denials, tokens, spend, context
+percentage, live tool count, and session age. The rail is fed by bee, never by a render script; the
+agent cannot forge it and does not have to re-render to keep it current. Low-priority segments are
+dropped whole on a narrow terminal, never clipped mid-value.
+
+Agent dashboards can bind to the same host data with a `telemetry(title).metric(name)` board. The
+spec carries metric names, not values; the TUI resolves them at draw time, so the board stays live
+without another script run. Headless renders show `--`, because there is no session to bind to.
 
 ### Full-screen surface (008-grid-tui)
 
@@ -145,7 +156,7 @@ runs over the shared exchange loop that the durable driver and `bee acp` use too
 | **Panel** | bordered block titled with its id, right-hand column | model-owned live output (`render_to`) |
 | **Panel overlay** | centered popup over chat, toggled with `p` | panels on single-pane (< 120 col) layouts |
 | **Help overlay** | `?` — full key reference | discoverability ladder (footer → `?`) |
-| **Overflow note** | `+N more — remove_panel()/clear_panels()` | honest report when panels exceed the column |
+| **Dock tabs** | `⬢ active` / `⬡ other`, `n/N · j/k` | one active panel in a column; no panel is hidden behind `+N more` |
 | **Too-small** | `terminal too small (min 40×10)` | below the hard floor; nothing else is drawn |
 
 Panel rules that shape the design: a panel is **replaced in place** by id (never duplicated), panels

@@ -39,7 +39,7 @@ aya = "0.14"
 # LLM provider abstraction (application package only). Async; tokio-required. No default features:
 # `derive` (rig-derive's macros) is unused, and the HTTP transport is the one bee already links —
 # reqwest 0.13 with rustls — through rig-reqwest.
-rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
+rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
 async-trait = "0.1"
 
@@ -305,7 +305,7 @@ textwrap = { version = "0.16", optional = true }
 # is the other half of tachyonfx's default and carries the std interop the harness needs. No I/O, no
 # FFI, no `rand` — tachyonfx carries its own seeded `SimpleRng`, which is what makes the effect
 # snapshots deterministic rather than flaky.
-tachyonfx = { version = "0.25", default-features = false, features = [
+tachyonfx = { version = "0.25.3", default-features = false, features = [
     "std",
 ], optional = true }
 
@@ -333,7 +333,7 @@ http = { version = "1", optional = true }
 # in `tui::markdown`, which picks the bundled code theme nearest the active bee theme and strips the
 # highlighter's colors under `NO_COLOR`. `default-features = false` + the explicit feature keeps the
 # list deliberate rather than whatever the crate's default grows into.
-tui-markdown = { version = "0.3.9", default-features = false, features = ["highlight-code"], optional = true }
+tui-markdown = { version = "0.3.15", default-features = false, features = ["highlight-code"], optional = true }
 
 # Security analysis tooling (016-native-tools, application package only — MUST NOT propagate to
 # bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). All optional and default-off, so

@@ -116,6 +116,11 @@ enum Cmd {
         #[arg(long, value_name = "BACKEND")]
         sandbox: Option<SandboxBackend>,
     },
+    /// Run deterministic environment, config, policy, and provider diagnostics, optionally asking
+    /// a configured LLM (`--ask`) for tailored troubleshooting guidance.
+    Doctor(Box<app::doctor::DoctorArgs>),
+    /// Initialize `~/.config/bee/` with sane, open-leaning starter config, provider, and policy files.
+    Init(Box<app::init::InitArgs>),
     /// Compile-check a policy, trigger, or multi-stage workflow, or check attenuation against a parent ceiling.
     Validate {
         /// Policy TOML to compile-check (or parent ceiling when combined with `--workflow`).
@@ -259,6 +264,8 @@ fn main() -> ExitCode {
         Cmd::Refine(args) => app::refine::main(*args),
         Cmd::Viz(args) => app::viz::main(args),
         Cmd::Check { sandbox } => cmd_check(sandbox),
+        Cmd::Doctor(args) => app::doctor::main(*args),
+        Cmd::Init(args) => app::init::main(*args),
         Cmd::Validate {
             policy,
             trigger,

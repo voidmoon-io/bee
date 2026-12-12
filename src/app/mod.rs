@@ -11,16 +11,14 @@
 pub mod acp;
 pub mod config;
 pub mod credits;
+pub mod doctor;
 pub mod durable;
-// `bee findings` — the operator's half of the finding ledger (016-native-tools US2). Gated with the
-// ledger itself.
 #[cfg(feature = "findings")]
 pub mod findings;
-// `bee harness` — operator inspection, rollback, and promotion of runtime harness-state edits (MOON-353).
 pub mod harness;
-// `bee http` — the operator's view of recorded HTTP traffic (019-http-intercept US9).
 #[cfg(feature = "intercept")]
 pub mod http;
+pub mod init;
 // `bee mcp` — operator sign-in for OAuth MCP servers (MOON-333). Gated with the MCP runtime.
 #[cfg(feature = "mcp")]
 pub mod mcp;

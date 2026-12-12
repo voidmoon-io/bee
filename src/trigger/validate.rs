@@ -12,7 +12,12 @@
 //! - **Filesystem**: the effective probe policy (after ceiling attenuation) must deny every
 //!   write. See [`check_probe_policy_read_only`].
 //! - **MCP tools** are whatever the server implements, so each server in `probe.mcp_config` must
-//!   name the tools the probe may call in `allowed_tools`.
+//!   name the tools the probe may call in `allowed_tools`. See [`load_probe_mcp_policy`].
+//! - **HTTP**: a `[policy.http]` section may list only the safe request methods (`GET`, `HEAD`,
+//!   `OPTIONS`); a method that changes state on the far side is refused.
+//!
+//! The policy and MCP checks run again on every tick, not only at validation: the files can
+//! change under a long-running `bee trigger watch`.
 //!
 //! `[policy.exec]` and `[policy.network]` are not required to be closed. A probe legitimately
 //! starts helper processes (`git_log`, `search`, stdio MCP servers) and reaches the network
@@ -26,6 +31,7 @@
 
 use std::path::Path;
 
+use bee_core::policy::DEFAULT_HTTP_METHODS;
 use bee_core::{Access, Mode, Policy};
 use bee_userspace::SystemResolver;
 use serde::Serialize;
@@ -197,14 +203,7 @@ fn validate_trigger_inner(
     // 6. Optional probe MCP config validation.
     if let Some(mcp_path) = spec.probe_mcp_config_path() {
         match crate::mcp::McpPolicy::from_path(&mcp_path) {
-            Ok(mcp) => {
-                for server in probe_mcp_servers_without_allowlist(&mcp) {
-                    errors.push(format!(
-                        "probe.mcp_config '{}': server '{server}' must set `allowed_tools`; a probe may call every tool its MCP servers expose, so name the read-only ones it needs",
-                        mcp_path.display()
-                    ));
-                }
-            }
+            Ok(mcp) => errors.extend(probe_mcp_allowlist_errors(&mcp_path, &mcp)),
             Err(e) => errors.push(format!(
                 "probe.mcp_config '{}' error: {e}",
                 mcp_path.display()
@@ -370,13 +369,48 @@ fn probe_mcp_servers_without_allowlist(mcp: &crate::mcp::McpPolicy) -> Vec<&str>
         .collect()
 }
 
-/// Check that `policy`, as it will be installed, denies every filesystem write.
+fn probe_mcp_allowlist_errors(mcp_path: &Path, mcp: &crate::mcp::McpPolicy) -> Vec<String> {
+    probe_mcp_servers_without_allowlist(mcp)
+        .into_iter()
+        .map(|server| {
+            format!(
+                "probe.mcp_config '{}': server '{server}' must set `allowed_tools`; a probe may call every tool its MCP servers expose, so name the read-only ones it needs",
+                mcp_path.display()
+            )
+        })
+        .collect()
+}
+
+/// Load the MCP policy a probe session runs with, as a tick must: `probe.mcp_config` when set
+/// (the default, MCP-less policy otherwise), refused unless every server names its
+/// `allowed_tools`. Validation makes the same check, but a tick cannot rely on it: the file may
+/// have changed since a long-running `bee trigger watch` validated it.
+pub fn load_probe_mcp_policy(spec: &TriggerSpec) -> Result<crate::mcp::McpPolicy, String> {
+    let Some(path) = spec.probe_mcp_config_path() else {
+        return Ok(crate::mcp::McpPolicy::default());
+    };
+    let mcp = crate::mcp::McpPolicy::from_path(&path)
+        .map_err(|e| format!("probe mcp_config error: {e}"))?;
+    let errors = probe_mcp_allowlist_errors(&path, &mcp);
+    if errors.is_empty() {
+        Ok(mcp)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Check that `policy`, as it will be installed, denies every filesystem write and every
+/// state-changing HTTP method.
 ///
 /// Having no `write` rule is not enough in this policy model. A scope denies writes to paths no
 /// rule matches only when it has a write rule or sets `defaults.deny_unmatched_writes`, so a
 /// policy with read rules alone, or with no rules, leaves the filesystem writable. And
 /// `mode = "observe"` audits a denied operation instead of blocking it. An accepted probe policy
 /// therefore has `mode = "enforce"`, sets `defaults.deny_unmatched_writes`, and grants no write.
+///
+/// `[policy.http]` forwards only the safe methods unless `methods` widens it. A probe policy
+/// that lists any other method (`POST`, `PUT`, `PATCH`, `DELETE`, ...) lets the probe change
+/// state on the hosts it may reach, so it is refused too.
 ///
 /// Pass the effective policy: attenuation can add rules the file does not show (a policy with no
 /// filesystem rules inherits its ceiling's, write rules included).
@@ -403,6 +437,21 @@ pub fn check_probe_policy_read_only(policy: &Policy) -> Result<(), Vec<String>> 
             "must set `deny_unmatched_writes = true` under [policy.defaults]: without it, writes to any path no rule matches are allowed"
                 .to_string(),
         );
+    }
+    if let Some(http) = &policy.http {
+        let unsafe_methods: Vec<String> = http
+            .methods()
+            .iter()
+            .filter(|m| !DEFAULT_HTTP_METHODS.contains(&m.as_str()))
+            .map(|m| m.to_string())
+            .collect();
+        if !unsafe_methods.is_empty() {
+            errs.push(format!(
+                "must be read-only, but [policy.http] allows state-changing request methods: {} (a probe may use only {})",
+                unsafe_methods.join(", "),
+                DEFAULT_HTTP_METHODS.join(", ")
+            ));
+        }
     }
     if errs.is_empty() {
         Ok(())

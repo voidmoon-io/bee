@@ -1562,15 +1562,6 @@ fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Evaluate `rule` against a single row.
-pub fn rule_matches_row(
-    rule: &DetectionRule,
-    row: &QueryRow,
-    profile: Option<&FieldMappingProfile>,
-) -> bool {
-    rule_matches_row_mapped(rule, row, profile.map(FieldMappingRef::Builtin))
-}
-
 /// Evaluate `rule` against a single row with either a built-in or custom field-mapping profile.
 pub fn rule_matches_row_mapped(
     rule: &DetectionRule,

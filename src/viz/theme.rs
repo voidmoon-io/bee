@@ -31,7 +31,7 @@ pub enum ThemeColor {
 impl ThemeColor {
     /// The SGR **parameters** (no `\x1b[` / `m`) for this color under `mode`. `Ansi` passes through
     /// unchanged; `Rgb` renders truecolor or quantizes. Split out so `palette` can prepend `1;` for
-    /// the bold variant, exactly as the legacy `bold`/`bold_if` did.
+    /// the bold variant.
     pub fn sgr_params(&self, mode: ColorMode) -> String {
         match self {
             ThemeColor::Ansi(code) => code.clone(),
@@ -398,11 +398,6 @@ pub fn switch_builtin_theme(name: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("unknown theme '{name}'"))?;
     OVERRIDE_IDX.store(idx + 1, std::sync::atomic::Ordering::Relaxed);
     Ok(table[idx].name.as_str())
-}
-
-/// Clear any runtime theme override (mainly for tests).
-pub fn clear_theme_override() {
-    OVERRIDE_IDX.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The process-wide active theme, defaulting to `honeycomb` if `init_theme` was never called

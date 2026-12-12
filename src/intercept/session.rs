@@ -29,13 +29,6 @@ use crate::sandbox::Sandbox;
 /// The operator flag that accepts proxy-only enforcement. Not readable from any configuration file.
 pub const ADVISORY_FLAG: &str = "--http-scope-advisory";
 
-/// Whether `policy` turns interception on.
-pub fn wants_interception(policy: Option<&Policy>) -> bool {
-    policy
-        .and_then(|p| p.http.as_ref())
-        .is_some_and(|h| h.is_active())
-}
-
 /// Why this session's enforcement does not block, if it does not. `kernel_scope` is whether the
 /// session gets a kernel scope at all (an `enforce` build, not host mode).
 pub fn advisory_reason(policy: &Policy, kernel_scope: bool) -> Option<String> {

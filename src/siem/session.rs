@@ -42,11 +42,6 @@ pub const ADVISORY_FLAG: &str = "--siem-scope-advisory";
 /// Safe minimal env vars forwarded to `bee siem-worker` (never credentials).
 const WORKER_SAFE_ENV_VARS: &[&str] = &["PATH", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
-/// Whether `policy` activates `[policy.siem]`.
-pub fn wants_siem(policy: Option<&Policy>) -> bool {
-    policy.and_then(|p| p.siem.as_ref()).is_some()
-}
-
 /// Why this session's enforcement does not confine the SIEM worker in the kernel, if it does not.
 pub fn advisory_reason(policy: &Policy, kernel_scope: bool) -> Option<String> {
     if !kernel_scope {

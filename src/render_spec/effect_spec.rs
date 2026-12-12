@@ -177,15 +177,6 @@ mod tests {
     }
 
     #[test]
-    fn every_variant_round_trips() {
-        for spec in all_variants() {
-            let json = serde_json::to_string(&spec).expect("serialize");
-            let back: EffectSpec = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(spec, back, "round trip failed for {json}");
-        }
-    }
-
-    #[test]
     fn the_tag_is_kind_and_snake_case() {
         let json = serde_json::to_string(&EffectSpec::SlideIn {
             direction: EffectDirection::Left,

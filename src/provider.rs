@@ -268,12 +268,6 @@ impl Turn {
         self
     }
 
-    /// Attach structured [`StopDetails`] to a scripted or assembled [`Turn`].
-    pub fn with_stop_details(mut self, details: StopDetails) -> Self {
-        self.stop_details = (!details.is_empty()).then_some(details);
-        self
-    }
-
     /// True when this turn ended in a provider refusal or content-filter stop (via either
     /// [`StopReason::is_refusal`] or structured [`StopDetails`]).
     pub fn is_refusal(&self) -> bool {

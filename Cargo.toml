@@ -110,7 +110,7 @@ fetch = []
 consult = []
 # Local durable session storage; the pure decision core has no SQLite dependency.
 durable-store = ["dep:getrandom"]
-durable-sessions = ["durable-store", "findings", "tokio/signal"]
+durable-sessions = ["durable-store", "findings"]
 # Real kernel enforcement. Pulls bee-userspace's eBPF-LSM path (nightly bpf toolchain + BPF-LSM
 # kernel to build/attach). WITHOUT this feature the harness runs tools as hardened, credential-
 # stripped host processes with NO scope — enough for offline (MockModel) tests and live-provider
@@ -118,7 +118,7 @@ durable-sessions = ["durable-store", "findings", "tokio/signal"]
 enforce = ["bee-userspace/enforce"]
 # Concurrent batch episodes (US4): `bee run --batch --concurrent`, one shared Supervisor for every
 # episode's scope. Since 018 every enforced session audits through the Supervisor's synchronous
-# per-scope routing, so this adds only the runner; bee-userspace's async demux is no longer used here.
+# per-scope routing, so this adds only the runner.
 concurrent = ["enforce"]
 # MCP client (004-mcp-client). Default-off so the plain build stays rmcp-free (NFR-004/006, SC-026/027):
 # no MCP code compiles and `rmcp` never enters bee-core/bee-common's tree unless this is enabled. Gates
@@ -129,7 +129,7 @@ concurrent = ["enforce"]
 mcp = ["dep:rmcp", "dep:http"]
 # ACP (026): `bee acp`, bee as an Agent Client Protocol agent for clients such as t3code. The library
 # is runtime-neutral; tokio-util adapts tokio's stdio to its `futures` I/O.
-acp = ["dep:agent-client-protocol", "dep:tokio-util", "tokio/io-std", "tokio/io-util"]
+acp = ["dep:agent-client-protocol", "dep:tokio-util", "tokio/io-std"]
 # Full-screen TUI front-end (008-grid-tui, M3–M4), and `bee repl`'s default. On by default; build with
 # `--no-default-features` for a headless binary free of a terminal backend (Constitution V / SC-005).
 # It turns on ratatui's crossterm backend and pulls the optional terminal deps below. Without it,
@@ -141,7 +141,6 @@ tui = [
     "dep:tachyonfx",
     "dep:tui-markdown",
     "ratatui/crossterm",
-    "tokio/sync",
 ]
 
 # ── Security analysis tooling (016-native-tools) ────────────────────────────────────────────────
@@ -149,11 +148,10 @@ tui = [
 # the rest (FR-006, SC-009). `default` is untouched above, so a build selecting none of these has the
 # dependency graph it had before 016.
 
-# The finding ledger and its tools — the append-only JSONL event log. Two small additions: `sha2`
-# for the stable finding identity, and `time`'s parsing/serde halves so a sighting timestamp
-# round-trips through the log (the workspace `time` carries only `formatting`, which writes but
-# cannot read back).
-findings = ["time/parsing", "time/serde-well-known"]
+# The finding ledger and its tools — the append-only JSONL event log. Adds `time/serde-well-known`
+# so sighting timestamps round-trip through the log (`time/parsing` is already enabled in the
+# workspace dependency).
+findings = ["time/serde-well-known"]
 # Structural, syntax-aware code search. Compiles NO grammar on its own: pick languages below.
 # Requires Rust 1.88; the package floor is higher (see the `rust-version` note on `[package]`).
 astgrep = ["dep:ast-grep-core", "dep:ast-grep-language"]
@@ -191,14 +189,6 @@ sec = ["findings", "astgrep", "gitlog", "cvss", "scanners", "source", "repro"]
 intercept = [
     # The interceptor library (.scratch/comb).
     "dep:comb",
-    "dep:tokio-rustls",
-    "dep:rustls",
-    "dep:webpki-roots",
-    "dep:httparse",
-    "dep:rcgen",
-    "tokio/net",
-    "tokio/sync",
-    "tokio/io-util",
     # The worker's control channel is its stdio.
     "tokio/io-std",
 ]
@@ -208,12 +198,7 @@ intercept = [
 # (MOON-358). `bee-core` stays pure and runtime-free (guarded by `tests/core_deps_guard.rs`).
 purple = [
     "findings",
-    "time/parsing",
-    "time/serde-well-known",
     "tokio/io-std",
-    "tokio/io-util",
-    "tokio/net",
-    "tokio/sync",
 ]
 
 # Convenience umbrella for a full host-stable operator build (everything except nightly/eBPF
@@ -387,33 +372,17 @@ candle-nn = "0.8"
 candle-transformers = "0.8"
 
 # HTTP(S) interception (019-http-intercept, application package only — MUST NOT propagate to
-# bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). All optional, all behind the
-# default-off `intercept` feature (research R20).
-#
-# Already in Cargo.lock through rig-core's reqwest stack; declared here directly because the proxy
-# worker uses them itself. hyper 1.x is the forwarded-traffic proxy (it preserves header case, R1);
-# the crypto provider is `aws-lc-rs`, matching what the lockfile already resolved.
+# bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). Optional and behind the
+# default-off `intercept` feature; the proxy/TLS/store implementation lives in `comb`.
 comb = { workspace = true, optional = true }
 # Already in Cargo.lock through rig-core's reqwest stack; declared directly in the application
-# package for the isolated trigger webhook ingress (`src/trigger/webhook.rs`) and proxy tooling.
-hyper = { version = "1", features = ["http1", "server", "client"] }
+# package for the isolated trigger webhook ingress (`src/trigger/webhook.rs`).
+hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = { version = "0.1" }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
-# The raw HTTP/1.1 writer frames responses with httparse (byte-exact requests, FR-018, R1).
-httparse = { version = "1.10", optional = true }
 # Intercept-rule path matching, and the file worker's line matchers (`src/fileops.rs`), which every
 # build carries. Body decoding, the replay diff and the store moved to `comb`.
 regex = "1"
-#
-# New with 019. `rcgen` mints the per-session CA and leaf certificates in worker memory (`zeroize`
-# wipes the key on drop, R9). `rusqlite` `bundled` is the exchange index — multi-column filtered
-# history over ~100k rows, two writers (R8); the store itself is in `comb`.
-# The lockfile holds rcgen at 0.14.9: 0.14.10 requires aws-lc-rs ^1.18, which would move the
-# aws-lc-rs every default build already links (SC-009 — the default tree must not change).
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"], optional = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -425,13 +394,19 @@ time = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# The fixture target (tests/support/vuln_target.rs) serves gzip bodies.
+# The fixture target (tests/support/vuln_target.rs) and intercept TLS tests serve gzip/TLS/HTTP1.
 flate2 = "1.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+httparse = "1.10"
+# The lockfile holds rcgen at 0.14.9: 0.14.10 requires aws-lc-rs ^1.18, which would move the
+# aws-lc-rs every default build already links (SC-009 — the default tree must not change).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 # 019: tests assert against the kernel rule budget and access bits the core compiles to.
 bee-common = { workspace = true }
 # 019 SC-007: the interception latency bench (benches/intercept_latency.rs).
 criterion = { workspace = true, features = ["async_tokio"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 proptest = { workspace = true }
 # Pinned frame snapshots for the TUI (008-grid-tui, research D12).

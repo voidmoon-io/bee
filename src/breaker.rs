@@ -399,14 +399,6 @@ impl CircuitBreaker {
         self.spend.spent_usd()
     }
 
-    pub fn backstop_usd(&self) -> f64 {
-        self.spend.cap_usd()
-    }
-
-    pub fn trips(&self) -> u32 {
-        self.trips
-    }
-
     /// Record spend from a main model call or an advisory judge call.
     pub fn record_spend(&mut self, model_id: &str, usage: &Usage) {
         self.spend.record(model_id, usage);
@@ -777,22 +769,6 @@ impl CircuitBreaker {
             summary: summary.clone(),
         };
         BreakerAction::Pause { reason, summary }
-    }
-
-    /// Operator explicitly resumed after a Pause (one-key continue in TUI): reset trip counters
-    /// and grant another dollar backstop window if paused on spend.
-    pub fn resume_after_pause(&mut self) {
-        self.state = BreakerState::Running;
-        self.trips = 0;
-        self.consecutive_failures = 0;
-        self.consecutive_denials = 0;
-        self.no_novelty_turns = 0;
-        self.last_failure_cause = None;
-        self.recent_sigs.clear();
-        if self.spend.exhausted().is_some() {
-            let new_cap = self.spend.spent_usd() + self.cfg.max_spend_usd;
-            self.spend = SpendCap::new(new_cap);
-        }
     }
 
     fn detect_oscillation(&self) -> Option<(String, String, u32)> {

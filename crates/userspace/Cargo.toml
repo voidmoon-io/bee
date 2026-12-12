@@ -22,16 +22,6 @@ time = { workspace = true }
 workspace = true
 optional = true
 
-# The async audit path (US4) wraps the ring-buffer fd in tokio's reactor. Optional and additive:
-# the default build pulls no async runtime (NFR-005 / SC-005). `tokio` implies `enforce` — there is
-# no ring buffer to stream without it.
-[dependencies.tokio]
-workspace = true
-optional = true
-# `net` brings `AsyncFd` (the ring-buffer reactor registration); `sync` the mpsc/oneshot/RwLock the
-# demux uses; `rt`/`macros` the background dispatch task + `select!`.
-features = ["net", "sync", "rt", "macros"]
-
 [features]
 default = []
 enforce = ["dep:aya", "bee-common/aya"]
@@ -39,8 +29,3 @@ enforce = ["dep:aya", "bee-common/aya"]
 # in-process. Carried over from the `bee-hardening` package it came from (consolidation issue 07);
 # nothing in the workspace enables it, but it is a public capability an embedder can still ask for.
 ctor = ["dep:ctor"]
-tokio = ["dep:tokio", "enforce"]
-
-[dev-dependencies.tokio]
-workspace = true
-features = ["rt-multi-thread", "macros", "time", "sync"]

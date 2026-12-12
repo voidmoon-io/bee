@@ -86,6 +86,7 @@ async fn fixture() -> Fixture {
             resolver: bee::intercept::sidecar::system_resolver(),
             admit: None,
             attribution: None,
+            ca_bundle: None,
         },
         listener,
         spawn,

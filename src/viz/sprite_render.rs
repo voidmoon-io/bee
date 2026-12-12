@@ -146,15 +146,6 @@ fn bg_seq(mode: ColorMode, (r, g, b): (u8, u8, u8)) -> String {
     }
 }
 
-/// Render one frame using the ambient terminal capabilities (`detect_color_mode` + `NO_COLOR`).
-pub fn render_frame(spec: &SpriteSpec) -> Vec<String> {
-    render_frame_with(
-        spec,
-        detect_color_mode(),
-        crate::viz::palette::is_color_enabled(),
-    )
-}
-
 /// Render one frame with an explicit color `mode` and `color` flag (exposed for deterministic tests).
 /// When `color` is false the sprite degrades to monochrome block characters with no SGR (off-tty /
 /// `NO_COLOR`, spec Edge Case). A fully-transparent sprite yields `⌈height/2⌉` blank rows.

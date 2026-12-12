@@ -1,10 +1,10 @@
-//! The honeycomb palette (003-visual-render, FR-026): six semantic colors, plus the `paint`/`bold`/
+//! The honeycomb palette (003-visual-render, FR-026): six semantic colors, plus the `paint`/
 //! `is_color_enabled` helpers. Suppressed when `NO_COLOR` is set (any value, per <https://no-color.org>).
 //! This is the single source of truth the REPL chrome (`terminal.rs`) and the `render_to_ansi`
 //! pipeline both draw from.
 //!
-//! **Themes (005-themes):** the colors are no longer hardcoded — the six [`Role`] functions
-//! (`success`/`error`/`info`/`dim`/`accent`/`text`) resolve through the process-wide active theme
+//! **Themes (005-themes):** the colors are no longer hardcoded — the [`Role`] functions
+//! resolve through the process-wide active theme
 //! (`viz::theme`). The `honeycomb` default keeps the basic-ANSI codes below, so with it active the
 //! output is byte-for-byte identical to the pre-theming behavior (SC-030). The legacy `HONEY`/`POLLEN`
 //! constants and `paint`/`paint_if` remain for the status-grid/dot path.
@@ -32,7 +32,7 @@ pub fn is_color_enabled() -> bool {
 
 /// Paint `text` with `role` from an explicit `theme`, color `mode`, and `color` flag. The pure core
 /// every other role function delegates to (no globals ⇒ deterministic in tests). `bold` prepends the
-/// `1;` intensity, exactly as the legacy `bold`/`bold_if` did. With `color` off, returns `text`
+/// `1;` intensity, exactly as `bold_if` did. With `color` off, returns `text`
 /// unchanged (no escapes — SC-031).
 pub fn paint_with(
     theme: &Theme,
@@ -67,27 +67,11 @@ pub fn role_if(color: bool, role: Role, text: &str) -> String {
     )
 }
 
-/// Like [`role_if`] but bold (e.g. the `⚠ DENIED` line) — the role analogue of [`bold_if`].
-pub fn bold_role_if(color: bool, role: Role, text: &str) -> String {
-    paint_with(
-        theme::active_theme(),
-        role,
-        detect_color_mode(),
-        color,
-        true,
-        text,
-    )
-}
-
 /// Paint `text` with `role` from the active theme, honoring the process-wide `NO_COLOR`.
 fn paint_role(role: Role, text: &str) -> String {
     role_if(is_color_enabled(), role, text)
 }
 
-/// Success (green states). Theme role [`Role::Success`].
-pub fn success(text: &str) -> String {
-    paint_role(Role::Success, text)
-}
 /// Error / denial (red states). Theme role [`Role::Error`].
 pub fn error(text: &str) -> String {
     paint_role(Role::Error, text)
@@ -96,33 +80,12 @@ pub fn error(text: &str) -> String {
 pub fn info(text: &str) -> String {
     paint_role(Role::Info, text)
 }
-/// Secondary / metadata. Theme role [`Role::Dim`].
-pub fn dim(text: &str) -> String {
-    paint_role(Role::Dim, text)
-}
-/// Highlights / steering. Theme role [`Role::Accent`].
-pub fn accent(text: &str) -> String {
-    paint_role(Role::Accent, text)
-}
-/// Default text. Theme role [`Role::Text`].
-pub fn text(s: &str) -> String {
-    paint_role(Role::Text, s)
-}
 
 /// Wrap `text` in an SGR sequence for `code`, or return it unchanged when color is disabled.
 /// Byte-identical to the legacy `terminal.rs::paint` (SC-012).
 pub fn paint(code: &str, text: &str) -> String {
     if is_color_enabled() {
         format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
-/// The bold variant: `1;{code}` (e.g. bold red for `⚠ DENIED`).
-pub fn bold(code: &str, text: &str) -> String {
-    if is_color_enabled() {
-        format!("\x1b[1;{code}m{text}\x1b[0m")
     } else {
         text.to_string()
     }
@@ -138,7 +101,7 @@ pub fn paint_if(color: bool, code: &str, text: &str) -> String {
     }
 }
 
-/// Like [`bold`] but honoring an explicit `color` flag (see [`paint_if`]).
+/// Bold variant honoring an explicit `color` flag (see [`paint_if`]).
 pub fn bold_if(color: bool, code: &str, text: &str) -> String {
     if color {
         format!("\x1b[1;{code}m{text}\x1b[0m")
@@ -150,17 +113,17 @@ pub fn bold_if(color: bool, code: &str, text: &str) -> String {
 /// Serialises the tests that toggle the process-global `NO_COLOR`.
 ///
 /// Each such test already checks both colour states in one body, precisely to avoid racing — but
-/// they live in different modules of the *same* test binary (`viz::grid`, `tui::theme_bridge`,
-/// `tui::markdown`), so they still run concurrently with **each other**. One clearing the variable
-/// while another has it set makes the suite's outcome depend on thread scheduling, which is how a
-/// green run and a red run come out of identical code. Every site that mutates `NO_COLOR` takes
-/// this first.
-#[cfg(test)]
+/// they live in different modules of the *same* test binary (`tui::panels`, `tui::view`,
+/// `tui::theme_bridge`, `tui::markdown`), so they still run concurrently with **each other**. One
+/// clearing the variable while another has it set makes the suite's outcome depend on thread
+/// scheduling, which is how a green run and a red run come out of identical code. Every site that
+/// mutates `NO_COLOR` takes this first.
+#[cfg(all(test, feature = "tui"))]
 pub(crate) static NO_COLOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Take [`NO_COLOR_LOCK`], ignoring poisoning: a panicking test has already reported its own
 /// failure, and refusing the lock afterwards would turn that one failure into every failure.
-#[cfg(test)]
+#[cfg(all(test, feature = "tui"))]
 pub(crate) fn lock_no_color() -> std::sync::MutexGuard<'static, ()> {
     NO_COLOR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

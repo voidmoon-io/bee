@@ -156,6 +156,162 @@ impl InMemoryBudget {
     }
 }
 
+/// What a running script may call: every codemode-eligible tool for `codemode`, or a plugin's
+/// `uses` (minus scripts) for a plugin.
+pub(crate) struct Scope {
+    pub plugin: Option<std::sync::Arc<crate::plugins::Plugin>>,
+}
+
+impl Scope {
+    pub(crate) fn codemode() -> Self {
+        Self { plugin: None }
+    }
+
+    /// The tool names the guest's `tools` namespace declares.
+    pub(crate) fn tools(&self, registry: &ToolRegistry) -> Vec<String> {
+        match &self.plugin {
+            None => registry
+                .codemode_catalog()
+                .into_iter()
+                .map(|s| s.name)
+                .collect(),
+            Some(p) => p
+                .uses
+                .iter()
+                .filter(|u| self.allows(registry, u))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Whether the script may call `name`. A plugin may call only its `uses`, never a script.
+    pub(crate) fn allows(&self, registry: &ToolRegistry, name: &str) -> bool {
+        match &self.plugin {
+            None if name == "codemode" => true,
+            None => registry.is_codemode_callable(name),
+            Some(p) => {
+                p.uses.iter().any(|u| u == name)
+                    && registry.is_codemode_callable(name)
+                    && !registry.is_script_tool(name)
+            }
+        }
+    }
+
+    /// The provenance a result starts from: a project plugin is never more trusted than `Child`.
+    pub(crate) fn floor(&self) -> Provenance {
+        self.plugin
+            .as_ref()
+            .map_or(Provenance::Harness, |p| p.floor())
+    }
+
+    /// What to call the script in errors: `codemode` or the plugin's name.
+    pub(crate) fn label(&self) -> &str {
+        self.plugin.as_ref().map_or("codemode", |p| p.name.as_str())
+    }
+
+    pub(crate) fn not_allowed(&self, name: &str) -> ToolFailure {
+        match &self.plugin {
+            None => ToolFailure::not_granted(
+                format!("tool '{name}' is not available inside codemode"),
+                Some(
+                    "Inspect the `tools` declaration in the codemode schema for available tools."
+                        .into(),
+                ),
+            ),
+            Some(p) => ToolFailure::not_granted(
+                format!(
+                    "plugin `{}` may not call '{name}': it is not in the manifest's `uses`, or this session does not offer it",
+                    p.name
+                ),
+                Some(format!("Add it to `uses` in {}/tool.toml, and enable it in the session.", p.dir.display())),
+            ),
+        }
+    }
+}
+
+/// The script and scope for a call to `name`: `codemode` parses its arguments; a plugin runs its
+/// own script with the arguments as `inputs`, after checking them against its schema.
+pub(crate) fn script_start(
+    registry: &ToolRegistry,
+    name: &str,
+    arguments: &Value,
+) -> Result<(ParsedCodemodeArgs, Scope), ToolFailure> {
+    let Some(plugin) = registry.plugin(name) else {
+        return Ok((parse_args(arguments)?, Scope::codemode()));
+    };
+    crate::plugins::check(&plugin.parameters, arguments, "arguments")
+        .map_err(|m| ToolFailure::invalid_args(name, m))?;
+    let size = serde_json::to_vec(arguments).map_or(usize::MAX, |b| b.len());
+    if size > MAX_INPUTS_BYTES {
+        return Err(ToolFailure::invalid_args(
+            name,
+            format!("arguments exceed {MAX_INPUTS_BYTES} bytes"),
+        ));
+    }
+    let parsed = ParsedCodemodeArgs {
+        source: plugin.source.clone(),
+        inputs: if arguments.is_null() {
+            json!({})
+        } else {
+            arguments.clone()
+        },
+        language: ScriptLanguage::TypeScript,
+    };
+    Ok((
+        parsed,
+        Scope {
+            plugin: Some(plugin),
+        },
+    ))
+}
+
+/// The result of a script that returned `value`. `codemode` reports a status envelope; a plugin
+/// reports its value as a tool would, after checking it against any `output_schema`.
+pub(crate) fn completed_result(
+    language: ScriptLanguage,
+    scope: &Scope,
+    value: Value,
+) -> ToolResult {
+    if let Some(p) = &scope.plugin {
+        if let Some(schema) = &p.output_schema {
+            if let Err(m) = crate::plugins::check(schema, &value, "result") {
+                return ToolFailure::execution_failed(
+                    format!(
+                        "plugin `{}` returned a value its output_schema rejects: {m}",
+                        p.name
+                    ),
+                    false,
+                )
+                .into_tool_result();
+            }
+        }
+        let text = match &value {
+            Value::String(t) => t.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+        let mut out = ToolResult::ok(text);
+        out.data = Some(value);
+        return out;
+    }
+    let mut payload = json!({
+        "status": "completed",
+        "language": language.label(),
+        "value": value,
+    });
+    if language.is_deprecated() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "deprecation_warning".into(),
+                Value::String("Python codemode is deprecated; prefer TypeScript (default).".into()),
+            );
+        }
+    }
+    let summary = serde_json::to_string(&payload).unwrap_or_default();
+    let mut out = ToolResult::ok(summary);
+    out.data = Some(value);
+    out
+}
+
 fn provenance_rank(p: &Provenance) -> u8 {
     match p {
         Provenance::Harness => 0,
@@ -173,15 +329,28 @@ pub fn merge_provenance(target: &mut Provenance, incoming: &Provenance) {
 /// Execute `codemode` in-memory for non-durable sessions (`bee repl`, `bee run`, `bee acp`).
 pub(crate) async fn execute_in_memory(
     registry: &ToolRegistry,
+    name: &str,
     arguments: Value,
     sandbox: &Sandbox,
 ) -> ToolResult {
     let mut budget = InMemoryBudget { runs: 0, calls: 0 };
-    execute_in_memory_level(registry, arguments, sandbox, 1, &mut budget).await
+    let timeout = registry
+        .plugin(name)
+        .and_then(|p| p.timeout_secs)
+        .map(std::time::Duration::from_secs);
+    let run = execute_in_memory_level(registry, name, arguments, sandbox, 1, &mut budget);
+    match timeout {
+        Some(t) => tokio::time::timeout(t, run).await.unwrap_or_else(|_| {
+            ToolFailure::execution_failed(format!("{name}: timed out after {}s", t.as_secs()), true)
+                .into_tool_result()
+        }),
+        None => run.await,
+    }
 }
 
 fn execute_in_memory_level<'a>(
     registry: &'a ToolRegistry,
+    name: &'a str,
     arguments: Value,
     sandbox: &'a Sandbox,
     depth: usize,
@@ -195,22 +364,17 @@ fn execute_in_memory_level<'a>(
             )
             .into_tool_result();
         }
-        let parsed = match parse_args(&arguments) {
+        let (parsed, scope) = match script_start(registry, name, &arguments) {
             Ok(p) => p,
             Err(fail) => return fail.into_tool_result(),
         };
-        let tool_names: Vec<String> = registry
-            .codemode_catalog()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
         let mut request = Request::Start {
             source: parsed.source,
             inputs: parsed.inputs,
             visual: false,
-            tools: tool_names,
+            tools: scope.tools(registry),
         };
-        let mut taint = Provenance::Harness;
+        let mut taint = scope.floor();
 
         loop {
             if budget.runs >= MAX_RUNS {
@@ -225,8 +389,9 @@ fn execute_in_memory_level<'a>(
             let response = match script::execute(parsed.language, request, sandbox).await {
                 Ok(resp) => resp,
                 Err(msg) => {
-                    let mut out = ToolFailure::execution_failed(format!("codemode: {msg}"), true)
-                        .into_tool_result();
+                    let mut out =
+                        ToolFailure::execution_failed(format!("{}: {msg}", scope.label()), true)
+                            .into_tool_result();
                     out.provenance = taint;
                     return out;
                 }
@@ -234,32 +399,16 @@ fn execute_in_memory_level<'a>(
 
             match response {
                 Response::Complete { value } => {
-                    let mut payload = json!({
-                        "status": "completed",
-                        "language": parsed.language.label(),
-                        "value": value,
-                    });
-                    if parsed.language.is_deprecated() {
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert(
-                                "deprecation_warning".into(),
-                                Value::String(
-                                    "Python codemode is deprecated; prefer TypeScript (default)."
-                                        .into(),
-                                ),
-                            );
-                        }
-                    }
-                    let summary = serde_json::to_string(&payload).unwrap_or_default();
-                    let mut out = ToolResult::ok(summary);
-                    out.data = Some(value);
+                    let mut out = completed_result(parsed.language, &scope, value);
                     out.provenance = taint;
                     return out;
                 }
                 Response::Error { message } => {
-                    let mut out =
-                        ToolFailure::execution_failed(format!("codemode: {message}"), true)
-                            .into_tool_result();
+                    let mut out = ToolFailure::execution_failed(
+                        format!("{}: {message}", scope.label()),
+                        true,
+                    )
+                    .into_tool_result();
                     out.provenance = taint;
                     return out;
                 }
@@ -269,14 +418,10 @@ fn execute_in_memory_level<'a>(
                     snapshot,
                 } => {
                     let res = dispatch_guest_call(
-                        registry, &name, arguments, sandbox, depth, budget, &mut taint,
+                        registry, &scope, &name, arguments, sandbox, depth, budget, &mut taint,
                     )
                     .await;
-                    let tools = registry
-                        .codemode_catalog()
-                        .into_iter()
-                        .map(|s| s.name)
-                        .collect();
+                    let tools = scope.tools(registry);
                     request = Request::Resume {
                         snapshot,
                         result: format_codemode_result(&res),
@@ -298,11 +443,13 @@ fn execute_in_memory_level<'a>(
                     while i < calls.len() {
                         let remaining_budget = MAX_CALLS.saturating_sub(budget.calls) as usize;
                         let par_run = if remaining_budget >= 2
-                            && is_in_memory_parallel_eligible(registry, &calls[i].name)
+                            && is_in_memory_parallel_eligible(registry, &scope, &calls[i].name)
                         {
                             calls[i..]
                                 .iter()
-                                .take_while(|p| is_in_memory_parallel_eligible(registry, &p.name))
+                                .take_while(|p| {
+                                    is_in_memory_parallel_eligible(registry, &scope, &p.name)
+                                })
                                 .count()
                                 .min(crate::call::MAX_PARALLEL_TOOLS)
                                 .min(remaining_budget)
@@ -369,6 +516,7 @@ fn execute_in_memory_level<'a>(
                         let proposed = &calls[i];
                         let res = dispatch_guest_call(
                             registry,
+                            &scope,
                             &proposed.name,
                             proposed.arguments.clone(),
                             sandbox,
@@ -380,11 +528,7 @@ fn execute_in_memory_level<'a>(
                         results.push(format_codemode_result(&res));
                         i += 1;
                     }
-                    let tools = registry
-                        .codemode_catalog()
-                        .into_iter()
-                        .map(|s| s.name)
-                        .collect();
+                    let tools = scope.tools(registry);
                     request = Request::Resume {
                         snapshot,
                         result: Value::Array(results),
@@ -396,14 +540,16 @@ fn execute_in_memory_level<'a>(
     })
 }
 
-fn is_in_memory_parallel_eligible(registry: &ToolRegistry, name: &str) -> bool {
-    name != "codemode"
-        && registry.is_codemode_callable(name)
+fn is_in_memory_parallel_eligible(registry: &ToolRegistry, scope: &Scope, name: &str) -> bool {
+    !registry.is_script_tool(name)
+        && scope.allows(registry, name)
         && crate::call::can_parallelize_name(registry, name)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_guest_call(
     registry: &ToolRegistry,
+    scope: &Scope,
     name: &str,
     arguments: Value,
     sandbox: &Sandbox,
@@ -420,21 +566,15 @@ async fn dispatch_guest_call(
     }
     budget.calls += 1;
 
+    if !scope.allows(registry, name) {
+        return scope.not_allowed(name).into_tool_result();
+    }
     if name == "codemode" {
-        let res = execute_in_memory_level(registry, arguments, sandbox, depth + 1, budget).await;
+        let res =
+            execute_in_memory_level(registry, "codemode", arguments, sandbox, depth + 1, budget)
+                .await;
         merge_provenance(taint, &res.provenance);
         return res;
-    }
-
-    if !registry.is_codemode_callable(name) {
-        return ToolFailure::not_granted(
-            format!("tool '{name}' is not available inside codemode"),
-            Some(
-                "Inspect the `tools` declaration in the codemode schema for available tools."
-                    .into(),
-            ),
-        )
-        .into_tool_result();
     }
 
     let call = ToolCall {

@@ -549,6 +549,11 @@ pub trait Tool: Send + Sync {
     fn mcp_server(&self) -> Option<&str> {
         None
     }
+    /// The plugin behind this tool, if it is one ([`crate::plugins`]). The registry and
+    /// `crate::call` run a plugin as a scoped script instead of calling [`Tool::call`].
+    fn plugin(&self) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
+        None
+    }
     /// Whether this MCP tool runs over a local stdio transport, whose kernel audit is attributed
     /// by server `tgid` and therefore must stay sequential. Remote MCP tools override this to
     /// `false` so read-only remote MCP calls may execute concurrently.
@@ -1085,6 +1090,16 @@ impl ToolRegistry {
 
     /// True if `name` is registered and eligible to be invoked from inside a codemode script
     /// (including `mcp__*` tools and `codemode`-only helpers).
+    /// The plugin registered under `name`, if any.
+    pub fn plugin(&self, name: &str) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
+        self.tools.get(name).and_then(|t| t.plugin())
+    }
+
+    /// Whether a call to `name` runs as a script: `codemode` itself, or a plugin.
+    pub fn is_script_tool(&self, name: &str) -> bool {
+        (name == "codemode" && self.tools.contains_key("codemode")) || self.plugin(name).is_some()
+    }
+
     pub fn is_codemode_callable(&self, name: &str) -> bool {
         self.tools
             .get(name)
@@ -1307,8 +1322,9 @@ impl ToolRegistry {
         if let Err(error) = sandbox.check_cleanup() {
             return ToolResult::error(error);
         }
-        if call.name == "codemode" && self.tools.contains_key("codemode") {
-            return codemode::execute_in_memory(self, call.arguments.clone(), sandbox).await;
+        if self.is_script_tool(&call.name) {
+            return codemode::execute_in_memory(self, &call.name, call.arguments.clone(), sandbox)
+                .await;
         }
         match self.tools.get(call.name.as_str()) {
             Some(tool) => {
@@ -1373,6 +1389,15 @@ pub fn registry_for(enabled: &[String], flag: Option<&str>) -> ToolRegistry {
     not(all(feature = "findings", feature = "intercept")),
     allow(unused_variables)
 )]
+/// The effect class of built-in tool `name`, built with default dependencies; `None` when bee does
+/// not know the name or builds nothing for it without its dependency.
+pub fn effect_class_of(name: &str) -> Option<runtime::EffectClass> {
+    build(name, &ToolDeps::default())
+        .ok()
+        .flatten()
+        .map(|t| t.effect_class())
+}
+
 fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTool> {
     let tool: Box<dyn Tool> = match name {
         #[cfg(feature = "decisions")]

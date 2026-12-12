@@ -366,6 +366,9 @@ pub fn collect_report_from_layers(
         if cfg.tools.iter().any(|t| t.starts_with("linear_")) {
             checks.push(check_linear_credential());
         }
+        if let Some(c) = check_plugins(&cfg.tools) {
+            checks.push(c);
+        }
 
         #[cfg(feature = "mcp")]
         if let Some(mcp_path) = &cfg.mcp_config {
@@ -973,6 +976,68 @@ fn check_linear_credential() -> DoctorCheck {
             fix: Some(bee::forge::creds::LINEAR_HINT.into()),
         },
     }
+}
+
+/// Plugins a session here would load (MOON-373). `None` when there are none, so a setup without
+/// plugins sees no extra line. Warns on a plugin that does not load, and on one whose `uses` names
+/// a tool the configured sessions do not enable (calls to it would be refused).
+fn check_plugins(session_tools: &[String]) -> Option<DoctorCheck> {
+    let cwd = std::env::current_dir().ok();
+    let (plugins, problems) = bee::plugins::discover(cwd.as_deref());
+    if plugins.is_empty() && problems.is_empty() {
+        return None;
+    }
+    let mut notes: Vec<String> = problems
+        .iter()
+        .map(|p| format!("{}: {}", p.dir.display(), p.reason))
+        .collect();
+    for p in &plugins {
+        let missing: Vec<&str> = p
+            .uses
+            .iter()
+            .filter(|u| !u.starts_with("mcp__") && !session_tools.contains(u))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            notes.push(format!(
+                "{}: uses {} but sessions here do not enable {}",
+                p.name,
+                missing.join(", "),
+                if missing.len() == 1 { "it" } else { "them" }
+            ));
+        }
+    }
+    if !bee::plugins::enabled() {
+        notes.push("BEE_PLUGINS is off: sessions load no plugins".into());
+    }
+    let names: Vec<&str> = plugins.iter().map(|p| p.name.as_str()).collect();
+    Some(DoctorCheck {
+        id: "tools.plugins".into(),
+        category: "tools".into(),
+        status: if notes.is_empty() {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        },
+        summary: format!(
+            "{} plugin(s) load{}{}",
+            plugins.len(),
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", names.join(", "))
+            },
+            if problems.is_empty() {
+                String::new()
+            } else {
+                format!("; {} do not load", problems.len())
+            }
+        ),
+        detail: (!notes.is_empty()).then(|| notes.join("\n")),
+        fix: (!notes.is_empty()).then(|| {
+            "Run `bee plugin list` for details; `bee plugin validate <dir>` checks one.".into()
+        }),
+    })
 }
 
 #[cfg(feature = "mcp")]

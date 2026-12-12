@@ -199,7 +199,20 @@ impl ToolRegistry {
         })();
         async move {
             let (evidence, call, attempt) = prepared?;
-            let observed = self.execute_unrecorded(&call, sandbox).await;
+            let observed = if self.plugin(&call.name).is_some() {
+                // A plugin's inner calls would bypass the durable driver's per-call journal and
+                // hooks, so durable sessions refuse plugins rather than run them unjournaled.
+                super::ToolFailure::unavailable(
+                    format!("plugin `{}` cannot run in a durable session yet", call.name),
+                    Some(
+                        "Run it in a non-durable session (`bee run`, `bee repl`, `bee acp`)."
+                            .into(),
+                    ),
+                )
+                .into_tool_result()
+            } else {
+                self.execute_unrecorded(&call, sandbox).await
+            };
             if observed
                 .failure
                 .as_ref()

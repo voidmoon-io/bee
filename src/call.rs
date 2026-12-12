@@ -775,7 +775,7 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
         // In-memory codemode routes every inner tool call through `run_call_inner_scoped` so
         // `BeforeToolCall`/`AfterToolResult` hooks and per-call escalation apply to each inner
         // call individually, and an escalation never replays earlier script side effects.
-        if tc.name == "codemode" && registry.contains("codemode") {
+        if registry.is_script_tool(&tc.name) {
             let mut budget = crate::tools::codemode::InMemoryBudget::new();
             let meta = CodemodeCallMeta {
                 call_id: tc.id.clone(),
@@ -783,8 +783,16 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
                 origin,
                 timeout: input.timeout,
             };
+            // A plugin's own timeout shortens the call's.
+            let deadline = registry
+                .plugin(&tc.name)
+                .and_then(|p| p.timeout_secs)
+                .map_or(deadline, |t| {
+                    deadline.min(Instant::now() + Duration::from_secs(t))
+                });
             let res = run_codemode_in_call(
                 &meta,
+                &tc.name,
                 tc.arguments.clone(),
                 sandbox,
                 registry,
@@ -985,6 +993,7 @@ fn finish_codemode_result(mut res: ToolResult, taint: crate::provider::Provenanc
 #[allow(clippy::too_many_arguments)]
 fn run_codemode_in_call<'a, 'e: 'a>(
     outer: &'a CodemodeCallMeta,
+    name: &'a str,
     arguments: serde_json::Value,
     sandbox: &'a mut Sandbox,
     registry: &'a mut ToolRegistry,
@@ -997,7 +1006,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
     Box::pin(async move {
         use crate::script::{self, Request, Response, MAX_BATCH_CALLS};
-        use crate::tools::codemode::{parse_args, MAX_DEPTH, MAX_RUNS};
+        use crate::tools::codemode::{completed_result, script_start, MAX_DEPTH, MAX_RUNS};
         use crate::tools::runtime::{format_codemode_result, ToolFailure};
 
         if depth > MAX_DEPTH {
@@ -1010,7 +1019,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                 crate::provider::Provenance::Harness,
             );
         }
-        let parsed = match parse_args(&arguments) {
+        let (parsed, scope) = match script_start(registry, name, &arguments) {
             Ok(p) => p,
             Err(fail) => {
                 return finish_codemode_result(
@@ -1019,18 +1028,13 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                 );
             }
         };
-        let tool_names: Vec<String> = registry
-            .codemode_catalog()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
         let mut request = Request::Start {
             source: parsed.source,
             inputs: parsed.inputs,
             visual: false,
-            tools: tool_names,
+            tools: scope.tools(registry),
         };
-        let mut taint = crate::provider::Provenance::Harness;
+        let mut taint = scope.floor();
 
         loop {
             if Instant::now() >= deadline {
@@ -1061,7 +1065,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                 Ok(Ok(resp)) => resp,
                 Ok(Err(msg)) => {
                     return finish_codemode_result(
-                        ToolFailure::execution_failed(format!("codemode: {msg}"), true)
+                        ToolFailure::execution_failed(format!("{}: {msg}", scope.label()), true)
                             .into_tool_result(),
                         taint,
                     );
@@ -1074,31 +1078,16 @@ fn run_codemode_in_call<'a, 'e: 'a>(
 
             match response {
                 Response::Complete { value } => {
-                    let mut payload = serde_json::json!({
-                        "status": "completed",
-                        "language": parsed.language.label(),
-                        "value": value,
-                    });
-                    if parsed.language.is_deprecated() {
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert(
-                                "deprecation_warning".into(),
-                                serde_json::Value::String(
-                                    "Python codemode is deprecated; prefer TypeScript (default)."
-                                        .into(),
-                                ),
-                            );
-                        }
-                    }
-                    let summary = serde_json::to_string(&payload).unwrap_or_default();
-                    let mut out = ToolResult::ok(summary);
-                    out.data = Some(value);
+                    let out = completed_result(parsed.language, &scope, value);
                     return finish_codemode_result(out, taint);
                 }
                 Response::Error { message } => {
                     return finish_codemode_result(
-                        ToolFailure::execution_failed(format!("codemode: {message}"), true)
-                            .into_tool_result(),
+                        ToolFailure::execution_failed(
+                            format!("{}: {message}", scope.label()),
+                            true,
+                        )
+                        .into_tool_result(),
                         taint,
                     );
                 }
@@ -1109,6 +1098,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                 } => {
                     let inner_res = dispatch_codemode_inner_call(
                         outer,
+                        &scope,
                         &name,
                         arguments,
                         sandbox,
@@ -1125,11 +1115,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                     if outcome.terminated.is_some() {
                         return finish_codemode_result(inner_res, taint);
                     }
-                    let tools = registry
-                        .codemode_catalog()
-                        .into_iter()
-                        .map(|s| s.name)
-                        .collect();
+                    let tools = scope.tools(registry);
                     request = Request::Resume {
                         snapshot,
                         result: format_codemode_result(&inner_res),
@@ -1153,12 +1139,12 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                         let remaining_budget =
                             crate::tools::codemode::MAX_CALLS.saturating_sub(budget.calls) as usize;
                         let par_run = if remaining_budget >= 2
-                            && is_codemode_batch_parallel_eligible(registry, &calls[i].name)
+                            && is_codemode_batch_parallel_eligible(registry, &scope, &calls[i].name)
                         {
                             calls[i..]
                                 .iter()
                                 .take_while(|p| {
-                                    is_codemode_batch_parallel_eligible(registry, &p.name)
+                                    is_codemode_batch_parallel_eligible(registry, &scope, &p.name)
                                 })
                                 .count()
                                 .min(MAX_PARALLEL_TOOLS)
@@ -1232,6 +1218,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                         let proposed = &calls[i];
                         let inner_res = dispatch_codemode_inner_call(
                             outer,
+                            &scope,
                             &proposed.name,
                             proposed.arguments.clone(),
                             sandbox,
@@ -1251,11 +1238,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                         results.push(format_codemode_result(&inner_res));
                         i += 1;
                     }
-                    let tools = registry
-                        .codemode_catalog()
-                        .into_iter()
-                        .map(|s| s.name)
-                        .collect();
+                    let tools = scope.tools(registry);
                     request = Request::Resume {
                         snapshot,
                         result: serde_json::Value::Array(results),
@@ -1267,9 +1250,13 @@ fn run_codemode_in_call<'a, 'e: 'a>(
     })
 }
 
-fn is_codemode_batch_parallel_eligible(registry: &ToolRegistry, name: &str) -> bool {
-    name != "codemode"
-        && registry.is_codemode_callable(name)
+fn is_codemode_batch_parallel_eligible(
+    registry: &ToolRegistry,
+    scope: &crate::tools::codemode::Scope,
+    name: &str,
+) -> bool {
+    !registry.is_script_tool(name)
+        && scope.allows(registry, name)
         && can_parallelize_name(registry, name)
 }
 
@@ -1301,6 +1288,7 @@ fn merge_codemode_inner_outcome(
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_codemode_inner_call<'e>(
     outer: &CodemodeCallMeta,
+    scope: &crate::tools::codemode::Scope,
     name: &str,
     arguments: serde_json::Value,
     sandbox: &mut Sandbox,
@@ -1325,9 +1313,13 @@ async fn dispatch_codemode_inner_call<'e>(
     }
     budget.calls += 1;
 
+    if !scope.allows(registry, name) {
+        return scope.not_allowed(name).into_tool_result();
+    }
     if name == "codemode" {
         let res = run_codemode_in_call(
             outer,
+            "codemode",
             arguments,
             sandbox,
             registry,
@@ -1341,17 +1333,6 @@ async fn dispatch_codemode_inner_call<'e>(
         .await;
         merge_provenance(taint, &res.provenance);
         return res;
-    }
-
-    if !registry.is_codemode_callable(name) {
-        return ToolFailure::not_granted(
-            format!("tool '{name}' is not available inside codemode"),
-            Some(
-                "Inspect the `tools` declaration in the codemode schema for available tools."
-                    .into(),
-            ),
-        )
-        .into_tool_result();
     }
 
     let inner_call = ToolCall {

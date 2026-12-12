@@ -25,6 +25,7 @@ pub mod init;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod metrics;
+pub mod plugin;
 pub mod refine;
 pub mod repl;
 pub mod run;

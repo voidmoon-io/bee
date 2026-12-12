@@ -100,6 +100,9 @@ enum Cmd {
     /// Triage the inbox the agent `feedback` tool writes: list entries, mark them filed or dismissed.
     #[command(subcommand_required = true)]
     Feedback(app::feedback::FeedbackArgs),
+    /// Tier 1 script plugins (tool.toml + main.ts): list them, validate one, or run one once.
+    #[command(subcommand_required = true)]
+    Plugin(app::plugin::PluginArgs),
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
@@ -281,6 +284,7 @@ fn main() -> ExitCode {
         Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Auth(args) => app::auth::main(args),
         Cmd::Feedback(args) => app::feedback::main(args),
+        Cmd::Plugin(args) => app::plugin::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Refine(args) => app::refine::main(*args),

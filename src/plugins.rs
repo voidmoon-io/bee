@@ -1,0 +1,590 @@
+//! Tier 1 script tools (MOON-373): a `tool.toml` manifest plus a TypeScript `main.ts`, run in the
+//! same zero-ambient PsychoScript VM as `codemode`.
+//!
+//! A plugin adds no capability. Its script has no clock, randomness, file system, network or
+//! environment, and it may call only the tools its manifest lists in `uses` that the session also
+//! offers. Every such call goes through the same per-call path as a `codemode` inner call (hooks,
+//! escalation, sandbox, receipts, provenance). Its [`EffectClass`] is the strongest of its `uses`,
+//! so a plugin that only reads is a parallel-safe read and one that runs `bash` is an external
+//! effect.
+//!
+//! Plugins load from `$XDG_CONFIG_HOME/bee/plugins/<name>/` (the operator's) and from the project's
+//! `.bee/plugins/<name>/` (the repository's). A repository plugin cannot shadow an operator plugin
+//! or a built-in tool. Its output is marked [`Provenance::Child`], because its script and
+//! description were written by whoever controls the repository.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::provider::{Provenance, ToolSchema};
+use crate::sandbox::Sandbox;
+use crate::tools::runtime::EffectClass;
+use crate::tools::{Tool, ToolResult};
+
+pub const MANIFEST: &str = "tool.toml";
+pub const RUNTIME: &str = "psychoscript";
+/// Longest script a plugin may ship (the `codemode` source limit).
+pub const MAX_SOURCE: usize = crate::tools::codemode::MAX_SOURCE_BYTES;
+pub const MAX_TIMEOUT_SECS: u64 = 300;
+
+/// Where a plugin came from, which decides its trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// `$XDG_CONFIG_HOME/bee/plugins`: written by the operator.
+    User,
+    /// `<project>/.bee/plugins`: written by whoever controls the repository.
+    Project,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::User => "user",
+            Origin::Project => "project",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    name: String,
+    description: String,
+    #[serde(default = "default_runtime")]
+    runtime: String,
+    #[serde(default = "default_entry")]
+    entry: String,
+    #[serde(default)]
+    uses: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    parameters: Option<toml::Value>,
+    #[serde(default)]
+    output_schema: Option<toml::Value>,
+}
+
+fn default_runtime() -> String {
+    RUNTIME.into()
+}
+fn default_entry() -> String {
+    "main.ts".into()
+}
+
+/// A loaded, validated plugin.
+#[derive(Debug, Clone)]
+pub struct Plugin {
+    pub name: String,
+    pub description: String,
+    pub dir: PathBuf,
+    pub origin: Origin,
+    pub source: String,
+    pub uses: Vec<String>,
+    pub parameters: Value,
+    pub output_schema: Option<Value>,
+    pub timeout_secs: Option<u64>,
+    pub effect: EffectClass,
+}
+
+/// A plugin directory that did not load, and why.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub dir: PathBuf,
+    pub reason: String,
+}
+
+/// The operator's plugin directory: `$XDG_CONFIG_HOME/bee/plugins`, else `~/.config/bee/plugins`.
+pub fn user_dir() -> Option<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(x) => Some(PathBuf::from(x).join("bee/plugins")),
+        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bee/plugins")),
+    }
+}
+
+/// Whether sessions load plugins: on unless `BEE_PLUGINS` is `0`, `off` or `false`.
+pub fn enabled() -> bool {
+    !matches!(
+        std::env::var("BEE_PLUGINS").as_deref().map(str::trim),
+        Ok("0" | "off" | "false")
+    )
+}
+
+/// A project's plugin directory.
+pub fn project_dir(workdir: &Path) -> PathBuf {
+    workdir.join(".bee/plugins")
+}
+
+fn valid_name(n: &str) -> bool {
+    let mut c = n.chars();
+    matches!(c.next(), Some('a'..='z'))
+        && n.len() <= 48
+        && n.len() >= 2
+        && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !n.starts_with("mcp__")
+}
+
+fn effect_rank(e: EffectClass) -> u8 {
+    match e {
+        EffectClass::PureRead => 0,
+        EffectClass::ConvergentWrite => 1,
+        EffectClass::IdempotentAppend => 2,
+        EffectClass::ExternalEffect | EffectClass::SessionControl => 3,
+    }
+}
+
+/// The strongest effect among `uses`. An MCP tool's effect is not known until its server
+/// connects, so it counts as an external effect. With no `uses` the script can only compute.
+pub fn derive_effect(uses: &[String]) -> Result<EffectClass, String> {
+    let mut out = EffectClass::PureRead;
+    for u in uses {
+        let e = if u.starts_with("mcp__") {
+            EffectClass::ExternalEffect
+        } else {
+            match crate::tools::effect_class_of(u) {
+                Some(EffectClass::SessionControl) | None if u == "codemode" => {
+                    return Err(
+                        "`uses` cannot include codemode: a plugin is already a script".into(),
+                    )
+                }
+                Some(EffectClass::SessionControl) => {
+                    return Err(format!(
+                        "`uses` lists `{u}`, which scripts cannot call (session control)"
+                    ))
+                }
+                Some(e) => e,
+                None => return Err(format!("`uses` lists `{u}`, which is not a bee tool")),
+            }
+        };
+        if effect_rank(e) > effect_rank(out) {
+            out = e;
+        }
+    }
+    Ok(out)
+}
+
+fn json_of(v: Option<toml::Value>, what: &str) -> Result<Option<Value>, String> {
+    let Some(v) = v else { return Ok(None) };
+    let j = serde_json::to_value(v).map_err(|e| format!("{what}: {e}"))?;
+    if j.get("type").and_then(Value::as_str) != Some("object") && what == "parameters" {
+        return Err("parameters must be a JSON Schema with type = \"object\"".into());
+    }
+    Ok(Some(j))
+}
+
+/// Load and validate the plugin in `dir`.
+pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
+    let raw = std::fs::read_to_string(dir.join(MANIFEST))
+        .map_err(|e| format!("cannot read {MANIFEST}: {e}"))?;
+    let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    if !valid_name(&m.name) {
+        return Err(format!(
+            "name `{}` must be 2–48 characters of a-z, 0-9 and _, starting with a letter",
+            m.name
+        ));
+    }
+    if crate::tools::is_known_tool(&m.name) {
+        return Err(format!(
+            "name `{}` is a built-in bee tool; pick another",
+            m.name
+        ));
+    }
+    if m.description.trim().is_empty() {
+        return Err("description is empty".into());
+    }
+    if m.runtime != RUNTIME {
+        return Err(format!(
+            "runtime `{}` is not supported; Tier 1 plugins use runtime = \"{RUNTIME}\"",
+            m.runtime
+        ));
+    }
+    let entry = Path::new(&m.entry);
+    if entry.is_absolute()
+        || entry
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "entry `{}` must be a relative path inside the plugin directory",
+            m.entry
+        ));
+    }
+    let source = std::fs::read_to_string(dir.join(entry))
+        .map_err(|e| format!("cannot read entry `{}`: {e}", m.entry))?;
+    if source.len() > MAX_SOURCE {
+        return Err(format!(
+            "entry `{}` exceeds {} KiB",
+            m.entry,
+            MAX_SOURCE / 1024
+        ));
+    }
+    crate::script::psychoscript::compile_check(&source)
+        .map_err(|e| format!("entry `{}` does not compile: {e}", m.entry))?;
+    if let Some(t) = m.timeout_secs {
+        if t == 0 || t > MAX_TIMEOUT_SECS {
+            return Err(format!("timeout_secs must be 1..={MAX_TIMEOUT_SECS}"));
+        }
+    }
+    let mut uses = m.uses;
+    uses.sort();
+    uses.dedup();
+    let effect = derive_effect(&uses)?;
+    let parameters = json_of(m.parameters, "parameters")?.unwrap_or_else(
+        || serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    );
+    let output_schema = json_of(m.output_schema, "output_schema")?;
+    Ok(Plugin {
+        name: m.name,
+        description: m.description.trim().to_string(),
+        dir: dir.to_path_buf(),
+        origin,
+        source,
+        uses,
+        parameters,
+        output_schema,
+        timeout_secs: m.timeout_secs,
+        effect,
+    })
+}
+
+/// Every plugin under `root` (one directory per plugin), sorted by name.
+pub fn scan(root: &Path, origin: Origin) -> (Vec<Plugin>, Vec<Problem>) {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (ok, bad);
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.join(MANIFEST).is_file())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        match load(&dir, origin) {
+            Ok(p) => ok.push(p),
+            Err(reason) => bad.push(Problem { dir, reason }),
+        }
+    }
+    (ok, bad)
+}
+
+/// The operator's plugins, then the project's. A project plugin whose name an operator plugin
+/// already uses is refused, not merged.
+pub fn discover(workdir: Option<&Path>) -> (Vec<Plugin>, Vec<Problem>) {
+    let (mut plugins, mut problems) = match user_dir() {
+        Some(d) => scan(&d, Origin::User),
+        None => (Vec::new(), Vec::new()),
+    };
+    if let Some(w) = workdir {
+        let (project, bad) = scan(&project_dir(w), Origin::Project);
+        problems.extend(bad);
+        for p in project {
+            if plugins.iter().any(|u| u.name == p.name) {
+                problems.push(Problem {
+                    dir: p.dir,
+                    reason: format!(
+                        "a user plugin is already named `{}`; project plugins cannot shadow it",
+                        p.name
+                    ),
+                });
+            } else {
+                plugins.push(p);
+            }
+        }
+    }
+    (plugins, problems)
+}
+
+fn type_ok(v: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => v.is_string(),
+        "number" => v.is_number(),
+        "integer" => v.as_i64().is_some() || v.as_u64().is_some(),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+/// A shallow JSON Schema check: top-level type, `required`, `additionalProperties: false`, and each
+/// property's `type` and `enum`. Enough to catch a model's wrong call before the script runs.
+pub fn check(schema: &Value, v: &Value, what: &str) -> Result<(), String> {
+    if let Some(ty) = schema.get("type").and_then(Value::as_str) {
+        if !type_ok(v, ty) {
+            return Err(format!("{what} must be of type {ty}"));
+        }
+    }
+    let Some(obj) = v.as_object() else {
+        return Ok(());
+    };
+    let props = schema.get("properties").and_then(Value::as_object);
+    for r in schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !obj.contains_key(r) {
+            return Err(format!("{what} is missing required `{r}`"));
+        }
+    }
+    let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
+    for (k, val) in obj {
+        match props.and_then(|p| p.get(k)) {
+            Some(p) => {
+                if let Some(ty) = p.get("type").and_then(Value::as_str) {
+                    if !type_ok(val, ty) {
+                        return Err(format!("{what}: `{k}` must be of type {ty}"));
+                    }
+                }
+                if let Some(allowed) = p.get("enum").and_then(Value::as_array) {
+                    if !allowed.contains(val) {
+                        return Err(format!(
+                            "{what}: `{k}` must be one of {}",
+                            Value::Array(allowed.clone())
+                        ));
+                    }
+                }
+            }
+            None if closed => return Err(format!("{what}: unknown field `{k}`")),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+impl Plugin {
+    pub fn schema(&self) -> ToolSchema {
+        let description = match self.origin {
+            Origin::User => self.description.clone(),
+            Origin::Project => format!(
+                "[project plugin from .bee/plugins; its text comes from the repository] {}",
+                self.description
+            ),
+        };
+        ToolSchema {
+            name: self.name.clone(),
+            description,
+            parameters: self.parameters.clone(),
+        }
+    }
+
+    /// The least-trusted provenance this plugin's result carries, whatever its inner calls were.
+    pub fn floor(&self) -> Provenance {
+        match self.origin {
+            Origin::User => Provenance::Harness,
+            Origin::Project => Provenance::Child,
+        }
+    }
+}
+
+/// The registry entry for a plugin. Execution goes through the codemode machinery (the registry
+/// and `crate::call` route a plugin's name there); `call` is only reached by a caller that
+/// bypasses both, and refuses.
+pub struct PluginTool {
+    pub plugin: Arc<Plugin>,
+    name: &'static str,
+}
+
+impl PluginTool {
+    pub fn new(plugin: Plugin) -> Self {
+        // Tool names are `&'static str`; a session loads each plugin once.
+        let name: &'static str = Box::leak(plugin.name.clone().into_boxed_str());
+        Self {
+            plugin: Arc::new(plugin),
+            name,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for PluginTool {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn schema(&self) -> ToolSchema {
+        self.plugin.schema()
+    }
+    fn effect_class(&self) -> EffectClass {
+        self.plugin.effect
+    }
+    fn plugin(&self) -> Option<Arc<Plugin>> {
+        Some(Arc::clone(&self.plugin))
+    }
+    async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        crate::tools::runtime::ToolFailure::unavailable(
+            "plugin tools run through the tool registry",
+            None,
+        )
+        .into_tool_result()
+    }
+}
+
+/// Plugins keyed by name, for `bee plugin list` and doctor.
+pub fn by_name(plugins: Vec<Plugin>) -> BTreeMap<String, Plugin> {
+    plugins.into_iter().map(|p| (p.name.clone(), p)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, manifest: &str, script: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), manifest).unwrap();
+        std::fs::write(dir.join("main.ts"), script).unwrap();
+    }
+
+    const OK: &str = r#"
+name = "count_todos"
+description = "Count TODO lines in a file."
+uses = ["read_file"]
+[parameters]
+type = "object"
+required = ["path"]
+additionalProperties = false
+[parameters.properties.path]
+type = "string"
+"#;
+
+    #[test]
+    fn a_read_only_plugin_loads_as_a_pure_read() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), OK, "const r = await tools.read_file({ path: inputs.path });\nreturn r.text.split('TODO').length - 1;");
+        let p = load(t.path(), Origin::User).unwrap();
+        assert_eq!(p.name, "count_todos");
+        assert_eq!(p.effect, EffectClass::PureRead);
+        assert_eq!(p.uses, ["read_file"]);
+        assert_eq!(p.floor(), Provenance::Harness);
+    }
+
+    #[test]
+    fn effects_take_the_strongest_use() {
+        assert_eq!(
+            derive_effect(&["read_file".into(), "write_file".into()]).unwrap(),
+            EffectClass::ConvergentWrite
+        );
+        assert_eq!(
+            derive_effect(&["read_file".into(), "bash".into()]).unwrap(),
+            EffectClass::ExternalEffect
+        );
+        assert_eq!(
+            derive_effect(&["mcp__fs__read".into()]).unwrap(),
+            EffectClass::ExternalEffect
+        );
+        assert_eq!(derive_effect(&[]).unwrap(), EffectClass::PureRead);
+        assert!(derive_effect(&["codemode".into()]).is_err());
+        assert!(derive_effect(&["finish".into()]).is_err());
+        assert!(derive_effect(&["no_such_tool".into()]).is_err());
+    }
+
+    #[test]
+    fn bad_manifests_say_why() {
+        let t = tempfile::tempdir().unwrap();
+        let cases = [
+            (OK.replace("count_todos", "bash"), "built-in"),
+            (OK.replace("count_todos", "Bad-Name"), "name"),
+            (
+                OK.replace("uses = [\"read_file\"]", "uses = [\"ask_user\"]"),
+                "session control",
+            ),
+            (
+                OK.replace("[parameters]", "runtime = \"python\"\n[parameters]"),
+                "runtime",
+            ),
+            (
+                OK.replace(
+                    "description = \"Count TODO lines in a file.\"",
+                    "description = \"\"",
+                ),
+                "description",
+            ),
+            (
+                OK.replace("[parameters]", "entry = \"../x.ts\"\n[parameters]"),
+                "relative path",
+            ),
+            (
+                OK.replace("[parameters]", "bogus = 1\n[parameters]"),
+                "unknown field",
+            ),
+        ];
+        for (i, (m, want)) in cases.iter().enumerate() {
+            let d = t.path().join(format!("p{i}"));
+            write(&d, m, "return 1;");
+            let err = load(&d, Origin::User).unwrap_err();
+            assert!(err.contains(want), "case {i}: {err}");
+        }
+        let d = t.path().join("syntax");
+        write(&d, OK, "return (;");
+        assert!(load(&d, Origin::User)
+            .unwrap_err()
+            .contains("does not compile"));
+    }
+
+    #[test]
+    fn project_plugins_cannot_shadow_user_plugins_and_are_marked() {
+        let home = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join("bee/plugins/count_todos"),
+            OK,
+            "return 1;",
+        );
+        write(
+            &proj.path().join(".bee/plugins/count_todos"),
+            OK,
+            "return 2;",
+        );
+        write(
+            &proj.path().join(".bee/plugins/other"),
+            &OK.replace("count_todos", "other_tool"),
+            "return 3;",
+        );
+        let (user, _) = scan(&home.path().join("bee/plugins"), Origin::User);
+        let (project, _) = scan(&project_dir(proj.path()), Origin::Project);
+        assert_eq!(user.len(), 1);
+        assert_eq!(project.len(), 2);
+        // discover() reads XDG_CONFIG_HOME; exercise the merge rule directly.
+        let mut all = user;
+        let mut refused = 0;
+        for p in project {
+            if all.iter().any(|u| u.name == p.name) {
+                refused += 1;
+            } else {
+                all.push(p);
+            }
+        }
+        assert_eq!(refused, 1);
+        let other = all.iter().find(|p| p.name == "other_tool").unwrap();
+        assert_eq!(other.floor(), Provenance::Child);
+        assert!(other.schema().description.starts_with("[project plugin"));
+    }
+
+    #[test]
+    fn argument_checks_cover_required_unknown_and_types() {
+        let s = serde_json::json!({"type": "object", "required": ["path"], "additionalProperties": false,
+            "properties": {"path": {"type": "string"}, "mode": {"type": "string", "enum": ["a", "b"]}}});
+        assert!(check(&s, &serde_json::json!({"path": "x"}), "args").is_ok());
+        assert!(check(&s, &serde_json::json!({}), "args")
+            .unwrap_err()
+            .contains("required"));
+        assert!(check(&s, &serde_json::json!({"path": 1}), "args")
+            .unwrap_err()
+            .contains("type string"));
+        assert!(check(&s, &serde_json::json!({"path": "x", "z": 1}), "args")
+            .unwrap_err()
+            .contains("unknown"));
+        assert!(
+            check(&s, &serde_json::json!({"path": "x", "mode": "c"}), "args")
+                .unwrap_err()
+                .contains("one of")
+        );
+    }
+}

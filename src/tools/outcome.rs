@@ -322,10 +322,38 @@ impl<T> ToolOutcome<T> {
                 }
             }
             ToolOutcome::Unavailable { reason } => {
-                ToolResult::error(format!("{UNAVAILABLE_PREFIX} {reason}"))
+                let kind = match &reason {
+                    UnavailableReason::NotCompiledIn { .. } => {
+                        crate::tools::ToolFailureKind::NotCompiledIn
+                    }
+                    UnavailableReason::NotGranted { .. }
+                    | UnavailableReason::OutOfScope { .. }
+                    | UnavailableReason::EgressOnly { .. }
+                    | UnavailableReason::MethodNotAllowed { .. } => {
+                        crate::tools::ToolFailureKind::NotGranted
+                    }
+                    _ => crate::tools::ToolFailureKind::Unavailable,
+                };
+                let message = format!("{UNAVAILABLE_PREFIX} {reason}");
+                let mut res = ToolResult::error(message.clone());
+                res.failure = Some(Box::new(crate::tools::ToolFailure {
+                    kind,
+                    message,
+                    retryable: false,
+                    hint: None,
+                }));
+                res
             }
             ToolOutcome::Failed { reason } => {
-                ToolResult::error(format!("{FAILED_PREFIX} {reason}"))
+                let message = format!("{FAILED_PREFIX} {reason}");
+                let mut res = ToolResult::error(message.clone());
+                res.failure = Some(Box::new(crate::tools::ToolFailure {
+                    kind: crate::tools::ToolFailureKind::ExecutionFailed,
+                    message,
+                    retryable: true,
+                    hint: None,
+                }));
+                res
             }
         }
     }

@@ -37,10 +37,21 @@ pub struct SearchArgs {
     /// Stop after this many matching lines. Bounds both output size and walk time on a huge tree.
     #[arg(long, default_value_t = 200)]
     pub limit: usize,
+    /// Emit one JSON object (`{"path","line","text"}`) per line instead of `path:line:text`.
+    #[arg(long)]
+    pub json: bool,
     /// The regex to search for. `allow_hyphen_values` so a pattern like `-> Result` is not parsed
     /// as a flag.
     #[arg(allow_hyphen_values = true)]
     pub pattern: String,
+}
+
+/// One structured search hit emitted by `bee search-worker --json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchMatch {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
 }
 
 /// Turn a [`SearchArgs`] into the argv tail that reconstructs it under `bee search-worker`. The
@@ -59,6 +70,9 @@ pub fn worker_argv(args: &SearchArgs) -> Vec<String> {
     }
     if args.ignore_case {
         v.push("--ignore-case".to_string());
+    }
+    if args.json {
+        v.push("--json".to_string());
     }
     // `--` guards a pattern that begins with `-`, alongside `allow_hyphen_values`.
     v.push("--".to_string());
@@ -94,7 +108,19 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
         // our own `writeln!` owns the line ending.
         let text = m.text.to_str_lossy();
         let text = text.trim_end_matches(['\n', '\r']);
-        if let Err(e) = writeln!(out, "{}:{}:{}", m.path.display(), line, text) {
+        let write_res = if args.json {
+            let hit = SearchMatch {
+                path: m.path.display().to_string(),
+                line,
+                text: text.to_string(),
+            };
+            serde_json::to_writer(&mut *out, &hit)
+                .map_err(io::Error::other)
+                .and_then(|()| writeln!(out))
+        } else {
+            writeln!(out, "{}:{}:{}", m.path.display(), line, text)
+        };
+        if let Err(e) = write_res {
             io_err = Some(e);
             return false; // stop the walk: the sink is gone (e.g. broken pipe)
         }
@@ -122,6 +148,7 @@ mod tests {
             glob: "**/*.rs".to_string(),
             ignore_case: true,
             limit: 50,
+            json: false,
             pattern: "-> Result".to_string(),
         };
         let argv = worker_argv(&args);
@@ -142,6 +169,7 @@ mod tests {
             glob: String::new(),
             ignore_case: false,
             limit: 200,
+            json: false,
             pattern: "needle".to_string(),
         };
         let argv = worker_argv(&args);
@@ -157,6 +185,7 @@ mod tests {
             glob: "**/*.rs".to_string(),
             ignore_case: false,
             limit: 10,
+            json: false,
             pattern: "ripgrep-library search".to_string(),
         };
         let mut buf = Vec::new();

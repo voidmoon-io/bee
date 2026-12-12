@@ -32,6 +32,7 @@ async fn continuation_preserves_locals_and_exact_integer_inputs() {
     } = request(Request::Resume {
         snapshot,
         result: json!({"n": 20}),
+        tools: Vec::new(),
     })
     .await
     else {
@@ -42,6 +43,7 @@ async fn continuation_preserves_locals_and_exact_integer_inputs() {
     let Response::Complete { value } = request(Request::Resume {
         snapshot,
         result: json!({"n": 42}),
+        tools: Vec::new(),
     })
     .await
     else {
@@ -79,6 +81,7 @@ async fn malformed_snapshots_and_out_of_range_integers_fail_closed() {
         Request::Resume {
             snapshot: vec![255; 32],
             result: json!(null),
+            tools: Vec::new(),
         },
         Request::Start {
             source: "2 ** 100".into(),
@@ -157,6 +160,7 @@ async fn batch_continuation_restores_ordered_results_in_a_fresh_worker() {
     let Response::Complete { value } = request(Request::Resume {
         snapshot,
         result: json!([{"value": 11}, {"value": 22}]),
+        tools: Vec::new(),
     })
     .await
     else {

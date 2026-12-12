@@ -282,7 +282,7 @@ bstr = "1"
 # deprecated fallback for legacy Python scripts, visual render scripts, workflows, and triggers.
 # `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
 # terminal backend (research D2/D3).
-psychoscript = { version = "0.8.0", default-features = false, features = ["compiler"] }
+psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
 monty = "=1.4.0"
 monty-types = "=1.4.0"
 monty-alloc = { version = "=1.4.0", features = ["exit-code"] }

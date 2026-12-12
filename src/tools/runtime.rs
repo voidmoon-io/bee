@@ -5,7 +5,7 @@
 //! gets the same convergence, validation, recovery, and structured-data quality as `read_file`,
 //! `edit_file`, and `ensure_line`.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
@@ -30,21 +30,23 @@ use crate::transcript::DEFAULT_OUTPUT_CAP;
 pub enum EffectClass {
     /// Side-effect-free read/query (`read_file`, `list_directory`, `glob`, `search`, `ast_grep`,
     /// `symbols`, `git_log`, `list_findings`, `receipt_get`, `source_read`, `hunt_resume`, `cvss`,
-    /// `siem_query`, `siem_rule_test`, `siem_coverage`).
+    /// `siem_sources`, `siem_query`, `siem_get`, `siem_await`, `siem_rule_test`,
+    /// `siem_rule_export`, `siem_coverage`).
     PureRead,
     /// Declarative state convergence: repeating the same request is a no-op reporting
-    /// `changed: false` (`write_file`, `edit_file`, `ensure_line`, `plan`, `siem_rule_export`).
+    /// `changed: false` (`write_file`, `edit_file`, `ensure_line`).
     ConvergentWrite,
-    /// Append/upsert keyed by stable identity: identical repeats deduplicate cleanly and report
+    /// Append/upsert keyed by stable identity: repeats deduplicate cleanly and report
     /// `changed: false` (`record_finding`, `hunt_checkpoint`, `lesson_propose`).
     IdempotentAppend,
-    /// Arbitrary external or shell side effects (`bash`, `repro_run`, `scan`, `http_request`,
-    /// `web_fetch`, MCP mutators). Never replayed on crash unless explicitly journaled.
-    #[default]
+    /// Arbitrary external or shell side effects (`bash`, `repro_run`, `scan`, `web_fetch`,
+    /// MCP tools). Never replayed on crash unless explicitly journaled.
     ExternalEffect,
-    /// Session lifecycle, interactive UI, or delegation tools (`finish`, `give_up`, `submit_flag`,
-    /// `ask_user`, `task`, `render`, `status`, `skill`, `ask_model`, `consult`, `codemode`).
-    /// Never exposed inside the guest codemode catalog.
+    /// Session lifecycle, interactive UI, paid-model, or delegation tools (`finish`, `give_up`,
+    /// `submit_flag`, `ask_user`, `task`, `render`, `status`, `skill`, `ask_model`, `consult`,
+    /// `decision_evaluate`, `plan`, `codemode`, `job_*`). Default (fail-closed): never exposed
+    /// inside the guest codemode catalog.
+    #[default]
     SessionControl,
 }
 
@@ -59,20 +61,13 @@ impl EffectClass {
         matches!(self, Self::PureRead)
     }
 
-    /// Default durable recovery contract derived from the effect class.
+    /// Default durable recovery contract. Stays conservative (`NeverReplay`, version 1) so
+    /// tools opt into `RetrySafe` explicitly via [`Tool::durable_contract`].
     pub const fn default_contract(self) -> ToolContract {
-        match self {
-            Self::PureRead => ToolContract {
-                version: 2,
-                recovery: RecoveryPolicy::RetrySafe { max_attempts: 2 },
-            },
-            Self::ConvergentWrite
-            | Self::IdempotentAppend
-            | Self::ExternalEffect
-            | Self::SessionControl => ToolContract {
-                version: 1,
-                recovery: RecoveryPolicy::NeverReplay,
-            },
+        let _ = self;
+        ToolContract {
+            version: 1,
+            recovery: RecoveryPolicy::NeverReplay,
         }
     }
 }
@@ -320,6 +315,12 @@ pub trait TypedTool: Send + Sync {
     fn schema(&self) -> ToolSchema;
     fn effect_class(&self) -> EffectClass;
 
+    /// Optional opt-in idempotency key for in-session deduplication via [`IdempotencyCache`].
+    /// Return `None` (default) when the tool manages its own idempotency or should always run.
+    fn idempotency_key(&self, _input: &Self::Input) -> Option<String> {
+        None
+    }
+
     async fn execute(
         &self,
         input: Self::Input,
@@ -353,6 +354,11 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
         self.0.effect_class().default_contract()
     }
 
+    fn idempotency_key(&self, arguments: &Value) -> Option<String> {
+        let input: T::Input = serde_json::from_value(arguments.clone()).ok()?;
+        self.0.idempotency_key(&input)
+    }
+
     async fn call(&self, arguments: Value, sandbox: &Sandbox) -> ToolResult {
         let input: T::Input = match serde_json::from_value(arguments) {
             Ok(v) => v,
@@ -360,7 +366,10 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
                 return ToolFailure::invalid_args(self.0.name(), e.to_string()).into_tool_result();
             }
         };
-        let ctx = ToolContext::default();
+        let ctx = ToolContext {
+            budget: OutputBudget::new(crate::tools::files::current_read_budget()),
+            mode: InvocationMode::Direct,
+        };
         match self.0.execute(input, &ctx, sandbox).await {
             Ok(out) => out.into_tool_result(),
             Err(fail) => fail.into_tool_result(),
@@ -368,15 +377,27 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
     }
 }
 
-/// Strip Bee's leading `[Bee receipt: ...]\n` (or legacy `[receipt ...]\n`) banner so codemode
-/// scripts never have to parse harness framing out of tool text or JSON payloads.
-pub fn strip_receipt_banner(text: &str) -> &str {
-    if text.starts_with("[Bee receipt: ") || text.starts_with("[receipt ") {
-        if let Some(nl) = text.find('\n') {
-            return &text[nl + 1..];
-        }
+/// Strip Bee's leading `[Bee receipt: <id>; ...]\n` (or legacy `[receipt <id>]\n`) banner ONLY
+/// when `receipt_id` is present and matches the header line, so real file content starting with
+/// `[receipt ` is never eaten.
+pub fn strip_receipt_banner<'a>(text: &'a str, receipt_id: Option<&str>) -> &'a str {
+    let Some(id) = receipt_id else {
+        return text;
+    };
+    let Some((first_line, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let matches_bee = first_line
+        .strip_prefix("[Bee receipt: ")
+        .is_some_and(|s| s.starts_with(id));
+    let matches_legacy = first_line
+        .strip_prefix("[receipt ")
+        .is_some_and(|s| s.starts_with(id));
+    if matches_bee || matches_legacy {
+        rest
+    } else {
+        text
     }
-    text
 }
 
 /// Extract clean structured data from a [`ToolResult`] for codemode consumers.
@@ -385,12 +406,12 @@ pub fn strip_receipt_banner(text: &str) -> &str {
 /// 1. Explicit `result.data` set by a typed/upgraded tool.
 /// 2. If the receipt-stripped `content` is itself valid JSON object/array (common across `siem_*`,
 ///    `list_findings`, `ast_grep`, `cvss`, `git_log`, `hunt_*`), parse and surface it directly.
-/// 3. Otherwise `None` (the script still receives `content` cleanly without the receipt banner).
+/// 3. Otherwise `None` (the script still receives `text` cleanly without the receipt banner).
 pub fn structured_data_for_codemode(result: &ToolResult) -> Option<Value> {
     if let Some(data) = &result.data {
         return Some(data.clone());
     }
-    let clean = strip_receipt_banner(&result.content).trim();
+    let clean = strip_receipt_banner(&result.content, result.receipt_id.as_deref()).trim();
     if (clean.starts_with('{') && clean.ends_with('}'))
         || (clean.starts_with('[') && clean.ends_with(']'))
     {
@@ -404,10 +425,10 @@ pub fn structured_data_for_codemode(result: &ToolResult) -> Option<Value> {
 /// Format a [`ToolResult`] into the clean, typed object delivered to codemode scripts
 /// (`tools.<name>(args)` / `call_tool(name, args)`).
 ///
-/// Preserves legacy `content` and `is_error` fields while adding `ok`, structured `data`,
-/// `changed`, `next_cursor`, and typed `failure`.
+/// Preserves legacy `content` and `is_error` fields while adding `ok`, receipt-stripped `text`,
+/// structured `data`, `changed`, `next_cursor`, and typed `failure`.
 pub fn format_codemode_result(result: &ToolResult) -> Value {
-    let clean_content = strip_receipt_banner(&result.content);
+    let clean_content = strip_receipt_banner(&result.content, result.receipt_id.as_deref());
     let data = structured_data_for_codemode(result);
     let mut obj = serde_json::Map::new();
     obj.insert("ok".into(), Value::Bool(!result.is_error));
@@ -440,14 +461,20 @@ pub fn format_codemode_result(result: &ToolResult) -> Value {
     Value::Object(obj)
 }
 
-/// Bounded in-session idempotency cache for [`EffectClass::IdempotentAppend`] tools.
+#[derive(Default)]
+struct CacheInner {
+    order: VecDeque<(String, String)>,
+    entries: HashMap<(String, String), ToolResult>,
+}
+
+/// Bounded FIFO in-session idempotency cache for tools that explicitly opt in via
+/// [`Tool::idempotency_key`].
 ///
-/// Keyed by `(tool_name, canonical_arguments_json)`. Identical successful repeat calls within the
-/// same session return the cached result marked `changed = Some(false)` instead of creating
-/// duplicate side effects.
+/// Cache hits return the original recorded result (including its original `receipt_id`, without
+/// minting a new evidence receipt) marked `changed = Some(false)`.
 #[derive(Default)]
 pub struct IdempotencyCache {
-    entries: Mutex<BTreeMap<(String, String), ToolResult>>,
+    inner: Mutex<CacheInner>,
 }
 
 impl IdempotencyCache {
@@ -457,38 +484,36 @@ impl IdempotencyCache {
         Self::default()
     }
 
-    fn key(name: &str, args: &Value) -> Option<(String, String)> {
-        let canonical = canonical_json_string(args);
-        Some((name.to_string(), canonical))
-    }
-
-    pub fn lookup(&self, name: &str, args: &Value) -> Option<ToolResult> {
-        let key = Self::key(name, args)?;
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&key).cloned().map(|mut res| {
+    pub fn lookup(&self, name: &str, key: &str) -> Option<ToolResult> {
+        let lookup_key = (name.to_string(), key.to_string());
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(&lookup_key).cloned().map(|mut res| {
             res.changed = Some(false);
             res
         })
     }
 
-    pub fn record(&self, name: &str, args: &Value, result: &ToolResult) {
+    pub fn record(&self, name: &str, key: &str, result: &ToolResult) {
         if result.is_error {
             return;
         }
-        let Some(key) = Self::key(name, args) else {
-            return;
-        };
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&key) {
-            if let Some(oldest) = guard.keys().next().cloned() {
-                guard.remove(&oldest);
+        let cache_key = (name.to_string(), key.to_string());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.entries.contains_key(&cache_key) {
+            if guard.entries.len() >= Self::MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.entries.remove(&oldest);
+                }
             }
+            guard.order.push_back(cache_key.clone());
         }
-        guard.insert(key, result.clone());
+        guard.entries.insert(cache_key, result.clone());
     }
 }
 
-fn canonical_json_string(val: &Value) -> String {
+/// Produce a deterministic canonical JSON string (sorted object keys) for tools implementing
+/// [`Tool::idempotency_key`].
+pub fn canonical_json_string(val: &Value) -> String {
     match val {
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
@@ -528,12 +553,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn effect_class_derives_contract_parallelism_and_codemode_eligibility() {
+    fn effect_class_derives_parallelism_and_codemode_eligibility_fail_closed() {
+        assert_eq!(EffectClass::default(), EffectClass::SessionControl);
         assert!(EffectClass::PureRead.codemode_eligible());
         assert!(EffectClass::PureRead.default_parallel_safe());
         assert!(matches!(
             EffectClass::PureRead.default_contract().recovery,
-            RecoveryPolicy::RetrySafe { .. }
+            RecoveryPolicy::NeverReplay
         ));
         assert!(EffectClass::ConvergentWrite.codemode_eligible());
         assert!(!EffectClass::ConvergentWrite.default_parallel_safe());
@@ -543,8 +569,10 @@ mod tests {
     }
 
     #[test]
-    fn format_codemode_result_strips_receipt_banner_and_promotes_structured_data() {
-        let mut res = ToolResult::ok("[receipt sha256:abc]\n{\"matches\": [\"a.rs\"]}");
+    fn format_codemode_result_strips_matching_receipt_banner_only() {
+        let mut res = ToolResult::ok(
+            "[Bee receipt: sha256:abc; records tool output, not verification]\n{\"matches\": [\"a.rs\"]}",
+        );
         res.receipt_id = Some("sha256:abc".into());
         res.changed = Some(false);
         let formatted = format_codemode_result(&res);
@@ -554,20 +582,32 @@ mod tests {
         assert_eq!(formatted["receipt_id"], json!("sha256:abc"));
         assert_eq!(formatted["text"], json!("{\"matches\": [\"a.rs\"]}"));
         assert_eq!(formatted["data"], json!({ "matches": ["a.rs"] }));
+
+        // Without a matching receipt_id, real file content starting with `[receipt ` is preserved.
+        let unreceipted = ToolResult::ok("[receipt literal header]\nbody");
+        let unreceipted_fmt = format_codemode_result(&unreceipted);
+        assert_eq!(
+            unreceipted_fmt["text"],
+            json!("[receipt literal header]\nbody")
+        );
     }
 
     #[test]
-    fn idempotency_cache_deduplicates_canonical_json_keys_and_marks_unchanged() {
+    fn idempotency_cache_deduplicates_by_key_and_preserves_receipt() {
         let cache = IdempotencyCache::new();
         let mut first = ToolResult::ok("recorded f-1");
         first.changed = Some(true);
-        cache.record("record_finding", &json!({ "b": 2, "a": 1 }), &first);
+        first.receipt_id = Some("sha256:orig".into());
+        let k1 = canonical_json_string(&json!({ "b": 2, "a": 1 }));
+        cache.record("record_finding", &k1, &first);
 
+        let k2 = canonical_json_string(&json!({ "a": 1, "b": 2 }));
         let hit = cache
-            .lookup("record_finding", &json!({ "a": 1, "b": 2 }))
+            .lookup("record_finding", &k2)
             .expect("canonical key order hits cache");
         assert_eq!(hit.content, "recorded f-1");
         assert_eq!(hit.changed, Some(false));
+        assert_eq!(hit.receipt_id.as_deref(), Some("sha256:orig"));
     }
 
     #[test]

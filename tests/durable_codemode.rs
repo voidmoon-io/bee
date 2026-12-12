@@ -28,6 +28,9 @@ impl Tool for Read {
     fn name(&self) -> &'static str {
         "read_file"
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
@@ -61,12 +64,32 @@ fn model(source: &str) -> MockModel {
             Turn::calls(vec![ToolCall {
                 id: "outer".into(),
                 name: "codemode".into(),
-                arguments: json!({"source":source}),
+                arguments: json!({"source": source, "language": "python"}),
                 signature: None,
             }])
         }
     })
     .with_id("codemode-fixture")
+}
+fn ts_model(source: &str) -> MockModel {
+    let source = source.to_string();
+    MockModel::from_fn(move |conversation| {
+        if conversation
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::ToolResult { .. }))
+        {
+            Turn::text("done")
+        } else {
+            Turn::calls(vec![ToolCall {
+                id: "outer".into(),
+                name: "codemode".into(),
+                arguments: json!({"source": source}),
+                signature: None,
+            }])
+        }
+    })
+    .with_id("codemode-ts-fixture")
 }
 const TWO: &str = "a = call_tool('read_file', {})\nb = call_tool('read_file', {'previous': a['content']})\n[a['content'], b['content']]";
 async fn open(path: &std::path::Path, observer: Option<Arc<dyn Observer>>) -> Arc<Session> {
@@ -383,6 +406,9 @@ impl Tool for Block {
     fn name(&self) -> &'static str {
         "read_file"
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
+    }
     fn schema(&self) -> ToolSchema {
         Read(self.0.clone()).schema()
     }
@@ -614,6 +640,9 @@ impl Tool for ChangedRead {
     fn name(&self) -> &'static str {
         "read_file"
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
+    }
     fn schema(&self) -> ToolSchema {
         Read(self.0.clone()).schema()
     }
@@ -685,6 +714,9 @@ struct WriteFixture {
 impl Tool for WriteFixture {
     fn name(&self) -> &'static str {
         "write_file"
+    }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::ConvergentWrite
     }
     fn schema(&self) -> ToolSchema {
         let mut schema = bee::tools::files::WriteFile.schema();
@@ -1558,6 +1590,9 @@ impl Tool for Overlap {
     fn name(&self) -> &'static str {
         "read_file"
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
+    }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
@@ -1872,6 +1907,9 @@ impl Tool for MockMcpTool {
     fn name(&self) -> &'static str {
         self.name
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::ExternalEffect
+    }
     fn mcp_server(&self) -> Option<&str> {
         Some(self.server)
     }
@@ -2166,15 +2204,16 @@ async fn typescript_codemode_runs_tools_namespace_and_promise_all_durably() {
 
     let source = format!(
         r#"
-        interface Summary {{ first: string; pair: string[]; }}
+        interface Summary {{ first: string; firstPath: string; pair: string[]; }}
         const first = await tools.read_file({{ path: {} }});
         const [a, b] = await Promise.all([
             tools.read_file({{ path: {} }}),
             tools.read_file({{ path: {} }}),
         ]);
         const out: Summary = {{
-            first: String(first.data.text).trim(),
-            pair: [String(a.data.text).trim(), String(b.data.text).trim()],
+            first: first.text.trim(),
+            firstPath: first.data.path,
+            pair: [a.text.trim(), b.text.trim()],
         }};
         return out;
         "#,
@@ -2191,7 +2230,7 @@ async fn typescript_codemode_runs_tools_namespace_and_promise_all_durably() {
             Some("go"),
             "system",
             limits(),
-            &model(&source),
+            &ts_model(&source),
             &mut reg,
             &mut Sandbox::host(vec![]),
             &Output,
@@ -2207,9 +2246,11 @@ async fn typescript_codemode_runs_tools_namespace_and_promise_all_durably() {
         body["value"],
         json!({
             "first": "alpha-line",
+            "firstPath": a_path,
             "pair": ["alpha-line", "beta-line"],
         })
     );
+    assert_eq!(body["language"], json!("ts"));
     // 3 inner read_file calls + 1 outer codemode call, all with receipts on the inner reads.
     assert_eq!(report.turns[0].calls.len(), 4);
     assert!(report.turns[0].calls[..3]
@@ -2220,17 +2261,29 @@ async fn typescript_codemode_runs_tools_namespace_and_promise_all_durably() {
 #[tokio::test]
 async fn typescript_codemode_works_in_memory_with_structured_file_and_search_data() {
     let root = tempfile::tempdir().unwrap();
-    let file_path = root.path().join("sample.rs");
+    // Filename intentionally contains "unchanged" (H4) and `[slug]` dir (H4) + literal cursor text!
+    let file_path = root.path().join("unchanged.rs");
+    let bracket_dir = root.path().join("[slug]");
+    std::fs::create_dir_all(&bracket_dir).unwrap();
+    let bracket_file = bracket_dir.join("page.tsx");
+    std::fs::write(&bracket_file, "continue with offset=99\n").unwrap();
+
     let source = format!(
         r#"
         const w = await tools.write_file({{ path: {}, content: "fn hello() {{}}\nfn world() {{}}\n" }});
+        const w2 = await tools.write_file({{ path: {}, content: "fn hello() {{}}\nfn world() {{}}\n" }});
         const e1 = await tools.edit_file({{ path: {}, old_string: "fn hello()", new_string: "fn hi()" }});
         const e2 = await tools.edit_file({{ path: {}, old_string: "fn hello()", new_string: "fn hi()" }});
+        const r = await tools.read_file({{ path: {} }});
+        const g = await tools.glob({{ pattern: "*.tsx", path: {} }});
         const s = await tools.search({{ pattern: "fn hi", path: {} }});
         return {{
-            wrote: w.changed,
+            wrote_first: w.changed,
+            wrote_repeat: w2.changed,
             edited_first: e1.changed,
             edited_repeat: e2.changed,
+            read_next_offset: r.data.next_offset,
+            glob_paths: g.data.paths,
             hits: s.data.count,
             first_line: s.data.matches[0].line,
         }};
@@ -2238,6 +2291,9 @@ async fn typescript_codemode_works_in_memory_with_structured_file_and_search_dat
         json!(file_path),
         json!(file_path),
         json!(file_path),
+        json!(file_path),
+        json!(bracket_file),
+        json!(root.path()),
         json!(root.path()),
     );
     let registry = bee::tools::registry_for(
@@ -2245,6 +2301,7 @@ async fn typescript_codemode_works_in_memory_with_structured_file_and_search_dat
             "write_file".into(),
             "edit_file".into(),
             "read_file".into(),
+            "glob".into(),
             "search".into(),
             "codemode".into(),
         ],
@@ -2262,11 +2319,90 @@ async fn typescript_codemode_works_in_memory_with_structured_file_and_search_dat
     assert_eq!(
         result.data,
         Some(json!({
-            "wrote": true,
+            "wrote_first": true,
+            "wrote_repeat": false,
             "edited_first": true,
             "edited_repeat": false,
+            "read_next_offset": null,
+            "glob_paths": [bracket_file],
             "hits": 1,
             "first_line": 1,
         }))
+    );
+}
+
+#[tokio::test]
+async fn in_memory_codemode_enforces_before_tool_call_deny_hooks() {
+    use bee::call::{run_call, CallInput, Escalation, TimeoutPolicy};
+    use bee::grants::escalate::LoopEscalation;
+    use bee::grants::{ActivePolicy, Ttl};
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::operator::{NullOutput, Operator};
+    use bee::sandbox::CallOrigin;
+    use std::time::Duration;
+
+    struct DenyBash;
+    #[async_trait::async_trait]
+    impl LoopHook for DenyBash {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            kind == StepEventKind::BeforeToolCall
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c) if c.name == "bash" => {
+                    Flow::Deny("bash blocked by hook".into())
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let policy: bee_core::Policy =
+        toml::from_str("name = \"hook-test\"\nmode = \"observe\"\n").unwrap();
+    let loop_esc = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy.clone(),
+        hooks: vec![Box::new(DenyBash)],
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(policy.clone(), policy).unwrap();
+    let mut sandbox = Sandbox::host(vec![]);
+    let mut reg = bee::tools::registry_for(&["bash".into(), "codemode".into()], None);
+
+    let call = ToolCall {
+        id: "cm-hook".into(),
+        name: "codemode".into(),
+        arguments: json!({
+            "source": "const r = await tools.bash({ command: 'echo should-not-run' }); return { ok: r.ok, kind: r.failure?.kind, text: r.text };"
+        }),
+        signature: None,
+    };
+    let outcome = run_call(
+        CallInput {
+            call: &call,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(15)),
+        },
+        &mut sandbox,
+        &mut reg,
+        Some(Escalation {
+            config: &loop_esc,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+    assert!(!outcome.result.is_error, "{}", outcome.result.content);
+    let data = outcome.result.data.expect("structured TS return value");
+    assert_eq!(data["ok"], json!(false));
+    assert_eq!(data["kind"], json!("not_granted"));
+    assert!(
+        data["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refused by hook: bash blocked by hook"),
+        "{data:?}"
     );
 }

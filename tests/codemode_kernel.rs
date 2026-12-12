@@ -170,7 +170,7 @@ fn model(source: &str) -> MockModel {
             Turn::calls(vec![ToolCall {
                 id: "outer".into(),
                 name: "codemode".into(),
-                arguments: json!({"source":source}),
+                arguments: json!({"source": source, "language": "python"}),
                 signature: None,
             }])
         }
@@ -724,6 +724,9 @@ impl Tool for WriteFixture {
     fn name(&self) -> &'static str {
         "write_file"
     }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::ConvergentWrite
+    }
     fn schema(&self) -> bee::provider::ToolSchema {
         let mut schema = bee::tools::files::WriteFile.schema();
         schema.name = self.name().into();
@@ -1175,6 +1178,9 @@ struct BarrierRead {
 impl Tool for BarrierRead {
     fn name(&self) -> &'static str {
         "read_file"
+    }
+    fn effect_class(&self) -> bee::tools::EffectClass {
+        bee::tools::EffectClass::PureRead
     }
     fn schema(&self) -> bee::provider::ToolSchema {
         bee::tools::files::ReadFile.schema()

@@ -695,95 +695,139 @@ async fn run_call_inner(
     input: CallInput<'_>,
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
-    mut esc: Option<Escalation<'_>>,
+    esc: Option<Escalation<'_>>,
     delegator: Option<&crate::delegate::Delegator<'_>>,
     sink: Option<&ToolOutputSink<'_>>,
     deadline: Instant,
     timeout_message: &str,
     outcome: &mut CallOutcome,
 ) {
-    let tc = input.call;
-    if registry.is_codemode_only(&tc.name) {
-        outcome.result = ToolResult::error(format!(
-            "tool '{}' is configured as codemode-only; call it inside a codemode script",
-            tc.name
-        ));
-        return;
-    }
-    let ctx = CallContext {
-        call_id: tc.id.clone(),
-        turn: input.turn,
-        origin: input.origin,
-    };
+    run_call_inner_scoped(
+        input,
+        sandbox,
+        registry,
+        esc,
+        delegator,
+        sink,
+        deadline,
+        timeout_message,
+        outcome,
+        false,
+    )
+    .await;
+}
 
-    // 1. Before the call: a hook may refuse it, and then it never runs (FR-031); or ask for a grant
-    //    (a loaded skill's `requires`), and the call then runs under the possibly-widened scope.
-    if let Some(e) = esc.as_mut() {
-        match before_call(e, tc, sandbox, registry).await {
-            Before::Stopped(reason) => {
-                *outcome = stopped(reason, false, true);
-                return;
-            }
-            Before::Refused(reason) => {
-                outcome.result = ToolResult::refused_by_hook(&reason);
-                outcome.refused_by_hook = Some(reason);
-                return;
-            }
-
-            Before::Run(Some(rec)) => outcome.escalations.push(rec),
-            Before::Run(None) => {}
+#[allow(clippy::too_many_arguments)]
+fn run_call_inner_scoped<'a, 'e: 'a>(
+    input: CallInput<'a>,
+    sandbox: &'a mut Sandbox,
+    registry: &'a mut ToolRegistry,
+    mut esc: Option<Escalation<'e>>,
+    delegator: Option<&'a crate::delegate::Delegator<'a>>,
+    sink: Option<&'a ToolOutputSink<'a>>,
+    deadline: Instant,
+    timeout_message: &'a str,
+    outcome: &'a mut CallOutcome,
+    from_codemode: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let tc = input.call;
+        if !from_codemode && registry.is_codemode_only(&tc.name) {
+            outcome.result = ToolResult::error(format!(
+                "tool '{}' is configured as codemode-only; call it inside a codemode script",
+                tc.name
+            ));
+            return;
         }
-    }
+        let origin = input.origin.clone();
+        let ctx = CallContext {
+            call_id: tc.id.clone(),
+            turn: input.turn,
+            origin: input.origin,
+        };
 
-    // 2–3. Open the call — attributing what it spawns, and any retry, to it — run it, collect.
-    //    A call to an MCP tool owns the events of that server's own process (FR-027).
-    let server = registry.mcp_server(&tc.name).map(str::to_string);
-    let server = server.as_deref();
-    sandbox.begin_call(ctx.clone()).await;
-    (outcome.result, outcome.timed_out) =
-        attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
-    sandbox.settle().await;
-    outcome.audit = sandbox.drain_audit(server);
+        // 1. Before the call: a hook may refuse it, and then it never runs (FR-031); or ask for a grant
+        //    (a loaded skill's `requires`), and the call then runs under the possibly-widened scope.
+        if let Some(e) = esc.as_mut() {
+            match before_call(e, tc, sandbox, registry).await {
+                Before::Stopped(reason) => {
+                    *outcome = stopped(reason, false, true);
+                    return;
+                }
+                Before::Refused(reason) => {
+                    outcome.result = ToolResult::refused_by_hook(&reason);
+                    outcome.refused_by_hook = Some(reason);
+                    return;
+                }
 
-    // 4. A kernel denial may be escalated — a grant scoped to the denied resource — and the call
-    //    retried once, inside the same open call.
-    if let (Some(e), Some((op, target, access))) = (esc.as_mut(), first_denial(&outcome.audit)) {
-        let decision = reactive(e, &op, &target, access.as_deref(), tc, sandbox, registry).await;
-        if let Err(reason) = &decision {
-            outcome.terminated = Some(reason.clone());
+                Before::Run(Some(rec)) => outcome.escalations.push(rec),
+                Before::Run(None) => {}
+            }
         }
-        if let Ok(Some(rec)) = decision {
-            let granted = rec.outcome.is_granted();
-            outcome.escalations.push(rec);
-            if granted && !left(deadline).is_zero() {
-                let (r, t) =
-                    attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
-                sandbox.settle().await;
-                let retry_audit = sandbox.drain_audit(server);
-                if t {
-                    // FR-025: the abandoned retry does not replace the attempt that stands. Its
-                    // kernel events are still this call's.
-                    outcome.timed_out = true;
-                    outcome.audit.extend(retry_audit);
-                } else {
-                    outcome.denied_attempt_audit =
-                        std::mem::replace(&mut outcome.audit, retry_audit);
-                    outcome.result = r;
-                    outcome.retried = true;
+
+        // In-memory codemode routes every inner tool call through `run_call_inner_scoped` so
+        // `BeforeToolCall`/`AfterToolResult` hooks and per-call escalation apply to each inner
+        // call individually, and an escalation never replays earlier script side effects.
+        if tc.name == "codemode" && registry.contains("codemode") {
+            let mut budget = crate::tools::codemode::InMemoryBudget::new();
+            let meta = CodemodeCallMeta {
+                call_id: tc.id.clone(),
+                turn: input.turn,
+                origin,
+                timeout: input.timeout,
+            };
+            let res = run_codemode_in_call(
+                &meta,
+                tc.arguments.clone(),
+                sandbox,
+                registry,
+                &mut esc,
+                deadline,
+                timeout_message,
+                outcome,
+                1,
+                &mut budget,
+            )
+            .await;
+            outcome.result = res;
+            if outcome.terminated.is_none() {
+                if let Some(e) = esc.as_mut() {
+                    if let Err(reason) = crate::grants::escalate::lifecycle_step(
+                        e.config,
+                        e.active,
+                        StepEvent::AfterToolResult {
+                            call: tc,
+                            result: &outcome.result,
+                            audit: &outcome.audit,
+                        },
+                        sandbox,
+                        registry,
+                    )
+                    .await
+                    {
+                        outcome.terminated = Some(reason);
+                    }
                 }
             }
+            return;
         }
-    }
 
-    // 5. Close the call.
-    outcome.proxy_events = sandbox.end_call().await;
+        // 2–3. Open the call — attributing what it spawns, and any retry, to it — run it, collect.
+        //    A call to an MCP tool owns the events of that server's own process (FR-027).
+        let server = registry.mcp_server(&tc.name).map(str::to_string);
+        let server = server.as_deref();
+        sandbox.begin_call(ctx.clone()).await;
+        (outcome.result, outcome.timed_out) =
+            attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
+        sandbox.settle().await;
+        outcome.audit = sandbox.drain_audit(server);
 
-    // 6. A proxy refusal may become a consented target-scope widening, and the call is retried once
-    //    in a new call — unless a kernel retry already spent the one retry.
-    #[cfg(feature = "intercept")]
-    if !outcome.retried && outcome.terminated.is_none() && !outcome.timed_out {
-        if let Some(e) = esc.as_mut() {
-            let decision = proxy_refusal(e, &outcome.proxy_events, tc, sandbox, registry).await;
+        // 4. A kernel denial may be escalated — a grant scoped to the denied resource — and the call
+        //    retried once, inside the same open call.
+        if let (Some(e), Some((op, target, access))) = (esc.as_mut(), first_denial(&outcome.audit))
+        {
+            let decision =
+                reactive(e, &op, &target, access.as_deref(), tc, sandbox, registry).await;
             if let Err(reason) = &decision {
                 outcome.terminated = Some(reason.clone());
             }
@@ -791,94 +835,455 @@ async fn run_call_inner(
                 let granted = rec.outcome.is_granted();
                 outcome.escalations.push(rec);
                 if granted && !left(deadline).is_zero() {
-                    sandbox.begin_call(ctx.clone()).await;
                     let (r, t) =
                         attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink).await;
                     sandbox.settle().await;
                     let retry_audit = sandbox.drain_audit(server);
-                    let retry_proxy = sandbox.end_call().await;
                     if t {
-                        // FR-025: as for a kernel retry, the attempt before stands; the abandoned
-                        // retry's events are still this call's.
+                        // FR-025: the abandoned retry does not replace the attempt that stands. Its
+                        // kernel events are still this call's.
                         outcome.timed_out = true;
                         outcome.audit.extend(retry_audit);
-                        outcome.proxy_events.extend(retry_proxy);
                     } else {
                         outcome.denied_attempt_audit =
                             std::mem::replace(&mut outcome.audit, retry_audit);
-                        outcome.denied_attempt_proxy_events =
-                            std::mem::replace(&mut outcome.proxy_events, retry_proxy);
                         outcome.result = r;
                         outcome.retried = true;
                     }
                 }
             }
         }
-    }
 
-    // 7. The proxy scope's kernel events, only now — after escalation, which they must never drive —
-    //    then tool-scope events that reached the ring since the last drain, which belong here, not to
-    //    the next call (FR-022, FR-023).
-    outcome.proxy_audit = sandbox.drain_sidecar_audit();
-    outcome.audit.extend(sandbox.drain_audit(server));
+        // 5. Close the call.
+        outcome.proxy_events = sandbox.end_call().await;
 
-    // 8. A delegation the call asked for (018): run the subagent, in its own scope, and put its
-    //    report in the call's place. The parent's own call is closed and drained by now, so nothing
-    //    the child does can land in it.
-    if let Some(req) = outcome.result.delegate.take() {
-        match delegator {
-            Some(d) if d.defer => {
-                // The child is derived from what the session holds now, as if it ran now.
-                outcome.pending_delegation = Some(Box::new(crate::delegate::PendingDelegation {
-                    request: req,
-                    call_id: tc.id.clone(),
-                    policy: esc.as_ref().map(|e| e.active.active().clone()),
-                }));
+        // 6. A proxy refusal may become a consented target-scope widening, and the call is retried once
+        //    in a new call — unless a kernel retry already spent the one retry.
+        #[cfg(feature = "intercept")]
+        if !outcome.retried && outcome.terminated.is_none() && !outcome.timed_out {
+            if let Some(e) = esc.as_mut() {
+                let decision = proxy_refusal(e, &outcome.proxy_events, tc, sandbox, registry).await;
+                if let Err(reason) = &decision {
+                    outcome.terminated = Some(reason.clone());
+                }
+                if let Ok(Some(rec)) = decision {
+                    let granted = rec.outcome.is_granted();
+                    outcome.escalations.push(rec);
+                    if granted && !left(deadline).is_zero() {
+                        sandbox.begin_call(ctx.clone()).await;
+                        let (r, t) =
+                            attempt(tc, &*sandbox, &*registry, deadline, timeout_message, sink)
+                                .await;
+                        sandbox.settle().await;
+                        let retry_audit = sandbox.drain_audit(server);
+                        let retry_proxy = sandbox.end_call().await;
+                        if t {
+                            // FR-025: as for a kernel retry, the attempt before stands; the abandoned
+                            // retry's events are still this call's.
+                            outcome.timed_out = true;
+                            outcome.audit.extend(retry_audit);
+                            outcome.proxy_events.extend(retry_proxy);
+                        } else {
+                            outcome.denied_attempt_audit =
+                                std::mem::replace(&mut outcome.audit, retry_audit);
+                            outcome.denied_attempt_proxy_events =
+                                std::mem::replace(&mut outcome.proxy_events, retry_proxy);
+                            outcome.result = r;
+                            outcome.retried = true;
+                        }
+                    }
+                }
             }
-            Some(d) => {
-                let done = crate::delegate::run(
-                    d,
-                    &req,
-                    crate::delegate::ParentView {
-                        policy: esc.as_ref().map(|e| e.active.active()),
-                        registry: &*registry,
-                        sandbox: &*sandbox,
-                        deadline,
-                        call_id: &tc.id,
-                    },
-                )
-                .await;
-                outcome.result = done.result;
-                outcome.delegation = Some(Box::new(done.record));
-            }
-            None => {
-                outcome.result = ToolResult::error(format!(
+        }
+
+        // 7. The proxy scope's kernel events, only now — after escalation, which they must never drive —
+        //    then tool-scope events that reached the ring since the last drain, which belong here, not to
+        //    the next call (FR-022, FR-023).
+        outcome.proxy_audit = sandbox.drain_sidecar_audit();
+        outcome.audit.extend(sandbox.drain_audit(server));
+
+        // 8. A delegation the call asked for (018): run the subagent, in its own scope, and put its
+        //    report in the call's place. The parent's own call is closed and drained by now, so nothing
+        //    the child does can land in it.
+        if let Some(req) = outcome.result.delegate.take() {
+            match delegator {
+                Some(d) if d.defer => {
+                    // The child is derived from what the session holds now, as if it ran now.
+                    outcome.pending_delegation =
+                        Some(Box::new(crate::delegate::PendingDelegation {
+                            request: req,
+                            call_id: tc.id.clone(),
+                            policy: esc.as_ref().map(|e| e.active.active().clone()),
+                        }));
+                }
+                Some(d) => {
+                    let done = crate::delegate::run(
+                        d,
+                        &req,
+                        crate::delegate::ParentView {
+                            policy: esc.as_ref().map(|e| e.active.active()),
+                            registry: &*registry,
+                            sandbox: &*sandbox,
+                            deadline,
+                            call_id: &tc.id,
+                        },
+                    )
+                    .await;
+                    outcome.result = done.result;
+                    outcome.delegation = Some(Box::new(done.record));
+                }
+                None => {
+                    outcome.result = ToolResult::error(format!(
                     "{}: delegation is not available here (only a direct tool call can delegate)",
                     tc.name
                 ));
+                }
             }
         }
+
+        if outcome.terminated.is_none() {
+            if let Some(e) = esc.as_mut() {
+                if let Err(reason) = crate::grants::escalate::lifecycle_step(
+                    e.config,
+                    e.active,
+                    StepEvent::AfterToolResult {
+                        call: tc,
+                        result: &outcome.result,
+                        audit: &outcome.audit,
+                    },
+                    sandbox,
+                    registry,
+                )
+                .await
+                {
+                    outcome.terminated = Some(reason);
+                }
+            }
+        }
+    })
+}
+
+struct CodemodeCallMeta {
+    call_id: String,
+    turn: u32,
+    origin: CallOrigin,
+    timeout: TimeoutPolicy,
+}
+
+fn finish_codemode_result(mut res: ToolResult, taint: crate::provider::Provenance) -> ToolResult {
+    crate::tools::codemode::merge_provenance(&mut res.provenance, &taint);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_codemode_in_call<'a, 'e: 'a>(
+    outer: &'a CodemodeCallMeta,
+    arguments: serde_json::Value,
+    sandbox: &'a mut Sandbox,
+    registry: &'a mut ToolRegistry,
+    esc: &'a mut Option<Escalation<'e>>,
+    deadline: Instant,
+    timeout_message: &'a str,
+    outcome: &'a mut CallOutcome,
+    depth: usize,
+    budget: &'a mut crate::tools::codemode::InMemoryBudget,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+    Box::pin(async move {
+        use crate::script::{self, Request, Response, MAX_BATCH_CALLS};
+        use crate::tools::codemode::{parse_args, MAX_DEPTH, MAX_RUNS};
+        use crate::tools::runtime::{format_codemode_result, ToolFailure};
+
+        if depth > MAX_DEPTH {
+            return finish_codemode_result(
+                ToolFailure::precondition(
+                    format!("codemode nesting depth exceeded (max {MAX_DEPTH})"),
+                    "Flatten nested codemode calls into a single script.",
+                )
+                .into_tool_result(),
+                crate::provider::Provenance::Harness,
+            );
+        }
+        let parsed = match parse_args(&arguments) {
+            Ok(p) => p,
+            Err(fail) => {
+                return finish_codemode_result(
+                    fail.into_tool_result(),
+                    crate::provider::Provenance::Harness,
+                );
+            }
+        };
+        let tool_names: Vec<String> = registry
+            .codemode_catalog()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut request = Request::Start {
+            source: parsed.source,
+            inputs: parsed.inputs,
+            visual: false,
+            tools: tool_names,
+        };
+        let mut taint = crate::provider::Provenance::Harness;
+
+        loop {
+            if Instant::now() >= deadline {
+                outcome.timed_out = true;
+                return finish_codemode_result(ToolResult::error(timeout_message), taint);
+            }
+            if budget.runs >= MAX_RUNS {
+                return finish_codemode_result(
+                    ToolFailure::precondition(
+                        format!("codemode VM invocation budget exhausted (max {MAX_RUNS})"),
+                        "Batch tool calls with Promise.all or reduce script round-trips.",
+                    )
+                    .into_tool_result(),
+                    taint,
+                );
+            }
+            budget.runs += 1;
+
+            let exec_res = tokio::time::timeout_at(
+                deadline.into(),
+                script::execute(parsed.language, request, &*sandbox),
+            )
+            .await;
+            sandbox.settle().await;
+            outcome.audit.extend(sandbox.drain_audit(None));
+
+            let response = match exec_res {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(msg)) => {
+                    return finish_codemode_result(
+                        ToolFailure::execution_failed(format!("codemode: {msg}"), true)
+                            .into_tool_result(),
+                        taint,
+                    );
+                }
+                Err(_) => {
+                    outcome.timed_out = true;
+                    return finish_codemode_result(ToolResult::error(timeout_message), taint);
+                }
+            };
+
+            match response {
+                Response::Complete { value } => {
+                    let mut payload = serde_json::json!({
+                        "status": "completed",
+                        "language": parsed.language.label(),
+                        "value": value,
+                    });
+                    if parsed.language.is_deprecated() {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "deprecation_warning".into(),
+                                serde_json::Value::String(
+                                    "Python codemode is deprecated; prefer TypeScript (default)."
+                                        .into(),
+                                ),
+                            );
+                        }
+                    }
+                    let summary = serde_json::to_string(&payload).unwrap_or_default();
+                    let mut out = ToolResult::ok(summary);
+                    out.data = Some(value);
+                    return finish_codemode_result(out, taint);
+                }
+                Response::Error { message } => {
+                    return finish_codemode_result(
+                        ToolFailure::execution_failed(format!("codemode: {message}"), true)
+                            .into_tool_result(),
+                        taint,
+                    );
+                }
+                Response::Call {
+                    name,
+                    arguments,
+                    snapshot,
+                } => {
+                    let inner_res = dispatch_codemode_inner_call(
+                        outer,
+                        &name,
+                        arguments,
+                        sandbox,
+                        registry,
+                        esc,
+                        deadline,
+                        timeout_message,
+                        outcome,
+                        depth,
+                        budget,
+                        &mut taint,
+                    )
+                    .await;
+                    if outcome.terminated.is_some() {
+                        return finish_codemode_result(inner_res, taint);
+                    }
+                    let tools = registry
+                        .codemode_catalog()
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect();
+                    request = Request::Resume {
+                        snapshot,
+                        result: format_codemode_result(&inner_res),
+                        tools,
+                    };
+                }
+                Response::Batch { calls, snapshot } => {
+                    if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
+                        return finish_codemode_result(
+                            ToolFailure::invalid_args(
+                                "codemode",
+                                format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
+                            )
+                            .into_tool_result(),
+                            taint,
+                        );
+                    }
+                    let mut results = Vec::with_capacity(calls.len());
+                    for proposed in calls {
+                        let inner_res = dispatch_codemode_inner_call(
+                            outer,
+                            &proposed.name,
+                            proposed.arguments,
+                            sandbox,
+                            registry,
+                            esc,
+                            deadline,
+                            timeout_message,
+                            outcome,
+                            depth,
+                            budget,
+                            &mut taint,
+                        )
+                        .await;
+                        if outcome.terminated.is_some() {
+                            return finish_codemode_result(inner_res, taint);
+                        }
+                        results.push(format_codemode_result(&inner_res));
+                    }
+                    let tools = registry
+                        .codemode_catalog()
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect();
+                    request = Request::Resume {
+                        snapshot,
+                        result: serde_json::Value::Array(results),
+                        tools,
+                    };
+                }
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_codemode_inner_call<'e>(
+    outer: &CodemodeCallMeta,
+    name: &str,
+    arguments: serde_json::Value,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    esc: &mut Option<Escalation<'e>>,
+    deadline: Instant,
+    timeout_message: &str,
+    outcome: &mut CallOutcome,
+    depth: usize,
+    budget: &mut crate::tools::codemode::InMemoryBudget,
+    taint: &mut crate::provider::Provenance,
+) -> ToolResult {
+    use crate::tools::codemode::{merge_provenance, MAX_CALLS};
+    use crate::tools::runtime::ToolFailure;
+
+    if budget.calls >= MAX_CALLS {
+        return ToolFailure::precondition(
+            format!("codemode inner tool-call budget exhausted (max {MAX_CALLS})"),
+            "Narrow the script scope or batch fewer calls.",
+        )
+        .into_tool_result();
+    }
+    budget.calls += 1;
+
+    if name == "codemode" {
+        let res = run_codemode_in_call(
+            outer,
+            arguments,
+            sandbox,
+            registry,
+            esc,
+            deadline,
+            timeout_message,
+            outcome,
+            depth + 1,
+            budget,
+        )
+        .await;
+        merge_provenance(taint, &res.provenance);
+        return res;
     }
 
-    if outcome.terminated.is_none() {
-        if let Some(e) = esc.as_mut() {
-            if let Err(reason) = crate::grants::escalate::lifecycle_step(
-                e.config,
-                e.active,
-                StepEvent::AfterToolResult {
-                    call: tc,
-                    result: &outcome.result,
-                    audit: &outcome.audit,
-                },
-                sandbox,
-                registry,
-            )
-            .await
-            {
-                outcome.terminated = Some(reason);
-            }
-        }
+    if !registry.is_codemode_callable(name) {
+        return ToolFailure::not_granted(
+            format!("tool '{name}' is not available inside codemode"),
+            Some(
+                "Inspect the `tools` declaration in the codemode schema for available tools."
+                    .into(),
+            ),
+        )
+        .into_tool_result();
     }
+
+    let inner_call = ToolCall {
+        id: format!("{}/d{depth}-c{}", outer.call_id, budget.calls),
+        name: name.to_string(),
+        arguments,
+        signature: None,
+    };
+    let mut inner_outcome = stopped(timeout_message.to_string(), false, false);
+    let inner_input = CallInput {
+        call: &inner_call,
+        turn: outer.turn,
+        origin: outer.origin.clone(),
+        timeout: outer.timeout,
+    };
+    let reborrowed_esc = esc.as_mut().map(|e| Escalation {
+        config: e.config,
+        active: &mut *e.active,
+        lease_turn: e.lease_turn,
+    });
+    run_call_inner_scoped(
+        inner_input,
+        sandbox,
+        registry,
+        reborrowed_esc,
+        None,
+        None,
+        deadline,
+        timeout_message,
+        &mut inner_outcome,
+        true,
+    )
+    .await;
+
+    outcome.audit.extend(inner_outcome.audit);
+    outcome
+        .denied_attempt_audit
+        .extend(inner_outcome.denied_attempt_audit);
+    outcome.proxy_audit.extend(inner_outcome.proxy_audit);
+    outcome.proxy_events.extend(inner_outcome.proxy_events);
+    outcome
+        .denied_attempt_proxy_events
+        .extend(inner_outcome.denied_attempt_proxy_events);
+    outcome.escalations.extend(inner_outcome.escalations);
+    if inner_outcome.timed_out {
+        outcome.timed_out = true;
+    }
+    if let Some(reason) = inner_outcome.terminated {
+        outcome.terminated = Some(reason);
+    }
+    merge_provenance(taint, &inner_outcome.result.provenance);
+    inner_outcome.result
 }
 
 /// Time left before `deadline`.

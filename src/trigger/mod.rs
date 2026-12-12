@@ -16,8 +16,9 @@ pub mod validate;
 pub use cron::CronSchedule;
 pub use probe::{run_probe, ProbeError, ProbeResult, ProbeRunConfig, ProbeToolCall, ProbeVerdict};
 pub use runner::{
-    build_wake_envelope, tick, TickOptions, TickOutcome, TickReport, WakeContext, WakeOutcome,
+    build_wake_envelope, check_schedule_due, tick, TickOptions, TickOutcome, TickReport,
+    WakeContext, WakeOutcome,
 };
 pub use spec::{ProbeSpec, TriggerMeta, TriggerSpec, WakeSpec, PROBE_ALLOWED_TOOLS};
-pub use store::{TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore};
+pub use store::{TickHistoryEntry, TickOutcomeKind, TriggerLock, TriggerState, TriggerStore};
 pub use validate::{validate_trigger, validate_trigger_file, ValidateOptions, ValidationReport};

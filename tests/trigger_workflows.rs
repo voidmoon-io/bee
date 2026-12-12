@@ -704,3 +704,200 @@ async fn legacy_python_probes_still_work_via_language_field_and_py_extension() {
     assert!(!r2.llm_called);
     assert!(matches!(r2.outcome, TickOutcome::CheckedNoWake { .. }));
 }
+
+#[tokio::test]
+async fn per_minute_guard_prevents_duplicate_cron_ticks_within_same_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TriggerStore::open(dir.path().join("state")).unwrap();
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"min-guard\"\nschedule = \"* * * * *\"\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: false, reason: 'ok' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"noop\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+
+    // First tick at 10:00:05 runs the probe.
+    let first = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 0, 5),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first.outcome, TickOutcome::CheckedNoWake { .. }));
+
+    // Second tick in the same UTC minute (10:00:42) without --force is skipped.
+    let dup = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 0, 42),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(dup.outcome, TickOutcome::SkippedSchedule { .. }),
+        "second tick in same minute must skip: {:?}",
+        dup.outcome
+    );
+
+    // Next minute (10:01:00) runs again.
+    let next = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 10, 1, 0),
+            ..Default::default()
+        },
+        |_ctx| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(next.outcome, TickOutcome::CheckedNoWake { .. }));
+}
+
+#[tokio::test]
+async fn overlapping_ticks_are_serialized_by_flock_without_double_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TriggerStore::open(dir.path().join("state")).unwrap();
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"lock-test\"\nevent = \"ci.failed\"\ncooldown_secs = 600\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, dedup_key: 'build-42', reason: 'red' };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Fix build\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let spec_c = spec.clone();
+        let store_c = store.clone();
+        let wakes_c = wakes.clone();
+        handles.push(tokio::spawn(async move {
+            let registry = ToolRegistry::new();
+            let mut sandbox = Sandbox::host(vec![]);
+            tick(
+                &spec_c,
+                &store_c,
+                &registry,
+                &mut sandbox,
+                &TickOptions {
+                    now: utc(2026, 12, 6, 11, 0, 0),
+                    ..Default::default()
+                },
+                move |_ctx| async move {
+                    wakes_c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    Ok(WakeOutcome {
+                        status: "Completed".into(),
+                        detail: None,
+                    })
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut outcomes = Vec::new();
+    for h in handles {
+        outcomes.push(h.await.unwrap());
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "flock serialization must prevent overlapping double wakes: {outcomes:?}"
+    );
+    assert!(outcomes
+        .iter()
+        .any(|r| matches!(r.outcome, TickOutcome::Woken { .. })));
+    assert!(outcomes.iter().any(|r| matches!(
+        r.outcome,
+        TickOutcome::Suppressed { ref by, .. } if by == "cooldown"
+    )));
+}
+
+#[tokio::test]
+async fn wake_failure_preserves_cursor_increments_failures_and_trips_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TriggerStore::open(dir.path().join("state")).unwrap();
+    let mut initial = store.load_state().unwrap();
+    initial.cursor_state = json!({"last_seen": "v1.0.0"});
+    store.save_state(&initial).unwrap();
+
+    let spec = TriggerSpec::from_toml(
+        "[trigger]\nname = \"wake-fail\"\nevent = \"release\"\nfailure_alert_after = 2\n\n\
+         [probe]\npolicy = \"/dev/null\"\nscript = \"return { wake: true, dedup_key: 'v1.1.0', reason: 'new', next_state: { last_seen: 'v1.1.0' } };\"\ntools = []\n\n\
+         [wake]\npolicy = \"/dev/null\"\ntask = \"Handle release\"\n",
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let registry = ToolRegistry::new();
+    let mut sandbox = Sandbox::host(vec![]);
+
+    let f1 = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 12, 0, 0),
+            ..Default::default()
+        },
+        |_ctx| async { Err("provider 503".to_string()) },
+    )
+    .await
+    .unwrap();
+    assert!(f1.llm_called);
+    assert_eq!(f1.consecutive_failures, 1);
+    assert!(!f1.failure_alert);
+    assert!(matches!(f1.outcome, TickOutcome::WakeFailed { .. }));
+    // Cursor must stay at v1.0.0 so the failed wake is not silently lost.
+    assert_eq!(
+        store.load_state().unwrap().cursor_state["last_seen"],
+        "v1.0.0"
+    );
+
+    let f2 = tick(
+        &spec,
+        &store,
+        &registry,
+        &mut sandbox,
+        &TickOptions {
+            now: utc(2026, 12, 6, 12, 5, 0),
+            ..Default::default()
+        },
+        |_ctx| async { Err("woken episode did not complete: Timeout".to_string()) },
+    )
+    .await
+    .unwrap();
+    assert!(f2.llm_called);
+    assert_eq!(f2.consecutive_failures, 2);
+    assert!(f2.failure_alert);
+    assert!(matches!(f2.outcome, TickOutcome::WakeFailed { .. }));
+    assert_eq!(
+        store.load_state().unwrap().cursor_state["last_seen"],
+        "v1.0.0"
+    );
+    let hist = store.recent_history(10).unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[1].outcome, bee::trigger::TickOutcomeKind::WakeFailed);
+    assert!(hist[1].failure_alert);
+}

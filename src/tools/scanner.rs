@@ -116,7 +116,7 @@ impl ScanTool {
     fn exe(&self) -> Result<String, String> {
         match &self.bee_exe {
             Some(p) => Ok(p.to_string_lossy().into_owned()),
-            None => std::env::current_exe()
+            None => crate::tools::exec::bee_executable()
                 .map(|p| p.to_string_lossy().into_owned())
                 .map_err(|e| format!("cannot locate the bee executable: {e}")),
         }

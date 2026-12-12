@@ -390,7 +390,7 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
             }
         };
         let ctx = ToolContext {
-            budget: OutputBudget::new(crate::tools::files::current_read_budget()),
+            budget: OutputBudget::new(crate::tools::files::read_budget_for(sandbox)),
             mode: InvocationMode::Direct,
         };
         match self.0.execute(input, &ctx, sandbox).await {

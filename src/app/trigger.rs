@@ -367,6 +367,54 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
         }
     };
 
+    let now = OffsetDateTime::now_utc();
+
+    // Fast-path schedule pre-check BEFORE building the probe sandbox or spawning MCP servers.
+    // `tick()` still re-checks under the exclusive `flock` so concurrent invocations stay atomic.
+    if !args.force && spec.trigger.schedule.is_some() {
+        let state = match store.load_state() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{CMD}: {e}");
+                return ExitCode::from(EX_IOERR);
+            }
+        };
+        match bee::trigger::check_schedule_due(&spec, &state, now, args.force) {
+            Ok(Some(schedule)) => {
+                let report = bee::trigger::TickReport {
+                    trigger: spec.trigger.name.clone(),
+                    timestamp_unix: now.unix_timestamp(),
+                    outcome: TickOutcome::SkippedSchedule {
+                        schedule: schedule.clone(),
+                    },
+                    llm_called: false,
+                    probe_calls: 0,
+                    probe_invocations: 0,
+                    probe_receipts: vec![],
+                    consecutive_failures: state.consecutive_failures,
+                    failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
+                };
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "trigger '{}': skipped (schedule '{}' did not match)",
+                        report.trigger, schedule
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("{CMD}: {e}");
+                return ExitCode::from(EX_USAGE);
+            }
+        }
+    }
+
     // Load probe policy (attenuated against ceiling if provided) unless running in host mode.
     let probe_policy = if is_host {
         None
@@ -458,7 +506,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
     };
 
     let tick_opts = TickOptions {
-        now: OffsetDateTime::now_utc(),
+        now,
         event,
         force: args.force,
         dry_run: args.dry_run,
@@ -516,6 +564,23 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                 eopts,
             )
             .await;
+            let succeeded = matches!(
+                transcript.status,
+                bee::transcript::EpisodeStatus::Completed
+                    | bee::transcript::EpisodeStatus::NoToolCalls
+                    | bee::transcript::EpisodeStatus::Captured { .. }
+                    | bee::transcript::EpisodeStatus::Finished {
+                        outcome: bee::tools::finish::FinishOutcome::Completed,
+                        ..
+                    }
+            );
+            if !succeeded {
+                return Err(format!(
+                    "woken episode did not complete: {:?} ({} turn(s))",
+                    transcript.status,
+                    transcript.turns.len()
+                ));
+            }
             Ok(WakeOutcome {
                 status: format!("{:?}", transcript.status),
                 detail: Some(format!("{} turn(s)", transcript.turns.len())),
@@ -610,9 +675,28 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                             report.trigger
                         );
                     }
+                    TickOutcome::WakeFailed {
+                        error,
+                        consecutive_failures,
+                        failure_alert,
+                        ..
+                    } => {
+                        let alert = if *failure_alert {
+                            " [FAILURE ALERT]"
+                        } else {
+                            ""
+                        };
+                        eprintln!(
+                            "trigger '{}': wake failed (consecutive={consecutive_failures}){alert}: {error}",
+                            report.trigger
+                        );
+                    }
                 }
             }
-            if matches!(report.outcome, TickOutcome::ProbeFailed { .. }) {
+            if matches!(
+                report.outcome,
+                TickOutcome::ProbeFailed { .. } | TickOutcome::WakeFailed { .. }
+            ) {
                 ExitCode::from(EX_DATAERR)
             } else {
                 ExitCode::SUCCESS

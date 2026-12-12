@@ -52,26 +52,36 @@ const READ_HEADROOM: usize = 1024;
 #[cfg(test)]
 const MIN_READ_BYTES: usize = 2048;
 
-/// The bytes of one tool result the model may currently receive, published by the context manager
-/// each turn ([`set_read_budget`]); 0 until it is. Process-global for the reason
-/// [`crate::visual_gate::active`] is: tools run with no session handle. A stale value is harmless —
-/// the context's own cap still applies — it only decides whether the cut is a clean, resumable one.
+/// Legacy fallback per-result byte cap (`0` until set). Sessions now publish their budget directly
+/// onto [`Sandbox::set_read_budget`] so concurrent episodes never overwrite each other; this
+/// fallback remains only for callers/tests invoking `set_read_budget` without a session loop.
 static READ_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Publish the context's per-result cap (see [`crate::context::ContextManager::result_cap`]).
+/// Publish a fallback per-result byte cap when no [`Sandbox`] budget is set.
 pub fn set_read_budget(bytes: usize) {
     READ_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Read the currently published per-result byte cap (0 when unset).
+/// Read the currently published fallback per-result byte cap (0 when unset).
 pub(crate) fn current_read_budget() -> usize {
     READ_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The `max_bytes` for a text read: under both [`DEFAULT_OUTPUT_CAP`] and the published context
-/// cap, less [`READ_HEADROOM`] for the worker's closing note.
-fn read_max_bytes() -> usize {
-    read_max_bytes_for(current_read_budget())
+/// Resolve the active per-result byte cap for `sandbox`, preferring the sandbox-scoped budget
+/// over the legacy process-global fallback.
+pub(crate) fn read_budget_for(sandbox: &Sandbox) -> usize {
+    let scoped = sandbox.read_budget();
+    if scoped > 0 {
+        scoped
+    } else {
+        current_read_budget()
+    }
+}
+
+/// The `max_bytes` for a text read: under both [`DEFAULT_OUTPUT_CAP`] and the session's published
+/// context cap, less [`READ_HEADROOM`] for the worker's closing note.
+fn read_max_bytes(sandbox: &Sandbox) -> usize {
+    read_max_bytes_for(read_budget_for(sandbox))
 }
 
 fn read_max_bytes_for(published: usize) -> usize {
@@ -207,7 +217,7 @@ impl Tool for ReadFile {
             path: args.path,
             offset: args.offset,
             limit: args.limit,
-            max_bytes: Some(read_max_bytes()),
+            max_bytes: Some(read_max_bytes(sandbox)),
             structured_output: true,
         });
         let (mut res, _, next_offset) =
@@ -588,5 +598,27 @@ mod tests {
             DEFAULT_OUTPUT_CAP - READ_HEADROOM
         );
         assert_eq!(read_max_bytes_for(1_500), MIN_READ_BYTES);
+    }
+
+    #[test]
+    fn read_budget_is_isolated_per_sandbox_and_propagates_to_parallel_slots() {
+        let mut sb_a = Sandbox::host(vec![]);
+        let mut sb_b = Sandbox::host(vec![]);
+        sb_a.set_read_budget(16_000);
+        sb_b.set_read_budget(48_000);
+
+        assert_eq!(read_budget_for(&sb_a), 16_000);
+        assert_eq!(read_budget_for(&sb_b), 48_000);
+        assert_eq!(read_max_bytes(&sb_a), 16_000 - READ_HEADROOM);
+        assert_eq!(read_max_bytes(&sb_b), 48_000 - READ_HEADROOM);
+
+        let slot = sb_a
+            .parallel_slot(crate::sandbox::CallContext {
+                call_id: "c1".into(),
+                turn: 0,
+                origin: crate::sandbox::CallOrigin::Tool,
+            })
+            .unwrap();
+        assert_eq!(read_budget_for(&slot.sandbox), 16_000);
     }
 }

@@ -266,6 +266,18 @@ impl FieldMappingProfile {
             .map(|e| e.source_paths)
     }
 
+    /// Resolve a filter field name to all mapped source paths if it is a canonical field in this
+    /// profile; otherwise return `[field]` unchanged (so raw source field paths still work).
+    pub fn resolve_to_source_fields<'a>(&self, field: &'a str) -> Vec<&'a str> {
+        if field == "_line" {
+            return vec![field];
+        }
+        match self.source_paths_for(field) {
+            Some(paths) if !paths.is_empty() => paths.to_vec(),
+            _ => vec![field],
+        }
+    }
+
     /// Resolve a filter field name to the primary source path if it is a canonical field in this
     /// profile; otherwise return `field` unchanged (so raw source field paths still work).
     pub fn resolve_to_source_field<'a>(&self, field: &'a str) -> &'a str {

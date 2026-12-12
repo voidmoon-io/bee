@@ -112,7 +112,7 @@ impl Tool for GitLogTool {
             return failed("blame needs a `line` (the 1-indexed line to attribute)".to_string());
         }
 
-        let exe = match std::env::current_exe() {
+        let exe = match crate::tools::exec::bee_executable() {
             Ok(p) => p.to_string_lossy().into_owned(),
             Err(e) => {
                 return ToolResult::error(format!("git_log: cannot locate bee executable: {e}"))

@@ -14,7 +14,7 @@ use crate::tools::ToolRegistry;
 use super::cron::CronSchedule;
 use super::probe::{run_probe, ProbeRunConfig, ProbeToolCall};
 use super::spec::TriggerSpec;
-use super::store::{TickHistoryEntry, TickOutcomeKind, TriggerStore};
+use super::store::{TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore};
 
 /// Options for one [`tick`] evaluation.
 #[derive(Debug, Clone)]
@@ -103,6 +103,15 @@ pub enum TickOutcome {
         consecutive_failures: u32,
         failure_alert: bool,
     },
+    WakeFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+        error: String,
+        consecutive_failures: u32,
+        failure_alert: bool,
+    },
 }
 
 impl TickOutcome {
@@ -114,6 +123,7 @@ impl TickOutcome {
             Self::DryRunWouldWake { .. } => TickOutcomeKind::DryRunWouldWake,
             Self::Woken { .. } => TickOutcomeKind::Woken,
             Self::ProbeFailed { .. } => TickOutcomeKind::ProbeFailed,
+            Self::WakeFailed { .. } => TickOutcomeKind::WakeFailed,
         }
     }
 }
@@ -191,12 +201,37 @@ pub fn build_wake_envelope(
     frame_untrusted(&source, &clean, &nonce)
 }
 
+/// Check whether a scheduled trigger is due at `now` (honoring `--force`, cron match, and the
+/// per-minute guard against double-firing within the same UTC minute).
+///
+/// Returns `Ok(None)` when the trigger should run, or `Ok(Some(schedule))` when it should skip.
+pub fn check_schedule_due(
+    spec: &TriggerSpec,
+    state: &TriggerState,
+    now: OffsetDateTime,
+    force: bool,
+) -> Result<Option<String>, String> {
+    if force {
+        return Ok(None);
+    }
+    let Some(schedule_expr) = &spec.trigger.schedule else {
+        return Ok(None);
+    };
+    let schedule = CronSchedule::parse(schedule_expr)?;
+    let now_minute = now.unix_timestamp().div_euclid(60);
+    if !schedule.matches(now) || state.last_schedule_minute == Some(now_minute) {
+        return Ok(Some(schedule_expr.clone()));
+    }
+    Ok(None)
+}
+
 /// Execute one trigger tick:
-/// 1. Check cron schedule match (unless `opts.force` or event trigger).
-/// 2. Run the zero-LLM Monty probe script via [`run_probe`].
-/// 3. Apply dedup cooldown & sliding rate-window checks.
-/// 4. ONLY if `wake == true` and not suppressed (and not `dry_run`), invoke `wake_fn`.
-/// 5. Persist updated state & append audit history row.
+/// 1. Acquire exclusive advisory lock on `store` (preventing overlapping double-wakes/state races).
+/// 2. Check cron schedule match and per-minute guard (unless `opts.force` or event trigger).
+/// 3. Run the zero-LLM script probe via [`run_probe`].
+/// 4. Apply dedup cooldown & sliding rate-window checks.
+/// 5. ONLY if `wake == true` and not suppressed (and not `dry_run`), invoke `wake_fn`.
+/// 6. Persist updated state & append audit history row (including on wake failures).
 pub async fn tick<F, Fut>(
     spec: &TriggerSpec,
     store: &TriggerStore,
@@ -210,32 +245,32 @@ where
     Fut: Future<Output = Result<WakeOutcome, String>>,
 {
     let now_unix = opts.now.unix_timestamp();
+    let now_minute = now_unix.div_euclid(60);
+    let is_scheduled = spec.trigger.schedule.is_some();
 
-    // 1. Schedule gate (skipped on --force or event-driven triggers).
-    if !opts.force {
-        if let Some(schedule_expr) = &spec.trigger.schedule {
-            let schedule = CronSchedule::parse(schedule_expr)?;
-            if !schedule.matches(opts.now) {
-                let state = store.load_state()?;
-                return Ok(TickReport {
-                    trigger: spec.trigger.name.clone(),
-                    timestamp_unix: now_unix,
-                    outcome: TickOutcome::SkippedSchedule {
-                        schedule: schedule_expr.clone(),
-                    },
-                    llm_called: false,
-                    probe_calls: 0,
-                    probe_invocations: 0,
-                    probe_receipts: vec![],
-                    consecutive_failures: state.consecutive_failures,
-                    failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
-                });
-            }
-        }
+    // 0. Serialize ticks for this trigger across processes and concurrent tasks.
+    let lock_store = store.clone();
+    let _lock = tokio::task::spawn_blocking(move || lock_store.lock())
+        .await
+        .map_err(|e| format!("trigger lock task panicked: {e}"))??;
+
+    // 1. Load persisted state & check schedule gate (skipped on --force or event-driven triggers).
+    let mut state = store.load_state()?;
+    if let Some(schedule) = check_schedule_due(spec, &state, opts.now, opts.force)? {
+        return Ok(TickReport {
+            trigger: spec.trigger.name.clone(),
+            timestamp_unix: now_unix,
+            outcome: TickOutcome::SkippedSchedule { schedule },
+            llm_called: false,
+            probe_calls: 0,
+            probe_invocations: 0,
+            probe_receipts: vec![],
+            consecutive_failures: state.consecutive_failures,
+            failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
+        });
     }
 
-    // 2. Load persisted cursor state & probe source, then run the ZERO-LLM probe.
-    let mut state = store.load_state()?;
+    // 2. Prune expired windows & run the ZERO-LLM probe.
     state.prune(
         now_unix,
         spec.trigger.cooldown_secs,
@@ -262,6 +297,9 @@ where
             let error = err.to_string();
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.last_tick_unix = Some(now_unix);
+            if is_scheduled && !opts.force {
+                state.last_schedule_minute = Some(now_minute);
+            }
             state.last_outcome = Some(TickOutcomeKind::ProbeFailed);
             let failure_alert = state.consecutive_failures >= spec.trigger.failure_alert_after;
             if !opts.dry_run {
@@ -301,9 +339,12 @@ where
         }
     };
 
-    // Probe succeeded cleanly: reset consecutive failures and collect receipt IDs.
-    state.consecutive_failures = 0;
+    // Probe succeeded cleanly: collect receipt IDs (defer committing `cursor_state` and resetting
+    // `consecutive_failures` until after wake succeeds so a failed wake never drops an event).
     state.last_tick_unix = Some(now_unix);
+    if is_scheduled && !opts.force {
+        state.last_schedule_minute = Some(now_minute);
+    }
     let probe_calls_count = probe_res.calls.len();
     let probe_invocations = probe_res.invocations;
     let probe_receipts: Vec<String> = probe_res
@@ -311,12 +352,13 @@ where
         .iter()
         .filter_map(|c| c.receipt_id.clone())
         .collect();
-    if let Some(next_state) = probe_res.verdict.next_state.clone() {
-        state.cursor_state = next_state;
-    }
 
     // 3. Deterministic no-wake path: ZERO LLM calls.
     if !probe_res.verdict.wake {
+        state.consecutive_failures = 0;
+        if let Some(next_state) = probe_res.verdict.next_state.clone() {
+            state.cursor_state = next_state;
+        }
         state.last_outcome = Some(TickOutcomeKind::CheckedNoWake);
         if !opts.dry_run {
             store.save_state(&state)?;
@@ -373,6 +415,10 @@ where
     });
 
     if let Some(by) = suppressed_by {
+        state.consecutive_failures = 0;
+        if let Some(next_state) = probe_res.verdict.next_state.clone() {
+            state.cursor_state = next_state;
+        }
         state.last_outcome = Some(TickOutcomeKind::Suppressed);
         if !opts.dry_run {
             store.save_state(&state)?;
@@ -449,8 +495,55 @@ where
         probe_calls: probe_res.calls,
         framed_envelope,
     };
-    let wake_outcome = wake_fn(wake_ctx).await?;
+    let wake_outcome = match wake_fn(wake_ctx).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // Wake failed: keep `cursor_state` unchanged so the condition is not silently dropped,
+            // increment `consecutive_failures`, and persist state + history for alerting/audit.
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            state.last_outcome = Some(TickOutcomeKind::WakeFailed);
+            let failure_alert = state.consecutive_failures >= spec.trigger.failure_alert_after;
+            store.save_state(&state)?;
+            store.append_history(&TickHistoryEntry {
+                timestamp_unix: now_unix,
+                trigger: spec.trigger.name.clone(),
+                outcome: TickOutcomeKind::WakeFailed,
+                llm_called: true,
+                reason: probe_res.verdict.reason.clone(),
+                dedup_key: probe_res.verdict.dedup_key.clone(),
+                suppressed_by: None,
+                error: Some(error.clone()),
+                probe_calls: probe_calls_count,
+                probe_invocations,
+                probe_receipts: probe_receipts.clone(),
+                consecutive_failures: state.consecutive_failures,
+                failure_alert,
+                wake_status: Some("failed".into()),
+            })?;
+            return Ok(TickReport {
+                trigger: spec.trigger.name.clone(),
+                timestamp_unix: now_unix,
+                outcome: TickOutcome::WakeFailed {
+                    reason: probe_res.verdict.reason,
+                    dedup_key: probe_res.verdict.dedup_key,
+                    error,
+                    consecutive_failures: state.consecutive_failures,
+                    failure_alert,
+                },
+                llm_called: true,
+                probe_calls: probe_calls_count,
+                probe_invocations,
+                probe_receipts,
+                consecutive_failures: state.consecutive_failures,
+                failure_alert,
+            });
+        }
+    };
 
+    state.consecutive_failures = 0;
+    if let Some(next_state) = probe_res.verdict.next_state.clone() {
+        state.cursor_state = next_state;
+    }
     if let Some(key) = &probe_res.verdict.dedup_key {
         state.dedup_seen.insert(key.clone(), now_unix);
     }

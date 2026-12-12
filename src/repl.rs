@@ -1146,6 +1146,7 @@ pub async fn run_exchange_with_attachments(
         let prepared = match ctx {
             Err(e) => Err(format!("invalid [context]: {e}")),
             Ok(mut ctx) => {
+                sandbox.set_read_budget(ctx.result_cap());
                 let r = ctx
                     .prepare(
                         conversation,

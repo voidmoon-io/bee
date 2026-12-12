@@ -1,9 +1,10 @@
-//! Zero-LLM deterministic Monty `codemode` probe runner (MOON-344).
+//! Zero-LLM deterministic `codemode` probe runner (MOON-344).
 //!
 //! **Compile-time guarantee:** This module imports NO [`crate::provider::Model`] and constructs
-//! NO LLM provider client. Every probe tick runs strictly deterministic bounded Python in
-//! `bee python-worker` against read-only + registered MCP tools, returning a structured
-//! [`ProbeVerdict`] or an honest [`ProbeError`] (never silent success on error).
+//! NO LLM provider client. Every probe tick runs strictly deterministic bounded TypeScript in
+//! `bee psychoscript-worker` (or deprecated legacy Python in `bee python-worker`) against read-only
+//! and registered MCP tools, returning a structured [`ProbeVerdict`] or an honest [`ProbeError`]
+//! instead of silent success on error.
 
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::provider::{Provenance, ToolCall};
-use crate::python::{self, Request, Response};
 use crate::sandbox::Sandbox;
+use crate::script::{self, Request, Response, ScriptLanguage};
 use crate::tools::{ToolRegistry, MCP_DISCOVERY_TOOLS};
 
 use super::spec::{MAX_VERDICT_JSON_BYTES, PROBE_ALLOWED_TOOLS};
@@ -21,6 +22,7 @@ use super::spec::{MAX_VERDICT_JSON_BYTES, PROBE_ALLOWED_TOOLS};
 #[derive(Debug, Clone)]
 pub struct ProbeRunConfig {
     pub trigger_name: String,
+    pub language: ScriptLanguage,
     pub source: String,
     pub state: Value,
     pub event: Option<Value>,
@@ -111,11 +113,16 @@ pub async fn run_probe(
         "trigger": cfg.trigger_name,
         "now_unix": cfg.now_unix,
     });
+    let allowed_tools: Vec<String> = registry
+        .registered_names()
+        .into_iter()
+        .filter(|name| is_probe_tool_allowed(name, registry))
+        .collect();
     let mut request = Request::Start {
         source: cfg.source.clone(),
         inputs,
         visual: false,
-        tools: Vec::new(),
+        tools: allowed_tools.clone(),
     };
     let mut calls = Vec::new();
     let mut audit = Vec::new();
@@ -131,11 +138,14 @@ pub async fn run_probe(
         }
         invocations += 1;
         let remaining = deadline.saturating_duration_since(now);
-        let resp = match tokio::time::timeout(remaining, python::execute(request, sandbox)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(msg)) => return Err(ProbeError::Script(msg)),
-            Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
-        };
+        let resp =
+            match tokio::time::timeout(remaining, script::execute(cfg.language, request, sandbox))
+                .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(msg)) => return Err(ProbeError::Script(msg)),
+                Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
+            };
         sandbox.settle().await;
         audit.extend(sandbox.drain_audit(None));
 
@@ -165,7 +175,7 @@ pub async fn run_probe(
                 request = Request::Resume {
                     snapshot,
                     result,
-                    tools: Vec::new(),
+                    tools: allowed_tools.clone(),
                 };
             }
             Response::Batch {
@@ -192,7 +202,7 @@ pub async fn run_probe(
                 request = Request::Resume {
                     snapshot,
                     result: Value::Array(results),
-                    tools: Vec::new(),
+                    tools: allowed_tools.clone(),
                 };
             }
         }

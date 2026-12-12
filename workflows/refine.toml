@@ -28,12 +28,12 @@ max_concurrent = 1
 kind = "deterministic"
 timeout_secs = 60
 script = """
-{
-    "episodes_scanned": 0,
-    "failure_modes": [],
-    "milestones_verified": 0,
-    "milestones_claimed": 0,
-}
+return {
+  episodes_scanned: 0,
+  failure_modes: [],
+  milestones_verified: 0,
+  milestones_claimed: 0,
+};
 """
 output_schema = { type = "object", required = ["episodes_scanned", "failure_modes", "milestones_verified", "milestones_claimed"], properties = { episodes_scanned = "integer", failure_modes = "array", milestones_verified = "integer", milestones_claimed = "integer" } }
 
@@ -84,12 +84,12 @@ kind = "deterministic"
 tools = ["bash"]
 timeout_secs = 600
 script = """
-{
-    "corpus": "source-v2",
-    "split": "holdout",
-    "report_path": "eval-report/report.json",
-    "recommendation": "mock_pipeline_only",
-}
+return {
+  corpus: "source-v2",
+  split: "holdout",
+  report_path: "eval-report/report.json",
+  recommendation: "mock_pipeline_only",
+};
 """
 output_schema = { type = "object", required = ["corpus", "split", "report_path", "recommendation"], properties = { corpus = "string", split = "string", report_path = "string", recommendation = "string" } }
 
@@ -105,10 +105,10 @@ to = "failed"
 kind = "deterministic"
 timeout_secs = 60
 script = """
-{
-    "verdict": "insufficient_evidence",
-    "automatic_promotion": False,
-}
+return {
+  verdict: "insufficient_evidence",
+  automatic_promotion: false,
+};
 """
 output_schema = { type = "object", required = ["verdict", "automatic_promotion"], properties = { verdict = "string", automatic_promotion = "boolean" } }
 

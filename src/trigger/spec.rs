@@ -127,12 +127,18 @@ pub struct TriggerMeta {
 pub struct ProbeSpec {
     /// Policy TOML governing the probe sandbox (must be read-only and within operator ceiling).
     pub policy: PathBuf,
-    /// Inline Monty Python probe script. Mutually exclusive with `script_path`.
+    /// Inline probe script (TypeScript by default; set `language = "python"` for legacy Monty).
+    /// Mutually exclusive with `script_path`.
     #[serde(default)]
     pub script: Option<String>,
-    /// Path to a Monty Python probe file (resolved relative to trigger TOML). Mutually exclusive with `script`.
+    /// Path to a probe script file (resolved relative to trigger TOML; `.py` infers Python unless
+    /// `language` is set). Mutually exclusive with `script`.
     #[serde(default)]
     pub script_path: Option<PathBuf>,
+    /// Script runtime (`"ts"` / `"typescript"` default, or deprecated `"python"` / `"py"`).
+    /// When omitted, `.py` `script_path` files infer Python and everything else uses TypeScript.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Built-in read-only tools enabled for the probe (must be a subset of [`PROBE_ALLOWED_TOOLS`]).
     #[serde(default = "default_probe_tools")]
     pub tools: Vec<String>,
@@ -212,7 +218,26 @@ impl TriggerSpec {
         }
     }
 
-    /// Load the probe's Monty Python source (inline or from `script_path`).
+    /// Resolve which bounded script runtime executes this probe (`TypeScript` by default;
+    /// explicit `language = "python"` or a `.py` `script_path` selects the deprecated Monty fallback).
+    pub fn probe_language(&self) -> Result<crate::script::ScriptLanguage, String> {
+        if let Some(raw) = &self.probe.language {
+            return crate::script::ScriptLanguage::parse(Some(raw));
+        }
+        if self
+            .probe
+            .script_path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            return Ok(crate::script::ScriptLanguage::Python);
+        }
+        Ok(crate::script::ScriptLanguage::TypeScript)
+    }
+
+    /// Load the probe's script source (inline or from `script_path`).
     pub fn load_probe_source(&self) -> Result<String, String> {
         match (&self.probe.script, &self.probe.script_path) {
             (Some(_), Some(_)) => {

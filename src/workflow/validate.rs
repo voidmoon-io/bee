@@ -88,16 +88,23 @@ pub fn validate_workflow(
             }
         }
 
-        // 2. Compile-check deterministic Monty scripts offline (zero execution).
+        // 2. Compile-check deterministic scripts offline (zero execution).
         if stage.kind == StageKind::Deterministic {
-            match load_stage_script(stage, workflow_dir) {
-                Ok(Some(source)) => {
-                    if let Err(e) = crate::python::compile_check(&source) {
-                        errors.push(format!("stage '{id}' Monty script compile error: {e}"));
+            match (
+                resolve_stage_language(stage),
+                load_stage_script(stage, workflow_dir),
+            ) {
+                (Ok(lang), Ok(Some(source))) => {
+                    if let Err(e) = crate::script::compile_check(lang, &source) {
+                        errors.push(format!(
+                            "stage '{id}' {} script compile error: {e}",
+                            lang.label()
+                        ));
                     }
                 }
-                Ok(None) => {}
-                Err(e) => errors.push(format!("stage '{id}' script error: {e}")),
+                (Ok(_), Ok(None)) => {}
+                (Err(e), _) => errors.push(format!("stage '{id}' language error: {e}")),
+                (Ok(_), Err(e)) => errors.push(format!("stage '{id}' script error: {e}")),
             }
         }
 
@@ -188,7 +195,25 @@ pub fn resolve_rel(base_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Load a deterministic stage's Monty script source from `script` or `script_file`.
+/// Resolve which bounded script runtime executes a deterministic stage (`TypeScript` by default;
+/// explicit `language = "python"` or a `.py` `script_file` selects the deprecated Monty fallback).
+pub fn resolve_stage_language(stage: &StageSpec) -> Result<crate::script::ScriptLanguage, String> {
+    if let Some(raw) = &stage.language {
+        return crate::script::ScriptLanguage::parse(Some(raw));
+    }
+    if stage
+        .script_file
+        .as_deref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+    {
+        return Ok(crate::script::ScriptLanguage::Python);
+    }
+    Ok(crate::script::ScriptLanguage::TypeScript)
+}
+
+/// Load a deterministic stage's script source from `script` or `script_file`.
 pub fn load_stage_script(stage: &StageSpec, workflow_dir: &Path) -> Result<Option<String>, String> {
     if let Some(inline) = &stage.script {
         return Ok(Some(inline.clone()));

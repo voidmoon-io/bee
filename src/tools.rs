@@ -1066,6 +1066,12 @@ impl ToolRegistry {
             .is_some_and(|tool| tool.codemode_eligible())
     }
 
+    /// Every registered tool name (including `codemode`-only helpers and `mcp__*` tools) in
+    /// deterministic sorted order.
+    pub fn registered_names(&self) -> Vec<String> {
+        self.tools.keys().map(|k| (*k).to_string()).collect()
+    }
+
     /// Dynamic schema for the `codemode` tool reflecting the currently registered tools and MCP servers.
     pub fn codemode_schema(&self) -> ToolSchema {
         let catalog = self.codemode_catalog();

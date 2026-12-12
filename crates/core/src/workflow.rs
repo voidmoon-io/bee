@@ -127,12 +127,16 @@ pub struct StageSpec {
     /// Tools permitted inside this stage.
     #[serde(default)]
     pub tools: Vec<String>,
-    /// Optional inline Monty `codemode` script (`kind = "deterministic"`).
+    /// Optional inline deterministic script (`kind = "deterministic"`; TypeScript by default).
     #[serde(default)]
     pub script: Option<String>,
-    /// Optional path to a Monty `codemode` script file (`kind = "deterministic"`).
+    /// Optional path to a deterministic script file (`kind = "deterministic"`; `.py` infers Python
+    /// unless `language` is set).
     #[serde(default)]
     pub script_file: Option<PathBuf>,
+    /// Script runtime for deterministic stages (`"ts"` default, or deprecated `"python"` / `"py"`).
+    #[serde(default)]
+    pub language: Option<String>,
     /// Optional direct typed `bee` tool invocation (`kind = "deterministic"`, e.g. `search`, `scan`, `repro_run`, `ast_grep`, `cvss`).
     #[serde(default)]
     pub tool: Option<String>,

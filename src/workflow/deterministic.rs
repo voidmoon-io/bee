@@ -1,10 +1,10 @@
 //! Zero-LLM deterministic stage executor for declarative workflows (MOON-351).
 //!
 //! **Compile-time guarantee:** This module imports NO [`crate::provider::Model`] and constructs
-//! NO LLM provider client. Every `kind = "deterministic"` stage runs either a bounded Monty
-//! `codemode` script or a direct typed `bee` tool invocation inside the stage's attenuated
-//! [`Sandbox`], validates its JSON output against `output_schema`, and returns a structured
-//! [`DeterministicStageResult`].
+//! NO LLM provider client. Every `kind = "deterministic"` stage runs either a bounded TypeScript
+//! script via PsychoScript (or deprecated legacy Monty Python) or a direct typed `bee` tool
+//! invocation inside the stage's attenuated [`Sandbox`], validates its JSON output against
+//! `output_schema`, and returns a structured [`DeterministicStageResult`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,11 +15,11 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::provider::ToolCall;
-use crate::python::{self, Request, Response};
 use crate::sandbox::Sandbox;
+use crate::script::{self, Request, Response};
 use crate::tools::ToolRegistry;
 
-use super::validate::load_stage_script;
+use super::validate::{load_stage_script, resolve_stage_language};
 
 /// Default maximum tool calls permitted inside a single deterministic Monty stage.
 pub const DEFAULT_STAGE_MAX_CALLS: u32 = 32;
@@ -91,9 +91,14 @@ pub async fn run_deterministic_stage(
                 stage: stage_id.to_string(),
                 detail: "deterministic stage missing script/script_file/tool".into(),
             })?;
-        run_monty_stage(
+        let lang = resolve_stage_language(stage).map_err(|detail| DeterministicError::Script {
+            stage: stage_id.to_string(),
+            detail,
+        })?;
+        run_script_stage(
             workflow_name,
             stage_id,
+            lang,
             &source,
             stage,
             prior_outputs,
@@ -183,9 +188,10 @@ async fn run_direct_tool(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_monty_stage(
+async fn run_script_stage(
     workflow_name: &str,
     stage_id: &str,
+    lang: crate::script::ScriptLanguage,
     source: &str,
     stage: &StageSpec,
     prior_outputs: &BTreeMap<String, Value>,
@@ -213,7 +219,7 @@ async fn run_monty_stage(
         source: source.to_string(),
         inputs,
         visual: false,
-        tools: Vec::new(),
+        tools: allowed.clone(),
     };
     let mut call_count = 0u32;
 
@@ -226,7 +232,7 @@ async fn run_monty_stage(
             });
         }
         let remaining = deadline.saturating_duration_since(now);
-        let response = tokio::time::timeout(remaining, python::execute(request, sandbox))
+        let response = tokio::time::timeout(remaining, script::execute(lang, request, sandbox))
             .await
             .map_err(|_| DeterministicError::Timeout {
                 stage: stage_id.to_string(),
@@ -296,7 +302,7 @@ async fn run_monty_stage(
                 request = Request::Resume {
                     snapshot,
                     result,
-                    tools: Vec::new(),
+                    tools: allowed.clone(),
                 };
             }
             Response::Batch { calls, snapshot } => {
@@ -339,7 +345,7 @@ async fn run_monty_stage(
                 request = Request::Resume {
                     snapshot,
                     result: Value::Array(results),
-                    tools: Vec::new(),
+                    tools: allowed.clone(),
                 };
             }
         }

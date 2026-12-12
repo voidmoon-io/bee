@@ -142,14 +142,19 @@ pub fn validate_trigger(
         }
     }
 
-    // 5. Monty probe script syntax & compilation (zero execution).
-    match spec.load_probe_source() {
-        Ok(source) => {
-            if let Err(e) = crate::python::compile_check(&source) {
+    // 5. Probe script language & syntax compilation (zero execution).
+    match (spec.probe_language(), spec.load_probe_source()) {
+        (Ok(lang), Ok(source)) => {
+            if let Err(e) = crate::script::compile_check(lang, &source) {
                 errors.push(format!("probe script compile error: {e}"));
             }
         }
-        Err(e) => errors.push(e),
+        (Err(e), Ok(_)) => errors.push(format!("probe.language error: {e}")),
+        (Ok(_), Err(e)) => errors.push(e),
+        (Err(e1), Err(e2)) => {
+            errors.push(format!("probe.language error: {e1}"));
+            errors.push(e2);
+        }
     }
 
     // 6. Optional probe MCP config validation.

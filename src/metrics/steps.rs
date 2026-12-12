@@ -102,6 +102,7 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("gh_ensure_issue", StepClass::Paperwork),
     ("gh_ensure_pr", StepClass::Paperwork),
     ("git_push", StepClass::Paperwork),
+    ("git_fetch", StepClass::Paperwork),
     ("linear_ensure_issue", StepClass::Paperwork),
     ("linear_ensure_comment", StepClass::Paperwork),
     ("scan", StepClass::Analysis),

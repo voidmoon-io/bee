@@ -266,6 +266,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || GITHUB_EDIT_TOOLS.contains(&name)
         || GITHUB_ENSURE_TOOLS.contains(&name)
         || name == "git_push"
+        || name == "git_fetch"
         || LINEAR_READ_TOOLS.contains(&name)
         || LINEAR_EDIT_TOOLS.contains(&name)
         || LINEAR_ENSURE_TOOLS.contains(&name)
@@ -1416,6 +1417,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             }
         }
         "git_push" => git_push::build(),
+        "git_fetch" => git_push::build_fetch(),
         "gh_ensure_comment" | "gh_ensure_issue" | "gh_ensure_pr" => match gh_ensure::build(name) {
             Some(t) => t,
             None => return Err(UnknownTool(name.to_string())),

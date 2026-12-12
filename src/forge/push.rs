@@ -1,8 +1,8 @@
-//! `bee git-push-worker` and the askpass mode behind `git_push` (`.scratch/forge-tools/PRD.md`
-//! slice 06).
+//! `bee git-push-worker` and the askpass mode behind `git_push` and `git_fetch`
+//! (`.scratch/forge-tools/PRD.md` slice 06).
 //!
 //! The tool execs this worker through the sandbox with a [`PushRequest`] (token included) on
-//! stdin. The worker runs `git push` with:
+//! stdin. The worker runs `git push` (or `git fetch`, per [`GitOp`]) with:
 //!
 //! - `GIT_ASKPASS` = this bee binary in askpass mode (`BEE_ASKPASS_MODE=1`), which answers the
 //!   username prompt with `x-access-token` and the password prompt with a line read from fd 3;
@@ -11,7 +11,8 @@
 //! - `credential.helper=` (no helper can store the token) and `core.hooksPath=/dev/null` (no repo
 //!   hook runs while fd 3 is open);
 //! - `remote.<name>.pushurl` = `https://github.com/<owner>/<repo>.git`, so an ssh remote pushes
-//!   over HTTPS with the token while tracking refs and `-u` still use the remote's name.
+//!   over HTTPS with the token while tracking refs and `-u` still use the remote's name. A fetch
+//!   names the HTTPS URL directly, with a refspec into `refs/remotes/<name>/`.
 
 use std::io::{Read, Write};
 
@@ -25,8 +26,20 @@ pub const ASKPASS_FD: i32 = 3;
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 
+/// What the worker runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOp {
+    #[default]
+    Push,
+    /// Fetch `branch` (every branch when it is empty) into `refs/remotes/<remote>/`.
+    Fetch,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct PushRequest {
+    #[serde(default)]
+    pub op: GitOp,
     pub token: String,
     /// Directory to run git in (`git -C`); `None` means the current directory.
     pub dir: Option<String>,
@@ -40,6 +53,7 @@ pub struct PushRequest {
 impl std::fmt::Debug for PushRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PushRequest")
+            .field("op", &self.op)
             .field("token", &"<redacted>")
             .field("dir", &self.dir)
             .field("remote", &self.remote)
@@ -88,6 +102,30 @@ pub fn push_args(req: &PushRequest, lease: Option<&str>) -> Vec<String> {
     args
 }
 
+/// The git arguments for a fetch: from the HTTPS URL (never the remote's own URL, which may be ssh)
+/// into the remote's tracking refs, with no tags, so it moves only `refs/remotes/<remote>/…`.
+pub fn fetch_args(req: &PushRequest) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(d) = &req.dir {
+        args.push("-C".into());
+        args.push(d.clone());
+    }
+    for c in ["credential.helper=", "core.hooksPath=/dev/null"] {
+        args.push("-c".into());
+        args.push(c.into());
+    }
+    args.extend(["fetch".into(), "--no-tags".into(), req.push_url.clone()]);
+    args.push(if req.branch.is_empty() {
+        format!("+refs/heads/*:refs/remotes/{}/*", req.remote)
+    } else {
+        format!(
+            "+refs/heads/{0}:refs/remotes/{1}/{0}",
+            req.branch, req.remote
+        )
+    });
+    args
+}
+
 fn respond(out: &mut dyn Write, resp: &PushResponse) -> u8 {
     match serde_json::to_writer(&mut *out, resp) {
         Ok(()) => 0,
@@ -128,7 +166,7 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     use std::os::unix::process::CommandExt;
 
     let exe = std::env::current_exe()?;
-    let lease = if req.force_with_lease {
+    let lease = if req.op == GitOp::Push && req.force_with_lease {
         let mut q = std::process::Command::new("git");
         if let Some(d) = &req.dir {
             q.args(["-C", d]);
@@ -174,13 +212,16 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     }
     let rfd = read_end.as_raw_fd();
     let mut cmd = std::process::Command::new("git");
-    cmd.args(push_args(req, lease.as_deref()))
-        .env("GIT_ASKPASS", &exe)
-        .env(ASKPASS_MODE_ENV, "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .env_remove("SSH_ASKPASS")
-        .stdin(std::process::Stdio::null());
+    cmd.args(match req.op {
+        GitOp::Push => push_args(req, lease.as_deref()),
+        GitOp::Fetch => fetch_args(req),
+    })
+    .env("GIT_ASKPASS", &exe)
+    .env(ASKPASS_MODE_ENV, "1")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("LC_ALL", "C")
+    .env_remove("SSH_ASKPASS")
+    .stdin(std::process::Stdio::null());
     // SAFETY: dup2 and fcntl are async-signal-safe. fd 3 ends up without CLOEXEC, so git and its
     // https helper (which runs askpass) inherit it.
     unsafe {
@@ -199,7 +240,7 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     }
     let output = cmd.output()?;
     drop(read_end);
-    if output.status.success() {
+    if output.status.success() && req.op == GitOp::Push {
         // Record what the remote now has, as a push through a matching fetch refspec would; a
         // single-branch clone otherwise has no tracking ref and a later force_with_lease is stale.
         let mut upd = std::process::Command::new("git");
@@ -295,6 +336,7 @@ mod tests {
 
     fn req() -> PushRequest {
         PushRequest {
+            op: GitOp::Push,
             token: "ghp_secret".into(),
             dir: Some("sub".into()),
             remote: "origin".into(),
@@ -320,5 +362,34 @@ mod tests {
         };
         assert!(push_args(&forced, Some("abc123"))
             .contains(&"--force-with-lease=refs/heads/feat/x:abc123".to_string()));
+    }
+
+    #[test]
+    fn fetch_args_use_the_https_url_and_move_only_tracking_refs() {
+        let one = PushRequest {
+            op: GitOp::Fetch,
+            ..req()
+        };
+        let joined = fetch_args(&one).join(" ");
+        assert!(joined.starts_with("-C sub -c credential.helper= -c core.hooksPath=/dev/null"));
+        assert!(joined.ends_with(
+            "fetch --no-tags https://github.com/o/r.git +refs/heads/feat/x:refs/remotes/origin/feat/x"
+        ));
+        assert!(!joined.contains("ghp_secret"));
+        let all = PushRequest {
+            branch: String::new(),
+            ..one
+        };
+        assert!(fetch_args(&all)
+            .join(" ")
+            .ends_with("+refs/heads/*:refs/remotes/origin/*"));
+    }
+
+    #[test]
+    fn an_old_request_without_op_is_a_push() {
+        let v = serde_json::json!({"token": "t", "dir": null, "remote": "origin", "branch": "b",
+            "push_url": "u", "set_upstream": false, "force_with_lease": false});
+        let r: PushRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(r.op, GitOp::Push);
     }
 }

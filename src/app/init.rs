@@ -352,9 +352,10 @@ backend = \"{sandbox}\"
 
 {policy_block}
 # Omitting `[session] tools` enables every compiled-in tool automatically (including TypeScript
-# `codemode`, file tools, search, symbols, git, findings, and web_fetch). The GitHub tools (gh_*,
-# git_push) join when a credential is found (`gh auth login`, or GH_TOKEN), and the Linear tools
-# (linear_*) after `bee auth linear` or with LINEAR_API_KEY set. Uncomment to restrict:
+# `codemode`, file tools, search, symbols, git, findings, and web_fetch). The GitHub tools
+# (gh_*, git_push, git_fetch) join when a credential is found (`gh auth login`, or GH_TOKEN), and
+# the Linear tools (linear_*) after `bee auth linear` or with LINEAR_API_KEY set. Uncomment to
+# restrict:
 # [session]
 # tools = [\"bash\", \"read_file\", \"write_file\", \"edit_file\", \"search\", \"glob\", \"codemode\"]
 "

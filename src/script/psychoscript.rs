@@ -564,19 +564,21 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
                     message: format!("TypeScript script could not suspend: {err}"),
                 });
             }
-            if !bridge
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .calls
-                .is_empty()
-            {
-                return Ok(Response::Error {
-                    message: "TypeScript script returned with un-awaited tool call(s); await every tools.* / call_tool call before returning".into(),
-                });
-            }
+            // A script that failed reports its own error, even with calls still queued: the
+            // batch-limit error is raised after the calls before it were queued.
             match outcome.json() {
                 Ok(value) => {
+                    if !bridge
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .calls
+                        .is_empty()
+                    {
+                        return Ok(Response::Error {
+                            message: "TypeScript script returned with un-awaited tool call(s); await every tools.* / call_tool call before returning".into(),
+                        });
+                    }
                     if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
                         > MAX_OUTPUT_BYTES
                     {

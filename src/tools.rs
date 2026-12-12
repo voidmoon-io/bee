@@ -29,6 +29,7 @@ pub mod fetch;
 pub mod files;
 pub mod finish;
 pub mod forge;
+pub mod gh_ensure;
 pub mod harness_state;
 #[cfg(feature = "source")]
 pub mod hunt;
@@ -36,6 +37,7 @@ pub mod job;
 #[cfg(feature = "repro")]
 pub mod lesson;
 pub mod linear;
+pub mod linear_ensure;
 pub mod outcome;
 pub mod plan;
 pub mod refusal_classifier;
@@ -96,8 +98,10 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 ];
 
 pub use forge::{GITHUB_EDIT_TOOLS, GITHUB_READ_TOOLS};
+pub use gh_ensure::GITHUB_ENSURE_TOOLS;
 pub use job::JOB_TOOLS;
 pub use linear::{LINEAR_EDIT_TOOLS, LINEAR_READ_TOOLS};
+pub use linear_ensure::LINEAR_ENSURE_TOOLS;
 
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
 pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
@@ -258,8 +262,10 @@ pub fn is_known_tool(name: &str) -> bool {
         || SIEM_TOOLS.contains(&name)
         || GITHUB_READ_TOOLS.contains(&name)
         || GITHUB_EDIT_TOOLS.contains(&name)
+        || GITHUB_ENSURE_TOOLS.contains(&name)
         || LINEAR_READ_TOOLS.contains(&name)
         || LINEAR_EDIT_TOOLS.contains(&name)
+        || LINEAR_ENSURE_TOOLS.contains(&name)
         || (cfg!(feature = "vm-test") && name == "http_debug")
 }
 
@@ -1395,6 +1401,14 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
                 None => return Err(UnknownTool(name.to_string())),
             }
         }
+        "gh_ensure_comment" | "gh_ensure_issue" | "gh_ensure_pr" => match gh_ensure::build(name) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
+        "linear_ensure_issue" | "linear_ensure_comment" => match linear_ensure::build(name) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
         "gh_read" | "gh_list" | "gh_search" | "gh_edit" | "gh_ensure_line" => {
             match forge::build(name) {
                 Some(t) => t,

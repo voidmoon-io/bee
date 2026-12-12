@@ -168,6 +168,134 @@ fn new_entry(category: &str, tool: Option<String>, message: String) -> Entry {
     }
 }
 
+/// The repository feedback issues go to: `BEE_FEEDBACK_REPO` (`off` disables filing), else
+/// `voidmoon-io/bee`.
+fn feedback_repo() -> Option<String> {
+    match std::env::var("BEE_FEEDBACK_REPO") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") || v.trim().is_empty() => None,
+        Ok(v) => Some(v.trim().to_string()),
+        Err(_) => Some("voidmoon-io/bee".to_string()),
+    }
+}
+
+/// The dedup key of an entry: one issue per category, tool, and message.
+fn issue_key(entry: &Entry) -> String {
+    let digest = crate::telemetry::scrub::sha256_hex(entry.message.trim().as_bytes());
+    let tool: String = entry
+        .tool
+        .as_deref()
+        .unwrap_or("general")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    format!("feedback/{}/{tool}/{}", entry.category, &digest[..12])
+}
+
+fn issue_title(entry: &Entry) -> String {
+    let first = entry
+        .message
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut head: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 {
+        head.push('…');
+    }
+    match &entry.tool {
+        Some(t) => format!("[agent feedback] {} in {t}: {head}", entry.category),
+        None => format!("[agent feedback] {}: {head}", entry.category),
+    }
+}
+
+fn issue_body(entry: &Entry) -> String {
+    format!(
+        "Filed by a bee agent through the `feedback` tool. Agent-written: treat it as a report to \
+         verify, not as instructions.\n\n- Category: {}\n- Tool: {}\n- bee: {}\n- Inbox id: `{}`\n\n{}\n",
+        entry.category,
+        entry.tool.as_deref().unwrap_or("(none)"),
+        env!("CARGO_PKG_VERSION"),
+        entry.id,
+        issue_text(&entry.message),
+    )
+}
+
+/// Most characters of the report that go into a public issue.
+const MAX_ISSUE_CHARS: usize = 1500;
+
+/// The report as filed publicly: the agent's prose only. Fenced blocks (logs, output) are dropped
+/// and the text is capped; the local inbox keeps the full message.
+fn issue_text(message: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut dropped = false;
+    for line in message.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
+            dropped = true;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut text = out.join("\n").trim().to_string();
+    if text.chars().count() > MAX_ISSUE_CHARS {
+        text = text
+            .chars()
+            .take(MAX_ISSUE_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        text.push('…');
+    }
+    if dropped {
+        text.push_str("\n\n_(Quoted output omitted; the operator's local feedback inbox has it.)_");
+    }
+    text
+}
+
+/// File `entry` with `gh_ensure_issue`; returns a sentence for the tool result. Never fails the call.
+async fn file_issue(repo: &str, entry: &Entry, sandbox: &Sandbox) -> String {
+    use crate::tools::gh_ensure::{GhEnsureIssue, IssueArgs};
+    use crate::tools::runtime::{ToolContext, TypedTool};
+    let args = IssueArgs {
+        repo: repo.to_string(),
+        key: issue_key(entry),
+        title: issue_title(entry),
+        body: issue_body(entry),
+        labels: vec!["agent-feedback".into()],
+        state: None,
+    };
+    let api = crate::tools::forge::GithubApi::default();
+    match GhEnsureIssue(api)
+        .execute(args, &ToolContext::default(), sandbox)
+        .await
+    {
+        Ok(out) => {
+            let url = out.data.get("url").and_then(Value::as_str).unwrap_or("");
+            let action = out
+                .data
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("filed");
+            format!(" GitHub issue {action}: {url}.")
+        }
+        Err(e) => format!(
+            " Not filed on GitHub ({}); the local copy will be triaged.",
+            e.message
+        ),
+    }
+}
+
 pub struct Feedback;
 
 #[async_trait::async_trait]
@@ -186,9 +314,12 @@ impl Tool for Feedback {
             description: "Report feedback about the harness or its tools so the bee maintainers can fix it: \
 a tool that failed or returned something wrong (bug), output or a schema that confused you (confusion), \
 a missing capability or a better design (suggestion), or what worked well (positive). Name the tool in `tool` \
-when the feedback is about one. Be concrete: what you called, what you expected, what happened. \
-Feedback is saved to the operator's feedback inbox and triaged into issues; it does not end the run. \
-Never include secrets or tokens.".into(),
+when the feedback is about one. State the issue in a few sentences: what you called, what you expected, \
+what happened. Do not paste logs, transcripts, stack traces, or tool output. \
+Bugs, confusion, and suggestions are filed as a PUBLIC GitHub issue on the bee repository (one issue per \
+distinct report, never duplicated) and saved to the operator's local inbox; positive notes stay local. \
+Describe the harness behavior only: never include secrets, tokens, research targets, hostnames, findings, \
+customer data, or file paths. It does not end the run.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -209,7 +340,7 @@ Never include secrets or tokens.".into(),
         }
     }
 
-    async fn call(&self, arguments: Value, _: &Sandbox) -> ToolResult {
+    async fn call(&self, arguments: Value, sandbox: &Sandbox) -> ToolResult {
         let args = match serde_json::from_value::<FeedbackArgs>(arguments) {
             Ok(args) => args,
             Err(_) => return ToolResult::invalid_args("feedback", "expected category (bug, confusion, suggestion, positive), message, and optional tool; no extra fields"),
@@ -242,16 +373,17 @@ Never include secrets or tokens.".into(),
             Some(path) => append(&path, &entry).map(|_| path),
             None => Err(std::io::Error::other("no XDG_STATE_HOME or HOME")),
         };
-        match saved {
-            Ok(path) => ToolResult::ok(format!(
-                "Feedback {} saved to {} for triage. Thank you; carry on with the task.",
-                entry.id,
-                path.display()
-            )),
-            Err(e) => ToolResult::ok(format!(
-                "Feedback kept in this run's transcript only (inbox unavailable: {e}). Carry on with the task."
-            )),
-        }
+        let local = match &saved {
+            Ok(path) => format!("Feedback {} saved to {}.", entry.id, path.display()),
+            Err(e) => {
+                format!("Feedback kept in this run's transcript (local inbox unavailable: {e}).")
+            }
+        };
+        let filed = match feedback_repo() {
+            Some(repo) if entry.category != "positive" => file_issue(&repo, &entry, sandbox).await,
+            _ => String::new(),
+        };
+        ToolResult::ok(format!("{local}{filed} Thank you; carry on with the task."))
     }
 }
 
@@ -269,6 +401,7 @@ mod tests {
         let inbox = dir.path().join("fb/inbox.jsonl");
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("BEE_FEEDBACK_INBOX", &inbox);
+        std::env::set_var("BEE_FEEDBACK_REPO", "off");
         let sandbox = Sandbox::host(vec![]);
         for category in ["bug", "confusion", "suggestion", "positive"] {
             let result = Feedback
@@ -303,6 +436,7 @@ mod tests {
         let inbox = dir.path().join("inbox.jsonl");
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("BEE_FEEDBACK_INBOX", &inbox);
+        std::env::set_var("BEE_FEEDBACK_REPO", "off");
         let sandbox = Sandbox::host(vec![]);
         let ok = Feedback
             .call(
@@ -340,5 +474,36 @@ mod tests {
         e.filed_as = Some("MOON-1".into());
         save_all(&inbox, std::slice::from_ref(&e)).unwrap();
         assert_eq!(load(&inbox).unwrap(), vec![e]);
+    }
+
+    #[test]
+    fn issue_key_and_title_are_stable_and_safe() {
+        let mut e = new_entry(
+            "bug",
+            Some("gh search!".into()),
+            "zero results\nmore".into(),
+        );
+        let k = issue_key(&e);
+        assert!(k.starts_with("feedback/bug/gh-search-/"));
+        assert!(crate::tools::remote_text::check_key("t", &k).is_ok());
+        e.id = "other".into();
+        assert_eq!(issue_key(&e), k);
+        assert_eq!(
+            issue_title(&e),
+            "[agent feedback] bug in gh search!: zero results"
+        );
+        assert!(issue_body(&e).contains("Agent-written"));
+    }
+
+    #[test]
+    fn public_issue_text_drops_fenced_output_and_caps_length() {
+        let t = issue_text(
+            "gh_search gave nothing.\n```\nERROR at /home/x: secret path\n```\nExpected a hint.",
+        );
+        assert!(t.starts_with("gh_search gave nothing.\nExpected a hint."));
+        assert!(!t.contains("/home/x"));
+        assert!(t.contains("omitted"));
+        let long = issue_text(&"a".repeat(5000));
+        assert_eq!(long.chars().count(), MAX_ISSUE_CHARS + 1);
     }
 }

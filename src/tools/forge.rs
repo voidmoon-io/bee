@@ -221,20 +221,20 @@ pub fn check<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a ApiResponse, T
     })
 }
 
-fn json_of<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a Value, ToolFailure> {
+pub(crate) fn json_of<'a>(resp: &'a ApiResponse, what: &str) -> Result<&'a Value, ToolFailure> {
     check(resp, what)?
         .json()
         .ok_or_else(|| ToolFailure::execution_failed(format!("{what}: GitHub sent no JSON"), true))
 }
 
-fn array_of(resp: &ApiResponse) -> Vec<Value> {
+pub(crate) fn array_of(resp: &ApiResponse) -> Vec<Value> {
     resp.json()
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
 }
 
-fn remote(source: impl Into<String>) -> Provenance {
+pub(crate) fn remote(source: impl Into<String>) -> Provenance {
     Provenance::Remote {
         source: source.into(),
     }
@@ -289,6 +289,32 @@ impl Includes {
     fn has(&self, k: &str) -> bool {
         self.0.iter().any(|i| i == k)
     }
+}
+
+/// Where else GitHub reads a community-health file (`SECURITY.md`, `CONTRIBUTING.md`, …) named at
+/// a repository's root: its `.github/` and `docs/` folders, then the owner's `.github` repository.
+fn community_health_alternatives(owner: &str, repo: &str, path: &str) -> Vec<(String, String)> {
+    const NAMES: &[&str] = &[
+        "security.md",
+        "contributing.md",
+        "code_of_conduct.md",
+        "support.md",
+        "governance.md",
+        "funding.yml",
+    ];
+    let name = path.trim_matches('/');
+    if name.contains('/') || !NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return Vec::new();
+    }
+    let here = format!("{owner}/{repo}");
+    let mut out = vec![
+        (here.clone(), format!(".github/{name}")),
+        (here, format!("docs/{name}")),
+    ];
+    if !repo.eq_ignore_ascii_case(".github") {
+        out.push((format!("{owner}/.github"), name.to_string()));
+    }
+    out
 }
 
 pub struct GhRead(pub GithubApi);
@@ -537,8 +563,40 @@ impl GhRead {
                 if let Some(g) = git_ref {
                     req = req.query("ref", g.clone());
                 }
-                let resp = self.0.call(sandbox, vec![req]).await?;
-                let slug = format!("{owner}/{repo}");
+                let mut resp = self.0.call(sandbox, vec![req]).await?;
+                let mut slug = format!("{owner}/{repo}");
+                let mut path = path.clone();
+                let mut moved = String::new();
+                // GitHub looks for community-health files in .github/, docs/, and the owner's
+                // .github repository; do the same instead of reporting a bare 404.
+                if resp[0].status == 404 && git_ref.is_none() {
+                    let alts = community_health_alternatives(owner, repo, &path);
+                    if !alts.is_empty() {
+                        let reqs = alts
+                            .iter()
+                            .map(|(r, p)| {
+                                ApiRequest::get(
+                                    Service::Github,
+                                    format!("/repos/{r}/contents/{}", github::encode_path(p)),
+                                )
+                                .accept(RAW)
+                            })
+                            .collect();
+                        let found = self.0.call(sandbox, reqs).await?;
+                        if let Some((i, hit)) =
+                            found.into_iter().enumerate().find(|(_, r)| r.is_success())
+                        {
+                            moved = format!(
+                                "_(not at `{slug}:{path}`; GitHub also reads it from `{}:{}`, shown here)_\n\n",
+                                alts[i].0, alts[i].1
+                            );
+                            slug = alts[i].0.clone();
+                            path = alts[i].1.clone();
+                            resp = vec![hit];
+                        }
+                    }
+                }
+                let path = &path;
                 let what = format!("{slug}:{path}");
                 let resp = check(&resp[0], &what).map_err(|e| {
                     if e.kind == crate::tools::runtime::ToolFailureKind::NotFound {
@@ -562,7 +620,7 @@ impl GhRead {
                             ));
                         }
                         let header = format!(
-                            "# {what}{}\n\n",
+                            "# {what}{}\n\n{moved}",
                             git_ref
                                 .as_ref()
                                 .map(|g| format!(" @ {g}"))
@@ -815,7 +873,7 @@ pub fn next_cursor(link: Option<&str>) -> Option<String> {
     })
 }
 
-fn apply_cursor(mut req: ApiRequest, cursor: &str) -> Result<ApiRequest, ToolFailure> {
+pub(crate) fn apply_cursor(mut req: ApiRequest, cursor: &str) -> Result<ApiRequest, ToolFailure> {
     req.query.clear();
     for kv in cursor.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = kv
@@ -1140,6 +1198,13 @@ impl TypedTool for GhList {
         }
         if let Some(c) = &cursor {
             text.push_str(&format!("\n[more {}: cursor={c}]", a.kind));
+        }
+        if a.kind == "advisories" {
+            text.push_str(
+                "\n[Only advisories this repository published itself. Advisories reviewed against its \
+                 package are in the global database: gh_search kind=\"advisories\" query \
+                 \"affects:<package> ecosystem:<npm|pip|maven|go|rubygems|nuget|rust|composer>\"]",
+            );
         }
         let mut out = TypedOutput::ok(
             json!({"repo": slug, "kind": a.kind, "items": data, "next_cursor": cursor}),
@@ -1516,7 +1581,7 @@ pub struct GhEnsureArgs {
 }
 
 /// `owner/repo#N` from a ref that names an issue or PR.
-fn issue_target(tool: &str, raw: &str) -> Result<(String, String, u64), ToolFailure> {
+pub(crate) fn issue_target(tool: &str, raw: &str) -> Result<(String, String, u64), ToolFailure> {
     match github::parse_ref(raw).map_err(|e| ToolFailure::invalid_args(tool, e))? {
         GhRef::Issue {
             owner,
@@ -1826,6 +1891,34 @@ mod tests {
 
     fn ctx() -> ToolContext {
         ToolContext::default()
+    }
+
+    #[tokio::test]
+    async fn a_missing_security_md_falls_back_to_the_org_github_repo() {
+        let mut fake = Fake::default();
+        fake.routes.insert(
+            "/repos/o/.github/contents/SECURITY.md?".into(),
+            ApiResponse {
+                body: ApiBody::Text("Report to security@o.example".into()),
+                ..ok(Value::Null)
+            },
+        );
+        let out = GhRead(api(Arc::new(fake)))
+            .execute(
+                ReadArgs {
+                    target: "o/r:SECURITY.md".into(),
+                    offset: None,
+                    limit: None,
+                    include: None,
+                },
+                &ctx(),
+                &Sandbox::host(vec![]),
+            )
+            .await
+            .unwrap();
+        assert!(out.summary.contains("o/.github:SECURITY.md"));
+        assert!(out.summary.contains("Report to security@"));
+        assert!(community_health_alternatives("o", "r", "src/a.rs").is_empty());
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ impl Default for LinearApi {
     }
 }
 
-fn remote() -> Provenance {
+pub(crate) fn remote() -> Provenance {
     Provenance::Remote {
         source: "linear".into(),
     }
@@ -158,7 +158,7 @@ fn read_contract() -> ToolContract {
     }
 }
 
-fn vars(pairs: &[(&str, Value)]) -> Map<String, Value> {
+pub(crate) fn vars(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
@@ -399,7 +399,7 @@ impl TypedTool for LinearList {
                 "properties": {
                     "kind": { "type": "string", "enum": lin::list_kind_names() },
                     "team": { "type": "string" },
-                    "state": { "type": "string" },
+                    "state": { "type": "string", "description": "A workflow state name (\"In Progress\", \"In Review\") or a state type: backlog, unstarted, started (every in-flight state, e.g. In Progress and In Review), completed, canceled, triage." },
                     "assignee": { "type": "string" },
                     "label": { "type": "string" },
                     "project": { "type": "string" },

@@ -200,6 +200,30 @@ pub fn text_target(r: &LinRef) -> (&'static TextTarget, &str) {
     }
 }
 
+/// `linear_ensure_issue`'s lookup, in one round trip: the team with its workflow states, the
+/// requested labels, and any issue already carrying the key's marker.
+pub const ENSURE_ISSUE_CONTEXT: &str = r#"query BeeEnsureIssueContext($team: TeamFilter!, $labels: IssueLabelFilter!, $find: IssueFilter!) {
+  teams(filter: $team, first: 2) { nodes { id key states { nodes { id name type } } } }
+  issueLabels(filter: $labels, first: 100) { nodes { id name team { id } } }
+  issues(filter: $find, first: 3) { nodes { id identifier url title description priority state { id name type } labels { nodes { id name } } } }
+}"#;
+
+pub const ISSUE_CREATE: &str = r#"mutation BeeIssueCreate($input: IssueCreateInput!) {
+  issueCreate(input: $input) { success issue { id identifier url title state { name } } }
+}"#;
+
+pub const ISSUE_ENSURE_UPDATE: &str = r#"mutation BeeIssueEnsureUpdate($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id identifier url title state { name } } }
+}"#;
+
+pub const COMMENT_CREATE: &str = r#"mutation BeeCommentCreate($input: CommentCreateInput!) {
+  commentCreate(input: $input) { success comment { id url } }
+}"#;
+
+pub const COMMENT_UPDATE: &str = r#"mutation BeeCommentUpdate($id: String!, $input: CommentUpdateInput!) {
+  commentUpdate(id: $id, input: $input) { success comment { id url } }
+}"#;
+
 /// A `linear_list` kind: its GraphQL document and the filter input type it takes (if any).
 pub struct ListKind {
     pub name: &'static str,
@@ -977,7 +1001,38 @@ mod tests {
             "mutation X($id: String!) { issueUpdate(id: $id) { nope } }"
         )
         .is_empty());
-        let mut docs: Vec<&str> = vec![ISSUE_QUERY, COMMENTS_QUERY, PROJECT_QUERY, DOCUMENT_QUERY];
+        let mut docs: Vec<&str> = vec![
+            ISSUE_QUERY,
+            COMMENTS_QUERY,
+            PROJECT_QUERY,
+            DOCUMENT_QUERY,
+            ENSURE_ISSUE_CONTEXT,
+            ISSUE_CREATE,
+            ISSUE_ENSURE_UPDATE,
+            COMMENT_CREATE,
+            COMMENT_UPDATE,
+        ];
+        for (input, v) in [
+            ("TeamFilter", json!({"key": {"eq": "T"}})),
+            ("IssueLabelFilter", json!({"name": {"in": ["a"]}})),
+            (
+                "IssueFilter",
+                json!({"team": {"key": {"eq": "T"}}, "description": {"contains": "m"}}),
+            ),
+            (
+                "IssueCreateInput",
+                json!({"teamId": "t", "title": "x", "description": "d", "stateId": "s", "labelIds": ["l"], "priority": 2}),
+            ),
+            (
+                "IssueUpdateInput",
+                json!({"title": "x", "description": "d", "stateId": "s", "addedLabelIds": ["l"], "priority": 2}),
+            ),
+            ("CommentCreateInput", json!({"issueId": "i", "body": "b"})),
+            ("CommentUpdateInput", json!({"body": "b"})),
+        ] {
+            let errors = schema_check::check_input(&schema, input, &v);
+            assert!(errors.is_empty(), "{input}: {errors:?}");
+        }
         for t in [&ISSUE_TEXT, &DOCUMENT_TEXT, &PROJECT_TEXT] {
             docs.push(t.fetch);
             docs.push(t.update);

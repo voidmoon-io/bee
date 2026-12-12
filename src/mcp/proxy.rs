@@ -232,6 +232,10 @@ impl Tool for McpToolProxy {
         self.name
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn mcp_server(&self) -> Option<&str> {
         Some(&self.server)
     }
@@ -366,6 +370,10 @@ impl Tool for McpListResourcesProxy {
         self.name
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn mcp_server(&self) -> Option<&str> {
         Some(&self.server)
     }
@@ -475,6 +483,10 @@ impl McpReadResourceProxy {
 impl Tool for McpReadResourceProxy {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
     }
 
     fn mcp_server(&self) -> Option<&str> {

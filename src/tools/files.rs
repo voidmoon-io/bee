@@ -45,9 +45,11 @@ fn read_only_contract() -> crate::tools::ToolContract {
 
 /// Room left under [`DEFAULT_OUTPUT_CAP`] for the worker's closing note and any stderr, so the worker
 /// cuts on a line boundary before the harness's byte cap could cut mid-line.
+#[cfg(test)]
 const READ_HEADROOM: usize = 1024;
 
 /// The smallest text budget a read gets, however small the context: a few dozen lines.
+#[cfg(test)]
 const MIN_READ_BYTES: usize = 2048;
 
 /// The bytes of one tool result the model may currently receive, published by the context manager
@@ -61,18 +63,19 @@ pub fn set_read_budget(bytes: usize) {
     READ_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Read the currently published per-result byte cap (0 when unset).
+pub(crate) fn current_read_budget() -> usize {
+    READ_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The `max_bytes` for a text read: under both [`DEFAULT_OUTPUT_CAP`] and the published context
 /// cap, less [`READ_HEADROOM`] for the worker's closing note.
 fn read_max_bytes() -> usize {
-    read_max_bytes_for(READ_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+    read_max_bytes_for(current_read_budget())
 }
 
 fn read_max_bytes_for(published: usize) -> usize {
-    let cap = match published {
-        0 => DEFAULT_OUTPUT_CAP,
-        n => n.min(DEFAULT_OUTPUT_CAP),
-    };
-    cap.saturating_sub(READ_HEADROOM).max(MIN_READ_BYTES)
+    crate::tools::OutputBudget::new(published).payload_bytes()
 }
 
 /// Pipe cap for `read_file` structured worker output: a 5 MiB media file expands to ~6.7 MiB of
@@ -99,32 +102,36 @@ async fn run_file_worker_with_cap(
     run_child(sandbox, &exe, &["file-worker".to_string()], Some(body), cap).await
 }
 
-/// Exec `bee file-worker` in the scope with `req` on stdin and [`DEFAULT_OUTPUT_CAP`].
-async fn run_file_worker(tool: &str, req: &FileRequest, sandbox: &Sandbox) -> ToolResult {
-    run_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
-}
-
 /// Exec `bee file-worker` for an operation whose exit-0 stdout is [`WorkerOutput`] JSON, splitting
-/// any display-only unified diff onto [`ToolResult::diff`] and media payloads onto
-/// [`ToolResult::attachments`] while keeping [`ToolResult::content`] concise text.
+/// any display-only unified diff onto [`ToolResult::diff`], media payloads onto
+/// [`ToolResult::attachments`], and typed `changed`/`next_offset`/`entries` metadata without
+/// scraping model-facing text.
 async fn run_structured_file_worker_with_cap(
     tool: &str,
     req: &FileRequest,
     sandbox: &Sandbox,
     cap: usize,
-) -> ToolResult {
+) -> (ToolResult, Option<Vec<String>>, Option<usize>) {
     let mut result = run_file_worker_with_cap(tool, req, sandbox, cap).await;
     if result.is_error || result.truncated {
-        return result;
+        return (result, None, None);
     }
     match serde_json::from_str::<WorkerOutput>(&result.content) {
         Ok(parsed) => {
             result.content = parsed.content;
             result.diff = parsed.diff;
             result.attachments = parsed.attachments;
-            result
+            result.changed = parsed.changed;
+            if let Some(next) = parsed.next_offset {
+                result.next_cursor = Some(json!({ "offset": next }));
+            }
+            (result, parsed.entries, parsed.next_offset)
         }
-        Err(e) => ToolResult::error(format!("{tool}: invalid worker output: {e}")),
+        Err(e) => (
+            ToolResult::error(format!("{tool}: invalid worker output: {e}")),
+            None,
+            None,
+        ),
     }
 }
 
@@ -133,7 +140,7 @@ async fn run_structured_file_worker(
     tool: &str,
     req: &FileRequest,
     sandbox: &Sandbox,
-) -> ToolResult {
+) -> (ToolResult, Option<Vec<String>>, Option<usize>) {
     run_structured_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
 }
 
@@ -148,15 +155,6 @@ struct ReadArgs {
 
 /// `{ path, offset?, limit? }` → `bee file-worker` with a read request on stdin.
 pub struct ReadFile;
-
-/// Extract a trailing `continue with offset=N` continuation offset from `read_file` text.
-fn extract_next_offset(content: &str) -> Option<usize> {
-    let marker = "continue with offset=";
-    let pos = content.rfind(marker)?;
-    let tail = &content[pos + marker.len()..];
-    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
 
 #[async_trait::async_trait]
 impl Tool for ReadFile {
@@ -212,16 +210,12 @@ impl Tool for ReadFile {
             max_bytes: Some(read_max_bytes()),
             structured_output: true,
         });
-        let mut res =
+        let (mut res, _, next_offset) =
             run_structured_file_worker_with_cap("read_file", &req, sandbox, READ_WORKER_CAP).await;
         if !res.is_error {
-            let next_offset = extract_next_offset(&res.content);
-            if let Some(next) = next_offset {
-                res.next_cursor = Some(json!({ "offset": next }));
-            }
+            // Carry typed metadata without duplicating the entire file text in `ToolResult.data`.
             res.data = Some(json!({
                 "path": path,
-                "text": res.content,
                 "next_offset": next_offset,
             }));
         }
@@ -288,15 +282,13 @@ impl Tool for EditFile {
             replace_all: args.replace_all,
             structured_output: true,
         };
-        let mut res =
+        let (mut res, _, _) =
             run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
         if !res.is_error {
-            let changed = !res.content.contains("unchanged");
-            res.changed = Some(changed);
+            let changed = res.changed.unwrap_or(true);
             res.data = Some(json!({
                 "path": path,
                 "changed": changed,
-                "message": res.content,
             }));
         }
         res
@@ -367,19 +359,19 @@ impl Tool for EnsureLine {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let req: EnsureLineRequest = match serde_json::from_value(arguments) {
+        let mut req: EnsureLineRequest = match serde_json::from_value(arguments) {
             Ok(r) => r,
             Err(e) => return ToolResult::invalid_args("ensure_line", e),
         };
+        req.structured_output = true;
         let path = req.path.clone();
-        let mut res = run_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await;
+        let (mut res, _, _) =
+            run_structured_file_worker("ensure_line", &FileRequest::EnsureLine(req), sandbox).await;
         if !res.is_error {
-            let changed = !res.content.contains("unchanged");
-            res.changed = Some(changed);
+            let changed = res.changed.unwrap_or(true);
             res.data = Some(json!({
                 "path": path,
                 "changed": changed,
-                "message": res.content,
             }));
         }
         res
@@ -431,15 +423,13 @@ impl Tool for WriteFile {
             content: args.content,
             structured_output: true,
         };
-        let mut res =
+        let (mut res, _, _) =
             run_structured_file_worker("write_file", &FileRequest::Write(req), sandbox).await;
         if !res.is_error {
-            let changed = !res.content.contains("unchanged");
-            res.changed = Some(changed);
+            let changed = res.changed.unwrap_or(true);
             res.data = Some(json!({
                 "path": path,
                 "changed": changed,
-                "message": res.content,
             }));
         }
         res
@@ -475,14 +465,14 @@ impl Tool for ListDirectory {
             Err(e) => return ToolResult::invalid_args("list_directory", e),
         };
         let path = args.path.clone();
-        let req = FileRequest::List(ListRequest { path: args.path });
-        let mut res = run_file_worker("list_directory", &req, sandbox).await;
+        let req = FileRequest::List(ListRequest {
+            path: args.path,
+            structured_output: true,
+        });
+        let (mut res, entries, _) =
+            run_structured_file_worker("list_directory", &req, sandbox).await;
         if !res.is_error {
-            let entries: Vec<&str> = res
-                .content
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .collect();
+            let entries = entries.unwrap_or_default();
             res.data = Some(json!({
                 "path": path,
                 "entries": entries,
@@ -564,14 +554,11 @@ impl Tool for Glob {
             path: args.path,
             limit: args.limit,
             include_hidden: args.include_hidden.unwrap_or(false),
+            structured_output: true,
         });
-        let mut res = run_file_worker("glob", &req, sandbox).await;
+        let (mut res, entries, _) = run_structured_file_worker("glob", &req, sandbox).await;
         if !res.is_error {
-            let paths: Vec<&str> = res
-                .content
-                .lines()
-                .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
-                .collect();
+            let paths = entries.unwrap_or_default();
             let count = paths.len();
             res.data = Some(json!({
                 "pattern": pattern,

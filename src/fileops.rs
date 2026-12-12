@@ -60,6 +60,16 @@ pub struct WorkerOutput {
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::provider::Attachment>,
+    /// Typed change indicator emitted by convergent write workers (`write_file`, `edit_file`,
+    /// `ensure_line`) so callers never scrape model-facing prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// Typed 1-based continuation offset emitted by `read_file` when more lines remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// Typed path/entry list emitted by `list_directory` and `glob`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<String>>,
 }
 
 /// A `glob` request.
@@ -72,6 +82,9 @@ pub struct GlobRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub include_hidden: bool,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// Whether [`EnsureLineRequest::line`] (or what its pattern matches) should be in the file.
@@ -106,6 +119,9 @@ pub struct EnsureLineRequest {
     /// Create a missing file (`present` only). Without it a missing file is an error.
     #[serde(default)]
     pub create: bool,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// A `write_file` request.
@@ -120,9 +136,12 @@ pub struct WriteRequest {
 }
 
 /// A `list_directory` request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListRequest {
     pub path: String,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
 }
 
 /// A `read_file` request. `offset` is the 1-based first line and `limit` the most lines to show;
@@ -390,16 +409,22 @@ pub fn read_structured(
             content,
             diff: None,
             attachments: vec![attachment],
+            changed: None,
+            next_offset: None,
+            entries: None,
         });
     }
 
     let mut buf = Vec::new();
-    read(reader, req, &mut buf)?;
+    let next_offset = read_with_next_offset(reader, req, &mut buf)?;
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(WorkerOutput {
         content,
         diff: None,
         attachments: Vec::new(),
+        changed: None,
+        next_offset,
+        entries: None,
     })
 }
 
@@ -420,10 +445,18 @@ impl From<io::Error> for ReadError {
 /// `[lines a-b of N …]` note whenever less than the whole file was shown. Nothing is written when
 /// the request is refused.
 pub fn read(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     req: &ReadRequest,
     out: &mut impl Write,
 ) -> Result<(), ReadError> {
+    read_with_next_offset(reader, req, out).map(|_| ())
+}
+
+fn read_with_next_offset(
+    mut reader: impl BufRead,
+    req: &ReadRequest,
+    out: &mut impl Write,
+) -> Result<Option<usize>, ReadError> {
     let first = req.offset.unwrap_or(1);
     let limit = req.limit.unwrap_or(usize::MAX);
     let budget = req.max_bytes.unwrap_or(usize::MAX);
@@ -493,19 +526,19 @@ pub fn read(
                 "offset {first} is past the end of the file ({seen} lines)"
             )));
         }
-        return Ok(());
+        return Ok(None);
     }
     let last = first + shown - 1;
     if first == 1 && last == seen && cut.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     if !ends_in_newline {
         out.write_all(b"\n")?;
     }
-    let more = if last < seen {
-        format!("; continue with offset={}", last + 1)
-    } else {
-        String::new()
+    let next_offset = (last < seen).then_some(last + 1);
+    let more = match next_offset {
+        Some(next) => format!("; continue with offset={next}"),
+        None => String::new(),
     };
     match cut {
         Some(len) => writeln!(
@@ -514,7 +547,7 @@ pub fn read(
         )?,
         None => writeln!(out, "[lines {first}-{last} of {seen}{more}]")?,
     }
-    Ok(())
+    Ok(next_offset)
 }
 
 /// The reader's buffered head, retrying an interrupted fill.
@@ -744,7 +777,8 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
             }
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound && req.state == LineState::Absent => {
-            let _ = writeln!(out, "unchanged {}: file does not exist", req.path);
+            let msg = format!("unchanged {}: file does not exist\n", req.path);
+            emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
             return 0;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound && req.create => (String::new(), false),
@@ -761,7 +795,8 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
         }
     };
     let Some(updated) = outcome.content else {
-        let _ = writeln!(out, "unchanged {}: {}", req.path, outcome.summary);
+        let msg = format!("unchanged {}: {}\n", req.path, outcome.summary);
+        emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
         return 0;
     };
     let written = if exists {
@@ -778,7 +813,8 @@ fn run_ensure_line(req: &EnsureLineRequest, out: &mut impl Write, err: &mut impl
         return 2;
     }
     let created = if exists { "" } else { " (created the file)" };
-    let _ = writeln!(out, "changed {}: {}{created}", req.path, outcome.summary);
+    let msg = format!("changed {}: {}{created}\n", req.path, outcome.summary);
+    emit_worker_output(req.structured_output, msg, None, Some(true), None, out);
     0
 }
 
@@ -925,21 +961,30 @@ fn format_walk_path(p: &std::path::Path) -> String {
 fn run_glob(req: &GlobRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
     match glob(req) {
         Ok(outcome) => {
+            let mut text = String::new();
             if outcome.total == 0 {
-                let _ = writeln!(out, "no files matched");
+                text.push_str("no files matched\n");
             } else {
                 let shown = outcome.matches.len();
                 for m in &outcome.matches {
-                    let _ = writeln!(out, "{m}");
+                    text.push_str(m);
+                    text.push('\n');
                 }
                 if outcome.total > shown {
-                    let _ = writeln!(
-                        out,
-                        "[showing {shown} of {} matches; narrow pattern or path]",
+                    text.push_str(&format!(
+                        "[showing {shown} of {} matches; narrow pattern or path]\n",
                         outcome.total
-                    );
+                    ));
                 }
             }
+            emit_worker_output(
+                req.structured_output,
+                text,
+                None,
+                None,
+                Some(outcome.matches),
+                out,
+            );
             0
         }
         Err(GlobError::BadPattern(why)) => {
@@ -957,6 +1002,8 @@ fn emit_worker_output(
     structured: bool,
     content: String,
     diff: Option<String>,
+    changed: Option<bool>,
+    entries: Option<Vec<String>>,
     out: &mut impl Write,
 ) {
     if structured {
@@ -964,6 +1011,9 @@ fn emit_worker_output(
             content,
             diff,
             attachments: Vec::new(),
+            changed,
+            next_offset: None,
+            entries,
         };
         let _ = serde_json::to_writer(&mut *out, &payload);
         let _ = writeln!(out);
@@ -1150,8 +1200,12 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
         None
     };
 
+    let changed = prior_text
+        .as_deref()
+        .map(|old| old != req.content.as_str())
+        .unwrap_or(true);
     let content = format!("wrote {} bytes to {}{note}\n", req.content.len(), req.path);
-    emit_worker_output(true, content, diff, out);
+    emit_worker_output(true, content, diff, Some(changed), None, out);
     0
 }
 
@@ -1160,9 +1214,12 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
 fn run_list(req: &ListRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
     match list(&req.path) {
         Ok(entries) => {
-            for entry in entries {
-                let _ = writeln!(out, "{entry}");
+            let mut text = String::new();
+            for entry in &entries {
+                text.push_str(entry);
+                text.push('\n');
             }
+            emit_worker_output(req.structured_output, text, None, None, Some(entries), out);
             0
         }
         Err(e) => {
@@ -1214,7 +1271,7 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
             "unchanged {}: already applied (old_string is gone, new_string is in place)\n",
             req.path
         );
-        emit_worker_output(req.structured_output, msg, None, out);
+        emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
         return 0;
     }
     if let Err(e) = write_in_place(&req.path, applied.content.as_bytes()) {
@@ -1240,7 +1297,7 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
         None
     };
     let msg = format!("edited {}: {n} {noun}\n", req.path);
-    emit_worker_output(req.structured_output, msg, diff, out);
+    emit_worker_output(req.structured_output, msg, diff, Some(true), None, out);
     0
 }
 

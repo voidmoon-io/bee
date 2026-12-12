@@ -48,7 +48,7 @@ impl Tool for PlanTool {
     }
 
     fn effect_class(&self) -> crate::tools::EffectClass {
-        crate::tools::EffectClass::ConvergentWrite
+        crate::tools::EffectClass::SessionControl
     }
 
     fn schema(&self) -> ToolSchema {

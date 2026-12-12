@@ -496,7 +496,7 @@ mod codemode {
                 Turn::calls(vec![ToolCall {
                     id: "outer".into(),
                     name: "codemode".into(),
-                    arguments: json!({ "source": source }),
+                    arguments: json!({ "source": source, "language": "python" }),
                     signature: None,
                 }])
             }

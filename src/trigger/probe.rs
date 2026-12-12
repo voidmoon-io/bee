@@ -162,7 +162,11 @@ pub async fn run_probe(
                     &name, arguments, cfg, deadline, registry, sandbox, &mut calls, &mut audit,
                 )
                 .await?;
-                request = Request::Resume { snapshot, result };
+                request = Request::Resume {
+                    snapshot,
+                    result,
+                    tools: Vec::new(),
+                };
             }
             Response::Batch {
                 calls: batch_calls,
@@ -188,6 +192,7 @@ pub async fn run_probe(
                 request = Request::Resume {
                     snapshot,
                     result: Value::Array(results),
+                    tools: Vec::new(),
                 };
             }
         }

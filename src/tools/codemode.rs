@@ -71,11 +71,11 @@ pub fn build_schema(catalog: &[ToolSchema], mcp_servers: &[String]) -> ToolSchem
         name: "codemode".into(),
         description: format!(
             "Run a bounded TypeScript script (PsychoScript, default) to batch, filter, and chain tool calls inside a confined zero-ambient VM (no host I/O, network, clock, or randomness). \
-Use `await tools.<name>(args)` or `await call_tool(name, args)` — every call returns a structured `ToolResult` (`{{ ok, data?, content, is_error, changed?, next_cursor?, exit_code?, receipt_id?, provenance?, failure? }}`) with receipt banners stripped so `data` can be used directly without text scraping. \
+Use `await tools.<name>(args)` or `await call_tool(name, args)` — every call returns a structured `ToolResult` (`{{ ok, text, content, data?, is_error, changed?, next_cursor?, exit_code?, receipt_id?, provenance?, failure? }}`), where `text` has any matching receipt banner stripped, `content` is raw model output, and `data` carries typed structured payloads when available. \
 Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ name, arguments }}, ...])` to admit 1–{MAX_BATCH_CALLS} calls atomically in one step. \
 `return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
 Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
-`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); `\"python\"` (Monty subset) is deprecated and retained only for legacy scripts.{mcp_note}\n\n```ts\n{ts_decls}\n```"
+`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for deprecated legacy Python scripts.{mcp_note}\n\n```ts\n{ts_decls}\n```"
         ),
         parameters: json!({
             "type": "object",
@@ -135,7 +135,7 @@ pub fn parse_args(args: &Value) -> Result<ParsedCodemodeArgs, ToolFailure> {
             format!("`inputs` exceeds {MAX_INPUTS_BYTES} bytes"),
         ));
     }
-    let language = ScriptLanguage::resolve(args.get("language").and_then(Value::as_str), source)
+    let language = ScriptLanguage::parse(args.get("language").and_then(Value::as_str))
         .map_err(|msg| ToolFailure::invalid_args("codemode", msg))?;
     Ok(ParsedCodemodeArgs {
         source: source.to_string(),
@@ -145,9 +145,15 @@ pub fn parse_args(args: &Value) -> Result<ParsedCodemodeArgs, ToolFailure> {
 }
 
 /// Shared execution budget across a root `codemode` call and any nested `codemode` calls.
-struct InMemoryBudget {
-    runs: u32,
-    calls: u32,
+pub(crate) struct InMemoryBudget {
+    pub(crate) runs: u32,
+    pub(crate) calls: u32,
+}
+
+impl InMemoryBudget {
+    pub(crate) fn new() -> Self {
+        Self { runs: 0, calls: 0 }
+    }
 }
 
 fn provenance_rank(p: &Provenance) -> u8 {
@@ -219,8 +225,10 @@ fn execute_in_memory_level<'a>(
             let response = match script::execute(parsed.language, request, sandbox).await {
                 Ok(resp) => resp,
                 Err(msg) => {
-                    return ToolFailure::execution_failed(format!("codemode: {msg}"), true)
+                    let mut out = ToolFailure::execution_failed(format!("codemode: {msg}"), true)
                         .into_tool_result();
+                    out.provenance = taint;
+                    return out;
                 }
             };
 
@@ -264,18 +272,26 @@ fn execute_in_memory_level<'a>(
                         registry, &name, arguments, sandbox, depth, budget, &mut taint,
                     )
                     .await;
+                    let tools = registry
+                        .codemode_catalog()
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect();
                     request = Request::Resume {
                         snapshot,
                         result: format_codemode_result(&res),
+                        tools,
                     };
                 }
                 Response::Batch { calls, snapshot } => {
                     if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
-                        return ToolFailure::invalid_args(
+                        let mut out = ToolFailure::invalid_args(
                             "codemode",
                             format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
                         )
                         .into_tool_result();
+                        out.provenance = taint;
+                        return out;
                     }
                     let mut results = Vec::with_capacity(calls.len());
                     for proposed in calls {
@@ -291,9 +307,15 @@ fn execute_in_memory_level<'a>(
                         .await;
                         results.push(format_codemode_result(&res));
                     }
+                    let tools = registry
+                        .codemode_catalog()
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect();
                     request = Request::Resume {
                         snapshot,
                         result: Value::Array(results),
+                        tools,
                     };
                 }
             }
@@ -396,6 +418,10 @@ mod tests {
             EffectClass::IdempotentAppend
         }
 
+        fn idempotency_key(&self, input: &Self::Input) -> Option<String> {
+            Some(input.value.clone())
+        }
+
         async fn execute(
             &self,
             input: Self::Input,
@@ -479,19 +505,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_defaults_to_ts_and_falls_back_to_deprecated_python() {
+    fn parse_args_defaults_to_ts_and_requires_explicit_python_flag() {
         let ts = parse_args(&json!({
-            "source": "const r = await tools.read_file({ path: 'a' }); return r.data;"
+            "source": "const r = await tools.read_file({ path: 'a' }); return r.text;"
         }))
         .expect("ts parses");
         assert_eq!(ts.language, ScriptLanguage::TypeScript);
         assert!(!ts.language.is_deprecated());
 
-        let legacy_py = parse_args(&json!({
-            "source": "a = call_tool('read_file', {'path': 'a'})\na['content']"
+        // Even Python-looking source defaults to TS unless `language: "python"` is explicit (H2/H3).
+        let unflagged = parse_args(&json!({
+            "source": "a = call_tool('bash', {'command': 'ls; pwd'})"
         }))
-        .expect("legacy python parses");
-        assert_eq!(legacy_py.language, ScriptLanguage::Python);
-        assert!(legacy_py.language.is_deprecated());
+        .expect("defaults to ts");
+        assert_eq!(unflagged.language, ScriptLanguage::TypeScript);
+
+        let explicit_py = parse_args(&json!({
+            "source": "a = call_tool('read_file', {'path': 'a'})\na['content']",
+            "language": "python"
+        }))
+        .expect("explicit python parses");
+        assert_eq!(explicit_py.language, ScriptLanguage::Python);
+        assert!(explicit_py.language.is_deprecated());
     }
 }

@@ -32,6 +32,10 @@ impl Tool for Feedback {
         "feedback"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),

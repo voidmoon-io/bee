@@ -77,6 +77,10 @@ impl Tool for Bash {
         "bash"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::ExternalEffect
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "bash".to_string(),

@@ -293,7 +293,11 @@ async fn run_monty_stage(
                     "content": res.content,
                     "is_error": res.is_error,
                 });
-                request = Request::Resume { snapshot, result };
+                request = Request::Resume {
+                    snapshot,
+                    result,
+                    tools: Vec::new(),
+                };
             }
             Response::Batch { calls, snapshot } => {
                 let mut results = Vec::with_capacity(calls.len());
@@ -335,6 +339,7 @@ async fn run_monty_stage(
                 request = Request::Resume {
                     snapshot,
                     result: Value::Array(results),
+                    tools: Vec::new(),
                 };
             }
         }

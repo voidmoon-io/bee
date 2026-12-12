@@ -71,7 +71,7 @@ jobs:
       - name: clippy (acp)
         run: cargo clippy --features acp,mcp,test-support --locked --all-targets -- -D warnings
       - name: clippy (production anti-slop lints)
-        run: cargo clippy --workspace --lib --bins --features "tui,mcp,acp,durable-sessions,findings,sec,intercept,fetch,purple,decisions,consult,astgrep-rust" --locked -- -W clippy::unwrap_used -W clippy::redundant_clone -W clippy::dbg_macro -W clippy::todo -W clippy::unimplemented -D warnings
+        run: cargo clippy --workspace --lib --bins --features full --locked -- -W clippy::unwrap_used -W clippy::redundant_clone -W clippy::dbg_macro -W clippy::todo -W clippy::unimplemented -D warnings
 
   test:
     name: build & test

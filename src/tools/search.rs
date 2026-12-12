@@ -104,21 +104,21 @@ impl Tool for Search {
             glob: args.glob,
             ignore_case: args.ignore_case,
             limit: MATCH_LIMIT,
+            json: true,
             pattern: args.pattern,
         };
         let mut res = run_child(sandbox, &exe, &worker_argv(&req), None, DEFAULT_OUTPUT_CAP).await;
         if !res.is_error {
-            let matches: Vec<serde_json::Value> = res
-                .content
-                .lines()
-                .filter_map(|line| {
-                    let (file, rest) = line.split_once(':')?;
-                    let (line_no, text) = rest.split_once(':')?;
-                    let line_num: u64 = line_no.parse().ok()?;
-                    Some(json!({ "path": file, "line": line_num, "text": text }))
-                })
-                .collect();
+            let mut matches = Vec::new();
+            let mut rendered = String::new();
+            for line in res.content.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(hit) = serde_json::from_str::<crate::search::SearchMatch>(line) {
+                    rendered.push_str(&format!("{}:{}:{}\n", hit.path, hit.line, hit.text));
+                    matches.push(hit);
+                }
+            }
             let count = matches.len();
+            res.content = rendered;
             res.data = Some(json!({
                 "pattern": pattern,
                 "path": path,

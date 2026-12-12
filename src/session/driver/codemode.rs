@@ -324,15 +324,18 @@ impl Driver {
             .ok_or(core::Error::NotFound)?
             .spec
             .deadline_ms;
-        let language = ScriptLanguage::resolve(
-            outer.arguments.get("language").and_then(Value::as_str),
-            outer
-                .arguments
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )
-        .unwrap_or(ScriptLanguage::TypeScript);
+        let explicit_lang = outer.arguments.get("language").and_then(Value::as_str);
+        let language = if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            ScriptLanguage::parse(explicit_lang).unwrap_or(ScriptLanguage::TypeScript)
+        } else if parent.is_some() {
+            self.active()
+                .scripts
+                .last()
+                .and_then(|p| ScriptLanguage::from_runtime_id(&p.spec.runtime))
+                .unwrap_or(ScriptLanguage::TypeScript)
+        } else {
+            ScriptLanguage::TypeScript
+        };
         let spec = ScriptSpec {
             source_input_sha256: fingerprint(&outer.arguments)?,
             runtime: language.runtime_id().into(),
@@ -535,7 +538,12 @@ impl Driver {
                     results.pop().ok_or(core::Error::InvalidSnapshot)?
                 };
                 let snapshot = self.storage.load_checkpoint(reference).await?;
-                Request::Resume { snapshot, result }
+                let tools = catalog(registry).into_iter().map(|s| s.name).collect();
+                Request::Resume {
+                    snapshot,
+                    result,
+                    tools,
+                }
             }
             ScriptResume::Waiting(id) | ScriptResume::Unresolved { child: id, .. } => {
                 return Err(DriverError::Unresolved(id.0))
@@ -603,9 +611,24 @@ impl Driver {
             }
             Ok(Response::Complete { value }) => {
                 // The result is data, never an envelope that can forge a receipt or terminal signal.
-                let result = ToolResult::ok(serde_json::to_string(
-                    &json!({"status":"completed", "value":value}),
-                )?);
+                let mut payload = json!({
+                    "status": "completed",
+                    "language": language.label(),
+                    "value": value,
+                });
+                if language.is_deprecated() {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "deprecation_warning".into(),
+                            Value::String(
+                                "Python codemode is deprecated; prefer TypeScript (default)."
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
+                let mut result = ToolResult::ok(serde_json::to_string(&payload)?);
+                result.data = Some(value);
                 self.script_finish(result, output).await
             }
             Ok(Response::Error { message }) | Err(message) => {

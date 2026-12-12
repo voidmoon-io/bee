@@ -473,12 +473,24 @@ impl ToolResult {
     /// A call a hook refused before it ran (024 FR-031): `is_error`, and phrased so the model can tell
     /// it from a failure of the tool — the tool never ran.
     pub fn refused_by_hook(reason: &str) -> Self {
-        ToolResult::error(format!("refused by hook: {reason} (the tool did not run)"))
+        let message = format!("refused by hook: {reason} (the tool did not run)");
+        let mut res = ToolResult::error(message.clone());
+        res.failure = Some(Box::new(runtime::ToolFailure {
+            kind: runtime::ToolFailureKind::NotGranted,
+            message,
+            retryable: false,
+            hint: None,
+        }));
+        res
     }
 
     /// The FR-016 malformed-arguments result: `"<tool>: invalid arguments: <detail>"`.
     pub fn invalid_args(tool: &str, detail: impl std::fmt::Display) -> Self {
-        ToolResult::error(format!("{tool}: invalid arguments: {detail}"))
+        let detail = detail.to_string();
+        let message = format!("{tool}: invalid arguments: {detail}");
+        let mut res = ToolResult::error(message);
+        res.failure = Some(Box::new(runtime::ToolFailure::invalid_args(tool, detail)));
+        res
     }
 
     /// This result, with its content marked as coming from `provenance` (019 P1).
@@ -519,9 +531,15 @@ pub trait Tool: Send + Sync {
         None
     }
     /// Declarative effect class governing default recovery, parallelism, idempotency, and
-    /// codemode catalog membership.
+    /// codemode catalog membership. Defaults to [`runtime::EffectClass::SessionControl`]
+    /// (fail-closed): tools must opt in explicitly to enter the guest codemode catalog.
     fn effect_class(&self) -> runtime::EffectClass {
-        runtime::EffectClass::ExternalEffect
+        runtime::EffectClass::SessionControl
+    }
+    /// Optional opt-in idempotency key for in-session deduplication via [`runtime::IdempotencyCache`].
+    /// Return `None` (default) when the tool manages its own idempotency or should always execute.
+    fn idempotency_key(&self, _arguments: &serde_json::Value) -> Option<String> {
+        None
     }
     /// Whether this tool may be invoked from inside a codemode script.
     fn codemode_eligible(&self) -> bool {
@@ -1148,13 +1166,25 @@ impl ToolRegistry {
         sandbox: &Sandbox,
         sink: Option<&ToolOutputSink<'_>>,
     ) -> ToolResult {
+        // Opt-in in-session idempotency cache checked BEFORE execution and BEFORE receipt minting,
+        // so a cache hit returns the original receipted result with `changed = Some(false)` and
+        // never fabricates a new receipt for a call that did not run.
+        let idempotency_key = self
+            .tools
+            .get(call.name.as_str())
+            .and_then(|tool| tool.idempotency_key(&call.arguments));
+        if let Some(key) = idempotency_key.as_deref() {
+            if let Some(cached) = self.idempotency.lookup(&call.name, key) {
+                return cached;
+            }
+        }
         #[cfg(feature = "findings")]
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .ok();
         let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
-        if let Some(store) = self
+        let result = if let Some(store) = self
             .deps
             .evidence
             .as_ref()
@@ -1187,25 +1217,42 @@ impl ToolRegistry {
                 marker: marker.clone(),
             };
             let store = store.clone();
-            let call = call.clone();
+            let recorded_call = call.clone();
             let observed = result.clone();
-            let saved =
-                tokio::task::spawn_blocking(move || store.record_with_meta(&call, &observed, meta))
-                    .await;
-            let reason = match saved {
-                Ok(Ok(id)) => return result.with_receipt_and_marker(id, marker.as_deref()),
-                Ok(Err(error)) => error.to_string(),
-                Err(error) => error.to_string(),
-            };
-            // The call ran and its outcome stands: marking it failed would invite a retry of an
-            // effect that already happened. It only lacks a receipt to be cited by.
-            let mut result = result;
-            result.content = format!(
-                "[bee] no evidence receipt was recorded for this result ({reason}); it cannot be \
-                 cited as evidence. The call itself ran: do not retry it on this account.\n{}",
-                result.content
-            );
-            return result;
+            let saved = tokio::task::spawn_blocking(move || {
+                store.record_with_meta(&recorded_call, &observed, meta)
+            })
+            .await;
+            match saved {
+                Ok(Ok(id)) => result.with_receipt_and_marker(id, marker.as_deref()),
+                Ok(Err(error)) => {
+                    let mut result = result;
+                    result.content = format!(
+                        "[bee] no evidence receipt was recorded for this result ({error}); it \
+                         cannot be cited as evidence. The call itself ran: do not retry it on this \
+                         account.\n{}",
+                        result.content
+                    );
+                    result
+                }
+                Err(error) => {
+                    let mut result = result;
+                    result.content = format!(
+                        "[bee] no evidence receipt was recorded for this result ({error}); it \
+                         cannot be cited as evidence. The call itself ran: do not retry it on this \
+                         account.\n{}",
+                        result.content
+                    );
+                    result
+                }
+            }
+        } else {
+            result
+        };
+        if let Some(key) = idempotency_key.as_deref() {
+            if !result.is_error {
+                self.idempotency.record(&call.name, key, &result);
+            }
         }
         result
     }
@@ -1229,24 +1276,8 @@ impl ToolRegistry {
         }
         match self.tools.get(call.name.as_str()) {
             Some(tool) => {
-                let idempotent_append =
-                    tool.effect_class() == runtime::EffectClass::IdempotentAppend;
-                if idempotent_append {
-                    if let Some(cached) = self.idempotency.lookup(&call.name, &call.arguments) {
-                        return cached;
-                    }
-                }
-                let mut result = tool
-                    .call_streaming(call.arguments.clone(), sandbox, sink)
-                    .await;
-                if idempotent_append && !result.is_error {
-                    if result.changed.is_none() {
-                        result.changed = Some(true);
-                    }
-                    self.idempotency
-                        .record(&call.name, &call.arguments, &result);
-                }
-                result
+                tool.call_streaming(call.arguments.clone(), sandbox, sink)
+                    .await
             }
             None => ToolResult::error(format!("unknown tool: {}", call.name)),
         }
@@ -1761,6 +1792,9 @@ mod mcp_codemode_registry_tests {
         fn name(&self) -> &'static str {
             self.name
         }
+        fn effect_class(&self) -> runtime::EffectClass {
+            runtime::EffectClass::ExternalEffect
+        }
         fn mcp_server(&self) -> Option<&str> {
             Some(self.server)
         }
@@ -1856,5 +1890,86 @@ mod mcp_codemode_registry_tests {
         assert!(!reg.has_mcp_tools());
         assert!(!reg.contains("mcp_list_tools"));
         assert!(!reg.contains("mcp_describe_tool"));
+    }
+
+    #[test]
+    fn codemode_catalog_is_fail_closed_and_excludes_session_control_tools() {
+        struct UnannotatedTool;
+
+        #[async_trait::async_trait]
+        impl Tool for UnannotatedTool {
+            fn name(&self) -> &'static str {
+                "unannotated_future_tool"
+            }
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    name: "unannotated_future_tool".into(),
+                    description: "test".into(),
+                    parameters: serde_json::json!({ "type": "object" }),
+                }
+            }
+            async fn call(&self, _args: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+                ToolResult::ok("ok")
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "ensure_line",
+            "list_directory",
+            "glob",
+            "search",
+            "bash",
+            "plan",
+            "finish",
+            "status",
+            "give_up",
+            "ask_user",
+            "codemode",
+        ] {
+            reg.register(name).unwrap();
+        }
+        reg.insert(Box::new(UnannotatedTool));
+
+        let catalog: Vec<String> = reg.codemode_catalog().into_iter().map(|s| s.name).collect();
+        // Eligible built-ins are advertised.
+        for allowed in [
+            "bash",
+            "edit_file",
+            "ensure_line",
+            "glob",
+            "list_directory",
+            "read_file",
+            "search",
+            "write_file",
+        ] {
+            assert!(
+                catalog.contains(&allowed.to_string()),
+                "expected {allowed} in codemode catalog: {catalog:?}"
+            );
+            assert!(reg.is_codemode_callable(allowed));
+        }
+        // Session-control, UI side-channel, and unannotated tools fail closed.
+        for denied in [
+            "ask_user",
+            "codemode",
+            "finish",
+            "give_up",
+            "plan",
+            "status",
+            "unannotated_future_tool",
+        ] {
+            assert!(
+                !catalog.contains(&denied.to_string()),
+                "did not expect {denied} in codemode catalog: {catalog:?}"
+            );
+            assert!(
+                !reg.is_codemode_callable(denied),
+                "did not expect {denied} to be callable from codemode"
+            );
+        }
     }
 }

@@ -65,6 +65,13 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
     };
     #[cfg(feature = "fetch")]
     push("web_fetch");
+    // GitHub read tools: offered when a credential is likely (GH_TOKEN/GITHUB_TOKEN, or `gh` on
+    // PATH). Listing them explicitly still works without one; they then refuse with a fix hint.
+    if bee::forge::creds::github_probably_available() {
+        for name in bee::tools::GITHUB_READ_TOOLS {
+            push(name);
+        }
+    }
     #[cfg(feature = "decisions")]
     push("decision_evaluate");
     #[cfg(feature = "findings")]

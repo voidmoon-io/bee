@@ -28,6 +28,7 @@ pub mod feedback;
 pub mod fetch;
 pub mod files;
 pub mod finish;
+pub mod forge;
 pub mod harness_state;
 #[cfg(feature = "source")]
 pub mod hunt;
@@ -92,6 +93,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "search",
 ];
 
+pub use forge::GITHUB_READ_TOOLS;
 pub use job::JOB_TOOLS;
 
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
@@ -251,6 +253,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || SCANNER_TOOLS.contains(&name)
         || HTTP_TOOLS.contains(&name)
         || SIEM_TOOLS.contains(&name)
+        || GITHUB_READ_TOOLS.contains(&name)
         || (cfg!(feature = "vm-test") && name == "http_debug")
 }
 
@@ -1380,6 +1383,10 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             deps.operator.clone(),
         )),
         "feedback" => Box::new(feedback::Feedback),
+        "gh_read" | "gh_list" | "gh_search" => match forge::build(name) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
         "render" => Box::new(render::RenderTool::new()),
         "search" => Box::new(search::Search),
         "status" => Box::new(status::StatusTool),

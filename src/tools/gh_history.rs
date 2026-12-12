@@ -599,9 +599,7 @@ impl TypedTool for GhSecurityHistory {
                 }
             }
             if !revert {
-                fix_commits
-                    .entry(short)
-                    .or_insert_with(|| row.url.clone());
+                fix_commits.entry(short).or_insert_with(|| row.url.clone());
             }
             rows.push(Row {
                 kind: if revert { "revert" } else { "commit" },

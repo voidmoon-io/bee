@@ -27,10 +27,11 @@ pub use scheduler::{
 };
 pub use spec::{ProbeSpec, TriggerMeta, TriggerSpec, WakeSpec, PROBE_ALLOWED_TOOLS};
 pub use store::{
-    DeadLetterEntry, TickHistoryEntry, TickOutcomeKind, TriggerLock, TriggerState, TriggerStore,
+    DeadLetterEntry, JsonlTail, TickHistoryEntry, TickOutcomeKind, TriggerLock, TriggerState,
+    TriggerStore, DEFAULT_DLQ_MAX_BYTES, DEFAULT_DLQ_ROTATED_FILES,
 };
 pub use validate::{validate_trigger, validate_trigger_file, ValidateOptions, ValidationReport};
 pub use webhook::{
     encode_hex_32, hmac_sha256, ResolvedWebhookConfig, WebhookAuthConfig, WebhookConfig,
-    WebhookServer, WebhookSourceConfig, DEFAULT_MAX_BODY_BYTES,
+    WebhookLimits, WebhookServer, WebhookSourceConfig, DEFAULT_MAX_BODY_BYTES,
 };

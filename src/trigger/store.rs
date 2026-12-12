@@ -168,10 +168,28 @@ pub struct TriggerLock {
     _file: File,
 }
 
+/// Default size at which `dlq.jsonl` is rotated to `dlq.jsonl.1` (8 MiB).
+pub const DEFAULT_DLQ_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Default number of rotated dead-letter files kept (`dlq.jsonl.1` ..= `dlq.jsonl.3`).
+pub const DEFAULT_DLQ_ROTATED_FILES: usize = 3;
+
+/// The most recent records of a JSONL file, plus how many lines in the scanned window could not
+/// be parsed and were skipped (a torn append after a crash or `ENOSPC`, or a line that a
+/// concurrent appender had not finished writing).
+#[derive(Debug, Clone)]
+pub struct JsonlTail<T> {
+    /// Parsed records, oldest first.
+    pub entries: Vec<T>,
+    /// Unparsable lines skipped while collecting `entries`.
+    pub skipped: usize,
+}
+
 /// File-backed state & audit store for one trigger.
 #[derive(Debug, Clone)]
 pub struct TriggerStore {
     dir: PathBuf,
+    dlq_max_bytes: u64,
+    dlq_rotated_files: usize,
 }
 
 impl TriggerStore {
@@ -185,7 +203,20 @@ impl TriggerStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            dlq_max_bytes: DEFAULT_DLQ_MAX_BYTES,
+            dlq_rotated_files: DEFAULT_DLQ_ROTATED_FILES,
+        })
+    }
+
+    /// Override the dead-letter rotation policy: `dlq.jsonl` is rotated before an append that
+    /// would take it past `max_bytes`, and `rotated_files` older files are kept (`0` discards the
+    /// full file instead of keeping it).
+    pub fn with_dlq_rotation(mut self, max_bytes: u64, rotated_files: usize) -> Self {
+        self.dlq_max_bytes = max_bytes.max(1);
+        self.dlq_rotated_files = rotated_files;
+        self
     }
 
     /// Default per-user state directory: `$XDG_STATE_HOME/bee/triggers/<name>` or
@@ -217,6 +248,10 @@ impl TriggerStore {
 
     fn dlq_path(&self) -> PathBuf {
         self.dir.join("dlq.jsonl")
+    }
+
+    fn rotated_dlq_path(&self, generation: usize) -> PathBuf {
+        self.dir.join(format!("dlq.jsonl.{generation}"))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -307,29 +342,105 @@ impl TriggerStore {
 
     /// Read the most recent `limit` audit entries from `history.jsonl` (newest last) using a
     /// bounded backwards tail scan so large history logs do not allocate unbounded memory.
+    /// Unparsable lines are skipped; use [`Self::recent_history_tail`] to learn how many.
     pub fn recent_history(&self, limit: usize) -> Result<Vec<TickHistoryEntry>, String> {
+        self.recent_history_tail(limit).map(|tail| tail.entries)
+    }
+
+    /// Like [`Self::recent_history`], also reporting how many unparsable lines were skipped.
+    pub fn recent_history_tail(&self, limit: usize) -> Result<JsonlTail<TickHistoryEntry>, String> {
         read_jsonl_tail(&self.history_path(), limit, "trigger history")
     }
 
-    /// Append one dead-lettered event entry to `dlq.jsonl` (`0o600` + `sync_data`).
+    /// Append one dead-lettered event entry to `dlq.jsonl` (`0o600` + `sync_data`), rotating the
+    /// file first when the append would take it past the size limit.
     pub fn append_dlq(&self, entry: &DeadLetterEntry) -> Result<(), String> {
-        append_jsonl(&self.dlq_path(), entry, "trigger dlq")
+        let line = serialize_jsonl_line(entry, "trigger dlq")?;
+        self.rotate_dlq_if_needed(line.len() as u64)?;
+        append_line(&self.dlq_path(), &line, "trigger dlq")
     }
 
-    /// Read the most recent `limit` dead-letter entries from `dlq.jsonl` (newest last).
+    /// Read the most recent `limit` dead-letter entries (newest last), continuing into rotated
+    /// files when `dlq.jsonl` holds fewer. Unparsable lines are skipped; use
+    /// [`Self::recent_dlq_tail`] to learn how many.
     pub fn recent_dlq(&self, limit: usize) -> Result<Vec<DeadLetterEntry>, String> {
-        read_jsonl_tail(&self.dlq_path(), limit, "trigger dlq")
+        self.recent_dlq_tail(limit).map(|tail| tail.entries)
+    }
+
+    /// Like [`Self::recent_dlq`], also reporting how many unparsable lines were skipped.
+    pub fn recent_dlq_tail(&self, limit: usize) -> Result<JsonlTail<DeadLetterEntry>, String> {
+        let mut tail: JsonlTail<DeadLetterEntry> =
+            read_jsonl_tail(&self.dlq_path(), limit, "trigger dlq")?;
+        for generation in 1..=self.dlq_rotated_files {
+            if tail.entries.len() >= limit {
+                break;
+            }
+            let path = self.rotated_dlq_path(generation);
+            if !path.exists() {
+                break;
+            }
+            let older: JsonlTail<DeadLetterEntry> =
+                read_jsonl_tail(&path, limit - tail.entries.len(), "trigger dlq")?;
+            tail.skipped += older.skipped;
+            let mut entries = older.entries;
+            entries.append(&mut tail.entries);
+            tail.entries = entries;
+        }
+        Ok(tail)
+    }
+
+    /// Rotate `dlq.jsonl` when appending `incoming_bytes` would take it past the size limit:
+    /// `dlq.jsonl` becomes `dlq.jsonl.1`, each older file moves up one, and the file past the
+    /// retention count is deleted. Callers append under the trigger lock, which serializes
+    /// rotation across processes.
+    fn rotate_dlq_if_needed(&self, incoming_bytes: u64) -> Result<(), String> {
+        let path = self.dlq_path();
+        let current_len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("cannot stat trigger dlq '{}': {e}", path.display())),
+        };
+        // An empty file is never rotated, so one oversized entry still lands somewhere.
+        if current_len == 0 || current_len.saturating_add(incoming_bytes) <= self.dlq_max_bytes {
+            return Ok(());
+        }
+        if self.dlq_rotated_files == 0 {
+            return fs::remove_file(&path)
+                .map_err(|e| format!("cannot discard full trigger dlq '{}': {e}", path.display()));
+        }
+        for generation in (1..self.dlq_rotated_files).rev() {
+            let from = self.rotated_dlq_path(generation);
+            if from.exists() {
+                let to = self.rotated_dlq_path(generation + 1);
+                fs::rename(&from, &to)
+                    .map_err(|e| format!("cannot rotate trigger dlq '{}': {e}", from.display()))?;
+            }
+        }
+        fs::rename(&path, self.rotated_dlq_path(1))
+            .map_err(|e| format!("cannot rotate trigger dlq '{}': {e}", path.display()))
     }
 }
 
 const TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
-fn append_jsonl<T: Serialize>(path: &Path, entry: &T, label: &str) -> Result<(), String> {
+fn serialize_jsonl_line<T: Serialize>(entry: &T, label: &str) -> Result<String, String> {
     let mut line =
         serde_json::to_string(entry).map_err(|e| format!("cannot serialize {label} entry: {e}"))?;
     line.push('\n');
+    Ok(line)
+}
+
+fn append_jsonl<T: Serialize>(path: &Path, entry: &T, label: &str) -> Result<(), String> {
+    append_line(path, &serialize_jsonl_line(entry, label)?, label)
+}
+
+/// Append one newline-terminated record. If the file does not already end in a newline (an
+/// earlier append was torn by a crash or `ENOSPC`), the record starts on a fresh line so the torn
+/// fragment stays a separate, skippable line instead of corrupting this record too.
+fn append_line(path: &Path, line: &str, label: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("cannot open {label} '{}': {e}", path.display()))?;
@@ -338,21 +449,47 @@ fn append_jsonl<T: Serialize>(path: &Path, entry: &T, label: &str) -> Result<(),
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    file.write_all(line.as_bytes())
+    let needs_newline = ends_without_newline(&mut file)
+        .map_err(|e| format!("cannot inspect {label} '{}': {e}", path.display()))?;
+    // One buffer, one write: with O_APPEND the separator and the record land together.
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    if needs_newline {
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(line.as_bytes());
+    file.write_all(&buf)
         .map_err(|e| format!("cannot append {label}: {e}"))?;
     file.sync_data()
         .map_err(|e| format!("cannot sync {label}: {e}"))
 }
 
-/// Read up to the last `limit` JSONL records from `path` (oldest-to-newest) by scanning backward
-/// in fixed chunks from EOF rather than reading the entire file into memory.
+fn ends_without_newline(file: &mut File) -> std::io::Result<bool> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+/// Read up to the last `limit` parsable JSONL records from `path` (oldest-to-newest) by scanning
+/// backward in fixed chunks from EOF rather than reading the entire file into memory. Lines that
+/// are not valid records are skipped and counted rather than failing the read: a torn append
+/// leaves one behind, and since readers take no lock a concurrent append can show a partial last
+/// line.
 fn read_jsonl_tail<T: DeserializeOwned>(
     path: &Path,
     limit: usize,
     label: &str,
-) -> Result<Vec<T>, String> {
+) -> Result<JsonlTail<T>, String> {
+    let empty = || JsonlTail {
+        entries: Vec::new(),
+        skipped: 0,
+    };
     if !path.exists() || limit == 0 {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
     let mut file =
         File::open(path).map_err(|e| format!("cannot read {label} '{}': {e}", path.display()))?;
@@ -361,7 +498,7 @@ fn read_jsonl_tail<T: DeserializeOwned>(
         .map_err(|e| format!("cannot stat {label} '{}': {e}", path.display()))?
         .len();
     if file_len == 0 {
-        return Ok(Vec::new());
+        return Ok(empty());
     }
 
     // Collect chunks from EOF backward until we have seen at least `limit + 1` non-empty line
@@ -404,30 +541,24 @@ fn read_jsonl_tail<T: DeserializeOwned>(
         &combined[..]
     };
 
-    let raw_lines: Vec<&[u8]> = slice
+    // Walk newest to oldest so skipped lines are counted only among the lines actually needed.
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    for raw in slice
         .split(|&b| b == b'\n')
         .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
-        .collect();
-    let start_idx = raw_lines.len().saturating_sub(limit);
-    let mut entries = Vec::with_capacity(raw_lines.len() - start_idx);
-    for (idx, raw) in raw_lines[start_idx..].iter().enumerate() {
-        let text = std::str::from_utf8(raw).map_err(|e| {
-            format!(
-                "corrupt UTF-8 in {label} tail entry {} in '{}': {e}",
-                idx + 1,
-                path.display()
-            )
-        })?;
-        let entry: T = serde_json::from_str(text).map_err(|e| {
-            format!(
-                "corrupt {label} entry {} in '{}': {e}",
-                idx + 1,
-                path.display()
-            )
-        })?;
-        entries.push(entry);
+        .rev()
+    {
+        if entries.len() >= limit {
+            break;
+        }
+        match serde_json::from_slice::<T>(raw) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => skipped += 1,
+        }
     }
-    Ok(entries)
+    entries.reverse();
+    Ok(JsonlTail { entries, skipped })
 }
 
 #[cfg(test)]
@@ -498,5 +629,124 @@ mod tests {
         assert_eq!(entries[0].timestamp_unix, 101);
         assert_eq!(entries[1].timestamp_unix, 102);
         assert_eq!(entries[1].event_payload, Some(json!({"seq": 2})));
+    }
+
+    fn dlq_entry(seq: i64, pad: usize) -> DeadLetterEntry {
+        DeadLetterEntry {
+            timestamp_unix: seq,
+            trigger: "evt-trig".into(),
+            event_name: Some("github.release".into()),
+            reason: "wake_failed".into(),
+            error: None,
+            dedup_key: None,
+            event_payload: Some(json!({"seq": seq, "pad": "p".repeat(pad)})),
+            probe_payload: None,
+        }
+    }
+
+    #[test]
+    fn append_after_torn_write_starts_a_fresh_line_and_reader_skips_the_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TriggerStore::open(dir.path()).unwrap();
+        store.append_dlq(&dlq_entry(1, 0)).unwrap();
+
+        // Simulate a crash or ENOSPC part-way through `write_all`: a record prefix, no newline.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(store.dlq_path())
+            .unwrap();
+        file.write_all(br#"{"timestamp_unix":2,"trigger":"evt-tr"#)
+            .unwrap();
+        drop(file);
+
+        // A reader racing that append sees the partial last line: skipped, not an error.
+        let racing = store.recent_dlq_tail(10).unwrap();
+        assert_eq!(racing.entries.len(), 1);
+        assert_eq!(racing.skipped, 1);
+
+        store.append_dlq(&dlq_entry(3, 0)).unwrap();
+
+        let tail = store.recent_dlq_tail(10).unwrap();
+        let seen: Vec<i64> = tail.entries.iter().map(|e| e.timestamp_unix).collect();
+        assert_eq!(
+            seen,
+            vec![1, 3],
+            "the record after the torn write is intact"
+        );
+        assert_eq!(tail.skipped, 1, "the torn fragment is reported");
+        // The source-compatible API keeps working instead of failing on the fragment.
+        assert_eq!(store.recent_dlq(10).unwrap().len(), 2);
+        // A window that does not reach the fragment does not report it.
+        assert_eq!(store.recent_dlq_tail(1).unwrap().skipped, 0);
+    }
+
+    #[test]
+    fn history_reader_skips_unparsable_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TriggerStore::open(dir.path()).unwrap();
+        fs::write(store.history_path(), b"not json\n\xff\xfe\n").unwrap();
+        let tail = store.recent_history_tail(10).unwrap();
+        assert!(tail.entries.is_empty());
+        assert_eq!(tail.skipped, 2);
+        assert!(store.recent_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dlq_rotates_at_size_limit_and_keeps_a_bounded_number_of_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let line_len = serialize_jsonl_line(&dlq_entry(0, 200), "t").unwrap().len() as u64;
+        // Room for exactly two entries per file, two rotated files kept.
+        let store = TriggerStore::open(dir.path())
+            .unwrap()
+            .with_dlq_rotation(line_len * 2, 2);
+
+        for seq in 0..2 {
+            store.append_dlq(&dlq_entry(seq, 200)).unwrap();
+        }
+        assert!(
+            !store.rotated_dlq_path(1).exists(),
+            "at the limit, not past it"
+        );
+        store.append_dlq(&dlq_entry(2, 200)).unwrap();
+        assert!(
+            store.rotated_dlq_path(1).exists(),
+            "rotated at the size limit"
+        );
+        assert_eq!(fs::metadata(store.dlq_path()).unwrap().len(), line_len);
+
+        for seq in 3..10 {
+            store.append_dlq(&dlq_entry(seq, 200)).unwrap();
+        }
+        assert!(store.rotated_dlq_path(2).exists());
+        assert!(!store.rotated_dlq_path(3).exists(), "retention is bounded");
+        for path in [
+            store.dlq_path(),
+            store.rotated_dlq_path(1),
+            store.rotated_dlq_path(2),
+        ] {
+            assert!(fs::metadata(path).unwrap().len() <= line_len * 2);
+        }
+
+        // Reads continue into rotated files, oldest first; entries 0..4 were rotated out.
+        let seen: Vec<i64> = store
+            .recent_dlq(100)
+            .unwrap()
+            .iter()
+            .map(|e| e.timestamp_unix)
+            .collect();
+        assert_eq!(seen, vec![4, 5, 6, 7, 8, 9]);
+        let last_three: Vec<i64> = store
+            .recent_dlq(3)
+            .unwrap()
+            .iter()
+            .map(|e| e.timestamp_unix)
+            .collect();
+        assert_eq!(last_three, vec![7, 8, 9]);
+
+        // The on-disk format of an entry is unchanged: one JSON object per line.
+        let raw = fs::read_to_string(store.rotated_dlq_path(1)).unwrap();
+        for line in raw.lines() {
+            serde_json::from_str::<DeadLetterEntry>(line).unwrap();
+        }
     }
 }

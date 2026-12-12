@@ -1777,14 +1777,14 @@ async fn webhook_ingress_enforces_hmac_bearer_size_rate_limit_and_isolation() {
         assert_eq!(resp.status(), 404, "path {path} must return 404");
     }
 
-    // 3. Unknown source -> 404 Not Found
+    // 3. Unknown source -> 401, indistinguishable from a wrong credential for a known source
     let unknown = client
         .post(format!("{base}/webhooks/unknown"))
         .body("{}")
         .send()
         .await
         .unwrap();
-    assert_eq!(unknown.status(), 404);
+    assert_eq!(unknown.status(), 401);
 
     // 4. Missing auth -> 401 Unauthorized
     let no_auth = client

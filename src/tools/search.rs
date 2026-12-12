@@ -109,23 +109,108 @@ impl Tool for Search {
         };
         let mut res = run_child(sandbox, &exe, &worker_argv(&req), None, DEFAULT_OUTPUT_CAP).await;
         if !res.is_error {
-            let mut matches = Vec::new();
-            let mut rendered = String::new();
-            for line in res.content.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(hit) = serde_json::from_str::<crate::search::SearchMatch>(line) {
-                    rendered.push_str(&format!("{}:{}:{}\n", hit.path, hit.line, hit.text));
-                    matches.push(hit);
-                }
-            }
-            let count = matches.len();
+            let (rendered, data, truncated) =
+                parse_search_output(&res.content, res.truncated, &pattern, &path);
             res.content = rendered;
-            res.data = Some(json!({
-                "pattern": pattern,
-                "path": path,
-                "matches": matches,
-                "count": count,
-            }));
+            res.data = Some(data);
+            res.truncated = truncated;
         }
         res
+    }
+}
+
+/// Parse newline-delimited JSON output from `bee search-worker --json` without ever silently
+/// swallowing truncation or unparseable trailing lines.
+fn parse_search_output(
+    raw: &str,
+    was_truncated: bool,
+    pattern: &str,
+    path: &str,
+) -> (String, serde_json::Value, bool) {
+    let mut matches = Vec::new();
+    let mut rendered = String::new();
+    let mut truncation_notice: Option<String> = None;
+    let mut dropped_lines = 0usize;
+
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(hit) = serde_json::from_str::<crate::search::SearchMatch>(line) {
+            rendered.push_str(&format!("{}:{}:{}\n", hit.path, hit.line, hit.text));
+            matches.push(hit);
+        } else if line.trim_start().starts_with("[output truncated") {
+            truncation_notice = Some(line.trim().to_string());
+        } else {
+            dropped_lines += 1;
+        }
+    }
+
+    let count = matches.len();
+    let hit_limit = count >= MATCH_LIMIT;
+    let output_truncated = was_truncated || truncation_notice.is_some() || dropped_lines > 0;
+    let truncated = output_truncated || hit_limit;
+
+    if output_truncated {
+        let notice = truncation_notice.unwrap_or_else(|| {
+            format!("[output truncated at {DEFAULT_OUTPUT_CAP} bytes]")
+        });
+        rendered.push_str(&format!(
+            "{notice} (showing {count} complete match(es); narrow with `glob` or a more specific `pattern`)\n"
+        ));
+    } else if hit_limit {
+        rendered.push_str(&format!(
+            "[results capped at {MATCH_LIMIT} matches; narrow with `glob` or a more specific `pattern`]\n"
+        ));
+    }
+
+    let data = json!({
+        "pattern": pattern,
+        "path": path,
+        "matches": matches,
+        "count": count,
+        "truncated": truncated,
+    });
+    (rendered, data, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_search_output_preserves_truncation_and_never_looks_empty() {
+        let raw = r#"{"path":"a.rs","line":1,"text":"match one"}
+{"path":"b.rs","line":2,"text":"cut mid-json
+[output truncated at 102400 bytes]"#;
+        let (rendered, data, truncated) = parse_search_output(raw, true, "match", ".");
+        assert!(truncated, "truncation flag must be preserved");
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["truncated"], true);
+        assert!(rendered.contains("a.rs:1:match one"), "{rendered}");
+        assert!(
+            rendered.contains("[output truncated at 102400 bytes]"),
+            "truncation footer must survive parsing: {rendered}"
+        );
+
+        // Even when the very first line was cut before valid JSON finished, output must not look
+        // like an empty clean search.
+        let single_cut = r#"{"path":"huge.min.js","line":1,"text":"aaaa"#;
+        let (rendered_zero, data_zero, truncated_zero) =
+            parse_search_output(single_cut, true, "aaaa", ".");
+        assert!(truncated_zero);
+        assert_eq!(data_zero["count"], 0);
+        assert_eq!(data_zero["truncated"], true);
+        assert!(
+            rendered_zero.contains("truncated"),
+            "zero-complete-match truncation must be explicit: {rendered_zero}"
+        );
+    }
+
+    #[test]
+    fn parse_search_output_complete_results_stay_untruncated() {
+        let raw = "{\"path\":\"src/lib.rs\",\"line\":42,\"text\":\"pub fn hi()\"}\n";
+        let (rendered, data, truncated) = parse_search_output(raw, false, "hi", "src");
+        assert!(!truncated);
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["truncated"], false);
+        assert_eq!(rendered, "src/lib.rs:42:pub fn hi()\n");
     }
 }

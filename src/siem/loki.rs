@@ -168,11 +168,7 @@ impl TelemetryBackend for LokiBackend {
         }
 
         let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
-        let translated_filters = match profile {
-            Some(p) => p.translate_filters(&native.filters),
-            None => native.filters.clone(),
-        };
-        let logql = build_logql(src, &translated_filters)?;
+        let logql = build_logql(src, &native.filters)?;
         let start_ns = start_dt.unix_timestamp_nanos().to_string();
         let end_ns = end_dt.unix_timestamp_nanos().to_string();
         let limit_str = limit.to_string();
@@ -309,27 +305,22 @@ pub fn render_loki_ruler_yaml(
 }
 
 /// Build a safe LogQL pipeline from a [`DetectionRule`] (supporting `all_of`, `any_of`, `none_of`).
+///
+/// Canonical fields mapped to multiple source paths (e.g. `process.executable` across
+/// `process_exec`, `process_exit`, `process_kprobe`, and flat `process.binary`) expand across all
+/// mapped paths with sound boolean semantics (OR for positive matches, AND for negative matches /
+/// `none_of` exclusions).
 pub fn build_loki_rule_logql(
     src: &SiemSourceConfig,
     rule: &DetectionRule,
 ) -> Result<String, TelemetryError> {
     let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
-    let translate = |filters: &[QueryFilter]| -> Vec<QueryFilter> {
-        match profile {
-            Some(p) => p.translate_filters(filters),
-            None => filters.to_vec(),
-        }
-    };
-
-    let all_of = translate(&rule.all_of);
-    let any_of = translate(&rule.any_of);
-    let none_of = translate(&rule.none_of);
 
     let mut out = src.selector.trim().to_string();
 
     // 1. Line filters from `all_of` and negated `none_of`.
     let mut all_fields = Vec::new();
-    for f in &all_of {
+    for f in &rule.all_of {
         if f.field == "_line" {
             append_logql_line_filter(&mut out, f)?;
         } else {
@@ -338,7 +329,7 @@ pub fn build_loki_rule_logql(
     }
 
     let mut none_fields = Vec::new();
-    for f in &none_of {
+    for f in &rule.none_of {
         if f.field == "_line" {
             append_negated_logql_line_filter(&mut out, f)?;
         } else {
@@ -347,8 +338,8 @@ pub fn build_loki_rule_logql(
     }
 
     // 2. Partition `any_of` into `_line` vs structured fields; refuse mixed `any_of` fail-closed.
-    let any_line: Vec<&QueryFilter> = any_of.iter().filter(|f| f.field == "_line").collect();
-    let any_fields: Vec<&QueryFilter> = any_of.iter().filter(|f| f.field != "_line").collect();
+    let any_line: Vec<&QueryFilter> = rule.any_of.iter().filter(|f| f.field == "_line").collect();
+    let any_fields: Vec<&QueryFilter> = rule.any_of.iter().filter(|f| f.field != "_line").collect();
     if !any_line.is_empty() && !any_fields.is_empty() {
         return Err(TelemetryError::failed(
             "Loki rule export cannot mix `_line` and structured fields inside `any_of`; \
@@ -386,14 +377,14 @@ pub fn build_loki_rule_logql(
         }
         out.push_str(" | json");
         for f in &all_fields {
-            let expr = format_logql_field_expr(f)?;
+            let expr = format_logql_field_filter(f, profile)?;
             out.push_str(" | ");
             out.push_str(&expr);
         }
         if !any_fields.is_empty() {
             let mut exprs = Vec::with_capacity(any_fields.len());
             for f in &any_fields {
-                exprs.push(format_logql_field_expr(f)?);
+                exprs.push(format_logql_field_filter(f, profile)?);
             }
             if exprs.len() == 1 {
                 out.push_str(" | ");
@@ -405,7 +396,7 @@ pub fn build_loki_rule_logql(
             }
         }
         for f in &none_fields {
-            let expr = format_negated_logql_field_expr(f)?;
+            let expr = format_negated_logql_field_filter(f, profile)?;
             out.push_str(" | ");
             out.push_str(&expr);
         }
@@ -497,8 +488,53 @@ fn append_negated_logql_line_filter(
     Ok(())
 }
 
-fn format_logql_field_expr(f: &QueryFilter) -> Result<String, TelemetryError> {
-    let ident = sanitize_logql_field(&f.field)?;
+fn format_logql_field_filter(
+    f: &QueryFilter,
+    profile: Option<&bee_core::siem_rules::FieldMappingProfile>,
+) -> Result<String, TelemetryError> {
+    let paths = profile
+        .map(|p| p.resolve_to_source_fields(&f.field))
+        .unwrap_or_else(|| vec![f.field.as_str()]);
+    if paths.len() == 1 {
+        return format_logql_field_expr_for(paths[0], f);
+    }
+    let mut exprs = Vec::with_capacity(paths.len());
+    for path in paths {
+        exprs.push(format_logql_field_expr_for(path, f)?);
+    }
+    // Positive predicates match if ANY mapped source path matches; negative predicates (`!=`, `!~`)
+    // match only if ALL mapped source paths satisfy the exclusion (since absent fields evaluate `""`).
+    let joiner = match f.op {
+        FilterOp::Neq | FilterOp::NotContains => " and ",
+        FilterOp::Exists | FilterOp::Eq | FilterOp::Contains | FilterOp::Prefix => " or ",
+    };
+    Ok(format!("({})", exprs.join(joiner)))
+}
+
+fn format_negated_logql_field_filter(
+    f: &QueryFilter,
+    profile: Option<&bee_core::siem_rules::FieldMappingProfile>,
+) -> Result<String, TelemetryError> {
+    let paths = profile
+        .map(|p| p.resolve_to_source_fields(&f.field))
+        .unwrap_or_else(|| vec![f.field.as_str()]);
+    if paths.len() == 1 {
+        return format_negated_logql_field_expr_for(paths[0], f);
+    }
+    let mut exprs = Vec::with_capacity(paths.len());
+    for path in paths {
+        exprs.push(format_negated_logql_field_expr_for(path, f)?);
+    }
+    // De Morgan's law: NOT(p1 OR p2) == (NOT p1 AND NOT p2); NOT(p1 AND p2) == (NOT p1 OR NOT p2).
+    let joiner = match f.op {
+        FilterOp::Neq | FilterOp::NotContains => " or ",
+        FilterOp::Exists | FilterOp::Eq | FilterOp::Contains | FilterOp::Prefix => " and ",
+    };
+    Ok(format!("({})", exprs.join(joiner)))
+}
+
+fn format_logql_field_expr_for(field: &str, f: &QueryFilter) -> Result<String, TelemetryError> {
+    let ident = sanitize_logql_field(field)?;
     Ok(match f.op {
         FilterOp::Exists => format!(r#"{ident}!="""#),
         FilterOp::Eq => {
@@ -527,8 +563,11 @@ fn format_logql_field_expr(f: &QueryFilter) -> Result<String, TelemetryError> {
     })
 }
 
-fn format_negated_logql_field_expr(f: &QueryFilter) -> Result<String, TelemetryError> {
-    let ident = sanitize_logql_field(&f.field)?;
+fn format_negated_logql_field_expr_for(
+    field: &str,
+    f: &QueryFilter,
+) -> Result<String, TelemetryError> {
+    let ident = sanitize_logql_field(field)?;
     Ok(match f.op {
         FilterOp::Exists => format!(r#"{ident}="""#),
         FilterOp::Eq => {
@@ -636,37 +675,12 @@ pub fn build_logql(
                 "structured field filters require source parser = \"json\"",
             ));
         }
+        let profile = src.field_mapping.as_deref().and_then(builtin_field_mapping);
         out.push_str(" | json");
         for f in field_filters {
-            let ident = sanitize_logql_field(&f.field)?;
-            match f.op {
-                FilterOp::Exists => {
-                    out.push_str(&format!(r#" | {ident}!="""#));
-                }
-                FilterOp::Eq => {
-                    let val = require_filter_value(f)?;
-                    out.push_str(&format!(" | {ident}=\"{}\"", escape_logql_string(val)));
-                }
-                FilterOp::Neq => {
-                    let val = require_filter_value(f)?;
-                    out.push_str(&format!(" | {ident}!=\"{}\"", escape_logql_string(val)));
-                }
-                FilterOp::Contains => {
-                    let val = require_filter_value(f)?;
-                    let pat = format!(".*{}.*", escape_re2(val));
-                    out.push_str(&format!(" | {ident}=~\"{}\"", escape_logql_string(&pat)));
-                }
-                FilterOp::NotContains => {
-                    let val = require_filter_value(f)?;
-                    let pat = format!(".*{}.*", escape_re2(val));
-                    out.push_str(&format!(" | {ident}!~\"{}\"", escape_logql_string(&pat)));
-                }
-                FilterOp::Prefix => {
-                    let val = require_filter_value(f)?;
-                    let pat = format!("{}.*", escape_re2(val));
-                    out.push_str(&format!(" | {ident}=~\"{}\"", escape_logql_string(&pat)));
-                }
-            }
+            let expr = format_logql_field_filter(f, profile)?;
+            out.push_str(" | ");
+            out.push_str(&expr);
         }
     }
 
@@ -1063,5 +1077,45 @@ mod tests {
             .contains(r#"process_exec_process_pod_namespace!=\"kube-system\""#));
         assert!(exported.content.contains("[180s]) >= 2"));
         assert!(exported.content.contains("mitre_techniques: \"T1552.007\""));
+        // Multi-path canonical expansion covers process_exit, process_kprobe, and flat fields too.
+        assert!(exported
+            .content
+            .contains("process_exit_process_arguments=~"));
+        assert!(exported
+            .content
+            .contains("process_kprobe_process_arguments=~"));
+        assert!(exported
+            .content
+            .contains(r#"process_exit_process_pod_namespace!=\"kube-system\""#));
+    }
+
+    #[test]
+    fn build_logql_expands_multi_path_canonical_fields_with_sound_boolean_logic() {
+        let src = tetragon_source();
+        let filters = vec![
+            QueryFilter {
+                field: "process.executable".into(),
+                op: FilterOp::Eq,
+                value: Some("/bin/sh".into()),
+            },
+            QueryFilter {
+                field: "k8s.namespace".into(),
+                op: FilterOp::Neq,
+                value: Some("kube-system".into()),
+            },
+        ];
+        let q = build_logql(&src, &filters).unwrap();
+        assert!(
+            q.contains(
+                r#"(process_exec_process_binary="/bin/sh" or process_exit_process_binary="/bin/sh" or process_kprobe_process_binary="/bin/sh" or process_binary="/bin/sh")"#
+            ),
+            "positive canonical filter must OR all mapped source paths: {q}"
+        );
+        assert!(
+            q.contains(
+                r#"(process_exec_process_pod_namespace!="kube-system" and process_exit_process_pod_namespace!="kube-system" and process_kprobe_process_pod_namespace!="kube-system" and k8s_namespace!="kube-system" and process_pod_namespace!="kube-system")"#
+            ),
+            "negative canonical filter must AND all mapped source paths: {q}"
+        );
     }
 }

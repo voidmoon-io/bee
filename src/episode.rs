@@ -459,6 +459,7 @@ pub async fn run_loop(
 
         // The context budget (025): compact if it is on and called for, and never send a request
         // over the budget. A summary call's cost is the session's too (FR-013).
+        sandbox.set_read_budget(ctx.result_cap());
         let prepared = ctx
             .prepare(&mut convo, &schemas, model, deadline, index)
             .await;

@@ -5,9 +5,10 @@
 //! an append-only tick audit log (`history.jsonl`). Works in every build with zero SQLite dep.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ pub enum TickOutcomeKind {
     DryRunWouldWake,
     Woken,
     ProbeFailed,
+    WakeFailed,
 }
 
 /// Persisted mutable state for a single trigger across ticks.
@@ -48,6 +50,10 @@ pub struct TriggerState {
     /// Recent wake timestamps (Unix seconds) for sliding rate-window enforcement.
     #[serde(default)]
     pub wake_timestamps: Vec<i64>,
+    /// UTC minute bucket (`unix_timestamp / 60`) of the last scheduled tick that executed.
+    /// Prevents cron triggers from double-firing within the same UTC minute unless `--force` is set.
+    #[serde(default)]
+    pub last_schedule_minute: Option<i64>,
 }
 
 fn empty_object() -> Value {
@@ -64,6 +70,7 @@ impl Default for TriggerState {
             last_wake_unix: None,
             dedup_seen: BTreeMap::new(),
             wake_timestamps: Vec::new(),
+            last_schedule_minute: None,
         }
     }
 }
@@ -127,6 +134,12 @@ pub struct TickHistoryEntry {
     pub wake_status: Option<String>,
 }
 
+/// Exclusive advisory lock (`flock(LOCK_EX)` on Unix) serializing ticks for one trigger so
+/// overlapping cron/event invocations cannot double-wake or clobber `cursor_state`.
+pub struct TriggerLock {
+    _file: File,
+}
+
 /// File-backed state & audit store for one trigger.
 #[derive(Debug, Clone)]
 pub struct TriggerStore {
@@ -174,6 +187,41 @@ impl TriggerStore {
         self.dir.join("history.jsonl")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join(".trigger.lock")
+    }
+
+    /// Acquire an exclusive advisory lock (`flock(LOCK_EX)` on Unix) on this trigger's state dir.
+    /// Released automatically when the returned [`TriggerLock`] is dropped.
+    pub fn lock(&self) -> Result<TriggerLock, String> {
+        let path = self.lock_path();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("cannot open trigger lock '{}': {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::io::AsRawFd;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("cannot lock trigger state '{}': {err}", path.display()));
+            }
+        }
+        Ok(TriggerLock { _file: file })
+    }
+
     /// Load current persisted state, or [`TriggerState::default`] if this trigger has never ticked.
     pub fn load_state(&self) -> Result<TriggerState, String> {
         let path = self.state_path();
@@ -190,9 +238,11 @@ impl TriggerStore {
     pub fn save_state(&self, state: &TriggerState) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|e| format!("cannot serialize trigger state: {e}"))?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .dir
-            .join(format!("state.json.tmp.{}", std::process::id()));
+            .join(format!("state.json.tmp.{}.{seq}", std::process::id()));
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)

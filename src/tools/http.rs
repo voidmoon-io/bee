@@ -12,11 +12,13 @@
 
 use serde_json::Value;
 
+use crate::fileops::{FileRequest, ReadRequest};
 use crate::intercept::fuzz;
 use crate::intercept::ops::{CallCtx, OpError, Refusal};
 use crate::intercept::sidecar::Interceptor;
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
+use crate::tools::runtime::EffectClass;
 use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
 use comb::api::{self, CallError, LinesFuture, PayloadFiles, ToolDef};
 
@@ -40,6 +42,14 @@ struct HttpTool {
 impl Tool for HttpTool {
     fn name(&self) -> &'static str {
         self.def.name
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        match self.def.name {
+            "http_scope" | "http_get" | "http_history" | "http_sitemap" | "http_leads"
+            | "http_impact" => EffectClass::PureRead,
+            _ => EffectClass::ExternalEffect,
+        }
     }
 
     fn schema(&self) -> ToolSchema {
@@ -97,8 +107,9 @@ fn unavailable(detail: &str) -> ToolResult {
     .into_tool_result(|_| String::new())
 }
 
-/// `http_fuzz` project payload files, read by a `cat` child in the tool scope so the kernel decides
-/// whether the file is readable — the harness never opens a project file (016 rule).
+/// `http_fuzz` project payload files, read by `bee file-worker` in the tool scope so the kernel
+/// decides whether the file is readable without requiring host `cat` in the exec allowlist — the
+/// harness never opens a project file (016 rule).
 struct ScopedFiles<'s> {
     sandbox: &'s Sandbox,
 }
@@ -106,23 +117,40 @@ struct ScopedFiles<'s> {
 impl PayloadFiles for ScopedFiles<'_> {
     fn read_lines<'a>(&'a self, path: &'a str) -> LinesFuture<'a> {
         Box::pin(async move {
+            let exe = crate::tools::exec::bee_executable()
+                .map_err(|e| CallError::Op(OpError::Failed(format!("cannot locate bee executable: {e}"))))?
+                .to_string_lossy()
+                .into_owned();
+            let req = FileRequest::Read(ReadRequest {
+                path: path.to_string(),
+                offset: None,
+                limit: None,
+                max_bytes: None,
+                structured_output: false,
+            });
+            let body = serde_json::to_vec(&req)
+                .map_err(|e| CallError::Op(OpError::Failed(format!("encoding file-worker request: {e}"))))?;
             let r = crate::tools::exec::run_child(
                 self.sandbox,
-                "cat",
-                &["--".to_string(), path.to_string()],
-                None,
+                &exe,
+                &["file-worker".to_string()],
+                Some(body),
                 fuzz::MAX_FILE_BYTES + 1,
             )
             .await;
             let invalid = |e: String| CallError::Op(OpError::Invalid(e));
             match r.exit_code {
-                Some(0) if !r.truncated => fuzz::file_lines(&r.content).map_err(invalid),
+                Some(0) if !r.truncated && r.content.len() <= fuzz::MAX_FILE_BYTES => {
+                    fuzz::file_lines(&r.content).map_err(invalid)
+                }
                 Some(0) => Err(invalid(format!(
                     "payload file exceeds {} bytes",
                     fuzz::MAX_FILE_BYTES
                 ))),
-                // No exit code: the child never ran — `cat` is not in this scope's exec allowlist.
-                None | Some(126) | Some(127) => Err(CallError::NotGranted { name: "cat".into() }),
+                // No exit code: the child never ran — `bee` is not in this scope's exec allowlist.
+                None | Some(126) | Some(127) => {
+                    Err(CallError::NotGranted { name: "file-worker".into() })
+                }
                 Some(_) => Err(CallError::Op(OpError::Failed(format!(
                     "reading {path} was refused in the tool scope: {}",
                     r.content.lines().last().unwrap_or("")
@@ -180,5 +208,41 @@ pub(crate) fn call_ctx(sandbox: &Sandbox) -> CallCtx {
             turn: 0,
             origin: "tool".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::HTTP_TOOLS;
+
+    #[test]
+    fn http_tools_classify_read_only_vs_active_and_are_codemode_eligible() {
+        for &name in HTTP_TOOLS {
+            let t = tool(name, None).expect("every HTTP_TOOLS entry constructs an HttpTool");
+            assert!(
+                t.effect_class().codemode_eligible(),
+                "{name} should be codemode-eligible"
+            );
+            let expected_read = matches!(
+                name,
+                "http_scope"
+                    | "http_get"
+                    | "http_history"
+                    | "http_sitemap"
+                    | "http_leads"
+                    | "http_impact"
+            );
+            assert_eq!(
+                t.effect_class(),
+                if expected_read {
+                    EffectClass::PureRead
+                } else {
+                    EffectClass::ExternalEffect
+                },
+                "unexpected EffectClass for {name}"
+            );
+            assert_eq!(t.is_parallel_safe(), expected_read, "{name}");
+        }
     }
 }

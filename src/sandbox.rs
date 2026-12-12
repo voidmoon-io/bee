@@ -210,6 +210,9 @@ struct ChildEnv {
     /// Which tool-scope processes are MCP servers, and what they did (024 FR-027). Not part of the
     /// environment; it lives here because every variant carries a `ChildEnv`.
     mcp: McpAttribution,
+    /// Per-session per-result byte cap published by [`crate::context::ContextManager`] (`0` = unset).
+    /// Scoped to this `Sandbox` so concurrent episodes never clobber each other's read budget.
+    read_budget: usize,
 }
 
 /// MCP servers run in the tool scope for their whole lifetime, so the cgroup cannot tell their
@@ -884,6 +887,16 @@ impl Sandbox {
         self.child_env().call.as_ref()
     }
 
+    /// Publish this session's per-result byte cap for `read_file` and typed tools (`0` = unset).
+    pub fn set_read_budget(&mut self, bytes: usize) {
+        self.child_env_mut().read_budget = bytes;
+    }
+
+    /// Read this session's published per-result byte cap (`0` when unset).
+    pub fn read_budget(&self) -> usize {
+        self.child_env().read_budget
+    }
+
     /// Start a tool call: set its context, then run the harness's [`CallHooks::begin`] (019). The loop
     /// calls this before `ToolRegistry::execute` and [`end_call`](Self::end_call) after the call and
     /// its one possible retry.
@@ -1476,6 +1489,7 @@ impl Sandbox {
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
             env.provider = self.child_env().provider.clone();
+            env.read_budget = self.child_env().read_budget;
             env.call = Some(call);
             return Ok(ParallelSlot {
                 sandbox: Self::Batch(Box::new(BatchSandbox {
@@ -1503,6 +1517,7 @@ impl Sandbox {
         env.cleanup_error = self.child_env().cleanup_error.clone();
         env.cwd = self.child_env().cwd.clone();
         env.provider = self.child_env().provider.clone();
+        env.read_budget = self.child_env().read_budget;
         env.call = Some(call);
         let sandbox = match self {
             #[cfg(target_os = "linux")]
@@ -1567,6 +1582,7 @@ impl Sandbox {
             let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
+            env.read_budget = self.child_env().read_budget;
             return Ok(Self::Batch(Box::new(BatchSandbox {
                 path,
                 cgroup_id,
@@ -1593,6 +1609,7 @@ impl Sandbox {
         };
         slot.child_env_mut().cleanup_error = self.child_env().cleanup_error.clone();
         slot.child_env_mut().cwd = self.child_env().cwd.clone();
+        slot.child_env_mut().read_budget = self.child_env().read_budget;
         Ok(slot)
     }
 

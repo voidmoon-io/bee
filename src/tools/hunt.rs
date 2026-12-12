@@ -33,6 +33,14 @@ impl Tool for HuntTool {
         self.name
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        if self.name == "hunt_checkpoint" {
+            crate::tools::EffectClass::IdempotentAppend
+        } else {
+            crate::tools::EffectClass::PureRead
+        }
+    }
+
     fn schema(&self) -> ToolSchema {
         let text = json!({"type":"string","minLength":1,"maxLength":1024});
         let (description, parameters) = if self.name == "hunt_checkpoint" {

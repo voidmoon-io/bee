@@ -113,6 +113,10 @@ impl Tool for Finish {
         "finish"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         finish_schema()
     }
@@ -129,6 +133,10 @@ impl Tool for Finish {
 impl Tool for FinishWithPlan {
     fn name(&self) -> &'static str {
         "finish"
+    }
+
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
     }
 
     fn schema(&self) -> ToolSchema {

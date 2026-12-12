@@ -60,6 +60,10 @@ impl Tool for GitLogTool {
         "git_log"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "git_log".to_string(),

@@ -32,7 +32,7 @@ fn routine_tool_result_emits_no_chrome_flash_and_terminal_keeps_verdict_flash() 
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: ToolResult::ok("file contents"),
+            result: Box::new(ToolResult::ok("file contents")),
             audit: vec![],
         }),
     );
@@ -48,7 +48,7 @@ fn routine_tool_result_emits_no_chrome_flash_and_terminal_keeps_verdict_flash() 
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: term_ok,
+            result: Box::new(term_ok),
             audit: vec![],
         }),
     );
@@ -179,7 +179,7 @@ fn kernel_denial_stands_out_and_overrides_agent_success_claim() {
     update(
         &mut app,
         Message::session(SessionEvent::ToolResult {
-            result: ToolResult::ok("partial output"),
+            result: Box::new(ToolResult::ok("partial output")),
             audit: vec![denial],
         }),
     );

@@ -25,7 +25,7 @@ pub enum SessionEvent {
     ToolPresentation(crate::repl::presentation::CallEvent),
     /// A tool result plus its kernel audit events (`tool_result`).
     ToolResult {
-        result: ToolResult,
+        result: Box<ToolResult>,
         audit: Vec<AuditEvent>,
     },
     /// A visualization to draw inline in the chat flow (`render_widget`).

@@ -213,6 +213,7 @@ async fn run_monty_stage(
         source: source.to_string(),
         inputs,
         visual: false,
+        tools: Vec::new(),
     };
     let mut call_count = 0u32;
 

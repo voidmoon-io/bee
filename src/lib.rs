@@ -86,6 +86,7 @@ pub mod status;
 // Terminal-safety for untrusted text. Ungated: every front-end and the consent prompt need it.
 pub use bee_core::safe_text;
 pub mod sandbox;
+pub mod script;
 // SARIF ingestion for the external scanner tier (016-native-tools US3).
 #[cfg(feature = "scanners")]
 pub mod sarif;

@@ -2155,3 +2155,118 @@ out = call_tools([
         refused_call.result.content
     );
 }
+
+#[tokio::test]
+async fn typescript_codemode_runs_tools_namespace_and_promise_all_durably() {
+    let root = tempfile::tempdir().unwrap();
+    let a_path = root.path().join("a.txt");
+    let b_path = root.path().join("b.txt");
+    std::fs::write(&a_path, "alpha-line\n").unwrap();
+    std::fs::write(&b_path, "beta-line\n").unwrap();
+
+    let source = format!(
+        r#"
+        interface Summary {{ first: string; pair: string[]; }}
+        const first = await tools.read_file({{ path: {} }});
+        const [a, b] = await Promise.all([
+            tools.read_file({{ path: {} }}),
+            tools.read_file({{ path: {} }}),
+        ]);
+        const out: Summary = {{
+            first: String(first.data.text).trim(),
+            pair: [String(a.data.text).trim(), String(b.data.text).trim()],
+        }};
+        return out;
+        "#,
+        json!(a_path),
+        json!(a_path),
+        json!(b_path),
+    );
+    let session = open(root.path(), None).await;
+    let mut reg = bee::tools::registry_for(&["read_file".into()], None);
+    reg.enable_evidence(session.evidence());
+    let (report, _) = session
+        .run(
+            "ts-durable",
+            Some("go"),
+            "system",
+            limits(),
+            &model(&source),
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(report.status, bee::EpisodeStatus::Completed));
+    let outer = report.turns[0].calls.last().unwrap();
+    assert!(!outer.result.is_error, "{}", outer.result.content);
+    let body: serde_json::Value = serde_json::from_str(&outer.result.content).unwrap();
+    assert_eq!(
+        body["value"],
+        json!({
+            "first": "alpha-line",
+            "pair": ["alpha-line", "beta-line"],
+        })
+    );
+    // 3 inner read_file calls + 1 outer codemode call, all with receipts on the inner reads.
+    assert_eq!(report.turns[0].calls.len(), 4);
+    assert!(report.turns[0].calls[..3]
+        .iter()
+        .all(|c| c.result.receipt_id.is_some()));
+}
+
+#[tokio::test]
+async fn typescript_codemode_works_in_memory_with_structured_file_and_search_data() {
+    let root = tempfile::tempdir().unwrap();
+    let file_path = root.path().join("sample.rs");
+    let source = format!(
+        r#"
+        const w = await tools.write_file({{ path: {}, content: "fn hello() {{}}\nfn world() {{}}\n" }});
+        const e1 = await tools.edit_file({{ path: {}, old_string: "fn hello()", new_string: "fn hi()" }});
+        const e2 = await tools.edit_file({{ path: {}, old_string: "fn hello()", new_string: "fn hi()" }});
+        const s = await tools.search({{ pattern: "fn hi", path: {} }});
+        return {{
+            wrote: w.changed,
+            edited_first: e1.changed,
+            edited_repeat: e2.changed,
+            hits: s.data.count,
+            first_line: s.data.matches[0].line,
+        }};
+        "#,
+        json!(file_path),
+        json!(file_path),
+        json!(file_path),
+        json!(root.path()),
+    );
+    let registry = bee::tools::registry_for(
+        &[
+            "write_file".into(),
+            "edit_file".into(),
+            "read_file".into(),
+            "search".into(),
+            "codemode".into(),
+        ],
+        None,
+    );
+    let sandbox = Sandbox::host(vec![]);
+    let call = ToolCall {
+        id: "in-mem-ts".into(),
+        name: "codemode".into(),
+        arguments: json!({ "source": source }),
+        signature: None,
+    };
+    let result = registry.execute(&call, &sandbox).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        result.data,
+        Some(json!({
+            "wrote": true,
+            "edited_first": true,
+            "edited_repeat": false,
+            "hits": 1,
+            "first_line": 1,
+        }))
+    );
+}

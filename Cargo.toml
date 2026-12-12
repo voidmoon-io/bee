@@ -77,10 +77,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 # NOT `rust-version.workspace = true` (which is 1.85, kept for the embeddable core crates).
-# rig-core 0.47.1 requires Rust 1.97.1, above Monty 1.4's 1.96 (the bounded Python interpreter) and
+# psychoscript 0.8 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, Monty 1.4's 1.96, and
 # ast-grep's 1.88. Cargo cannot express a per-feature floor, so embedders of
-# bee-core/bee-common/bee-userspace keep 1.85 while operators building this binary need 1.97.1.
-rust-version = "1.97.1"
+# bee-core/bee-common/bee-userspace keep 1.85 while operators building this binary need 1.99.1.
+rust-version = "1.99.1"
 description = "Kernel-enforced, capability-scoped sandboxing for AI coding agents."
 
 # The application package: the `bee` executable and the harness library it drives. They are one
@@ -214,6 +214,30 @@ purple = [
     "tokio/sync",
 ]
 
+# Convenience umbrella for a full host-stable operator build (everything except nightly/eBPF
+# `enforce` and test-only features).
+full = [
+    "tui",
+    "mcp",
+    "acp",
+    "durable-sessions",
+    "sec",
+    "astgrep-rust",
+    "astgrep-python",
+    "astgrep-javascript",
+    "astgrep-typescript",
+    "astgrep-go",
+    "astgrep-c",
+    "astgrep-cpp",
+    "astgrep-java",
+    "astgrep-ruby",
+    "fetch",
+    "consult",
+    "decisions",
+    "intercept",
+    "purple",
+]
+
 # Test-only (019 T048): compiles the proxy worker's `debug.connect`/`debug.read` control frames, which
 # the `http-proxy-scope` and `http-proxy-fs-deny` VM cases use to probe the proxy scope from inside.
 # NEVER in a shipping build — only `test/vm/matrix.sh` enables it; every other build fails to decode
@@ -252,10 +276,13 @@ ignore = "0.4"
 globset = "0.4"
 bstr = "1"
 
-# Visual rendering (003-visual-render, application package only — MUST NOT propagate to bee-core/bee-common,
-# NFR-002/SC-019). One bounded Python interpreter (Monty) runs visual scripts and durable codemode
-# workers in a separate `bee python-worker` process. `ratatui` with no default features gives headless
-# Buffer/widgets/layout without crossterm or any terminal backend (research D2/D3).
+# Bounded script runtimes (application package only — MUST NOT propagate to bee-core/bee-common,
+# NFR-002/SC-019). PsychoScript (erasable TypeScript / JavaScript bytecode VM) is the primary
+# codemode runtime (`bee psychoscript-worker`); Monty Python (`bee python-worker`) remains as the
+# deprecated fallback for legacy Python scripts, visual render scripts, workflows, and triggers.
+# `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
+# terminal backend (research D2/D3).
+psychoscript = { version = "0.8.0", default-features = false, features = ["compiler"] }
 monty = "=1.4.0"
 monty-types = "=1.4.0"
 monty-alloc = { version = "=1.4.0", features = ["exit-code"] }

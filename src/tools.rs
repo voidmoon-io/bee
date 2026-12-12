@@ -16,6 +16,7 @@ use crate::sandbox::Sandbox;
 pub mod ask_model;
 pub mod ask_user;
 pub mod bash;
+pub mod codemode;
 #[cfg(feature = "consult")]
 pub mod consult;
 pub mod ctf;
@@ -39,6 +40,7 @@ pub mod refusal_classifier;
 pub mod render;
 #[cfg(feature = "repro")]
 pub mod repro;
+pub mod runtime;
 pub mod search;
 pub mod skill;
 #[cfg(feature = "source")]
@@ -68,6 +70,10 @@ pub mod siem;
 
 pub use crate::provider::Provenance;
 pub use outcome::{ToolOutcome, UnavailableReason};
+pub use runtime::{
+    EffectClass, InvocationMode, OutputBudget, ToolContext, ToolFailure, ToolFailureKind,
+    TypedOutput, TypedTool, TypedToolAdapter,
+};
 
 use crate::render_spec::{EffectSpec, PanelOp, RenderSpec, RenderTarget};
 
@@ -97,6 +103,9 @@ pub const RUN_TOOLS: &[&str] = &["finish"];
 
 /// Milestone plan management tool (`plan`, MOON-335).
 pub const PLAN_TOOLS: &[&str] = &["plan"];
+
+/// Bounded script execution tool (`codemode`: TypeScript via PsychoScript default, Python deprecated).
+pub const CODEMODE_TOOLS: &[&str] = &["codemode"];
 
 /// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
 /// capabilities and always proposes candidates that require operator promotion.
@@ -229,6 +238,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || name == "status"
         || RUN_TOOLS.contains(&name)
         || PLAN_TOOLS.contains(&name)
+        || CODEMODE_TOOLS.contains(&name)
         || HARNESS_STATE_TOOLS.contains(&name)
         || REFUSAL_CLASSIFIER_TOOLS.contains(&name)
         || OPERATOR_TOOLS.contains(&name)
@@ -331,6 +341,18 @@ pub struct ToolResult {
     /// persisted by the durable driver and forwarded to TUI / ACP / GUI front-ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_event: Option<Box<crate::plan::PlanEvent>>,
+    /// Structured JSON payload for codemode and programmatic callers (no receipt-banner scraping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// For convergent/idempotent mutations: `Some(true)` if state changed, `Some(false)` if unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// Resumable continuation cursor/offset when output was bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<serde_json::Value>,
+    /// Uniform typed failure metadata with retryability and actionable hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Box<runtime::ToolFailure>>,
 }
 
 /// What the `task` tool hands the loop (018, contracts/task-tool.md): which agent, and the task. No
@@ -373,6 +395,10 @@ impl ToolResult {
             diff: None,
             status_update: None,
             plan_event: None,
+            data: None,
+            changed: None,
+            next_cursor: None,
+            failure: None,
         }
     }
 
@@ -396,6 +422,10 @@ impl ToolResult {
             diff: None,
             status_update: None,
             plan_event: None,
+            data: None,
+            changed: None,
+            next_cursor: None,
+            failure: None,
         }
     }
 
@@ -488,17 +518,23 @@ pub trait Tool: Send + Sync {
     fn mcp_server(&self) -> Option<&str> {
         None
     }
-    /// Whether consecutive calls to parallel-safe tools in one model turn may execute concurrently
-    /// in isolated per-invocation cgroup slots. Defaults to `false` (mutations, terminal tools, MCP).
-    fn is_parallel_safe(&self) -> bool {
-        false
+    /// Declarative effect class governing default recovery, parallelism, idempotency, and
+    /// codemode catalog membership.
+    fn effect_class(&self) -> runtime::EffectClass {
+        runtime::EffectClass::ExternalEffect
     }
-    /// Trusted implementation contract. Mutations and unknown tools never replay by default.
+    /// Whether this tool may be invoked from inside a codemode script.
+    fn codemode_eligible(&self) -> bool {
+        self.effect_class().codemode_eligible()
+    }
+    /// Whether consecutive calls to parallel-safe tools in one model turn may execute concurrently
+    /// in isolated per-invocation cgroup slots. Defaults to `self.effect_class().default_parallel_safe()`.
+    fn is_parallel_safe(&self) -> bool {
+        self.effect_class().default_parallel_safe()
+    }
+    /// Trusted implementation contract. Defaults to `self.effect_class().default_contract()`.
     fn durable_contract(&self) -> ToolContract {
-        ToolContract {
-            version: 1,
-            recovery: crate::session::durable::RecoveryPolicy::NeverReplay,
-        }
+        self.effect_class().default_contract()
     }
 
     /// Execute inside `sandbox`. MUST NOT panic on bad `arguments` — return an error result.
@@ -788,6 +824,8 @@ pub struct ToolRegistry {
     codemode_only: std::collections::BTreeSet<&'static str>,
     /// Live index of registered MCP tools backing `mcp_list_tools` and `mcp_describe_tool`.
     mcp_catalog: SharedMcpCatalog,
+    /// Bounded in-session idempotency cache for [`EffectClass::IdempotentAppend`] tools.
+    idempotency: runtime::IdempotencyCache,
 }
 
 impl ToolRegistry {
@@ -971,7 +1009,50 @@ impl ToolRegistry {
 
     /// Schema for one registered tool by name (including `codemode`-only tools).
     pub fn schema_for(&self, name: &str) -> Option<ToolSchema> {
+        if name == "codemode" && self.tools.contains_key("codemode") {
+            return Some(self.codemode_schema());
+        }
         self.tools.get(name).map(|t| t.schema())
+    }
+
+    /// Tools eligible to be advertised inside `codemode`'s compact TypeScript `tools` catalog.
+    /// Driven dynamically by [`Tool::codemode_eligible`] (from [`EffectClass`]); MCP tool schemas
+    /// stay lazy behind `mcp_list_tools` / `mcp_describe_tool` while remaining directly callable.
+    pub fn codemode_catalog(&self) -> Vec<ToolSchema> {
+        let mut tools: Vec<ToolSchema> = self
+            .tools
+            .iter()
+            .filter(|(name, tool)| {
+                **name != "codemode" && !name.starts_with("mcp__") && tool.codemode_eligible()
+            })
+            .map(|(_, tool)| tool.schema())
+            .collect();
+        if self.has_mcp_tools() {
+            for helper in MCP_DISCOVERY_TOOLS {
+                if let Some(schema) = self.schema_for(helper) {
+                    if !tools.iter().any(|s| s.name == schema.name) {
+                        tools.push(schema);
+                    }
+                }
+            }
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        tools
+    }
+
+    /// True if `name` is registered and eligible to be invoked from inside a codemode script
+    /// (including `mcp__*` tools and `codemode`-only helpers).
+    pub fn is_codemode_callable(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.codemode_eligible())
+    }
+
+    /// Dynamic schema for the `codemode` tool reflecting the currently registered tools and MCP servers.
+    pub fn codemode_schema(&self) -> ToolSchema {
+        let catalog = self.codemode_catalog();
+        let mcp_servers = self.mcp_servers();
+        codemode::build_schema(&catalog, &mcp_servers)
     }
 
     /// Whether the registered tool `name` may execute concurrently in isolated invocation slots
@@ -991,7 +1072,13 @@ impl ToolRegistry {
         self.tools
             .iter()
             .filter(|(name, _)| !self.codemode_only.contains(*name))
-            .map(|(_, t)| t.schema())
+            .map(|(name, t)| {
+                if *name == "codemode" {
+                    self.codemode_schema()
+                } else {
+                    t.schema()
+                }
+            })
             .collect()
     }
 
@@ -1137,10 +1224,29 @@ impl ToolRegistry {
         if let Err(error) = sandbox.check_cleanup() {
             return ToolResult::error(error);
         }
+        if call.name == "codemode" && self.tools.contains_key("codemode") {
+            return codemode::execute_in_memory(self, call.arguments.clone(), sandbox).await;
+        }
         match self.tools.get(call.name.as_str()) {
             Some(tool) => {
-                tool.call_streaming(call.arguments.clone(), sandbox, sink)
-                    .await
+                let idempotent_append =
+                    tool.effect_class() == runtime::EffectClass::IdempotentAppend;
+                if idempotent_append {
+                    if let Some(cached) = self.idempotency.lookup(&call.name, &call.arguments) {
+                        return cached;
+                    }
+                }
+                let mut result = tool
+                    .call_streaming(call.arguments.clone(), sandbox, sink)
+                    .await;
+                if idempotent_append && !result.is_error {
+                    if result.changed.is_none() {
+                        result.changed = Some(true);
+                    }
+                    self.idempotency
+                        .record(&call.name, &call.arguments, &result);
+                }
+                result
             }
             None => ToolResult::error(format!("unknown tool: {}", call.name)),
         }
@@ -1225,6 +1331,7 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "give_up" => Box::new(ctf::GiveUp),
         "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
+        "codemode" => Box::new(codemode::CodemodeTool),
         "harness_state" => Box::new(harness_state::HarnessStateTool::new(
             deps.harness_state_dir.clone(),
         )),
@@ -1499,8 +1606,8 @@ impl Tool for McpListTools {
         "mcp_list_tools"
     }
 
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> runtime::EffectClass {
+        runtime::EffectClass::PureRead
     }
 
     fn durable_contract(&self) -> ToolContract {
@@ -1565,7 +1672,9 @@ impl Tool for McpListTools {
             "servers": servers,
             "tools": tools,
         });
-        ToolResult::ok(payload.to_string())
+        let mut res = ToolResult::ok(payload.to_string());
+        res.data = Some(payload);
+        res
     }
 }
 
@@ -1581,8 +1690,8 @@ impl Tool for McpDescribeTool {
         "mcp_describe_tool"
     }
 
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> runtime::EffectClass {
+        runtime::EffectClass::PureRead
     }
 
     fn durable_contract(&self) -> ToolContract {
@@ -1631,7 +1740,9 @@ impl Tool for McpDescribeTool {
             "parameters": entry.parameters,
             "codemode_only": entry.codemode_only,
         });
-        ToolResult::ok(payload.to_string())
+        let mut res = ToolResult::ok(payload.to_string());
+        res.data = Some(payload);
+        res
     }
 }
 

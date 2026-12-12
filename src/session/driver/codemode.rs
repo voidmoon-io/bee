@@ -5,58 +5,16 @@ use super::core::composition::{
 };
 use super::*;
 use crate::provider::{ToolCall, ToolSchema};
-use crate::python::{Request, Response, RUNTIME_ID};
+use crate::script::{self, Request, Response, ScriptLanguage};
+use crate::tools::runtime::format_codemode_result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-// Only qualified, registered tools enter the guest catalog. Session-terminal and
-// UI tools require lifecycle behavior that a script result cannot represent.
-const ALLOWED: &[&str] = &[
-    "feedback",
-    "read_file",
-    "list_directory",
-    "glob",
-    "search",
-    "write_file",
-    "edit_file",
-    "ensure_line",
-    "bash",
-    "web_fetch",
-    "ast_grep",
-    "cvss",
-    "git_log",
-    "record_finding",
-    "list_findings",
-    "receipt_get",
-    "source_pin",
-    "source_read",
-    "hunt_checkpoint",
-    "hunt_resume",
-    "repro_run",
-    "scan",
-    "mcp_list_tools",
-    "mcp_describe_tool",
-];
 const MAX_RUNS: u32 = 64;
 const MAX_CALLS: u32 = 32;
 
 fn catalog(registry: &ToolRegistry) -> Vec<ToolSchema> {
-    let mut tools: Vec<ToolSchema> = registry
-        .schemas()
-        .into_iter()
-        .filter(|s| ALLOWED.contains(&s.name.as_str()))
-        .collect();
-    if registry.has_mcp_tools() {
-        for helper in crate::tools::MCP_DISCOVERY_TOOLS {
-            if let Some(schema) = registry.schema_for(helper) {
-                if !tools.iter().any(|s| s.name == schema.name) {
-                    tools.push(schema);
-                }
-            }
-        }
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-    }
-    tools
+    registry.codemode_catalog()
 }
 
 #[cfg(test)]
@@ -77,7 +35,11 @@ mod catalog_tests {
         );
         let mut names: Vec<_> = catalog(&registry).into_iter().map(|s| s.name).collect();
         names.sort();
-        assert_eq!(names, ["bash", "edit_file", "read_file"]);
+        assert!(names.contains(&"bash".to_string()));
+        assert!(names.contains(&"edit_file".to_string()));
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(!names.contains(&"finish".to_string()));
+        assert!(!names.contains(&"give_up".to_string()));
         assert!(registry.contains("finish"));
         assert!(registry.contains("give_up"));
     }
@@ -86,19 +48,7 @@ mod catalog_tests {
 pub(super) fn schemas(registry: &ToolRegistry) -> Vec<ToolSchema> {
     let mut schemas = registry.schemas();
     schemas.retain(|s| s.name != "codemode");
-    let mcp_note = if registry.has_mcp_tools() {
-        format!(
-            " MCP servers available (call via mcp__<server>__<tool>; inspect schemas on demand with mcp_list_tools and mcp_describe_tool): {}.",
-            registry.mcp_servers().join(", ")
-        )
-    } else {
-        String::new()
-    };
-    schemas.push(ToolSchema {
-        name: "codemode".into(),
-        description: format!("Run bounded Python (Monty subset). call_tool(name, arguments) returns a dict with content (text) and is_error (boolean), plus optional exit_code, receipt_id and provenance; there is no output field. File content can begin with a receipt banner. The final expression is the result. call_tools([{{'name': ..., 'arguments': {{...}}}}, ...]) admits one to four calls together and returns their results in input order. call_tool('codemode', {{'source': ..., 'inputs': {{...}}}}) runs a nested script, at most four script levels. Nested codemode returns a tool result whose content is JSON text with status and value (or error); it does not return the inner value directly. Keep scripts free of imports: imported module state cannot currently be checkpointed across tool calls. Use string operations for text parsing. No host I/O, time, randomness or async. Print output is discarded. Each outer call, nested script and inner attempt charges the tool budget. All levels share at most 32 inner calls and 64 interpreter invocations including recovery.{mcp_note} Available tools: {}", serde_json::to_string(&catalog(registry)).expect("tool schemas serialize")),
-        parameters: json!({"type":"object","properties":{"source":{"type":"string","maxLength":32768},"inputs":{"type":"object"}},"required":["source"],"additionalProperties":false}),
-    });
+    schemas.push(registry.codemode_schema());
     schemas
 }
 
@@ -319,7 +269,11 @@ impl Driver {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        fingerprint(&(RUNTIME_ID, contracts))
+        fingerprint(&(
+            crate::script::psychoscript::RUNTIME_ID,
+            crate::python::RUNTIME_ID,
+            contracts,
+        ))
     }
 
     async fn script_event(&mut self, event: ScriptEvent) -> Result<(), DriverError> {
@@ -370,9 +324,18 @@ impl Driver {
             .ok_or(core::Error::NotFound)?
             .spec
             .deadline_ms;
+        let language = ScriptLanguage::resolve(
+            outer.arguments.get("language").and_then(Value::as_str),
+            outer
+                .arguments
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .unwrap_or(ScriptLanguage::TypeScript);
         let spec = ScriptSpec {
             source_input_sha256: fingerprint(&outer.arguments)?,
-            runtime: RUNTIME_ID.into(),
+            runtime: language.runtime_id().into(),
             compatibility: compatibility.into(),
             deadline_ms,
             max_calls: MAX_CALLS,
@@ -451,7 +414,10 @@ impl Driver {
         output: &dyn ReplOutput,
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor().clone();
-        if cursor.spec.runtime != RUNTIME_ID
+        let Some(language) = ScriptLanguage::from_runtime_id(&cursor.spec.runtime) else {
+            return Err(DriverError::Incompatible);
+        };
+        if cursor.spec.runtime != language.runtime_id()
             || cursor.spec.compatibility != compatibility
             || cursor.spec.source_input_sha256 != fingerprint(&cursor.outer.arguments)?
         {
@@ -519,10 +485,19 @@ impl Driver {
                 if !inputs.is_object() || serde_json::to_vec(&inputs)?.len() > 8 * 1024 {
                     return self.script_finish(ToolResult::error("codemode requires source (at most 32 KiB) and object inputs (at most 8 KiB)"), output).await;
                 }
+                if let Err(msg) =
+                    ScriptLanguage::parse(args.get("language").and_then(Value::as_str))
+                {
+                    return self
+                        .script_finish(ToolResult::error(format!("codemode: {msg}")), output)
+                        .await;
+                }
+                let tool_names = catalog(registry).into_iter().map(|s| s.name).collect();
                 Request::Start {
                     source: source.into(),
                     inputs,
                     visual: false,
+                    tools: tool_names,
                 }
             }
             ScriptResume::Continue {
@@ -552,7 +527,7 @@ impl Driver {
                         registry.deliver_durable(&self.state, entry)?
                     };
                     resumed_provenances.push(result.provenance.clone());
-                    results.push(serde_json::to_value(result)?);
+                    results.push(format_codemode_result(&result));
                 }
                 let result = if batch {
                     Value::Array(results)
@@ -597,7 +572,7 @@ impl Driver {
         let started = std::time::Instant::now();
         let response = self
             .wait(
-                crate::python::execute(request, sandbox),
+                script::execute(language, request, sandbox),
                 cursor.spec.deadline_ms,
                 output,
             )
@@ -658,11 +633,7 @@ impl Driver {
         let nestable = self.active().scripts.len() < MAX_DEPTH;
         if total + proposed.len() > cursor.spec.max_calls as usize
             || proposed.iter().any(|(name, _)| {
-                // codemode is driver-owned rather than a registered tool.
-                // Registered MCP tools are admitted alongside the ALLOWED built-in set (MOON-345).
-                !(name == "codemode" && nestable
-                    || (ALLOWED.contains(&name.as_str()) || registry.mcp_server(name).is_some())
-                        && registry.contains(name))
+                !(name == "codemode" && nestable || registry.is_codemode_callable(name))
             })
         {
             return self

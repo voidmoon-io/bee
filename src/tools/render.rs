@@ -138,6 +138,10 @@ impl Tool for RenderTool {
         "render"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "render".to_string(),

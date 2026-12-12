@@ -195,8 +195,8 @@ struct SiemSources {
 
 #[async_trait::async_trait]
 impl Tool for SiemSources {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -322,8 +322,8 @@ struct QueryArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemQuery {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -665,8 +665,8 @@ struct GetArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemGet {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -862,8 +862,8 @@ struct AwaitArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemAwait {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -1126,8 +1126,8 @@ struct RuleTestArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemRuleTest {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -1252,8 +1252,8 @@ struct RuleExportArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemRuleExport {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {
@@ -1391,8 +1391,8 @@ struct CoverageArgs {
 
 #[async_trait::async_trait]
 impl Tool for SiemCoverage {
-    fn is_parallel_safe(&self) -> bool {
-        true
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
     }
 
     fn name(&self) -> &'static str {

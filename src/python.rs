@@ -1,9 +1,11 @@
 //! Bounded Python execution in a disposable `bee python-worker` process.
+//!
+//! Deprecated for codemode in favor of TypeScript via [`crate::script::psychoscript`]; retained
+//! for legacy Python codemode scripts, visual render scripts, workflows, and triggers.
 use monty::{MontyRun, RunProgress};
 use monty_types::{
     CompileOptions, MontyObject, ObjectRef, OsPolicy, PrintWriter, ResourceLimits, ResourceTracker,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -11,53 +13,13 @@ use std::{
     time::Duration,
 };
 
+pub use crate::script::{
+    ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_SOURCE,
+};
+
 pub const RUNTIME_ID: &str = "monty-1.4.0/bee-python-2/postcard-1";
-pub const MAX_SOURCE: usize = 64 * 1024;
-pub const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MEMORY: usize = 64 * 1024 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-pub enum Request {
-    Start {
-        source: String,
-        inputs: Value,
-        visual: bool,
-    },
-    Resume {
-        snapshot: Vec<u8>,
-        result: Value,
-    },
-}
-pub const MAX_BATCH_CALLS: usize = 4;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposedCall {
-    pub name: String,
-    pub arguments: Value,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-pub enum Response {
-    Complete {
-        value: Value,
-    },
-    Call {
-        name: String,
-        arguments: Value,
-        snapshot: Vec<u8>,
-    },
-    Batch {
-        calls: Vec<ProposedCall>,
-        snapshot: Vec<u8>,
-    },
-    Error {
-        message: String,
-    },
-}
 
 pub fn executable() -> Result<PathBuf, String> {
     crate::tools::exec::bee_executable()
@@ -240,6 +202,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
             source,
             inputs,
             visual,
+            tools: _,
         } => {
             if source.len() > MAX_SOURCE {
                 return Err("Python source exceeds 64 KiB".into());
@@ -420,6 +383,7 @@ mod tests {
                 source: source.into(),
                 inputs: json!({}),
                 visual: false,
+                tools: Vec::new(),
             })
             .expect("returns Response::Error rather than Err");
             let Response::Error { message } = resp else {
@@ -440,6 +404,7 @@ mod tests {
             source: ok_source.into(),
             inputs: json!({}),
             visual: false,
+            tools: Vec::new(),
         })
         .unwrap();
         let Response::Call {
@@ -472,6 +437,7 @@ mod tests {
             source: two_step.into(),
             inputs: json!({}),
             visual: false,
+            tools: Vec::new(),
         })
         .unwrap() else {
             panic!("step 1 should suspend cleanly");

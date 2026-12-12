@@ -35,7 +35,10 @@ impl Driver {
             system,
             model.id(),
             codemode::schemas(registry),
-            crate::python::RUNTIME_ID,
+            (
+                crate::script::psychoscript::RUNTIME_ID,
+                crate::python::RUNTIME_ID,
+            ),
             enforced,
             policy,
         ))?;

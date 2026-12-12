@@ -514,6 +514,10 @@ impl Tool for ConsultTool {
         "consult"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::SessionControl
+    }
+
     fn schema(&self) -> ToolSchema {
         let granted: Vec<&str> = self.grants.iter().map(|g| g.backend.as_str()).collect();
         ToolSchema {

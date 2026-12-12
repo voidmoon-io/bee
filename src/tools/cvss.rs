@@ -154,6 +154,10 @@ impl Tool for CvssTool {
         "cvss"
     }
 
+    fn effect_class(&self) -> crate::tools::EffectClass {
+        crate::tools::EffectClass::PureRead
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "cvss".to_string(),

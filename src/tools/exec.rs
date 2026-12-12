@@ -62,6 +62,64 @@ impl ChildOwner<'_> {
         Ok(())
     }
 
+    async fn signal_async(&mut self) -> io::Result<()> {
+        if self.signaled {
+            return Ok(());
+        }
+        let pgid = self.pgid;
+        // SAFETY: process_group(0) established a dedicated group led by this child.
+        if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        if let Some(path) = self.cgroup.clone() {
+            tokio::task::spawn_blocking(move || std::fs::write(path.join("cgroup.kill"), "1"))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        self.signaled = true;
+        Ok(())
+    }
+
+    async fn cleanup_async(&mut self) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.signal_async().await?;
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        loop {
+            let reaped = self.child.try_wait()?.is_some();
+            let empty = match self.cgroup.clone() {
+                Some(path) => tokio::task::spawn_blocking(move || {
+                    let events = std::fs::read_to_string(path.join("cgroup.events"))?;
+                    Ok::<_, io::Error>(events.lines().any(|line| line == "populated 0"))
+                })
+                .await
+                .map_err(io::Error::other)??,
+                None => true,
+            };
+            if reaped && empty {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child cleanup could not confirm exit",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if let Some(path) = self.cgroup.clone() {
+            tokio::task::spawn_blocking(move || remove_cgroup_tree(&path))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
     fn cleanup(&mut self) -> io::Result<()> {
         if self.finished {
             return Ok(());
@@ -122,8 +180,20 @@ fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
 
 impl Drop for ChildOwner<'_> {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
-            *self.report.lock().expect("cleanup state") = Some(error.to_string());
+        if self.finished {
+            return;
+        }
+        let res = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.cleanup())
+            }
+            _ => self.cleanup(),
+        };
+        if let Err(error) = res {
+            *self
+                .report
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
         }
     }
 }
@@ -536,14 +606,14 @@ async fn capture_with(
                         // Kill the whole group: the pipes then reach EOF, so both drains finish
                         // and hand back the head and tail they already hold.
                         limit.fired.store(true, std::sync::atomic::Ordering::Relaxed);
-                        owner.signal()?;
+                        owner.signal_async().await?;
                         owner.child.wait().await?
                     }
                 }
             }
         };
         // Kill background writers before waiting for pipe EOF; they can inherit open pipes.
-        owner.signal()?;
+        owner.signal_async().await?;
         Ok::<_, io::Error>(status)
     };
     let write = async {
@@ -574,7 +644,7 @@ async fn capture_with(
         ),
         write
     )?;
-    owner.cleanup()?;
+    owner.cleanup_async().await?;
     Ok((status, out, err))
 }
 
@@ -611,7 +681,7 @@ impl BackgroundChild {
         let wait = async {
             let status = owner.child.wait().await?;
             // As in the foreground: kill writers that inherited the pipes before awaiting EOF.
-            owner.signal()?;
+            owner.signal_async().await?;
             Ok::<_, io::Error>(status)
         };
         let (status, (), ()) = tokio::try_join!(
@@ -619,7 +689,7 @@ impl BackgroundChild {
             pump(stdout, ToolStream::Stdout, &sink),
             pump(stderr, ToolStream::Stderr, &sink),
         )?;
-        owner.cleanup()?;
+        owner.cleanup_async().await?;
         Ok(status)
     }
 }
@@ -1190,5 +1260,37 @@ mod harness_tests {
             "oversized line must stay bounded, got {} bytes",
             emitted2[0].len()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_drop_on_multithread_runtime_reaps_cleanly() {
+        let sb = super::Sandbox::host(vec![]);
+        // Start a child that sleeps far longer than the cancellation timeout, drop its future
+        // mid-flight on a multi-thread runtime, and verify clean reap without panicking or
+        // poisoning the sandbox cleanup state.
+        let cancelled = tokio::time::timeout(
+            super::Duration::from_millis(80),
+            super::run_child(&sb, "sh", &["-c".into(), "sleep 30".into()], None, 4096),
+        )
+        .await;
+        assert!(cancelled.is_err(), "outer timeout should cancel run_child");
+        assert!(
+            sb.check_cleanup().is_ok(),
+            "cancellation cleanup should succeed cleanly: {:?}",
+            sb.check_cleanup()
+        );
+
+        // Normal completion uses `cleanup_async` and leaves the sandbox healthy for subsequent calls.
+        let ok = super::run_child(
+            &sb,
+            "sh",
+            &["-c".into(), "echo async-cleanup-ok".into()],
+            None,
+            4096,
+        )
+        .await;
+        assert!(!ok.is_error, "{}", ok.content);
+        assert_eq!(ok.content.trim(), "async-cleanup-ok");
+        assert!(sb.check_cleanup().is_ok());
     }
 }

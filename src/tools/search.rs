@@ -25,6 +25,7 @@ pub(crate) const MAX_MATCH_LIMIT: usize = crate::search::MAX_LIMIT;
 pub(crate) const MAX_CONTEXT_LINES: usize = crate::search::MAX_CONTEXT_LINES;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
     pattern: String,
     #[serde(default = "default_path")]
@@ -59,6 +60,13 @@ impl Tool for Search {
 
     fn effect_class(&self) -> EffectClass {
         EffectClass::PureRead
+    }
+
+    fn durable_contract(&self) -> crate::tools::ToolContract {
+        crate::tools::ToolContract {
+            version: 2,
+            recovery: crate::session::durable::RecoveryPolicy::RetrySafe { max_attempts: 2 },
+        }
     }
 
     fn schema(&self) -> ToolSchema {
@@ -112,7 +120,8 @@ impl Tool for Search {
                         "description": format!("Maximum matches (or files when `files_only` is true) to return (default {MATCH_LIMIT}, max {MAX_MATCH_LIMIT}).")
                     }
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }),
         }
     }
@@ -311,6 +320,31 @@ mod tests {
         assert!(
             rendered_files.contains("capped at 2 files"),
             "{rendered_files}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_rejects_unknown_fields_declares_strict_schema_and_retry_safe_contract() {
+        assert_eq!(
+            Search.schema().parameters["additionalProperties"],
+            json!(false)
+        );
+        let contract = Search.durable_contract();
+        assert_eq!(contract.version, 2);
+        assert_eq!(
+            contract.recovery,
+            crate::session::durable::RecoveryPolicy::RetrySafe { max_attempts: 2 }
+        );
+
+        let sb = Sandbox::host(vec![]);
+        let res = Search
+            .call(json!({"pattern": "foo", "file_glob": "*.rs"}), &sb)
+            .await;
+        assert!(res.is_error);
+        assert!(
+            res.content.contains("invalid arguments"),
+            "expected invalid arguments error, got: {}",
+            res.content
         );
     }
 }

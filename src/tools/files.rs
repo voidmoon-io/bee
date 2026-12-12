@@ -24,11 +24,13 @@ fn string_prop(name: &str, desc: &str, required: &[&str]) -> serde_json::Value {
     json!({
         "type": "object",
         "properties": { name: { "type": "string", "description": desc } },
-        "required": required
+        "required": required,
+        "additionalProperties": false
     })
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PathArgs {
     path: String,
 }
@@ -155,6 +157,7 @@ async fn run_structured_file_worker(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadArgs {
     path: String,
     #[serde(default)]
@@ -203,7 +206,8 @@ impl Tool for ReadFile {
                         "description": "Most lines to show. Defaults to all that fit."
                     }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         }
     }
@@ -234,6 +238,7 @@ impl Tool for ReadFile {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditArgs {
     path: String,
     #[serde(default)]
@@ -295,11 +300,13 @@ impl Tool for EditFile {
                                     "description": "Replace every occurrence instead of requiring exactly one."
                                 }
                             },
-                            "required": ["old_string", "new_string"]
+                            "required": ["old_string", "new_string"],
+                            "additionalProperties": false
                         }
                     }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         }
     }
@@ -425,7 +432,8 @@ impl Tool for EnsureLine {
                         "description": "Create the file if it is missing (state=present)."
                     }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         }
     }
@@ -450,9 +458,9 @@ impl Tool for EnsureLine {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WriteArgs {
     path: String,
-    #[serde(default)]
     content: String,
 }
 
@@ -479,7 +487,8 @@ impl Tool for WriteFile {
                     "path": { "type": "string", "description": "Destination file path." },
                     "content": { "type": "string", "description": "Text to write." }
                 },
-                "required": ["path", "content"]
+                "required": ["path", "content"],
+                "additionalProperties": false
             }),
         }
     }
@@ -554,6 +563,7 @@ impl Tool for ListDirectory {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GlobArgs {
     pattern: String,
     #[serde(default)]
@@ -609,7 +619,8 @@ impl Tool for Glob {
                         "description": "Include dotfiles and hidden directories (.git/ is always skipped)."
                     }
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }),
         }
     }
@@ -681,5 +692,97 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read_budget_for(&slot.sandbox), 16_000);
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_missing_content_and_unknown_fields_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("important.txt");
+        std::fs::write(&target, "do not lose me").unwrap();
+        let mut sb = Sandbox::host(vec![]);
+        sb.set_cwd(Some(dir.path().to_path_buf()));
+
+        let missing = WriteFile
+            .call(json!({"path": target.to_string_lossy()}), &sb)
+            .await;
+        assert!(missing.is_error, "missing `content` must fail");
+        assert!(
+            missing.content.contains("invalid arguments"),
+            "expected invalid arguments error, got: {}",
+            missing.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "do not lose me",
+            "missing `content` must never truncate an existing file"
+        );
+
+        let typo = WriteFile
+            .call(
+                json!({"path": target.to_string_lossy(), "contents": "new text"}),
+                &sb,
+            )
+            .await;
+        assert!(typo.is_error, "typo key `contents` must fail");
+        assert!(
+            typo.content.contains("invalid arguments"),
+            "expected invalid arguments error, got: {}",
+            typo.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "do not lose me",
+            "mistyped `contents` key must never truncate an existing file"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_file_tools_reject_unknown_fields_and_publish_strict_schemas() {
+        let sb = Sandbox::host(vec![]);
+        let cases: Vec<(&dyn Tool, serde_json::Value)> = vec![
+            (
+                &ReadFile,
+                json!({"path": "a.txt", "start_line": 1, "end_line": 10}),
+            ),
+            (
+                &EditFile,
+                json!({"path": "a.txt", "old_text": "a", "new_text": "b"}),
+            ),
+            (
+                &EditFile,
+                json!({"path": "a.txt", "edits": [{"old_string": "a", "new_string": "b", "extra": true}]}),
+            ),
+            (&EnsureLine, json!({"path": "a.txt", "lines": "x"})),
+            (
+                &WriteFile,
+                json!({"path": "a.txt", "content": "x", "append": true}),
+            ),
+            (&ListDirectory, json!({"path": ".", "recursive": true})),
+            (&Glob, json!({"pattern": "*.rs", "file_glob": "*.rs"})),
+        ];
+
+        for (tool, args) in cases {
+            let schema = tool.schema();
+            assert_eq!(
+                schema.parameters["additionalProperties"],
+                json!(false),
+                "{} schema must forbid additionalProperties",
+                tool.name()
+            );
+            let res = tool.call(args, &sb).await;
+            assert!(res.is_error, "{} must reject unknown field", tool.name());
+            assert!(
+                res.content.contains("invalid arguments"),
+                "{} must report invalid arguments, got: {}",
+                tool.name(),
+                res.content
+            );
+        }
+
+        // Also check nested `edits.items` schema for `edit_file`.
+        assert_eq!(
+            EditFile.schema().parameters["properties"]["edits"]["items"]["additionalProperties"],
+            json!(false)
+        );
     }
 }

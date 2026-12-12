@@ -72,6 +72,12 @@ pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
             push(name);
         }
     }
+    // Linear read tools: offered when LINEAR_API_KEY is set or `bee auth linear` saved a key.
+    if bee::forge::creds::linear_probably_available() {
+        for name in bee::tools::LINEAR_READ_TOOLS {
+            push(name);
+        }
+    }
     #[cfg(feature = "decisions")]
     push("decision_evaluate");
     #[cfg(feature = "findings")]

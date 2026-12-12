@@ -17,6 +17,7 @@
 pub mod cache;
 pub mod creds;
 pub mod github;
+pub mod linear;
 
 use std::io::{Read, Write};
 use std::time::Duration;

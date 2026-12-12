@@ -95,6 +95,8 @@ enum Cmd {
     #[cfg(feature = "mcp")]
     #[command(subcommand_required = true)]
     Mcp(app::mcp::McpArgs),
+    /// Credentials for the GitHub and Linear tools: show the GitHub source, save a Linear API key.
+    Auth(app::auth::AuthArgs),
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
@@ -263,6 +265,7 @@ fn main() -> ExitCode {
         Cmd::Http(args) => app::http::main(args),
         #[cfg(feature = "mcp")]
         Cmd::Mcp(args) => app::mcp::main(args),
+        Cmd::Auth(args) => app::auth::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Refine(args) => app::refine::main(*args),

@@ -192,3 +192,177 @@ mod tests {
         assert!(err.contains("gh auth login"));
     }
 }
+
+// ── Linear ───────────────────────────────────────────────────────────────────────────────────────
+//
+// The `bee mcp login linear` OAuth token is audience-bound to mcp.linear.app: api.linear.app answers
+// it with 401 (checked 2026-12-12). The GraphQL API needs a personal API key.
+
+/// Where a Linear credential was found. Never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearSource {
+    ApiKeyEnv,
+    KeyFile,
+}
+
+impl LinearSource {
+    pub const fn describe(self) -> &'static str {
+        match self {
+            LinearSource::ApiKeyEnv => "LINEAR_API_KEY",
+            LinearSource::KeyFile => "the key saved by `bee auth linear`",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinearCredential {
+    pub credential: Credential,
+    pub source: LinearSource,
+}
+
+/// The hint every "no Linear credential" failure carries.
+pub const LINEAR_HINT: &str =
+    "Create a personal API key in Linear (Settings → Security & access → \
+Personal API keys), then run `bee auth linear` and paste it, or set LINEAR_API_KEY.";
+
+/// `$XDG_STATE_HOME/bee/auth/linear-api-key` (else `~/.local/state/…`).
+pub fn linear_key_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Some(x) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(x).join("bee/auth/linear-api-key"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state/bee/auth/linear-api-key"))
+}
+
+fn credential_for(key: String) -> Credential {
+    // Personal keys (`lin_api_…`) go in the header as-is; anything else is an OAuth token.
+    let scheme = if key.starts_with("lin_api_") {
+        AuthScheme::Raw
+    } else {
+        AuthScheme::Bearer
+    };
+    Credential {
+        secret: key,
+        scheme,
+    }
+}
+
+/// Read the key file, refusing one that is not a private regular file of ours.
+pub fn read_linear_key_file(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != me {
+        return Err(format!(
+            "{} must be a regular file owned by you",
+            path.display()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is readable by other users (mode {:o}); revoke the key in Linear and save a new one",
+            path.display(),
+            meta.mode() & 0o777
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(Some(text.trim().to_string()).filter(|k| !k.is_empty()))
+}
+
+/// Save `key` to the key file: a fresh 0600 file in a 0700 directory, renamed into place.
+pub fn save_linear_key(path: &std::path::Path, key: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().ok_or("key path has no directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    f.write_all(key.trim().as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("saving {}: {e}", path.display()))
+}
+
+/// Whether a Linear credential is likely available without reading it: the env var, or a saved key.
+pub fn linear_probably_available() -> bool {
+    std::env::var("LINEAR_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+        || linear_key_path().is_some_and(|p| p.is_file())
+}
+
+/// The Linear credential: `LINEAR_API_KEY`, else the key file.
+pub fn linear() -> Result<LinearCredential, String> {
+    if let Some(key) = std::env::var("LINEAR_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(LinearCredential {
+            credential: credential_for(key),
+            source: LinearSource::ApiKeyEnv,
+        });
+    }
+    let path = linear_key_path().ok_or_else(|| format!("no Linear credential. {LINEAR_HINT}"))?;
+    match read_linear_key_file(&path)? {
+        Some(key) => Ok(LinearCredential {
+            credential: credential_for(key),
+            source: LinearSource::KeyFile,
+        }),
+        None => Err(format!(
+            "no Linear credential: LINEAR_API_KEY is unset and {} does not exist. {LINEAR_HINT}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod linear_tests {
+    use super::*;
+
+    #[test]
+    fn key_file_round_trips_privately_and_refuses_loose_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth/linear-api-key");
+        assert_eq!(read_linear_key_file(&path).unwrap(), None);
+        save_linear_key(&path, " lin_api_abc \n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            read_linear_key_file(&path).unwrap().as_deref(),
+            Some("lin_api_abc")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_linear_key_file(&path)
+            .unwrap_err()
+            .contains("readable by other users"));
+    }
+
+    #[test]
+    fn personal_keys_are_sent_raw_and_oauth_tokens_as_bearer() {
+        assert_eq!(credential_for("lin_api_x".into()).scheme, AuthScheme::Raw);
+        assert_eq!(
+            credential_for("lin_oauth_x".into()).scheme,
+            AuthScheme::Bearer
+        );
+    }
+}

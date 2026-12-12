@@ -81,7 +81,14 @@ impl Tool for HttpTool {
                 r.is_error = reply.is_error;
                 r
             }
-            Err(CallError::Op(e)) => op_error(self.def.name, e),
+            // A failed op is where the reason is most wanted: the worker may have died under this
+            // very call, and what the proxy announced about it must not wait for a success that
+            // will never come.
+            Err(CallError::Op(e)) => {
+                let mut r = op_error(self.def.name, e);
+                r.content = with_notices(std::mem::take(&mut r.content), icpt);
+                r
+            }
             Err(CallError::NotGranted { name }) => {
                 ToolOutcome::<()>::unavailable(UnavailableReason::NotGranted { name })
                     .into_tool_result(|_| String::new())
@@ -98,9 +105,17 @@ async fn live(icpt: &Option<Interceptor>) -> Result<&Interceptor, ToolResult> {
         None => Err(unavailable(
             "this session has no [policy.http], so there is no interception proxy",
         )),
-        Some(i) if !i.available().await => Err(unavailable(
-            "the proxy worker is not running; HTTP tools stay unavailable rather than send directly",
-        )),
+        // Not running — and once the proxy has been stopped for the session this is the only
+        // answer an HTTP tool ever gives again, so it is the one that has to carry what the
+        // proxy announced (which rule could not be restored, that no rule is active any more).
+        Some(i) if !i.available().await => {
+            let mut r = unavailable(
+                "the proxy worker is not running; HTTP tools stay unavailable rather than send \
+                 directly",
+            );
+            r.content = with_notices(std::mem::take(&mut r.content), i);
+            Err(r)
+        }
         Some(i) => Ok(i),
     }
 }
@@ -201,7 +216,8 @@ fn op_error(tool: &str, e: OpError) -> ToolResult {
     }
 }
 
-/// Operator notices (restart, eviction) appended to the next result — never silent.
+/// Operator notices (restart, the proxy stopping, eviction) appended to the next result, whether
+/// it succeeded or not — never silent.
 fn with_notices(mut body: String, icpt: &Interceptor) -> String {
     for n in icpt.take_notices() {
         body.push_str("\n[bee] ");

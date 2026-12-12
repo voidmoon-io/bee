@@ -9,13 +9,16 @@
 //!
 //! A tunnel lives only as long as the credential that opened it: when the token is revoked the
 //! splice (or the inspected connection) is dropped, so a call that has ended cannot keep moving
-//! bytes through a tunnel it left open.
+//! bytes through a tunnel it left open. That holds while the tunnel is being set up too — the
+//! ClientHello read, the upstream connect, the first write upstream, the client's TLS handshake on
+//! an inspected tunnel — each of which is also bounded, so a client that stalls any of them holds
+//! a task and a socket for seconds, not for ever.
 //!
 //! Hosts in `inspect` are decrypted instead (US4, [`super::mitm`]) — until that lands they tunnel
 //! like any other in-scope host, which only ever shows *less*.
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +37,10 @@ const MAX_CLIENT_HELLO: usize = 16 * 1024;
 
 /// How long a client may take to send its ClientHello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a client may take to finish its TLS handshake with the proxy on an inspected tunnel,
+/// from the ClientHello on.
+const CLIENT_TLS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a request in flight on an inspected tunnel has to finish once the tunnel's credential
 /// is revoked, before the connection is dropped under it.
@@ -79,11 +86,21 @@ pub async fn handle(
         // Buffer the ClientHello and read its SNI before anything goes upstream.
         // A tunnel whose first bytes are not a TLS ClientHello carries nothing the SNI check can
         // vouch for, so it is refused the same way a mismatch is.
-        let hello = tokio::time::timeout(HELLO_TIMEOUT, read_client_hello(&mut client)).await;
+        let hello = tokio::select! {
+            biased;
+            _ = revoked.wait() => None,
+            h = tokio::time::timeout(HELLO_TIMEOUT, read_client_hello(&mut client)) => Some(h),
+        };
         let (hello, sni) = match hello {
-            Ok(Ok(v)) => v,
-            Ok(Err(why)) => return refuse_hello(&worker, &ctx, &host, port, &why),
-            Err(_) => {
+            // The call ended before its tunnel carried anything.
+            None => {
+                let r = revoked_refusal(&host, port, "tunnel refused before its ClientHello");
+                worker.refuse(&r, Some(&ctx.call_id));
+                return;
+            }
+            Some(Ok(Ok(v))) => v,
+            Some(Ok(Err(why))) => return refuse_hello(&worker, &ctx, &host, port, &why),
+            Some(Err(_)) => {
                 return refuse_hello(
                     &worker,
                     &ctx,
@@ -116,8 +133,38 @@ pub async fn handle(
                 pos: 0,
                 inner: client,
             };
-            let Ok(tls) = tokio_rustls::TlsAcceptor::from(cfg).accept(io).await else {
-                return;
+            // The client's handshake is the client's to stall: it is bounded, and it ends with
+            // the credential like everything else on the tunnel.
+            let accepted = tokio::select! {
+                biased;
+                _ = revoked.wait() => None,
+                a = tokio::time::timeout(
+                    CLIENT_TLS_TIMEOUT,
+                    tokio_rustls::TlsAcceptor::from(cfg).accept(io),
+                ) => Some(a),
+            };
+            let tls = match accepted {
+                None => {
+                    let r = revoked_refusal(
+                        &host,
+                        port,
+                        "inspected tunnel closed during its TLS handshake",
+                    );
+                    worker.refuse(&r, Some(&ctx.call_id));
+                    return;
+                }
+                Some(Ok(Ok(tls))) => tls,
+                // The handshake failed: the client saw why.
+                Some(Ok(Err(_))) => return,
+                Some(Err(_)) => {
+                    return refuse_hello(
+                        &worker,
+                        &ctx,
+                        &host,
+                        port,
+                        "timed out waiting for the client's TLS handshake",
+                    )
+                }
             };
             let (w, c, rv) = (worker.clone(), ctx.clone(), revoked.clone());
             let conn_host = host.clone();
@@ -125,10 +172,15 @@ pub async fn handle(
             // response bodies.
             let busy = Arc::new(AtomicU64::new(0));
             let in_flight = busy.clone();
+            // Set when this connection is dropped under a request because of revocation, so the
+            // request's record can say that is what ended it.
+            let cut = Arc::new(AtomicBool::new(false));
+            let cut_flag = cut.clone();
             let svc = hyper::service::service_fn(move |req| {
                 let (w, c, rv, h, n) =
                     (w.clone(), c.clone(), rv.clone(), host.clone(), name.clone());
                 let in_flight = in_flight.clone();
+                let cut = cut_flag.clone();
                 async move {
                     // Re-verify credential liveness on every request inside an inspected HTTPS
                     // keep-alive tunnel so a revoked per-call credential cannot be reused over an
@@ -144,7 +196,8 @@ pub async fn handle(
                         return Ok::<_, std::convert::Infallible>(resp);
                     }
                     let guard = InFlight::enter(&in_flight);
-                    let resp = super::forward::handle_inspected(w, c, rv, h, port, n, req).await;
+                    let resp =
+                        super::forward::handle_inspected(w, c, rv, cut, h, port, n, req).await;
                     Ok::<_, std::convert::Infallible>(resp.map(|inner| {
                         http_body_util::BodyExt::boxed(WhileInFlight {
                             inner,
@@ -174,6 +227,9 @@ pub async fn handle(
                 if tokio::time::Instant::now() >= deadline {
                     let r = revoked_refusal(&conn_host, port, "inspected tunnel closed");
                     worker.refuse(&r, Some(&ctx.call_id));
+                    // Returning drops the connection, and with it every request still in flight:
+                    // each records how far it got (sent with no response, or a response cut short).
+                    cut.store(true, Ordering::SeqCst);
                     return;
                 }
                 tokio::select! {
@@ -191,46 +247,68 @@ pub async fn handle(
 
         let outcome;
         let (mut up_n, mut down_n) = (0u64, 0u64);
-        match tokio::time::timeout(
-            worker.connect_timeout(),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        {
-            Err(_) => outcome = "connect_timed_out".to_string(),
-            Ok(Err(e)) => outcome = format!("connect_failed: {e}"),
-            Ok(Ok(mut upstream)) => {
+        // The call that opened this tunnel has ended: stop — whether that is while connecting,
+        // before the buffered ClientHello has gone upstream, or with the tunnel open.
+        let ended = |what: &str| {
+            let r = revoked_refusal(&host, port, what);
+            worker.refuse(&r, Some(&ctx.call_id));
+            "credential_revoked".to_string()
+        };
+        let connect_timeout = worker.connect_timeout();
+        let connected = tokio::select! {
+            biased;
+            _ = revoked.wait() => None,
+            c = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)) => {
+                Some(c)
+            }
+        };
+        match connected {
+            None => outcome = ended("tunnel refused while connecting"),
+            Some(Err(_)) => outcome = "connect_timed_out".to_string(),
+            Some(Ok(Err(e))) => outcome = format!("connect_failed: {e}"),
+            Some(Ok(Ok(mut upstream))) => {
                 let _ = upstream.set_nodelay(true);
-                if upstream.write_all(&hello).await.is_err() {
-                    outcome = "upstream_write_failed".to_string();
+                // Nothing has gone upstream yet. The first write is the client's ClientHello: it
+                // is not made for a call that is over, and it is bounded like the connect.
+                let wrote = if revoked.is_revoked() {
+                    None
                 } else {
-                    // Counted on the read side, so the tunnel record still has its byte counts
-                    // when revocation cuts the splice short.
-                    let (up, down) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-                    let mut c = Counted {
-                        inner: &mut client,
-                        read: up.clone(),
-                    };
-                    let mut u = Counted {
-                        inner: &mut upstream,
-                        read: down.clone(),
-                    };
                     tokio::select! {
-                        r = tokio::io::copy_bidirectional(&mut c, &mut u) => {
-                            outcome = match r {
-                                Ok(_) => "closed".into(),
-                                Err(e) => format!("error: {e}"),
-                            };
-                        }
-                        // The call that opened this tunnel has ended: stop moving its bytes.
-                        _ = revoked.wait() => {
-                            outcome = "credential_revoked".into();
-                            let r = revoked_refusal(&host, port, "tunnel closed");
-                            worker.refuse(&r, Some(&ctx.call_id));
+                        biased;
+                        _ = revoked.wait() => None,
+                        w = tokio::time::timeout(connect_timeout, upstream.write_all(&hello)) => {
+                            Some(w)
                         }
                     }
-                    up_n = up.load(Ordering::Relaxed);
-                    down_n = down.load(Ordering::Relaxed);
+                };
+                match wrote {
+                    None => outcome = ended("tunnel closed before anything was sent upstream"),
+                    Some(Err(_)) => outcome = "upstream_write_timed_out".to_string(),
+                    Some(Ok(Err(_))) => outcome = "upstream_write_failed".to_string(),
+                    Some(Ok(Ok(()))) => {
+                        // Counted on the read side, so the tunnel record still has its byte
+                        // counts when revocation cuts the splice short.
+                        let (up, down) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+                        let mut c = Counted {
+                            inner: &mut client,
+                            read: up.clone(),
+                        };
+                        let mut u = Counted {
+                            inner: &mut upstream,
+                            read: down.clone(),
+                        };
+                        tokio::select! {
+                            r = tokio::io::copy_bidirectional(&mut c, &mut u) => {
+                                outcome = match r {
+                                    Ok(_) => "closed".into(),
+                                    Err(e) => format!("error: {e}"),
+                                };
+                            }
+                            _ = revoked.wait() => outcome = ended("tunnel closed"),
+                        }
+                        up_n = up.load(Ordering::Relaxed);
+                        down_n = down.load(Ordering::Relaxed);
+                    }
                 }
             }
         }

@@ -621,7 +621,20 @@ async fn a_revoke_during_restart_replay_is_not_lost() {
     reached(&mut steps, "credentials").await;
     let icpt = s.icpt.clone();
     let revoke = tokio::spawn(async move { icpt.revoke("c_ended").await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The revoke is queued behind the replay before the replay is let go: otherwise it would run
+    // after it, and this would pass with nothing serialising the two.
+    for _ in 0..2000 {
+        if s.icpt.gate_waiters_for_test() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        s.icpt.gate_waiters_for_test(),
+        1,
+        "the revoke is waiting on the replay"
+    );
+    assert!(!revoke.is_finished());
     go.add_permits(1);
 
     wait_available(&s).await;
@@ -633,4 +646,52 @@ async fn a_revoke_during_restart_replay_is_not_lost() {
     let resp = forwarded(s.icpt.port(), &tok, "c_ended", http.port(), "/search?q=x").await;
     assert!(resp.starts_with("HTTP/1.1 407"), "{resp}");
     assert_eq!(fixture_requests(&fx), 0);
+}
+
+/// Once the proxy has been stopped for the session, "not running" is the only answer an HTTP tool
+/// gives — so that answer has to carry why: which rule could not be restored, and that no rule is
+/// active any more. The notice used to be shown only on a tool's success, which never came again.
+#[tokio::test]
+async fn the_reason_the_proxy_stopped_reaches_the_next_http_tool_call() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+    let rule = add(
+        &mut s,
+        json!({ "matcher": { "path_prefix": "/search" }, "action": "drop" }),
+    )
+    .await;
+    s.icpt.set_rule_spec_for_test(
+        &rule,
+        json!({ "id": rule, "matcher": {}, "action": { "hold": { "timeout_s": 9999 } } }),
+    );
+    let first = s.icpt.worker_pid().await.unwrap();
+    s.icpt.kill_worker_for_test().await;
+    // Stopped for good: the restarted worker is gone too, and so is the rule list.
+    for _ in 0..1000 {
+        let pid = s.icpt.worker_pid().await;
+        if pid != Some(first) && pid.is_none() && s.icpt.rules_and_holds().0.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!s.icpt.available().await);
+
+    let mut shown = String::new();
+    for _ in 0..200 {
+        let (r, _) = s.call("http_get", json!({ "id": "e1" })).await;
+        shown.push_str(&r.content);
+        if shown.contains("could not be restored") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(shown.contains("not running"), "{shown}");
+    assert!(
+        shown.contains("could not be restored") && shown.contains(&rule),
+        "the tool result says why the proxy stopped: {shown}"
+    );
+    assert!(
+        shown.contains("No intercept rule is active any more"),
+        "{shown}"
+    );
 }

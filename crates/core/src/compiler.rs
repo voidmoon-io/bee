@@ -293,6 +293,23 @@ impl Policy {
                 return Err(CompileError::ZeroLimit(name.into()));
             }
         }
+        // A timeout of years is no timeout: both waits have a ceiling.
+        for (name, value, max) in [
+            (
+                "connect_timeout_s",
+                l.connect_timeout_s,
+                crate::policy::MAX_CONNECT_TIMEOUT_S,
+            ),
+            (
+                "response_timeout_s",
+                l.response_timeout_s,
+                crate::policy::MAX_RESPONSE_TIMEOUT_S,
+            ),
+        ] {
+            if value > max {
+                return Err(CompileError::LimitTooLarge(name.into(), max));
+            }
+        }
 
         let entry =
             |hp: &crate::policy::HostPort, role: Role| -> Result<ScopeEntry, CompileError> {

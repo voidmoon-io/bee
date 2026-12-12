@@ -254,7 +254,8 @@ impl Rules {
         let tx = self.holds.lock().expect("holds lock").remove(hold_id);
         let Some(tx) = tx else {
             return Err(match hold_number(hold_id) {
-                Some(n) if n <= self.first_hold => format!(
+                // Hold numbers start at 1: `H0` was never handed out by any worker.
+                Some(n) if (1..=self.first_hold).contains(&n) => format!(
                     "{hold_id} is no longer held: the proxy worker that held it exited, and its \
                      connection went with it"
                 ),
@@ -471,5 +472,22 @@ mod tests {
         assert_eq!(rx3.await.unwrap(), HoldDecision::Drop);
         let e = restarted.release("H9", HoldDecision::Forward).unwrap_err();
         assert!(e.contains("no longer held") && !e.contains("exited"), "{e}");
+    }
+
+    /// Review of #170: hold ids start at `H1`, so `H0` was never held by anyone — before a restart
+    /// (`first_hold` 0) or after one — and must not be blamed on a dead worker.
+    #[test]
+    fn h0_was_never_held() {
+        for rules in [Rules::default(), Rules::with_hold_seq(3)] {
+            let e = rules.release("H0", HoldDecision::Forward).unwrap_err();
+            assert!(e.contains("never held") && !e.contains("exited"), "{e}");
+        }
+        let e = Rules::with_hold_seq(3)
+            .release("H3", HoldDecision::Forward)
+            .unwrap_err();
+        assert!(
+            e.contains("exited"),
+            "the boundary itself was the dead worker's: {e}"
+        );
     }
 }

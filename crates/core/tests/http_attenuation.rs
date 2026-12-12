@@ -123,17 +123,70 @@ fn a_child_may_move_a_target_into_egress() {
 #[test]
 fn higher_limits_are_rejected() {
     let parent = policy(Some(parent_http()));
-    for bump in 0..5 {
+    for bump in 0..7 {
         let mut h = parent_http();
         match bump {
             0 => h.limits.rps += 1,
             1 => h.limits.concurrency += 1,
             2 => h.limits.max_requests_per_run += 1,
             3 => h.limits.max_body_bytes += 1,
-            _ => h.limits.store_cap_bytes += 1,
+            4 => h.limits.store_cap_bytes += 1,
+            5 => h.limits.connect_timeout_s += 1,
+            _ => h.limits.response_timeout_s += 1,
         }
         assert!(parent.derive(policy(Some(h))).is_err(), "bump {bump}");
     }
+}
+
+/// Review of #170: the upstream timeouts attenuate like every other limit. A child that declares
+/// `[policy.http]` without repeating them asks for the defaults, and under a parent that set
+/// tighter ones that is asking for more: refused by name, never silently granted.
+#[test]
+fn the_upstream_timeouts_attenuate_downward() {
+    let mut tight = parent_http();
+    tight.limits.connect_timeout_s = 5;
+    tight.limits.response_timeout_s = 20;
+    let parent = policy(Some(tight.clone()));
+
+    // Silence about the whole section inherits the parent's timeouts.
+    let derived = parent.derive(policy(None)).expect("silence is a subset");
+    let limits = derived.http.expect("inherited").limits;
+    assert_eq!(
+        (limits.connect_timeout_s, limits.response_timeout_s),
+        (5, 20)
+    );
+
+    // A section that leaves the limits out means the defaults (15 s / 60 s): more than the parent.
+    let silent_limits = HttpPolicy {
+        limits: HttpLimits {
+            connect_timeout_s: HttpLimits::default().connect_timeout_s,
+            response_timeout_s: HttpLimits::default().response_timeout_s,
+            ..tight.limits
+        },
+        ..tight.clone()
+    };
+    let e = parent
+        .derive(policy(Some(silent_limits)))
+        .expect_err("the defaults exceed the parent's timeouts");
+    assert!(e.to_string().contains("connect_timeout_s"), "{e}");
+
+    let mut longer_wait = tight.clone();
+    longer_wait.limits.response_timeout_s = 21;
+    let e = parent
+        .derive(policy(Some(longer_wait)))
+        .expect_err("a child cannot wait longer than its parent");
+    assert!(e.to_string().contains("response_timeout_s"), "{e}");
+
+    // Shorter is a narrowing, and is kept as asked.
+    let mut shorter = tight.clone();
+    shorter.limits.connect_timeout_s = 2;
+    shorter.limits.response_timeout_s = 10;
+    let derived = parent.derive(policy(Some(shorter))).expect("≤ the parent");
+    let limits = derived.http.expect("kept").limits;
+    assert_eq!(
+        (limits.connect_timeout_s, limits.response_timeout_s),
+        (2, 10)
+    );
 }
 
 #[test]

@@ -750,9 +750,10 @@ impl std::fmt::Display for HttpMethod {
     }
 }
 
-/// Pacing and volume limits for `[policy.http]`. Every pacing and volume limit attenuates downward
-/// (child ≤ parent). The two upstream timeouts are not authority and are not attenuated: they only
-/// say how long the proxy waits on an upstream for traffic it forwards for other tools.
+/// Pacing, volume and wait limits for `[policy.http]`. Every one attenuates downward (child ≤
+/// parent), the two upstream timeouts included: they bound how long forwarded traffic may hold a
+/// proxy connection open, so a child may shorten them and never lengthen them. They are capped at
+/// [`MAX_CONNECT_TIMEOUT_S`] and [`MAX_RESPONSE_TIMEOUT_S`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HttpLimits {
@@ -765,11 +766,18 @@ pub struct HttpLimits {
     /// forwarded and tunnelled connections.
     pub connect_timeout_s: u32,
     /// Seconds a forwarded request may go with neither upload progress nor response headers. The
-    /// clock restarts while the request body is still being sent, so a slow upload is not counted;
-    /// once the body is sent it is the time to the first response byte. Raise it for long-poll
-    /// endpoints. A response body that is streaming is never cut off by it.
+    /// clock restarts while the request body is still being sent, so an upload that keeps moving
+    /// is not counted (the proxy separately requires a minimum upload rate); once the body is sent
+    /// it is the time to the first response byte. Raise it for long-poll endpoints. A response
+    /// body that is streaming is never cut off by it.
     pub response_timeout_s: u32,
 }
+
+/// The largest `connect_timeout_s` a policy may set.
+pub const MAX_CONNECT_TIMEOUT_S: u32 = 300;
+/// The largest `response_timeout_s` a policy may set: an hour, enough for any long-poll endpoint
+/// and still a timeout.
+pub const MAX_RESPONSE_TIMEOUT_S: u32 = 3600;
 
 impl Default for HttpLimits {
     fn default() -> Self {

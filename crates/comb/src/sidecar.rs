@@ -9,14 +9,20 @@
 //!
 //! A restart fails closed. The new worker is not available, and holds no credential, until every
 //! intercept rule has been restored on it: rules are replayed first, credentials last, so a request
-//! that reaches it in between is answered `407` rather than forwarded past a rule. If a rule cannot
-//! be restored the proxy is stopped for the session instead of serving without it.
+//! that reaches it in between is answered `407` rather than forwarded past a rule. If a rule or a
+//! credential cannot be restored, or the whole restart outlasts [`RESTART_DEADLINE`], the proxy is
+//! stopped for the session instead of serving without it.
+//!
+//! Everything the replay reads — rules, scope, credentials — changes only under one gate, which
+//! the replay holds from start to finish. A change is recorded here while its caller still holds
+//! the gate its worker acknowledged it under, so the replay can never snapshot the state between
+//! a worker's ack and the record of it, and the order recorded is the order applied.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +34,7 @@ use bee_core::compiler::HttpScope;
 
 use crate::control::{
     ExchangeRecord, FrameReader, FrameWriter, FromWorker, OriginKind, ProxyEvent, RawTarget,
-    ToWorker, WireCtx,
+    ToWorker, WireCtx, PROTOCOL_VERSION,
 };
 use crate::store::{ExchangeBytes, Store};
 
@@ -38,6 +44,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Restarts allowed per session (contract §Process).
 const MAX_RESTARTS: u32 = 1;
+/// How long the one restart may take from the worker's death to the last credential restored:
+/// spawn, `hello`, every rule, every credential. Past it the proxy is stopped for the session. The
+/// restart holds the state gate throughout, so this is also the longest a tool call can wait on
+/// it (`issue` and `revoke` run around every call).
+const RESTART_DEADLINE: Duration = Duration::from_secs(20);
 /// Maximum unattributed proxy events retained in memory (e.g. `407` bad-credential refusals
 /// carrying no call id). Older unattributed events are evicted once full so repeated bad-auth
 /// traffic cannot grow `events[""]` without bound.
@@ -46,7 +57,10 @@ const MAX_UNATTRIBUTED_EVENTS: usize = 256;
 /// Test hook: called with the name of each restart-replay step as it is reached, and awaited
 /// before the replay goes on. `launched`: the new worker is up and nothing is restored; `rules`:
 /// every rule is back and no credential is; `credentials`: both are back, the proxy not yet
-/// available.
+/// available. Time spent in it does not count against the restart deadline.
+///
+/// Also called with `acked` by `add_rule`, `remove_rule` and `update_scope`, between the worker's
+/// ack and the change being recorded here.
 #[doc(hidden)]
 pub type ReplayHook = Arc<
     dyn Fn(&'static str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -210,10 +224,16 @@ struct Inner {
     /// The highest hold number any worker of this session has reported. A restarted worker is
     /// told to continue after it, so a hold id never names two requests in one session.
     hold_seq: AtomicU32,
-    /// Serialises credential changes (`issue`, `revoke`) against the restart replay: a revoke can
-    /// neither be lost to a worker that is not accepting it yet, nor undone by the replay
-    /// re-issuing a token it had snapshotted.
-    creds_gate: tokio::sync::Mutex<()>,
+    /// Serialises every change to the state a restart replays — credentials (`issue`, `revoke`),
+    /// rules (`add_rule`, `remove_rule`) and scope (`update_scope`) — against the replay and
+    /// against each other. Held from before the worker is asked until the change is recorded
+    /// here, and by the restart from the death to the end of the replay. So: a revoke is neither
+    /// lost to a worker not accepting it yet nor undone by the replay re-issuing its token; a
+    /// rule or scope change the dead worker acknowledged is in what the new one is given; and
+    /// rules are recorded in the order the worker applied them.
+    gate: tokio::sync::Mutex<()>,
+    /// Tasks waiting for `gate` right now (a test synchronises on it).
+    gate_waiters: AtomicUsize,
     replay_hook: Mutex<Option<ReplayHook>>,
 }
 
@@ -300,7 +320,8 @@ impl Interceptor {
             held: Mutex::new(Vec::new()),
             next_rule: AtomicU64::new(1),
             hold_seq: AtomicU32::new(0),
-            creds_gate: tokio::sync::Mutex::new(()),
+            gate: tokio::sync::Mutex::new(()),
+            gate_waiters: AtomicUsize::new(0),
             replay_hook: Mutex::new(None),
         });
         let me = Interceptor { inner };
@@ -370,9 +391,25 @@ impl Interceptor {
             .cloned()
     }
 
+    /// Take the state gate (see `Inner::gate`).
+    async fn gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.inner.gate_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.inner.gate_waiters);
+        self.inner.gate.lock().await
+    }
+
     /// Mint a credential for `ctx`, register it with the worker, and wait for the ack.
+    ///
+    /// Waits out a restart in progress (at most [`RESTART_DEADLINE`]); if the proxy did not come
+    /// back, this fails at once with [`InterceptError::Unavailable`].
     pub async fn issue(&self, ctx: WireCtx) -> Result<String, InterceptError> {
-        let _gate = self.inner.creds_gate.lock().await;
+        let _gate = self.gate().await;
         let token = mint_token();
         let token_for_msg = token.clone();
         let ctx_for_msg = ctx.clone();
@@ -404,7 +441,7 @@ impl Interceptor {
     /// Waits out a restart replay in progress: revoking in the middle of one would either reach a
     /// worker that does not hold the token yet, or be undone when the replay re-issues it.
     pub async fn revoke(&self, call_id: &str) {
-        let _gate = self.inner.creds_gate.lock().await;
+        let _gate = self.gate().await;
         let Some(token) = self
             .inner
             .tokens
@@ -564,6 +601,10 @@ impl Interceptor {
         matcher: serde_json::Value,
         action: serde_json::Value,
     ) -> Result<String, InterceptError> {
+        // Under the gate from the request to the record: a worker that acks and then dies cannot
+        // be replaced by one restored from a rule list this rule is not in yet, and two rules
+        // added at once are recorded in the order the worker took them.
+        let _gate = self.gate().await;
         let id = format!("R{}", self.inner.next_rule.fetch_add(1, Ordering::Relaxed));
         let spec = serde_json::json!({ "id": id, "matcher": matcher, "action": action });
         let spec_for_msg = spec.clone();
@@ -576,6 +617,7 @@ impl Interceptor {
             ACK_TIMEOUT,
         )
         .await?;
+        self.test_step("acked").await;
         self.inner.rules.lock().expect("rules lock").push(RuleInfo {
             id: id.clone(),
             spec,
@@ -585,6 +627,9 @@ impl Interceptor {
     }
 
     pub async fn remove_rule(&self, rule_id: &str) -> Result<(), InterceptError> {
+        // Under the gate, as `add_rule`: a removal the worker acknowledged is never re-installed
+        // by a restart that read the rule list before the removal was recorded.
+        let _gate = self.gate().await;
         self.request(
             |req_id| ToWorker::RuleRemove {
                 req_id,
@@ -594,6 +639,7 @@ impl Interceptor {
             ACK_TIMEOUT,
         )
         .await?;
+        self.test_step("acked").await;
         self.inner
             .rules
             .lock()
@@ -684,6 +730,10 @@ impl Interceptor {
 
     /// Replace the worker's scope (after the kernel reload, US3) and wait for the ack.
     pub async fn update_scope(&self, scope: HttpScope) -> Result<(), InterceptError> {
+        // Under the gate, as `add_rule`: a restarted worker is initialised with the recorded
+        // scope, so a narrowing the dead worker acknowledged (a lease that expired) must be
+        // recorded before a restart can read it.
+        let _gate = self.gate().await;
         let scope_for_msg = scope.clone();
         self.request(
             |req_id| ToWorker::ScopeUpdate {
@@ -694,6 +744,7 @@ impl Interceptor {
             ACK_TIMEOUT,
         )
         .await?;
+        self.test_step("acked").await;
         *self.inner.scope.lock().expect("scope lock") = scope;
         Ok(())
     }
@@ -781,6 +832,12 @@ impl Interceptor {
                 r.spec = spec.clone();
             }
         }
+    }
+
+    /// Test hook: how many tasks are waiting for the state gate right now.
+    #[doc(hidden)]
+    pub fn gate_waiters_for_test(&self) -> usize {
+        self.inner.gate_waiters.load(Ordering::SeqCst)
     }
 
     /// Test hook: the worker's pid.
@@ -976,6 +1033,17 @@ impl Interceptor {
         );
         let hello = tokio::time::timeout(HELLO_TIMEOUT, reader.read::<FromWorker>()).await;
         match hello {
+            // Another build's worker: the binary at the worker's path is not the one this harness
+            // is running (replaced on disk since the session started). Its frames may not mean
+            // what this harness takes them to mean, so it is not used.
+            Ok(Ok(Some((FromWorker::Hello { version, .. }, _)))) if version != PROTOCOL_VERSION => {
+                let _ = child.kill().await;
+                return Err(format!(
+                    "the proxy worker speaks control protocol version {version} and this harness \
+                     version {PROTOCOL_VERSION}: they are different builds (was the binary \
+                     replaced while this session was running?). Start a new session"
+                ));
+            }
             Ok(Ok(Some((FromWorker::Hello { ca_cert_pem, .. }, _)))) => {
                 // `ca_bundle` is fixed at start while a restarted worker mints a CA from the
                 // *current* scope, so a scope whose `inspect` had been emptied since would fail
@@ -1094,7 +1162,22 @@ impl Interceptor {
             }
             FromWorker::ProxyEvent(ev) => {
                 if ev.kind.is_refusal() {
-                    let _ = self.with_store(|s| s.insert_refusal(&ev));
+                    let evicting = self.with_store(|s| {
+                        let _ = s.insert_refusal(&ev);
+                        s.take_refusal_eviction_notice()
+                    });
+                    // Once per session: a flood of unauthenticated requests is pushing earlier
+                    // refusals out of the store, and the operator should know evidence is going.
+                    if evicting.is_some() {
+                        let max = crate::store::MAX_UNATTRIBUTED_REFUSALS;
+                        self.notice(format!(
+                            "more than {max} requests without a valid proxy credential were \
+                             refused this session; the exchange store keeps the newest {max} of \
+                             those refusals and is now deleting older ones, so earlier \
+                             unauthenticated probing may no longer be on record (the number \
+                             deleted is counted)"
+                        ));
+                    }
                 }
                 self.track_rule_event(&ev);
                 if let Some(sink) = self.inner.on_event.lock().expect("sink lock").as_ref() {
@@ -1219,7 +1302,7 @@ impl Interceptor {
         let restarts = {
             let mut live = self.inner.live.lock().await;
             if !live.alive && live.writer.is_none() {
-                return; // an orderly shutdown
+                return; // an orderly shutdown, or a worker already given up on
             }
             live.alive = false;
             live.recovering = false;
@@ -1234,29 +1317,34 @@ impl Interceptor {
         self.inner.pending.lock().expect("pending lock").clear();
         self.inner.fuzz_waiters.lock().expect("fuzz lock").clear();
         self.inner.held.lock().expect("held lock").clear();
+        // From here to the end of the replay nothing the replay reads may change: whoever holds
+        // the gate for a request to the dead worker was woken by the clear above, records what
+        // that worker acknowledged, and lets go.
+        let _gate = self.gate().await;
         if restarts >= MAX_RESTARTS {
-            self.inner.listener.lock().expect("listener lock").take();
-            self.notice(
-                "the HTTP interception proxy exited again; HTTP tools are unavailable for the rest \
-                 of this session, and tool children can reach no network"
-                    .into(),
-            );
+            self.give_up("the HTTP interception proxy exited again".into())
+                .await;
             return;
         }
-        // From here to the end of the replay no credential may be issued or revoked: an `issue` or
-        // `revoke` already waiting on the dead worker was woken by the clear above and lets go.
-        let _gate = self.inner.creds_gate.lock().await;
         self.inner.live.lock().await.restarts += 1;
         self.notice("the HTTP interception proxy exited; restarting it once".into());
-        if let Err(e) = self.launch(true).await {
-            self.inner.listener.lock().expect("listener lock").take();
-            self.notice(format!(
-                "the HTTP interception proxy could not be restarted ({e}); HTTP tools are \
-                 unavailable for the rest of this session"
-            ));
-            return;
-        }
-        match self.replay().await {
+        let mut deadline = tokio::time::Instant::now() + RESTART_DEADLINE;
+        let restored = match tokio::time::timeout_at(deadline, self.launch(true)).await {
+            Ok(Ok(())) => self.replay(&mut deadline).await.map_err(|why| {
+                format!(
+                    "the HTTP interception proxy was restarted, but {why}; it has been stopped \
+                     rather than serve traffic without everything it held"
+                )
+            }),
+            Ok(Err(e)) => Err(format!(
+                "the HTTP interception proxy could not be restarted ({e})"
+            )),
+            Err(_) => Err(format!(
+                "the HTTP interception proxy could not be restarted (it did not start within {}s)",
+                RESTART_DEADLINE.as_secs()
+            )),
+        };
+        match restored {
             Ok(()) => {
                 let mut live = self.inner.live.lock().await;
                 // Unless the new worker died during the replay (its own reader saw to that).
@@ -1265,7 +1353,7 @@ impl Interceptor {
                     live.alive = true;
                 }
             }
-            Err(why) => self.stop_unrestored(why).await,
+            Err(what) => self.give_up(what).await,
         }
     }
 
@@ -1275,23 +1363,26 @@ impl Interceptor {
     /// credential is re-issued it answers each one `407`; so no request can be forwarded before
     /// the rule that should drop, hold or rewrite it is back. A rule that cannot be restored ends
     /// the replay with no credential issued.
-    async fn replay(&self) -> Result<(), String> {
-        self.replay_step("launched").await;
+    ///
+    /// A credential that cannot be restored ends it too, at the first one: a worker that does not
+    /// answer is not a worker to mark available, and going on would hold the gate — and with it
+    /// every tool call — for one ack timeout per live credential. `deadline` bounds the whole
+    /// replay either way.
+    async fn replay(&self, deadline: &mut tokio::time::Instant) -> Result<(), String> {
+        self.replay_step("launched", deadline).await;
         let rules: Vec<RuleInfo> = self.inner.rules.lock().expect("rules lock").clone();
         for r in rules {
-            self.request_as(
+            self.replay_request(
                 |req_id| ToWorker::RuleAdd {
                     req_id,
                     rule: r.spec,
                 },
-                &[],
-                ACK_TIMEOUT,
-                true,
+                deadline,
             )
             .await
             .map_err(|e| format!("intercept rule {} could not be restored ({e})", r.id))?;
         }
-        self.replay_step("rules").await;
+        self.replay_step("rules", deadline).await;
         // The credentials of calls still in flight. The snapshot cannot go stale: `issue` and
         // `revoke` wait on the gate `on_death` holds, so a token revoked before the snapshot is
         // not in it, and one revoked after it is revoked on this worker once the replay is done.
@@ -1305,27 +1396,45 @@ impl Interceptor {
             .collect();
         for (token, ctx) in issued {
             let call_id = ctx.call_id.clone();
-            // A credential that is not restored leaves its call with 407s: closed, not open.
-            if let Err(e) = self
-                .request_as(
-                    |req_id| ToWorker::CredsIssue { req_id, token, ctx },
-                    &[],
-                    ACK_TIMEOUT,
-                    true,
-                )
-                .await
-            {
-                self.notice(format!(
-                    "could not restore the proxy credential of call {call_id} after the restart \
-                     ({e}); its traffic will be refused"
-                ));
-            }
+            self.replay_request(
+                |req_id| ToWorker::CredsIssue { req_id, token, ctx },
+                deadline,
+            )
+            .await
+            .map_err(|e| {
+                format!("the proxy credential of call {call_id} could not be restored ({e})")
+            })?;
         }
-        self.replay_step("credentials").await;
+        self.replay_step("credentials", deadline).await;
         Ok(())
     }
 
-    async fn replay_step(&self, step: &'static str) {
+    /// One frame of the replay, answered within what is left of `deadline` (and one ack timeout).
+    async fn replay_request(
+        &self,
+        make_msg: impl FnOnce(u64) -> ToWorker,
+        deadline: &tokio::time::Instant,
+    ) -> Result<Reply, InterceptError> {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(InterceptError::Unavailable(format!(
+                "the restart did not finish within {}s",
+                RESTART_DEADLINE.as_secs()
+            )));
+        }
+        self.request_as(make_msg, &[], left.min(ACK_TIMEOUT), true)
+            .await
+    }
+
+    /// A replay step, for the test hook. A pause in the hook is not the worker's time: `deadline`
+    /// moves out by it.
+    async fn replay_step(&self, step: &'static str, deadline: &mut tokio::time::Instant) {
+        let t0 = tokio::time::Instant::now();
+        self.test_step(step).await;
+        *deadline += t0.elapsed();
+    }
+
+    async fn test_step(&self, step: &'static str) {
         let hook = self
             .inner
             .replay_hook
@@ -1337,11 +1446,15 @@ impl Interceptor {
         }
     }
 
-    /// The restarted worker does not hold every rule: stop it rather than let it serve. No
-    /// credential was issued to it, so nothing has been forwarded past the missing rule; stopping
-    /// keeps a later `issue` from changing that. The rules are forgotten with it, so
-    /// `rules_and_holds` does not go on reporting rules nothing enforces.
-    async fn stop_unrestored(&self, why: String) {
+    /// Stop the proxy for the rest of the session, saying `what` happened. Every path that gives
+    /// up ends here — a second death, a restart that failed, a replay that could not restore a
+    /// rule or a credential or ran out of time — so each leaves the same state: no worker, no
+    /// listener (a client trying the proxy is refused at once), nothing pending or held, and no
+    /// rule listed, so `rules_and_holds` does not go on reporting rules nothing enforces. No
+    /// credential outlives it either: the only worker that held any is dead.
+    ///
+    /// Called with the state gate held.
+    async fn give_up(&self, what: String) {
         {
             let mut live = self.inner.live.lock().await;
             live.alive = false;
@@ -1352,12 +1465,14 @@ impl Interceptor {
             }
         }
         self.inner.pending.lock().expect("pending lock").clear();
+        self.inner.fuzz_waiters.lock().expect("fuzz lock").clear();
         self.inner.held.lock().expect("held lock").clear();
         let lost: Vec<String> = std::mem::take(&mut *self.inner.rules.lock().expect("rules lock"))
             .into_iter()
             .map(|r| r.id)
             .collect();
-        // Already given up on: the new worker died mid-replay and its reader announced that.
+        // Already given up on, and announced: a restarted worker that died mid-replay is seen
+        // both by the replay and by its own reader.
         if self
             .inner
             .listener
@@ -1368,16 +1483,17 @@ impl Interceptor {
         {
             return;
         }
-        self.notice(format!(
-            "the HTTP interception proxy was restarted, but {why}; it has been stopped rather \
-             than serve traffic without its intercept rules. HTTP tools are unavailable for the \
-             rest of this session, tool children can reach no network, and no intercept rule is \
-             active any more (was: {})",
-            if lost.is_empty() {
-                "none".to_string()
-            } else {
+        let rules = if lost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " No intercept rule is active any more (was: {}).",
                 lost.join(", ")
-            }
+            )
+        };
+        self.notice(format!(
+            "{what}. HTTP tools are unavailable for the rest of this session, and tool children \
+             can reach no network.{rules}"
         ));
     }
 

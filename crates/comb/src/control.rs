@@ -18,8 +18,13 @@ use bee_core::compiler::HttpScope;
 /// Largest JSON part of a frame.
 pub const MAX_JSON: usize = 1024 * 1024;
 
-/// Protocol version carried in `hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version carried in `hello`. The harness refuses a worker that reports any other: the
+/// two are normally one binary, but the worker is started from the binary's path — again at the
+/// one restart, and for each subagent's proxy — so a binary replaced on disk mid-session can pair
+/// a harness with a worker of another build. Bump it whenever a frame changes shape or meaning.
+///
+/// 2: `init` carries `hold_seq`, and its `http_scope.limits` the two upstream timeouts (#170).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // ── message types ────────────────────────────────────────────────────────────────────────────────
 

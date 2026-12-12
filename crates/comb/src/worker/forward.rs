@@ -10,13 +10,25 @@
 //! Upstream waits are bounded by `[policy.http.limits]`: `connect_timeout_s` for the connect and
 //! the TLS handshake, `response_timeout_s` for a request that makes no progress — its clock restarts
 //! while the request body is still going out, so only the wait for the first response byte is
-//! counted, never the upload. A `504` from that wait is recorded as a request that was sent: the
-//! upstream may have acted on it. A response body that is streaming has no deadline at all.
+//! counted, never an upload that keeps moving. An upload must still average
+//! [`MIN_UPLOAD_BYTES_PER_S`]: the whole body has one `response_timeout_s` plus its size at that
+//! rate, so an upstream (or, on the way in, a client) that takes one piece just inside the timeout
+//! each time cannot hold a request open for hours. A `504` from either wait is recorded as a
+//! request that was sent: the upstream may have acted on it. A response body that is streaming has
+//! no deadline at all.
+//!
+//! A request is forwarded only while the credential it came in on is live. That is checked when
+//! the headers arrive, and again — because the call can end in between — while the request body
+//! is read, while the request is held, before the upstream is connected to, and last thing before
+//! the request is handed to the upstream connection. A request whose credential went first is
+//! answered `407` and recorded as refused; one cancelled after it was sent (its tunnel was closed
+//! on revocation, or its client hung up) is recorded as sent with no response.
 //!
 //! The recorded request head is reconstructed from hyper's parsed request, so it is faithful but not
 //! byte-exact; byte-exact requests are the raw writer's job, for model-originated traffic.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -25,7 +37,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::listen::{bad_credential_response, refusal_response, text, ProxyBody};
 use super::rules::{HoldDecision, Verdict};
@@ -45,6 +57,18 @@ const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The request body goes to hyper in pieces of this size, so the progress of an upload is visible:
 /// hyper asks for the next piece only once it has room to buffer it.
 const UPLOAD_CHUNK: usize = 64 * 1024;
+/// The slowest a request body may move, averaged over the whole body, in either direction: from
+/// the client into the proxy, and from the proxy to the upstream. 16 KiB/s (128 kbit/s) is below
+/// any link a test is run over, and bounds the largest body ([`MAX_FORWARD_REQUEST`]) at 68
+/// minutes plus one `response_timeout_s` — where the per-piece progress timeout alone allowed 17
+/// hours at the default.
+pub const MIN_UPLOAD_BYTES_PER_S: u64 = 16 * 1024;
+
+/// How long `len` body bytes may take in all: one `limit` of grace, plus their size at
+/// [`MIN_UPLOAD_BYTES_PER_S`].
+fn upload_budget(limit: Duration, len: u64) -> Duration {
+    limit + Duration::from_secs(len / MIN_UPLOAD_BYTES_PER_S)
+}
 
 pub async fn handle(
     worker: Arc<Worker>,
@@ -89,7 +113,12 @@ pub async fn handle(
     let host_header = auth.as_str().rsplit('@').next().unwrap_or("").to_string();
     relay(
         worker,
-        Caller { ctx, revoked },
+        Caller {
+            ctx,
+            revoked,
+            // A plain-HTTP connection is not closed on revocation.
+            cut: Arc::new(AtomicBool::new(false)),
+        },
         Upstream::Plain(addr),
         host,
         port,
@@ -100,11 +129,14 @@ pub async fn handle(
 }
 
 /// A request decrypted on an inspected CONNECT tunnel (US4): origin-form, already scope-checked
-/// at CONNECT time; re-checked here because the tunnel outlives a scope change.
+/// at CONNECT time; re-checked here because the tunnel outlives a scope change. `cut` is set by
+/// the tunnel when it closes the connection under this request because its credential was revoked.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_inspected(
     worker: Arc<Worker>,
     ctx: WireCtx,
     revoked: Revoked,
+    cut: Arc<AtomicBool>,
     host: String,
     port: u16,
     sni: String,
@@ -140,7 +172,7 @@ pub async fn handle_inspected(
     };
     relay(
         worker,
-        Caller { ctx, revoked },
+        Caller { ctx, revoked, cut },
         Upstream::Tls {
             addr,
             sni,
@@ -159,6 +191,91 @@ pub async fn handle_inspected(
 struct Caller {
     ctx: WireCtx,
     revoked: Revoked,
+    /// Set when the connection the request came in on is closed because of that revocation.
+    cut: Arc<AtomicBool>,
+}
+
+/// How reading a request body from the client ended, when it did not end with the body.
+#[derive(Debug, PartialEq, Eq)]
+enum BodyEnd {
+    TooLarge,
+    Revoked,
+    /// No piece for a whole `limit`, or slower overall than [`MIN_UPLOAD_BYTES_PER_S`].
+    Stalled,
+    Failed(String),
+}
+
+/// Read the client's request body, at most [`MAX_FORWARD_REQUEST`] bytes.
+///
+/// The headers were authenticated; the body can arrive any time after, so this is where a call
+/// that has ended must stop being served: revocation ends the read at once. A client that goes
+/// quiet for `limit`, or trickles slower than [`MIN_UPLOAD_BYTES_PER_S`] overall, is cut off too,
+/// rather than holding a connection and a task for as long as it likes.
+async fn read_request_body<B>(
+    body: B,
+    revoked: &mut Revoked,
+    limit: Duration,
+) -> Result<Bytes, BodyEnd>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut body = Limited::new(body, MAX_FORWARD_REQUEST);
+    let t0 = tokio::time::Instant::now();
+    let mut got: Vec<u8> = Vec::new();
+    loop {
+        let by =
+            (tokio::time::Instant::now() + limit).min(t0 + upload_budget(limit, got.len() as u64));
+        let frame = tokio::select! {
+            biased;
+            _ = revoked.wait() => return Err(BodyEnd::Revoked),
+            f = tokio::time::timeout_at(by, body.frame()) => f,
+        };
+        match frame {
+            Err(_) => return Err(BodyEnd::Stalled),
+            Ok(None) => return Ok(Bytes::from(got)),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    got.extend_from_slice(&data);
+                }
+            }
+            Ok(Some(Err(e))) if e.is::<http_body_util::LengthLimitError>() => {
+                return Err(BodyEnd::TooLarge)
+            }
+            Ok(Some(Err(e))) => return Err(BodyEnd::Failed(e.to_string())),
+        }
+    }
+}
+
+/// How a hold ended, when its request may still go upstream.
+#[derive(Debug, PartialEq)]
+enum HoldEnd {
+    Decided(HoldDecision),
+    /// The deadline passed, or the decision channel went away.
+    Expired,
+}
+
+/// Wait out a hold. `None`: the credential the request came in on was revoked, and the request
+/// must be refused — whatever else happened. Revocation is looked at first, and again once a
+/// decision is in, so a release or a deadline that lands together with the revocation can never
+/// forward the request. (A decision to drop stands: it forwards nothing.)
+async fn hold_end(
+    decision: oneshot::Receiver<HoldDecision>,
+    timeout: Duration,
+    revoked: &mut Revoked,
+) -> Option<HoldEnd> {
+    let end = tokio::select! {
+        biased;
+        _ = revoked.wait() => return None,
+        d = tokio::time::timeout(timeout, decision) => match d {
+            Ok(Ok(d)) => HoldEnd::Decided(d),
+            _ => HoldEnd::Expired,
+        },
+    };
+    if revoked.is_revoked() && end != HoldEnd::Decided(HoldDecision::Drop) {
+        return None;
+    }
+    Some(end)
 }
 
 enum Upstream {
@@ -183,17 +300,52 @@ async fn relay(
     host_header: String,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
-    let Caller { ctx, mut revoked } = caller;
+    let Caller {
+        ctx,
+        mut revoked,
+        cut,
+    } = caller;
     let started = now_rfc3339();
     let t0 = Instant::now();
     let uri = req.uri().clone();
     let (mut parts, body) = req.into_parts();
-    let mut body = match Limited::new(body, MAX_FORWARD_REQUEST).collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
+    let limit = worker.response_timeout();
+    let mut body = match read_request_body(body, &mut revoked, limit).await {
+        Ok(b) => b,
+        Err(BodyEnd::TooLarge) => {
             return text(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "bee proxy: request body too large\n",
+            )
+        }
+        // The call ended while its request was still arriving: nothing of it goes upstream.
+        Err(BodyEnd::Revoked) => {
+            let r = Refusal {
+                kind: ProxyEventKind::RefusedBadCredential,
+                host,
+                port,
+                detail: serde_json::json!({
+                    "reason": "credential revoked while the request body was being received",
+                }),
+            };
+            worker.refuse(&r, Some(&ctx.call_id));
+            return bad_credential_response(&r);
+        }
+        Err(BodyEnd::Stalled) => {
+            return text(
+                StatusCode::REQUEST_TIMEOUT,
+                &format!(
+                    "bee proxy: the request body stalled (nothing for {}s, or slower than {} \
+                     KiB/s overall); nothing was sent upstream\n",
+                    limit.as_secs(),
+                    MIN_UPLOAD_BYTES_PER_S / 1024
+                ),
+            )
+        }
+        Err(BodyEnd::Failed(e)) => {
+            return text(
+                StatusCode::BAD_REQUEST,
+                &format!("bee proxy: request body: {e}\n"),
             )
         }
     };
@@ -321,12 +473,9 @@ async fn relay(
                 hold_id: hold_id.clone(),
                 armed: true,
             };
-            let decision = tokio::select! {
-                d = tokio::time::timeout(timeout, rx) => Some(d),
-                // The call this request belongs to has ended: it is refused, never forwarded —
-                // not at the deadline, and not by a release that arrives later.
-                _ = revoked.wait() => None,
-            };
+            // If the call this request belongs to has ended it is refused, never forwarded — not
+            // at the deadline, and not by a release, even one that arrives at the same moment.
+            let decision = hold_end(rx, timeout, &mut revoked).await;
             parked.armed = false;
             drop(parked);
             match decision {
@@ -359,8 +508,8 @@ async fn relay(
                     );
                     return bad_credential_response(&r);
                 }
-                Some(Ok(Ok(HoldDecision::Forward))) => {}
-                Some(Ok(Ok(HoldDecision::Drop))) => {
+                Some(HoldEnd::Decided(HoldDecision::Forward)) => {}
+                Some(HoldEnd::Decided(HoldDecision::Drop)) => {
                     return dropped(
                         &worker,
                         &ctx,
@@ -372,10 +521,12 @@ async fn relay(
                         "drop_held",
                     )
                 }
-                Some(Ok(Ok(HoldDecision::ForwardEdited(e)))) => to_apply = Some((Vec::new(), e)),
+                Some(HoldEnd::Decided(HoldDecision::ForwardEdited(e))) => {
+                    to_apply = Some((Vec::new(), e))
+                }
                 // The deadline passed (or the decision channel went away): forward unchanged, and
                 // say so — a held request is never left waiting (FR-022).
-                _ => {
+                Some(HoldEnd::Expired) => {
                     worker.rules.expire(&hold_id);
                     worker.rule_event(
                         ProxyEventKind::AutoForwarded,
@@ -444,103 +595,34 @@ async fn relay(
     let req_body_rec = body[..body.len().min(cap)].to_vec();
     rec.req_truncated = body.len() > cap;
 
-    let fail_with = |rec: &mut ExchangeRecord, status: StatusCode, reason: String| {
-        rec.outcome = Outcome::Failed {
-            reason: reason.clone(),
-        };
-        rec.timing.total_ms = Some(t0.elapsed().as_millis() as u64);
-        worker.emit(
-            FromWorker::Exchange(rec.clone()),
-            vec![
-                req_head.clone(),
-                req_body_rec.clone(),
-                Vec::new(),
-                Vec::new(),
-            ],
-        );
-        text(status, &format!("bee proxy: upstream {reason}\n"))
-    };
-    let fail =
-        |rec: &mut ExchangeRecord, reason: String| fail_with(rec, StatusCode::BAD_GATEWAY, reason);
-
     let connect_timeout = worker.connect_timeout();
-    let io: Box<dyn Io> = match &upstream {
-        Upstream::Plain(addr) => {
-            match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await
-            {
-                Ok(Ok(s)) => {
-                    let _ = s.set_nodelay(true);
-                    Box::new(s)
-                }
-                Ok(Err(e)) => return fail(&mut rec, format!("connect failed: {e}")),
-                Err(_) => {
-                    return fail_with(
-                        &mut rec,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        format!("connect timed out after {}s", connect_timeout.as_secs()),
-                    )
-                }
-            }
-        }
-        Upstream::Tls {
-            addr,
-            sni,
-            insecure,
-        } => {
-            let tcp =
-                match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr))
-                    .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return fail(&mut rec, format!("connect failed: {e}")),
-                    Err(_) => {
-                        return fail_with(
-                            &mut rec,
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!("connect timed out after {}s", connect_timeout.as_secs()),
-                        )
-                    }
-                };
-            let _ = tcp.set_nodelay(true);
-            match tokio::time::timeout(
-                connect_timeout,
-                super::raw::tls_connect(
-                    tcp,
-                    &super::raw::TlsUpstream {
-                        server_name: sni.clone(),
-                        insecure: *insecure,
-                    },
-                ),
-            )
-            .await
-            {
-                Ok(Ok(t)) => Box::new(t),
-                // The client was offered HTTP/1.1 only; an upstream that will speak nothing else
-                // is reported as such, never silently downgraded or passed through (research R18).
-                Ok(Err(e))
-                    if e.contains("NoApplicationProtocol")
-                        || e.contains("no_application_protocol") =>
-                {
-                    return fail(
-                        &mut rec,
-                        "upstream_protocol_unsupported (HTTP/1.1 only)".into(),
-                    )
-                }
-                Ok(Err(e)) => return fail(&mut rec, e),
-                Err(_) => {
-                    return fail_with(
-                        &mut rec,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        format!(
-                            "TLS handshake timed out after {}s",
-                            connect_timeout.as_secs()
-                        ),
-                    )
-                }
-            }
-        }
+    let mut draft = Draft {
+        worker,
+        rec,
+        req_head,
+        req_body: req_body_rec,
+        resp_head: Vec::new(),
+        t0,
+        original,
+        revoked: revoked.clone(),
+        cut,
     };
-    rec.timing.connect_ms = Some(t0.elapsed().as_millis() as u64);
+
+    // The call may have ended since its headers were authenticated — while its body came in, or
+    // while it was held. Nothing is opened upstream for a call that is over, and a connect that
+    // is under way stops when the call does.
+    if revoked.is_revoked() {
+        return draft.refuse_revoked("before the upstream was connected to");
+    }
+    let io = tokio::select! {
+        biased;
+        _ = revoked.wait() => return draft.refuse_revoked("while connecting upstream"),
+        r = connect_upstream(&upstream, connect_timeout) => match r {
+            Ok(io) => io,
+            Err((status, reason)) => return draft.fail(status, reason),
+        },
+    };
+    draft.rec.timing.connect_ms = Some(t0.elapsed().as_millis() as u64);
     let (mut sender, conn) = match tokio::time::timeout(
         UPSTREAM_HANDSHAKE_TIMEOUT,
         hyper::client::conn::http1::Builder::new()
@@ -550,10 +632,9 @@ async fn relay(
     .await
     {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return fail(&mut rec, format!("handshake failed: {e}")),
+        Ok(Err(e)) => return draft.fail(StatusCode::BAD_GATEWAY, format!("handshake failed: {e}")),
         Err(_) => {
-            return fail_with(
-                &mut rec,
+            return draft.fail(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!(
                     "handshake timed out after {}s",
@@ -565,8 +646,14 @@ async fn relay(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let limit = worker.response_timeout();
+    // The last look: `send_request` hands the request to the connection, and from then on it
+    // cannot be taken back.
+    if revoked.is_revoked() {
+        return draft.refuse_revoked("before the request was sent upstream");
+    }
     let total = body.len() as u64;
+    let budget = upload_budget(limit, total);
+    let upload_by = tokio::time::Instant::now() + budget;
     let (progress_tx, progress) = watch::channel(0u64);
     let sending = sender.send_request(Request::from_parts(
         parts,
@@ -576,18 +663,32 @@ async fn relay(
             progress: progress_tx,
         },
     ));
-    let resp = match await_response(sending, progress, limit).await {
+    // From here the request is on its way or already there. Whatever ends the wait — a response,
+    // a timeout, or this future being dropped because the connection it serves was closed — the
+    // record says so: a caller must not take it for a request that was never sent (it may not be
+    // safe to repeat).
+    let mut unanswered = Unanswered(Some(draft));
+    let resp = match await_response(sending, progress, limit, upload_by).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return fail(&mut rec, format!("request failed: {e}")),
-        // From here the request is on its way or already there. The record and the 504 both say
-        // so: a caller must not take this for a request that was never sent (it may not be safe
-        // to repeat).
-        Err(Stalled { uploaded }) => {
+        Ok(Err(e)) => {
+            return unanswered
+                .take()
+                .fail(StatusCode::BAD_GATEWAY, format!("request failed: {e}"))
+        }
+        Err(Stalled { uploaded, too_slow }) => {
             let reason = if uploaded >= total {
                 format!(
                     "response timed out: no response headers within {}s of the request being \
                      sent. The request was sent upstream and may have been processed",
                     limit.as_secs()
+                )
+            } else if too_slow {
+                format!(
+                    "upload too slow: {uploaded} of {total} body bytes in {}s, under the proxy's \
+                     minimum of {} KiB/s. Part of the request was sent upstream and may have \
+                     been processed",
+                    budget.as_secs(),
+                    MIN_UPLOAD_BYTES_PER_S / 1024
                 )
             } else {
                 format!(
@@ -596,12 +697,13 @@ async fn relay(
                     limit.as_secs()
                 )
             };
-            return fail_with(&mut rec, StatusCode::GATEWAY_TIMEOUT, reason);
+            return unanswered.take().fail(StatusCode::GATEWAY_TIMEOUT, reason);
         }
     };
-    rec.timing.ttfb_ms = Some(t0.elapsed().as_millis() as u64);
-    rec.status = Some(resp.status().as_u16());
-    let resp_head = head_of_response(&resp);
+    let mut draft = unanswered.take();
+    draft.rec.timing.ttfb_ms = Some(t0.elapsed().as_millis() as u64);
+    draft.rec.status = Some(resp.status().as_u16());
+    draft.resp_head = head_of_response(&resp);
     let (rparts, rbody) = resp.into_parts();
     let tee = TeeBody {
         inner: rbody,
@@ -609,18 +711,72 @@ async fn relay(
         cap,
         total: 0,
         finished: false,
-        draft: Some(Draft {
-            worker,
-            rec,
-            req_head,
-            req_body: req_body_rec,
-            resp_head,
-            t0,
-            original,
-            revoked,
-        }),
+        draft: Some(draft),
     };
     Response::from_parts(rparts, tee.boxed())
+}
+
+/// Connect to the upstream — TCP, then TLS for an inspected host — within `connect_timeout` each.
+/// `Err` is the status and reason the client is answered with.
+async fn connect_upstream(
+    upstream: &Upstream,
+    connect_timeout: Duration,
+) -> Result<Box<dyn Io>, (StatusCode, String)> {
+    let (addr, tls) = match upstream {
+        Upstream::Plain(addr) => (addr, None),
+        Upstream::Tls {
+            addr,
+            sni,
+            insecure,
+        } => (addr, Some((sni, insecure))),
+    };
+    let tcp =
+        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err((StatusCode::BAD_GATEWAY, format!("connect failed: {e}"))),
+            Err(_) => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("connect timed out after {}s", connect_timeout.as_secs()),
+                ))
+            }
+        };
+    let _ = tcp.set_nodelay(true);
+    let Some((sni, insecure)) = tls else {
+        return Ok(Box::new(tcp));
+    };
+    match tokio::time::timeout(
+        connect_timeout,
+        super::raw::tls_connect(
+            tcp,
+            &super::raw::TlsUpstream {
+                server_name: sni.clone(),
+                insecure: *insecure,
+            },
+        ),
+    )
+    .await
+    {
+        Ok(Ok(t)) => Ok(Box::new(t)),
+        // The client was offered HTTP/1.1 only; an upstream that will speak nothing else is
+        // reported as such, never silently downgraded or passed through (research R18).
+        Ok(Err(e))
+            if e.contains("NoApplicationProtocol") || e.contains("no_application_protocol") =>
+        {
+            Err((
+                StatusCode::BAD_GATEWAY,
+                "upstream_protocol_unsupported (HTTP/1.1 only)".into(),
+            ))
+        }
+        Ok(Err(e)) => Err((StatusCode::BAD_GATEWAY, e)),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            format!(
+                "TLS handshake timed out after {}s",
+                connect_timeout.as_secs()
+            ),
+        )),
+    }
 }
 
 /// A request parked on a hold. Dropped while still armed — the request's future was cancelled
@@ -689,29 +845,37 @@ impl Body for UploadBody {
     }
 }
 
-/// The request made no progress for the whole limit, after `uploaded` body bytes.
+/// The request was given up on after `uploaded` body bytes: it made no progress for the whole
+/// limit, or (`too_slow`) its upload was still going at `upload_by`.
 #[derive(Debug, PartialEq, Eq)]
 struct Stalled {
     uploaded: u64,
+    too_slow: bool,
 }
 
 /// Wait for `sending` (the upstream's response headers), giving up when `limit` passes with
 /// neither a response nor upload progress. Every piece of the body that goes out restarts the
-/// clock, so a long upload is not counted; once the body is out, what is left is the time to the
-/// first response byte.
+/// clock, so an upload that keeps moving is not counted; once the body is out, what is left is the
+/// time to the first response byte.
+///
+/// The upload as a whole must be done by `upload_by` (see [`upload_budget`]): restarting the
+/// clock for every piece would otherwise let an upstream that takes one piece just inside the
+/// limit each time stretch a large body over hours.
 async fn await_response<F, T>(
     sending: F,
     mut progress: watch::Receiver<u64>,
     limit: Duration,
+    upload_by: tokio::time::Instant,
 ) -> Result<T, Stalled>
 where
     F: std::future::Future<Output = T>,
 {
     tokio::pin!(sending);
     loop {
+        let step_by = (tokio::time::Instant::now() + limit).min(upload_by);
         tokio::select! {
             r = &mut sending => return Ok(r),
-            step = tokio::time::timeout(limit, progress.changed()) => match step {
+            step = tokio::time::timeout_at(step_by, progress.changed()) => match step {
                 // Another piece went out: start the clock again.
                 Ok(Ok(())) => {}
                 // The body is gone — sent in full and dropped: only the response is left.
@@ -719,9 +883,14 @@ where
                     let uploaded = *progress.borrow();
                     return tokio::time::timeout(limit, &mut sending)
                         .await
-                        .map_err(|_| Stalled { uploaded });
+                        .map_err(|_| Stalled { uploaded, too_slow: false });
                 }
-                Err(_) => return Err(Stalled { uploaded: *progress.borrow() }),
+                Err(_) => {
+                    return Err(Stalled {
+                        uploaded: *progress.borrow(),
+                        too_slow: tokio::time::Instant::now() >= upload_by,
+                    })
+                }
             },
         }
     }
@@ -736,8 +905,88 @@ struct Draft {
     t0: Instant,
     /// The request before an intercept rule rewrote it (US7).
     original: Option<(Vec<u8>, Vec<u8>)>,
-    /// The credential the request came in on, to say why a response stopped short.
+    /// The credential the request came in on.
     revoked: Revoked,
+    /// Set when the connection the request came in on was closed because that credential was
+    /// revoked — which is what says why a request or a response stopped short. Revocation alone
+    /// does not: a client can hang up on its own after its call has ended.
+    cut: Arc<AtomicBool>,
+}
+
+impl Draft {
+    /// Emit the record, ended as `outcome`, with `resp_body` as what was captured of the response.
+    fn emit(mut self, outcome: Outcome, resp_body: Vec<u8>) {
+        self.rec.outcome = outcome;
+        self.rec.timing.total_ms = Some(self.t0.elapsed().as_millis() as u64);
+        let mut segs = vec![self.req_head, self.req_body, self.resp_head, resp_body];
+        if let Some((h, b)) = self.original {
+            segs.push(h);
+            segs.push(b);
+        }
+        self.worker.emit(FromWorker::Exchange(self.rec), segs);
+    }
+
+    /// The upstream could not be reached, or did not answer: record that, and say it.
+    fn fail(self, status: StatusCode, reason: String) -> Response<ProxyBody> {
+        let resp = text(status, &format!("bee proxy: upstream {reason}\n"));
+        self.emit(Outcome::Failed { reason }, Vec::new());
+        resp
+    }
+
+    /// The credential was revoked before the request was sent: nothing went upstream. `407`, a
+    /// refusal event, and the request recorded as refused.
+    fn refuse_revoked(self, when: &str) -> Response<ProxyBody> {
+        let r = Refusal {
+            kind: ProxyEventKind::RefusedBadCredential,
+            host: self.rec.host.clone(),
+            port: self.rec.port,
+            detail: serde_json::json!({ "reason": format!("credential revoked {when}") }),
+        };
+        self.worker.refuse(&r, self.rec.call_id.as_deref());
+        let resp = bad_credential_response(&r);
+        self.emit(Outcome::Refused { kind: r.kind }, Vec::new());
+        resp
+    }
+
+    /// Whether the connection this request came in on was closed on revocation.
+    fn was_cut(&self) -> bool {
+        self.revoked.is_revoked() && self.cut.load(Ordering::SeqCst)
+    }
+}
+
+/// A request that has been sent upstream and has no response yet. Dropped still holding its draft
+/// — the future waiting for the response headers was cancelled, because the inspected tunnel it
+/// came in on was closed at the revocation grace, or because its client hung up — it writes the
+/// record that would otherwise never be written: sent upstream, no response.
+struct Unanswered(Option<Draft>);
+
+impl Unanswered {
+    /// The wait is over (a response, an error or a timeout): the caller records it.
+    fn take(&mut self) -> Draft {
+        self.0.take().expect("taken once, when the wait ends")
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        let Some(d) = self.0.take() else {
+            return;
+        };
+        let why = if d.was_cut() {
+            "its credential was revoked and its tunnel was closed"
+        } else {
+            "its client went away"
+        };
+        d.emit(
+            Outcome::Failed {
+                reason: format!(
+                    "no response: {why} while the proxy was waiting for response headers. The \
+                     request was sent upstream and may have been processed"
+                ),
+            },
+            Vec::new(),
+        );
+    }
 }
 
 /// The upstream response body, passed through to the client frame by frame while the first `cap`
@@ -759,23 +1008,12 @@ impl TeeBody {
         };
         d.rec.resp_bytes = self.total;
         d.rec.resp_truncated = self.total > self.cap as u64;
-        d.rec.timing.total_ms = Some(d.t0.elapsed().as_millis() as u64);
-        d.rec.outcome = match failed {
+        let outcome = match failed {
             Some(reason) => Outcome::Failed { reason },
             None if d.rec.resp_truncated => Outcome::Truncated,
             None => Outcome::Completed,
         };
-        let mut segs = vec![
-            d.req_head,
-            d.req_body,
-            d.resp_head,
-            std::mem::take(&mut self.captured),
-        ];
-        if let Some((h, b)) = d.original {
-            segs.push(h);
-            segs.push(b);
-        }
-        d.worker.emit(FromWorker::Exchange(d.rec), segs);
+        d.emit(outcome, std::mem::take(&mut self.captured));
     }
 }
 
@@ -830,7 +1068,9 @@ impl Drop for TeeBody {
         // hyper without ever being polled — that is a completed exchange, not an abandoned one.
         if self.inner.is_end_stream() {
             self.finish(None);
-        } else if self.draft.as_ref().is_some_and(|d| d.revoked.is_revoked()) {
+        } else if self.draft.as_ref().is_some_and(Draft::was_cut) {
+            // Only when the proxy itself closed the connection: a client that stops reading
+            // after its call has ended did that on its own, and is recorded as such below.
             self.finish(Some(
                 "the response was cut short: its credential was revoked".into(),
             ));
@@ -937,6 +1177,11 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(10);
 
+    /// An upload deadline no test here reaches.
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + LIMIT * 1000
+    }
+
     /// The regression the review found: an upload longer than the limit must not time out as long
     /// as it keeps moving, and the limit then applies from the end of the upload.
     #[tokio::test(start_paused = true)]
@@ -955,7 +1200,7 @@ mod tests {
             let _ = done_tx.send("response");
         });
         let t0 = tokio::time::Instant::now();
-        let got = await_response(done_rx, rx, LIMIT).await;
+        let got = await_response(done_rx, rx, LIMIT, far()).await;
         assert_eq!(got, Ok(Ok("response")));
         assert!(
             t0.elapsed() > LIMIT * 5,
@@ -975,8 +1220,14 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let t0 = tokio::time::Instant::now();
-        let got = await_response(std::future::pending::<()>(), rx, LIMIT).await;
-        assert_eq!(got, Err(Stalled { uploaded: 400 }));
+        let got = await_response(std::future::pending::<()>(), rx, LIMIT, far()).await;
+        assert_eq!(
+            got,
+            Err(Stalled {
+                uploaded: 400,
+                too_slow: false
+            })
+        );
         assert_eq!(
             t0.elapsed(),
             LIMIT * 3,
@@ -989,8 +1240,14 @@ mod tests {
         let (tx, rx) = watch::channel(0u64);
         tx.send_replace(7);
         drop(tx);
-        let got = await_response(std::future::pending::<()>(), rx, LIMIT).await;
-        assert_eq!(got, Err(Stalled { uploaded: 7 }));
+        let got = await_response(std::future::pending::<()>(), rx, LIMIT, far()).await;
+        assert_eq!(
+            got,
+            Err(Stalled {
+                uploaded: 7,
+                too_slow: false
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -998,8 +1255,183 @@ mod tests {
         let (tx, rx) = watch::channel(0u64);
         tx.send_replace(3);
         let _keep = tx;
-        let got = await_response(std::future::pending::<()>(), rx, LIMIT).await;
-        assert_eq!(got, Err(Stalled { uploaded: 3 }));
+        let got = await_response(std::future::pending::<()>(), rx, LIMIT, far()).await;
+        assert_eq!(
+            got,
+            Err(Stalled {
+                uploaded: 3,
+                too_slow: false
+            })
+        );
+    }
+
+    /// Review of #170: an upstream that takes one piece just inside the limit, every time, used
+    /// to keep a request open for as long as it had pieces left — 17 hours for the largest body
+    /// at the default. The whole upload now has a deadline that scales with its size.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickled_upload_is_cut_at_its_deadline() {
+        let (tx, rx) = watch::channel(0u64);
+        tokio::spawn(async move {
+            // A piece every 9/10 of the limit, for ever: never stalled, never done.
+            let mut sent = 0u64;
+            loop {
+                tokio::time::sleep(LIMIT * 9 / 10).await;
+                sent += UPLOAD_CHUNK as u64;
+                tx.send_replace(sent);
+            }
+        });
+        let total = 8 * 1024 * 1024;
+        let budget = upload_budget(LIMIT, total);
+        assert_eq!(
+            budget,
+            LIMIT + Duration::from_secs(512),
+            "8 MiB at 16 KiB/s"
+        );
+        let t0 = tokio::time::Instant::now();
+        let got = await_response(std::future::pending::<()>(), rx, LIMIT, t0 + budget).await;
+        let Err(Stalled { uploaded, too_slow }) = got else {
+            panic!("the upload is given up on: {got:?}");
+        };
+        assert!(too_slow, "cut by the deadline, not by a stall");
+        assert!(uploaded > 0 && uploaded < total, "{uploaded}");
+        assert_eq!(t0.elapsed(), budget);
+    }
+
+    #[test]
+    fn the_upload_budget_bounds_the_largest_body() {
+        let limit = Duration::from_secs(60);
+        assert_eq!(upload_budget(limit, 0), limit);
+        let worst = upload_budget(limit, MAX_FORWARD_REQUEST as u64);
+        assert_eq!(worst, limit + Duration::from_secs(4096));
+        // Before: 1024 pieces × 60 s.
+        assert!(worst < Duration::from_secs(1024 * 60) / 10);
+    }
+
+    /// Review of #170: a release (or the hold's deadline) arriving together with the revocation
+    /// of the request's credential must not forward the request. The `select!` was unbiased and
+    /// its forwarding arms did not look at the credential, so which won was a coin toss.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_coincides_with_revocation_does_not_forward() {
+        for _ in 0..200 {
+            let (live, mut revoked) = super::super::revocation_for_test();
+            let (tx, rx) = oneshot::channel();
+            // Both happen before the held request is polled again.
+            tx.send(HoldDecision::Forward).unwrap();
+            drop(live);
+            assert_eq!(hold_end(rx, LIMIT, &mut revoked).await, None);
+        }
+        for _ in 0..200 {
+            let (live, mut revoked) = super::super::revocation_for_test();
+            let (tx, rx) = oneshot::channel();
+            tx.send(HoldDecision::ForwardEdited(Vec::new())).unwrap();
+            drop(live);
+            assert_eq!(hold_end(rx, LIMIT, &mut revoked).await, None);
+        }
+        // A deadline that has already passed when the revocation is seen.
+        for _ in 0..200 {
+            let (live, mut revoked) = super::super::revocation_for_test();
+            let (_tx, rx) = oneshot::channel();
+            drop(live);
+            assert_eq!(hold_end(rx, Duration::ZERO, &mut revoked).await, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_ends_as_decided_while_its_credential_lives() {
+        let (_live, mut revoked) = super::super::revocation_for_test();
+        let (tx, rx) = oneshot::channel();
+        tx.send(HoldDecision::Forward).unwrap();
+        assert_eq!(
+            hold_end(rx, LIMIT, &mut revoked).await,
+            Some(HoldEnd::Decided(HoldDecision::Forward))
+        );
+        let (_tx, rx) = oneshot::channel();
+        assert_eq!(
+            hold_end(rx, LIMIT, &mut revoked).await,
+            Some(HoldEnd::Expired)
+        );
+        // A drop forwards nothing, so it stands even if the credential went at the same time.
+        let (live, mut revoked) = super::super::revocation_for_test();
+        let (tx, rx) = oneshot::channel();
+        tx.send(HoldDecision::Drop).unwrap();
+        assert_eq!(
+            hold_end(rx, LIMIT, &mut revoked).await,
+            Some(HoldEnd::Decided(HoldDecision::Drop))
+        );
+        drop(live);
+    }
+
+    /// A request body one piece at a time, as fast or as slowly as the test sends them.
+    struct Pieces(tokio::sync::mpsc::UnboundedReceiver<Bytes>);
+
+    impl Body for Pieces {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            self.0.poll_recv(cx).map(|p| p.map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    /// Review of #170: the headers were authenticated, the body can come hours later. A call
+    /// that ended in between must not have its request read to the end and forwarded.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_still_arriving_when_its_credential_is_revoked_is_not_read_out() {
+        let (live, mut revoked) = super::super::revocation_for_test();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(b"part")).unwrap();
+        let reading =
+            tokio::spawn(async move { read_request_body(Pieces(rx), &mut revoked, LIMIT).await });
+        tokio::task::yield_now().await;
+        drop(live);
+        // The rest of the body arrives with the revocation: revocation wins.
+        tx.send(Bytes::from_static(b"rest")).unwrap();
+        drop(tx);
+        assert_eq!(reading.await.unwrap(), Err(BodyEnd::Revoked));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_is_read_whole_and_a_stalled_one_is_cut_off() {
+        let (_live, mut revoked) = super::super::revocation_for_test();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(b"one ")).unwrap();
+        tx.send(Bytes::from_static(b"two")).unwrap();
+        drop(tx);
+        assert_eq!(
+            read_request_body(Pieces(rx), &mut revoked, LIMIT).await,
+            Ok(Bytes::from_static(b"one two"))
+        );
+
+        // Silence for a whole limit.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(b"start")).unwrap();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            read_request_body(Pieces(rx), &mut revoked, LIMIT).await,
+            Err(BodyEnd::Stalled)
+        );
+        assert_eq!(t0.elapsed(), LIMIT);
+        drop(tx);
+
+        // A byte just inside every limit: never silent, and far under the minimum rate.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LIMIT * 9 / 10).await;
+                if tx.send(Bytes::from_static(b"x")).is_err() {
+                    break;
+                }
+            }
+        });
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            read_request_body(Pieces(rx), &mut revoked, LIMIT).await,
+            Err(BodyEnd::Stalled)
+        );
+        assert!(t0.elapsed() <= LIMIT * 2, "{:?}", t0.elapsed());
     }
 
     #[tokio::test]

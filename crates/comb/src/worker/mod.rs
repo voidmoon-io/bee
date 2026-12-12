@@ -76,6 +76,13 @@ impl Revoked {
     }
 }
 
+/// A credential's liveness and the [`Revoked`] that watches it: dropping the sender revokes.
+#[cfg(test)]
+pub(crate) fn revocation_for_test() -> (watch::Sender<()>, Revoked) {
+    let (live, rx) = watch::channel(());
+    (live, Revoked(rx))
+}
+
 /// State shared by every connection and control handler.
 pub struct Worker {
     pub session_id: String,

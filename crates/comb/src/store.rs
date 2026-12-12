@@ -189,6 +189,10 @@ pub struct Store {
     read_only: Option<u32>,
     limits: HttpLimits,
     eviction: Option<EvictionSummary>,
+    /// Unattributed refusal rows this handle deleted to stay within
+    /// [`MAX_UNATTRIBUTED_REFUSALS`], and whether the operator has been told that it happens.
+    refusals_evicted: u64,
+    refusal_eviction_announced: bool,
     /// The last fuzz run number this store handed out (see [`Store::next_fuzz_run_id`]).
     fuzz_seq: u64,
 }
@@ -274,6 +278,8 @@ impl Store {
             read_only,
             limits: *limits,
             eviction: None,
+            refusals_evicted: 0,
+            refusal_eviction_announced: false,
             fuzz_seq: 0,
         };
         if store.read_only.is_none() {
@@ -307,6 +313,8 @@ impl Store {
             read_only: Some(SCHEMA_VERSION),
             limits: HttpLimits::default(),
             eviction: None,
+            refusals_evicted: 0,
+            refusal_eviction_announced: false,
             fuzz_seq: 0,
         })
     }
@@ -637,9 +645,11 @@ impl Store {
             ],
         )?;
         // A refusal with no call is one nobody authenticated for (a `407`): anything that can
-        // reach the proxy port can cause as many as it likes. Keep the newest of them only.
+        // reach the proxy port can cause as many as it likes. Keep the newest of them only — and
+        // count what goes, so a flood that pushes earlier probing out of the table is itself on
+        // the record (`evicted_refusals`, and one operator notice).
         if ev.call_id.is_none() {
-            self.conn.execute(
+            let gone = self.conn.execute(
                 "DELETE FROM refusals
                   WHERE session_id = ?1 AND call_id IS NULL
                     AND id <= (SELECT id FROM refusals
@@ -647,8 +657,25 @@ impl Store {
                                 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
                 params![ev.session_id, MAX_UNATTRIBUTED_REFUSALS],
             )?;
+            self.refusals_evicted += gone as u64;
         }
         Ok(())
+    }
+
+    /// Unattributed refusal rows deleted through this handle to stay within
+    /// [`MAX_UNATTRIBUTED_REFUSALS`].
+    pub fn evicted_refusals(&self) -> u64 {
+        self.refusals_evicted
+    }
+
+    /// `Some(rows deleted so far)` the first time unattributed refusals have been evicted, `None`
+    /// before that and ever after: the operator is told once per session that it is happening.
+    pub fn take_refusal_eviction_notice(&mut self) -> Option<u64> {
+        if self.refusals_evicted == 0 || self.refusal_eviction_announced {
+            return None;
+        }
+        self.refusal_eviction_announced = true;
+        Some(self.refusals_evicted)
     }
 
     /// Record which subagent this session's proxy belongs to (026 T051). Once per session; a
@@ -1157,9 +1184,24 @@ mod tests {
         };
         s.insert_refusal(&ev(Some("call-1"), 1)).unwrap();
         let extra = 40;
-        for i in 0..MAX_UNATTRIBUTED_REFUSALS + extra {
+        for i in 0..MAX_UNATTRIBUTED_REFUSALS {
             s.insert_refusal(&ev(None, (i % 60_000) as u16)).unwrap();
         }
+        assert_eq!(s.evicted_refusals(), 0, "nothing is evicted at the cap");
+        assert_eq!(s.take_refusal_eviction_notice(), None);
+        for i in MAX_UNATTRIBUTED_REFUSALS..MAX_UNATTRIBUTED_REFUSALS + extra {
+            s.insert_refusal(&ev(None, (i % 60_000) as u16)).unwrap();
+            if i == MAX_UNATTRIBUTED_REFUSALS {
+                // Eviction is announced the first time it happens, and only then.
+                assert_eq!(s.take_refusal_eviction_notice(), Some(1));
+            }
+        }
+        assert_eq!(
+            s.evicted_refusals(),
+            extra as u64,
+            "every deleted row counted"
+        );
+        assert_eq!(s.take_refusal_eviction_notice(), None, "announced once");
         let count = |sql: &str| -> i64 { s.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             count("SELECT COUNT(*) FROM refusals WHERE call_id IS NULL"),

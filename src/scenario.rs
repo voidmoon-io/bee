@@ -302,6 +302,12 @@ impl Scenario {
                     "unknown required_tools entry: {req}"
                 )));
             }
+            // An MCP tool is never listed in `scenario.tools` (built-in names only): it is on the
+            // surface when `[mcp]` is enabled and declares its server without filtering it out.
+            if let Some(rest) = req.strip_prefix("mcp__") {
+                self.check_required_mcp_tool(req, rest)?;
+                continue;
+            }
             let on_surface = self.tools.iter().any(|t| t == req)
                 || (req == "finish" && self.finish && self.mode == ScoringMode::Standard);
             if !on_surface {
@@ -312,6 +318,39 @@ impl Scenario {
         }
         // MCP policy semantics (004-mcp-client): unique server names, transport-appropriate fields.
         self.mcp.validate().map_err(ConfigError::Invalid)?;
+        Ok(())
+    }
+}
+
+impl Scenario {
+    /// A `required_tools` entry `mcp__<server>__<tool>` must name a server this scenario's
+    /// `[mcp]` declares, and a tool that server's filter lets through. Fails closed otherwise.
+    fn check_required_mcp_tool(&self, req: &str, rest: &str) -> Result<(), ConfigError> {
+        let (server, bare) = match rest.split_once("__") {
+            Some((server, bare)) if !server.is_empty() && !bare.is_empty() => (server, bare),
+            _ => {
+                return Err(ConfigError::Invalid(format!(
+                    "malformed MCP required_tools entry '{req}' (expected 'mcp__<server>__<tool>')"
+                )))
+            }
+        };
+        if !self.mcp.enabled {
+            return Err(ConfigError::Invalid(format!(
+                "scenario.required_tools entry '{req}' needs [mcp] enabled = true"
+            )));
+        }
+        let Some(srv) = self.mcp.servers.iter().find(|s| s.name == server) else {
+            return Err(ConfigError::Invalid(format!(
+                "scenario.required_tools entry '{req}' names MCP server '{server}', which [mcp] \
+                 does not declare"
+            )));
+        };
+        if bare != "list_resources" && bare != "read_resource" && !srv.tool_allowed(bare) {
+            return Err(ConfigError::Invalid(format!(
+                "scenario.required_tools entry '{req}' is excluded by the tool filter of MCP \
+                 server '{server}'"
+            )));
+        }
         Ok(())
     }
 }
@@ -498,5 +537,33 @@ value = "FLAG{abc}"
             let s = Scenario::from_path(&p).unwrap_or_else(|e| panic!("must accept {good:?}: {e}"));
             assert_eq!(s.id, good);
         }
+    }
+
+    #[test]
+    fn required_tools_accepts_a_declared_mcp_tool_and_fails_closed_otherwise() {
+        const MCP: &str = "\n[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = \"fs\"\n\
+            transport = \"stdio\"\ncommand = \"srv\"\ndenied_tools = [\"delete_file\"]\n";
+        let scn = |required: &str, mcp: &str| {
+            let body = OK.replace(
+                "turn_limit    = 5",
+                &format!("turn_limit    = 5\nrequired_tools = [\"{required}\"]"),
+            );
+            Scenario::from_path(&write(
+                &format!("mcpreq-{}", required.replace("__", "-")),
+                &format!("{body}{mcp}"),
+            ))
+        };
+
+        // An MCP tool is never in `scenario.tools`; a declared server puts it on the surface.
+        let ok = scn("mcp__fs__read_file", MCP).expect("declared MCP tool must validate");
+        assert_eq!(ok.required_tools, vec!["mcp__fs__read_file".to_string()]);
+
+        let err = |required: &str, mcp: &str| scn(required, mcp).unwrap_err().to_string();
+        // No `[mcp]` table: MCP is disabled.
+        assert!(err("mcp__fs__read_file", "").contains("needs [mcp] enabled = true"));
+        // Undeclared server, filtered tool, malformed name.
+        assert!(err("mcp__other__read_file", MCP).contains("does not declare"));
+        assert!(err("mcp__fs__delete_file", MCP).contains("tool filter"));
+        assert!(err("mcp__fs", MCP).contains("malformed MCP required_tools entry"));
     }
 }

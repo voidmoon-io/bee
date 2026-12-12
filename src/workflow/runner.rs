@@ -98,8 +98,12 @@ pub struct AgentStageInput {
     pub stage_id: String,
     pub stage: StageSpec,
     pub workflow_dir: PathBuf,
-    /// Effective working directory for this stage (MOON-379).
+    /// Effective working directory for this stage (MOON-379): where its tools run.
     pub workdir: PathBuf,
+    /// The stage session's project root: what `:project_root` means in the stage policy. The
+    /// workflow directory unless a `workdir` was set explicitly (CLI, workflow or stage), in
+    /// which case it is that directory. Never the caller's cwd by default.
+    pub policy_root: PathBuf,
     pub effective_policy: Option<Policy>,
     /// System prompt including [`UNTRUSTED_DATA_CLAUSE`] and optional operator `SKILL.md` body.
     pub system_prompt: String,
@@ -140,6 +144,9 @@ pub struct AgentStageOutput {
     pub transcript_path: Option<PathBuf>,
     /// Accepted (`!is_error`) `feedback` tool calls recorded during this stage (MOON-378).
     pub feedback: Vec<StageFeedback>,
+    /// `required_tools` the stage ended without ever calling successfully (MOON-378). Non-empty
+    /// means the exit gate gave up; the stage is then `failed`, never `completed`.
+    pub exit_gate_unmet: Vec<String>,
 }
 
 /// Seam for running `kind = "agent"` stages (default: [`LiveAgentExecutor`], or custom in tests).
@@ -320,7 +327,9 @@ impl AgentStageExecutor for LiveAgentExecutor {
             tools,
             ctf_flag: None,
             skill_roots: input.skill_roots.clone(),
-            workdir: input.workdir.clone(),
+            // The project root, not the tool cwd: `:project_root` in the stage policy resolves
+            // against it. The tools' cwd is set below.
+            workdir: input.policy_root.clone(),
             system_prompt: input.system_prompt.clone(),
             project_guidance: input.project_guidance,
             strip_env,
@@ -384,34 +393,8 @@ impl AgentStageExecutor for LiveAgentExecutor {
         let llm_calls = transcript.turns.len() as u32;
         let tool_calls = transcript.turns.iter().map(|t| t.calls.len() as u32).sum();
 
-        let last_text = transcript
-            .turns
-            .iter()
-            .rev()
-            .find_map(|t| t.assistant_text.as_deref())
-            .unwrap_or("");
-        let output = match &transcript.status {
-            EpisodeStatus::Finished { summary, .. } if last_text.trim().is_empty() => {
-                extract_json_output(summary)
-            }
-            _ => extract_json_output(last_text),
-        };
-
-        let (status, error) = match &transcript.status {
-            EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => (StageStatus::Completed, None),
-            EpisodeStatus::Finished {
-                outcome, summary, ..
-            } => match outcome {
-                crate::tools::finish::FinishOutcome::Completed => (StageStatus::Completed, None),
-                crate::tools::finish::FinishOutcome::Blocked => {
-                    (StageStatus::Blocked, Some(summary.clone()))
-                }
-                crate::tools::finish::FinishOutcome::Abandoned => {
-                    (StageStatus::Failed, Some(summary.clone()))
-                }
-            },
-            other => (StageStatus::Failed, Some(format!("{other:?}"))),
-        };
+        let output = stage_output_from_transcript(&transcript);
+        let (status, error) = stage_status_from_transcript(&transcript);
 
         Ok(AgentStageOutput {
             status,
@@ -423,8 +406,63 @@ impl AgentStageExecutor for LiveAgentExecutor {
             error,
             transcript_path: persisted_path,
             feedback,
+            exit_gate_unmet: transcript.exit_gate_unmet,
         })
     }
+}
+
+/// The output an agent stage hands downstream. A stage that ended through `finish` produced its
+/// summary: prose from the same or an earlier turn ("Let me read the files.", "Done.") is not the
+/// output. Without `finish`, the output is the text of the final turn only.
+pub fn stage_output_from_transcript(transcript: &EpisodeTranscript) -> Value {
+    let final_text = transcript
+        .turns
+        .last()
+        .and_then(|t| t.assistant_text.as_deref())
+        .unwrap_or("");
+    match &transcript.status {
+        EpisodeStatus::Finished { summary, .. } if !summary.trim().is_empty() => {
+            extract_json_output(summary)
+        }
+        _ => extract_json_output(final_text),
+    }
+}
+
+/// The stage status an episode maps to, and the error recorded with a non-success one. An episode
+/// that ended in a success status with its exit gate unmet (`required_tools` never called, after
+/// the reminders ran out) is `failed`, so routing can react to it.
+pub fn stage_status_from_transcript(
+    transcript: &EpisodeTranscript,
+) -> (StageStatus, Option<String>) {
+    let (status, error) = match &transcript.status {
+        EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => (StageStatus::Completed, None),
+        EpisodeStatus::Finished {
+            outcome, summary, ..
+        } => match outcome {
+            crate::tools::finish::FinishOutcome::Completed => (StageStatus::Completed, None),
+            crate::tools::finish::FinishOutcome::Blocked => {
+                (StageStatus::Blocked, Some(summary.clone()))
+            }
+            crate::tools::finish::FinishOutcome::Abandoned => {
+                (StageStatus::Failed, Some(summary.clone()))
+            }
+        },
+        other => (StageStatus::Failed, Some(format!("{other:?}"))),
+    };
+    if status == StageStatus::Completed && !transcript.exit_gate_unmet.is_empty() {
+        return (
+            StageStatus::Failed,
+            Some(exit_gate_unmet_error(&transcript.exit_gate_unmet)),
+        );
+    }
+    (status, error)
+}
+
+fn exit_gate_unmet_error(missing: &[String]) -> String {
+    format!(
+        "exit gate unmet: required tool(s) never called successfully: {}",
+        missing.join(", ")
+    )
 }
 
 /// Extract accepted (`!is_error`) `feedback` tool calls from a completed stage transcript
@@ -832,6 +870,7 @@ async fn run_single_stage(
     opts: &WorkflowRunOptions,
 ) -> Result<StageRecord, WorkflowRunError> {
     let stage_workdir = resolve_stage_workdir(spec, stage, opts);
+    let policy_root = resolve_policy_root(spec, stage, opts, &stage_workdir);
     let trigger_payload = opts.trigger_context.as_ref().map(|t| &t.structured_payload);
     match stage.kind {
         StageKind::Deterministic => {
@@ -859,6 +898,7 @@ async fn run_single_stage(
                     stage,
                     effective_policy,
                     &stage_workdir,
+                    &policy_root,
                     opts,
                 )
                 .await
@@ -908,6 +948,7 @@ async fn run_single_stage(
                 transcript_path: None,
                 transcript_paths: Vec::new(),
                 feedback: Vec::new(),
+                exit_gate_unmet: Vec::new(),
             })
         }
         StageKind::Agent => {
@@ -999,6 +1040,7 @@ async fn run_single_stage(
                     stage: stage.clone(),
                     workflow_dir: opts.workflow_dir.clone(),
                     workdir: stage_workdir,
+                    policy_root,
                     effective_policy,
                     system_prompt,
                     framed_task,
@@ -1019,6 +1061,13 @@ async fn run_single_stage(
                     stage: stage_id.to_string(),
                     detail,
                 })?;
+
+            // Whatever executor ran the stage, an unmet exit gate is never a success.
+            let mut out = out;
+            if out.status == StageStatus::Completed && !out.exit_gate_unmet.is_empty() {
+                out.status = StageStatus::Failed;
+                out.error = Some(exit_gate_unmet_error(&out.exit_gate_unmet));
+            }
 
             if out.status == StageStatus::Completed {
                 if let Some(schema) = &stage.output_schema {
@@ -1044,6 +1093,7 @@ async fn run_single_stage(
                 transcript_path: out.transcript_path,
                 transcript_paths: Vec::new(),
                 feedback: out.feedback,
+                exit_gate_unmet: out.exit_gate_unmet,
             })
         }
     }
@@ -1102,6 +1152,7 @@ async fn run_foreach_stage(
     let mut results: BTreeMap<usize, Value> = existing_partial;
     let mut item_transcripts: BTreeMap<usize, PathBuf> = BTreeMap::new();
     let mut item_feedback: BTreeMap<usize, Vec<StageFeedback>> = BTreeMap::new();
+    let mut exit_gate_unmet: Vec<String> = Vec::new();
     let mut total_llm = 0u32;
     let mut total_tools = 0u32;
     let mut worst_status = StageStatus::Completed;
@@ -1206,6 +1257,11 @@ async fn run_foreach_stage(
         if !rec.feedback.is_empty() {
             item_feedback.insert(idx, rec.feedback);
         }
+        for tool in rec.exit_gate_unmet {
+            if !exit_gate_unmet.contains(&tool) {
+                exit_gate_unmet.push(tool);
+            }
+        }
         checkpoint.record_foreach_item(stage_id, idx, rec.output.clone());
         if let Some(store) = &opts.checkpoint_store {
             store.save(checkpoint)?;
@@ -1230,7 +1286,25 @@ async fn run_foreach_stage(
         transcript_path,
         transcript_paths,
         feedback,
+        exit_gate_unmet,
     })
+}
+
+/// The directory `:project_root` stands for in a stage's policy. A `workdir` set explicitly (CLI
+/// `--workdir`, `[workflow].workdir` or the stage's own) is an operator or author decision, so the
+/// root follows it. With none set, the root is the workflow directory, as it was before `workdir`
+/// existed: never the caller's cwd, which for `bee trigger tick`/`watch` may be `$HOME`.
+fn resolve_policy_root(
+    spec: &WorkflowSpec,
+    stage: &StageSpec,
+    opts: &WorkflowRunOptions,
+    stage_workdir: &Path,
+) -> PathBuf {
+    if opts.workdir.is_some() || spec.workdir.is_some() || stage.workdir.is_some() {
+        stage_workdir.to_path_buf()
+    } else {
+        opts.workflow_dir.clone()
+    }
 }
 
 fn resolve_stage_workdir(
@@ -1339,6 +1413,7 @@ async fn build_deterministic_session(
     stage: &StageSpec,
     effective_policy: Option<Policy>,
     workdir: &Path,
+    policy_root: &Path,
     opts: &WorkflowRunOptions,
 ) -> Result<crate::session::Session, String> {
     let mut tools = stage.tools.clone();
@@ -1376,7 +1451,8 @@ async fn build_deterministic_session(
         tools,
         ctf_flag: None,
         skill_roots,
-        workdir: workdir.to_path_buf(),
+        // The project root (`:project_root` in the stage policy); the tools' cwd is set below.
+        workdir: policy_root.to_path_buf(),
         system_prompt: String::new(),
         project_guidance: false,
         strip_env,

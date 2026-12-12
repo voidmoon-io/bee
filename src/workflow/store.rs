@@ -76,6 +76,10 @@ pub struct StageRecord {
     /// Accepted (`!is_error`) `feedback` tool calls recorded during this stage (MOON-378).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feedback: Vec<StageFeedback>,
+    /// `required_tools` an `agent` stage ended without ever calling successfully: its exit gate
+    /// ran out of reminders (MOON-378). A stage with any is `failed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_gate_unmet: Vec<String>,
 }
 
 /// Persisted checkpoint for a single workflow run.

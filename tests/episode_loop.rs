@@ -312,4 +312,81 @@ async fn exit_gate_reminds_on_prose_and_finish_completed_until_required_tool_suc
     .await;
     assert_eq!(t_stubborn.turns.len(), 3);
     assert_eq!(t_stubborn.status, EpisodeStatus::NoToolCalls);
+    // Giving up is recorded: the status stays a success one, but the transcript names the
+    // required tools that were never called.
+    assert_eq!(t_stubborn.exit_gate_unmet, vec!["bash".to_string()]);
+    // A gate that was met leaves nothing behind.
+    assert!(t_fin.exit_gate_unmet.is_empty());
+
+    // 5. `required_tools = ["finish"]` is satisfied by the finishing call itself: the first
+    //    `finish(completed)` ends the run instead of being rejected until reminders run out.
+    let mut scn_req_fin = scenario(10);
+    scn_req_fin.finish = true;
+    scn_req_fin.tools = vec!["bash".into(), "finish".into()];
+    scn_req_fin.required_tools = vec!["finish".into()];
+    let model_req_fin = MockModel::scripted(vec![
+        Turn::calls(vec![finish_completed("rf1")]),
+        Turn::text("must not be reached"),
+    ]);
+    let mut reg_req_fin = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb_req_fin = Sandbox::host(vec![]);
+    let t_req_fin = run_loop(
+        &model_req_fin,
+        &scn_req_fin,
+        &mut reg_req_fin,
+        &mut sb_req_fin,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            t_req_fin.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Completed,
+                ..
+            }
+        ),
+        "expected Finished(Completed), got {:?}",
+        t_req_fin.status
+    );
+    assert_eq!(
+        t_req_fin.turns.len(),
+        1,
+        "the first finish must end the run"
+    );
+    assert!(!t_req_fin.turns[0].calls[0].result.is_error);
+    assert!(t_req_fin.exit_gate_unmet.is_empty());
+
+    // 6. With another tool also required, `finish` is still turned down until that tool ran, and
+    //    a stubborn model's give-up names only the tool that is really missing.
+    let mut scn_both = scenario(10);
+    scn_both.finish = true;
+    scn_both.tools = vec!["bash".into(), "finish".into()];
+    scn_both.required_tools = vec!["finish".into(), "bash".into()];
+    let model_both = MockModel::scripted(vec![
+        Turn::calls(vec![finish_completed("bf1")]),
+        Turn::calls(vec![finish_completed("bf2")]),
+        Turn::calls(vec![finish_completed("bf3")]),
+    ]);
+    let mut reg_both = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb_both = Sandbox::host(vec![]);
+    let t_both = run_loop(
+        &model_both,
+        &scn_both,
+        &mut reg_both,
+        &mut sb_both,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert_eq!(t_both.turns.len(), 3);
+    assert!(t_both.turns[0].calls[0].result.is_error);
+    assert!(
+        t_both.turns[0].calls[0]
+            .result
+            .content
+            .contains("required tool(s): bash."),
+        "the reminder must not list finish as missing: {}",
+        t_both.turns[0].calls[0].result.content
+    );
+    assert_eq!(t_both.exit_gate_unmet, vec!["bash".to_string()]);
 }

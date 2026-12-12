@@ -43,6 +43,8 @@ pub enum WorkflowSpecError {
     NoStages,
     #[error("invalid stage id '{0}': must be 1..=64 ASCII [A-Za-z0-9_-] and not a reserved terminal name")]
     InvalidStageId(String),
+    #[error("stage id '{0}' is reserved: `{{{{{0}.<field>}}}}` in deterministic tool arguments refers to the workflow's {1}, not to a stage; rename the stage")]
+    ReservedStageId(String, &'static str),
     #[error("entry stage '{0}' does not exist in [stages]")]
     MissingEntry(String),
     #[error("stage '{stage}' transition targets unknown stage '{target}'")]
@@ -188,6 +190,17 @@ pub struct StageSpec {
     #[serde(default)]
     pub tool: Option<String>,
     /// JSON arguments for direct `tool` invocation (`kind = "deterministic"`).
+    ///
+    /// String values may contain `{{item}}`, `{{input.<name>}}`, `{{trigger.<field>}}` and
+    /// `{{<stage>.<field>}}` placeholders. Substitution is a single pass: a substituted value is
+    /// never scanned for further placeholders.
+    ///
+    /// **Warning:** values are inserted verbatim, with no quoting or escaping. A placeholder
+    /// inside a shell command (`tool = "bash"`, `args = { command = "... {{trigger.payload.x}}" }`)
+    /// is a command injection if the value can be influenced from outside: trigger payloads,
+    /// runtime inputs and upstream agent outputs all can. Escaping is the workflow author's job.
+    /// Prefer a tool that takes the value as its own argument, or a script stage that reads it
+    /// from `inputs` and passes it as data.
     #[serde(default)]
     pub args: Option<Value>,
     /// Optional path to an operator-authored `SKILL.md` / agent definition (`kind = "agent"`).
@@ -432,6 +445,9 @@ impl WorkflowSpec {
             if !is_valid_ident(id) || is_terminal(id) {
                 return Err(WorkflowSpecError::InvalidStageId(id.clone()));
             }
+            if let Some(what) = reserved_template_namespace(id) {
+                return Err(WorkflowSpecError::ReservedStageId(id.clone(), what));
+            }
             validate_stage(id, stage, self)?;
         }
 
@@ -522,6 +538,18 @@ impl WorkflowSpec {
         } else {
             Err(errors)
         }
+    }
+}
+
+/// Template namespaces that a stage id may not take. `{{input.<name>}}` and `{{trigger.<field>}}`
+/// are resolved before the stage lookup, so a stage with either id could never be referenced as
+/// `{{<id>.<field>}}`. `item` is not reserved: `{{item}}` has no field part, and `{{item.<field>}}`
+/// still resolves to a stage of that name.
+pub fn reserved_template_namespace(stage_id: &str) -> Option<&'static str> {
+    match stage_id {
+        "input" => Some("runtime inputs"),
+        "trigger" => Some("trigger payload"),
+        _ => None,
     }
 }
 
@@ -1340,5 +1368,36 @@ script = "return {};"
                 .validate_structure(),
             Err(WorkflowSpecError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn stage_ids_shadowed_by_template_namespaces_are_rejected() {
+        let wf = |id: &str| {
+            format!(
+                "version = 1\nname = \"wf\"\nentry = \"{id}\"\n\n[stages.{id}]\nkind = \"agent\"\ntask = \"t\"\n"
+            )
+        };
+        for (id, what) in [("input", "runtime inputs"), ("trigger", "trigger payload")] {
+            let err = WorkflowSpec::from_toml(&wf(id))
+                .and_then(|s| s.validate_structure().map(|_| s))
+                .expect_err("reserved stage id must be rejected");
+            assert!(
+                matches!(&err, WorkflowSpecError::ReservedStageId(got, _) if got == id),
+                "{id}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("stage id '{id}' is reserved")),
+                "{msg}"
+            );
+            assert!(msg.contains(&format!("{{{{{id}.<field>}}}}")), "{msg}");
+            assert!(msg.contains(what), "{msg}");
+        }
+        // `item` is not shadowed (`{{item}}` has no field part), and ordinary ids still pass.
+        for id in ["item", "inputs", "review"] {
+            WorkflowSpec::from_toml(&wf(id))
+                .and_then(|s| s.validate_structure().map(|_| s))
+                .unwrap_or_else(|e| panic!("stage id '{id}' must stay valid: {e}"));
+        }
     }
 }

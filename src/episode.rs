@@ -803,6 +803,8 @@ pub async fn run_loop(
                     }
                 }
             }
+            // The first call of the turn that was never dispatched, should the turn stop here.
+            let unrun_from = seg.last().map_or(next, |(at, _)| at + 1);
             next = seg.last().map_or(seg_end, |(at, _)| at + 1);
 
             // US5: the segment's subagents run together, each in its own scope.
@@ -832,7 +834,8 @@ pub async fn run_loop(
                 breaker.observe_batch(&batch_refs);
             }
 
-            for (at, mut outcome) in seg {
+            let mut seg_iter = seg.into_iter();
+            while let Some((at, mut outcome)) = seg_iter.next() {
                 let tc = &calls[at];
                 audit_trail.extend(outcome.audit_trail().cloned());
                 if let Some(warning) = sandbox.audit_warning() {
@@ -871,6 +874,9 @@ pub async fn run_loop(
                 // MOON-378: record tools that succeeded (`!is_error`) and enforce `required_tools`
                 // exit gate on clean `finish(completed)` attempts while the model still holds full
                 // turn context.
+                // `finish` is never added here: a `finish` the gate turns down has not succeeded,
+                // and one that ends the run satisfies a `required_tools = ["finish"]` entry by
+                // being that call (see `unmet_at_finish`).
                 if !outcome.result.is_error && !outcome.timed_out && tc.name != "finish" {
                     succeeded_tools.insert(tc.name.clone());
                 }
@@ -879,7 +885,7 @@ pub async fn run_loop(
                         crate::tools::finish::parse(&tc.arguments)
                     {
                         let missing_req =
-                            missing_required_tools(&scenario.required_tools, &succeeded_tools);
+                            unmet_at_finish(&scenario.required_tools, &succeeded_tools);
                         if !missing_req.is_empty() && exit_gate_reminders < MAX_EXIT_GATE_REMINDERS
                         {
                             exit_gate_reminders += 1;
@@ -975,6 +981,34 @@ pub async fn run_loop(
 
                 if timed_out {
                     status = EpisodeStatus::Timeout;
+                    // The conversation must stay well formed for the partial-findings flush: the
+                    // rest of a parallel batch keeps the results it already computed, and every
+                    // call that was never dispatched gets a "not run" result.
+                    for (later_at, later) in seg_iter.by_ref() {
+                        let later_tc = &calls[later_at];
+                        audit_trail.extend(later.audit_trail().cloned());
+                        convo.push(Message::ToolResult {
+                            call_id: later_tc.id.clone(),
+                            name: later_tc.name.clone(),
+                            content: ctx.cap_with_receipt(
+                                &later.result.content,
+                                later.result.original_len,
+                                later.result.receipt_id.as_deref(),
+                            ),
+                            is_error: later.result.is_error,
+                            provenance: later.result.provenance.clone(),
+                            attachments: later.result.attachments.clone(),
+                        });
+                        ctx.note_call(
+                            &later_tc.id,
+                            crate::context::compact::CallNote::from_outcome(later_tc, &later),
+                        );
+                        recorded.push(later.to_recorded(later_tc));
+                    }
+                    for skipped in &calls[unrun_from..] {
+                        push_not_run(&mut convo, &mut ctx, skipped, NOT_RUN_TIMEOUT);
+                        recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
+                    }
                     turns.push(TranscriptTurn {
                         notes: std::mem::take(&mut turn_notes),
                         index,
@@ -1025,6 +1059,10 @@ pub async fn run_loop(
 
             if out_of_time {
                 status = EpisodeStatus::Timeout;
+                for skipped in &calls[unrun_from..] {
+                    push_not_run(&mut convo, &mut ctx, skipped, NOT_RUN_TIMEOUT);
+                    recorded.push(not_run_because(skipped, NOT_RUN_TIMEOUT));
+                }
                 turns.push(TranscriptTurn {
                     notes: std::mem::take(&mut turn_notes),
                     index,
@@ -1134,6 +1172,31 @@ pub async fn run_loop(
         }
     }
 
+    // MOON-378: the exit gate gives up after `MAX_EXIT_GATE_REMINDERS`, so a run can end in a
+    // success status with required tools never called. Say so instead of leaving no trace.
+    let exit_gate_unmet: Vec<String> = match &status {
+        EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => {
+            missing_required_tools(&scenario.required_tools, &succeeded_tools)
+        }
+        EpisodeStatus::Finished {
+            outcome: crate::tools::finish::FinishOutcome::Completed,
+            ..
+        } => unmet_at_finish(&scenario.required_tools, &succeeded_tools),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if !exit_gate_unmet.is_empty() {
+        emit(
+            opts,
+            format!(
+                "  exit gate unmet: required tool(s) never succeeded: {}",
+                exit_gate_unmet.join(", ")
+            ),
+        );
+    }
+
     emit(
         opts,
         format!(
@@ -1167,6 +1230,7 @@ pub async fn run_loop(
         compactions,
         summary_usage,
         sandbox_backend: Some(sandbox.backend().as_str().to_string()),
+        exit_gate_unmet,
         lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),
@@ -1239,6 +1303,17 @@ fn missing_required_tools<'a>(
     missing
 }
 
+/// What is still missing when the model calls `finish(completed)`: that call is itself the
+/// successful `finish`, so a `required_tools = ["finish"]` entry is met by it.
+fn unmet_at_finish<'a>(
+    required: &'a [String],
+    succeeded: &std::collections::BTreeSet<String>,
+) -> Vec<&'a str> {
+    let mut missing = missing_required_tools(required, succeeded);
+    missing.retain(|t| *t != "finish");
+    missing
+}
+
 fn exit_gate_reminder(missing: &[&str], custom_prompt: Option<&str>) -> String {
     let list = missing.join(", ");
     match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1251,12 +1326,39 @@ fn exit_gate_reminder(missing: &[&str], custom_prompt: Option<&str>) -> String {
     }
 }
 
+/// What a call is told when the run's deadline passed before it was dispatched.
+const NOT_RUN_TIMEOUT: &str = "not run: the run reached its deadline before this call started";
+
+/// Answer a call that was never dispatched, so every tool call of the turn has a result and the
+/// conversation can still be sent to the model.
+fn push_not_run(
+    convo: &mut Conversation,
+    ctx: &mut crate::context::ContextManager,
+    call: &crate::provider::ToolCall,
+    reason: &str,
+) {
+    ctx.note_call(&call.id, crate::context::compact::CallNote::not_run(call));
+    convo.push(Message::ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: format!("[bee] {reason}"),
+        is_error: true,
+        provenance: crate::provider::Provenance::Harness,
+        attachments: Vec::new(),
+    });
+}
+
 /// The record of a call that came after a terminal one in the same turn: it was never run.
 fn not_run(call: &crate::provider::ToolCall) -> RecordedCall {
+    not_run_because(call, "not run: the run had already finished")
+}
+
+/// The record of a call that was never run, and why.
+fn not_run_because(call: &crate::provider::ToolCall, reason: &str) -> RecordedCall {
     RecordedCall {
         parent_call_id: None,
         call: call.clone(),
-        result: crate::tools::ToolResult::error("not run: the run had already finished"),
+        result: crate::tools::ToolResult::error(reason),
         audit: Vec::new(),
         proxy_events: Vec::new(),
         denied_attempt_audit: Vec::new(),
@@ -1281,6 +1383,7 @@ fn infra_error(scenario: &Scenario, model: &dyn Model, detail: String) -> Episod
         compactions: Vec::new(),
         summary_usage: None,
         sandbox_backend: None,
+        exit_gate_unmet: Vec::new(),
         lessons: None,
         http_scope: None,
         scenario_id: scenario.id.clone(),

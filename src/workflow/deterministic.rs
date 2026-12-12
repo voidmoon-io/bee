@@ -373,6 +373,10 @@ async fn run_script_stage(
 
 /// Interpolate `{{item}}`, `{{input.<name>}}`, `{{trigger.<field>}}`, or `{{stage.field}}`
 /// placeholders in direct tool arguments.
+///
+/// Substitution is single-pass: the template is scanned once, left to right, and a substituted
+/// value is never scanned again. A `foreach` item, a trigger payload or an upstream stage output
+/// that itself contains `{{input.token}}` therefore reaches the tool as that literal text.
 fn interpolate_value(
     value: &Value,
     prior_outputs: &BTreeMap<String, Value>,
@@ -382,6 +386,7 @@ fn interpolate_value(
 ) -> Value {
     match value {
         Value::String(s) => {
+            // A string that is exactly one placeholder keeps the value's JSON type.
             if s == "{{item}}" {
                 return foreach_item.cloned().unwrap_or(Value::Null);
             }
@@ -396,19 +401,13 @@ fn interpolate_value(
                     return resolved;
                 }
             }
-            let mut rendered = s.clone();
-            if let Some(item) = foreach_item {
-                rendered = rendered.replace("{{item}}", &value_to_inline_string(item));
-            }
-            // Replace inline `{{input.<name>}}`, `{{trigger.<field>}}`, and `{{stage.<field>}}`
-            // occurrences inside larger strings.
-            rendered = interpolate_inline_placeholders(
-                &rendered,
+            Value::String(interpolate_inline_placeholders(
+                s,
                 prior_outputs,
                 workflow_inputs,
                 trigger_payload,
-            );
-            Value::String(rendered)
+                foreach_item,
+            ))
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
@@ -481,11 +480,15 @@ fn resolve_placeholder(
     None
 }
 
+/// Render the placeholders inside a larger string in one left-to-right pass. Each `{{...}}` of the
+/// template is resolved against the template text only; what it expands to is appended to the
+/// output and never re-scanned.
 fn interpolate_inline_placeholders(
     input: &str,
     prior_outputs: &BTreeMap<String, Value>,
     workflow_inputs: &BTreeMap<String, Value>,
     trigger_payload: Option<&Value>,
+    foreach_item: Option<&Value>,
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -496,17 +499,102 @@ fn interpolate_inline_placeholders(
             out.push_str(&rest[open..]);
             return out;
         };
-        let key = after_open[..close].trim();
-        if let Some(val) = resolve_placeholder(key, prior_outputs, workflow_inputs, trigger_payload)
-        {
-            out.push_str(&value_to_inline_string(&val));
+        let raw_key = &after_open[..close];
+        // `{{item}}` is matched exactly, as before; other keys are trimmed.
+        let resolved = if raw_key == "item" {
+            foreach_item.cloned()
         } else {
-            out.push_str("{{");
-            out.push_str(&after_open[..close]);
-            out.push_str("}}");
+            resolve_placeholder(
+                raw_key.trim(),
+                prior_outputs,
+                workflow_inputs,
+                trigger_payload,
+            )
+        };
+        match resolved {
+            Some(val) => out.push_str(&value_to_inline_string(&val)),
+            None => {
+                out.push_str("{{");
+                out.push_str(raw_key);
+                out.push_str("}}");
+            }
         }
         rest = &after_open[close + 2..];
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> BTreeMap<String, Value> {
+        BTreeMap::from([("token".to_string(), json!("SECRET"))])
+    }
+
+    #[test]
+    fn a_foreach_item_containing_a_placeholder_is_not_expanded() {
+        // The item is an upstream agent's output: it must reach the tool as literal text, never
+        // as the value of the input it names.
+        let item = json!("{{input.token}}");
+        let args = json!({ "command": "echo {{item}} for {{input.token}}" });
+        let out = interpolate_value(&args, &BTreeMap::new(), &inputs(), None, Some(&item));
+        assert_eq!(out["command"], "echo {{input.token}} for SECRET");
+    }
+
+    #[test]
+    fn substituted_values_are_never_rescanned_at_any_site() {
+        let prior = BTreeMap::from([(
+            "scan".to_string(),
+            json!({ "note": "{{input.token}} {{item}} {{trigger.id}}" }),
+        )]);
+        let trigger = json!({ "id": "{{input.token}}", "body": "{{scan.note}}" });
+        let wf_inputs = BTreeMap::from([
+            ("token".to_string(), json!("SECRET")),
+            ("echo".to_string(), json!("{{trigger.id}} {{item}}")),
+        ]);
+        let item = json!("ITEM");
+        let render = |template: &str| -> String {
+            match interpolate_value(
+                &json!(template),
+                &prior,
+                &wf_inputs,
+                Some(&trigger),
+                Some(&item),
+            ) {
+                Value::String(s) => s,
+                other => panic!("expected a string, got {other}"),
+            }
+        };
+        // Stage output, trigger payload and input values each carry placeholders of the others.
+        assert_eq!(
+            render("a {{scan.note}} b"),
+            "a {{input.token}} {{item}} {{trigger.id}} b"
+        );
+        assert_eq!(render("a {{trigger.id}} b"), "a {{input.token}} b");
+        assert_eq!(render("a {{trigger.body}} b"), "a {{scan.note}} b");
+        assert_eq!(render("a {{input.echo}} b"), "a {{trigger.id}} {{item}} b");
+        // The template's own placeholders still all resolve, in one pass.
+        assert_eq!(
+            render("{{item}}/{{input.token}}/{{trigger.id}}"),
+            "ITEM/SECRET/{{input.token}}"
+        );
+        // Unknown placeholders and an unclosed one are left as written.
+        assert_eq!(render("x {{nope.field}} {{item"), "x {{nope.field}} {{item");
+    }
+
+    #[test]
+    fn a_whole_string_placeholder_keeps_its_json_type() {
+        let item = json!({ "path": "{{input.token}}" });
+        let out = interpolate_value(
+            &json!({ "it": "{{item}}", "tok": "{{input.token}}" }),
+            &BTreeMap::new(),
+            &inputs(),
+            None,
+            Some(&item),
+        );
+        assert_eq!(out["it"], json!({ "path": "{{input.token}}" }));
+        assert_eq!(out["tok"], "SECRET");
+    }
 }

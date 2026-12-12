@@ -826,14 +826,24 @@ async fn episode_multi_segment_turn_runs_breaker_end_of_turn_once() {
 }
 
 #[tokio::test]
-async fn episode_flush_grace_skips_when_timeout_leaves_unmatched_tool_calls() {
-    let model = MockModel::scripted(vec![
-        turn(vec![
-            call("c1", "slow", json!({})),
-            call("c2", "slow", json!({})),
-        ]),
-        reply("UNEXPECTED FLUSH CALL"),
-    ]);
+async fn episode_flush_grace_runs_after_mid_turn_timeout_on_a_well_formed_conversation() {
+    // c1 times out mid-turn, so c2 is never dispatched. The flush must still run, and the
+    // conversation it is sent must answer every tool call of the turn: c1 with its timeout
+    // result, c2 with a "not run" result. (Before, c2 had no result, so the flush was skipped.)
+    let seen: Arc<Mutex<Vec<Conversation>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let model = MockModel::from_fn(move |convo| {
+        let mut seen = seen_c.lock().unwrap();
+        seen.push(convo.clone());
+        if seen.len() == 1 {
+            turn(vec![
+                call("c1", "slow", json!({})),
+                call("c2", "slow", json!({})),
+            ])
+        } else {
+            reply("partial findings: looked at slow")
+        }
+    });
     let mut sb = Sandbox::host(Vec::new());
     let mut reg = ToolRegistry::new();
     reg.insert(Box::new(SlowTool(std::time::Duration::from_millis(1500))));
@@ -854,7 +864,26 @@ async fn episode_flush_grace_skips_when_timeout_leaves_unmatched_tool_calls() {
     assert!(matches!(t.status, EpisodeStatus::Timeout));
     assert_eq!(t.turns.len(), 1);
     assert_eq!(
-        t.turns[0].assistant_text, None,
-        "flush_grace must not issue a completion when c2 has no ToolResult"
+        t.turns[0].assistant_text.as_deref(),
+        Some("partial findings: looked at slow"),
+        "the partial-findings flush must run after a mid-turn timeout"
     );
+    // Both calls are recorded: c1 timed out, c2 was never run.
+    assert_eq!(t.turns[0].calls.len(), 2);
+    assert!(t.turns[0].calls[0].timed_out);
+    assert!(t.turns[0].calls[1].not_run);
+    assert!(t.turns[0].calls[1].result.content.contains("not run"));
+
+    // The flush request carried a result for every tool call of the last assistant turn.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one turn, then the flush");
+    let answered: Vec<&str> = seen[1]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            bee::provider::Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, vec!["c1", "c2"]);
 }

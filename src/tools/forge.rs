@@ -1448,6 +1448,15 @@ impl TypedTool for GhSearch {
         };
         if lines.is_empty() {
             text.push_str("No results.");
+            match a.kind.as_str() {
+                "issues" => text.push_str(
+                    " kind=\"issues\" excludes pull requests; search kind=\"pulls\" to find PRs.",
+                ),
+                "pulls" => text.push_str(
+                    " kind=\"pulls\" excludes plain issues; search kind=\"issues\" to find them.",
+                ),
+                _ => {}
+            }
         } else {
             text.push_str(&lines.join("\n"));
         }
@@ -1469,12 +1478,270 @@ impl TypedTool for GhSearch {
     }
 }
 
-/// Build a GitHub read tool by name (`None` for other names).
+// ── gh_edit / gh_ensure_line ─────────────────────────────────────────────────────────────────────
+
+/// The GitHub write tools that edit issue/PR text in place.
+pub const GITHUB_EDIT_TOOLS: &[&str] = &["gh_edit", "gh_ensure_line"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GhEditArgs {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(default)]
+    pub field: Option<String>,
+    pub old_string: String,
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GhEnsureArgs {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(default)]
+    pub line: Option<String>,
+    #[serde(default)]
+    pub regexp: Option<String>,
+    #[serde(default)]
+    pub search_string: Option<String>,
+    #[serde(default)]
+    pub state: crate::fileops::LineState,
+    #[serde(default)]
+    pub insert_after: Option<String>,
+    #[serde(default)]
+    pub insert_before: Option<String>,
+}
+
+/// `owner/repo#N` from a ref that names an issue or PR.
+fn issue_target(tool: &str, raw: &str) -> Result<(String, String, u64), ToolFailure> {
+    match github::parse_ref(raw).map_err(|e| ToolFailure::invalid_args(tool, e))? {
+        GhRef::Issue {
+            owner,
+            repo,
+            number,
+        }
+        | GhRef::Pull {
+            owner,
+            repo,
+            number,
+        } => Ok((owner, repo, number)),
+        _ => Err(ToolFailure::invalid_args(
+            tool,
+            "only an issue or pull request can be edited (`owner/repo#12` or its URL)",
+        )),
+    }
+}
+
+/// Fetch an issue/PR field, run `op`, and store the result. Shared by both edit tools.
+async fn gh_write(
+    api: &GithubApi,
+    sandbox: &Sandbox,
+    tool: &str,
+    raw_ref: &str,
+    field: &str,
+    op: &super::remote_text::Op,
+) -> Result<TypedOutput<Value>, ToolFailure> {
+    use super::remote_text;
+    let (owner, repo, number) = issue_target(tool, raw_ref)?;
+    let slug = format!("{owner}/{repo}#{number}");
+    let label = format!("{slug} {field}");
+    let path = format!("/repos/{owner}/{repo}/issues/{number}");
+    let resp = api
+        .call(
+            sandbox,
+            vec![ApiRequest::get(Service::Github, path.clone())],
+        )
+        .await?;
+    let issue = json_of(&resp[0], &slug)?;
+    let current = issue
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = issue
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let outcome = remote_text::run(tool, &label, &current, op)?;
+    let Some(new_text) = outcome.new_text else {
+        let data = remote_text::data(
+            "github",
+            &slug,
+            field,
+            false,
+            &current,
+            json!({ "url": url }),
+        );
+        return Ok(TypedOutput::ok(data, outcome.summary)
+            .with_changed(false)
+            .with_provenance(remote(format!("github:{owner}/{repo}"))));
+    };
+    if field == "title" && (new_text.trim().is_empty() || new_text.contains('\n')) {
+        return Err(ToolFailure::invalid_args(
+            tool,
+            "a title must be one non-empty line",
+        ));
+    }
+    let resp = api
+        .call(
+            sandbox,
+            vec![ApiRequest::patch_json(
+                Service::Github,
+                path,
+                json!({ field: new_text }),
+            )],
+        )
+        .await
+        .map_err(|e| {
+            if e.kind == crate::tools::runtime::ToolFailureKind::ExecutionFailed {
+                // The PATCH may have landed before the worker failed: never claim it did not.
+                ToolFailure::outcome_unknown(format!("{tool}: {label}: {}", e.message))
+            } else {
+                e
+            }
+        })?;
+    let updated = json_of(&resp[0], &slug)?;
+    let stored = updated
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut summary = format!("{}\nURL: {url}", outcome.summary);
+    if stored != new_text {
+        summary.push_str("\n[GitHub stored slightly different text; re-read before the next edit]");
+    }
+    let diff = remote_text::diff(&label, &current, &stored);
+    let data = remote_text::data("github", &slug, field, true, &stored, json!({ "url": url }));
+    Ok(TypedOutput::ok(data, summary)
+        .with_changed(true)
+        .with_diff(diff)
+        .with_provenance(remote(format!("github:{owner}/{repo}"))))
+}
+
+pub struct GhEdit(pub GithubApi);
+
+#[async_trait::async_trait]
+impl TypedTool for GhEdit {
+    type Input = GhEditArgs;
+    type Output = Value;
+
+    fn name(&self) -> &'static str {
+        "gh_edit"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+    fn schema(&self) -> ToolSchema {
+        let mut props = super::remote_text::edit_properties();
+        props["ref"] = json!({ "type": "string", "description": "The issue or PR: `owner/repo#12` or its URL." });
+        props["field"] =
+            json!({ "type": "string", "enum": ["body", "title"], "description": "Default body." });
+        ToolSchema {
+            name: "gh_edit".into(),
+            description: "Replace exact text in a GitHub issue or pull request body (or title), \
+                like edit_file: `old_string` must match exactly and, unless `replace_all`, once. \
+                Idempotent: repeating an edit that already landed changes nothing and reports \
+                unchanged. The current text is fetched fresh, so an edit based on stale text fails \
+                instead of overwriting someone else's change. Use gh_read to see the text first."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": ["ref", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        a: GhEditArgs,
+        _ctx: &ToolContext,
+        sandbox: &Sandbox,
+    ) -> Result<TypedOutput<Value>, ToolFailure> {
+        let field = a.field.as_deref().unwrap_or("body");
+        if !matches!(field, "body" | "title") {
+            return Err(ToolFailure::invalid_args(
+                "gh_edit",
+                "field must be body or title",
+            ));
+        }
+        let op = super::remote_text::Op::Edit(super::remote_text::EditArgs {
+            old_string: a.old_string,
+            new_string: a.new_string,
+            replace_all: a.replace_all,
+        });
+        gh_write(&self.0, sandbox, "gh_edit", &a.target, field, &op).await
+    }
+}
+
+pub struct GhEnsureLine(pub GithubApi);
+
+#[async_trait::async_trait]
+impl TypedTool for GhEnsureLine {
+    type Input = GhEnsureArgs;
+    type Output = Value;
+
+    fn name(&self) -> &'static str {
+        "gh_ensure_line"
+    }
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ConvergentWrite
+    }
+    fn schema(&self) -> ToolSchema {
+        let mut props = super::remote_text::ensure_properties();
+        props["ref"] = json!({ "type": "string", "description": "The issue or PR: `owner/repo#12` or its URL." });
+        ToolSchema {
+            name: "gh_ensure_line".into(),
+            description:
+                "Make sure one line is present in, or absent from, a GitHub issue or pull \
+                request body, like ensure_line (Ansible lineinfile): ideal for checklist items \
+                (`- [x] tests pass`) and status lines. Idempotent: running it again reports \
+                unchanged. state=present: with `regexp` or `search_string`, the last matching line \
+                becomes `line`; otherwise `line` is inserted unless an identical line exists. \
+                state=absent: removes every matching line."
+                    .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": ["ref"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        a: GhEnsureArgs,
+        _ctx: &ToolContext,
+        sandbox: &Sandbox,
+    ) -> Result<TypedOutput<Value>, ToolFailure> {
+        let op = super::remote_text::Op::Ensure(super::remote_text::EnsureArgs {
+            line: a.line,
+            regexp: a.regexp,
+            search_string: a.search_string,
+            state: a.state,
+            insert_after: a.insert_after,
+            insert_before: a.insert_before,
+        });
+        gh_write(&self.0, sandbox, "gh_ensure_line", &a.target, "body", &op).await
+    }
+}
+
+/// Build a GitHub tool by name (`None` for other names).
 pub fn build(name: &str) -> Option<Box<dyn Tool>> {
     match name {
         "gh_read" => Some(GhRead::tool()),
         "gh_list" => Some(GhList::tool()),
         "gh_search" => Some(GhSearch::tool()),
+        "gh_edit" => Some(Box::new(TypedToolAdapter(GhEdit(GithubApi::default())))),
+        "gh_ensure_line" => Some(Box::new(TypedToolAdapter(GhEnsureLine(
+            GithubApi::default(),
+        )))),
         _ => None,
     }
 }
@@ -1827,6 +2094,88 @@ mod tests {
     fn percent_decoding_round_trips_cursors() {
         assert_eq!(pct_decode("after=Y3Vy%3D"), "after=Y3Vy=");
         assert_eq!(pct_decode("a%2"), "a%2");
+    }
+
+    #[tokio::test]
+    async fn gh_edit_patches_once_and_then_reports_unchanged() {
+        let mut fake = Fake::default();
+        fake.routes.insert(
+            "/repos/o/r/issues/4?".into(),
+            ok(json!({"body": "Plan\n- [ ] ship\n", "html_url": "u"})),
+        );
+        let fake = Arc::new(fake);
+        let edit = GhEdit(api(fake.clone()));
+        let sb = Sandbox::host(Vec::new());
+        let args = || GhEditArgs {
+            target: "o/r#4".into(),
+            field: None,
+            old_string: "- [ ] ship".into(),
+            new_string: "- [x] ship".into(),
+            replace_all: false,
+        };
+        // The fake answers the PATCH from the same route table: register the post-edit state.
+        let mut fake2 = Fake::default();
+        fake2.routes.insert(
+            "/repos/o/r/issues/4?".into(),
+            ok(json!({"body": "Plan\n- [x] ship\n", "html_url": "u"})),
+        );
+        let out = edit.execute(args(), &ctx(), &sb).await.unwrap();
+        assert_eq!(out.changed, Some(true));
+        {
+            let seen = fake.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1].method, crate::forge::Method::Patch);
+            assert_eq!(seen[1].body.as_ref().unwrap()["body"], "Plan\n- [x] ship\n");
+        }
+        let again = GhEdit(api(Arc::new(fake2)))
+            .execute(args(), &ctx(), &sb)
+            .await
+            .unwrap();
+        assert_eq!(again.changed, Some(false));
+    }
+
+    #[tokio::test]
+    async fn gh_edit_refuses_non_issue_refs_and_stale_text() {
+        let mut fake = Fake::default();
+        fake.routes.insert(
+            "/repos/o/r/issues/4?".into(),
+            ok(json!({"body": "changed by someone", "html_url": "u"})),
+        );
+        let edit = GhEdit(api(Arc::new(fake)));
+        let sb = Sandbox::host(Vec::new());
+        let e = edit
+            .execute(
+                GhEditArgs {
+                    target: "o/r@main:x".into(),
+                    field: None,
+                    old_string: "a".into(),
+                    new_string: "b".into(),
+                    replace_all: false,
+                },
+                &ctx(),
+                &sb,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, crate::tools::runtime::ToolFailureKind::InvalidArgs);
+        let e = edit
+            .execute(
+                GhEditArgs {
+                    target: "o/r#4".into(),
+                    field: None,
+                    old_string: "original".into(),
+                    new_string: "REPLACEMENT".into(),
+                    replace_all: false,
+                },
+                &ctx(),
+                &sb,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.kind,
+            crate::tools::runtime::ToolFailureKind::PreconditionFailed
+        );
     }
 
     #[test]

@@ -328,7 +328,10 @@ fn evaluate(request: Request) -> Result<Response, String> {
                 snapshot,
             })
         }
-        _ => Err("Python host access denied: function or OS capability not found".into()),
+        _ => Err("Python host access denied: function or OS capability not found. Python \
+                  scripts call tools as call_tool(\"name\", {...}) or call_tools([...]); there is no \
+                  `tools.<name>(...)` namespace in Python"
+            .into()),
     }
 }
 

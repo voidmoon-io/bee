@@ -126,23 +126,50 @@ async fn live_linear_reads_and_lists() {
     let sb = Sandbox::host(Vec::new());
     let ctx = ToolContext::default();
 
-    let teams: bee::tools::linear::ListArgs = serde_json::from_value(serde_json::json!({"kind": "teams"})).unwrap();
-    let t = LinearList(api.clone()).execute(teams, &ctx, &sb).await.unwrap();
+    let teams: bee::tools::linear::ListArgs =
+        serde_json::from_value(serde_json::json!({"kind": "teams"})).unwrap();
+    let t = LinearList(api.clone())
+        .execute(teams, &ctx, &sb)
+        .await
+        .unwrap();
     println!("--- teams ---\n{}", t.summary);
 
-    let issues: bee::tools::linear::ListArgs =
-        serde_json::from_value(serde_json::json!({"kind": "issues", "team": "MOON", "state": "backlog", "limit": 5})).unwrap();
-    let l = LinearList(api.clone()).execute(issues, &ctx, &sb).await.unwrap();
+    let issues: bee::tools::linear::ListArgs = serde_json::from_value(
+        serde_json::json!({"kind": "issues", "team": "MOON", "state": "backlog", "limit": 5}),
+    )
+    .unwrap();
+    let l = LinearList(api.clone())
+        .execute(issues, &ctx, &sb)
+        .await
+        .unwrap();
     println!("--- MOON backlog ---\n{}", l.summary);
 
-    for kind in ["projects", "cycles", "labels", "states", "users", "documents"] {
-        let a: bee::tools::linear::ListArgs = serde_json::from_value(serde_json::json!({"kind": kind, "limit": 3})).unwrap();
-        let r = LinearList(api.clone()).execute(a, &ctx, &sb).await.unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+    for kind in [
+        "projects",
+        "cycles",
+        "labels",
+        "states",
+        "users",
+        "documents",
+    ] {
+        let a: bee::tools::linear::ListArgs =
+            serde_json::from_value(serde_json::json!({"kind": kind, "limit": 3})).unwrap();
+        let r = LinearList(api.clone())
+            .execute(a, &ctx, &sb)
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
         println!("--- {kind} ---\n{}", r.summary);
     }
 
-    let read: bee::tools::linear::ReadArgs = serde_json::from_value(serde_json::json!({"ref": "MOON-373"})).unwrap();
-    let i = LinearRead(api.clone()).execute(read, &ctx, &sb).await.unwrap();
-    println!("--- MOON-373 ---\n{}", &i.summary[..i.summary.len().min(1200)]);
+    let read: bee::tools::linear::ReadArgs =
+        serde_json::from_value(serde_json::json!({"ref": "MOON-373"})).unwrap();
+    let i = LinearRead(api.clone())
+        .execute(read, &ctx, &sb)
+        .await
+        .unwrap();
+    println!(
+        "--- MOON-373 ---\n{}",
+        &i.summary[..i.summary.len().min(1200)]
+    );
     assert_eq!(i.data["identifier"], "MOON-373");
 }

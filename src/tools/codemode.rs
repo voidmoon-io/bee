@@ -75,7 +75,7 @@ Use `await tools.<name>(args)` or `await call_tool(name, args)` — every call r
 Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ name, arguments }}, ...])` to admit 1–{MAX_BATCH_CALLS} calls atomically in one step. \
 `return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
 Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
-`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for deprecated legacy Python scripts.{mcp_note}\n\n```ts\n{ts_decls}\n```"
+`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for deprecated legacy Python scripts, which have no `tools` namespace: call `call_tool(\"name\", {{...}})` or `call_tools([...])` synchronously, without `await`.{mcp_note}\n\n```ts\n{ts_decls}\n```"
         ),
         parameters: json!({
             "type": "object",

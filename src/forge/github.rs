@@ -678,6 +678,11 @@ pub fn touched_functions(patch: &str) -> Vec<String> {
     out
 }
 
+/// Most diff lines `render_commit` shows for one file, and for the whole commit. `data` keeps every
+/// patch in full, so codemode still sees all of it.
+const PATCH_FILE_LINES: usize = 120;
+const PATCH_TOTAL_LINES: usize = 600;
+
 pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
     let commit = c.get("commit").cloned().unwrap_or(Value::Null);
     let author = commit.get("author").cloned().unwrap_or(Value::Null);
@@ -725,10 +730,13 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
         .cloned()
         .unwrap_or_default();
     let mut file_data = Vec::new();
+    let mut shown = 0usize;
+    let mut held_back = 0usize;
     if !files.is_empty() {
         out.push_str(&format!("\n## Files ({})\n", files.len()));
         for f in &files {
             let patch = s(f, "patch");
+            let lines: Vec<&str> = patch.trim_end().lines().collect();
             out.push_str(&format!(
                 "\n### {} {} (+{} −{})\n",
                 s(f, "status"),
@@ -736,12 +744,25 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
                 f.get("additions").and_then(Value::as_u64).unwrap_or(0),
                 f.get("deletions").and_then(Value::as_u64).unwrap_or(0),
             ));
+            let room = PATCH_TOTAL_LINES
+                .saturating_sub(shown)
+                .min(PATCH_FILE_LINES);
             if patch.is_empty() {
                 out.push_str("_(no patch: binary or too large)_\n");
+            } else if room == 0 {
+                held_back += 1;
             } else {
+                let take = lines.len().min(room);
+                shown += take;
                 out.push_str("```diff\n");
-                out.push_str(patch.trim_end());
+                out.push_str(&lines[..take].join("\n"));
                 out.push_str("\n```\n");
+                if take < lines.len() {
+                    out.push_str(&format!(
+                        "_({} more diff lines in this file)_\n",
+                        lines.len() - take
+                    ));
+                }
             }
             file_data.push(json!({
                 "path": s(f, "filename"),
@@ -753,6 +774,13 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
                 "touched_functions": touched_functions(patch),
             }));
         }
+    }
+    if held_back > 0 {
+        out.push_str(&format!(
+            "\n_(diffs of {held_back} more file(s) not shown: the text view stops at \
+             {PATCH_TOTAL_LINES} diff lines; `data.files[].patch` has every patch, and \
+             `owner/repo:path@sha` reads a whole file)_\n"
+        ));
     }
     let data = json!({
         "kind": "commit",
@@ -956,6 +984,38 @@ pub fn render_advisory(a: &Value) -> (String, Value) {
         "affected": vulns,
         "references": refs,
         "url": s(a, "html_url"),
+    });
+    (out, data)
+}
+
+/// Whether `r` is a (possibly abbreviated) hex commit sha rather than a tag or branch name.
+pub fn looks_like_sha(r: &str) -> bool {
+    (7..=40).contains(&r.len()) && r.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A tag read as `owner/repo@tag` that has a GitHub release: the release notes, then a short
+/// header for the tagged commit instead of its diff.
+pub fn render_tag_release(release: &Value, c: &Value, repo: &str) -> (String, Value) {
+    let (mut out, mut data) = render_release(release, repo);
+    let commit = c.get("commit").cloned().unwrap_or(Value::Null);
+    let author = commit.get("author").cloned().unwrap_or(Value::Null);
+    let sha = s(c, "sha");
+    let files = c.get("files").and_then(Value::as_array).map_or(0, Vec::len);
+    let stats = c.get("stats").cloned().unwrap_or(Value::Null);
+    out.push_str(&format!(
+        "\n## Tagged commit\n\n{} · {} · {}\n{}\nChanges: +{} −{} in {files} file(s). Read `{repo}@{}` for the diff.\n",
+        &sha[..sha.len().min(12)],
+        s(&author, "name"),
+        short_time(s(&author, "date")),
+        s(&commit, "message").lines().next().unwrap_or(""),
+        stats.get("additions").and_then(Value::as_u64).unwrap_or(0),
+        stats.get("deletions").and_then(Value::as_u64).unwrap_or(0),
+        &sha[..sha.len().min(12)],
+    ));
+    data["commit"] = json!({
+        "sha": sha, "message": s(&commit, "message"), "date": s(&author, "date"),
+        "url": s(c, "html_url"), "files": files,
+        "additions": stats.get("additions"), "deletions": stats.get("deletions"),
     });
     (out, data)
 }

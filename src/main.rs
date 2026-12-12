@@ -184,6 +184,10 @@ enum Cmd {
     /// the scope, so the kernel network policy mediates every socket and no other child sees the token.
     #[command(hide = true)]
     ForgeWorker,
+    /// Internal: run one `git push` for the `git_push` tool, with the token on stdin and handed to
+    /// git only through an askpass reading an inherited pipe.
+    #[command(hide = true)]
+    GitPushWorker,
     /// Internal: run a structural (tree-sitter) search and print `path:line:text`. Same seam as
     /// `search-worker` and for the same reason — the `ast_grep` tool execs this through the sandbox
     /// so the parse runs *inside the scope*, with every file it opens mediated by the LSM.
@@ -248,6 +252,13 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // git runs `$GIT_ASKPASS "<prompt>"` for `git_push`; answer before argument parsing.
+    if std::env::var_os(bee::forge::push::ASKPASS_MODE_ENV).is_some() {
+        let args: Vec<String> = std::env::args().collect();
+        if args.len() == 2 {
+            return ExitCode::from(bee::forge::push::askpass_main(&args[1]));
+        }
+    }
     // Before anything can replace it: every later worker spawn is checked against this file.
     bee::binary::pin();
     match Cli::parse().cmd {
@@ -315,6 +326,11 @@ fn main() -> ExitCode {
         ),
         Cmd::SearchWorker(args) => cmd_search_worker(&args),
         Cmd::FileWorker => ExitCode::from(bee::fileops::run(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )),
+        Cmd::GitPushWorker => ExitCode::from(bee::forge::push::run_worker(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),

@@ -1,5 +1,6 @@
 //! The `bash` tool: run a shell command (`sh -c <command>`) inside the scope.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use serde_json::json;
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::tools::exec::run_shell_streaming_with_timeout;
+use crate::tools::exec::run_shell_streaming_with_timeout_and_cwd;
 use crate::tools::job::JobTable;
 use crate::tools::{Tool, ToolOutputSink, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
@@ -28,6 +29,35 @@ struct Args {
     background: bool,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// Resolve an optional `cwd` argument safely relative to `sandbox.cwd()` (or the process cwd when
+/// the sandbox has none). Rejects empty strings and NUL bytes.
+fn resolve_cwd(raw: Option<&str>, sandbox: &Sandbox) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Err("`cwd` must not be empty".to_string());
+    }
+    if raw.contains('\0') {
+        return Err("`cwd` must not contain NUL bytes".to_string());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    if let Some(base) = sandbox.cwd() {
+        Ok(Some(base.join(path)))
+    } else {
+        Ok(Some(
+            std::env::current_dir()
+                .map(|base| base.join(path))
+                .unwrap_or_else(|_| path.to_path_buf()),
+        ))
+    }
 }
 
 /// The command's own time limit for a `bash` call's arguments: the requested `timeout_secs`
@@ -112,6 +142,10 @@ impl Tool for Bash {
                         "description": format!(
                             "Kill a foreground command after this many seconds (default {DEFAULT_TIMEOUT_SECS})."
                         )
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory for the command (relative paths resolve against the session working directory)."
                     }
                 },
                 "required": ["command"]
@@ -133,9 +167,16 @@ impl Tool for Bash {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
+        let cwd = match resolve_cwd(args.cwd.as_deref(), sandbox) {
+            Ok(dir) => dir,
+            Err(e) => return ToolResult::invalid_args("bash", e),
+        };
         if args.background {
             let argv = ["-c".to_string(), args.command];
-            return match self.jobs.start(arguments, sandbox, "sh", &argv) {
+            return match self
+                .jobs
+                .start_in_cwd(arguments, sandbox, "sh", &argv, cwd)
+            {
                 Ok(id) => ToolResult::ok(format!(
                     "Started background job {id}. job_wait {{\"id\": \"{id}\", \"timeout_secs\": N}} \
                      blocks until it ends; job_read returns only output new since the last read; \
@@ -145,13 +186,14 @@ impl Tool for Bash {
             };
         }
         let timeout = clamped(args.timeout_secs);
-        run_shell_streaming_with_timeout(
+        run_shell_streaming_with_timeout_and_cwd(
             sandbox,
             "sh",
             &["-c".to_string(), args.command],
             DEFAULT_OUTPUT_CAP,
             sink,
             Some(timeout),
+            cwd,
         )
         .await
     }
@@ -198,5 +240,33 @@ mod tests {
         );
         let big = Duration::from_secs(10_000);
         assert_eq!(outer_timeout(&json!({"command": "x"}), big), big);
+    }
+
+    #[tokio::test]
+    async fn bash_cwd_resolves_relative_to_sandbox_and_rejects_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut sb = Sandbox::host(vec![]);
+        sb.set_cwd(Some(dir.path().to_path_buf()));
+
+        let tool = Bash::default();
+        let rel = tool
+            .call(json!({"command": "pwd", "cwd": "nested"}), &sb)
+            .await;
+        assert!(!rel.is_error, "{}", rel.content);
+        let expected = std::fs::canonicalize(&sub).unwrap();
+        let got = std::fs::canonicalize(rel.content.trim()).unwrap();
+        assert_eq!(got, expected);
+
+        let empty = tool
+            .call(json!({"command": "pwd", "cwd": "   "}), &sb)
+            .await;
+        assert!(empty.is_error);
+        assert!(
+            empty.content.contains("invalid arguments"),
+            "{}",
+            empty.content
+        );
     }
 }

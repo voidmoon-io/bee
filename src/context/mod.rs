@@ -829,6 +829,179 @@ impl ContextManager {
         Ok(usage)
     }
 
+    /// Emergency compaction pass after a provider rejects a request with a context-length /
+    /// overflow error (meaning the local token estimate ran low).
+    ///
+    /// Runs regardless of the normal `soft`/`hard` thresholds:
+    /// 1. Tightens `self.ratio` conservatively for subsequent turns.
+    /// 2. Elides bulky tool results and attachments (including inside the only turn when fewer
+    ///    than two turns exist yet).
+    /// 3. When more than one turn exists after the preamble, folds all earlier turns into a
+    ///    summary — falling back to deterministic removal with a marker if summarization fails.
+    ///
+    /// Returns `(compacted, summary_usage)` where `compacted` is `true` iff the conversation was
+    /// reduced (so the caller should retry the model call once).
+    pub async fn emergency_compact(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        model: &dyn Model,
+        deadline: Instant,
+        turn: u32,
+    ) -> (bool, Option<Usage>) {
+        self.precompute.cancel();
+        self.ratio = (self.ratio * 0.75).max(budget::MIN_RATIO);
+
+        let initial_text_bytes = budget::estimate_bytes(convo, tools);
+        let initial_media_tokens = budget::estimate_media_tokens(convo);
+        let mut text_bytes = initial_text_bytes;
+        let mut media_tokens = initial_media_tokens;
+        let total_tokens =
+            |tb: usize, mt: u32, ratio: f32| budget::tokens(tb, ratio).saturating_add(mt);
+
+        let preamble = convo.messages.len().min(1);
+        let head_end = (preamble + self.head_len()).min(convo.messages.len());
+        let spans = compact::segment(convo, head_end);
+        if spans.is_empty() {
+            self.last_media_tokens = media_tokens;
+            return (false, None);
+        }
+
+        let mut summary_usage = None;
+
+        // 1. Aggressive elision of bulky tool results and media attachments.
+        //    If multiple turns exist, elide everything before the newest turn; if only one turn
+        //    exists, elide bulky results within that turn so single-turn overflows can recover too.
+        let elide_end = if spans.len() > 1 {
+            spans[spans.len() - 1].start
+        } else {
+            convo.messages.len()
+        };
+        let before_elide = total_tokens(text_bytes, media_tokens, self.ratio);
+        let bulky_bytes = ((self.cfg.bulky_tokens as f32 * self.ratio) as usize).min(512);
+        let elided = compact::elide(
+            convo,
+            &self.notes,
+            head_end,
+            elide_end,
+            bulky_bytes,
+            self.ratio,
+            &mut text_bytes,
+            &mut media_tokens,
+            0,
+        );
+        let after_elide = total_tokens(text_bytes, media_tokens, self.ratio);
+        if elided > 0 {
+            self.events.push(CompactionEvent {
+                turn,
+                kind: CompactionKind::Elided,
+                items: elided,
+                turns: None,
+                before_tokens: before_elide,
+                after_tokens: after_elide,
+                usage: None,
+                error: None,
+            });
+        }
+
+        // 2. Fold all turns before the newest turn into a summary (or remove them if the summary
+        //    call fails or times out).
+        let mut folded_count = 0usize;
+        if spans.len() > 1 {
+            let fold = spans.len() - 1;
+            let folded: Vec<TurnSpan> = spans[..fold].to_vec();
+            let fold_end = folded[fold - 1].end;
+            let (first, last) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
+            let before_fold = budget::estimate_tokens(convo, tools, self.ratio);
+            let max_bytes = self.share_bytes(self.cfg.summary_share).max(4096);
+            let b = f64::from(self.budget.tokens());
+            let words = ((b * f64::from(self.cfg.summary_share) * 0.75) as u32).max(200);
+
+            let mut prev = self.summary.as_ref().map(|s| s.text.clone());
+            if self.head_marker {
+                let marker = compact::removal_marker(self.removed);
+                prev = Some(match prev {
+                    Some(p) => format!("{p}\n{marker}"),
+                    None => marker,
+                });
+            }
+            let request =
+                summary::render_request(prev.as_deref(), convo, &folded, first, &self.notes);
+            let outcome = summary::summarize(
+                model,
+                summary::system_prompt(words),
+                request,
+                max_bytes,
+                deadline,
+            )
+            .await;
+            self.turns_gone += fold as u32;
+            folded_count = fold;
+
+            match outcome {
+                Ok((text, usage)) => {
+                    let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+                    convo.messages.drain(preamble..fold_end);
+                    convo.messages.insert(
+                        preamble,
+                        Message::User {
+                            text: state.message_text(),
+                            attachments: Vec::new(),
+                        },
+                    );
+                    self.summary = Some(state);
+                    self.head_summary = true;
+                    self.head_marker = false;
+                    self.events.push(CompactionEvent {
+                        turn,
+                        kind: CompactionKind::Summarized,
+                        items: fold as u32,
+                        turns: Some((first, last)),
+                        before_tokens: before_fold,
+                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+                        usage,
+                        error: None,
+                    });
+                    summary_usage = usage;
+                }
+                Err(error) => {
+                    convo.messages.drain(head_end..fold_end);
+                    self.removed += fold as u32;
+                    let marker = Message::User {
+                        text: compact::removal_marker(self.removed),
+                        attachments: Vec::new(),
+                    };
+                    let at = preamble + usize::from(self.head_summary);
+                    if self.head_marker {
+                        convo.messages[at] = marker;
+                    } else {
+                        convo.messages.insert(at, marker);
+                        self.head_marker = true;
+                    }
+                    self.events.push(CompactionEvent {
+                        turn,
+                        kind: CompactionKind::Removed,
+                        items: fold as u32,
+                        turns: Some((first, last)),
+                        before_tokens: before_fold,
+                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+                        usage: None,
+                        error: Some(error),
+                    });
+                }
+            }
+        }
+
+        let final_text_bytes = budget::estimate_bytes(convo, tools);
+        let final_media_tokens = budget::estimate_media_tokens(convo);
+        self.last_media_tokens = final_media_tokens;
+        let compacted = elided > 0
+            || folded_count > 0
+            || final_text_bytes < initial_text_bytes
+            || final_media_tokens < initial_media_tokens;
+        (compacted, summary_usage)
+    }
+
     /// Recalibrate the estimator from what the provider reported for the request just sent (R2),
     /// and stamp the last model turn time for cache-TTL-aware precomputation (MOON-347).
     pub fn observe(&mut self, sent_bytes: usize, usage: Option<&Usage>) {

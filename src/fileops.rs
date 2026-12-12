@@ -162,17 +162,66 @@ pub struct ReadRequest {
     pub structured_output: bool,
 }
 
-/// An `edit_file` request.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EditRequest {
-    pub path: String,
+/// One replacement entry in a multi-edit [`EditRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditItem {
     pub old_string: String,
     pub new_string: String,
     #[serde(default)]
     pub replace_all: bool,
+}
+
+/// An `edit_file` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "RawEditRequest")]
+pub struct EditRequest {
+    pub path: String,
+    #[serde(default)]
+    pub old_string: String,
+    #[serde(default)]
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+    /// Optional ordered list of edits applied atomically in memory before writing once.
+    /// Mutually exclusive with top-level `old_string`/`new_string`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<EditItem>>,
     /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_output: bool,
+}
+
+#[derive(Deserialize)]
+struct RawEditRequest {
+    path: String,
+    #[serde(default)]
+    old_string: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    replace_all: bool,
+    #[serde(default)]
+    edits: Option<Vec<EditItem>>,
+    #[serde(default)]
+    structured_output: bool,
+}
+
+impl TryFrom<RawEditRequest> for EditRequest {
+    type Error = &'static str;
+
+    fn try_from(raw: RawEditRequest) -> Result<Self, Self::Error> {
+        if raw.edits.is_none() && (raw.old_string.is_none() || raw.new_string.is_none()) {
+            return Err("missing required fields `old_string` and `new_string` (or `edits`)");
+        }
+        Ok(EditRequest {
+            path: raw.path,
+            old_string: raw.old_string.unwrap_or_default(),
+            new_string: raw.new_string.unwrap_or_default(),
+            replace_all: raw.replace_all,
+            edits: raw.edits,
+            structured_output: raw.structured_output,
+        })
+    }
 }
 
 /// Why an edit was refused. Each variant renders as one actionable sentence for the model.
@@ -180,6 +229,8 @@ pub struct EditRequest {
 pub enum EditError {
     EmptyOld,
     NoChange,
+    EmptyEdits,
+    ConflictingArgs,
     /// `crlf`: the file has CRLF line endings but `old_string` spans an LF-only line break — the
     /// usual reason a correct-looking edit misses, so the message says so.
     NotFound {
@@ -188,6 +239,11 @@ pub enum EditError {
     Ambiguous {
         count: usize,
     },
+    /// One entry in a multi-edit `edits` batch failed; no edits were written.
+    BatchStep {
+        index: usize,
+        error: Box<EditError>,
+    },
 }
 
 impl std::fmt::Display for EditError {
@@ -195,6 +251,10 @@ impl std::fmt::Display for EditError {
         match self {
             Self::EmptyOld => f.write_str("old_string is empty; use write_file to create a file"),
             Self::NoChange => f.write_str("old_string and new_string are identical; nothing to do"),
+            Self::EmptyEdits => f.write_str("edits must contain at least one edit"),
+            Self::ConflictingArgs => f.write_str(
+                "edits is mutually exclusive with top-level old_string, new_string, and replace_all",
+            ),
             Self::NotFound { crlf } => {
                 f.write_str(
                     "old_string not found; it must match the file exactly, including whitespace",
@@ -211,6 +271,7 @@ impl std::fmt::Display for EditError {
                 "old_string matches {count} times; add surrounding context to make it unique, \
                  or set replace_all"
             ),
+            Self::BatchStep { index, error } => write!(f, "edits[{index}]: {error}"),
         }
     }
 }
@@ -222,8 +283,8 @@ pub struct Applied {
     pub replaced: usize,
 }
 
-/// Apply the edit to `content`, **convergently**: the request describes a desired state, so repeating
-/// it is a no-op rather than a second change.
+/// Apply the edit (or atomic `edits` batch) to `content`, **convergently**: the request describes
+/// a desired state, so repeating it is a no-op rather than a second change.
 ///
 /// An occurrence of `old_string` lying inside an occurrence of `new_string` is already converged
 /// (`foo` → `foo(bar)` must not become `foo(bar)(bar)` on a repeat), so only the *pending*
@@ -232,7 +293,43 @@ pub struct Applied {
 /// "not found" otherwise. Uniqueness counts overlapping occurrences: `aa` in `aaa` is two sites, and
 /// picking the first would be a silent guess.
 pub fn apply(content: &str, req: &EditRequest) -> Result<Applied, EditError> {
-    let (old, new) = (req.old_string.as_str(), req.new_string.as_str());
+    if let Some(edits) = &req.edits {
+        if !req.old_string.is_empty() || !req.new_string.is_empty() || req.replace_all {
+            return Err(EditError::ConflictingArgs);
+        }
+        if edits.is_empty() {
+            return Err(EditError::EmptyEdits);
+        }
+        let mut current = content.to_string();
+        let mut total_replaced = 0usize;
+        for (index, item) in edits.iter().enumerate() {
+            let step = apply_one(
+                &current,
+                item.old_string.as_str(),
+                item.new_string.as_str(),
+                item.replace_all,
+            )
+            .map_err(|err| EditError::BatchStep {
+                index,
+                error: Box::new(err),
+            })?;
+            current = step.content;
+            total_replaced += step.replaced;
+        }
+        return Ok(Applied {
+            content: current,
+            replaced: total_replaced,
+        });
+    }
+    apply_one(
+        content,
+        req.old_string.as_str(),
+        req.new_string.as_str(),
+        req.replace_all,
+    )
+}
+
+fn apply_one(content: &str, old: &str, new: &str, replace_all: bool) -> Result<Applied, EditError> {
     if old.is_empty() {
         return Err(EditError::EmptyOld);
     }
@@ -258,7 +355,7 @@ pub fn apply(content: &str, req: &EditRequest) -> Result<Applied, EditError> {
         let crlf = content.contains("\r\n") && old.contains('\n') && !old.contains("\r\n");
         return Err(EditError::NotFound { crlf });
     }
-    if !req.replace_all && pending.len() > 1 {
+    if !replace_all && pending.len() > 1 {
         return Err(EditError::Ambiguous {
             count: pending.len(),
         });
@@ -1301,15 +1398,106 @@ fn run_edit(req: &EditRequest, out: &mut impl Write, err: &mut impl Write) -> u8
     0
 }
 
-/// Truncate-and-write the existing file, like `write_file`'s `tee`. Deliberately not temp+rename: that
-/// needs create rights in the directory, which a scope granting only this file's write would deny.
+/// Atomically replace `path` via a sibling temp file (`write_all` + `sync_all` + `rename`) in the
+/// same parent directory while preserving existing Unix permissions.
+///
+/// Falls back cleanly to direct truncate-and-write when `path` is a symlink (so the symlink target
+/// is edited instead of replacing the symlink) or when creating/renaming a sibling temp file is
+/// refused by a narrow single-file scope (`PermissionDenied`) or filesystem constraint.
 fn write_in_place(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let target = std::path::Path::new(path);
+    let is_symlink = std::fs::symlink_metadata(target)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink());
+    if is_symlink {
+        return write_in_place_direct(path, bytes);
+    }
+
+    match write_in_place_atomic(target, bytes) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::CrossesDevices
+            ) =>
+        {
+            write_in_place_direct(path, bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn write_in_place_atomic(target: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let orig_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.bee-edit-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((tmp_path, mut tmp_file)) = opened else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for atomic edit",
+        ));
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(perms) = orig_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_in_place_direct(path: &str, bytes: &[u8]) -> io::Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)?;
     f.write_all(bytes)?;
-    f.flush()
+    f.flush()?;
+    let _ = f.sync_all();
+    Ok(())
 }
 
 /// Compute a bounded unified diff between `old_text` and `new_text` for `path`, returning
@@ -1691,6 +1879,7 @@ mod tests {
             old_string: old.into(),
             new_string: new.into(),
             replace_all: all,
+            edits: None,
             structured_output: false,
         }
     }
@@ -2412,5 +2601,119 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert!(err.contains("5 MiB"), "{err}");
+    }
+
+    #[test]
+    fn atomic_write_in_place_preserves_unix_permissions_and_cleans_up_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("script.sh");
+        std::fs::write(&file, "#!/bin/sh\necho old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "old_string": "echo old",
+            "new_string": "echo new",
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.changed, Some(true));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "atomic rename must preserve file mode");
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["script.sh"], "no leftover temp files");
+    }
+
+    #[test]
+    fn multi_edit_batch_is_atomic_emits_one_diff_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("multi.txt");
+        let original = "alpha = 1\nbeta = 2\ngamma = 3\n";
+        std::fs::write(&file, original).unwrap();
+
+        // Failing second edit leaves the file completely untouched (all-or-nothing).
+        let (code, _out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "edits": [
+                { "old_string": "alpha = 1", "new_string": "alpha = 10" },
+                { "old_string": "missing = 99", "new_string": "missing = 100" }
+            ],
+            "structured_output": true,
+        }));
+        assert_eq!(code, 1);
+        assert!(err.contains("edits[1]"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Mutually exclusive top-level old_string + edits is refused.
+        let (code, _out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "old_string": "alpha = 1",
+            "new_string": "alpha = 2",
+            "edits": [{ "old_string": "beta = 2", "new_string": "beta = 20" }],
+            "structured_output": true,
+        }));
+        assert_eq!(code, 1);
+        assert!(err.contains("mutually exclusive"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Succeeding multi-edit applies all edits once and emits one unified diff.
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "edits": [
+                { "old_string": "alpha = 1", "new_string": "alpha = 10" },
+                { "old_string": "gamma = 3", "new_string": "gamma = 30" }
+            ],
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.changed, Some(true));
+        let diff = parsed.diff.expect("single unified diff");
+        assert!(
+            diff.contains("-alpha = 1") && diff.contains("+alpha = 10"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("-gamma = 3") && diff.contains("+gamma = 30"),
+            "{diff}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "alpha = 10\nbeta = 2\ngamma = 30\n"
+        );
+
+        // Repeating the same multi-edit converges cleanly as unchanged.
+        let (code, out, err) = run_json(serde_json::json!({
+            "op": "edit",
+            "path": file,
+            "edits": [
+                { "old_string": "alpha = 1", "new_string": "alpha = 10" },
+                { "old_string": "gamma = 3", "new_string": "gamma = 30" }
+            ],
+            "structured_output": true,
+        }));
+        assert_eq!(code, 0, "{err}");
+        let parsed: WorkerOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.changed, Some(false));
+        assert!(parsed.diff.is_none());
     }
 }

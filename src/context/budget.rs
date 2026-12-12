@@ -14,7 +14,7 @@ pub const DEFAULT_WINDOW: u32 = 32_000;
 pub const DEFAULT_MAX_TOKENS: u32 = 4_096;
 /// The starting bytes-per-token ratio.
 pub const INITIAL_RATIO: f32 = 3.0;
-const MIN_RATIO: f32 = 2.0;
+pub(crate) const MIN_RATIO: f32 = 2.0;
 const MAX_RATIO: f32 = 6.0;
 /// Bytes of framing a tool result gains on the wire beyond its content (error prefix, envelope).
 const RESULT_OVERHEAD: usize = 120;

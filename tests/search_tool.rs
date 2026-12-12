@@ -112,3 +112,69 @@ fn search_is_a_default_tool() {
     let reg = bee::tools::registry_for(&["search".to_string()], None);
     assert!(reg.contains("search"));
 }
+
+#[test]
+fn fixed_strings_files_only_context_and_limit_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("bee-search-ergo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("one.rs"),
+        "line 1 before\nlet x = foo(bar)[0];\nline 3 after\nlet y = foo(bar)[0];\nline 5 tail\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("two.rs"), "foo(bar)[0] once\n").unwrap();
+
+    // fixed_strings matches regex metacharacters literally.
+    let (fixed, ok) = run(&[
+        "search-worker",
+        "--path",
+        dir.to_str().unwrap(),
+        "--fixed-strings",
+        "--",
+        "foo(bar)[0]",
+    ]);
+    assert!(ok, "{fixed}");
+    assert_eq!(fixed.lines().count(), 3, "{fixed}");
+
+    // files_only emits each matching file once.
+    let (files, ok) = run(&[
+        "search-worker",
+        "--path",
+        dir.to_str().unwrap(),
+        "--fixed-strings",
+        "--files-only",
+        "--",
+        "foo(bar)[0]",
+    ]);
+    assert!(ok, "{files}");
+    assert_eq!(files.lines().count(), 2, "{files}");
+    assert!(
+        files.contains("one.rs") && files.contains("two.rs"),
+        "{files}"
+    );
+
+    // context emits surrounding lines with `-` separators and respects limit on actual matches.
+    let (ctx, ok) = run(&[
+        "search-worker",
+        "--path",
+        dir.join("one.rs").to_str().unwrap(),
+        "--fixed-strings",
+        "--context",
+        "1",
+        "--limit",
+        "1",
+        "--",
+        "foo(bar)[0]",
+    ]);
+    assert!(ok, "{ctx}");
+    assert!(ctx.contains("-1-line 1 before"), "{ctx}");
+    assert!(ctx.contains(":2:let x = foo(bar)[0];"), "{ctx}");
+    assert!(ctx.contains("-3-line 3 after"), "{ctx}");
+    assert!(
+        !ctx.contains(":4:"),
+        "limit=1 must stop after first match: {ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1442,3 +1442,136 @@ async fn precompute_respects_cache_ttl_spend_cap_stale_invalidation_and_cancella
         "in-flight precompute task was orphaned on Drop!"
     );
 }
+
+#[tokio::test]
+async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retries_once() {
+    struct OverflowRecoveryModel {
+        agent_attempts: AtomicUsize,
+        overflow_on_attempts: Vec<usize>,
+        seen_message_bytes: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for OverflowRecoveryModel {
+        fn id(&self) -> &str {
+            "mock/overflow-recovery"
+        }
+
+        async fn complete(
+            &self,
+            convo: &Conversation,
+            tools: &[ToolSchema],
+        ) -> Result<Turn, ModelError> {
+            if convo.system.starts_with(SUMMARY_PROMPT) {
+                return Ok(text("compact summary of earlier turns", None));
+            }
+            let attempt = self.agent_attempts.fetch_add(1, Ordering::SeqCst);
+            let bytes = bee::context::budget::estimate_bytes(convo, tools);
+            self.seen_message_bytes.lock().unwrap().push(bytes);
+
+            if self.overflow_on_attempts.contains(&attempt) {
+                return Err(ModelError::ContextOverflow(
+                    "prompt is too long: 150000 tokens > 128000 maximum".into(),
+                ));
+            }
+            match attempt {
+                0 | 1 => Ok(Turn {
+                    text: None,
+                    tool_calls: vec![ToolCall {
+                        id: format!("c{attempt}"),
+                        name: "big_out".into(),
+                        arguments: json!({ "n": attempt }),
+                        signature: None,
+                    }],
+                    usage: None,
+                    stop: StopReason::ToolUse,
+                    stop_details: None,
+                    reasoning: Vec::new(),
+                }),
+                _ => Ok(text("recovered after emergency compaction", None)),
+            }
+        }
+    }
+
+    struct BigOutTool;
+
+    #[async_trait::async_trait]
+    impl bee::tools::Tool for BigOutTool {
+        fn name(&self) -> &'static str {
+            "big_out"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "big_out".into(),
+                description: "returns bulky text".into(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, args: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+            ToolResult::ok(format!("chunk-{}: {}", args["n"], "x".repeat(4000)))
+        }
+    }
+
+    // 1. Simulated provider overflow on turn 3 (attempt index 2) triggers one emergency compaction
+    //    pass and succeeds on retry.
+    let model = OverflowRecoveryModel {
+        agent_attempts: AtomicUsize::new(0),
+        overflow_on_attempts: vec![2],
+        seen_message_bytes: Mutex::new(Vec::new()),
+    };
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(BigOutTool));
+    let mut sb = Sandbox::host(vec![]);
+    let sc = scenario("overflow-recovery", &["big_out"], 6, 30);
+    let opts = LoopOptions {
+        context: ContextInputs {
+            config: ContextConfig {
+                window_tokens: Some(200_000),
+                ..Default::default()
+            },
+            provider_window: None,
+            max_tokens: Some(1024),
+        },
+        ..LoopOptions::default()
+    };
+
+    let transcript = run_loop(&model, &sc, &mut reg, &mut sb, &opts).await;
+    assert_eq!(
+        transcript.status,
+        EpisodeStatus::Completed,
+        "expected recovery after emergency compaction, got {:?}",
+        transcript.status
+    );
+    assert!(
+        !transcript.compactions.is_empty(),
+        "expected emergency compaction event to be recorded"
+    );
+    let seen = model.seen_message_bytes.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "2 tool turns + 1 overflow + 1 retried turn");
+    assert!(
+        seen[3] < seen[2],
+        "retried turn must send fewer bytes after emergency compaction: before={} after={}",
+        seen[2],
+        seen[3]
+    );
+
+    // 2. If the provider STILL returns ContextOverflow after the single emergency compaction retry,
+    //    the episode stops cleanly as ContextExhausted (at most one retry per turn).
+    let persistent = OverflowRecoveryModel {
+        agent_attempts: AtomicUsize::new(0),
+        overflow_on_attempts: vec![2, 3],
+        seen_message_bytes: Mutex::new(Vec::new()),
+    };
+    let mut sb2 = Sandbox::host(vec![]);
+    let transcript2 = run_loop(&persistent, &sc, &mut reg, &mut sb2, &opts).await;
+    assert!(
+        matches!(transcript2.status, EpisodeStatus::ContextExhausted { .. }),
+        "expected ContextExhausted when retry also overflows, got {:?}",
+        transcript2.status
+    );
+    assert_eq!(
+        persistent.agent_attempts.load(Ordering::SeqCst),
+        4,
+        "must retry at most once per turn"
+    );
+}

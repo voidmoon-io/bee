@@ -278,6 +278,18 @@ impl JobTable {
         program: &str,
         args: &[String],
     ) -> Result<String, String> {
+        self.start_in_cwd(arguments, sandbox, program, args, None)
+    }
+
+    /// [`start`](Self::start), optionally starting the background child in `cwd`.
+    pub fn start_in_cwd(
+        &self,
+        arguments: serde_json::Value,
+        sandbox: &Sandbox,
+        program: &str,
+        args: &[String],
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<String, String> {
         if sandbox.is_batch_slot() {
             return Err(
                 "a background job cannot start inside a batch or codemode script: its \
@@ -297,7 +309,8 @@ impl JobTable {
                 self.limits.running
             ));
         }
-        let child = exec::spawn_background(sandbox, program, args).map_err(|e| e.to_string())?;
+        let child = exec::spawn_background_with_cwd(sandbox, program, args, cwd)
+            .map_err(|e| e.to_string())?;
         let id = format!(
             "job-{}-{}",
             std::process::id(),

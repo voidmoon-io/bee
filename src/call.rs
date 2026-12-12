@@ -45,10 +45,17 @@ pub const MAX_PARALLEL_TOOLS: usize = 8;
 
 /// Whether `call` may join a concurrent read-only tool batch.
 ///
-/// MCP tools stay sequential because their kernel audit is attributed by server scope / `tgid`
-/// rather than per-call `executor_cgroup_id`.
+/// Stdio MCP tools stay sequential because their kernel audit is attributed by server scope / `tgid`
+/// rather than per-call `executor_cgroup_id`. Remote (non-stdio) MCP tools that report
+/// `is_parallel_safe() == true` may run concurrently.
 pub fn can_parallelize(registry: &ToolRegistry, call: &ToolCall) -> bool {
-    registry.is_parallel_safe(&call.name) && registry.mcp_server(&call.name).is_none()
+    can_parallelize_name(registry, &call.name)
+}
+
+/// Name-only predicate backing [`can_parallelize`], shared by codemode `Response::Batch`
+/// parallelization.
+pub(crate) fn can_parallelize_name(registry: &ToolRegistry, name: &str) -> bool {
+    registry.is_parallel_safe(name) && !registry.is_stdio_mcp(name)
 }
 
 /// A contiguous run of parallel-safe tool calls from one assistant turn.
@@ -1141,11 +1148,92 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                         );
                     }
                     let mut results = Vec::with_capacity(calls.len());
-                    for proposed in calls {
+                    let mut i = 0usize;
+                    while i < calls.len() {
+                        let remaining_budget =
+                            crate::tools::codemode::MAX_CALLS.saturating_sub(budget.calls) as usize;
+                        let par_run = if remaining_budget >= 2
+                            && is_codemode_batch_parallel_eligible(registry, &calls[i].name)
+                        {
+                            calls[i..]
+                                .iter()
+                                .take_while(|p| {
+                                    is_codemode_batch_parallel_eligible(registry, &p.name)
+                                })
+                                .count()
+                                .min(MAX_PARALLEL_TOOLS)
+                                .min(remaining_budget)
+                        } else {
+                            0
+                        };
+
+                        if par_run >= 2 {
+                            let mut batch_calls = Vec::with_capacity(par_run);
+                            for proposed in &calls[i..i + par_run] {
+                                budget.calls += 1;
+                                batch_calls.push(ToolCall {
+                                    id: format!("{}/d{depth}-c{}", outer.call_id, budget.calls),
+                                    name: proposed.name.clone(),
+                                    arguments: proposed.arguments.clone(),
+                                    signature: None,
+                                });
+                            }
+                            let reborrowed_esc = esc.as_mut().map(|e| Escalation {
+                                config: e.config,
+                                active: &mut *e.active,
+                                lease_turn: e.lease_turn,
+                            });
+                            let batch_outcomes = run_parallel_batch(
+                                BatchInput {
+                                    calls: &batch_calls,
+                                    turn: outer.turn,
+                                    origin: outer.origin.clone(),
+                                    timeout: TimeoutPolicy::Deadline(deadline),
+                                },
+                                sandbox,
+                                registry,
+                                reborrowed_esc,
+                            )
+                            .await;
+                            let ran = batch_outcomes.len();
+                            for inner_outcome in batch_outcomes {
+                                let inner_res = merge_codemode_inner_outcome(
+                                    outcome,
+                                    inner_outcome,
+                                    &mut taint,
+                                );
+                                if outcome.terminated.is_some() {
+                                    return finish_codemode_result(inner_res, taint);
+                                }
+                                results.push(format_codemode_result(&inner_res));
+                            }
+                            if ran < par_run {
+                                if outcome.timed_out && Instant::now() >= deadline {
+                                    return finish_codemode_result(
+                                        ToolResult::error(timeout_message),
+                                        taint,
+                                    );
+                                }
+                                let fallback_msg = if outcome.timed_out {
+                                    timeout_message
+                                } else {
+                                    "batch call skipped after earlier batch stop"
+                                };
+                                for _ in ran..par_run {
+                                    results.push(format_codemode_result(&ToolResult::error(
+                                        fallback_msg,
+                                    )));
+                                }
+                            }
+                            i += par_run;
+                            continue;
+                        }
+
+                        let proposed = &calls[i];
                         let inner_res = dispatch_codemode_inner_call(
                             outer,
                             &proposed.name,
-                            proposed.arguments,
+                            proposed.arguments.clone(),
                             sandbox,
                             registry,
                             esc,
@@ -1161,6 +1249,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                             return finish_codemode_result(inner_res, taint);
                         }
                         results.push(format_codemode_result(&inner_res));
+                        i += 1;
                     }
                     let tools = registry
                         .codemode_catalog()
@@ -1176,6 +1265,37 @@ fn run_codemode_in_call<'a, 'e: 'a>(
             }
         }
     })
+}
+
+fn is_codemode_batch_parallel_eligible(registry: &ToolRegistry, name: &str) -> bool {
+    name != "codemode"
+        && registry.is_codemode_callable(name)
+        && can_parallelize_name(registry, name)
+}
+
+fn merge_codemode_inner_outcome(
+    outcome: &mut CallOutcome,
+    inner_outcome: CallOutcome,
+    taint: &mut crate::provider::Provenance,
+) -> ToolResult {
+    outcome.audit.extend(inner_outcome.audit);
+    outcome
+        .denied_attempt_audit
+        .extend(inner_outcome.denied_attempt_audit);
+    outcome.proxy_audit.extend(inner_outcome.proxy_audit);
+    outcome.proxy_events.extend(inner_outcome.proxy_events);
+    outcome
+        .denied_attempt_proxy_events
+        .extend(inner_outcome.denied_attempt_proxy_events);
+    outcome.escalations.extend(inner_outcome.escalations);
+    if inner_outcome.timed_out {
+        outcome.timed_out = true;
+    }
+    if let Some(reason) = inner_outcome.terminated {
+        outcome.terminated = Some(reason);
+    }
+    crate::tools::codemode::merge_provenance(taint, &inner_outcome.result.provenance);
+    inner_outcome.result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1266,24 +1386,7 @@ async fn dispatch_codemode_inner_call<'e>(
     )
     .await;
 
-    outcome.audit.extend(inner_outcome.audit);
-    outcome
-        .denied_attempt_audit
-        .extend(inner_outcome.denied_attempt_audit);
-    outcome.proxy_audit.extend(inner_outcome.proxy_audit);
-    outcome.proxy_events.extend(inner_outcome.proxy_events);
-    outcome
-        .denied_attempt_proxy_events
-        .extend(inner_outcome.denied_attempt_proxy_events);
-    outcome.escalations.extend(inner_outcome.escalations);
-    if inner_outcome.timed_out {
-        outcome.timed_out = true;
-    }
-    if let Some(reason) = inner_outcome.terminated {
-        outcome.terminated = Some(reason);
-    }
-    merge_provenance(taint, &inner_outcome.result.provenance);
-    inner_outcome.result
+    merge_codemode_inner_outcome(outcome, inner_outcome, taint)
 }
 
 /// Time left before `deadline`.

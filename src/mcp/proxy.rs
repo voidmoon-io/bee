@@ -11,14 +11,25 @@ use async_trait::async_trait;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, Tool as RmcpTool,
+    ToolAnnotations,
 };
 use rmcp::service::{Peer, RoleClient, ServiceError};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::provider::ToolSchema;
+use crate::provider::{media, Attachment, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::tools::{Tool, ToolResult};
+
+use super::transport::StderrTail;
+
+/// How long to wait for a crashing stdio child's stderr pipe to flush on error diagnostics.
+const STDERR_SETTLE_WAIT: Duration = Duration::from_millis(50);
+
+/// Whether MCP `ToolAnnotations` declare a read-only, non-destructive tool.
+pub fn is_read_only_annotation(annotations: Option<&ToolAnnotations>) -> bool {
+    annotations.is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true))
+}
 
 /// Upper bounds when `mcp__{server}__list_resources` paginates all pages automatically.
 const RESOURCE_LIST_PAGES: usize = 32;
@@ -50,7 +61,31 @@ fn json_value_kind(v: &Value) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn peer_error_to_tool_result(server: &str, tool_name: &str, err: ServiceError) -> ToolResult {
+    peer_error_to_tool_result_with_suffix(server, tool_name, err, "")
+}
+
+async fn peer_error_to_tool_result_with_stderr(
+    server: &str,
+    tool_name: &str,
+    err: ServiceError,
+    stderr: Option<&StderrTail>,
+) -> ToolResult {
+    let suffix = match (&err, stderr) {
+        (ServiceError::McpError(_), _) => String::new(),
+        (_, Some(tail)) => tail.format_suffix_settled(STDERR_SETTLE_WAIT).await,
+        (_, None) => String::new(),
+    };
+    peer_error_to_tool_result_with_suffix(server, tool_name, err, &suffix)
+}
+
+fn peer_error_to_tool_result_with_suffix(
+    server: &str,
+    tool_name: &str,
+    err: ServiceError,
+    stderr_suffix: &str,
+) -> ToolResult {
     let msg = if super::oauth::is_auth_failure(&err) {
         format!(
             "MCP server '{server}' rejected its sign-in (expired or revoked) — {}",
@@ -62,12 +97,14 @@ fn peer_error_to_tool_result(server: &str, tool_name: &str, err: ServiceError) -
             ServiceError::McpError(_) => format!("MCP tool '{tool_name}': {err}"),
             ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
                 return outcome_unknown(format!(
-                    "MCP server '{server}' disconnected before '{tool_name}' replied"
+                    "MCP server '{server}' disconnected before '{tool_name}' replied{stderr_suffix}"
                 ));
             }
             // Cancelled, timed out, or an unreadable reply: the request was sent and nothing
             // says what the server did with it.
-            _ => return outcome_unknown(format!("MCP tool '{tool_name}': {err}")),
+            _ => {
+                return outcome_unknown(format!("MCP tool '{tool_name}': {err}{stderr_suffix}"));
+            }
         }
     };
     ToolResult::error(msg)
@@ -106,15 +143,97 @@ fn content_kind(b: &ContentBlock) -> &'static str {
 }
 
 /// Map an rmcp [`CallToolResult`] into bee's [`ToolResult`] (T009): flatten text blocks into
-/// `content`, mark non-text blocks, fall back to `structured_content`, carry `is_error`, and apply
-/// the same output cap as built-in tools (FR-038/SC-024).
+/// `content`, map supported multimodal image/PDF blocks onto `ToolResult::attachments` (respecting
+/// [`media::MAX_MEDIA_BYTES`]), mark unsupported non-text blocks, fall back to `structured_content`,
+/// carry `is_error`, and apply the same output cap as built-in tools (FR-038/SC-024).
 pub fn call_tool_result_to_tool_result(res: CallToolResult, cap: usize) -> ToolResult {
     let is_error = res.is_error.unwrap_or(false);
     let mut parts: Vec<String> = Vec::with_capacity(res.content.len());
+    let mut attachments: Vec<Attachment> = Vec::new();
+    let mut remaining_media = media::MAX_MEDIA_BYTES;
+
     for block in &res.content {
-        match block.as_text() {
-            Some(t) => parts.push(t.text.clone()),
-            None => parts.push(format!("[non-text content: {}]", content_kind(block))),
+        match block {
+            ContentBlock::Text(t) => parts.push(t.text.clone()),
+            ContentBlock::Image(img) => {
+                match media::base64_decode_bounded(&img.data, remaining_media) {
+                    Ok(bytes) => {
+                        if let Some(kind) = media::detect_magic(&bytes).filter(|k| k.is_image()) {
+                            remaining_media = remaining_media.saturating_sub(bytes.len());
+                            let name = format!("mcp-image-{}", attachments.len() + 1);
+                            parts.push(media::describe_bytes(kind, &name, &bytes));
+                            attachments.push(Attachment {
+                                kind,
+                                data_base64: media::base64_encode(&bytes),
+                                byte_len: bytes.len(),
+                                name: Some(name),
+                            });
+                        } else {
+                            parts.push(format!(
+                                "[non-text content: image ({}, unsupported format)]",
+                                img.mime_type
+                            ));
+                        }
+                    }
+                    Err(media::Base64Error::TooLarge { .. }) => {
+                        parts.push(format!(
+                            "[image omitted: exceeds {}-byte media limit]",
+                            media::MAX_MEDIA_BYTES
+                        ));
+                    }
+                    Err(media::Base64Error::Invalid) => {
+                        parts.push("[image omitted: invalid base64 payload]".to_string());
+                    }
+                }
+            }
+            ContentBlock::Audio(audio) => {
+                if audio.mime_type.is_empty() {
+                    parts.push("[non-text content: audio]".to_string());
+                } else {
+                    parts.push(format!("[non-text content: audio ({})]", audio.mime_type));
+                }
+            }
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                ResourceContents::TextResourceContents { text, .. } => parts.push(text.clone()),
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type,
+                    blob,
+                    ..
+                } => match media::base64_decode_bounded(blob, remaining_media) {
+                    Ok(bytes) => {
+                        if let Some(kind) = media::detect_magic(&bytes) {
+                            remaining_media = remaining_media.saturating_sub(bytes.len());
+                            parts.push(media::describe_bytes(kind, uri, &bytes));
+                            attachments.push(Attachment {
+                                kind,
+                                data_base64: media::base64_encode(&bytes),
+                                byte_len: bytes.len(),
+                                name: Some(uri.clone()),
+                            });
+                        } else {
+                            let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+                            parts.push(format!(
+                                "[binary resource: {uri} ({mime}, {} bytes)]",
+                                bytes.len()
+                            ));
+                        }
+                    }
+                    Err(media::Base64Error::TooLarge { .. }) => {
+                        parts.push(format!(
+                            "[binary resource omitted: {uri} exceeds {}-byte media limit]",
+                            media::MAX_MEDIA_BYTES
+                        ));
+                    }
+                    Err(media::Base64Error::Invalid) => {
+                        parts.push(format!(
+                            "[binary resource omitted: {uri} has invalid base64 payload]"
+                        ));
+                    }
+                },
+                _ => parts.push("[non-text content: resource]".to_string()),
+            },
+            other => parts.push(format!("[non-text content: {}]", content_kind(other))),
         }
     }
     let mut text = parts.join("\n");
@@ -124,7 +243,9 @@ pub fn call_tool_result_to_tool_result(res: CallToolResult, cap: usize) -> ToolR
         }
     }
     // Reuse the built-in truncation path so MCP results cap identically (FR-015/FR-038).
-    crate::transcript::tool_result_from_output(text, None, is_error, cap)
+    let mut out = crate::transcript::tool_result_from_output(text, None, is_error, cap);
+    out.attachments = attachments;
+    out
 }
 
 /// Map an rmcp [`ReadResourceResult`] into bee's [`ToolResult`], flattening text contents and
@@ -214,6 +335,12 @@ pub struct McpToolProxy {
     schema: ToolSchema,
     peer: Peer<RoleClient>,
     timeout: Duration,
+    /// True when the MCP server advertised `read_only_hint == Some(true)` (and not destructive).
+    read_only: bool,
+    /// True for remote HTTP/SSE MCP transports (which do not share a stdio server `tgid`).
+    remote: bool,
+    /// Optional bounded stderr tail for stdio MCP servers.
+    stderr: Option<StderrTail>,
 }
 
 impl McpToolProxy {
@@ -234,7 +361,34 @@ impl McpToolProxy {
             schema,
             peer,
             timeout,
+            read_only: false,
+            remote: false,
+            stderr: None,
         }
+    }
+
+    /// Mark whether this proxy's MCP tool is read-only (from [`is_read_only_annotation`]).
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Apply MCP [`ToolAnnotations`] hints (`read_only_hint == Some(true)` and not destructive).
+    pub fn with_annotations(mut self, annotations: Option<&ToolAnnotations>) -> Self {
+        self.read_only = is_read_only_annotation(annotations);
+        self
+    }
+
+    /// Mark whether this proxy talks to a remote (non-stdio) MCP transport.
+    pub fn with_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// Attach the owning stdio server's bounded stderr tail for disconnect/timeout diagnostics.
+    pub fn with_stderr(mut self, stderr: Option<StderrTail>) -> Self {
+        self.stderr = stderr;
+        self
     }
 }
 
@@ -245,11 +399,19 @@ impl Tool for McpToolProxy {
     }
 
     fn effect_class(&self) -> crate::tools::EffectClass {
-        crate::tools::EffectClass::ExternalEffect
+        if self.read_only {
+            crate::tools::EffectClass::PureRead
+        } else {
+            crate::tools::EffectClass::ExternalEffect
+        }
     }
 
     fn mcp_server(&self) -> Option<&str> {
         Some(&self.server)
+    }
+
+    fn is_stdio_mcp(&self) -> bool {
+        !self.remote
     }
 
     fn schema(&self) -> ToolSchema {
@@ -280,12 +442,26 @@ impl Tool for McpToolProxy {
                         source: format!("mcp:{}", self.server),
                     })
             }
-            Ok(Err(e)) => peer_error_to_tool_result(&self.server, self.name, e),
-            Err(_) => outcome_unknown(format!(
-                "MCP tool '{}': no reply after {}s",
-                self.name,
-                self.timeout.as_secs()
-            )),
+            Ok(Err(e)) => {
+                peer_error_to_tool_result_with_stderr(
+                    &self.server,
+                    self.name,
+                    e,
+                    self.stderr.as_ref(),
+                )
+                .await
+            }
+            Err(_) => {
+                let suffix = match &self.stderr {
+                    Some(tail) => tail.format_suffix_settled(STDERR_SETTLE_WAIT).await,
+                    None => String::new(),
+                };
+                outcome_unknown(format!(
+                    "MCP tool '{}': no reply after {}s{suffix}",
+                    self.name,
+                    self.timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -298,6 +474,8 @@ pub struct McpListResourcesProxy {
     schema: ToolSchema,
     peer: Peer<RoleClient>,
     timeout: Duration,
+    remote: bool,
+    stderr: Option<StderrTail>,
 }
 
 impl McpListResourcesProxy {
@@ -324,7 +502,19 @@ impl McpListResourcesProxy {
             schema,
             peer,
             timeout,
+            remote: false,
+            stderr: None,
         }
+    }
+
+    pub fn with_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    pub fn with_stderr(mut self, stderr: Option<StderrTail>) -> Self {
+        self.stderr = stderr;
+        self
     }
 
     async fn fetch_resources(&self, cursor: Option<String>) -> Result<ToolResult, ServiceError> {
@@ -390,6 +580,10 @@ impl Tool for McpListResourcesProxy {
         Some(&self.server)
     }
 
+    fn is_stdio_mcp(&self) -> bool {
+        !self.remote
+    }
+
     fn is_parallel_safe(&self) -> bool {
         true
     }
@@ -439,12 +633,26 @@ impl Tool for McpListResourcesProxy {
             Ok(Ok(res)) => res.with_provenance(crate::provider::Provenance::Remote {
                 source: format!("mcp:{}", self.server),
             }),
-            Ok(Err(e)) => peer_error_to_tool_result(&self.server, self.name, e),
-            Err(_) => ToolResult::error(format!(
-                "MCP tool '{}': timed out after {}s",
-                self.name,
-                self.timeout.as_secs()
-            )),
+            Ok(Err(e)) => {
+                peer_error_to_tool_result_with_stderr(
+                    &self.server,
+                    self.name,
+                    e,
+                    self.stderr.as_ref(),
+                )
+                .await
+            }
+            Err(_) => {
+                let suffix = match &self.stderr {
+                    Some(tail) => tail.format_suffix_settled(STDERR_SETTLE_WAIT).await,
+                    None => String::new(),
+                };
+                outcome_unknown(format!(
+                    "MCP tool '{}': timed out after {}s{suffix}",
+                    self.name,
+                    self.timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -457,6 +665,8 @@ pub struct McpReadResourceProxy {
     schema: ToolSchema,
     peer: Peer<RoleClient>,
     timeout: Duration,
+    remote: bool,
+    stderr: Option<StderrTail>,
 }
 
 impl McpReadResourceProxy {
@@ -487,7 +697,19 @@ impl McpReadResourceProxy {
             schema,
             peer,
             timeout,
+            remote: false,
+            stderr: None,
         }
+    }
+
+    pub fn with_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    pub fn with_stderr(mut self, stderr: Option<StderrTail>) -> Self {
+        self.stderr = stderr;
+        self
     }
 }
 
@@ -503,6 +725,10 @@ impl Tool for McpReadResourceProxy {
 
     fn mcp_server(&self) -> Option<&str> {
         Some(&self.server)
+    }
+
+    fn is_stdio_mcp(&self) -> bool {
+        !self.remote
     }
 
     fn is_parallel_safe(&self) -> bool {
@@ -553,12 +779,26 @@ impl Tool for McpReadResourceProxy {
                         source: format!("mcp:{}", self.server),
                     })
             }
-            Ok(Err(e)) => peer_error_to_tool_result(&self.server, self.name, e),
-            Err(_) => ToolResult::error(format!(
-                "MCP tool '{}': timed out after {}s",
-                self.name,
-                self.timeout.as_secs()
-            )),
+            Ok(Err(e)) => {
+                peer_error_to_tool_result_with_stderr(
+                    &self.server,
+                    self.name,
+                    e,
+                    self.stderr.as_ref(),
+                )
+                .await
+            }
+            Err(_) => {
+                let suffix = match &self.stderr {
+                    Some(tail) => tail.format_suffix_settled(STDERR_SETTLE_WAIT).await,
+                    None => String::new(),
+                };
+                outcome_unknown(format!(
+                    "MCP tool '{}': timed out after {}s{suffix}",
+                    self.name,
+                    self.timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -681,5 +921,210 @@ mod tests {
         assert_eq!(v["resources"][0]["name"], "Alpha");
         assert_eq!(v["resources"][0]["description"], "First memo");
         assert_eq!(v["next_cursor"], "c2");
+    }
+
+    #[test]
+    fn maps_image_audio_and_embedded_pdf_blocks_within_media_budget() {
+        // Minimal valid PNG header (24 bytes with 2x3 IHDR).
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&3u32.to_be_bytes());
+        let png_b64 = media::base64_encode(&png);
+
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n";
+        let pdf_b64 = media::base64_encode(pdf);
+
+        let res = CallToolResult::success(vec![
+            ContentBlock::text("screenshot attached"),
+            ContentBlock::image(png_b64.clone(), "image/png"),
+            ContentBlock::audio("AAAA", "audio/wav"),
+            ContentBlock::resource(ResourceContents::BlobResourceContents {
+                uri: "doc://report.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                blob: pdf_b64.clone(),
+                meta: None,
+            }),
+        ]);
+        let tr = call_tool_result_to_tool_result(res, 4096);
+        assert!(!tr.is_error);
+        assert_eq!(tr.attachments.len(), 2);
+        assert_eq!(tr.attachments[0].kind, crate::provider::MediaKind::ImagePng);
+        assert_eq!(tr.attachments[0].byte_len, png.len());
+        assert_eq!(tr.attachments[0].data_base64, png_b64);
+        assert_eq!(tr.attachments[1].kind, crate::provider::MediaKind::Pdf);
+        assert_eq!(tr.attachments[1].name.as_deref(), Some("doc://report.pdf"));
+        assert!(tr.content.contains("screenshot attached"), "{}", tr.content);
+        assert!(tr.content.contains("2x3"), "{}", tr.content);
+        assert!(
+            tr.content.contains("[non-text content: audio (audio/wav)]"),
+            "{}",
+            tr.content
+        );
+
+        // Oversized image exceeding MAX_MEDIA_BYTES is omitted instead of attached.
+        let huge = vec![0u8; media::MAX_MEDIA_BYTES + 16];
+        let huge_res = CallToolResult::success(vec![ContentBlock::image(
+            media::base64_encode(&huge),
+            "image/png",
+        )]);
+        let huge_tr = call_tool_result_to_tool_result(huge_res, 4096);
+        assert!(huge_tr.attachments.is_empty());
+        assert!(
+            huge_tr.content.contains("exceeds"),
+            "expected budget omission note: {}",
+            huge_tr.content
+        );
+    }
+
+    #[test]
+    fn read_only_annotations_respect_destructive_guard() {
+        let ro = ToolAnnotations::new().read_only(true);
+        assert!(is_read_only_annotation(Some(&ro)));
+
+        let ro_destructive = ToolAnnotations::new().read_only(true).destructive(true);
+        assert!(!is_read_only_annotation(Some(&ro_destructive)));
+
+        let rw = ToolAnnotations::new().read_only(false);
+        assert!(!is_read_only_annotation(Some(&rw)));
+        assert!(!is_read_only_annotation(None));
+    }
+
+    #[tokio::test]
+    async fn remote_read_only_mcp_can_parallelize_and_resource_timeouts_are_outcome_unknown() {
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = v.get("id") else { continue };
+                if v["method"] == "initialize" {
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {}, "resources": {} },
+                            "serverInfo": { "name": "stall-srv", "version": "1.0" }
+                        }
+                    });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                }
+                // Deliberately ignore resources/list and resources/read so they time out.
+            }
+        });
+
+        let svc = ().serve(client).await.unwrap();
+        let peer = svc.peer().clone();
+
+        let schema = |n: &str| ToolSchema {
+            name: n.into(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+        };
+        let mut reg = crate::tools::ToolRegistry::new();
+        reg.insert(Box::new(
+            McpToolProxy::new(
+                "rem",
+                "get".into(),
+                schema("mcp__rem__get"),
+                peer.clone(),
+                Duration::from_secs(1),
+            )
+            .with_annotations(Some(&ToolAnnotations::new().read_only(true)))
+            .with_remote(true),
+        ));
+        reg.insert(Box::new(
+            McpToolProxy::new(
+                "rem",
+                "mutate".into(),
+                schema("mcp__rem__mutate"),
+                peer.clone(),
+                Duration::from_secs(1),
+            )
+            .with_remote(true),
+        ));
+        reg.insert(Box::new(
+            McpToolProxy::new(
+                "loc",
+                "get".into(),
+                schema("mcp__loc__get"),
+                peer.clone(),
+                Duration::from_secs(1),
+            )
+            .with_annotations(Some(&ToolAnnotations::new().read_only(true)))
+            .with_remote(false),
+        ));
+        reg.insert(Box::new(
+            McpListResourcesProxy::new("rem", peer.clone(), Duration::from_millis(50))
+                .with_remote(true),
+        ));
+        reg.insert(Box::new(
+            McpReadResourceProxy::new("rem", peer.clone(), Duration::from_millis(50))
+                .with_remote(true),
+        ));
+        reg.insert(Box::new(
+            McpListResourcesProxy::new("loc", peer.clone(), Duration::from_millis(50))
+                .with_remote(false),
+        ));
+
+        let tc = |name: &str| crate::provider::ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: json!({}),
+            signature: None,
+        };
+        assert!(crate::call::can_parallelize(&reg, &tc("mcp__rem__get")));
+        assert!(crate::call::can_parallelize(
+            &reg,
+            &tc("mcp__rem__list_resources")
+        ));
+        assert!(crate::call::can_parallelize(
+            &reg,
+            &tc("mcp__rem__read_resource")
+        ));
+        assert!(!crate::call::can_parallelize(&reg, &tc("mcp__rem__mutate")));
+        assert!(!crate::call::can_parallelize(&reg, &tc("mcp__loc__get")));
+        assert!(!crate::call::can_parallelize(
+            &reg,
+            &tc("mcp__loc__list_resources")
+        ));
+
+        let sb = Sandbox::host(vec![]);
+        let list_res = reg.execute(&tc("mcp__rem__list_resources"), &sb).await;
+        assert!(list_res.is_error);
+        assert_eq!(
+            kind(&list_res),
+            Some(crate::tools::ToolFailureKind::OutcomeUnknown),
+            "{}",
+            list_res.content
+        );
+
+        let read_res = reg
+            .execute(
+                &crate::provider::ToolCall {
+                    id: "c2".into(),
+                    name: "mcp__rem__read_resource".into(),
+                    arguments: json!({"uri": "memo://x"}),
+                    signature: None,
+                },
+                &sb,
+            )
+            .await;
+        assert!(read_res.is_error);
+        assert_eq!(
+            kind(&read_res),
+            Some(crate::tools::ToolFailureKind::OutcomeUnknown),
+            "{}",
+            read_res.content
+        );
+
+        let _ = svc.cancel().await;
     }
 }

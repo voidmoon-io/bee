@@ -535,18 +535,33 @@ impl GhRead {
                 Ok(github::render_issue(&issue, &comments, capped))
             }
             GhRef::Commit { owner, repo, sha } => {
-                let resp = self
-                    .0
-                    .call(
-                        sandbox,
-                        vec![ApiRequest::get(
-                            Service::Github,
-                            format!("/repos/{owner}/{repo}/commits/{}", github::encode_path(sha)),
-                        )],
-                    )
-                    .await?;
-                let c = json_of(&resp[0], &format!("{owner}/{repo}@{sha}"))?;
-                Ok(github::render_commit(c, &format!("{owner}/{repo}")))
+                let mut reqs = vec![ApiRequest::get(
+                    Service::Github,
+                    format!("/repos/{owner}/{repo}/commits/{}", github::encode_path(sha)),
+                )];
+                // A name that is not a hex sha may be a tag: its release notes say more than the
+                // tagged commit's diff (often a changelog bump).
+                let maybe_tag = !github::looks_like_sha(sha);
+                if maybe_tag {
+                    reqs.push(ApiRequest::get(
+                        Service::Github,
+                        format!(
+                            "/repos/{owner}/{repo}/releases/tags/{}",
+                            github::encode_path(sha)
+                        ),
+                    ));
+                }
+                let resp = self.0.call(sandbox, reqs).await?;
+                let slug = format!("{owner}/{repo}");
+                let c = json_of(&resp[0], &format!("{slug}@{sha}"))?;
+                match resp
+                    .get(1)
+                    .filter(|r| r.is_success())
+                    .and_then(|r| r.json())
+                {
+                    Some(release) => Ok(github::render_tag_release(release, c, &slug)),
+                    None => Ok(github::render_commit(c, &slug)),
+                }
             }
             GhRef::File {
                 owner,
@@ -1924,6 +1939,100 @@ mod tests {
         assert!(out.summary.contains("o/.github:SECURITY.md"));
         assert!(out.summary.contains("Report to security@"));
         assert!(community_health_alternatives("o", "r", "src/a.rs").is_empty());
+    }
+
+    fn big_commit() -> Value {
+        let patch: String = (0..300).map(|i| format!("+line {i}\n")).collect();
+        json!({
+            "sha": "0123456789abcdef0123456789abcdef01234567",
+            "commit": {"message": "5.3.0\n\nrelease", "author": {"name": "D", "email": "d@x", "date": "2025-01-01T00:00:00Z"}},
+            "html_url": "u", "stats": {"additions": 1200, "deletions": 0}, "parents": [],
+            "files": (0..6).map(|i| json!({"filename": format!("f{i}.md"), "status": "modified",
+                "additions": 300, "deletions": 0, "patch": patch})).collect::<Vec<_>>()
+        })
+    }
+
+    async fn read(fake: Fake, target: &str) -> TypedOutput<Value> {
+        GhRead(api(Arc::new(fake)))
+            .execute(
+                ReadArgs {
+                    target: target.into(),
+                    offset: None,
+                    limit: None,
+                    include: None,
+                },
+                &ctx(),
+                &Sandbox::host(vec![]),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tag_with_a_release_reads_as_its_notes_not_the_diff() {
+        let mut fake = Fake::default();
+        fake.routes
+            .insert("/repos/o/r/commits/v5.3.0?".into(), ok(big_commit()));
+        fake.routes.insert(
+            "/repos/o/r/releases/tags/v5.3.0?".into(),
+            ok(json!({"tag_name": "v5.3.0", "name": "5.3.0", "body": "Fixes CVE-2024-0001 in the router.",
+                      "published_at": "2025-01-01T00:00:00Z", "author": {"login": "d"}, "html_url": "r"})),
+        );
+        let out = read(fake, "o/r@v5.3.0").await;
+        assert!(
+            out.summary.contains("Fixes CVE-2024-0001"),
+            "{}",
+            out.summary
+        );
+        assert!(out.summary.contains("## Tagged commit"));
+        assert!(out.summary.contains("o/r@0123456789ab"));
+        assert!(!out.summary.contains("```diff"));
+        assert_eq!(out.data["kind"], "release");
+        assert_eq!(out.data["commit"]["files"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_tag_without_a_release_shows_a_capped_diff_and_keeps_full_patches_in_data() {
+        let mut fake = Fake::default();
+        fake.routes
+            .insert("/repos/o/r/commits/v1?".into(), ok(big_commit()));
+        let out = read(fake, "o/r@v1").await;
+        assert_eq!(out.data["kind"], "commit");
+        assert!(out.summary.contains("_(180 more diff lines in this file)_"));
+        assert!(out.summary.contains("diffs of 1 more file(s) not shown"));
+        assert!(
+            out.summary
+                .lines()
+                .filter(|l| l.starts_with("+line"))
+                .count()
+                <= 600
+        );
+        let full = out.data["files"][5]["patch"].as_str().unwrap();
+        assert_eq!(full.lines().count(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_hex_sha_does_not_ask_for_a_release() {
+        let fake = Arc::new({
+            let mut f = Fake::default();
+            f.routes
+                .insert("/repos/o/r/commits/0123abc?".into(), ok(big_commit()));
+            f
+        });
+        GhRead(api(fake.clone()))
+            .execute(
+                ReadArgs {
+                    target: "o/r@0123abc".into(),
+                    offset: None,
+                    limit: None,
+                    include: None,
+                },
+                &ctx(),
+                &Sandbox::host(vec![]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

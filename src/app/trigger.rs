@@ -1,13 +1,13 @@
 //! `bee trigger` — deterministic cron & event workflows (MOON-344).
 //!
 //! Subcommands:
-//! - `bee trigger validate <file.toml>` — offline validation of cron/event, Monty syntax,
-//!   read-only probe tools, and policy/ceiling attenuation (`probe_policy ⊆ ceiling` and
-//!   `action_policy ⊆ ceiling`).
+//! - `bee trigger validate <file.toml>` — offline validation of cron/event, TypeScript/Python
+//!   probe syntax, read-only probe tools, and policy/ceiling attenuation (`probe_policy ⊆ ceiling`
+//!   and `action_policy ⊆ ceiling`).
 //! - `bee trigger tick <file.toml>` — one-shot evaluation suitable for cron/systemd timers or
-//!   event webhooks. Runs the Monty probe with **zero LLM calls**; constructs the provider model
-//!   and wakes the agent ONLY when the deterministic probe returns `wake = true` and passes
-//!   dedup/cooldown/rate-limit checks.
+//!   event webhooks. Runs the deterministic probe (TypeScript default, legacy Python) with **zero
+//!   LLM calls**; constructs the provider model and wakes the agent ONLY when the probe returns
+//!   `wake = true` and passes dedup/cooldown/rate-limit checks.
 //! - `bee trigger status <file.toml>` — prints persisted cursor state, consecutive failure counter,
 //!   and recent tick history.
 
@@ -38,8 +38,8 @@ pub struct TriggerArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum TriggerCmd {
-    /// Offline-validate a trigger spec: cron/event syntax, Monty script compilation, read-only
-    /// probe tools, and static policy + ceiling attenuation.
+    /// Offline-validate a trigger spec: cron/event syntax, probe script compilation (TypeScript
+    /// default / legacy Python), read-only probe tools, and static policy + ceiling attenuation.
     Validate {
         /// Path to the trigger TOML file.
         trigger: PathBuf,

@@ -220,12 +220,17 @@ fn glob_outcome(output: &str, truncated: bool) -> String {
 fn codemode_target(source: &str) -> String {
     let described = source.lines().map(str::trim).find_map(|l| {
         let text = l
-            .strip_prefix('#')
+            .strip_prefix("//")
+            .or_else(|| l.strip_prefix("/**"))
+            .or_else(|| l.strip_prefix("/*"))
+            .or_else(|| l.strip_prefix('#'))
             .or_else(|| l.strip_prefix("\"\"\""))
             .or_else(|| l.strip_prefix("'''"))?;
         let text = text
+            .trim_end_matches("*/")
             .trim_end_matches("\"\"\"")
             .trim_end_matches("'''")
+            .trim_start_matches('*')
             .trim();
         (!text.is_empty()).then(|| text.to_string())
     });
@@ -466,6 +471,16 @@ mod tests {
 
     #[test]
     fn codemode_uses_its_first_comment_else_its_size() {
+        let ts_line = json!({ "source": "// count the tests\nconst x = 1;\n" });
+        assert_eq!(
+            target("codemode", &ts_line).as_deref(),
+            Some("count the tests")
+        );
+        let ts_block = json!({ "source": "/* Find callers. */\nreturn 1;\n" });
+        assert_eq!(
+            target("codemode", &ts_block).as_deref(),
+            Some("Find callers.")
+        );
         let commented = json!({ "source": "# count the tests\nx = 1\n" });
         assert_eq!(
             target("codemode", &commented).as_deref(),

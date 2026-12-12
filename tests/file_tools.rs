@@ -485,7 +485,7 @@ mod codemode {
         fn info(&self, _: &str) {}
     }
 
-    fn model(source: String) -> MockModel {
+    fn model(source: String, language: Option<&'static str>) -> MockModel {
         MockModel::from_fn(move |c| {
             if c.messages
                 .iter()
@@ -493,10 +493,14 @@ mod codemode {
             {
                 Turn::text("done")
             } else {
+                let arguments = match language {
+                    Some(lang) => json!({ "source": source, "language": lang }),
+                    None => json!({ "source": source }),
+                };
                 Turn::calls(vec![ToolCall {
                     id: "outer".into(),
                     name: "codemode".into(),
-                    arguments: json!({ "source": source, "language": "python" }),
+                    arguments,
                     signature: None,
                 }])
             }
@@ -555,7 +559,7 @@ mod codemode {
                 Some("go"),
                 "system",
                 limits,
-                &model(source),
+                &model(source, Some("python")),
                 &mut registry,
                 &mut bee::Sandbox::host(vec![]),
                 &Quiet,
@@ -585,6 +589,106 @@ mod codemode {
         assert_eq!(
             value["value"],
             json!([false, false, true, false, true, true, false, true, true, true]),
+            "{value}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("n.txt")).unwrap(),
+            "new\ntail\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typescript_script_uses_every_file_tool_with_structured_results() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("f.txt");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let p = json!(path);
+        let n = json!(root.path().join("n.txt"));
+        let d = json!(root.path());
+        let source = format!(
+            r#"// exercise every file tool in TypeScript
+const e = await tools.edit_file({{ path: {p}, old_string: "beta", new_string: "BETA" }});
+const r = await tools.read_file({{ path: {p}, offset: 2, limit: 1 }});
+const m = await tools.edit_file({{ path: {p}, old_string: "nope", new_string: "x" }});
+const w = await tools.write_file({{ path: {n}, content: "new" }});
+const l = await tools.list_directory({{ path: {d} }});
+const s1 = await tools.ensure_line({{ path: {n}, line: "tail", insert_after: "EOF" }});
+const s2 = await tools.ensure_line({{ path: {n}, line: "tail", insert_after: "EOF" }});
+return [
+  e.ok && e.changed === true,
+  r.ok && r.text.includes("BETA") && !r.text.includes("alpha") && r.data.next_offset === 3,
+  m.is_error,
+  w.ok && w.changed === true,
+  l.ok && l.data.entries.includes("n.txt"),
+  s1.ok && s1.changed === true,
+  s2.ok && s2.changed === false,
+];
+"#
+        );
+        let session = Session::open_observed(
+            root.path().join("session"),
+            SessionId("file-tools-ts".into()),
+            "config".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut registry = bee::tools::registry_for(
+            &bee::tools::DEFAULT_TOOLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            None,
+        );
+        registry.enable_evidence(session.evidence());
+        let limits = Limits {
+            turns: 4,
+            tool_calls: 10,
+            timeout_ms: 30_000,
+            tool_timeout_ms: 10_000,
+            model_attempts: 2,
+        };
+        let (report, _) = session
+            .run(
+                "request",
+                Some("go"),
+                "system",
+                limits,
+                &model(source, None),
+                &mut registry,
+                &mut bee::Sandbox::host(vec![]),
+                &Quiet,
+                None,
+            )
+            .await
+            .unwrap();
+        let calls = &report.turns[0].calls;
+        let names: Vec<_> = calls.iter().map(|c| c.call.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "edit_file",
+                "read_file",
+                "edit_file",
+                "write_file",
+                "list_directory",
+                "ensure_line",
+                "ensure_line",
+                "codemode"
+            ]
+        );
+        assert!(calls[..7]
+            .iter()
+            .all(|c| c.parent_call_id.as_deref() == Some("outer")));
+        let value: serde_json::Value = serde_json::from_str(&calls[7].result.content).unwrap();
+        assert_eq!(
+            value["value"],
+            json!([true, true, true, true, true, true, true]),
             "{value}"
         );
         assert_eq!(

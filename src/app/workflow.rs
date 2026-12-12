@@ -2,8 +2,8 @@
 //!
 //! Subcommands:
 //! - `bee workflow validate <path>` — offline validation of DAG/FSM soundness, typed output
-//!   schemas, Monty script compilation, feature/tool availability, and static policy attenuation
-//!   (`stage_policy ⊆ parent`) before any kernel scope or LLM client exists.
+//!   schemas, TypeScript/Python script compilation, feature/tool availability, and static policy
+//!   attenuation (`stage_policy ⊆ parent`) before any kernel scope or LLM client exists.
 //! - `bee workflow run <path>` — execute a validated workflow with zero-LLM deterministic stages,
 //!   attenuated subagent stages, bounded `foreach` fan-out, shared `Budget` + `SpendCap`, and
 //!   atomic stage checkpoints for crash/`--resume`.
@@ -33,7 +33,8 @@ pub struct WorkflowArgs {
 #[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
     /// Offline-validate a workflow TOML (or directory containing `workflow.toml`): DAG soundness,
-    /// Monty scripts, tool/feature availability, and static policy attenuation (`stage ⊆ parent`).
+    /// deterministic scripts (TypeScript default / legacy Python), tool/feature availability, and
+    /// static policy attenuation (`stage ⊆ parent`).
     Validate {
         /// Path to `workflow.toml` or a directory containing `workflow.toml`.
         workflow: PathBuf,

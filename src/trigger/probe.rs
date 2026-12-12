@@ -254,14 +254,14 @@ async fn execute_probe_call(
         receipt_id: tool_result.receipt_id.clone(),
         provenance: tool_result.provenance.clone(),
     });
-    serde_json::to_value(&tool_result).map_err(|e| ProbeError::Script(e.to_string()))
+    Ok(crate::tools::runtime::format_codemode_result(&tool_result))
 }
 
-/// Strictly parse and validate the Monty script's final dict into a [`ProbeVerdict`].
+/// Strictly parse and validate the probe script's final JSON object into a [`ProbeVerdict`].
 pub fn parse_verdict(value: Value) -> Result<ProbeVerdict, ProbeError> {
     if value.is_null() {
         return Err(ProbeError::InvalidVerdict(
-            "probe returned None; end the script with a dict expression (e.g. `verdict` after an if/else block)"
+            "probe returned null; return an object verdict (e.g. `return { wake: false }` in TypeScript or a trailing dict expression in Python)"
                 .into(),
         ));
     }

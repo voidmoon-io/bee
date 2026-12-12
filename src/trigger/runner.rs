@@ -18,13 +18,18 @@ use crate::workflow::{
 use super::cron::CronSchedule;
 use super::probe::{run_probe, ProbeRunConfig, ProbeToolCall};
 use super::spec::TriggerSpec;
-use super::store::{TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore};
+use super::store::{
+    DeadLetterEntry, TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore,
+};
 
 /// Options for one [`tick`] evaluation.
 #[derive(Debug, Clone)]
 pub struct TickOptions {
     /// Timestamp at which to evaluate the cron schedule, cooldowns, and rate window.
     pub now: OffsetDateTime,
+    /// Optional expected event name (e.g. `"github.release"`). When set, [`tick`] fails closed
+    /// unless `spec.trigger.event == Some(event_name)`.
+    pub event_name: Option<String>,
     /// Optional event payload (for `event = "..."` triggers, or passed through on `--event-*`).
     pub event: Option<Value>,
     /// Bypass the cron schedule check and run the probe immediately.
@@ -39,6 +44,7 @@ impl Default for TickOptions {
     fn default() -> Self {
         Self {
             now: OffsetDateTime::now_utc(),
+            event_name: None,
             event: None,
             force: false,
             dry_run: false,
@@ -217,6 +223,10 @@ pub struct TickReport {
     pub probe_receipts: Vec<String>,
     pub consecutive_failures: u32,
     pub failure_alert: bool,
+    /// True when the event payload for this tick was persisted to `dlq.jsonl` (event-driven
+    /// `ProbeFailed`, `WakeFailed`, or `Suppressed` by `rate_limit`).
+    #[serde(default)]
+    pub dead_lettered: bool,
 }
 
 /// Generate a fresh 96-bit base64url-safe nonce for `<untrusted-data>` wake envelopes.
@@ -322,6 +332,17 @@ where
     let now_unix = opts.now.unix_timestamp();
     let now_minute = now_unix.div_euclid(60);
     let is_scheduled = spec.trigger.schedule.is_some();
+    let is_event_tick = spec.trigger.event.is_some() || opts.event.is_some();
+
+    // Enforce explicit event-name matching fail-closed before touching state or running the probe.
+    if let Some(incoming_event) = opts.event_name.as_deref() {
+        if spec.trigger.event.as_deref() != Some(incoming_event) {
+            return Err(format!(
+                "trigger '{}' expects event {:?}, got '{incoming_event}'",
+                spec.trigger.name, spec.trigger.event
+            ));
+        }
+    }
 
     // 0. Serialize ticks for this trigger across processes and concurrent tasks.
     let lock_store = store.clone();
@@ -342,6 +363,7 @@ where
             probe_receipts: vec![],
             consecutive_failures: state.consecutive_failures,
             failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
+            dead_lettered: false,
         });
     }
 
@@ -377,6 +399,7 @@ where
             }
             state.last_outcome = Some(TickOutcomeKind::ProbeFailed);
             let failure_alert = state.consecutive_failures >= spec.trigger.failure_alert_after;
+            let mut dead_lettered = false;
             if !opts.dry_run {
                 store.save_state(&state)?;
                 store.append_history(&TickHistoryEntry {
@@ -397,6 +420,22 @@ where
                     workflow_run_id: None,
                     workflow_status: None,
                 })?;
+                if is_event_tick {
+                    store.append_dlq(&DeadLetterEntry {
+                        timestamp_unix: now_unix,
+                        trigger: spec.trigger.name.clone(),
+                        event_name: opts
+                            .event_name
+                            .clone()
+                            .or_else(|| spec.trigger.event.clone()),
+                        reason: "probe_failed".into(),
+                        error: Some(error.clone()),
+                        dedup_key: None,
+                        event_payload: opts.event.clone(),
+                        probe_payload: None,
+                    })?;
+                    dead_lettered = true;
+                }
             }
             return Ok(TickReport {
                 trigger: spec.trigger.name.clone(),
@@ -412,6 +451,7 @@ where
                 probe_receipts: vec![],
                 consecutive_failures: state.consecutive_failures,
                 failure_alert,
+                dead_lettered,
             });
         }
     };
@@ -470,6 +510,7 @@ where
             probe_receipts,
             consecutive_failures: 0,
             failure_alert: false,
+            dead_lettered: false,
         });
     }
 
@@ -499,6 +540,7 @@ where
             state.cursor_state = next_state;
         }
         state.last_outcome = Some(TickOutcomeKind::Suppressed);
+        let mut dead_lettered = false;
         if !opts.dry_run {
             store.save_state(&state)?;
             store.append_history(&TickHistoryEntry {
@@ -519,6 +561,22 @@ where
                 workflow_run_id: None,
                 workflow_status: None,
             })?;
+            if by == "rate_limit" && is_event_tick {
+                store.append_dlq(&DeadLetterEntry {
+                    timestamp_unix: now_unix,
+                    trigger: spec.trigger.name.clone(),
+                    event_name: opts
+                        .event_name
+                        .clone()
+                        .or_else(|| spec.trigger.event.clone()),
+                    reason: "rate_limit".into(),
+                    error: None,
+                    dedup_key: probe_res.verdict.dedup_key.clone(),
+                    event_payload: opts.event.clone(),
+                    probe_payload: probe_res.verdict.payload.clone(),
+                })?;
+                dead_lettered = true;
+            }
         }
         return Ok(TickReport {
             trigger: spec.trigger.name.clone(),
@@ -534,6 +592,7 @@ where
             probe_receipts,
             consecutive_failures: 0,
             failure_alert: false,
+            dead_lettered,
         });
     }
 
@@ -562,6 +621,7 @@ where
             probe_receipts,
             consecutive_failures: 0,
             failure_alert: false,
+            dead_lettered: false,
         });
     }
 
@@ -603,6 +663,7 @@ where
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.last_outcome = Some(TickOutcomeKind::WakeFailed);
             let failure_alert = state.consecutive_failures >= spec.trigger.failure_alert_after;
+            let mut dead_lettered = false;
             store.save_state(&state)?;
             store.append_history(&TickHistoryEntry {
                 timestamp_unix: now_unix,
@@ -626,6 +687,22 @@ where
                 workflow_run_id: workflow_run_id.clone(),
                 workflow_status: workflow_status.clone(),
             })?;
+            if is_event_tick {
+                store.append_dlq(&DeadLetterEntry {
+                    timestamp_unix: now_unix,
+                    trigger: spec.trigger.name.clone(),
+                    event_name: opts
+                        .event_name
+                        .clone()
+                        .or_else(|| spec.trigger.event.clone()),
+                    reason: "wake_failed".into(),
+                    error: Some(error.clone()),
+                    dedup_key: probe_res.verdict.dedup_key.clone(),
+                    event_payload: opts.event.clone(),
+                    probe_payload: probe_res.verdict.payload.clone(),
+                })?;
+                dead_lettered = true;
+            }
             return Ok(TickReport {
                 trigger: spec.trigger.name.clone(),
                 timestamp_unix: now_unix,
@@ -644,6 +721,7 @@ where
                 probe_receipts,
                 consecutive_failures: state.consecutive_failures,
                 failure_alert,
+                dead_lettered,
             });
         }
     };
@@ -692,5 +770,6 @@ where
         probe_receipts,
         consecutive_failures: 0,
         failure_alert: false,
+        dead_lettered: false,
     })
 }

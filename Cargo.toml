@@ -191,9 +191,6 @@ sec = ["findings", "astgrep", "gitlog", "cvss", "scanners", "source", "repro"]
 intercept = [
     # The interceptor library (.scratch/comb).
     "dep:comb",
-    "dep:hyper",
-    "dep:hyper-util",
-    "dep:http-body-util",
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:webpki-roots",
@@ -265,7 +262,7 @@ bee-userspace = { workspace = true }
 
 rig-core = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "signal"] }
 async-trait = { workspace = true }
 async-stream = "0.3"
 futures-util = "0.3"
@@ -397,9 +394,11 @@ candle-transformers = "0.8"
 # worker uses them itself. hyper 1.x is the forwarded-traffic proxy (it preserves header case, R1);
 # the crypto provider is `aws-lc-rs`, matching what the lockfile already resolved.
 comb = { workspace = true, optional = true }
-hyper = { version = "1", features = ["http1", "server", "client"], optional = true }
-hyper-util = { version = "0.1", features = ["tokio"], optional = true }
-http-body-util = { version = "0.1", optional = true }
+# Already in Cargo.lock through rig-core's reqwest stack; declared directly in the application
+# package for the isolated trigger webhook ingress (`src/trigger/webhook.rs`) and proxy tooling.
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = { version = "0.1" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }

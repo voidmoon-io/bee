@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use bee_core::Policy;
+use bee_core::{Access, Policy};
 use bee_userspace::SystemResolver;
 use serde::Serialize;
 
@@ -254,24 +254,30 @@ fn validate_trigger_inner(
         }
     }
 
-    // 8. Policy loading, ceiling attenuation (`probe_policy ⊆ ceiling` and `action_policy ⊆ ceiling`,
-    //    or every workflow stage's `stage_policy ⊆ ceiling`), and static policy compilation
-    //    (zero kernel state touched).
+    // 8. Policy loading, read-only probe invariant, ceiling attenuation (`probe_policy ⊆ ceiling`
+    //    and `action_policy ⊆ ceiling`, or every workflow stage's `stage_policy ⊆ ceiling`), and
+    //    static policy compilation (zero kernel state touched).
     let mut probe_policy_name = None;
     let mut action_policy_name = None;
     if !opts.skip_policy_compile {
         let resolver = SystemResolver::current();
         let probe_path = spec.probe_policy_path();
-        match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver) {
+        match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver, true) {
             Ok(name) => probe_policy_name = Some(name),
-            Err(e) => errors.push(e),
+            Err(errs) => errors.extend(errs),
         }
         if spec.wake.workflow.is_none() {
             match spec.action_policy_path() {
                 Ok(action_path) => {
-                    match load_and_check_policy("wake.policy", &action_path, ceiling, &resolver) {
+                    match load_and_check_policy(
+                        "wake.policy",
+                        &action_path,
+                        ceiling,
+                        &resolver,
+                        false,
+                    ) {
                         Ok(name) => action_policy_name = Some(name),
-                        Err(e) => errors.push(e),
+                        Err(errs) => errors.extend(errs),
                     }
                 }
                 Err(e) => errors.push(e),
@@ -298,18 +304,48 @@ fn load_and_check_policy(
     path: &Path,
     ceiling: Option<&Policy>,
     resolver: &SystemResolver,
-) -> Result<String, String> {
-    let policy =
-        Policy::from_path(path).map_err(|e| format!("{label} '{}' error: {e}", path.display()))?;
+    require_read_only: bool,
+) -> Result<String, Vec<String>> {
+    let policy = Policy::from_path(path)
+        .map_err(|e| vec![format!("{label} '{}' error: {e}", path.display())])?;
+    let mut errs = Vec::new();
+    if require_read_only {
+        let write_paths: Vec<&str> = policy
+            .filesystem
+            .iter()
+            .filter_map(|(p, access)| (*access == Access::Write).then_some(p.as_str()))
+            .collect();
+        if !write_paths.is_empty() {
+            errs.push(format!(
+                "{label} '{}' must be read-only, but grants filesystem write access to: {}",
+                path.display(),
+                write_paths.join(", ")
+            ));
+        }
+    }
     let effective = match ceiling {
-        Some(parent) => parent
-            .derive(policy)
-            .map_err(|e| format!("{label} '{}' exceeds operator ceiling: {e}", path.display()))?,
-        None => policy,
+        Some(parent) => match parent.derive(policy) {
+            Ok(eff) => Some(eff),
+            Err(e) => {
+                errs.push(format!(
+                    "{label} '{}' exceeds operator ceiling: {e}",
+                    path.display()
+                ));
+                None
+            }
+        },
+        None => Some(policy),
     };
-    let name = effective.name.clone();
-    effective
-        .compile(resolver)
-        .map_err(|e| format!("{label} '{}' compile error: {e}", path.display()))?;
-    Ok(name)
+    let mut name = None;
+    if let Some(eff) = effective {
+        name = Some(eff.name.clone());
+        if let Err(e) = eff.compile(resolver) {
+            errs.push(format!("{label} '{}' compile error: {e}", path.display()));
+        }
+    }
+    if errs.is_empty() {
+        Ok(name.unwrap_or_default())
+    } else {
+        Err(errs)
+    }
 }

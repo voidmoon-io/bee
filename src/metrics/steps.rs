@@ -88,6 +88,9 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("symbols", StepClass::Analysis),
     ("git_log", StepClass::Analysis),
     ("web_fetch", StepClass::Analysis),
+    ("gh_read", StepClass::Analysis),
+    ("gh_list", StepClass::Analysis),
+    ("gh_search", StepClass::Analysis),
     ("scan", StepClass::Analysis),
     // See the module doc: the transcript cannot tell a `bash` call that touched the target.
     ("bash", StepClass::Analysis),

@@ -338,6 +338,12 @@ pub trait TypedTool: Send + Sync {
         None
     }
 
+    /// Crash-recovery contract. Defaults to the effect class's conservative default; pure reads
+    /// that may simply run again override it with `RetrySafe` (as `read_file` does).
+    fn durable_contract(&self) -> ToolContract {
+        self.effect_class().default_contract()
+    }
+
     async fn execute(
         &self,
         input: Self::Input,
@@ -368,7 +374,7 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
     }
 
     fn durable_contract(&self) -> ToolContract {
-        self.0.effect_class().default_contract()
+        self.0.durable_contract()
     }
 
     fn idempotency_key(&self, arguments: &Value) -> Option<String> {

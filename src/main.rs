@@ -175,6 +175,10 @@ enum Cmd {
     #[cfg(feature = "fetch")]
     #[command(hide = true)]
     FetchWorker,
+    /// Internal: run a batch of GitHub/Linear API calls (JSON on stdin, credential included) inside
+    /// the scope, so the kernel network policy mediates every socket and no other child sees the token.
+    #[command(hide = true)]
+    ForgeWorker,
     /// Internal: run a structural (tree-sitter) search and print `path:line:text`. Same seam as
     /// `search-worker` and for the same reason — the `ast_grep` tool execs this through the sandbox
     /// so the parse runs *inside the scope*, with every file it opens mediated by the LSM.
@@ -304,6 +308,11 @@ fn main() -> ExitCode {
         ),
         Cmd::SearchWorker(args) => cmd_search_worker(&args),
         Cmd::FileWorker => ExitCode::from(bee::fileops::run(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )),
+        Cmd::ForgeWorker => ExitCode::from(bee::forge::run_worker(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),

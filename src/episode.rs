@@ -1379,6 +1379,9 @@ fn write_with_parents(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 /// settings from the operator's own configuration.
 #[derive(Clone, Default)]
 pub struct EpisodeOptions {
+    /// One episode of a sequential `bee run --batch`: the session is built as a batch entry, so
+    /// it stays reproducible (no plugins).
+    pub batch: bool,
     /// `--http-scope-advisory`: run `[policy.http]` interception even though the kernel will not
     /// block (host mode, a build without `enforce`, or an observe-mode policy) — research R17.
     pub http_scope_advisory: bool,
@@ -1729,7 +1732,11 @@ pub(crate) fn spec_from_scenario(
         })
     });
     crate::session::SessionSpec {
-        entry: crate::session::EntryPoint::Headless,
+        entry: if eopts.batch {
+            crate::session::EntryPoint::Batch { concurrent: false }
+        } else {
+            crate::session::EntryPoint::Headless
+        },
         label: scenario.id.clone(),
         policy,
         ceiling,

@@ -376,6 +376,29 @@ async fn build_from(
     if !spec.models.ask.is_empty() {
         let _ = registry.register("ask_model");
     }
+    // 5b. Tier 1 script plugins (MOON-373). They add no capability: each may call only tools this
+    //     session already holds. A batch run stays reproducible without them.
+    if !matches!(spec.entry, EntryPoint::Batch { .. }) && crate::plugins::enabled() {
+        let (plugins, problems) = crate::plugins::discover(Some(&spec.workdir));
+        for p in problems {
+            report(&format!(
+                "plugin {}: not loaded — {}",
+                p.dir.display(),
+                p.reason
+            ));
+        }
+        for p in plugins {
+            if registry.contains(&p.name) {
+                report(&format!(
+                    "plugin {}: not loaded — a tool named `{}` is already registered",
+                    p.dir.display(),
+                    p.name
+                ));
+                continue;
+            }
+            registry.insert(Box::new(crate::plugins::PluginTool::new(p)));
+        }
+    }
 
     // 6. The escalation floor is the grant-widened policy, before it moves into the scope.
     let escalation = escalation(&spec, &grants.policy, &skills);

@@ -1,4 +1,8 @@
-#![cfg(all(feature = "durable-sessions", feature = "enforce"))]
+#![cfg(all(
+    feature = "durable-sessions",
+    feature = "enforce",
+    feature = "legacy-python"
+))]
 //! Real BPF-LSM tests. The VM runner supplies a sibling `bee` binary above this harness's deps/.
 use bee::provider::{mock_model::MockModel, Message, ToolCall, Turn};
 use bee::session::driver::{DriverError, Limits, Observer, Report, Session};
@@ -37,7 +41,7 @@ fn policy(root: &Path, worker: bool, sh: bool) -> bee_core::Policy {
     }
     if worker {
         allow.push(
-            bee::python::executable()
+            bee::tools::exec::bee_executable()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),

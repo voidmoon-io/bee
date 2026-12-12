@@ -99,6 +99,11 @@ path = "src/lib.rs"
 default = ["tui"]
 # Official hosted System One decision APIs.
 decisions = []
+# Deprecated Monty Python runtime (`bee python-worker`) for `language = "python"` codemode, render,
+# trigger and workflow scripts, and for resuming `monty-*` durable checkpoints. Default-off: without
+# it the binary has no Monty dependency and keeps the system allocator; a Python script is refused
+# with a message naming this feature.
+legacy-python = ["dep:monty", "dep:monty-types", "dep:monty-alloc", "dep:postcard"]
 # Scoped read-only HTTP fetch tool (`bee fetch-worker`).
 fetch = []
 # Operator-enabled external CLI second-opinion tool (`consult`).
@@ -236,6 +241,7 @@ full = [
     "decisions",
     "intercept",
     "purple",
+    "legacy-python",
 ]
 
 # Test-only (019 T048): compiles the proxy worker's `debug.connect`/`debug.read` control frames, which
@@ -278,15 +284,15 @@ bstr = "1"
 
 # Bounded script runtimes (application package only — MUST NOT propagate to bee-core/bee-common,
 # NFR-002/SC-019). PsychoScript (erasable TypeScript / JavaScript bytecode VM) is the primary
-# codemode runtime (`bee psychoscript-worker`); Monty Python (`bee python-worker`) remains as the
-# deprecated fallback for legacy Python scripts, visual render scripts, workflows, and triggers.
+# codemode runtime (`bee psychoscript-worker`) and is in every build. Monty Python
+# (`bee python-worker`) is the deprecated fallback, compiled only with `legacy-python`.
 # `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
 # terminal backend (research D2/D3).
 psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
-monty = "=1.4.0"
-monty-types = "=1.4.0"
-monty-alloc = { version = "=1.4.0", features = ["exit-code"] }
-postcard = { version = "1", features = ["alloc"] }
+monty = { version = "=1.4.0", optional = true }
+monty-types = { version = "=1.4.0", optional = true }
+monty-alloc = { version = "=1.4.0", features = ["exit-code"], optional = true }
+postcard = { version = "1", features = ["alloc"], optional = true }
 ratatui = { version = "0.30", default-features = false }
 
 # Full-screen TUI backend (008-grid-tui). All optional + gated by the `tui` feature above so the
@@ -586,3 +592,38 @@ name = "intercept_latency"
 harness = false
 required-features = ["intercept"]
 
+
+[[test]]
+name = "python_worker"
+path = "tests/python_worker.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "effect_examples"
+path = "tests/effect_examples.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "grid"
+path = "tests/grid.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "render_exchange"
+path = "tests/render_exchange.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "render_sandbox"
+path = "tests/render_sandbox.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "visual_python_api"
+path = "tests/visual_python_api.rs"
+required-features = ["legacy-python"]
+
+[[test]]
+name = "visual_python_effects"
+path = "tests/visual_python_effects.rs"
+required-features = ["legacy-python"]

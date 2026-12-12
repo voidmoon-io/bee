@@ -18,8 +18,8 @@ cleanup() {
   rm -rf -- "$local_stage"
 }
 trap cleanup EXIT
-cargo build --offline --locked --features durable-sessions,enforce --bin bee
-cargo test --offline --locked --features durable-sessions,enforce --test codemode_kernel --no-run --message-format=json > "$local_stage/build.jsonl"
+cargo build --offline --locked --features durable-sessions,enforce,legacy-python --bin bee
+cargo test --offline --locked --features durable-sessions,enforce,legacy-python --test codemode_kernel --no-run --message-format=json > "$local_stage/build.jsonl"
 binary=$(python3 - "$local_stage/build.jsonl" <<'PY'
 import json, sys
 with open(sys.argv[1]) as stream:

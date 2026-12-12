@@ -57,8 +57,8 @@ cargo test                              # unit, integration, and property tests 
 cargo clippy --workspace --all-targets
 ```
 
-> **MSRV note.** The `bee` application package requires Rust **1.97.1** (`rig-core` 0.47 / Monty
-> 1.4). `comb` and `comb-cli` require **1.96**. The embeddable sandbox crates — `bee-core`,
+> **MSRV note.** The `bee` application package requires Rust **1.97.1** (`rig-core` 0.47; Monty
+> 1.4 with `legacy-python`). `comb` and `comb-cli` require **1.96**. The embeddable sandbox crates — `bee-core`,
 > `bee-common`, and `bee-userspace` — keep **1.85**.
 
 Mutation testing of the scope-enforcement code (the path matcher, the policy-subset proof, host
@@ -153,8 +153,9 @@ to start a new session.
 ### Model-owned panels, visuals & themes
 
 Visual scripts use **TypeScript via PsychoScript** by default, with bounded execution in a
-disposable `bee psychoscript-worker` process; `language: "python"` still runs the deprecated Monty
-fallback. Rhai is no longer supported. See the [visual scripting guide](docs/python-visuals.md).
+disposable `bee psychoscript-worker` process. `language: "python"` runs the deprecated Monty
+fallback only in a build with `--features legacy-python` (default-off, part of `full`); other
+builds refuse a Python script with a message naming that feature. Rhai is no longer supported. See the [visual scripting guide](docs/python-visuals.md).
 
 The agent can address a rendered widget (tables, gauges, sparklines, line/bar/area/scatter charts,
 heatmaps, dot grids, log tails, sprites, and N×M `grid()` dashboards) to a named side panel with

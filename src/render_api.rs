@@ -190,47 +190,36 @@ pub async fn evaluate_with(
     sandbox: &crate::Sandbox,
 ) -> Result<RenderOutcome, String> {
     let source = dedent(script);
-    let value = match language {
-        VisualLanguage::TypeScript => {
-            let response = crate::script::execute(
-                crate::script::ScriptLanguage::TypeScript,
-                crate::script::Request::Start {
-                    source,
-                    // The artwork is data, not a host capability: the worker cannot read or write
-                    // anything, it can only paint the pixels bee handed it.
-                    inputs: serde_json::json!({
-                        "__bee_sprite": crate::viz::bee::sprite(),
-                        "__bee_animation": crate::viz::bee::animation(),
-                    }),
-                    visual: true,
-                    tools: Vec::new(),
-                },
-                sandbox,
-            )
-            .await?;
-            match response {
-                crate::script::Response::Complete { value } => value,
-                crate::script::Response::Error { message } => return Err(message),
-                _ => return Err("visual scripts cannot call tools".into()),
-            }
-        }
-        VisualLanguage::Python => {
-            let response = crate::python::execute(
-                crate::python::Request::Start {
-                    source,
-                    inputs: serde_json::Value::Null,
-                    visual: true,
-                    tools: Vec::new(),
-                },
-                sandbox,
-            )
-            .await?;
-            match response {
-                crate::python::Response::Complete { value } => value,
-                crate::python::Response::Error { message } => return Err(message),
-                _ => return Err("visual scripts cannot call tools".into()),
-            }
-        }
+    let (script_language, inputs) = match language {
+        // The artwork is data, not a host capability: the worker cannot read or write anything,
+        // it can only paint the pixels bee handed it.
+        VisualLanguage::TypeScript => (
+            crate::script::ScriptLanguage::TypeScript,
+            serde_json::json!({
+                "__bee_sprite": crate::viz::bee::sprite(),
+                "__bee_animation": crate::viz::bee::animation(),
+            }),
+        ),
+        VisualLanguage::Python => (
+            crate::script::ScriptLanguage::Python,
+            serde_json::Value::Null,
+        ),
+    };
+    let response = crate::script::execute(
+        script_language,
+        crate::script::Request::Start {
+            source,
+            inputs,
+            visual: true,
+            tools: Vec::new(),
+        },
+        sandbox,
+    )
+    .await?;
+    let value = match response {
+        crate::script::Response::Complete { value } => value,
+        crate::script::Response::Error { message } => return Err(message),
+        _ => return Err("visual scripts cannot call tools".into()),
     };
     let mut outcome: RenderOutcome = serde_json::from_value(value).map_err(|e| {
         format!(

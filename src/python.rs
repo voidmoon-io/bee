@@ -17,7 +17,7 @@ pub use crate::script::{
     ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_SOURCE,
 };
 
-pub const RUNTIME_ID: &str = "monty-1.4.0/bee-python-2/postcard-1";
+pub use crate::script::PYTHON_RUNTIME_ID as RUNTIME_ID;
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MEMORY: usize = 64 * 1024 * 1024;
 

@@ -73,6 +73,7 @@ pub fn build_schema(catalog: &[ToolSchema], mcp_servers: &[String]) -> ToolSchem
             "Run a bounded TypeScript script (PsychoScript, default) to batch, filter, and chain tool calls inside a confined zero-ambient VM (no host I/O, network, clock, or randomness). \
 Use `await tools.<name>(args)` or `await call_tool(name, args)` — every call returns a structured `ToolResult` (`{{ ok, text, content, data?, is_error, changed?, next_cursor?, exit_code?, receipt_id?, provenance?, failure? }}`), where `text` has any matching receipt banner stripped, `content` is raw model output, and `data` carries typed structured payloads when available. \
 Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ name, arguments }}, ...])` to admit 1–{MAX_BATCH_CALLS} calls atomically in one step. \
+For more, await them in chunks: `const out = []; for (let i = 0; i < paths.length; i += {MAX_BATCH_CALLS}) out.push(...await Promise.all(paths.slice(i, i + {MAX_BATCH_CALLS}).map(path => tools.read_file({{ path }}))));` \
 `return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
 Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
 `language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for deprecated legacy Python scripts, which have no `tools` namespace: call `call_tool(\"name\", {{...}})` or `call_tools([...])` synchronously, without `await`.{mcp_note}\n\n```ts\n{ts_decls}\n```"

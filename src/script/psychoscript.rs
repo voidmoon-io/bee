@@ -235,7 +235,10 @@ impl WorkerBridge {
         }
         if pending.calls.len() >= MAX_BATCH_CALLS {
             return Err(HostValue::from(HostError::new(format!(
-                "at most {MAX_BATCH_CALLS} concurrent tool calls may be queued per step"
+                "at most {MAX_BATCH_CALLS} concurrent tool calls may be queued per step; await \
+                 more in chunks of {MAX_BATCH_CALLS}, e.g. `for (let i = 0; i < xs.length; i += \
+                 {MAX_BATCH_CALLS}) out.push(...await Promise.all(xs.slice(i, i + \
+                 {MAX_BATCH_CALLS}).map(f)))`"
             ))));
         }
         let slot = pending.calls.len();
@@ -247,7 +250,8 @@ impl WorkerBridge {
     fn queue_batch(&self, key: String, calls: Vec<ProposedCall>) -> Result<Data, HostValue> {
         if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
             return Err(HostValue::from(HostError::new(format!(
-                "call_tools requires between 1 and {MAX_BATCH_CALLS} calls"
+                "call_tools requires between 1 and {MAX_BATCH_CALLS} calls; split a longer list \
+                 into chunks of {MAX_BATCH_CALLS} and await each"
             ))));
         }
         if calls

@@ -279,7 +279,7 @@ pub fn promote(
     let target = plugins.join(name);
     let manifest = std::fs::read(c.dir.join(MANIFEST))
         .map_err(|e| format!("cannot read candidate {}: {e}", c.id))?;
-    let script = plugin.source.clone().into_bytes();
+    let script = plugin.source.into_bytes();
     let exists = std::fs::symlink_metadata(&target).is_ok();
     if exists && !replace {
         return Err(format!(

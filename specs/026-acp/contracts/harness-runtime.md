@@ -18,6 +18,8 @@ runtime:
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 model: claude-sonnet-4-6                                 # optional ACP model config value (session/set_config_option)
 account: work                                            # optional [accounts] isolation (denies other accounts)
+tools: [finding_record, astgrep_search]                  # optional bee tools exposed over per-delegation MCP bridge
+optional-tools: [http_list]                              # optional tools granted when held by parent session
 requires:
   filesystem:
     "/home/me/src/proj": write
@@ -38,7 +40,7 @@ Operator instructions delivered to the ACP harness ahead of turn 1.
 | `model` | Optional model identifier sent via `session/set_config_option` (`model` category/id) before turn 1; unsupported models fail the delegation loudly. |
 | `account` | Optional `[accounts]` profile name; denies all other configured `[accounts]` paths in the derived kernel policy and appends an account note to turn-1 instructions. |
 | Body | Non-empty `SKILL.md` body is delivered ahead of turn 1 inside `[bee:operator-instructions]…[/bee:operator-instructions]`; `max_task_bytes` validates only the caller's `prompt`. |
-| `tools` | Must be empty or omitted (a warning otherwise). The model chooses the agent by `name` + `description` only. |
+| `tools` / `optional-tools` | Optional (default empty). Every required `tools` entry must be held by the delegating parent session (and not be an external MCP server tool) or delegation is refused with `ToolNotHeld` before any scope is created. Prefer domain/stateful `bee` tools (`finding_*`, `http_*`, `siem_*`, `astgrep`, `scanners`, `gitlog`, `cvss`); exposing `bash` or file tools emits a warning because they collide with the harness's own native tools. |
 | `turn-limit` | Ignored for a harness (not observable). |
 | `requires.*` | 018 semantics: derived against the parent before anything exists. For a harness, `requires.net` entries are provider destinations routed to its proxy scope, never kernel address rules. |
 
@@ -53,14 +55,22 @@ Operator instructions delivered to the ACP harness ahead of turn 1.
    (4 of them bee's own protected defaults). A harness policy must fit in what is left.
    A scope that denies unmatched writes also denies writes to `/dev/null`; a harness that opens it
    (most do) needs `"/dev/null" = "write"`.
-3. Create the child scope **and its proxy scope**: child kernel network = proxy loopback only; proxy
-   egress = `requires.net`; proxy targets = the parent's targets when the parent intercepts.
+3. Create the child scope **and its proxy scope**: child kernel network = proxy loopback (plus the
+   per-delegation MCP bridge loopback port when `tools` is non-empty; 0 extra filesystem rules);
+   proxy egress = `requires.net`; proxy targets = the parent's targets when the parent intercepts.
 4. Spawn `command args` through the child sandbox (cgroup join before exec, env cleared + `env` +
    proxy env + CA bundle only if anything is inspected; `cwd` = session cwd); stdin/stdout piped,
    stderr captured (tail kept).
 5. ACP client handshake:
    - `initialize { protocolVersion: 1, clientCapabilities: { fs: {readTextFile:false, writeTextFile:false}, terminal: false }, clientInfo: {name:"bee"} }` — a version other than 1 → `Failed`.
-   - `session/new { cwd, mcpServers: [] }`.
+   - `session/new { cwd, mcpServers }`: empty when no tools are exposed; otherwise a single
+     per-delegation authenticated `bee` MCP bridge (`McpServer::Http` on `127.0.0.1:<ephemeral>/mcp`
+     with a 256-bit CSPRNG `Authorization: Bearer` token when `agentCapabilities.mcpCapabilities.http`
+     is true, or `McpServer::Stdio` running the hidden `bee mcp-bridge` shim with credentials passed
+     strictly via environment variables otherwise).
+   - Every tool invoked over the MCP bridge runs through `CallLifecycle` against the child's own
+     `Sandbox` (so worker-backed tools execute inside the child kernel scope) and `CallOrigin::Harness`,
+     and is recorded in `HarnessRecord.bridge_calls`.
    - `session/prompt { prompt: [text: <task prompt>] }`.
 6. While the prompt runs:
    - `session/update` → recorded (`HarnessRecord.turns`); `agent_message_chunk` text accumulated;

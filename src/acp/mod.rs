@@ -18,6 +18,7 @@ pub mod agent;
 #[cfg(any(feature = "test-support", feature = "vm-test"))]
 pub mod fake_harness;
 pub mod harness;
+pub mod mcp_bridge;
 pub mod output;
 
 use std::path::PathBuf;

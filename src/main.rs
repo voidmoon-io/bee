@@ -252,6 +252,12 @@ enum Cmd {
     #[cfg(feature = "purple")]
     #[command(hide = true)]
     SiemWorker,
+    /// Internal: stdio-to-loopback MCP shim for outward ACP harnesses whose adapters only accept
+    /// `McpServer::Stdio` (MOON-383). Connects exclusively to `127.0.0.1:<port>/mcp` using the
+    /// per-delegation bearer token supplied in environment variables.
+    #[cfg(feature = "acp")]
+    #[command(hide = true)]
+    McpBridge,
     /// Test-only (026 T003): a scripted ACP agent standing in for an external harness. Never in a
     /// shipping build.
     #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]
@@ -383,6 +389,8 @@ fn main() -> ExitCode {
         Cmd::ProxyWorker { session } => bee::intercept::worker::run(&session),
         #[cfg(feature = "purple")]
         Cmd::SiemWorker => bee::siem::worker::run_worker_main(),
+        #[cfg(feature = "acp")]
+        Cmd::McpBridge => bee::acp::mcp_bridge::run_stdio_shim(),
         #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]
         Cmd::AcpFakeHarness => bee::acp::fake_harness::main(),
     }

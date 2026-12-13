@@ -15,7 +15,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bee::acp::harness::{run, HarnessEnd, HarnessRun, HarnessSpec};
+use bee::acp::harness::{run, run_with_bridge, HarnessEnd, HarnessRun, HarnessSpec};
+use bee::acp::mcp_bridge::BoundMcpBridge;
 use bee::delegate::Delegation;
 use bee::episode::{run_loop, LoopOptions};
 use bee::grants::escalate::LoopEscalation;
@@ -356,4 +357,335 @@ async fn unsupported_model_or_mode_fails_loudly() {
         );
     };
     assert!(why.contains("advertised no"), "{why}");
+}
+
+// MOON-383 AC1: an ACP agent listing tools not held by the parent session fails with
+// `RefusalReason::ToolNotHeld` before any scope or process is created.
+#[tokio::test]
+async fn acp_agent_unheld_tools_refused_before_scope_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let skills = root.path().join("skills");
+    let dir = skills.join("fake-tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = root.path().join("should-not-exist");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: fake-tools\nkind: agent\ndescription: a harness with tools\n\
+             tools: [read_file, search]\nruntime:\n  acp:\n    \
+             command: {}\n    args: [acp-fake-harness]\n    env:\n      FAKE_HARNESS_SCRIPT: \
+             '[{{\"write\": {{\"path\": \"{}\"}}}}]'\n---\nunused\n",
+            env!("CARGO_BIN_EXE_bee"),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let agents = Arc::new(SkillRegistry::discover(&[skills]));
+    assert!(agents.warnings().is_empty(), "{:?}", agents.warnings());
+
+    let policy = fixtures::policy(&[("/", Access::Write)]);
+    // Parent holds ONLY `task` and `read_file` — NOT `search`.
+    let mut registry = ToolRegistry::with_deps(Arc::new(bee::tools::ToolDeps {
+        agents: Some(agents.clone()),
+        ..Default::default()
+    }));
+    registry.register("task").unwrap();
+    registry.register("read_file").unwrap();
+    let opts = LoopOptions {
+        escalation: Some(escalation(policy)),
+        delegation: Some(Delegation::new(agents, None)),
+        ..LoopOptions::default()
+    };
+    let t = run_loop(
+        &MockModel::scripted(vec![
+            Turn {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "t1".into(),
+                    name: "task".into(),
+                    arguments: json!({"agent": "fake-tools", "prompt": "inspect"}),
+                    signature: None,
+                }],
+                reasoning: Vec::new(),
+                stop: StopReason::ToolUse,
+                usage: None,
+                stop_details: None,
+            },
+            Turn {
+                text: Some("ok".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+                stop: StopReason::EndTurn,
+                stop_details: None,
+                usage: None,
+            },
+        ]),
+        &fixtures::scenario("parent", &["task", "read_file"], 3, 30),
+        &mut registry,
+        &mut Sandbox::host(Vec::new()),
+        &opts,
+    )
+    .await;
+    let record = *t.delegations().first().expect("a delegation record");
+    assert_eq!(
+        record.outcome,
+        DelegationOutcome::Refused {
+            reason: RefusalReason::ToolNotHeld {
+                tool: "search".into(),
+            },
+        }
+    );
+    assert!(!marker.exists(), "no process or scope should be created");
+}
+
+// MOON-383 AC2 + AC4: Streamable-HTTP MCP bridge exposes ONLY attenuated child tools, runs
+// worker-backed tools inside the child Sandbox through CallLifecycle, records calls in
+// `HarnessRecord.bridge_calls`, and closes the loopback listener deterministically on completion.
+#[tokio::test]
+async fn mcp_bridge_http_lists_and_invokes_worker_tool_and_records_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("secret_note.txt");
+    std::fs::write(&target, "bridge-sentinel-42\n").unwrap();
+
+    let mut sb = Sandbox::host(Vec::new());
+    sb.set_cwd(Some(dir.path().to_path_buf()));
+    let mut reg = ToolRegistry::new();
+    reg.register("read_file").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let bound = BoundMcpBridge::bind().await.expect("bind bridge");
+    let bridge_port = bound.port();
+    let bridge = bound.start(sb, reg, "fake-http", deadline, None);
+
+    let script = json!([
+        {"mcp_transport": true},
+        {"mcp_list_tools": true},
+        {"mcp_call": {"name": "read_file", "arguments": {"path": target.display().to_string()}}}
+    ]);
+    let args = vec!["acp-fake-harness".to_string()];
+    let env = vec![
+        ("FAKE_HARNESS_SCRIPT".into(), script.to_string()),
+        ("FAKE_HARNESS_MCP_HTTP".into(), "1".into()),
+    ];
+    let (_sb, r) = run_with_bridge(
+        bridge,
+        HarnessSpec {
+            agent: "fake-http",
+            command: Path::new(env!("CARGO_BIN_EXE_bee")),
+            args: &args,
+            env,
+            instructions: None,
+            model: None,
+            mode: None,
+            prompt: "inspect note",
+            deadline,
+            progress: None,
+        },
+        Some(Path::new(env!("CARGO_BIN_EXE_bee"))),
+    )
+    .await
+    .expect("run_with_bridge");
+
+    assert_eq!(
+        r.end,
+        HarnessEnd::Stopped("end_turn".into()),
+        "{:?}",
+        r.record
+    );
+    let report = r.report();
+    assert!(report.contains("mcp_transport=http"), "{report}");
+    assert!(report.contains("mcp_tools=read_file"), "{report}");
+    assert!(report.contains("bridge-sentinel-42"), "{report}");
+    assert_eq!(r.record.exposed_tools, vec!["read_file".to_string()]);
+    assert_eq!(
+        r.record.bridge_calls.len(),
+        1,
+        "{:?}",
+        r.record.bridge_calls
+    );
+    assert_eq!(r.record.bridge_calls[0].tool, "read_file");
+    assert!(!r.record.bridge_calls[0].is_error);
+
+    // Deterministic teardown: the bridge port must refuse new connections after completion.
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+            .await
+            .is_err(),
+        "bridge listener port {bridge_port} should be closed after completion"
+    );
+}
+
+// MOON-383 AC3: unlisted tools are rejected with JSON-RPC -32602 and missing/wrong bearer tokens
+// are rejected with HTTP 401.
+#[tokio::test]
+async fn mcp_bridge_rejects_unlisted_tool_and_invalid_bearer() {
+    let sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.register("read_file").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let bound = BoundMcpBridge::bind().await.expect("bind bridge");
+    let bridge = bound.start(sb, reg, "fake-auth", deadline, None);
+
+    let script = json!([
+        {"mcp_unauth_probe": true},
+        {"mcp_call": {"name": "bash", "arguments": {"command": "echo nope"}}}
+    ]);
+    let args = vec!["acp-fake-harness".to_string()];
+    let env = vec![
+        ("FAKE_HARNESS_SCRIPT".into(), script.to_string()),
+        ("FAKE_HARNESS_MCP_HTTP".into(), "1".into()),
+    ];
+    let (_sb, r) = run_with_bridge(
+        bridge,
+        HarnessSpec {
+            agent: "fake-auth",
+            command: Path::new(env!("CARGO_BIN_EXE_bee")),
+            args: &args,
+            env,
+            instructions: None,
+            model: None,
+            mode: None,
+            prompt: "probe security",
+            deadline,
+            progress: None,
+        },
+        Some(Path::new(env!("CARGO_BIN_EXE_bee"))),
+    )
+    .await
+    .expect("run_with_bridge");
+
+    assert_eq!(
+        r.end,
+        HarnessEnd::Stopped("end_turn".into()),
+        "{:?}",
+        r.record
+    );
+    let report = r.report();
+    assert!(report.contains("mcp_unauth=401,401"), "{report}");
+    assert!(
+        report.contains("mcp_call bash: rpc_error -32602"),
+        "{report}"
+    );
+    assert!(
+        r.record.bridge_calls.is_empty(),
+        "rejected tool calls must not execute or record as executed: {:?}",
+        r.record.bridge_calls
+    );
+}
+
+// MOON-383 AC2 (stdio shim fallback): when the downstream ACP harness does NOT advertise
+// `mcp_capabilities.http`, bee sends `McpServer::Stdio` running `bee mcp-bridge` and tools still
+// execute end-to-end through the authenticated loopback listener.
+#[tokio::test]
+async fn mcp_bridge_stdio_shim_fallback_invokes_tool_and_tears_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("stdio_note.txt");
+    std::fs::write(&target, "stdio-shim-sentinel-99\n").unwrap();
+
+    let mut sb = Sandbox::host(Vec::new());
+    sb.set_cwd(Some(dir.path().to_path_buf()));
+    let mut reg = ToolRegistry::new();
+    reg.register("read_file").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let bound = BoundMcpBridge::bind().await.expect("bind bridge");
+    let bridge_port = bound.port();
+    let bridge = bound.start(sb, reg, "fake-stdio", deadline, None);
+
+    let script = json!([
+        {"mcp_transport": true},
+        {"mcp_list_tools": true},
+        {"mcp_call": {"name": "read_file", "arguments": {"path": target.display().to_string()}}}
+    ]);
+    let args = vec!["acp-fake-harness".to_string()];
+    // Note: FAKE_HARNESS_MCP_HTTP is NOT set, so mcp_capabilities.http == false.
+    let env = vec![("FAKE_HARNESS_SCRIPT".into(), script.to_string())];
+    let (_sb, r) = run_with_bridge(
+        bridge,
+        HarnessSpec {
+            agent: "fake-stdio",
+            command: Path::new(env!("CARGO_BIN_EXE_bee")),
+            args: &args,
+            env,
+            instructions: None,
+            model: None,
+            mode: None,
+            prompt: "inspect via stdio shim",
+            deadline,
+            progress: None,
+        },
+        Some(Path::new(env!("CARGO_BIN_EXE_bee"))),
+    )
+    .await
+    .expect("run_with_bridge");
+
+    assert_eq!(
+        r.end,
+        HarnessEnd::Stopped("end_turn".into()),
+        "{:?}",
+        r.record
+    );
+    let report = r.report();
+    assert!(report.contains("mcp_transport=stdio"), "{report}");
+    assert!(report.contains("mcp_tools=read_file"), "{report}");
+    assert!(report.contains("stdio-shim-sentinel-99"), "{report}");
+    assert_eq!(r.record.bridge_calls.len(), 1);
+    assert_eq!(r.record.bridge_calls[0].tool, "read_file");
+    assert!(!r.record.bridge_calls[0].is_error);
+
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+            .await
+            .is_err(),
+        "bridge listener port {bridge_port} should be closed after stdio run"
+    );
+}
+
+// MOON-383 AC4: bridge listener shuts down deterministically when the harness hits deadline.
+#[tokio::test]
+async fn mcp_bridge_shuts_down_deterministically_on_deadline() {
+    let sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.register("read_file").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let bound = BoundMcpBridge::bind().await.expect("bind bridge");
+    let bridge_port = bound.port();
+    let bridge = bound.start(sb, reg, "fake-deadline", deadline, None);
+
+    let args = vec!["acp-fake-harness".to_string()];
+    let env = vec![
+        (
+            "FAKE_HARNESS_SCRIPT".into(),
+            json!([{"sleep": 30}]).to_string(),
+        ),
+        ("FAKE_HARNESS_MCP_HTTP".into(), "1".into()),
+    ];
+    let (_sb, r) = run_with_bridge(
+        bridge,
+        HarnessSpec {
+            agent: "fake-deadline",
+            command: Path::new(env!("CARGO_BIN_EXE_bee")),
+            args: &args,
+            env,
+            instructions: None,
+            model: None,
+            mode: None,
+            prompt: "hang",
+            deadline,
+            progress: None,
+        },
+        Some(Path::new(env!("CARGO_BIN_EXE_bee"))),
+    )
+    .await
+    .expect("run_with_bridge");
+
+    assert_eq!(r.end, HarnessEnd::Deadline);
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+            .await
+            .is_err(),
+        "bridge listener port {bridge_port} must be closed immediately after deadline"
+    );
 }

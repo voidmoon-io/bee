@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
+    InitializeRequest, InitializeResponse, McpCapabilities, McpServer, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+    ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
     SessionMode, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
@@ -72,6 +72,7 @@ pub fn main() -> ExitCode {
 struct FakeState {
     selected_model: Option<String>,
     selected_mode: Option<String>,
+    mcp_servers: Vec<McpServer>,
 }
 
 fn csv_env(name: &str) -> Vec<String> {
@@ -122,11 +123,16 @@ async fn serve(script: Vec<Value>) -> Result<(), agent_client_protocol::Error> {
     let c2 = cancelled.clone();
     let offered_models = Arc::new(csv_env("FAKE_HARNESS_MODELS"));
     let offered_modes = Arc::new(csv_env("FAKE_HARNESS_MODES"));
+    let supports_mcp_http = std::env::var("FAKE_HARNESS_MCP_HTTP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let state = Arc::new(Mutex::new(FakeState {
         selected_model: offered_models.first().cloned(),
         selected_mode: offered_modes.first().cloned(),
+        mcp_servers: Vec::new(),
     }));
-    let (models_new, modes_new) = (offered_models.clone(), offered_modes.clone());
+    let (models_new, modes_new, state_new) =
+        (offered_models.clone(), offered_modes.clone(), state.clone());
     let (models_set, state_set_cfg) = (offered_models.clone(), state.clone());
     let (modes_set, state_set_mode) = (offered_modes.clone(), state.clone());
     let state_prompt = state.clone();
@@ -140,16 +146,22 @@ async fn serve(script: Vec<Value>) -> Result<(), agent_client_protocol::Error> {
         .on_receive_request(
             async move |req: InitializeRequest, responder, _cx| {
                 let _ = req;
+                let caps = AgentCapabilities::new()
+                    .mcp_capabilities(McpCapabilities::new().http(supports_mcp_http));
                 responder.respond(
                     InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
-                        .agent_capabilities(AgentCapabilities::new())
+                        .agent_capabilities(caps)
                         .agent_info(Implementation::new("fake-harness", "0.1")),
                 )
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, _cx| {
+            async move |req: NewSessionRequest, responder, _cx| {
+                state_new
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers = req.mcp_servers;
                 let mut resp = NewSessionResponse::new("fake-1");
                 let opts = build_config_options(&models_new, None);
                 if !opts.is_empty() {
@@ -280,6 +292,61 @@ async fn run_script(
                     st.selected_model.as_deref().unwrap_or("none"),
                     st.selected_mode.as_deref().unwrap_or("none")
                 )
+            }
+            "mcp_transport" => {
+                let server = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers
+                    .first()
+                    .cloned();
+                match server {
+                    Some(McpServer::Http(_)) => "mcp_transport=http".to_string(),
+                    Some(McpServer::Stdio(_)) => "mcp_transport=stdio".to_string(),
+                    Some(_) => "mcp_transport=other".to_string(),
+                    None => "mcp_transport=none".to_string(),
+                }
+            }
+            "mcp_list_tools" => {
+                let server = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers
+                    .first()
+                    .cloned();
+                match server {
+                    Some(s) => mcp_list_tools(&s).await,
+                    None => "mcp_tools=none".to_string(),
+                }
+            }
+            "mcp_call" => {
+                let server = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers
+                    .first()
+                    .cloned();
+                let tool_name = arg["name"].as_str().unwrap_or_default();
+                let tool_args = arg
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                match server {
+                    Some(s) => mcp_call_tool(&s, tool_name, tool_args).await,
+                    None => format!("mcp_call {tool_name}: no server"),
+                }
+            }
+            "mcp_unauth_probe" => {
+                let server = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers
+                    .first()
+                    .cloned();
+                match server {
+                    Some(s) => mcp_unauth_probe(&s).await,
+                    None => "mcp_unauth=no_server".to_string(),
+                }
             }
             "write" => {
                 let path = arg["path"].as_str().unwrap_or_default();
@@ -514,4 +581,188 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn mcp_exchange(server: &McpServer, frames: &[Value]) -> Result<Vec<Value>, String> {
+    match server {
+        McpServer::Http(http) => {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|e| format!("client build: {e}"))?;
+            let mut out = Vec::new();
+            for frame in frames {
+                let mut req = client
+                    .post(&http.url)
+                    .header("Content-Type", "application/json");
+                for h in &http.headers {
+                    req = req.header(&h.name, &h.value);
+                }
+                let resp = req
+                    .body(frame.to_string())
+                    .send()
+                    .await
+                    .map_err(|e| format!("http send: {e}"))?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| format!("http body: {e}"))?;
+                if status == reqwest::StatusCode::ACCEPTED
+                    || status == reqwest::StatusCode::NO_CONTENT
+                {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("http json ({status}): {e}: {text}"))?;
+                out.push(val);
+            }
+            Ok(out)
+        }
+        McpServer::Stdio(stdio) => {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let mut cmd = tokio::process::Command::new(&stdio.command);
+            cmd.args(&stdio.args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            for ev in &stdio.env {
+                cmd.env(&ev.name, &ev.value);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn stdio mcp {}: {e}", stdio.command.display()))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "stdio mcp missing stdin".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "stdio mcp missing stdout".to_string())?;
+            let mut lines = BufReader::new(stdout).lines();
+            let mut out = Vec::new();
+            for frame in frames {
+                let line = format!("{frame}\n");
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| format!("stdio write: {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("stdio flush: {e}"))?;
+                if frame.get("id").is_some() {
+                    let resp_line =
+                        tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                            .await
+                            .map_err(|_| "stdio read timeout".to_string())?
+                            .map_err(|e| format!("stdio read: {e}"))?
+                            .ok_or_else(|| "stdio eof".to_string())?;
+                    let val: Value = serde_json::from_str(&resp_line)
+                        .map_err(|e| format!("stdio json: {e}: {resp_line}"))?;
+                    out.push(val);
+                }
+            }
+            drop(stdin);
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Ok(out)
+        }
+        _ => Err("unsupported mcp transport".into()),
+    }
+}
+
+async fn mcp_list_tools(server: &McpServer) -> String {
+    let frames = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ];
+    match mcp_exchange(server, &frames).await {
+        Ok(resps) => {
+            let names: Vec<String> = resps
+                .last()
+                .and_then(|v| v.pointer("/result/tools"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("mcp_tools={}", names.join(","))
+        }
+        Err(e) => format!("mcp_tools=err({e})"),
+    }
+}
+
+async fn mcp_call_tool(server: &McpServer, name: &str, arguments: Value) -> String {
+    let frames = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+    ];
+    match mcp_exchange(server, &frames).await {
+        Ok(resps) => {
+            let Some(resp) = resps.last() else {
+                return format!("mcp_call {name}: empty");
+            };
+            if let Some(err) = resp.get("error") {
+                let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+                let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+                return format!("mcp_call {name}: rpc_error {code} {msg}");
+            }
+            let is_error = resp
+                .pointer("/result/isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let text = resp
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if is_error {
+                format!("mcp_call {name}: is_error={text}")
+            } else {
+                format!("mcp_call {name}: ok={text}")
+            }
+        }
+        Err(e) => format!("mcp_call {name}: transport_err({e})"),
+    }
+}
+
+async fn mcp_unauth_probe(server: &McpServer) -> String {
+    let url = match server {
+        McpServer::Http(http) => http.url.clone(),
+        McpServer::Stdio(stdio) => stdio
+            .env
+            .iter()
+            .find(|e| e.name == super::mcp_bridge::BRIDGE_URL_ENV)
+            .map(|e| e.value.clone())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    if url.is_empty() {
+        return "mcp_unauth=no_url".to_string();
+    }
+    let Ok(client) = reqwest::Client::builder().no_proxy().build() else {
+        return "mcp_unauth=client_err".to_string();
+    };
+    let payload =
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            .to_string();
+    let no_auth = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(payload.clone())
+        .send()
+        .await
+        .map(|r| r.status().as_u16().to_string())
+        .unwrap_or_else(|e| format!("err({e})"));
+    let wrong_auth = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", "Bearer wrong-token-0000")
+        .body(payload)
+        .send()
+        .await
+        .map(|r| r.status().as_u16().to_string())
+        .unwrap_or_else(|e| format!("err({e})"));
+    format!("mcp_unauth={no_auth},{wrong_auth}")
 }

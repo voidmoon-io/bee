@@ -550,6 +550,23 @@ pub fn with_proxy_loopback(mut tool: CompiledPolicy, port: u16) -> CompiledPolic
     tool
 }
 
+/// Append a single `127.0.0.1:<port>` rule to an already-enforced network allowlist (e.g., for the
+/// per-delegation authenticated loopback MCP tool bridge in MOON-383).
+///
+/// With no network rules (`tool.net.is_empty()`), returns `tool` unchanged so network enforcement
+/// is never inadvertently turned on; when `tool.net` is non-empty, appends `127.0.0.1:<port>` at
+/// most once without touching any filesystem or exec rules.
+pub fn with_extra_loopback(mut tool: CompiledPolicy, port: u16) -> CompiledPolicy {
+    let target = CompiledNet {
+        addr: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+    };
+    if !tool.net.is_empty() && !tool.net.contains(&target) {
+        tool.net.push(target);
+    }
+    tool
+}
+
 /// Let a tool scope exec the harness's own binary, so the in-scope workers behind the built-in
 /// file and search tools (`bee file-worker`, `bee search-worker`, …) run under any exec allowlist.
 /// Reading and writing what the filesystem rules grant is table stakes for a tool scope; it should
@@ -1113,5 +1130,21 @@ mod harness_exec_tests {
             tool.exec.is_empty(),
             "a rule here would turn exec enforcement on"
         );
+    }
+
+    #[test]
+    fn extra_loopback_appends_once_to_enforced_net_and_leaves_empty_unenforced() {
+        let unenforced = with_extra_loopback(CompiledPolicy::default(), 43123);
+        assert!(unenforced.net.is_empty());
+
+        let proxied = with_proxy_loopback(CompiledPolicy::default(), 18080);
+        let once = with_extra_loopback(proxied, 43123);
+        assert_eq!(once.net.len(), 2);
+        assert_eq!(once.net[0].port, 18080);
+        assert_eq!(once.net[1].port, 43123);
+        assert_eq!(once.net[1].addr, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        let twice = with_extra_loopback(once.clone(), 43123);
+        assert_eq!(twice.net, once.net);
     }
 }

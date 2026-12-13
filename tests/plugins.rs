@@ -297,11 +297,11 @@ uses = ["bash"]
     );
 }
 
-/// Durable sessions refuse plugins with a reason instead of running their inner calls outside
-/// the durable driver's journal.
+/// A durable session runs a script plugin through its journaled script driver (see
+/// tests/durable_plugins.rs for recovery).
 #[cfg(feature = "durable-sessions")]
 #[tokio::test]
-async fn a_durable_session_refuses_a_plugin_call() {
+async fn a_durable_session_runs_a_plugin_call() {
     use bee::provider::{mock_model::MockModel, Message, Turn};
     use bee::session::driver::{Limits, Session};
     use bee::session::durable::SessionId;
@@ -366,12 +366,8 @@ async fn a_durable_session_refuses_a_plugin_call() {
         .await
         .unwrap();
     let result = &report.turns[0].calls[0].result;
-    assert!(result.is_error);
-    assert!(
-        result.content.contains("cannot run in a durable session"),
-        "{}",
-        result.content
-    );
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.data, Some(json!(1)));
 }
 
 /// A plugin called from a codemode script shares the script's budget: calling plugins cannot

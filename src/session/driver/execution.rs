@@ -195,7 +195,10 @@ impl Driver {
                 if call.not_run {
                     continue;
                 }
-                if call.parent_call_id.is_none() && call.call.name != "codemode" {
+                if call.parent_call_id.is_none()
+                    && call.call.name != "codemode"
+                    && !registry.is_script_tool(&call.call.name)
+                {
                     output.tool_call(&call.call.name, &call.call.arguments);
                     presentation::tool(output, &call.result, &call.audit);
                     continue;
@@ -628,8 +631,9 @@ impl Driver {
                         .get(next)
                         .ok_or(core::Error::InvalidSnapshot)?
                         .clone();
-                    // A codemode call runs as a script; its leaves come back here one at a time.
-                    let call = if call.name == "codemode" {
+                    // A codemode or script-plugin call runs as a script; its leaves come back
+                    // here one at a time.
+                    let call = if call.name == "codemode" || registry.is_script_tool(&call.name) {
                         // Boxed: the script and overlap futures would otherwise inflate this
                         // already large state machine past a test thread's stack.
                         match Box::pin(self.script_next(call, registry, sandbox, output)).await? {

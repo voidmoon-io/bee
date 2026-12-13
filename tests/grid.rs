@@ -5,7 +5,27 @@
 use bee::render_spec::{GridCell, RenderSpec};
 use bee::tools::render::RenderTool;
 use bee::tools::Tool;
-use bee::viz::{render_to_ansi, spec_height};
+use bee::viz::buffer_render::render_into;
+use bee::viz::spec_height;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
+fn render_plain_lines(spec: &RenderSpec, max_width: u16, max_height: u16) -> Vec<String> {
+    let width = max_width.clamp(8, 120);
+    let height = spec_height(spec, width).clamp(1, max_height.clamp(1, 40));
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    render_into(spec, area, &mut buf);
+    (0..height)
+        .map(|y| {
+            let mut row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            while row.ends_with(' ') {
+                row.pop();
+            }
+            row
+        })
+        .collect()
+}
 
 fn text(s: &str) -> RenderSpec {
     RenderSpec::Text {
@@ -31,7 +51,6 @@ fn cell(row: u16, col: u16, content: RenderSpec) -> GridCell {
 
 #[test]
 fn grid_renders_each_cell_content() {
-    std::env::set_var("NO_COLOR", "1");
     let grid = RenderSpec::Grid {
         rows: 2,
         cols: 2,
@@ -45,16 +64,14 @@ fn grid_renders_each_cell_content() {
             cell(1, 1, text("delta")),
         ],
     };
-    let joined = render_to_ansi(&grid, 60, 40).join("\n");
+    let joined = render_plain_lines(&grid, 60, 40).join("\n");
     for word in ["alpha", "bravo", "charlie", "delta"] {
         assert!(joined.contains(word), "missing {word:?} in:\n{joined}");
     }
-    std::env::remove_var("NO_COLOR");
 }
 
 #[test]
 fn spanning_cell_unions_its_tracks() {
-    std::env::set_var("NO_COLOR", "1");
     // A single cell spanning the full 3 columns of the top row should occupy the whole width, so a
     // long string survives farther right than a single 1/3-width column would allow.
     let grid = RenderSpec::Grid {
@@ -72,13 +89,12 @@ fn spanning_cell_unions_its_tracks() {
             content: text("wide-content-that-needs-room"),
         }],
     };
-    let lines = render_to_ansi(&grid, 60, 40);
+    let lines = render_plain_lines(&grid, 60, 40);
     let first = &lines[0];
     assert!(
         first.contains("wide-content-that-needs-room"),
         "spanning cell should keep the full string: {first:?}"
     );
-    std::env::remove_var("NO_COLOR");
 }
 
 #[test]
@@ -262,36 +278,11 @@ fn the_http_history_pane_renders_hostile_text_inert() {
         ),
         row("Eabc-3", "GET", "evil\u{202e}gpj.exe", "/admin", "403"),
     ]);
-    let lines = bee::viz::render_to_ansi(&spec, 100, 10);
-    let joined = lines.join("\n");
+    let lines = render_plain_lines(&spec, 100, 10);
     // No raw escape or bidi control survives into the drawn text.
-    let drawn: String = lines
-        .iter()
-        .map(|l| strip_sgr(l))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let drawn = lines.join("\n");
     assert!(!drawn.contains('\u{202e}'), "{drawn}");
     assert!(!drawn.contains("\u{1b}[31m"), "{drawn}");
     insta::assert_snapshot!("http_history_pane", drawn);
-    assert!(joined.contains("Eabc-2"));
-}
-
-/// The renderer's own SGR styling is fine; strip it so the snapshot shows the text a user reads.
-#[cfg(feature = "intercept")]
-fn strip_sgr(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for d in chars.by_ref() {
-                if d.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
+    assert!(drawn.contains("Eabc-2"));
 }

@@ -1,4 +1,4 @@
-//! Front-end-neutral markdown renderer shared by the full-screen TUI and the inline REPL.
+//! Front-end-neutral markdown renderer for the TUI and headless buffer pipeline.
 //!
 //! Every entry point sanitizes input through [`crate::safe_text::safe_block`] before parsing so
 //! untrusted text can never inject terminal control sequences. Colors resolve through the active
@@ -11,15 +11,14 @@
 //! over-long lines rather than word-wrapping them. [`StreamMarkdown`] buffers streamed deltas per
 //! top-level block so half-received fences, tables, or paragraphs never render broken.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::safe_text::safe_block;
 use crate::viz::buffer_render::theme_to_ratatui_color;
 use crate::viz::glyph;
 use crate::viz::palette;
-use crate::viz::sprite_render::{detect_color_mode, ColorMode};
-use crate::viz::theme::{self, Role, ThemeColor};
+use crate::viz::theme::{self, Role};
 
 /// Minimum target content width for a shrunk table column before falling back to record layout.
 const MIN_COL_WIDTH: usize = 8;
@@ -528,133 +527,6 @@ pub fn render_lines_with_color(md: &str, width: u16, color: bool) -> Vec<Line<'s
         out.pop();
     }
     out
-}
-
-/// Render `md` into ANSI-escaped lines for the inline REPL.
-///
-/// When `color` is `false` (`NO_COLOR=1`), foreground/background color SGR codes are omitted while
-/// weight (bold) and italics survive.
-pub fn render_ansi(md: &str, width: u16, color: bool) -> Vec<String> {
-    let lines = render_lines_with_color(md, width, color);
-    lines_to_ansi(&lines, color)
-}
-
-/// Serialize styled [`Line`]s to ANSI strings (no OSC 8 hyperlinks).
-pub fn lines_to_ansi(lines: &[Line<'_>], color: bool) -> Vec<String> {
-    let mode = detect_color_mode();
-    lines.iter().map(|l| line_to_ansi(l, color, mode)).collect()
-}
-
-fn line_to_ansi(line: &Line<'_>, color: bool, mode: ColorMode) -> String {
-    let mut out = String::new();
-    let mut cur_sgr = String::new();
-    let mut run = String::new();
-
-    let flush = |out: &mut String, run: &mut String, sgr: &str| {
-        if run.is_empty() {
-            return;
-        }
-        if sgr.is_empty() {
-            out.push_str(run);
-        } else {
-            out.push_str("\x1b[");
-            out.push_str(sgr);
-            out.push('m');
-            out.push_str(run);
-            out.push_str("\x1b[0m");
-        }
-        run.clear();
-    };
-
-    for span in &line.spans {
-        if span.content.is_empty() {
-            continue;
-        }
-        let eff = line.style.patch(span.style);
-        let sgr = style_to_sgr(eff, color, mode);
-        if sgr != cur_sgr {
-            flush(&mut out, &mut run, &cur_sgr);
-            cur_sgr = sgr;
-        }
-        run.push_str(span.content.as_ref());
-    }
-    flush(&mut out, &mut run, &cur_sgr);
-    out
-}
-
-fn style_to_sgr(style: Style, color: bool, mode: ColorMode) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let m = style.add_modifier;
-    if m.contains(Modifier::BOLD) {
-        parts.push("1".into());
-    }
-    if color && m.contains(Modifier::DIM) {
-        parts.push("2".into());
-    }
-    if m.contains(Modifier::ITALIC) {
-        parts.push("3".into());
-    }
-    if m.contains(Modifier::UNDERLINED) {
-        parts.push("4".into());
-    }
-    if m.contains(Modifier::REVERSED) {
-        parts.push("7".into());
-    }
-    if m.contains(Modifier::CROSSED_OUT) {
-        parts.push("9".into());
-    }
-    if color {
-        if let Some(fg) = style.fg.and_then(|c| color_to_sgr(c, mode, false)) {
-            parts.push(fg);
-        }
-        if let Some(bg) = style.bg.and_then(|c| color_to_sgr(c, mode, true)) {
-            parts.push(bg);
-        }
-    }
-    parts.join(";")
-}
-
-fn color_to_sgr(c: Color, mode: ColorMode, bg: bool) -> Option<String> {
-    let base: u8 = if bg { 10 } else { 0 };
-    Some(match c {
-        Color::Black => (30 + base).to_string(),
-        Color::Red => (31 + base).to_string(),
-        Color::Green => (32 + base).to_string(),
-        Color::Yellow => (33 + base).to_string(),
-        Color::Blue => (34 + base).to_string(),
-        Color::Magenta => (35 + base).to_string(),
-        Color::Cyan => (36 + base).to_string(),
-        Color::Gray => (37 + base).to_string(),
-        Color::DarkGray => (90 + base).to_string(),
-        Color::LightRed => (91 + base).to_string(),
-        Color::LightGreen => (92 + base).to_string(),
-        Color::LightYellow => (93 + base).to_string(),
-        Color::LightBlue => (94 + base).to_string(),
-        Color::LightMagenta => (95 + base).to_string(),
-        Color::LightCyan => (96 + base).to_string(),
-        Color::White => (97 + base).to_string(),
-        Color::Rgb(r, g, b) => {
-            if bg {
-                match mode {
-                    ColorMode::TrueColor => format!("48;2;{r};{g};{b}"),
-                    _ => {
-                        let fg = ThemeColor::Rgb { r, g, b }.sgr_params(mode);
-                        fg.replacen("38;", "48;", 1)
-                    }
-                }
-            } else {
-                ThemeColor::Rgb { r, g, b }.sgr_params(mode)
-            }
-        }
-        Color::Indexed(i) => {
-            if bg {
-                format!("48;5;{i}")
-            } else {
-                format!("38;5;{i}")
-            }
-        }
-        Color::Reset => return None,
-    })
 }
 
 fn line_is_blank(line: &Line<'_>) -> bool {
@@ -2094,40 +1966,20 @@ mod tests {
     }
 
     #[test]
-    fn no_color_ansi_keeps_bold_and_italic_without_color_codes() {
-        let ansi = render_ansi("plain **bold** and *italic*", 80, false);
-        let joined = ansi.join("\n");
-        assert!(
-            joined.contains("\x1b[1mbold\x1b[0m"),
-            "bold kept: {joined:?}"
-        );
-        assert!(
-            joined.contains("\x1b[3mitalic\x1b[0m"),
-            "italic kept: {joined:?}"
-        );
-        // No 30-38, 40-48, or 90-97 color SGR codes.
-        for code in [
-            "30", "31", "32", "33", "34", "35", "36", "37", "38;", "90", "91",
-        ] {
-            assert!(
-                !joined.contains(&format!("\x1b[{code}")),
-                "unexpected color code {code} in NO_COLOR output: {joined:?}"
-            );
-        }
-    }
-
-    #[test]
     fn escape_sequences_inside_markdown_are_defanged() {
         let attack = "hello **\x1b[2J\x1b]0;pwned\x07world**";
-        let ansi = render_ansi(attack, 80, false).join("\n");
-        assert!(ansi.contains("\\x1b[2J"), "escape was defanged: {ansi:?}");
+        let rendered = plain_text(&render_lines_with_color(attack, 80, false)).join("\n");
         assert!(
-            !ansi.contains("\x1b[2J"),
-            "raw CSI must not survive: {ansi:?}"
+            rendered.contains("\\x1b[2J"),
+            "escape was defanged: {rendered:?}"
         );
         assert!(
-            !ansi.contains("\x1b]0;"),
-            "raw OSC must not survive: {ansi:?}"
+            !rendered.contains("\x1b[2J"),
+            "raw CSI must not survive: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("\x1b]0;"),
+            "raw OSC must not survive: {rendered:?}"
         );
     }
 
@@ -2153,8 +2005,7 @@ mod tests {
             1,
             "identical label/url should not repeat: {same_text}"
         );
-        let ansi = render_ansi("See [bee docs](https://example.com/bee).", 80, true).join("\n");
-        assert!(!ansi.contains("\x1b]8;"), "no OSC 8 hyperlinks: {ansi:?}");
+        assert!(!text.contains("\x1b]8;"), "no OSC 8 hyperlinks: {text:?}");
     }
 
     #[test]
@@ -2338,13 +2189,22 @@ Later:
 |---|
 | \x1b[2Jcell |
 ";
-        let ansi = render_ansi(attack, 60, false).join("\n");
-        assert!(!ansi.contains("\x1b[31m"), "raw SGR defanged: {ansi:?}");
-        assert!(!ansi.contains("\x1b]52;"), "raw OSC 52 defanged: {ansi:?}");
-        assert!(!ansi.contains("\x1b[2J"), "raw CSI defanged: {ansi:?}");
+        let rendered = plain_text(&render_lines_with_color(attack, 60, false)).join("\n");
         assert!(
-            !ansi.contains('\u{202E}'),
-            "raw bidi override defanged: {ansi:?}"
+            !rendered.contains("\x1b[31m"),
+            "raw SGR defanged: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("\x1b]52;"),
+            "raw OSC 52 defanged: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("\x1b[2J"),
+            "raw CSI defanged: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{202E}'),
+            "raw bidi override defanged: {rendered:?}"
         );
     }
 
@@ -2469,51 +2329,5 @@ Tail paragraph.";
         let rendered = render_lines_with_color(&final_block.text, 60, false);
         let text = plain_text(&rendered).join("\n");
         assert!(text.contains("fn half_written"), "not swallowed: {text}");
-    }
-
-    #[test]
-    fn tui_and_inline_render_identical_text_for_all_markdown_elements() {
-        let md = "\
-# Section Heading
-
-A paragraph with **bold**, *italic*, `inline_code`, and a [link](https://example.com).
-
-- first item
-- second item
-
-```rust
-let answer = 42;
-```
-
-| Front-end | Status |
-| :--- | ---: |
-| inline | ok |
-| tui | ok |
-";
-        let tui_lines = render_lines_with_color(md, 72, true);
-        let tui_plain = plain_text(&tui_lines);
-        let ansi_lines = render_ansi(md, 72, true);
-        let strip_sgr = |s: &str| -> String {
-            let mut out = String::new();
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\x1b' && chars.peek() == Some(&'[') {
-                    chars.next();
-                    for ch in chars.by_ref() {
-                        if ch.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        };
-        let inline_plain: Vec<String> = ansi_lines.iter().map(|l| strip_sgr(l)).collect();
-        assert_eq!(
-            inline_plain, tui_plain,
-            "TUI and inline REPL must render identical text for every markdown construct"
-        );
     }
 }

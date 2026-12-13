@@ -34,11 +34,6 @@ pub mod seatbelt;
 pub mod seccomp;
 pub mod spawn;
 
-#[cfg(all(target_os = "linux", feature = "tokio"))]
-pub mod async_events;
-#[cfg(all(target_os = "linux", feature = "tokio"))]
-pub mod audit_demux;
-
 pub use bee_common::ScopeMode;
 pub use detect::{detect, detect_all, BackendSupport, SandboxBackend, Support};
 #[cfg(target_os = "linux")]
@@ -51,11 +46,6 @@ pub use seatbelt::{SeatbeltPlan, SeatbeltPlanError};
 #[cfg(target_os = "linux")]
 pub use seccomp::SeccompFilter;
 pub use spawn::{hardened_command, hardened_command_with_hooks, SpawnError};
-
-#[cfg(all(target_os = "linux", feature = "tokio"))]
-pub use async_events::AsyncAuditStream;
-#[cfg(all(target_os = "linux", feature = "tokio"))]
-pub use audit_demux::{AuditDemux, AuditSubscription};
 
 use thiserror::Error;
 
@@ -87,9 +77,6 @@ pub enum ScopeError {
 
 /// The process-wide enforcement engine.
 pub struct Engine {
-    // Read via `support()` and by the enforce-path loader; unused in the default build.
-    #[allow(dead_code)]
-    support: Support,
     #[cfg(feature = "enforce")]
     ebpf: std::mem::ManuallyDrop<aya::Ebpf>,
     #[cfg(feature = "enforce")]
@@ -137,7 +124,6 @@ impl Engine {
         {
             let ebpf = loader::load_and_attach()?;
             Ok(Engine {
-                support,
                 ebpf: std::mem::ManuallyDrop::new(ebpf),
                 scope_paths: Vec::new(),
             })
@@ -146,11 +132,6 @@ impl Engine {
         {
             Err(EngineError::EnforceFeatureDisabled)
         }
-    }
-
-    /// The support probe this engine was initialized against.
-    pub fn support(&self) -> &Support {
-        &self.support
     }
 
     /// Install a completed enforcement plan into a new cgroup and the eBPF maps.
@@ -310,24 +291,6 @@ impl Engine {
             .ok_or_else(|| ScopeError::Map("AUDIT_RB map missing".into()))?;
         let rb = aya::maps::RingBuf::try_from(map).map_err(|e| ScopeError::Map(e.to_string()))?;
         Ok(events::AuditReader::new(rb, scope_id.to_string()))
-    }
-
-    /// Take ownership of the audit ring buffer as an **async** stream (US4, `tokio` feature). Like
-    /// [`take_audit_reader`](Self::take_audit_reader), the underlying map is `take_map` — it can be
-    /// taken **once**, so an engine serves either the sync reader OR the async stream for its
-    /// lifetime, never both. Pick one when the engine is created.
-    #[cfg(feature = "tokio")]
-    pub fn take_async_audit_stream(
-        &mut self,
-        scope_id: &str,
-    ) -> Result<async_events::AsyncAuditStream, ScopeError> {
-        let map = self
-            .ebpf
-            .take_map("AUDIT_RB")
-            .ok_or_else(|| ScopeError::Map("AUDIT_RB map missing (already taken?)".into()))?;
-        let rb = aya::maps::RingBuf::try_from(map).map_err(|e| ScopeError::Map(e.to_string()))?;
-        async_events::AsyncAuditStream::new(rb, scope_id.to_string())
-            .map_err(|e| ScopeError::Map(format!("async audit stream: {e}")))
     }
 }
 

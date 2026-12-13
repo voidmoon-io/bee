@@ -198,6 +198,8 @@ fn a_zero_limit_is_refused() {
         "max_requests_per_run",
         "max_body_bytes",
         "store_cap_bytes",
+        "connect_timeout_s",
+        "response_timeout_s",
     ] {
         let toml = with_http(&format!(
             "targets = [\"app.test:443\"]\n[policy.http.limits]\n{field} = 0"
@@ -206,6 +208,33 @@ fn a_zero_limit_is_refused() {
             matches!(compile(&toml), Err(CompileError::ZeroLimit(f)) if f == field),
             "{field}"
         );
+    }
+}
+
+/// Review of #170: a timeout of `u32::MAX` seconds is no timeout. Both have a ceiling.
+#[test]
+fn an_unbounded_timeout_is_refused() {
+    use bee_core::policy::{MAX_CONNECT_TIMEOUT_S, MAX_RESPONSE_TIMEOUT_S};
+    for (field, max) in [
+        ("connect_timeout_s", MAX_CONNECT_TIMEOUT_S),
+        ("response_timeout_s", MAX_RESPONSE_TIMEOUT_S),
+    ] {
+        for over in [u64::from(max) + 1, u64::from(u32::MAX)] {
+            let toml = with_http(&format!(
+                "targets = [\"app.test:443\"]\n[policy.http.limits]\n{field} = {over}"
+            ));
+            assert!(
+                matches!(
+                    compile(&toml),
+                    Err(CompileError::LimitTooLarge(f, m)) if f == field && m == max
+                ),
+                "{field} = {over}"
+            );
+        }
+        let toml = with_http(&format!(
+            "targets = [\"app.test:443\"]\n[policy.http.limits]\n{field} = {max}"
+        ));
+        assert!(compile(&toml).is_ok(), "{field} = {max} is the ceiling");
     }
 }
 

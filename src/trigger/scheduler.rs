@@ -15,10 +15,10 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 
 use super::cron::CronSchedule;
-use super::runner::{check_schedule_due, TickOptions, TickOutcome, TickReport};
+use super::runner::{check_schedule_due, record_tick_error, TickOptions, TickOutcome, TickReport};
 use super::spec::TriggerSpec;
-use super::store::TriggerStore;
-use super::validate::{validate_trigger, ValidateOptions};
+use super::store::{DeadLetterEntry, TriggerStore};
+use super::validate::{validate_trigger, ValidateOptions, ValidationReport};
 
 /// Typed, serializable engine events emitted by [`TriggerScheduler`].
 ///
@@ -68,6 +68,67 @@ pub enum TriggerEngineEvent {
         trigger: String,
         previous_failures: u32,
     },
+    /// A tick ended in an error instead of an outcome (unreadable policy, probe session setup
+    /// failure, corrupt `state.json`, I/O error). No `TickCompleted` follows.
+    TickError {
+        timestamp_unix: i64,
+        trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_name: Option<String>,
+        error: String,
+        consecutive_failures: u32,
+        /// Whether the tick's event payload was preserved in `dlq.jsonl`.
+        dead_lettered: bool,
+    },
+    /// A tick finished and committed its outcome, but part of its record could not be written (a
+    /// history row, or the dead-letter entry of an event). The `TickCompleted` that follows
+    /// stands; this is not a failed tick and is not counted as one.
+    TickRecordWarning {
+        timestamp_unix: i64,
+        trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_name: Option<String>,
+        warning: String,
+    },
+    /// A tick in flight was cancelled by the abort signal. No `TickCompleted` follows.
+    TickAborted {
+        timestamp_unix: i64,
+        trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_name: Option<String>,
+        dead_lettered: bool,
+    },
+}
+
+/// The two stages of stopping [`TriggerScheduler::run`].
+///
+/// `graceful` (first SIGINT/SIGTERM): start nothing new, let the tick in flight finish, then
+/// dead-letter whatever is still queued. A wake is a paid model run with side effects, so it is
+/// not cut short just because the daemon was asked to stop.
+///
+/// `abort` (second signal): cancel the tick in flight as well. A wake cancelled this way was
+/// already counted against the rate limit and is retried with backoff on a later tick.
+#[derive(Debug, Clone)]
+pub struct ShutdownSignals {
+    pub graceful: watch::Receiver<bool>,
+    pub abort: watch::Receiver<bool>,
+}
+
+impl ShutdownSignals {
+    pub fn new(graceful: watch::Receiver<bool>, abort: watch::Receiver<bool>) -> Self {
+        Self { graceful, abort }
+    }
+
+    /// Graceful shutdown only: a tick in flight always runs to completion.
+    pub fn graceful_only(graceful: watch::Receiver<bool>) -> Self {
+        let (_never, abort) = watch::channel(false);
+        Self { graceful, abort }
+    }
+
+    /// True once either stage has been requested.
+    pub fn is_stopping(&self) -> bool {
+        *self.graceful.borrow() || *self.abort.borrow()
+    }
 }
 
 /// Structured external event handed into [`TriggerScheduler`] (e.g. from the isolated webhook
@@ -105,6 +166,28 @@ pub trait TriggerExecutor: Send + Sync {
         store: &TriggerStore,
         opts: &TickOptions,
     ) -> Result<TickReport, String>;
+
+    /// Run one tick that the scheduler may abort (second stop signal). `None` means the tick was
+    /// cut short before it produced an outcome; a tick that has produced one returns it even if
+    /// `abort` fired meanwhile, so a finished tick is never recorded as aborted.
+    ///
+    /// The default drops the tick future when `abort` fires, which leaves whatever the tick had
+    /// built to its `Drop`. An executor that holds resources needing an orderly async shutdown
+    /// (a probe session) overrides this, stops the tick itself, and tears them down before it
+    /// returns `None`.
+    async fn execute_tick_abortable(
+        &self,
+        spec: &TriggerSpec,
+        store: &TriggerStore,
+        opts: &TickOptions,
+        mut abort: watch::Receiver<bool>,
+    ) -> Option<Result<TickReport, String>> {
+        tokio::select! {
+            biased;
+            res = self.execute_tick(spec, store, opts) => Some(res),
+            _ = wait_for_abort(&mut abort) => None,
+        }
+    }
 }
 
 /// Expand files and directories into sorted trigger TOML paths, validate every trigger up front
@@ -116,6 +199,18 @@ pub fn load_and_validate_triggers(
     val_opts: &ValidateOptions,
     state_dir_base: Option<&Path>,
 ) -> Result<Vec<ManagedTrigger>, Vec<String>> {
+    load_and_validate_triggers_with_reports(paths, ceiling_path, val_opts, state_dir_base)
+        .map(|(managed, _)| managed)
+}
+
+/// [`load_and_validate_triggers`], also returning each trigger's [`ValidationReport`] (in the
+/// same order) so the caller can show its warnings.
+pub fn load_and_validate_triggers_with_reports(
+    paths: &[PathBuf],
+    ceiling_path: Option<&Path>,
+    val_opts: &ValidateOptions,
+    state_dir_base: Option<&Path>,
+) -> Result<(Vec<ManagedTrigger>, Vec<ValidationReport>), Vec<String>> {
     if paths.is_empty() {
         return Err(vec![
             "at least one trigger file or directory path is required".into(),
@@ -187,6 +282,7 @@ pub fn load_and_validate_triggers(
 
     let mut seen_names = BTreeSet::new();
     let mut specs = Vec::with_capacity(trigger_files.len());
+    let mut reports = Vec::with_capacity(trigger_files.len());
     for file in &trigger_files {
         let spec = match TriggerSpec::from_path(file) {
             Ok(s) => s,
@@ -195,12 +291,15 @@ pub fn load_and_validate_triggers(
                 continue;
             }
         };
-        if let Err(val_errs) = validate_trigger(&spec, ceiling.as_ref(), val_opts) {
-            for e in val_errs {
-                errors.push(format!("{}: {e}", file.display()));
+        let report = match validate_trigger(&spec, ceiling.as_ref(), val_opts) {
+            Ok(report) => report,
+            Err(val_errs) => {
+                for e in val_errs {
+                    errors.push(format!("{}: {e}", file.display()));
+                }
+                continue;
             }
-            continue;
-        }
+        };
         if !seen_names.insert(spec.trigger.name.clone()) {
             errors.push(format!(
                 "duplicate trigger name '{}' in '{}'",
@@ -210,6 +309,7 @@ pub fn load_and_validate_triggers(
             continue;
         }
         specs.push(spec);
+        reports.push(report);
     }
 
     if !errors.is_empty() {
@@ -225,7 +325,7 @@ pub fn load_and_validate_triggers(
         let store = TriggerStore::open(&dir).map_err(|e| vec![e])?;
         managed.push(ManagedTrigger { spec, store });
     }
-    Ok(managed)
+    Ok((managed, reports))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -368,8 +468,16 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
         &self,
         incoming: IncomingWebhookEvent,
     ) -> Result<Vec<TickReport>, String> {
-        let now = incoming.received_at.unwrap_or_else(OffsetDateTime::now_utc);
-        let ts = now.unix_timestamp();
+        self.route_event_inner(incoming, None).await
+    }
+
+    async fn route_event_inner(
+        &self,
+        incoming: IncomingWebhookEvent,
+        signals: Option<&ShutdownSignals>,
+    ) -> Result<Vec<TickReport>, String> {
+        let received = incoming.received_at.unwrap_or_else(OffsetDateTime::now_utc);
+        let ts = received.unix_timestamp();
 
         self.emit(TriggerEngineEvent::EventReceived {
             timestamp_unix: ts,
@@ -377,14 +485,7 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
             event_name: incoming.event_name.clone(),
         });
 
-        let matched_indices: Vec<usize> = self
-            .triggers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                (m.spec.trigger.event.as_deref() == Some(incoming.event_name.as_str())).then_some(i)
-            })
-            .collect();
+        let matched_indices = self.matching_event_indices(&incoming.event_name);
         let matched_names: Vec<String> = matched_indices
             .iter()
             .map(|&i| self.triggers[i].spec.trigger.name.clone())
@@ -401,27 +502,32 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
         let mut first_err: Option<String> = None;
         for idx in matched_indices {
             let managed = &self.triggers[idx];
+            // An earlier trigger's wake may have run for minutes: take a fresh clock per trigger
+            // unless the caller pinned one.
             let opts = TickOptions {
-                now,
+                now: incoming.received_at.unwrap_or_else(OffsetDateTime::now_utc),
                 event_name: Some(incoming.event_name.clone()),
                 event: Some(incoming.payload.clone()),
                 force: false,
                 dry_run: false,
+                scheduled_for: None,
             };
-            match self
-                .executor
-                .execute_tick(&managed.spec, &managed.store, &opts)
-                .await
-            {
-                Ok(report) => {
+            if signals.is_some_and(ShutdownSignals::is_stopping) {
+                self.dead_letter(managed, &opts, "shutdown");
+                continue;
+            }
+            match self.execute(managed, &opts, signals).await {
+                Some(Ok(report)) => {
                     self.record_report_events(&managed.spec, Some(&incoming.event_name), &report);
                     reports.push(report);
                 }
-                Err(e) => {
+                Some(Err(e)) => {
+                    self.record_tick_error(managed, &opts, &e);
                     if first_err.is_none() {
                         first_err = Some(format!("trigger '{}': {e}", managed.spec.trigger.name));
                     }
                 }
+                None => self.record_aborted(managed, &opts),
             }
         }
         if let Some(err) = first_err {
@@ -430,65 +536,153 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
         Ok(reports)
     }
 
+    fn matching_event_indices(&self, event_name: &str) -> Vec<usize> {
+        self.triggers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.spec.trigger.event.as_deref() == Some(event_name)).then_some(i))
+            .collect()
+    }
+
     /// Evaluate every scheduled trigger that is due at `now`.
     ///
     /// Performs a fast schedule & per-minute check against persisted state BEFORE calling
     /// [`TriggerExecutor::execute_tick`] so skipped ticks never construct a probe sandbox or LLM
-    /// client.
+    /// client. A tick that ends in `Err` is recorded (failure counter, [`TriggerEngineEvent::TickError`])
+    /// before it is returned, so a caller that drops the result loses nothing.
     pub async fn run_due_cron_at(&self, now: OffsetDateTime) -> Vec<Result<TickReport, String>> {
+        self.run_cron(None, now, true, None).await
+    }
+
+    /// Evaluate scheduled triggers once each: those whose schedule matches the minute of `now`,
+    /// and, when `missed_after` is set, those with a fire in `(missed_after, now]` that was never
+    /// evaluated because the loop was busy with a wake. Several missed fires of one trigger
+    /// collapse into a single evaluation, of the latest one that no tick has run yet.
+    async fn run_cron(
+        &self,
+        missed_after: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+        pin_clock: bool,
+        signals: Option<&ShutdownSignals>,
+    ) -> Vec<Result<TickReport, String>> {
         let mut results = Vec::new();
         for (idx, managed) in self.triggers.iter().enumerate() {
-            if self.schedules[idx].is_none() {
+            let Some(cron) = &self.schedules[idx] else {
                 continue;
-            }
+            };
             let Some(schedule_expr) = managed.spec.trigger.schedule.as_deref() else {
                 continue;
+            };
+            // Cheap gate first: nothing due this minute and no fire in the catch-up window.
+            let window_fire = missed_after
+                .and_then(|after| cron.next_after(after))
+                .filter(|fire| *fire <= now);
+            if !cron.matches(now) && window_fire.is_none() {
+                continue;
+            }
+            if signals.is_some_and(ShutdownSignals::is_stopping) {
+                break;
+            }
+            let tick_now = if pin_clock {
+                now
+            } else {
+                OffsetDateTime::now_utc().max(now)
+            };
+            let opts_for = |scheduled_for: OffsetDateTime| TickOptions {
+                now: tick_now,
+                event_name: None,
+                event: None,
+                force: false,
+                dry_run: false,
+                scheduled_for: Some(scheduled_for),
             };
             // Pre-check before invoking executor (never builds a probe sandbox on skipped ticks).
             let state = match managed.store.load_state() {
                 Ok(s) => s,
                 Err(e) => {
+                    self.record_tick_error(managed, &opts_for(now), &e);
                     results.push(Err(format!("trigger '{}': {e}", managed.spec.trigger.name)));
                     continue;
                 }
             };
-            match check_schedule_due(&managed.spec, &state, now, false) {
+            let scheduled_for = if cron.matches(now) {
+                now
+            } else {
+                // Catch up on the latest missed fire that nothing has evaluated yet: one after
+                // the window's start and after the last scheduled minute any tick (this loop or
+                // an external `bee trigger tick`) ran. Taking the earliest instead would drop
+                // every later fire in the gap once something else had run that first one.
+                let evaluated_through = state
+                    .last_schedule_minute
+                    .and_then(|m| m.checked_mul(60)?.checked_add(59))
+                    .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
+                let after = match (missed_after, evaluated_through) {
+                    (Some(a), Some(b)) => a.max(b),
+                    (Some(a), None) => a,
+                    (None, _) => continue,
+                };
+                match cron.latest_in(after, now) {
+                    Some(fire) => fire,
+                    None => continue,
+                }
+            };
+            let opts = opts_for(scheduled_for);
+            match check_schedule_due(&managed.spec, &state, scheduled_for, false) {
                 Ok(Some(_)) => continue,
                 Ok(None) => {}
                 Err(e) => {
+                    self.record_tick_error(managed, &opts, &e);
                     results.push(Err(format!("trigger '{}': {e}", managed.spec.trigger.name)));
                     continue;
                 }
             }
 
             self.emit(TriggerEngineEvent::ScheduledTick {
-                timestamp_unix: now.unix_timestamp(),
+                timestamp_unix: opts.now.unix_timestamp(),
                 trigger: managed.spec.trigger.name.clone(),
                 schedule: schedule_expr.to_string(),
             });
 
-            let opts = TickOptions {
-                now,
-                event_name: None,
-                event: None,
-                force: false,
-                dry_run: false,
-            };
-            match self
-                .executor
-                .execute_tick(&managed.spec, &managed.store, &opts)
-                .await
-            {
-                Ok(report) => {
+            match self.execute(managed, &opts, signals).await {
+                Some(Ok(report)) => {
                     self.record_report_events(&managed.spec, None, &report);
                     results.push(Ok(report));
                 }
-                Err(e) => {
-                    results.push(Err(format!("trigger '{}': {e}", managed.spec.trigger.name)))
+                Some(Err(e)) => {
+                    self.record_tick_error(managed, &opts, &e);
+                    results.push(Err(format!("trigger '{}': {e}", managed.spec.trigger.name)));
                 }
+                None => self.record_aborted(managed, &opts),
             }
         }
         results
+    }
+
+    /// Run one tick. `None` means the abort signal cut it short before it produced an outcome
+    /// (see [`TriggerExecutor::execute_tick_abortable`]).
+    async fn execute(
+        &self,
+        managed: &ManagedTrigger,
+        opts: &TickOptions,
+        signals: Option<&ShutdownSignals>,
+    ) -> Option<Result<TickReport, String>> {
+        match signals {
+            None => Some(
+                self.executor
+                    .execute_tick(&managed.spec, &managed.store, opts)
+                    .await,
+            ),
+            Some(signals) => {
+                self.executor
+                    .execute_tick_abortable(
+                        &managed.spec,
+                        &managed.store,
+                        opts,
+                        signals.abort.clone(),
+                    )
+                    .await
+            }
+        }
     }
 
     /// Run a single scheduler pass at `now` (evaluating due cron triggers and draining any
@@ -510,37 +704,56 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
         out
     }
 
-    /// Run the continuous scheduler loop until `shutdown_rx` becomes `true` (or there are no cron
+    /// Run the continuous scheduler loop until shutdown is requested (or there are no cron
     /// schedules and `incoming_rx` closes).
     ///
-    /// Computes exact next cron wakeups via [`CronSchedule::next_after`] and sleeps until the
-    /// earliest due trigger, an incoming event, or graceful shutdown — zero busy-waiting.
+    /// Ticks run one at a time. A cron fire that falls due while a wake is running is evaluated
+    /// once when the loop resumes; it is not skipped. Between ticks the loop sleeps until the
+    /// earliest due trigger, an incoming event, or shutdown, with zero busy-waiting.
+    ///
+    /// Shutdown has two stages (see [`ShutdownSignals`]). `graceful` lets the tick in flight
+    /// finish and starts nothing new; `abort` cancels the tick in flight. Either way, every event
+    /// still queued on `incoming_rx` is written to its triggers' dead-letter queues before this
+    /// returns: its sender was already told the event was accepted.
     pub async fn run(
         &self,
-        mut incoming_rx: mpsc::Receiver<IncomingWebhookEvent>,
-        mut shutdown_rx: watch::Receiver<bool>,
+        incoming_rx: &mut mpsc::Receiver<IncomingWebhookEvent>,
+        signals: ShutdownSignals,
     ) -> Result<(), String> {
-        if *shutdown_rx.borrow() {
+        let mut shutdown_rx = signals.graceful.clone();
+        let mut abort_rx = signals.abort.clone();
+        if signals.is_stopping() {
+            self.dead_letter_queued_events(incoming_rx, "shutdown");
             return Ok(());
         }
 
         // Evaluate any cron trigger that matches the current minute at startup (per-minute guard
         // prevents double-firing if restarted within the same UTC minute).
-        let _ = self.run_due_cron_at(OffsetDateTime::now_utc()).await;
+        let mut evaluated_until = OffsetDateTime::now_utc();
+        self.run_cron(None, evaluated_until, false, Some(&signals))
+            .await;
 
         let has_cron = self.schedules.iter().any(Option::is_some);
         let mut incoming_closed = false;
 
         loop {
-            if *shutdown_rx.borrow() {
+            if signals.is_stopping() {
                 break;
             }
             if !has_cron && incoming_closed {
                 break;
             }
 
+            // Every fire after `evaluated_until` is still owed an evaluation. One at or before
+            // `now` is due, or was missed while a wake held the loop: run it now, once.
             let now = OffsetDateTime::now_utc();
-            let next_due = self.next_cron_wakeup(now).map(|(dt, _)| dt);
+            let next_due = self.next_cron_wakeup(evaluated_until).map(|(dt, _)| dt);
+            if next_due.is_some_and(|due| due <= now) {
+                self.run_cron(Some(evaluated_until), now, false, Some(&signals))
+                    .await;
+                evaluated_until = now;
+                continue;
+            }
             let sleep_fut = async {
                 if let Some(target) = next_due {
                     let wait_ns = (target - now).whole_nanoseconds().max(0) as u64;
@@ -559,29 +772,170 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
             tokio::select! {
                 biased;
                 changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
+                    if changed.is_err() || signals.is_stopping() {
                         break;
                     }
                 }
+                _ = wait_for_abort(&mut abort_rx) => break,
                 maybe_ev = incoming_rx.recv(), if !incoming_closed => {
                     match maybe_ev {
                         Some(ev) => {
-                            let _ = self.route_incoming_event(ev).await;
+                            // Errors are recorded where they happen; see `record_tick_error`.
+                            let _ = self.route_event_inner(ev, Some(&signals)).await;
                         }
                         None => {
                             incoming_closed = true;
                         }
                     }
                 }
-                _ = sleep_fut, if next_due.is_some() => {
-                    let fire_at = next_due.unwrap_or_else(OffsetDateTime::now_utc);
-                    let eval_now = OffsetDateTime::now_utc().max(fire_at);
-                    let _ = self.run_due_cron_at(eval_now).await;
-                }
+                // The fire is evaluated at the top of the next iteration.
+                _ = sleep_fut, if next_due.is_some() => {}
             }
         }
 
+        self.dead_letter_queued_events(incoming_rx, "shutdown");
         Ok(())
+    }
+
+    /// Close `incoming_rx` and move every event already queued on it into the dead-letter queue
+    /// of each trigger subscribed to it, without running anything. Returns how many entries were
+    /// written.
+    ///
+    /// Closing comes first. A sender that outlives its listener (a connection task still
+    /// handling a request) would otherwise succeed in queueing an event after the drain, tell
+    /// its client the event was accepted, and lose it when the receiver is dropped. Once closed,
+    /// such a send fails and the client is told to retry, while everything buffered before the
+    /// close is still received here.
+    ///
+    /// [`TriggerScheduler::run`] does this on its way out. Calling it again later is harmless.
+    pub fn dead_letter_queued_events(
+        &self,
+        incoming_rx: &mut mpsc::Receiver<IncomingWebhookEvent>,
+        reason: &str,
+    ) -> usize {
+        let mut written = 0;
+        incoming_rx.close();
+        while let Ok(incoming) = incoming_rx.try_recv() {
+            for idx in self.matching_event_indices(&incoming.event_name) {
+                let opts = TickOptions {
+                    now: incoming.received_at.unwrap_or_else(OffsetDateTime::now_utc),
+                    event_name: Some(incoming.event_name.clone()),
+                    event: Some(incoming.payload.clone()),
+                    force: false,
+                    dry_run: false,
+                    scheduled_for: None,
+                };
+                if self.dead_letter(&self.triggers[idx], &opts, reason) {
+                    written += 1;
+                }
+            }
+        }
+        written
+    }
+
+    /// Write `opts.event` to `managed`'s dead-letter queue without running a tick.
+    fn dead_letter(&self, managed: &ManagedTrigger, opts: &TickOptions, reason: &str) -> bool {
+        let timestamp_unix = opts.now.unix_timestamp();
+        let trigger = managed.spec.trigger.name.clone();
+        let event_name = opts
+            .event_name
+            .clone()
+            .or_else(|| managed.spec.trigger.event.clone());
+        let entry = DeadLetterEntry {
+            timestamp_unix,
+            trigger: trigger.clone(),
+            event_name: event_name.clone(),
+            reason: reason.to_string(),
+            error: None,
+            dedup_key: None,
+            event_payload: opts.event.clone(),
+            probe_payload: None,
+        };
+        match managed.store.append_dlq(&entry) {
+            Ok(()) => {
+                self.emit(TriggerEngineEvent::EventDeadLettered {
+                    timestamp_unix,
+                    trigger,
+                    event_name,
+                    reason: reason.to_string(),
+                    error: None,
+                });
+                true
+            }
+            Err(e) => {
+                self.emit(TriggerEngineEvent::TickError {
+                    timestamp_unix,
+                    trigger,
+                    event_name,
+                    error: format!("event lost: cannot dead-letter it ({reason}): {e}"),
+                    consecutive_failures: 0,
+                    dead_lettered: false,
+                });
+                false
+            }
+        }
+    }
+
+    /// A tick was cancelled by the abort signal. A wake it had started is already counted and
+    /// will be retried with backoff (see [`super::runner::tick_locked`]); its event, if any, goes
+    /// to the dead-letter queue.
+    fn record_aborted(&self, managed: &ManagedTrigger, opts: &TickOptions) {
+        let dead_lettered = opts.event.is_some() && self.dead_letter(managed, opts, "aborted");
+        self.emit(TriggerEngineEvent::TickAborted {
+            timestamp_unix: opts.now.unix_timestamp(),
+            trigger: managed.spec.trigger.name.clone(),
+            event_name: opts.event_name.clone(),
+            dead_lettered,
+        });
+    }
+
+    /// A tick ended in `Err`, so it produced no report, no history row and no engine event of its
+    /// own. Dead-letter its event, count the failure, and say so.
+    fn record_tick_error(&self, managed: &ManagedTrigger, opts: &TickOptions, error: &str) {
+        let spec = &managed.spec;
+        let record = record_tick_error(spec, &managed.store, opts, error);
+        let timestamp_unix = opts.now.unix_timestamp();
+        let event_name = opts.event_name.clone();
+
+        let (consecutive_failures, alert) = match self.failure_status.lock() {
+            Ok(mut guard) => {
+                let entry = guard.entry(spec.trigger.name.clone()).or_default();
+                entry.consecutive_failures = record
+                    .consecutive_failures
+                    .unwrap_or_else(|| entry.consecutive_failures.saturating_add(1));
+                let alert = entry.consecutive_failures >= spec.trigger.failure_alert_after;
+                entry.alerted |= alert;
+                (entry.consecutive_failures, alert)
+            }
+            Err(_) => (record.consecutive_failures.unwrap_or(1), false),
+        };
+
+        self.emit(TriggerEngineEvent::TickError {
+            timestamp_unix,
+            trigger: spec.trigger.name.clone(),
+            event_name: event_name.clone(),
+            error: error.to_string(),
+            consecutive_failures,
+            dead_lettered: record.dead_lettered,
+        });
+        if record.dead_lettered {
+            self.emit(TriggerEngineEvent::EventDeadLettered {
+                timestamp_unix,
+                trigger: spec.trigger.name.clone(),
+                event_name: event_name.or_else(|| spec.trigger.event.clone()),
+                reason: "tick_error".into(),
+                error: Some(error.to_string()),
+            });
+        }
+        if alert {
+            self.emit(TriggerEngineEvent::FailureAlert {
+                timestamp_unix,
+                trigger: spec.trigger.name.clone(),
+                consecutive_failures,
+                threshold: spec.trigger.failure_alert_after,
+                error: Some(error.to_string()),
+            });
+        }
     }
 
     fn emit(&self, event: TriggerEngineEvent) {
@@ -605,6 +959,9 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
                     ("wake_failed".to_string(), Some(error.clone()))
                 }
                 TickOutcome::Suppressed { by, .. } => (by.clone(), None),
+                TickOutcome::SkippedBusy {} | TickOutcome::LockStuck { .. } => {
+                    ("busy".to_string(), None)
+                }
                 _ => ("unknown".to_string(), None),
             };
             self.emit(TriggerEngineEvent::EventDeadLettered {
@@ -615,6 +972,15 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
                     .or_else(|| spec.trigger.event.clone()),
                 reason,
                 error,
+            });
+        }
+
+        for warning in &report.record_warnings {
+            self.emit(TriggerEngineEvent::TickRecordWarning {
+                timestamp_unix: report.timestamp_unix,
+                trigger: report.trigger.clone(),
+                event_name: event_name.map(str::to_string),
+                warning: warning.clone(),
             });
         }
 
@@ -646,9 +1012,48 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
                         });
                     }
                 }
+                // The lock holder owns `state.json`, so this failure is counted in memory only.
+                TickOutcome::LockStuck {
+                    held_secs,
+                    holder_pid,
+                    ..
+                } => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.alerted = true;
+                    alert_event = Some(TriggerEngineEvent::FailureAlert {
+                        timestamp_unix: report.timestamp_unix,
+                        trigger: report.trigger.clone(),
+                        consecutive_failures: entry.consecutive_failures,
+                        threshold: spec.trigger.failure_alert_after,
+                        error: Some(format!(
+                            "tick lock held for {held_secs}s by pid {}; no tick of this trigger can run",
+                            holder_pid.map_or_else(|| "?".to_string(), |p| p.to_string())
+                        )),
+                    });
+                }
+                // Suppressed, or handed an event that does not match, while a failed wake awaits
+                // its retry: still failing, not recovered. The count can also have grown without
+                // a failed tick (a wake that killed its process is counted by the next tick), so
+                // this is where such a trigger crosses the alert threshold.
+                TickOutcome::Suppressed { .. } | TickOutcome::CheckedNoWake { .. }
+                    if report.consecutive_failures > 0 =>
+                {
+                    entry.consecutive_failures = report.consecutive_failures;
+                    if report.failure_alert && !entry.alerted {
+                        entry.alerted = true;
+                        alert_event = Some(TriggerEngineEvent::FailureAlert {
+                            timestamp_unix: report.timestamp_unix,
+                            trigger: report.trigger.clone(),
+                            consecutive_failures: report.consecutive_failures,
+                            threshold: spec.trigger.failure_alert_after,
+                            error: None,
+                        });
+                    }
+                }
                 TickOutcome::CheckedNoWake { .. }
                 | TickOutcome::Suppressed { .. }
-                | TickOutcome::Woken { .. } => {
+                | TickOutcome::Woken { .. }
+                | TickOutcome::WakeBlocked { .. } => {
                     if entry.alerted
                         || entry.consecutive_failures >= spec.trigger.failure_alert_after
                     {
@@ -661,7 +1066,9 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
                     entry.consecutive_failures = 0;
                     entry.alerted = false;
                 }
-                TickOutcome::SkippedSchedule { .. } | TickOutcome::DryRunWouldWake { .. } => {}
+                TickOutcome::SkippedSchedule { .. }
+                | TickOutcome::SkippedBusy {}
+                | TickOutcome::DryRunWouldWake { .. } => {}
             }
         }
 
@@ -674,5 +1081,169 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
         self.emit(TriggerEngineEvent::TickCompleted {
             report: report.clone(),
         });
+    }
+}
+
+/// Resolve once `rx` (a [`ShutdownSignals`] channel) holds `true`. Never resolves if its sender
+/// goes away first.
+pub async fn wait_for_abort(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(hour: u8, minute: u8, second: u8) -> OffsetDateTime {
+        let date =
+            time::Date::from_calendar_date(2026, time::Month::December, 6).expect("valid date");
+        let t = time::Time::from_hms(hour, minute, second).expect("valid time");
+        time::PrimitiveDateTime::new(date, t).assume_utc()
+    }
+
+    /// Records each tick it is handed and moves the per-minute guard as a real tick would.
+    #[derive(Default)]
+    struct RecordingExecutor {
+        ticks: Mutex<Vec<(String, OffsetDateTime, Option<OffsetDateTime>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TriggerExecutor for RecordingExecutor {
+        async fn execute_tick(
+            &self,
+            spec: &TriggerSpec,
+            store: &TriggerStore,
+            opts: &TickOptions,
+        ) -> Result<TickReport, String> {
+            self.ticks.lock().expect("ticks lock").push((
+                spec.trigger.name.clone(),
+                opts.now,
+                opts.scheduled_for,
+            ));
+            let mut state = store.load_state()?;
+            let minute = opts
+                .scheduled_for
+                .unwrap_or(opts.now)
+                .unix_timestamp()
+                .div_euclid(60);
+            state.last_schedule_minute = Some(minute);
+            store.save_state(&state)?;
+            Ok(TickReport {
+                trigger: spec.trigger.name.clone(),
+                timestamp_unix: opts.now.unix_timestamp(),
+                outcome: TickOutcome::CheckedNoWake { reason: None },
+                llm_called: false,
+                probe_calls: 0,
+                probe_invocations: 0,
+                probe_receipts: vec![],
+                consecutive_failures: 0,
+                failure_alert: false,
+                dead_lettered: false,
+                record_warnings: vec![],
+            })
+        }
+    }
+
+    fn cron_trigger(dir: &Path, name: &str, schedule: &str) -> ManagedTrigger {
+        let spec = TriggerSpec::from_toml(
+            &format!(
+                "[trigger]\nname = \"{name}\"\nschedule = \"{schedule}\"\n\n\
+                 [probe]\npolicy = \"/dev/null\"\nscript = \"return {{ wake: false }};\"\ntools = []\n\n\
+                 [wake]\npolicy = \"/dev/null\"\ntask = \"Fix\"\n"
+            ),
+            Some(dir.to_path_buf()),
+        )
+        .expect("valid trigger");
+        let store = TriggerStore::open(dir.join(name)).expect("state dir");
+        ManagedTrigger { spec, store }
+    }
+
+    /// Finding 7a: a fire that fell due while the loop was busy with a wake is evaluated once
+    /// when the loop resumes. Before, `next_cron_wakeup(now)` only looked ahead, so it was lost.
+    #[tokio::test]
+    async fn cron_fire_missed_during_a_long_wake_is_caught_up_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executor = Arc::new(RecordingExecutor::default());
+        let scheduler = TriggerScheduler::new(
+            vec![
+                cron_trigger(dir.path(), "hourly", "0 * * * *"),
+                cron_trigger(dir.path(), "minutely", "* * * * *"),
+                cron_trigger(dir.path(), "half-past", "30 * * * *"),
+            ],
+            executor.clone(),
+            None,
+        )
+        .expect("scheduler");
+        let taken = || std::mem::take(&mut *executor.ticks.lock().expect("ticks lock"));
+
+        // The loop last evaluated cron at 10:59:30, then a wake held it until 11:07:20.
+        let resumed = utc(11, 7, 20);
+        scheduler
+            .run_cron(Some(utc(10, 59, 30)), resumed, true, None)
+            .await;
+        assert_eq!(
+            taken(),
+            vec![
+                // The 11:00 fire was missed: evaluated late, against the minute it was due.
+                ("hourly".to_string(), resumed, Some(utc(11, 0, 0))),
+                // Eight fires were missed (11:00..=11:07); they collapse into one evaluation.
+                ("minutely".to_string(), resumed, Some(resumed)),
+                // "half-past" had no fire in the window and is left alone.
+            ]
+        );
+
+        // Nothing is owed any more: the next pass in the same minute runs nothing.
+        scheduler
+            .run_cron(Some(resumed), utc(11, 7, 50), true, None)
+            .await;
+        assert_eq!(taken(), vec![]);
+
+        // A missed fire that another tick (system cron) has since overtaken needs no catch-up.
+        let hourly = &scheduler.triggers()[0].store;
+        let mut state = hourly.load_state().expect("state");
+        state.last_schedule_minute = Some(utc(12, 0, 0).unix_timestamp().div_euclid(60));
+        hourly.save_state(&state).expect("save");
+        scheduler
+            .run_cron(Some(utc(11, 59, 0)), utc(12, 3, 30), true, None)
+            .await;
+        let ran: Vec<String> = taken().into_iter().map(|t| t.0).collect();
+        assert_eq!(ran, vec!["minutely".to_string()]);
+
+        // Review finding 4: an external tick ran the first missed fire of a gap. The later fire
+        // in the same gap is still owed; taking the earliest missed fire used to drop it.
+        let dir5 = tempfile::tempdir().expect("tempdir");
+        let executor5 = Arc::new(RecordingExecutor::default());
+        let five = TriggerScheduler::new(
+            vec![cron_trigger(dir5.path(), "five", "*/5 * * * *")],
+            executor5.clone(),
+            None,
+        )
+        .expect("scheduler");
+        let store5 = &five.triggers()[0].store;
+        let mut state = store5.load_state().expect("state");
+        state.last_schedule_minute = Some(utc(11, 0, 0).unix_timestamp().div_euclid(60));
+        store5.save_state(&state).expect("save");
+        five.run_cron(Some(utc(10, 59, 30)), resumed, true, None)
+            .await;
+        assert_eq!(
+            std::mem::take(&mut *executor5.ticks.lock().expect("ticks lock")),
+            vec![("five".to_string(), resumed, Some(utc(11, 5, 0)))]
+        );
+        // And once 11:05 has run, the same window owes nothing more.
+        five.run_cron(Some(utc(10, 59, 30)), utc(11, 8, 10), true, None)
+            .await;
+        assert!(executor5.ticks.lock().expect("ticks lock").is_empty());
+
+        // Without a catch-up window only the current minute counts, as before.
+        assert!(scheduler.run_due_cron_at(utc(13, 15, 0)).await.len() == 1);
+        let ran: Vec<String> = taken().into_iter().map(|t| t.0).collect();
+        assert_eq!(ran, vec!["minutely".to_string()]);
     }
 }

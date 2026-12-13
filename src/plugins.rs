@@ -26,6 +26,7 @@ use crate::tools::runtime::EffectClass;
 use crate::tools::{Tool, ToolResult};
 
 pub mod candidates;
+pub mod subprocess;
 
 pub const MANIFEST: &str = "tool.toml";
 pub const RUNTIME: &str = "psychoscript";
@@ -72,6 +73,15 @@ struct Manifest {
     parameters: Option<toml::Value>,
     #[serde(default)]
     output_schema: Option<toml::Value>,
+    /// Tier 2 only (MOON-375): see [`subprocess`].
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    effect_class: Option<String>,
+    #[serde(default)]
+    recovery: Option<String>,
+    #[serde(default)]
+    requires: Option<subprocess::RequiresManifest>,
 }
 
 fn default_runtime() -> String {
@@ -79,6 +89,15 @@ fn default_runtime() -> String {
 }
 fn default_entry() -> String {
     "main.ts".into()
+}
+
+/// How a plugin runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Runtime {
+    /// Tier 1: a TypeScript script in the codemode VM, calling only its `uses`.
+    Script,
+    /// Tier 2: a confined local process speaking JSON on stdin/stdout ([`subprocess`]).
+    Subprocess(subprocess::Spec),
 }
 
 /// A loaded, validated plugin.
@@ -94,6 +113,8 @@ pub struct Plugin {
     pub output_schema: Option<Value>,
     pub timeout_secs: Option<u64>,
     pub effect: EffectClass,
+    /// For a subprocess plugin `source` is empty and `uses` is empty.
+    pub runtime: Runtime,
 }
 
 /// A plugin directory that did not load, and why.
@@ -220,11 +241,28 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
     let raw =
         read_regular(&dir.join(MANIFEST), 64 * 1024).map_err(|e| format!("{MANIFEST}: {e}"))?;
     let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    if m.runtime == subprocess::RUNTIME {
+        return load_subprocess(dir, origin, m);
+    }
     if m.runtime != RUNTIME {
         return Err(format!(
-            "runtime `{}` is not supported; Tier 1 plugins use runtime = \"{RUNTIME}\"",
-            m.runtime
+            "runtime `{}` is not supported; use \"{RUNTIME}\" or \"{}\"",
+            m.runtime,
+            subprocess::RUNTIME
         ));
+    }
+    for (set, field) in [
+        (m.command.is_some(), "command"),
+        (m.effect_class.is_some(), "effect_class"),
+        (m.recovery.is_some(), "recovery"),
+        (m.requires.is_some(), "requires"),
+    ] {
+        if set {
+            return Err(format!(
+                "`{field}` is for runtime = \"{}\"; a script plugin's effect comes from `uses`",
+                subprocess::RUNTIME
+            ));
+        }
     }
     let entry = Path::new(&m.entry);
     if entry.is_absolute()
@@ -254,8 +292,69 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
     })
 }
 
-/// Validate `draft` into a plugin: its name, description, script, timeout, `uses` and schemas.
+/// Load a Tier 2 subprocess plugin (MOON-375). A project one is refused unless the operator
+/// approved its exact content.
+fn load_subprocess(dir: &Path, origin: Origin, m: Manifest) -> Result<Plugin, String> {
+    if !m.uses.is_empty() {
+        return Err("`uses` is for script plugins; a subprocess plugin declares `requires`".into());
+    }
+    if m.entry != default_entry() {
+        return Err("`entry` is for script plugins; a subprocess plugin declares `command`".into());
+    }
+    let (spec, effect) = subprocess::spec(
+        dir,
+        m.command,
+        m.effect_class.as_deref(),
+        m.recovery.as_deref(),
+        m.requires,
+    )?;
+    match origin {
+        Origin::User => {}
+        Origin::Project if subprocess::approved(dir, &spec.fingerprint) => {}
+        Origin::Project => {
+            return Err(format!(
+                "subprocess plugins in a repository are operator-only: review {} and run \
+                 `bee plugin approve {}` to allow this exact content",
+                dir.display(),
+                dir.display()
+            ))
+        }
+        Origin::Agent => return Err("agents cannot create subprocess plugins".into()),
+    }
+    let d = Draft {
+        name: m.name,
+        description: m.description,
+        source: String::new(),
+        uses: Vec::new(),
+        parameters: json_of(m.parameters, "parameters")?,
+        output_schema: json_of(m.output_schema, "output_schema")?,
+        timeout_secs: m.timeout_secs,
+    };
+    validated(d, dir, origin, Runtime::Subprocess(spec), effect)
+}
+
+/// Validate `draft` into a script plugin: its script and `uses`, then what every plugin checks.
 pub fn build(d: Draft, dir: &Path, origin: Origin) -> Result<Plugin, String> {
+    if d.source.len() > MAX_SOURCE {
+        return Err(format!("script exceeds {} KiB", MAX_SOURCE / 1024));
+    }
+    crate::script::psychoscript::compile_check(&d.source)
+        .map_err(|e| format!("script does not compile: {e}"))?;
+    let mut uses = d.uses.clone();
+    uses.sort();
+    uses.dedup();
+    let effect = derive_effect(&uses)?;
+    validated(Draft { uses, ..d }, dir, origin, Runtime::Script, effect)
+}
+
+/// The checks every plugin passes: name, description, timeout and schemas.
+fn validated(
+    d: Draft,
+    dir: &Path,
+    origin: Origin,
+    runtime: Runtime,
+    effect: EffectClass,
+) -> Result<Plugin, String> {
     if !valid_name(&d.name) {
         return Err(format!(
             "name `{}` must be 2–48 characters of a-z, 0-9 and _, starting with a letter",
@@ -273,20 +372,12 @@ pub fn build(d: Draft, dir: &Path, origin: Origin) -> Result<Plugin, String> {
     if d.description.trim().is_empty() {
         return Err("description is empty".into());
     }
-    if d.source.len() > MAX_SOURCE {
-        return Err(format!("script exceeds {} KiB", MAX_SOURCE / 1024));
-    }
-    crate::script::psychoscript::compile_check(&d.source)
-        .map_err(|e| format!("script does not compile: {e}"))?;
     if let Some(t) = d.timeout_secs {
         if t == 0 || t > MAX_TIMEOUT_SECS {
             return Err(format!("timeout_secs must be 1..={MAX_TIMEOUT_SECS}"));
         }
     }
-    let mut uses = d.uses;
-    uses.sort();
-    uses.dedup();
-    let effect = derive_effect(&uses)?;
+    let uses = d.uses;
     let parameters = match d.parameters {
         Some(p) if p.get("type").and_then(Value::as_str) != Some("object") => {
             return Err("parameters must be a JSON Schema with type = \"object\"".into())
@@ -312,11 +403,19 @@ pub fn build(d: Draft, dir: &Path, origin: Origin) -> Result<Plugin, String> {
         output_schema: d.output_schema,
         timeout_secs: d.timeout_secs,
         effect,
+        runtime,
     })
 }
 
-/// The `tool.toml` that [`load`] reads back as `p` (its script goes in `main.ts`).
+/// The `tool.toml` that [`load`] reads back as script plugin `p` (its script goes in `main.ts`).
+/// A subprocess plugin's manifest is its file on disk; this refuses one.
 pub fn manifest_toml(p: &Plugin) -> Result<String, String> {
+    if !p.is_script() {
+        return Err(format!(
+            "`{}` is a subprocess plugin; read its tool.toml",
+            p.name
+        ));
+    }
     let mut t = toml::map::Map::new();
     t.insert("name".into(), p.name.clone().into());
     t.insert("description".into(), p.description.clone().into());
@@ -386,7 +485,19 @@ pub fn discover(workdir: Option<&Path>) -> (Vec<Plugin>, Vec<Problem>) {
         None => (Vec::new(), Vec::new()),
     };
     if let Some(w) = workdir {
-        let (project, bad) = scan(&project_dir(w), Origin::Project);
+        // `.bee` or `.bee/plugins` as a symlink could borrow another repository's plugins, and
+        // with them its approvals.
+        let root = project_dir(w);
+        for d in [w.join(".bee"), root.clone()] {
+            if std::fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) {
+                problems.push(Problem {
+                    dir: d,
+                    reason: "is a symlink; project plugins load only from a real directory".into(),
+                });
+                return (plugins, problems);
+            }
+        }
+        let (project, bad) = scan(&root, Origin::Project);
         problems.extend(bad);
         for p in project {
             if plugins.iter().any(|u| u.name == p.name) {
@@ -475,6 +586,11 @@ pub fn check(schema: &Value, v: &Value, what: &str) -> Result<(), String> {
 }
 
 impl Plugin {
+    /// Whether this plugin is a Tier 1 script, run through the codemode machinery.
+    pub fn is_script(&self) -> bool {
+        self.runtime == Runtime::Script
+    }
+
     pub fn schema(&self) -> ToolSchema {
         let description = match self.origin {
             Origin::User => self.description.clone(),
@@ -496,6 +612,10 @@ impl Plugin {
 
     /// The least-trusted provenance this plugin's result carries, whatever its inner calls were.
     pub fn floor(&self) -> Provenance {
+        if !self.is_script() {
+            // A process's output is whatever it read: external data, whoever installed it.
+            return Provenance::Child;
+        }
         match self.origin {
             Origin::User => Provenance::Harness,
             // The model wrote the script, possibly steered by what it read.
@@ -547,20 +667,29 @@ impl Tool for PluginTool {
     fn effect_class(&self) -> EffectClass {
         self.plugin.effect
     }
-    /// Never batched with other calls: each inner call must pass the per-call hooks, which a
-    /// parallel batch runs only once for the outer call.
+    /// Never batched with other calls: a script plugin's inner calls must each pass the per-call
+    /// hooks, which a parallel batch runs only once for the outer call, and a subprocess plugin's
+    /// effects are its author's to describe, not bee's to overlap.
     fn is_parallel_safe(&self) -> bool {
         false
     }
     fn plugin(&self) -> Option<Arc<Plugin>> {
         Some(Arc::clone(&self.plugin))
     }
-    async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
-        crate::tools::runtime::ToolFailure::unavailable(
-            "plugin tools run through the tool registry",
-            None,
-        )
-        .into_tool_result()
+    /// A subprocess plugin runs here, as any other tool. A script plugin runs through the codemode
+    /// machinery (the registry and `crate::call` route its name there), so reaching `call` means
+    /// the caller bypassed both, and it refuses.
+    async fn call(&self, arguments: Value, sandbox: &Sandbox) -> ToolResult {
+        match &self.plugin.runtime {
+            Runtime::Subprocess(spec) => {
+                subprocess::run(&self.plugin, spec, arguments, sandbox).await
+            }
+            Runtime::Script => crate::tools::runtime::ToolFailure::unavailable(
+                "plugin tools run through the tool registry",
+                None,
+            )
+            .into_tool_result(),
+        }
     }
 }
 

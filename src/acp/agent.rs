@@ -977,11 +977,6 @@ pub fn prompt_parts(
     Ok((parts.join("\n\n"), attachments))
 }
 
-/// The text portion of an ACP prompt (see [`prompt_parts`] for text + multimodal attachments).
-pub fn prompt_text(blocks: &[ContentBlock]) -> Result<String, String> {
-    prompt_parts(blocks).map(|(text, _)| text)
-}
-
 /// The client's working directory must be absolute and an existing directory (026 R4). Whether the
 /// session's policy may read it is checked once the policy is known.
 pub fn check_cwd(cwd: &Path) -> Result<(), String> {

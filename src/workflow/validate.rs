@@ -58,6 +58,19 @@ pub fn validate_workflow(
     parent: Option<&Policy>,
     opts: &ValidateOptions,
 ) -> Result<WorkflowValidationReport, Vec<String>> {
+    validate_workflow_rooted(spec, workflow_dir, parent, None, opts)
+}
+
+/// [`validate_workflow`] for a run whose operator named a working directory (`--workdir`). That
+/// directory, or with a `parent` ceiling alone the workflow directory, is the operator's root: no
+/// workflow or stage `workdir` may resolve outside it (see [`resolve_stage_dirs`]).
+pub fn validate_workflow_rooted(
+    spec: &WorkflowSpec,
+    workflow_dir: &Path,
+    parent: Option<&Policy>,
+    operator_workdir: Option<&Path>,
+    opts: &ValidateOptions,
+) -> Result<WorkflowValidationReport, Vec<String>> {
     let mut errors = Vec::new();
 
     if let Err(e) = spec.validate_structure() {
@@ -65,7 +78,6 @@ pub fn validate_workflow(
         return Err(errors);
     }
 
-    let resolver = SystemResolver::current();
     let mut deterministic_stages = Vec::new();
     let mut agent_stages = Vec::new();
     let mut stage_policies = BTreeMap::new();
@@ -144,7 +156,9 @@ pub fn validate_workflow(
                 if let Err(e) = check_tool_available(id, tool) {
                     errors.push(e);
                 }
-                if let Err(e) = check_mcp_tool_declared(id, tool, effective_mcp) {
+                if let Err(e) = check_mcp_tool_declared(id, tool, effective_mcp)
+                    .and_then(|()| check_required_mcp_tool_callable(id, tool, effective_mcp))
+                {
                     errors.push(e);
                 }
                 if !surface.iter().any(|t| t == tool) {
@@ -192,6 +206,41 @@ pub fn validate_workflow(
             }
         }
 
+        // 3b. Where the stage runs and what `:project_root` means in its policy. A `workdir` that
+        //     leaves the operator's root is refused here, before any stage has run.
+        let dirs = match resolve_stage_dirs(
+            spec,
+            stage,
+            workflow_dir,
+            operator_workdir,
+            parent.is_some(),
+        ) {
+            Ok(dirs) => Some(dirs),
+            Err(e) => {
+                errors.push(format!("stage '{id}' {e}"));
+                None
+            }
+        };
+        // The resolver the stage's session will compile its policy with: rooted at the stage's
+        // policy root, never at the caller's cwd.
+        let resolver = match &dirs {
+            Some(dirs)
+                if !opts.skip_policy_compile && (stage.policy.is_some() || parent.is_some()) =>
+            {
+                match SystemResolver::with_root(&dirs.policy_root) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        errors.push(format!(
+                            "stage '{id}' policy root '{}' cannot be resolved: {e}",
+                            dirs.policy_root.display()
+                        ));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
         // 4. Static policy attenuation (`stage_policy ⊆ parent`) and compilation BEFORE any scope.
         let mut effective_stage_policy: Option<Policy> = None;
         if let Some(policy_rel) = &stage.policy {
@@ -211,8 +260,8 @@ pub fn validate_workflow(
                         },
                         None => stage_pol,
                     };
-                    if !opts.skip_policy_compile {
-                        match effective.compile(&resolver) {
+                    if let Some(resolver) = &resolver {
+                        match effective.compile(resolver) {
                             Ok(compiled) => {
                                 if let Err(e) =
                                     EnforcementPlan::prepare(&compiled, effective.mode.into())
@@ -273,6 +322,106 @@ pub fn validate_workflow(
         agent_stages,
         attenuated_against_parent: parent.is_some(),
         stage_policies,
+    })
+}
+
+/// Where one stage runs, and what `:project_root` means in its policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDirs {
+    /// The directory the stage's tools start in.
+    pub workdir: PathBuf,
+    /// The directory `:project_root` stands for in the stage's policy.
+    pub policy_root: PathBuf,
+}
+
+/// Resolve a stage's tool cwd and policy root.
+///
+/// The tool cwd is the stage's `workdir`, else the operator's `--workdir`, else
+/// `[workflow].workdir`, else the caller's cwd.
+///
+/// An operator who passed `--workdir` or a ceiling policy has set a root: `--workdir` when given,
+/// else the workflow directory. The workflow file is then not trusted to move it. A workflow or
+/// stage `workdir` the run uses (`--workdir` replaces `[workflow].workdir`, which is then
+/// ignored) must resolve, symlinks and `..` included, to a directory inside that root, and
+/// under a ceiling `:project_root` is the operator's root itself, so the ceiling's rules and the
+/// protected `.git`/`.bee` defaults expand where the operator put them. With `--workdir` alone,
+/// `:project_root` is the stage's (contained) working directory.
+///
+/// With neither, the workflow file is the trusted input: `:project_root` follows a `workdir` it
+/// sets, and is otherwise the workflow directory, never the caller's cwd.
+pub fn resolve_stage_dirs(
+    spec: &WorkflowSpec,
+    stage: &StageSpec,
+    workflow_dir: &Path,
+    operator_workdir: Option<&Path>,
+    has_ceiling: bool,
+) -> Result<StageDirs, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let operator_workdir = operator_workdir.map(|w| resolve_rel(&cwd, w));
+    let base_set = operator_workdir.is_some() || spec.workdir.is_some();
+    let base = match (&operator_workdir, &spec.workdir) {
+        (Some(w), _) => w.clone(),
+        (None, Some(w)) => resolve_rel(workflow_dir, w),
+        (None, None) => cwd.clone(),
+    };
+    let workdir = match &stage.workdir {
+        Some(sw) if sw.is_absolute() => sw.clone(),
+        Some(sw) if base_set => base.join(sw),
+        Some(sw) => resolve_rel(workflow_dir, sw),
+        None => base,
+    };
+    // `--workdir` replaces `[workflow].workdir`, so only one the run really uses counts.
+    let workflow_chose =
+        stage.workdir.is_some() || (operator_workdir.is_none() && spec.workdir.is_some());
+
+    let operator_root = match (&operator_workdir, has_ceiling) {
+        (Some(w), _) => Some(w.clone()),
+        (None, true) => Some(resolve_rel(&cwd, workflow_dir)),
+        (None, false) => None,
+    };
+    let Some(operator_root) = operator_root else {
+        let policy_root = if workflow_chose {
+            workdir.clone()
+        } else {
+            workflow_dir.to_path_buf()
+        };
+        return Ok(StageDirs {
+            workdir,
+            policy_root,
+        });
+    };
+
+    let root = operator_root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve the operator's root '{}': {e}",
+            operator_root.display()
+        )
+    })?;
+    let workdir = if workflow_chose {
+        let resolved = workdir.canonicalize().map_err(|e| {
+            format!(
+                "workdir '{}' cannot be resolved inside the operator's root '{}': {e}",
+                workdir.display(),
+                root.display()
+            )
+        })?;
+        if !resolved.starts_with(&root) {
+            return Err(format!(
+                "workdir '{}' resolves to '{}', outside the operator's root '{}' (--workdir, or \
+                 the workflow directory under a ceiling policy)",
+                workdir.display(),
+                resolved.display(),
+                root.display()
+            ));
+        }
+        resolved
+    } else {
+        workdir
+    };
+    let policy_root = if has_ceiling { root } else { workdir.clone() };
+    Ok(StageDirs {
+        workdir,
+        policy_root,
     })
 }
 
@@ -415,11 +564,91 @@ fn check_mcp_tool_declared(
             mcp_path.display()
         ));
     };
-    if bare != "list_resources" && bare != "read_resource" && !srv.tool_allowed(bare) {
+    // The filter applies to every tool of the server, the synthetic `list_resources` and
+    // `read_resource` included: one it excludes is never registered.
+    if !srv.tool_allowed(bare) {
         return Err(format!(
             "stage '{stage}' references MCP tool '{tool}', which is excluded by server '{server}' tool filter in mcp_config '{}'",
             mcp_path.display()
         ));
     }
     Ok(())
+}
+
+/// A `required_tools` entry must be a tool the exit gate can see succeed. A `codemode = true`
+/// server's tools are callable only inside a codemode script, where the call is recorded under
+/// `codemode`, so `mcp__<server>__<tool>` would stay unmet whatever the stage did.
+fn check_required_mcp_tool_callable(
+    stage: &str,
+    tool: &str,
+    effective_mcp: Option<&(PathBuf, crate::mcp::McpPolicy)>,
+) -> Result<(), String> {
+    let Some((server, _)) = tool
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+    else {
+        return Ok(());
+    };
+    let Some((mcp_path, mcp_policy)) = effective_mcp else {
+        return Ok(());
+    };
+    if mcp_policy
+        .servers
+        .iter()
+        .any(|s| s.name == server && s.codemode)
+    {
+        return Err(format!(
+            "stage '{stage}' required_tools entry '{tool}' can never be satisfied: server '{server}' in mcp_config '{}' has codemode = true, so its tools are callable only inside a codemode script and are recorded as 'codemode'",
+            mcp_path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mcp(server: &str) -> (PathBuf, crate::mcp::McpPolicy) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[mcp]\nenabled = true\n\n[[mcp.servers]]\nname = \"kb\"\n\
+                 transport = \"stdio\"\ncommand = \"/bin/true\"\n{server}\n"
+            ),
+        )
+        .unwrap();
+        let policy = crate::mcp::McpPolicy::from_path(&path).unwrap();
+        (path, policy)
+    }
+
+    #[test]
+    fn the_server_filter_covers_the_synthetic_resource_tools() {
+        let filtered = mcp("allowed_tools = [\"search\"]");
+        for tool in ["mcp__kb__list_resources", "mcp__kb__read_resource"] {
+            let err = check_mcp_tool_declared("s", tool, Some(&filtered)).unwrap_err();
+            assert!(err.contains("excluded by server 'kb' tool filter"), "{err}");
+        }
+        check_mcp_tool_declared("s", "mcp__kb__search", Some(&filtered)).unwrap();
+        let open = mcp("");
+        check_mcp_tool_declared("s", "mcp__kb__list_resources", Some(&open)).unwrap();
+    }
+
+    #[test]
+    fn a_required_tool_of_a_codemode_only_server_is_refused() {
+        let codemode = mcp("codemode = true");
+        let err =
+            check_required_mcp_tool_callable("s", "mcp__kb__search", Some(&codemode)).unwrap_err();
+        assert!(
+            err.contains("can never be satisfied") && err.contains("codemode = true"),
+            "{err}"
+        );
+        // Offering such a tool to a stage is fine; only requiring it is not.
+        check_mcp_tool_declared("s", "mcp__kb__search", Some(&codemode)).unwrap();
+        let direct = mcp("");
+        check_required_mcp_tool_callable("s", "mcp__kb__search", Some(&direct)).unwrap();
+        check_required_mcp_tool_callable("s", "read_file", Some(&codemode)).unwrap();
+    }
 }

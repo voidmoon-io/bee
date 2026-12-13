@@ -312,4 +312,166 @@ async fn exit_gate_reminds_on_prose_and_finish_completed_until_required_tool_suc
     .await;
     assert_eq!(t_stubborn.turns.len(), 3);
     assert_eq!(t_stubborn.status, EpisodeStatus::NoToolCalls);
+    // Giving up is recorded: the status stays a success one, but the transcript names the
+    // required tools that were never called.
+    assert_eq!(t_stubborn.exit_gate_unmet, vec!["bash".to_string()]);
+    // A gate that was met leaves nothing behind.
+    assert!(t_fin.exit_gate_unmet.is_empty());
+
+    // 5. `required_tools = ["finish"]` is satisfied by the finishing call itself: the first
+    //    `finish(completed)` ends the run instead of being rejected until reminders run out.
+    let mut scn_req_fin = scenario(10);
+    scn_req_fin.finish = true;
+    scn_req_fin.tools = vec!["bash".into(), "finish".into()];
+    scn_req_fin.required_tools = vec!["finish".into()];
+    let model_req_fin = MockModel::scripted(vec![
+        Turn::calls(vec![finish_completed("rf1")]),
+        Turn::text("must not be reached"),
+    ]);
+    let mut reg_req_fin = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb_req_fin = Sandbox::host(vec![]);
+    let t_req_fin = run_loop(
+        &model_req_fin,
+        &scn_req_fin,
+        &mut reg_req_fin,
+        &mut sb_req_fin,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            t_req_fin.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Completed,
+                ..
+            }
+        ),
+        "expected Finished(Completed), got {:?}",
+        t_req_fin.status
+    );
+    assert_eq!(
+        t_req_fin.turns.len(),
+        1,
+        "the first finish must end the run"
+    );
+    assert!(!t_req_fin.turns[0].calls[0].result.is_error);
+    assert!(t_req_fin.exit_gate_unmet.is_empty());
+
+    // 6. With another tool also required, `finish` is still turned down until that tool ran, and
+    //    a stubborn model's give-up names only the tool that is really missing.
+    let mut scn_both = scenario(10);
+    scn_both.finish = true;
+    scn_both.tools = vec!["bash".into(), "finish".into()];
+    scn_both.required_tools = vec!["finish".into(), "bash".into()];
+    let model_both = MockModel::scripted(vec![
+        Turn::calls(vec![finish_completed("bf1")]),
+        Turn::calls(vec![finish_completed("bf2")]),
+        Turn::calls(vec![finish_completed("bf3")]),
+    ]);
+    let mut reg_both = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb_both = Sandbox::host(vec![]);
+    let t_both = run_loop(
+        &model_both,
+        &scn_both,
+        &mut reg_both,
+        &mut sb_both,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert_eq!(t_both.turns.len(), 3);
+    assert!(t_both.turns[0].calls[0].result.is_error);
+    assert!(
+        t_both.turns[0].calls[0]
+            .result
+            .content
+            .contains("required tool(s): bash."),
+        "the reminder must not list finish as missing: {}",
+        t_both.turns[0].calls[0].result.content
+    );
+    assert_eq!(t_both.exit_gate_unmet, vec!["bash".to_string()]);
+}
+
+#[tokio::test]
+async fn prose_with_finish_required_asks_for_finish_without_spending_an_exit_gate_reminder() {
+    use bee::tools::finish::{Finish, FinishOutcome};
+    use bee::transcript::NoteKind;
+
+    // `required_tools = ["finish"]`: a prose turn must get the plain finish reminder. `finish`
+    // is not "still missing" (the call that ends the run satisfies it), so the exit gate has
+    // nothing to list and none of its reminders is used up.
+    let mut scn = scenario(10);
+    scn.finish = true;
+    scn.tools = vec!["bash".into(), "finish".into()];
+    scn.required_tools = vec!["finish".into()];
+    let model = MockModel::scripted(vec![
+        Turn::text("I think I am done."),
+        Turn::calls(vec![ToolCall {
+            id: "f1".into(),
+            name: "finish".into(),
+            arguments: serde_json::json!({ "outcome": "completed", "summary": "done" }),
+            signature: None,
+        }]),
+    ]);
+    let mut registry = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb = Sandbox::host(vec![]);
+    let t = run_loop(
+        &model,
+        &scn,
+        &mut registry,
+        &mut sb,
+        &LoopOptions::default(),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            t.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Completed,
+                ..
+            }
+        ),
+        "{:?}",
+        t.status
+    );
+    assert_eq!(t.turns.len(), 2);
+    let notes = &t.turns[1].notes;
+    assert!(
+        notes.iter().any(|n| n.kind == NoteKind::FinishRequired),
+        "the model must still be told to call finish: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.kind == NoteKind::ExitGate),
+        "finish must not be listed as a missing required tool: {notes:?}"
+    );
+    assert!(t.exit_gate_unmet.is_empty());
+
+    // With another tool also required, the prose turn names only that tool.
+    let mut scn_both = scenario(10);
+    scn_both.finish = true;
+    scn_both.tools = vec!["bash".into(), "finish".into()];
+    scn_both.required_tools = vec!["finish".into(), "bash".into()];
+    let model_both = MockModel::scripted(vec![
+        Turn::text("I think I am done."),
+        Turn::text("Still done."),
+    ]);
+    let mut registry = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb = Sandbox::host(vec![]);
+    let t = run_loop(
+        &model_both,
+        &scn_both,
+        &mut registry,
+        &mut sb,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert_eq!(t.status, EpisodeStatus::EndedWithoutFinish);
+    let gate: Vec<&str> = t.turns[1]
+        .notes
+        .iter()
+        .filter(|n| n.kind == NoteKind::ExitGate)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(gate.len(), 1, "{:?}", t.turns[1].notes);
+    assert!(gate[0].contains("required tool(s): bash."), "{}", gate[0]);
 }

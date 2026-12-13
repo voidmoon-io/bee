@@ -133,11 +133,6 @@ pub struct PlanEvent {
 /// and front-ends observe one consistent plan.
 pub type SharedPlan = Arc<Mutex<Plan>>;
 
-/// Create a fresh shared empty plan.
-pub fn new_shared_plan() -> SharedPlan {
-    Arc::new(Mutex::new(Plan::default()))
-}
-
 /// Ordered list of milestones tracked for a run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {

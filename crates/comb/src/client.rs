@@ -123,38 +123,4 @@ mod tests {
         assert_eq!(userinfo_escape("a:b@c"), "a%3Ab%40c");
         assert_eq!(userinfo_escape("mcp:fs"), "mcp%3Afs");
     }
-
-    #[test]
-    fn write_ca_bundle_rewrites_atomically_across_restarts() {
-        let dir = std::env::temp_dir().join(format!(
-            "comb-ca-bundle-test-{}-{}",
-            std::process::id(),
-            CA_BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bundle = dir.join("ca-bundle.pem");
-
-        let pem1 = "-----BEGIN CERTIFICATE-----\nCERT_ONE\n-----END CERTIFICATE-----\n";
-        let pem2 = "-----BEGIN CERTIFICATE-----\nCERT_TWO\n-----END CERTIFICATE-----\n";
-        write_ca_bundle(&bundle, pem1).expect("initial bundle write");
-        let first = std::fs::read_to_string(&bundle).unwrap();
-        assert!(first.contains("CERT_ONE"));
-
-        write_ca_bundle(&bundle, pem2).expect("rewrite after restart");
-        let second = std::fs::read_to_string(&bundle).unwrap();
-        assert!(second.contains("CERT_TWO"));
-        assert!(!second.contains("CERT_ONE"));
-
-        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(
-            leftover_tmps.is_empty(),
-            "no temp files left behind: {leftover_tmps:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

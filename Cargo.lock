@@ -519,7 +519,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tui-markdown",
- "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -555,7 +554,6 @@ dependencies = [
  "libc",
  "thiserror 2.0.21",
  "time",
- "tokio",
 ]
 
 [[package]]
@@ -1061,7 +1059,6 @@ dependencies = [
  "clap",
  "comb",
  "libc",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

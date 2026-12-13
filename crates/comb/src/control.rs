@@ -18,8 +18,13 @@ use bee_core::compiler::HttpScope;
 /// Largest JSON part of a frame.
 pub const MAX_JSON: usize = 1024 * 1024;
 
-/// Protocol version carried in `hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version carried in `hello`. The harness refuses a worker that reports any other: the
+/// two are normally one binary, but the worker is started from the binary's path — again at the
+/// one restart, and for each subagent's proxy — so a binary replaced on disk mid-session can pair
+/// a harness with a worker of another build. Bump it whenever a frame changes shape or meaning.
+///
+/// 2: `init` carries `hold_seq`, and its `http_scope.limits` the two upstream timeouts (#170).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // ── message types ────────────────────────────────────────────────────────────────────────────────
 
@@ -49,6 +54,10 @@ pub enum ToWorker {
     Init {
         session_id: String,
         http_scope: HttpScope,
+        /// The highest hold number an earlier worker of this session handed out; this worker's
+        /// hold ids continue after it, so they are unique across a restart. 0 for the first.
+        #[serde(default)]
+        hold_seq: u32,
     },
     /// Acked with `req_id`, and the harness waits for the ack before the call's children spawn:
     /// otherwise a child could reach the proxy before its credential exists, and get a 407.
@@ -575,6 +584,7 @@ mod tests {
             ToWorker::Init {
                 session_id: "s".into(),
                 http_scope: scope(),
+                hold_seq: 3,
             },
             ToWorker::CredsIssue {
                 req_id: 1,

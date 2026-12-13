@@ -1081,6 +1081,7 @@ return res.map((r) => r.text);
         output_schema: None,
         timeout_secs: Some(1),
         effect: bee::tools::EffectClass::PureRead,
+        runtime: bee::plugins::Runtime::Script,
     })));
     let mut sb = Sandbox::host(vec![]);
     let call = ToolCall {

@@ -398,6 +398,19 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         None => println!("{json}"),
     }
 
+    // An unmet exit gate is in the JSON report (`stages[].exit_gate_unmet`); say it on stderr too,
+    // where an operator reading the terminal will see it.
+    for stage in &report.stages {
+        if !stage.exit_gate_unmet.is_empty() {
+            eprintln!(
+                "{CMD}: stage '{}' ended with its exit gate unmet: required tool(s) never called \
+                 successfully: {}",
+                stage.stage_id,
+                stage.exit_gate_unmet.join(", ")
+            );
+        }
+    }
+
     match report.status {
         WorkflowRunStatus::Completed => ExitCode::SUCCESS,
         WorkflowRunStatus::Blocked => ExitCode::from(bee::episode::EXIT_INCOMPLETE),

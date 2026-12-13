@@ -39,9 +39,12 @@ use crate::transcript::{EpisodeStatus, EpisodeTranscript};
 
 use super::deterministic::run_deterministic_stage;
 use super::store::{
-    StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus, WorkflowStore,
+    ForeachItemRecord, StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus,
+    WorkflowStore,
 };
-use super::validate::{resolve_rel, validate_workflow, ValidateOptions};
+use super::validate::{
+    resolve_rel, resolve_stage_dirs, validate_workflow_rooted, StageDirs, ValidateOptions,
+};
 
 #[derive(Debug, Error)]
 pub enum WorkflowRunError {
@@ -98,8 +101,12 @@ pub struct AgentStageInput {
     pub stage_id: String,
     pub stage: StageSpec,
     pub workflow_dir: PathBuf,
-    /// Effective working directory for this stage (MOON-379).
+    /// Effective working directory for this stage (MOON-379): where its tools run.
     pub workdir: PathBuf,
+    /// The stage session's project root: what `:project_root` means in the stage policy (see
+    /// [`super::validate::resolve_stage_dirs`]). Never the caller's cwd by default, and never a
+    /// directory outside the root an operator set.
+    pub policy_root: PathBuf,
     pub effective_policy: Option<Policy>,
     /// System prompt including [`UNTRUSTED_DATA_CLAUSE`] and optional operator `SKILL.md` body.
     pub system_prompt: String,
@@ -140,6 +147,9 @@ pub struct AgentStageOutput {
     pub transcript_path: Option<PathBuf>,
     /// Accepted (`!is_error`) `feedback` tool calls recorded during this stage (MOON-378).
     pub feedback: Vec<StageFeedback>,
+    /// `required_tools` the stage ended without ever calling successfully (MOON-378). Non-empty
+    /// means the exit gate gave up; the stage is then `failed`, never `completed`.
+    pub exit_gate_unmet: Vec<String>,
 }
 
 /// Seam for running `kind = "agent"` stages (default: [`LiveAgentExecutor`], or custom in tests).
@@ -320,7 +330,9 @@ impl AgentStageExecutor for LiveAgentExecutor {
             tools,
             ctf_flag: None,
             skill_roots: input.skill_roots.clone(),
-            workdir: input.workdir.clone(),
+            // The project root, not the tool cwd: `:project_root` in the stage policy resolves
+            // against it. The tools' cwd is set below.
+            workdir: input.policy_root.clone(),
             system_prompt: input.system_prompt.clone(),
             project_guidance: input.project_guidance,
             strip_env,
@@ -382,36 +394,10 @@ impl AgentStageExecutor for LiveAgentExecutor {
             extract_stage_feedback(&input.stage_id, &transcript, persisted_path.as_deref());
 
         let llm_calls = transcript.turns.len() as u32;
-        let tool_calls = transcript.turns.iter().map(|t| t.calls.len() as u32).sum();
+        let tool_calls = crate::episode::executed_tool_calls(&transcript.turns);
 
-        let last_text = transcript
-            .turns
-            .iter()
-            .rev()
-            .find_map(|t| t.assistant_text.as_deref())
-            .unwrap_or("");
-        let output = match &transcript.status {
-            EpisodeStatus::Finished { summary, .. } if last_text.trim().is_empty() => {
-                extract_json_output(summary)
-            }
-            _ => extract_json_output(last_text),
-        };
-
-        let (status, error) = match &transcript.status {
-            EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => (StageStatus::Completed, None),
-            EpisodeStatus::Finished {
-                outcome, summary, ..
-            } => match outcome {
-                crate::tools::finish::FinishOutcome::Completed => (StageStatus::Completed, None),
-                crate::tools::finish::FinishOutcome::Blocked => {
-                    (StageStatus::Blocked, Some(summary.clone()))
-                }
-                crate::tools::finish::FinishOutcome::Abandoned => {
-                    (StageStatus::Failed, Some(summary.clone()))
-                }
-            },
-            other => (StageStatus::Failed, Some(format!("{other:?}"))),
-        };
+        let output = stage_output_from_transcript(&transcript);
+        let (status, error) = stage_status_from_transcript(&transcript);
 
         Ok(AgentStageOutput {
             status,
@@ -423,8 +409,63 @@ impl AgentStageExecutor for LiveAgentExecutor {
             error,
             transcript_path: persisted_path,
             feedback,
+            exit_gate_unmet: transcript.exit_gate_unmet,
         })
     }
+}
+
+/// The output an agent stage hands downstream. A stage that ended through `finish` produced its
+/// summary: prose from the same or an earlier turn ("Let me read the files.", "Done.") is not the
+/// output. Without `finish`, the output is the text of the final turn only.
+pub fn stage_output_from_transcript(transcript: &EpisodeTranscript) -> Value {
+    let final_text = transcript
+        .turns
+        .last()
+        .and_then(|t| t.assistant_text.as_deref())
+        .unwrap_or("");
+    match &transcript.status {
+        EpisodeStatus::Finished { summary, .. } if !summary.trim().is_empty() => {
+            extract_json_output(summary)
+        }
+        _ => extract_json_output(final_text),
+    }
+}
+
+/// The stage status an episode maps to, and the error recorded with a non-success one. An episode
+/// that ended in a success status with its exit gate unmet (`required_tools` never called, after
+/// the reminders ran out) is `failed`, so routing can react to it.
+pub fn stage_status_from_transcript(
+    transcript: &EpisodeTranscript,
+) -> (StageStatus, Option<String>) {
+    let (status, error) = match &transcript.status {
+        EpisodeStatus::Completed | EpisodeStatus::NoToolCalls => (StageStatus::Completed, None),
+        EpisodeStatus::Finished {
+            outcome, summary, ..
+        } => match outcome {
+            crate::tools::finish::FinishOutcome::Completed => (StageStatus::Completed, None),
+            crate::tools::finish::FinishOutcome::Blocked => {
+                (StageStatus::Blocked, Some(summary.clone()))
+            }
+            crate::tools::finish::FinishOutcome::Abandoned => {
+                (StageStatus::Failed, Some(summary.clone()))
+            }
+        },
+        other => (StageStatus::Failed, Some(format!("{other:?}"))),
+    };
+    if status == StageStatus::Completed && !transcript.exit_gate_unmet.is_empty() {
+        return (
+            StageStatus::Failed,
+            Some(exit_gate_unmet_error(&transcript.exit_gate_unmet)),
+        );
+    }
+    (status, error)
+}
+
+fn exit_gate_unmet_error(missing: &[String]) -> String {
+    format!(
+        "exit gate unmet: required tool(s) never called successfully: {}",
+        missing.join(", ")
+    )
 }
 
 /// Extract accepted (`!is_error`) `feedback` tool calls from a completed stage transcript
@@ -643,10 +684,11 @@ pub async fn run_workflow(
 ) -> Result<WorkflowRunReport, WorkflowRunError> {
     // 1. Static validation, policy attenuation, and typed runtime input validation UP FRONT —
     //    zero partial runs on violation.
-    validate_workflow(
+    validate_workflow_rooted(
         spec,
         &opts.workflow_dir,
         opts.parent_policy.as_ref(),
+        opts.workdir.as_deref(),
         &opts.validate_opts,
     )
     .map_err(WorkflowRunError::Validation)?;
@@ -831,7 +873,22 @@ async fn run_single_stage(
     nonces: &NonceCache,
     opts: &WorkflowRunOptions,
 ) -> Result<StageRecord, WorkflowRunError> {
-    let stage_workdir = resolve_stage_workdir(spec, stage, opts);
+    // Resolved again for each stage, not reused from validation: an earlier stage may have
+    // replaced a directory with a symlink that leaves the operator's root.
+    let StageDirs {
+        workdir: stage_workdir,
+        policy_root,
+    } = resolve_stage_dirs(
+        spec,
+        stage,
+        &opts.workflow_dir,
+        opts.workdir.as_deref(),
+        opts.parent_policy.is_some(),
+    )
+    .map_err(|detail| WorkflowRunError::Stage {
+        stage: stage_id.to_string(),
+        detail,
+    })?;
     let trigger_payload = opts.trigger_context.as_ref().map(|t| &t.structured_payload);
     match stage.kind {
         StageKind::Deterministic => {
@@ -859,6 +916,7 @@ async fn run_single_stage(
                     stage,
                     effective_policy,
                     &stage_workdir,
+                    &policy_root,
                     opts,
                 )
                 .await
@@ -908,6 +966,7 @@ async fn run_single_stage(
                 transcript_path: None,
                 transcript_paths: Vec::new(),
                 feedback: Vec::new(),
+                exit_gate_unmet: Vec::new(),
             })
         }
         StageKind::Agent => {
@@ -999,6 +1058,7 @@ async fn run_single_stage(
                     stage: stage.clone(),
                     workflow_dir: opts.workflow_dir.clone(),
                     workdir: stage_workdir,
+                    policy_root,
                     effective_policy,
                     system_prompt,
                     framed_task,
@@ -1019,6 +1079,13 @@ async fn run_single_stage(
                     stage: stage_id.to_string(),
                     detail,
                 })?;
+
+            // Whatever executor ran the stage, an unmet exit gate is never a success.
+            let mut out = out;
+            if out.status == StageStatus::Completed && !out.exit_gate_unmet.is_empty() {
+                out.status = StageStatus::Failed;
+                out.error = Some(exit_gate_unmet_error(&out.exit_gate_unmet));
+            }
 
             if out.status == StageStatus::Completed {
                 if let Some(schema) = &stage.output_schema {
@@ -1044,6 +1111,7 @@ async fn run_single_stage(
                 transcript_path: out.transcript_path,
                 transcript_paths: Vec::new(),
                 feedback: out.feedback,
+                exit_gate_unmet: out.exit_gate_unmet,
             })
         }
     }
@@ -1093,19 +1161,14 @@ async fn run_foreach_stage(
         .unwrap_or(workflow_max_concurrent)
         .max(1);
 
-    let existing_partial = checkpoint
-        .foreach_partial
-        .get(stage_id)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut results: BTreeMap<usize, Value> = existing_partial;
-    let mut item_transcripts: BTreeMap<usize, PathBuf> = BTreeMap::new();
-    let mut item_feedback: BTreeMap<usize, Vec<StageFeedback>> = BTreeMap::new();
-    let mut total_llm = 0u32;
-    let mut total_tools = 0u32;
-    let mut worst_status = StageStatus::Completed;
-    let mut first_error: Option<String> = None;
+    let mut results: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut fold = ForeachFold::default();
+    // Items checkpointed by an interrupted run are not run again, but how they ended still
+    // counts: a failed item fails the resumed stage too.
+    for (idx, (output, item)) in checkpoint.foreach_done(stage_id) {
+        fold.add(idx, item);
+        results.insert(idx, output);
+    }
 
     // Fan out bounded by `stage_concurrency` Semaphore.
     let sem = Arc::new(Semaphore::new(stage_concurrency));
@@ -1183,83 +1246,76 @@ async fn run_foreach_stage(
             stage: stage_id.to_string(),
             detail: format!("foreach worker panicked: {e}"),
         })??;
-        total_llm = total_llm.saturating_add(rec.llm_calls);
-        total_tools = total_tools.saturating_add(rec.tool_calls);
-        match rec.status {
-            StageStatus::Failed => {
-                worst_status = StageStatus::Failed;
-                if first_error.is_none() {
-                    first_error = rec.error.clone();
-                }
-            }
-            StageStatus::Blocked if worst_status == StageStatus::Completed => {
-                worst_status = StageStatus::Blocked;
-                if first_error.is_none() {
-                    first_error = rec.error.clone();
-                }
-            }
-            _ => {}
-        }
-        if let Some(tp) = rec.transcript_path {
-            item_transcripts.insert(idx, tp);
-        }
-        if !rec.feedback.is_empty() {
-            item_feedback.insert(idx, rec.feedback);
-        }
-        checkpoint.record_foreach_item(stage_id, idx, rec.output.clone());
+        checkpoint.record_foreach_outcome(stage_id, idx, &rec);
         if let Some(store) = &opts.checkpoint_store {
             store.save(checkpoint)?;
         }
+        fold.add(idx, ForeachItemRecord::of(&rec));
         results.insert(idx, rec.output);
     }
 
     let ordered: Vec<Value> = results.into_values().collect();
-    let transcript_paths: Vec<PathBuf> = item_transcripts.into_values().collect();
+    let transcript_paths: Vec<PathBuf> = fold.transcripts.into_values().collect();
     let transcript_path = transcript_paths.first().cloned();
-    let feedback: Vec<StageFeedback> = item_feedback.into_values().flatten().collect();
+    let feedback: Vec<StageFeedback> = fold.feedback.into_values().flatten().collect();
     Ok(StageRecord {
         stage_id: stage_id.to_string(),
         kind: stage.kind,
-        status: worst_status,
+        status: fold.status.unwrap_or(StageStatus::Completed),
         output: Value::Array(ordered),
         next_target: String::new(),
-        llm_calls: total_llm,
-        tool_calls: total_tools,
+        llm_calls: fold.llm_calls,
+        tool_calls: fold.tool_calls,
         duration_ms: started.elapsed().as_millis() as u64,
-        error: first_error,
+        error: fold.error,
         transcript_path,
         transcript_paths,
         feedback,
+        exit_gate_unmet: fold.exit_gate_unmet,
     })
 }
 
-fn resolve_stage_workdir(
-    spec: &WorkflowSpec,
-    stage: &StageSpec,
-    opts: &WorkflowRunOptions,
-) -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let workflow_base = if let Some(w) = &opts.workdir {
-        if w.is_absolute() {
-            w.clone()
-        } else {
-            cwd.join(w)
+/// What a `foreach` stage's items add up to: the worst status (failed over blocked over
+/// completed), the first error behind it, and every item's counts, transcript and feedback.
+#[derive(Default)]
+struct ForeachFold {
+    /// `None` until an item failed or blocked.
+    status: Option<StageStatus>,
+    error: Option<String>,
+    exit_gate_unmet: Vec<String>,
+    llm_calls: u32,
+    tool_calls: u32,
+    transcripts: BTreeMap<usize, PathBuf>,
+    feedback: BTreeMap<usize, Vec<StageFeedback>>,
+}
+
+impl ForeachFold {
+    fn add(&mut self, idx: usize, item: ForeachItemRecord) {
+        self.llm_calls = self.llm_calls.saturating_add(item.llm_calls);
+        self.tool_calls = self.tool_calls.saturating_add(item.tool_calls);
+        let worse = match item.status {
+            StageStatus::Failed => self.status != Some(StageStatus::Failed),
+            StageStatus::Blocked => self.status.is_none(),
+            _ => false,
+        };
+        if worse {
+            self.status = Some(item.status);
         }
-    } else if let Some(w) = &spec.workdir {
-        resolve_rel(&opts.workflow_dir, w)
-    } else {
-        cwd
-    };
-    if let Some(sw) = &stage.workdir {
-        if sw.is_absolute() {
-            sw.clone()
-        } else if opts.workdir.is_some() || spec.workdir.is_some() {
-            workflow_base.join(sw)
-        } else {
-            resolve_rel(&opts.workflow_dir, sw)
+        if matches!(item.status, StageStatus::Failed | StageStatus::Blocked) && self.error.is_none()
+        {
+            self.error = item.error;
         }
-    } else {
-        workflow_base
+        if let Some(path) = item.transcript_path {
+            self.transcripts.insert(idx, path);
+        }
+        if !item.feedback.is_empty() {
+            self.feedback.insert(idx, item.feedback);
+        }
+        for tool in item.exit_gate_unmet {
+            if !self.exit_gate_unmet.contains(&tool) {
+                self.exit_gate_unmet.push(tool);
+            }
+        }
     }
 }
 
@@ -1339,6 +1395,7 @@ async fn build_deterministic_session(
     stage: &StageSpec,
     effective_policy: Option<Policy>,
     workdir: &Path,
+    policy_root: &Path,
     opts: &WorkflowRunOptions,
 ) -> Result<crate::session::Session, String> {
     let mut tools = stage.tools.clone();
@@ -1376,7 +1433,8 @@ async fn build_deterministic_session(
         tools,
         ctf_flag: None,
         skill_roots,
-        workdir: workdir.to_path_buf(),
+        // The project root (`:project_root` in the stage policy); the tools' cwd is set below.
+        workdir: policy_root.to_path_buf(),
         system_prompt: String::new(),
         project_guidance: false,
         strip_env,
@@ -1421,4 +1479,64 @@ pub fn extract_json_output(text: &str) -> Value {
         }
     }
     json!({ "text": trimmed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The recording executor in `tests/declarative_workflows.rs` only sees the stage input. This
+    // checks the session a deterministic stage really runs in: its policy root is the session's
+    // project root (what `:project_root` resolves against, on reload and for subagents too), and
+    // its tools start in the stage workdir.
+    #[tokio::test]
+    async fn a_deterministic_stage_session_is_rooted_at_the_policy_root_not_the_tool_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_root = dir.path().join("wf");
+        let workdir = dir.path().join("cwd");
+        std::fs::create_dir_all(&policy_root).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let spec = WorkflowSpec::from_toml(
+            "version = 1\nname = \"det-root\"\nentry = \"a\"\n\
+             [stages.a]\nkind = \"deterministic\"\ntool = \"read_file\"\n",
+        )
+        .unwrap();
+        let mut built = build_deterministic_session(
+            &spec,
+            "a",
+            &spec.stages["a"],
+            None,
+            &workdir,
+            &policy_root,
+            &WorkflowRunOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(built.sandbox.policy_root(), Some(policy_root.as_path()));
+        assert_eq!(built.sandbox.cwd(), Some(workdir.as_path()));
+        built.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_resumed_foreach_fold_keeps_the_worst_status_and_its_first_error() {
+        let item = |status, error: Option<&str>, unmet: &[&str]| ForeachItemRecord {
+            status,
+            error: error.map(str::to_string),
+            exit_gate_unmet: unmet.iter().map(|t| t.to_string()).collect(),
+            llm_calls: 1,
+            tool_calls: 2,
+            transcript_path: None,
+            feedback: Vec::new(),
+        };
+        let mut fold = ForeachFold::default();
+        fold.add(0, item(StageStatus::Completed, None, &[]));
+        assert_eq!(fold.status, None);
+        fold.add(1, item(StageStatus::Blocked, Some("blocked"), &[]));
+        fold.add(2, item(StageStatus::Failed, Some("failed"), &["feedback"]));
+        fold.add(3, item(StageStatus::Blocked, Some("later"), &["feedback"]));
+        assert_eq!(fold.status, Some(StageStatus::Failed));
+        assert_eq!(fold.error.as_deref(), Some("blocked"));
+        assert_eq!(fold.exit_gate_unmet, vec!["feedback".to_string()]);
+        assert_eq!((fold.llm_calls, fold.tool_calls), (4, 8));
+    }
 }

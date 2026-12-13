@@ -23,6 +23,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// How long any statement waits on another writer's lock.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Refusals with no call id (unauthenticated `407`s) kept per session; older ones are deleted.
+pub const MAX_UNATTRIBUTED_REFUSALS: i64 = 1024;
+
 /// Run `f` until it stops failing with `SQLITE_BUSY`, for at most [`BUSY_TIMEOUT`]. For the few
 /// statements SQLite answers with an immediate `SQLITE_BUSY` instead of calling the busy handler.
 fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
@@ -186,6 +189,12 @@ pub struct Store {
     read_only: Option<u32>,
     limits: HttpLimits,
     eviction: Option<EvictionSummary>,
+    /// Unattributed refusal rows this handle deleted to stay within
+    /// [`MAX_UNATTRIBUTED_REFUSALS`], and whether the operator has been told that it happens.
+    refusals_evicted: u64,
+    refusal_eviction_announced: bool,
+    /// The last fuzz run number this store handed out (see [`Store::next_fuzz_run_id`]).
+    fuzz_seq: u64,
 }
 
 impl Store {
@@ -269,6 +278,9 @@ impl Store {
             read_only,
             limits: *limits,
             eviction: None,
+            refusals_evicted: 0,
+            refusal_eviction_announced: false,
+            fuzz_seq: 0,
         };
         if store.read_only.is_none() {
             store.conn.execute(
@@ -301,6 +313,9 @@ impl Store {
             read_only: Some(SCHEMA_VERSION),
             limits: HttpLimits::default(),
             eviction: None,
+            refusals_evicted: 0,
+            refusal_eviction_announced: false,
+            fuzz_seq: 0,
         })
     }
 
@@ -584,13 +599,33 @@ impl Store {
     }
 
     /// A fresh run id for this session, `F<session-short>-<n>`.
-    pub fn next_fuzz_run_id(&self) -> Result<String, StoreError> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM fuzz_runs WHERE session_id = ?1",
-            params![self.session_id],
-            |r| r.get(0),
-        )?;
-        Ok(format!("F{}-{}", self.short, n + 1))
+    ///
+    /// Never handed out twice. A run's row is written only when it ends, so numbering by the row
+    /// count would give two runs in flight (or a run after one that failed) the same id — and the
+    /// harness keys a run's waiter, and the run's exchanges, by it. The sequence instead starts
+    /// after the highest number this session has used in either table, so a session reopened on
+    /// the same store continues after its earlier runs, including runs that recorded exchanges
+    /// but never a row.
+    pub fn next_fuzz_run_id(&mut self) -> Result<String, StoreError> {
+        let prefix = format!("F{}-", self.short);
+        let mut used = self.fuzz_seq;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM fuzz_runs WHERE session_id = ?1
+                 UNION
+                 SELECT DISTINCT fuzz_run FROM exchanges
+                  WHERE session_id = ?1 AND fuzz_run IS NOT NULL",
+            )?;
+            let ids = stmt.query_map(params![self.session_id], |r| r.get::<_, String>(0))?;
+            for id in ids {
+                let n = id?
+                    .strip_prefix(&prefix)
+                    .and_then(|n| n.parse::<u64>().ok());
+                used = used.max(n.unwrap_or(0));
+            }
+        }
+        self.fuzz_seq = used + 1;
+        Ok(format!("{prefix}{}", self.fuzz_seq))
     }
 
     /// Record a proxy-layer refusal (research R14).
@@ -609,7 +644,38 @@ impl Store {
                 ev.detail.to_string()
             ],
         )?;
+        // A refusal with no call is one nobody authenticated for (a `407`): anything that can
+        // reach the proxy port can cause as many as it likes. Keep the newest of them only — and
+        // count what goes, so a flood that pushes earlier probing out of the table is itself on
+        // the record (`evicted_refusals`, and one operator notice).
+        if ev.call_id.is_none() {
+            let gone = self.conn.execute(
+                "DELETE FROM refusals
+                  WHERE session_id = ?1 AND call_id IS NULL
+                    AND id <= (SELECT id FROM refusals
+                                WHERE session_id = ?1 AND call_id IS NULL
+                                ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![ev.session_id, MAX_UNATTRIBUTED_REFUSALS],
+            )?;
+            self.refusals_evicted += gone as u64;
+        }
         Ok(())
+    }
+
+    /// Unattributed refusal rows deleted through this handle to stay within
+    /// [`MAX_UNATTRIBUTED_REFUSALS`].
+    pub fn evicted_refusals(&self) -> u64 {
+        self.refusals_evicted
+    }
+
+    /// `Some(rows deleted so far)` the first time unattributed refusals have been evicted, `None`
+    /// before that and ever after: the operator is told once per session that it is happening.
+    pub fn take_refusal_eviction_notice(&mut self) -> Option<u64> {
+        if self.refusals_evicted == 0 || self.refusal_eviction_announced {
+            return None;
+        }
+        self.refusal_eviction_announced = true;
+        Some(self.refusals_evicted)
     }
 
     /// Record which subagent this session's proxy belongs to (026 T051). Once per session; a
@@ -1078,6 +1144,79 @@ mod tests {
             )
             .unwrap();
         assert_eq!(delegation, "call-7");
+    }
+
+    /// Two runs in flight, or a run after one that never recorded its row, must not share an id:
+    /// the id keys the harness's waiter and the run's exchanges.
+    #[test]
+    fn fuzz_run_ids_are_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path(), "sess", &HttpLimits::default()).unwrap();
+        let a = s.next_fuzz_run_id().unwrap();
+        // No row yet for `a` — the run is still going, or failed — when the next one starts.
+        let b = s.next_fuzz_run_id().unwrap();
+        assert_ne!(a, b);
+        let empty = serde_json::json!({});
+        s.insert_fuzz_run(&b, None, &empty, "completed", 1, 1, 0, 0, &empty)
+            .unwrap();
+        let c = s.next_fuzz_run_id().unwrap();
+        assert!(c != a && c != b, "{a} {b} {c}");
+        drop(s);
+
+        // Reopened on the same session: continues after the recorded run.
+        let mut s = Store::open(dir.path(), "sess", &HttpLimits::default()).unwrap();
+        assert_ne!(s.next_fuzz_run_id().unwrap(), b);
+    }
+
+    #[test]
+    fn unattributed_refusals_are_bounded_and_attributed_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path(), "sess", &HttpLimits::default()).unwrap();
+        let ev = |call: Option<&str>, port: u16| ProxyEvent {
+            ts: crate::control::now_rfc3339(),
+            session_id: "sess".into(),
+            call_id: call.map(str::to_string),
+            layer: "proxy".into(),
+            kind: crate::control::ProxyEventKind::RefusedBadCredential,
+            host: "app.test".into(),
+            port,
+            detail: serde_json::Value::Null,
+        };
+        s.insert_refusal(&ev(Some("call-1"), 1)).unwrap();
+        let extra = 40;
+        for i in 0..MAX_UNATTRIBUTED_REFUSALS {
+            s.insert_refusal(&ev(None, (i % 60_000) as u16)).unwrap();
+        }
+        assert_eq!(s.evicted_refusals(), 0, "nothing is evicted at the cap");
+        assert_eq!(s.take_refusal_eviction_notice(), None);
+        for i in MAX_UNATTRIBUTED_REFUSALS..MAX_UNATTRIBUTED_REFUSALS + extra {
+            s.insert_refusal(&ev(None, (i % 60_000) as u16)).unwrap();
+            if i == MAX_UNATTRIBUTED_REFUSALS {
+                // Eviction is announced the first time it happens, and only then.
+                assert_eq!(s.take_refusal_eviction_notice(), Some(1));
+            }
+        }
+        assert_eq!(
+            s.evicted_refusals(),
+            extra as u64,
+            "every deleted row counted"
+        );
+        assert_eq!(s.take_refusal_eviction_notice(), None, "announced once");
+        let count = |sql: &str| -> i64 { s.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM refusals WHERE call_id IS NULL"),
+            MAX_UNATTRIBUTED_REFUSALS
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM refusals WHERE call_id = 'call-1'"),
+            1,
+            "a refusal that belongs to a call is never evicted by unauthenticated ones"
+        );
+        // The newest are the ones kept.
+        assert_eq!(
+            count("SELECT MIN(port) FROM refusals WHERE call_id IS NULL"),
+            extra
+        );
     }
 
     #[test]

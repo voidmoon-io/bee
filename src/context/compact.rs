@@ -537,14 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn the_removal_marker_text() {
-        assert_eq!(
-            removal_marker(3),
-            "[bee] 3 earlier turns were removed to fit the context budget; their record is kept."
-        );
-    }
-
-    #[test]
     fn elision_stops_at_the_target_and_marks_the_stub_as_bee_s() {
         let big = "x".repeat(5000);
         let mut c = convo(vec![

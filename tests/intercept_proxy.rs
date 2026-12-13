@@ -889,3 +889,595 @@ async fn unattributed_407_events_are_bounded_in_memory() {
         evs.len()
     );
 }
+
+// ── review of #164 ───────────────────────────────────────────────────────────────────────────────
+
+/// A passthrough tunnel belongs to the credential that opened it: revoking the token closes it,
+/// rather than leaving it to move bytes until one side hangs up.
+#[tokio::test]
+async fn revoking_a_credential_closes_its_open_tunnel() {
+    let (_, https, _fx) = vuln_target::start_with(true);
+    let https = https.unwrap();
+    let p = Proxy::start(
+        scope(
+            &format!(
+                "targets = [\"app.test:1\"]\negress = [\"egress.test:{}\"]",
+                https.port()
+            ),
+            &[("app.test", "127.0.0.9"), ("egress.test", "127.0.0.1")],
+        ),
+        names_resolver(&[("egress.test", "127.0.0.1")]),
+    )
+    .await;
+    let tok = p.cred("toolu_rv").await;
+    let (mut tls, _) = connect_tls(
+        p.addr(),
+        &format!("egress.test:{}", https.port()),
+        "egress.test",
+        &basic("toolu_rv", &tok),
+        None,
+    )
+    .await;
+
+    // The tunnel is open and idle: neither side is about to close it.
+    let mut b = [0u8; 64];
+    let idle = tokio::time::timeout(Duration::from_millis(300), tls.read(&mut b)).await;
+    assert!(idle.is_err(), "the tunnel stays open while the call lives");
+
+    p.icpt.revoke("toolu_rv").await;
+
+    // Closed by the proxy: EOF or a reset, promptly, with no help from the client or the upstream.
+    let closed = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut b))
+        .await
+        .expect("the tunnel closes when its credential is revoked");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+
+    let mut outcome = None;
+    for _ in 0..100 {
+        outcome = p.icpt.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT outcome FROM tunnels WHERE call_id = 'toolu_rv'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        });
+        if outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(outcome.as_deref(), Some("credential_revoked"));
+    assert!(
+        p.events("toolu_rv", ProxyEventKind::RefusedBadCredential)
+            .await
+    );
+}
+
+/// The first-byte timeout comes from `[policy.http.limits]`, and a `504` from it is recorded as a
+/// request that was sent — the upstream had it, and may have acted on it.
+#[tokio::test]
+async fn a_silent_upstream_gets_504_at_the_configured_timeout_and_is_recorded_as_sent() {
+    // An upstream that reads the whole request and then never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut c, _) = silent.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let _ = got_tx.send(());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+
+    let p = Proxy::start(
+        scope(
+            &format!(
+                "targets = [\"127.0.0.1:{port}\"]\n[policy.http.limits]\nresponse_timeout_s = 1"
+            ),
+            &[],
+        ),
+        names_resolver(&[]),
+    )
+    .await;
+    assert_eq!(p.icpt.http_scope().limits.response_timeout_s, 1);
+    assert_eq!(
+        p.icpt.http_scope().limits.connect_timeout_s,
+        15,
+        "the default stands"
+    );
+    let tok = p.cred("toolu_slow").await;
+
+    let t0 = std::time::Instant::now();
+    let resp = through(
+        p.addr(),
+        get(
+            &format!("http://127.0.0.1:{port}/order"),
+            Some(&basic("toolu_slow", &tok)),
+        ),
+    )
+    .await;
+    let took = t0.elapsed();
+    assert_eq!(status(&resp), 504, "{resp}");
+    // The configured 1s, not the default 60s. Said by the proxy rather than measured against an
+    // upper bound a slow runner could miss; a timer can only fire late, so the lower bound holds
+    // on any machine.
+    assert!(resp.contains("within 1s"), "{resp}");
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    got_rx.await.expect("the upstream did receive the request");
+    assert!(resp.contains("sent upstream"), "{resp}");
+
+    let mut outcome = None;
+    for _ in 0..100 {
+        outcome = p.icpt.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT outcome FROM exchanges WHERE call_id = 'toolu_slow'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        });
+        if outcome.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let outcome = outcome.expect("the exchange is recorded");
+    assert!(
+        outcome.contains("sent upstream") && outcome.contains("may have been processed"),
+        "{outcome}"
+    );
+}
+
+// ── review of #170 ───────────────────────────────────────────────────────────────────────────────
+
+/// Read one response head (through its blank line) from `s`.
+async fn read_head(s: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match tokio::time::timeout(Duration::from_secs(20), s.read(&mut b)).await {
+            Ok(Ok(1)) => head.push(b[0]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// Wait for a fresh worker to be serving after the one with pid `first` died.
+async fn restarted(p: &Proxy, first: u32) {
+    for _ in 0..1000 {
+        if p.icpt.worker_pid().await.is_some_and(|pid| pid != first) && p.icpt.available().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the proxy worker was not restarted");
+}
+
+/// A request is authenticated when its headers arrive; its body can arrive any time after. A
+/// client that sent the headers on a live token, stalled, and sent the body once the call had
+/// ended used to have the request forwarded — hours later, if it liked.
+#[tokio::test]
+async fn a_request_whose_credential_is_revoked_before_its_body_arrives_is_not_forwarded() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        names_resolver(&[]),
+    )
+    .await;
+    let tok = p.cred("toolu_stall").await;
+    let mut s = TcpStream::connect(p.addr()).await.unwrap();
+    s.write_all(
+        format!(
+            "GET http://127.0.0.1:{port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Proxy-Authorization: Basic {}\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\
+             Connection: close\r\n\r\n",
+            basic("toolu_stall", &tok),
+            port = http.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    // `100 Continue` is sent when the proxy starts reading the body: the headers were accepted
+    // on a live credential, and the request is now waiting for a body that is not coming yet.
+    let cont = read_head(&mut s).await;
+    assert_eq!(status(&cont), 100, "{cont}");
+
+    p.icpt.revoke("toolu_stall").await;
+
+    // Refused on revocation — without waiting for the body.
+    let resp = read_head(&mut s).await;
+    assert_eq!(status(&resp), 407, "{resp}");
+    // The body, sent now, goes nowhere.
+    let _ = s.write_all(b"hello").await;
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut rest)).await;
+    assert_eq!(
+        fx.counters
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing reached the target"
+    );
+    assert!(
+        p.events("toolu_stall", ProxyEventKind::RefusedBadCredential)
+            .await
+    );
+}
+
+/// On an inspected tunnel the client's TLS handshake with the proxy had neither a timeout nor a
+/// revocation wait: a client that sent its ClientHello and then nothing held a task and a socket
+/// for ever, even after its call had ended.
+#[tokio::test]
+async fn a_stalled_tls_handshake_on_an_inspected_tunnel_ends_with_its_credential() {
+    let (_, https, _fx) = vuln_target::start_with(true);
+    let https = https.unwrap();
+    let ca_dir = tempfile::tempdir().unwrap();
+    let p = Proxy::start_with_options(
+        scope(
+            &format!(
+                "targets = [\"app.test:{}\"]\ninspect = [\"app.test\"]\n\
+                 insecure_upstream = [\"app.test\"]",
+                https.port(),
+            ),
+            &[("app.test", "127.0.0.1")],
+        ),
+        names_resolver(&[("app.test", "127.0.0.1")]),
+        None,
+        Some(ca_dir.path().join("ca-bundle.pem")),
+    )
+    .await;
+    let tok = p.cred("toolu_tls").await;
+    let mut s = TcpStream::connect(p.addr()).await.unwrap();
+    s.write_all(
+        format!(
+            "CONNECT app.test:{port} HTTP/1.1\r\nHost: app.test:{port}\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic("toolu_tls", &tok),
+            port = https.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let head = read_head(&mut s).await;
+    assert_eq!(status(&head), 200, "{head}");
+
+    // A ClientHello, and then nothing: the handshake is never finished.
+    let cfg = bee::intercept::worker::raw::client_config(true, &[b"http/1.1"]);
+    let name = rustls::pki_types::ServerName::try_from("app.test".to_string()).unwrap();
+    let mut tls = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    s.write_all(&hello).await.unwrap();
+    // The proxy's ServerHello: it is in the handshake now, waiting for this client.
+    let mut b = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(20), s.read(&mut b))
+        .await
+        .expect("the proxy answers the ClientHello")
+        .unwrap();
+    assert_eq!(n, 1);
+
+    p.icpt.revoke("toolu_tls").await;
+
+    // Ended because the credential was revoked: said so, and the socket is closed.
+    assert!(
+        p.events("toolu_tls", ProxyEventKind::RefusedBadCredential)
+            .await,
+        "the stalled handshake ends with its credential"
+    );
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut rest))
+        .await
+        .expect("the proxy closes the connection")
+        .ok();
+}
+
+/// Make the worker die between acknowledging the next rule or scope change and the harness
+/// recording it: the hook runs there (`acked`), kills the worker, and holds the caller until the
+/// restart has either queued behind it for the state gate (what must happen) or already restored
+/// the new worker without the change (the bug).
+fn die_after_the_next_ack(p: &Proxy) {
+    let icpt = p.icpt.clone();
+    let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    p.icpt.set_replay_hook_for_test(Arc::new(move |step| {
+        let (icpt, restored) = (icpt.clone(), restored.clone());
+        Box::pin(async move {
+            use std::sync::atomic::Ordering::SeqCst;
+            match step {
+                "acked" => {
+                    icpt.kill_worker_for_test().await;
+                    for _ in 0..2000 {
+                        if icpt.gate_waiters_for_test() > 0 || restored.load(SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                "rules" => restored.store(true, SeqCst),
+                _ => {}
+            }
+        })
+    }));
+}
+
+/// A rule the worker acknowledged is a rule the model was told is active. If the worker then dies
+/// before the harness has recorded it, the restarted worker must still get it — it used to be
+/// restored from a rule list the rule was not in yet, and the request went straight through while
+/// the rule was reported as active.
+#[tokio::test]
+async fn a_rule_acknowledged_just_before_the_worker_dies_is_restored() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        names_resolver(&[]),
+    )
+    .await;
+    let tok = p.cred("toolu_ack").await;
+    let first = p.icpt.worker_pid().await.unwrap();
+    die_after_the_next_ack(&p);
+
+    let rule = p
+        .icpt
+        .add_rule(
+            serde_json::json!({ "path_prefix": "/search" }),
+            serde_json::json!("drop"),
+        )
+        .await
+        .expect("the worker acknowledged the rule before it died");
+    restarted(&p, first).await;
+
+    let listed = p.icpt.rules_and_holds().0;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, rule);
+    let resp = through(
+        p.addr(),
+        get(
+            &format!("http://127.0.0.1:{}/search?q=x", http.port()),
+            Some(&basic("toolu_ack", &tok)),
+        ),
+    )
+    .await;
+    assert_eq!(status(&resp), 502, "dropped by the restored rule: {resp}");
+    assert!(resp.contains(&rule), "{resp}");
+    assert_eq!(
+        fx.counters
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing went past the rule"
+    );
+
+    // A second death is final, and leaves no rule listed that nothing enforces.
+    p.icpt.kill_worker_for_test().await;
+    let mut notices = Vec::new();
+    for _ in 0..500 {
+        notices.extend(p.icpt.take_notices());
+        if notices.iter().any(|n| n.contains("exited again")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let said = notices
+        .iter()
+        .find(|n| n.contains("exited again"))
+        .unwrap_or_else(|| panic!("the stop is announced: {notices:?}"));
+    assert!(
+        said.contains("No intercept rule is active any more") && said.contains(&rule),
+        "{said}"
+    );
+    assert!(p.icpt.rules_and_holds().0.is_empty());
+}
+
+/// A scope narrowing the worker acknowledged (a lease that expired) must survive a restart: the
+/// new worker used to be initialised with the scope as recorded *before* the narrowing, and went
+/// on serving a target the session no longer held.
+#[tokio::test]
+async fn a_scope_narrowed_just_before_the_worker_dies_stays_narrowed() {
+    let (kept, _, kept_fx) = vuln_target::start_with(false);
+    let (dropped, _, dropped_fx) = vuln_target::start_with(false);
+    let wide = scope(
+        &format!(
+            "targets = [\"127.0.0.1:{}\", \"127.0.0.1:{}\"]",
+            kept.port(),
+            dropped.port()
+        ),
+        &[],
+    );
+    let narrow = scope(&format!("targets = [\"127.0.0.1:{}\"]", kept.port()), &[]);
+    let p = Proxy::start(wide, names_resolver(&[])).await;
+    let tok = p.cred("toolu_scope").await;
+    let ask = |port: u16| {
+        through(
+            p.addr(),
+            get(
+                &format!("http://127.0.0.1:{port}/search?q=x"),
+                Some(&basic("toolu_scope", &tok)),
+            ),
+        )
+    };
+    assert_eq!(status(&ask(dropped.port()).await), 200, "in scope at first");
+    let first = p.icpt.worker_pid().await.unwrap();
+    die_after_the_next_ack(&p);
+
+    p.icpt
+        .update_scope(narrow.clone())
+        .await
+        .expect("the worker acknowledged the narrowing before it died");
+    restarted(&p, first).await;
+
+    assert_eq!(p.icpt.http_scope(), narrow);
+    let before = dropped_fx
+        .counters
+        .requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let resp = ask(dropped.port()).await;
+    assert_eq!(status(&resp), 403, "no longer a target: {resp}");
+    assert_eq!(
+        dropped_fx
+            .counters
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "the restarted worker did not serve the target that was taken away"
+    );
+    assert_eq!(status(&ask(kept.port()).await), 200);
+    assert!(
+        kept_fx
+            .counters
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+}
+
+/// A restarted worker that takes its rules and then stops answering is not a worker to mark
+/// available. The credential replay used to shrug off every failed re-issue — one ack timeout
+/// each, with every tool call queued behind it — and then call the worker live.
+#[tokio::test]
+async fn a_restarted_worker_that_stops_answering_is_stopped_not_marked_available() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        names_resolver(&[]),
+    )
+    .await;
+    p.cred("toolu_live").await;
+
+    // Pause the replay once the rules are back and before any credential is.
+    let (at_rules_tx, mut at_rules) = tokio::sync::mpsc::unbounded_channel();
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let permit = go.clone();
+    p.icpt.set_replay_hook_for_test(Arc::new(move |step| {
+        let (tx, permit) = (at_rules_tx.clone(), permit.clone());
+        Box::pin(async move {
+            if step == "rules" {
+                let _ = tx.send(());
+                permit.acquire().await.expect("replay gate").forget();
+            }
+        })
+    }));
+    p.icpt.kill_worker_for_test().await;
+    tokio::time::timeout(Duration::from_secs(30), at_rules.recv())
+        .await
+        .expect("the replay reaches its credentials")
+        .unwrap();
+
+    // The new worker hangs: alive, and deaf to the control channel.
+    let pid = p.icpt.worker_pid().await.expect("the restarted worker") as libc::pid_t;
+    // SAFETY: `kill(2)` on the pid of this test's own child process.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+
+    // A tool call begins meanwhile: its `issue` queues behind the replay.
+    let icpt = p.icpt.clone();
+    let issue = tokio::spawn(async move {
+        icpt.issue(WireCtx {
+            call_id: "toolu_waiting".into(),
+            turn: 2,
+            origin: "tool".into(),
+        })
+        .await
+    });
+    for _ in 0..2000 {
+        if p.icpt.gate_waiters_for_test() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(p.icpt.gate_waiters_for_test(), 1, "the issue is waiting");
+    go.add_permits(1);
+
+    // One ack timeout later the replay gives up, and the waiting call is told so.
+    let waited = tokio::time::timeout(Duration::from_secs(60), issue)
+        .await
+        .expect("a call waiting on the restart is not left hanging")
+        .unwrap();
+    assert!(
+        matches!(waited, Err(InterceptError::Unavailable(_))),
+        "{waited:?}"
+    );
+    assert!(
+        !p.icpt.available().await,
+        "a worker that does not answer is never marked available"
+    );
+    assert!(p.icpt.worker_pid().await.is_none(), "it was stopped");
+    let notices = p.icpt.take_notices();
+    let said = notices
+        .iter()
+        .find(|n| n.contains("could not be restored"))
+        .unwrap_or_else(|| panic!("the stop is announced: {notices:?}"));
+    assert!(
+        said.contains("toolu_live") && said.contains("unavailable for the rest of this session"),
+        "{said}"
+    );
+    // Later calls fail at once instead of waiting on a worker that is gone.
+    let t0 = std::time::Instant::now();
+    let later = p
+        .icpt
+        .issue(WireCtx {
+            call_id: "toolu_later".into(),
+            turn: 3,
+            origin: "tool".into(),
+        })
+        .await;
+    assert!(matches!(later, Err(InterceptError::Unavailable(_))));
+    assert!(t0.elapsed() < Duration::from_secs(4), "no ack timeout");
+    let r = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(p.addr())).await;
+    assert!(matches!(r, Ok(Err(_))), "the proxy port is closed: {r:?}");
+}
+
+/// The worker is started from the binary's path — again at the restart, and for every subagent's
+/// proxy — so a binary replaced on disk mid-session pairs this harness with another build's
+/// worker. That is refused by name at `hello`, not discovered as frames that do not parse.
+#[tokio::test]
+async fn a_worker_of_another_protocol_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // What a worker one protocol version back says first.
+    let json = br#"{"msg":{"type":"hello","version":1},"segments":[]}"#;
+    let mut frame = (json.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(json);
+    let hello = dir.path().join("hello.frame");
+    std::fs::write(&hello, frame).unwrap();
+    let spawn = Box::new(move || {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c")
+            .arg("/bin/cat \"$0\"; read -r _line")
+            .arg(&hello);
+        Ok(c)
+    });
+    let started = Interceptor::start(
+        InterceptorConfig {
+            session_id: format!("test-old-{}", std::process::id()),
+            project_root: dir.path().to_path_buf(),
+            http_scope: scope("targets = [\"127.0.0.1:9\"]", &[]),
+            enforcement: Enforcement::Advisory {
+                reason: "host test".into(),
+            },
+            resolver: names_resolver(&[]),
+            admit: None,
+            attribution: None,
+            ca_bundle: None,
+        },
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        spawn,
+    )
+    .await;
+    let Err(e) = started else {
+        panic!("a worker speaking another protocol version must not be used");
+    };
+    assert!(
+        e.contains("control protocol version 1") && e.contains("different builds"),
+        "{e}"
+    );
+}

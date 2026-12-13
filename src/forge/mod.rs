@@ -256,6 +256,7 @@ pub fn validate_path(path: &str) -> Result<(), String> {
 /// Serve one [`WorkerRequest`] from `stdin`, writing a [`WorkerResponse`] to `stdout`.
 /// Exit 0 when every call got an answer (any HTTP status), 1 for a refused request, 2 otherwise.
 pub fn run_worker(stdin: &mut impl Read, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
+    let _ = crate::set_non_dumpable();
     let mut buf = Vec::new();
     if let Err(e) = stdin.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf) {
         let _ = writeln!(stderr, "forge-worker: reading request: {e}");

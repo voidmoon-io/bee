@@ -24,18 +24,21 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
     InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+    SessionMode, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client, Error as AcpError};
 use serde_json::Value;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -65,9 +68,68 @@ pub fn main() -> ExitCode {
     }
 }
 
+#[derive(Default)]
+struct FakeState {
+    selected_model: Option<String>,
+    selected_mode: Option<String>,
+}
+
+fn csv_env(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_config_options(
+    models: &[String],
+    current_model: Option<&str>,
+) -> Vec<SessionConfigOption> {
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let current = current_model.unwrap_or(models[0].as_str()).to_string();
+    let choices: Vec<SessionConfigSelectOption> = models
+        .iter()
+        .map(|m| SessionConfigSelectOption::new(m.clone(), m.clone()))
+        .collect();
+    vec![
+        SessionConfigOption::select("model", "Model", current, choices)
+            .category(SessionConfigOptionCategory::Model),
+    ]
+}
+
+fn build_modes(modes: &[String], current_mode: Option<&str>) -> Option<SessionModeState> {
+    if modes.is_empty() {
+        return None;
+    }
+    let current = current_mode.unwrap_or(modes[0].as_str()).to_string();
+    let available: Vec<SessionMode> = modes
+        .iter()
+        .map(|m| SessionMode::new(m.clone(), m.clone()))
+        .collect();
+    Some(SessionModeState::new(current, available))
+}
+
 async fn serve(script: Vec<Value>) -> Result<(), agent_client_protocol::Error> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let c2 = cancelled.clone();
+    let offered_models = Arc::new(csv_env("FAKE_HARNESS_MODELS"));
+    let offered_modes = Arc::new(csv_env("FAKE_HARNESS_MODES"));
+    let state = Arc::new(Mutex::new(FakeState {
+        selected_model: offered_models.first().cloned(),
+        selected_mode: offered_modes.first().cloned(),
+    }));
+    let (models_new, modes_new) = (offered_models.clone(), offered_modes.clone());
+    let (models_set, state_set_cfg) = (offered_models.clone(), state.clone());
+    let (modes_set, state_set_mode) = (offered_modes.clone(), state.clone());
+    let state_prompt = state.clone();
     let transport = ByteStreams::new(
         tokio::io::stdout().compat_write(),
         tokio::io::stdin().compat(),
@@ -88,7 +150,57 @@ async fn serve(script: Vec<Value>) -> Result<(), agent_client_protocol::Error> {
         )
         .on_receive_request(
             async move |_req: NewSessionRequest, responder, _cx| {
-                responder.respond(NewSessionResponse::new("fake-1"))
+                let mut resp = NewSessionResponse::new("fake-1");
+                let opts = build_config_options(&models_new, None);
+                if !opts.is_empty() {
+                    resp = resp.config_options(opts);
+                }
+                if let Some(modes) = build_modes(&modes_new, None) {
+                    resp = resp.modes(modes);
+                }
+                responder.respond(resp)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                let val = match &req.value {
+                    SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                    _ => {
+                        return responder.respond_with_error(
+                            AcpError::invalid_params().data("expected value id"),
+                        );
+                    }
+                };
+                if req.config_id.0.as_ref() != "model" || !models_set.contains(&val) {
+                    return responder.respond_with_error(
+                        AcpError::invalid_params().data(format!("unsupported option value: {val}")),
+                    );
+                }
+                state_set_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .selected_model = Some(val.clone());
+                responder.respond(SetSessionConfigOptionResponse::new(build_config_options(
+                    &models_set,
+                    Some(&val),
+                )))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetSessionModeRequest, responder, _cx| {
+                let mode = req.mode_id.0.to_string();
+                if !modes_set.contains(&mode) {
+                    return responder.respond_with_error(
+                        AcpError::invalid_params().data(format!("unsupported mode: {mode}")),
+                    );
+                }
+                state_set_mode
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .selected_mode = Some(mode);
+                responder.respond(SetSessionModeResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -96,9 +208,27 @@ async fn serve(script: Vec<Value>) -> Result<(), agent_client_protocol::Error> {
             async move |req: PromptRequest, responder, cx: ConnectionTo<Client>| {
                 let script = script.clone();
                 let cancelled = cancelled.clone();
+                let state = state_prompt.clone();
+                let prompt_text: String = req
+                    .prompt
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let conn = cx.clone();
                 cx.spawn(async move {
-                    let stop = run_script(&conn, req.session_id, &script, &cancelled).await;
+                    let stop = run_script(
+                        &conn,
+                        req.session_id,
+                        &script,
+                        &cancelled,
+                        &prompt_text,
+                        &state,
+                    )
+                    .await;
                     responder.respond(PromptResponse::new(stop))
                 })
             },
@@ -129,6 +259,8 @@ async fn run_script(
     session: SessionId,
     script: &[Value],
     cancelled: &AtomicBool,
+    prompt_text: &str,
+    state: &Mutex<FakeState>,
 ) -> StopReason {
     let mut stop = StopReason::EndTurn;
     for action in script {
@@ -140,6 +272,15 @@ async fn run_script(
         };
         let line = match name.as_str() {
             "say" => arg.as_str().unwrap_or_default().to_string(),
+            "echo_prompt" => format!("prompt={prompt_text}"),
+            "report_state" => {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                format!(
+                    "model={} mode={}",
+                    st.selected_model.as_deref().unwrap_or("none"),
+                    st.selected_mode.as_deref().unwrap_or("none")
+                )
+            }
             "write" => {
                 let path = arg["path"].as_str().unwrap_or_default();
                 match std::fs::write(path, arg["text"].as_str().unwrap_or("x")) {

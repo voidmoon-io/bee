@@ -184,6 +184,18 @@ pub struct HarnessRecord {
     /// The harness's `agentInfo`, `name version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_info: Option<String>,
+    /// Model selected via `session/set_config_option`, when the agent definition requested one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    /// Session mode selected via `session/set_mode` (or `mode` config option), when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_mode: Option<String>,
+    /// Operator `[accounts]` name applied to this harness scope, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// True when a non-empty `SKILL.md` instruction body (or account note) was delivered on turn 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions_delivered: bool,
     /// One per prompt bee sent (one in this feature).
     #[serde(default)]
     pub turns: Vec<HarnessTurn>,

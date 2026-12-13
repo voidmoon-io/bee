@@ -28,7 +28,9 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities, Implementation,
     InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Dispatch};
 use agent_client_protocol::{Agent, ByteStreams, Client, Error as AcpError, UntypedMessage};
@@ -54,11 +56,34 @@ pub struct HarnessSpec<'a> {
     /// Added to the scope's cleared environment: the agent's `env`, then the operator's
     /// pass-through keys valued from bee's environment. Keys only reach the record.
     pub env: Vec<(String, String)>,
+    /// Optional `SKILL.md` operator instructions (plus any account note) delivered on turn 1.
+    /// Kept separate from `prompt` so `max_task_bytes` validates only the caller's prompt.
+    pub instructions: Option<&'a str>,
+    /// Optional requested model identifier sent via `session/set_config_option`.
+    pub model: Option<&'a str>,
+    /// Optional requested ACP session mode sent via `session/set_mode` (or `mode` config option).
+    pub mode: Option<&'a str>,
     pub prompt: &'a str,
     /// The shared deadline (018 FR-023).
     pub deadline: Instant,
     /// Where progress lines go, prefixed by the caller.
     pub progress: Option<Progress>,
+}
+
+/// Build the turn-1 text delivered to an ACP harness.
+///
+/// When `instructions` is non-empty, wraps it in an explicit operator-instructions block ahead of
+/// the caller's task prompt and returns `(text, true)`. Otherwise returns `(prompt, false)`.
+pub fn build_first_turn_prompt(instructions: Option<&str>, prompt: &str) -> (String, bool) {
+    match instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(body) => (
+            format!(
+                "[bee:operator-instructions]\n{body}\n[/bee:operator-instructions]\n\n{prompt}"
+            ),
+            true,
+        ),
+        None => (prompt.to_string(), false),
+    }
 }
 
 /// Where a harness's progress lines go.
@@ -337,7 +362,10 @@ async fn drive(
     let (s_update, s_perm, s_other) = (seen.clone(), seen.clone(), seen.clone());
     let progress = spec.progress.clone();
     let deadline = tokio::time::Instant::from_std(spec.deadline);
-    let prompt = spec.prompt.to_string();
+    let (prompt, instructions_delivered) = build_first_turn_prompt(spec.instructions, spec.prompt);
+    lock(seen).record.instructions_delivered = instructions_delivered;
+    let requested_model = spec.model.map(str::to_string);
+    let requested_mode = spec.mode.map(str::to_string);
     let seen_body = seen.clone();
     let connection = Client
         .v1()
@@ -372,7 +400,16 @@ async fn drive(
         .connect_with(
             ByteStreams::new(stdin.compat_write(), stdout.compat()),
             async move |cx: ConnectionTo<Agent>| {
-                Ok(converse(cx, cwd, prompt, deadline, seen_body).await)
+                Ok(converse(
+                    cx,
+                    cwd,
+                    prompt,
+                    requested_model,
+                    requested_mode,
+                    deadline,
+                    seen_body,
+                )
+                .await)
             },
         );
     // A harness that ignores `session/cancel` is not waited on past the grace period.
@@ -402,11 +439,14 @@ async fn drive(
     }
 }
 
-/// The client side of one delegation: handshake, one prompt, and the deadline.
+/// The client side of one delegation: handshake, optional model/mode selection, one prompt, and
+/// the deadline.
 async fn converse(
     cx: ConnectionTo<Agent>,
     cwd: PathBuf,
     prompt: String,
+    requested_model: Option<String>,
+    requested_mode: Option<String>,
     deadline: tokio::time::Instant,
     seen: Shared,
 ) -> HarnessEnd {
@@ -432,14 +472,85 @@ async fn converse(
     if let Some(info) = &init.agent_info {
         lock(&seen).record.agent_info = Some(format!("{} {}", info.name, info.version));
     }
-    let session = match cx
+    let created = match cx
         .send_request(NewSessionRequest::new(cwd))
         .block_task()
         .await
     {
-        Ok(r) => r.session_id,
+        Ok(r) => r,
         Err(e) => return HarnessEnd::Failed(format!("session/new: {e}")),
     };
+    let session = created.session_id;
+    let config_options = created.config_options.unwrap_or_default();
+
+    // Honor `agent.model`: send `session/set_config_option` and fail loudly if unsupported.
+    if let Some(model_id) = requested_model {
+        let config_id = match resolve_select_config_option(
+            &config_options,
+            SessionConfigOptionCategory::Model,
+            super::agent::MODEL_CONFIG_ID,
+            &model_id,
+            "model",
+        ) {
+            Ok(id) => id,
+            Err(why) => return HarnessEnd::Failed(why),
+        };
+        if let Err(e) = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                config_id,
+                SessionConfigOptionValue::value_id(model_id.clone()),
+            ))
+            .block_task()
+            .await
+        {
+            return HarnessEnd::Failed(format!("session/set_config_option(model={model_id}): {e}"));
+        }
+        lock(&seen).record.selected_model = Some(model_id);
+    }
+
+    // Honor `runtime.acp.mode`: prefer `session/set_mode` when `modes` is advertised, else fall
+    // back to a `mode` session config option. Fail loudly if unsupported.
+    if let Some(mode_id) = requested_mode {
+        if let Some(modes) = &created.modes {
+            if let Err(why) = validate_advertised_mode(modes, &mode_id) {
+                return HarnessEnd::Failed(why);
+            }
+            if let Err(e) = cx
+                .send_request(SetSessionModeRequest::new(session.clone(), mode_id.clone()))
+                .block_task()
+                .await
+            {
+                return HarnessEnd::Failed(format!("session/set_mode({mode_id}): {e}"));
+            }
+        } else {
+            let config_id = match resolve_select_config_option(
+                &config_options,
+                SessionConfigOptionCategory::Mode,
+                "mode",
+                &mode_id,
+                "mode",
+            ) {
+                Ok(id) => id,
+                Err(why) => return HarnessEnd::Failed(why),
+            };
+            if let Err(e) = cx
+                .send_request(SetSessionConfigOptionRequest::new(
+                    session.clone(),
+                    config_id,
+                    SessionConfigOptionValue::value_id(mode_id.clone()),
+                ))
+                .block_task()
+                .await
+            {
+                return HarnessEnd::Failed(format!(
+                    "session/set_config_option(mode={mode_id}): {e}"
+                ));
+            }
+        }
+        lock(&seen).record.selected_mode = Some(mode_id);
+    }
+
     lock(&seen).record.turns.push(HarnessTurn::default());
     let mut pending = Box::pin(
         cx.send_request(PromptRequest::new(
@@ -465,4 +576,65 @@ async fn converse(
 
 fn stop_name(r: &StopReason) -> String {
     debug_name(r)
+}
+
+fn validate_advertised_mode(modes: &SessionModeState, requested: &str) -> Result<(), String> {
+    if modes
+        .available_modes
+        .iter()
+        .any(|m| m.id.0.as_ref() == requested)
+    {
+        return Ok(());
+    }
+    let available: Vec<&str> = modes
+        .available_modes
+        .iter()
+        .map(|m| m.id.0.as_ref())
+        .collect();
+    Err(format!(
+        "requested mode '{requested}' is not offered by the harness (available: {})",
+        if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        }
+    ))
+}
+
+fn resolve_select_config_option(
+    options: &[SessionConfigOption],
+    category: SessionConfigOptionCategory,
+    fallback_id: &str,
+    requested_value: &str,
+    label: &str,
+) -> Result<agent_client_protocol::v1::schema::SessionConfigId, String> {
+    let opt = options
+        .iter()
+        .find(|o| o.category.as_ref() == Some(&category) || o.id.0.as_ref() == fallback_id)
+        .ok_or_else(|| {
+            format!("requested {label} '{requested_value}', but the harness advertised no '{fallback_id}' config option")
+        })?;
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return Err(format!(
+            "requested {label} '{requested_value}', but harness config option '{}' is not a select option",
+            opt.id
+        ));
+    };
+    let available: Vec<&str> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            items.iter().map(|i| i.value.0.as_ref()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|g| g.options.iter().map(|i| i.value.0.as_ref()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !available.is_empty() && !available.contains(&requested_value) {
+        return Err(format!(
+            "requested {label} '{requested_value}' is not offered by the harness (available: {})",
+            available.join(", ")
+        ));
+    }
+    Ok(opt.id.clone())
 }

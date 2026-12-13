@@ -13,8 +13,11 @@ runtime:
   acp:
     command: /opt/claude-agent-acp/claude-agent-acp      # absolute; no shell, no npx
     args: []
+    mode: code                                           # optional ACP session mode (set_mode / mode config)
     env:
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+model: claude-sonnet-4-6                                 # optional ACP model config value (session/set_config_option)
+account: work                                            # optional [accounts] isolation (denies other accounts)
 requires:
   filesystem:
     "/home/me/src/proj": write
@@ -22,7 +25,7 @@ requires:
     "/home/me/.claude.json": write
   net: ["api.anthropic.com:443", "platform.claude.com:443"]   # provider hosts, by name
 ---
-(Body: unused for a harness. It may document the agent for the operator.)
+Operator instructions delivered to the ACP harness ahead of turn 1.
 ```
 
 | Key | Rule |
@@ -30,7 +33,11 @@ requires:
 | `runtime` | Absent ⇒ bee's own loop (018). `runtime.acp` ⇒ a harness. Any other runtime is a malformed-definition warning. |
 | `runtime.acp.command` | Absolute path to an executable. Resolved at delegation; a setuid/file-capability binary is refused by the hardened spawn. |
 | `runtime.acp.args` | Literal arguments. |
+| `runtime.acp.mode` | Optional ACP session mode sent via `session/set_mode` (or `mode` config option) before turn 1; unsupported modes fail the delegation loudly. |
 | `runtime.acp.env` | Added to the scope's cleared environment. Keys bee strips as credential-bearing are refused, except those the operator lists in `[acp] harness_env_passthrough` (operator-only), e.g. `ANTHROPIC_API_KEY` — then the **value is taken from bee's environment**, never from the file. |
+| `model` | Optional model identifier sent via `session/set_config_option` (`model` category/id) before turn 1; unsupported models fail the delegation loudly. |
+| `account` | Optional `[accounts]` profile name; denies all other configured `[accounts]` paths in the derived kernel policy and appends an account note to turn-1 instructions. |
+| Body | Non-empty `SKILL.md` body is delivered ahead of turn 1 inside `[bee:operator-instructions]…[/bee:operator-instructions]`; `max_task_bytes` validates only the caller's `prompt`. |
 | `tools` | Must be empty or omitted (a warning otherwise). The model chooses the agent by `name` + `description` only. |
 | `turn-limit` | Ignored for a harness (not observable). |
 | `requires.*` | 018 semantics: derived against the parent before anything exists. For a harness, `requires.net` entries are provider destinations routed to its proxy scope, never kernel address rules. |

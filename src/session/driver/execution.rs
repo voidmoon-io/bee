@@ -25,6 +25,7 @@ impl Driver {
                 "durable sessions do not support HTTP interception".into(),
             ));
         }
+        let backend = sandbox.backend().as_str();
         let enforced = !matches!(sandbox, Sandbox::Host(_));
         let policy = if enforced {
             hooks.map(|h| (&h.base, &h.ceiling))
@@ -39,7 +40,7 @@ impl Driver {
                 crate::script::psychoscript::RUNTIME_ID,
                 crate::script::PYTHON_RUNTIME_ID,
             ),
-            enforced,
+            backend,
             policy,
         );
         // Whether each plugin is a script or a subprocess decides how its calls are journaled, and
@@ -655,7 +656,16 @@ impl Driver {
                     {
                         // Boxed: the script and overlap futures would otherwise inflate this
                         // already large state machine past a test thread's stack.
-                        match Box::pin(self.script_next(call, registry, sandbox, output)).await? {
+                        match Box::pin(self.script_next(
+                            call,
+                            registry,
+                            sandbox,
+                            output,
+                            hooks,
+                            active_policy,
+                        ))
+                        .await?
+                        {
                             Some(child) => {
                                 Box::pin(self.overlap_batch(
                                     registry,

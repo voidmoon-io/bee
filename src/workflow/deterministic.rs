@@ -163,6 +163,13 @@ async fn execute_tool_with_hooks(
         }
     };
 
+    if registry.is_script_tool(&call.name) {
+        return Err(DeterministicError::DisallowedTool {
+            stage: stage_id.to_string(),
+            tool: call.name.clone(),
+        });
+    }
+
     if !hooks.is_empty() {
         let remaining = remaining_or_timeout()?;
         let before = tokio::time::timeout(
@@ -239,7 +246,7 @@ async fn run_direct_tool(
     deadline: Instant,
     timeout_secs: u64,
 ) -> Result<(StageStatus, Value, u32), DeterministicError> {
-    if !registry.contains(tool_name) {
+    if !registry.contains(tool_name) || registry.is_script_tool(tool_name) {
         return Err(DeterministicError::DisallowedTool {
             stage: stage_id.to_string(),
             tool: tool_name.to_string(),
@@ -308,7 +315,7 @@ async fn run_script_stage(
     let allowed: Vec<String> = stage
         .tools
         .iter()
-        .filter(|name| registry.contains(name))
+        .filter(|name| registry.contains(name) && !registry.is_script_tool(name))
         .cloned()
         .collect();
     let inputs = json!({

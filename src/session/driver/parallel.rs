@@ -24,10 +24,11 @@ impl Driver {
         if ready.len() < 2 {
             return Ok(());
         }
-        // Serialized consent and authorization. Each authorization is committed before any
-        // dispatch, so a crash leaves every admitted leaf under its own recovery policy.
-        let mut admitted = Vec::with_capacity(ready.len());
-        let mut slots = Vec::with_capacity(ready.len());
+        // Pass 1: run every `BeforeToolCall` hook in input order BEFORE authorizing or creating
+        // any `batch_slot`. That way a `Before::Stopped` aborts cleanly without authorizing
+        // earlier siblings, and a `Flow::Deescalate` / `Flow::Escalate` policy reload in a later
+        // sibling is reflected in every value-cloned Landlock/Seatbelt slot.
+        let mut prepared = Vec::with_capacity(ready.len());
         for (id, call) in ready {
             let mut refusal = None;
             if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
@@ -47,6 +48,15 @@ impl Driver {
                     crate::call::Before::Run(_) => {}
                 }
             }
+            prepared.push((id, call, refusal));
+        }
+
+        // Pass 2: serialized authorization and slot allocation now that all hooks have settled.
+        // Each authorization is committed before any dispatch, so a crash leaves every admitted
+        // leaf under its own recovery policy.
+        let mut admitted = Vec::with_capacity(prepared.len());
+        let mut slots = Vec::with_capacity(prepared.len());
+        for (id, call, refusal) in prepared {
             let spec = self
                 .state
                 .committed()

@@ -734,9 +734,40 @@ fn spawn_child<'a>(
         }
     }
     if let Some(cwd) = cwd {
-        command.current_dir(&cwd).env("PWD", &cwd);
+        command.env("PWD", &cwd);
         if isolate_home {
             command.env("TMPDIR", &cwd).env("HOME", &cwd);
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let c_cwd = CString::new(cwd.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "working directory contains NUL",
+                )
+            })?;
+            // Rust's `Command::current_dir` calls `chdir` in the forked child BEFORE `pre_exec`
+            // hooks run. Apply `cwd` in a post-confinement `pre_exec` hook instead so mount masks
+            // (Landlock deny/read-only carve-outs), cgroup join (eBPF LSM), privilege drop,
+            // Landlock, and seccomp are all active before changing directory.
+            let chdir_fn = move || {
+                // SAFETY: `libc::chdir` is async-signal-safe and `c_cwd` is a valid,
+                // pre-allocated NUL-terminated path buffer.
+                if unsafe { libc::chdir(c_cwd.as_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            // SAFETY: `chdir_fn` only runs an async-signal-safe `libc::chdir` syscall after fork.
+            unsafe {
+                command.pre_exec(chdir_fn);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            command.current_dir(&cwd);
         }
     }
     command.envs(env);

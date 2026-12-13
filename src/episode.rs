@@ -854,6 +854,10 @@ pub async fn run_loop(
                     .or_else(|| sandbox.check_cleanup().err())
                 {
                     recorded.push(outcome.to_recorded(tc));
+                    for (later_at, later) in seg_iter.by_ref() {
+                        audit_trail.extend(later.audit_trail().cloned());
+                        recorded.push(later.to_recorded(&calls[later_at]));
+                    }
                     turns.push(TranscriptTurn {
                         index,
                         assistant_text,

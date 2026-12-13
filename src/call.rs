@@ -370,6 +370,14 @@ async fn run_parallel_batch_from(
         (None, TimeoutPolicy::PerCall(t)) => format!("tool timed out after {}s", t.as_secs()),
     };
 
+    enum PreEntry<'a> {
+        Done(CallOutcome),
+        Pending {
+            call: &'a ToolCall,
+            outcome: CallOutcome,
+        },
+    }
+
     enum Entry<'a> {
         Done(CallOutcome),
         Admitted {
@@ -380,23 +388,32 @@ async fn run_parallel_batch_from(
         },
     }
 
-    // 1. Serialized `BeforeToolCall` hooks and slot allocation in original call order.
-    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(input.calls.len());
+    // 1a. Serialized pre-checks and `BeforeToolCall` hooks in original call order.
+    //     Run every hook BEFORE allocating any parallel slots so a `Flow::Deescalate` /
+    //     `Flow::Escalate` policy reload in a later call takes effect for every slot (including
+    //     value-cloned Landlock/Seatbelt plans), and a terminal stop (`Before::Stopped`,
+    //     `binary::check`, `check_cleanup`, or deadline expiry) prevents ANY call in the batch
+    //     from being dispatched.
+    let mut pre_entries: Vec<PreEntry<'_>> = Vec::with_capacity(input.calls.len());
+    let mut aborted_before_dispatch: Option<&'static str> = None;
     for tc in input.calls {
         if Instant::now() >= deadline {
-            entries.push(Entry::Done(stopped(
+            pre_entries.push(PreEntry::Done(stopped(
                 "tool deadline reached before dispatch".into(),
                 true,
                 false,
             )));
+            aborted_before_dispatch = Some("not run: batch timed out before dispatch");
             break;
         }
         if let Err(err) = sandbox.check_cleanup() {
-            entries.push(Entry::Done(stopped(err, false, true)));
+            pre_entries.push(PreEntry::Done(stopped(err, false, true)));
+            aborted_before_dispatch = Some("not run: batch stopped before dispatch");
             break;
         }
         if let Err(replaced) = crate::binary::check() {
-            entries.push(Entry::Done(stopped(replaced.to_string(), false, true)));
+            pre_entries.push(PreEntry::Done(stopped(replaced.to_string(), false, true)));
+            aborted_before_dispatch = Some("not run: batch stopped before dispatch");
             break;
         }
 
@@ -404,7 +421,7 @@ async fn run_parallel_batch_from(
         // Refused before the hooks, exactly as the serial path refuses a single such call.
         if let Some(refusal) = codemode_only_refusal(registry, &tc.name, from_codemode) {
             outcome.result = refusal;
-            entries.push(Entry::Done(outcome));
+            pre_entries.push(PreEntry::Done(outcome));
             continue;
         }
         if let Some(e) = esc.as_mut() {
@@ -413,17 +430,19 @@ async fn run_parallel_batch_from(
             {
                 Err(_) => {
                     outcome.timed_out = true;
-                    entries.push(Entry::Done(outcome));
+                    pre_entries.push(PreEntry::Done(outcome));
+                    aborted_before_dispatch = Some("not run: batch timed out before dispatch");
                     break;
                 }
                 Ok(Before::Stopped(reason)) => {
-                    entries.push(Entry::Done(stopped(reason, false, true)));
+                    pre_entries.push(PreEntry::Done(stopped(reason, false, true)));
+                    aborted_before_dispatch = Some("not run: batch stopped before dispatch");
                     break;
                 }
                 Ok(Before::Refused(reason)) => {
                     outcome.result = ToolResult::refused_by_hook(&reason);
                     outcome.refused_by_hook = Some(reason);
-                    entries.push(Entry::Done(outcome));
+                    pre_entries.push(PreEntry::Done(outcome));
                     continue;
                 }
                 Ok(Before::Run(Some(rec))) => outcome.escalations.push(rec),
@@ -431,34 +450,90 @@ async fn run_parallel_batch_from(
             }
         }
 
-        let ctx = CallContext {
-            call_id: tc.id.clone(),
-            turn: input.turn,
-            origin: input.origin.clone(),
-        };
-        let mut slot = match sandbox.parallel_slot(ctx.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                outcome.result = ToolResult::error(format!("{}: {e}", tc.name));
-                entries.push(Entry::Done(outcome));
-                continue;
+        pre_entries.push(PreEntry::Pending { call: tc, outcome });
+    }
+
+    if let Some(not_run_msg) = aborted_before_dispatch {
+        return pre_entries
+            .into_iter()
+            .map(|entry| match entry {
+                PreEntry::Done(o) => o,
+                PreEntry::Pending { mut outcome, .. } => {
+                    outcome.result = ToolResult::error(not_run_msg);
+                    outcome
+                }
+            })
+            .collect();
+    }
+
+    // 1b. Allocate parallel slots and open side calls now that every `BeforeToolCall` hook (and
+    //     any lease narrowing/widening reload) has settled.
+    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(pre_entries.len());
+    let mut aborted_in_setup = false;
+    for pre in pre_entries {
+        match pre {
+            PreEntry::Done(o) => entries.push(Entry::Done(o)),
+            PreEntry::Pending {
+                call: tc,
+                mut outcome,
+            } => {
+                let ctx = CallContext {
+                    call_id: tc.id.clone(),
+                    turn: input.turn,
+                    origin: input.origin.clone(),
+                };
+                let mut slot = match sandbox.parallel_slot(ctx.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        outcome.result = ToolResult::error(format!("{}: {e}", tc.name));
+                        entries.push(Entry::Done(outcome));
+                        continue;
+                    }
+                };
+                if tokio::time::timeout_at(deadline.into(), sandbox.begin_side_call(&ctx))
+                    .await
+                    .is_err()
+                {
+                    slot.cleanup();
+                    outcome.timed_out = true;
+                    entries.push(Entry::Done(outcome));
+                    aborted_in_setup = true;
+                    break;
+                }
+                entries.push(Entry::Admitted {
+                    call: tc,
+                    ctx,
+                    slot,
+                    outcome,
+                });
             }
-        };
-        if tokio::time::timeout_at(deadline.into(), sandbox.begin_side_call(&ctx))
-            .await
-            .is_err()
-        {
-            slot.cleanup();
-            outcome.timed_out = true;
-            entries.push(Entry::Done(outcome));
-            break;
         }
-        entries.push(Entry::Admitted {
-            call: tc,
-            ctx,
-            slot,
-            outcome,
-        });
+    }
+
+    if aborted_in_setup {
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                Entry::Done(o) => outcomes.push(o),
+                Entry::Admitted {
+                    ctx,
+                    mut slot,
+                    mut outcome,
+                    ..
+                } => {
+                    slot.cleanup();
+                    match tokio::time::timeout(Duration::from_secs(1), sandbox.end_side_call(&ctx))
+                        .await
+                    {
+                        Ok(events) => outcome.proxy_events = events,
+                        Err(_) => sandbox.cleanup_failed("call cleanup timed out".into()),
+                    }
+                    outcome.result = ToolResult::error("not run: batch timed out before dispatch");
+                    outcomes.push(outcome);
+                }
+            }
+        }
+        return outcomes;
     }
 
     // 2. Concurrent execution across all admitted slots (futures collected before await for Send).
@@ -554,15 +629,20 @@ async fn run_parallel_batch_from(
     }
 
     // 4. Sequential fallback reactive escalation + `AfterToolResult` in original call order.
+    //    Every `Entry::Admitted` has already executed in Phase 2, so never drop an executed
+    //    outcome (which would lose its audit trail, `proxy_audit`, and `AfterToolResult` hook):
+    //    once an earlier call terminates or finishes, skip reactive retries/escalations for the
+    //    remaining already-executed siblings while still running `AfterToolResult` and preserving
+    //    their outcomes.
     let mut outcomes: Vec<CallOutcome> = Vec::with_capacity(entries.len());
+    let mut halted = false;
     for entry in entries {
         match entry {
             Entry::Done(o) => {
-                let stop = o.terminated.is_some() || o.timed_out;
-                outcomes.push(o);
-                if stop {
-                    break;
+                if o.terminated.is_some() || o.timed_out {
+                    halted = true;
                 }
+                outcomes.push(o);
             }
             Entry::Admitted {
                 call: tc,
@@ -570,11 +650,13 @@ async fn run_parallel_batch_from(
                 mut outcome,
                 ..
             } => {
-                let needs_kernel_esc = !outcome.timed_out
+                let needs_kernel_esc = !halted
+                    && !outcome.timed_out
                     && outcome.terminated.is_none()
                     && first_denial(&outcome.audit).is_some();
                 #[cfg(feature = "intercept")]
-                let needs_proxy_esc = !outcome.timed_out
+                let needs_proxy_esc = !halted
+                    && !outcome.timed_out
                     && outcome.terminated.is_none()
                     && outcome
                         .proxy_events
@@ -639,11 +721,10 @@ async fn run_parallel_batch_from(
                     }
                 }
 
-                let stop = outcome.terminated.is_some() || outcome.result.terminal;
-                outcomes.push(outcome);
-                if stop {
-                    break;
+                if outcome.terminated.is_some() || outcome.result.terminal {
+                    halted = true;
                 }
+                outcomes.push(outcome);
             }
         }
     }
@@ -1510,7 +1591,7 @@ async fn dispatch_codemode_inner_call<'e>(
     budget: &mut crate::tools::codemode::InMemoryBudget,
     taint: &mut crate::provider::Provenance,
 ) -> ToolResult {
-    use crate::tools::codemode::{merge_provenance, MAX_CALLS};
+    use crate::tools::codemode::MAX_CALLS;
     use crate::tools::runtime::ToolFailure;
 
     if budget.calls >= MAX_CALLS {
@@ -1524,25 +1605,6 @@ async fn dispatch_codemode_inner_call<'e>(
 
     if !scope.allows(registry, name) {
         return scope.not_allowed(name).into_tool_result();
-    }
-    if name == "codemode" {
-        let res = run_codemode_in_call(
-            outer,
-            "codemode",
-            arguments,
-            sandbox,
-            registry,
-            esc,
-            deadline,
-            timeout_message,
-            outcome,
-            depth + 1,
-            budget,
-            None,
-        )
-        .await;
-        merge_provenance(taint, &res.provenance);
-        return res;
     }
 
     let inner_call = ToolCall {

@@ -102,6 +102,38 @@ impl Bash {
     }
 }
 
+/// Build the `sh` argv and spawn `cwd` for a shell command.
+///
+/// On macOS Seatbelt (`/usr/bin/sandbox-exec`), kernel confinement activates at `execve` rather
+/// than inside `pre_exec`, so a caller-supplied `cwd` must be entered inside the confined shell
+/// instead of before `execve`. On Linux/other platforms, `spawn_child` applies `cwd` in a
+/// post-confinement `pre_exec` hook after mount masks, cgroup join, privilege drop, Landlock, and
+/// seccomp are active.
+fn shell_argv_and_cwd(
+    sandbox: &Sandbox,
+    command: String,
+    cwd: Option<PathBuf>,
+) -> (Vec<String>, Option<PathBuf>) {
+    #[cfg(target_os = "macos")]
+    if matches!(sandbox, Sandbox::Seatbelt(_)) {
+        if let Some(dir) = cwd {
+            return (
+                vec![
+                    "-c".to_string(),
+                    "cd -- \"$1\" || exit $?\nexec sh -c \"$2\"".to_string(),
+                    "sh".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                    command,
+                ],
+                None,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = sandbox;
+    (vec!["-c".to_string(), command], cwd)
+}
+
 #[async_trait::async_trait]
 impl Tool for Bash {
     fn name(&self) -> &'static str {
@@ -173,11 +205,11 @@ impl Tool for Bash {
             Ok(dir) => dir,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
+        let (argv, spawn_cwd) = shell_argv_and_cwd(sandbox, args.command, cwd);
         if args.background {
-            let argv = ["-c".to_string(), args.command];
             return match self
                 .jobs
-                .start_in_cwd(arguments, sandbox, "sh", &argv, cwd)
+                .start_in_cwd(arguments, sandbox, "sh", &argv, spawn_cwd)
             {
                 Ok(id) => ToolResult::ok(format!(
                     "Started background job {id}. job_wait {{\"id\": \"{id}\", \"timeout_secs\": N}} \
@@ -191,11 +223,11 @@ impl Tool for Bash {
         run_shell_streaming_with_timeout_and_cwd(
             sandbox,
             "sh",
-            &["-c".to_string(), args.command],
+            &argv,
             DEFAULT_OUTPUT_CAP,
             sink,
             Some(timeout),
-            cwd,
+            spawn_cwd,
         )
         .await
     }

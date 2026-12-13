@@ -74,6 +74,7 @@ impl DurableArgs {
         }
         let compatibility = bee::session::driver::fingerprint(&serde_json::json!({
             "provider": cfg.provider, "tools": tools, "security": security,
+            "policies": policies,
             "cwd": std::env::current_dir().map_err(|e| e.to_string())?,
             "visual": (cfg.visual.level, cfg.visual.animations, cfg.visual.takeover_ttl_secs),
         }))

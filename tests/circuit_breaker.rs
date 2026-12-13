@@ -1073,14 +1073,14 @@ async fn episode_flush_is_skipped_when_the_deadline_passed_before_any_call_ran()
     }
 }
 
-/// Stops the run when it sees the call `c2` coming.
+/// Stops the run when `c2` finishes executing inside the parallel batch.
 struct TerminateOnC2;
 
 #[async_trait]
 impl bee::hooks::LoopHook for TerminateOnC2 {
     async fn on_event(&self, event: &bee::hooks::StepEvent<'_>) -> bee::hooks::Flow {
         match event {
-            bee::hooks::StepEvent::BeforeToolCall(tc) if tc.id == "c2" => {
+            bee::hooks::StepEvent::AfterToolResult { call, .. } if call.id == "c2" => {
                 bee::hooks::Flow::Terminate("hook stopped the run".into())
             }
             _ => bee::hooks::Flow::Continue,

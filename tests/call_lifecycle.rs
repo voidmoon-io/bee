@@ -740,3 +740,404 @@ async fn parallel_refused_denial_does_not_corrupt_siblings() {
     assert!(!outcomes[2].result.is_error && outcomes[2].tool_denials() == 0);
     assert_eq!(consent.asked().len(), 0);
 }
+
+#[tokio::test]
+async fn parallel_batch_aborts_before_dispatch_on_before_stopped() {
+    use bee::call::{run_parallel_batch, BatchInput};
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::tools::{Tool, ToolResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingParallelTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingParallelTool {
+        fn name(&self) -> &'static str {
+            "par_count"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> bee::provider::ToolSchema {
+            bee::provider::ToolSchema {
+                name: "par_count".into(),
+                description: "counting parallel tool".into(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, _arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolResult::ok("ran")
+        }
+    }
+
+    struct TerminateOnSecond;
+    #[async_trait::async_trait]
+    impl LoopHook for TerminateOnSecond {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            kind == StepEventKind::BeforeToolCall
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c) if c.id == "c1" => {
+                    Flow::Terminate("stop batch".into())
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut sb = Sandbox::host(Vec::new());
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(CountingParallelTool {
+        calls: count.clone(),
+    }));
+
+    let base = policy(&[]);
+    let ceiling = policy(&[]);
+    let config = LoopEscalation {
+        base: base.clone(),
+        ceiling: ceiling.clone(),
+        hooks: vec![Box::new(TerminateOnSecond)],
+        operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(base, ceiling).unwrap();
+
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "par_count".into(),
+            arguments: serde_json::json!({}),
+            signature: None,
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "par_count".into(),
+            arguments: serde_json::json!({}),
+            signature: None,
+        },
+        ToolCall {
+            id: "c2".into(),
+            name: "par_count".into(),
+            arguments: serde_json::json!({}),
+            signature: None,
+        },
+    ];
+
+    let outcomes = run_parallel_batch(
+        BatchInput {
+            calls: &calls,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: per_call(),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "no tool in the batch may execute after a BeforeToolCall Terminate"
+    );
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes[0].result.is_error);
+    assert!(outcomes[0].result.content.contains("not run"));
+    assert_eq!(outcomes[1].terminated.as_deref(), Some("stop batch"));
+}
+
+#[tokio::test]
+async fn parallel_batch_after_tool_result_termination_preserves_executed_siblings_and_skips_retries(
+) {
+    use bee::call::{run_parallel_batch, BatchInput};
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::tools::{Tool, ToolResult};
+    use std::sync::Mutex;
+
+    struct AuditParallelTool {
+        audit: Arc<ScriptedAudit>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for AuditParallelTool {
+        fn name(&self) -> &'static str {
+            "par_audit"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> bee::provider::ToolSchema {
+            bee::provider::ToolSchema {
+                name: "par_audit".into(),
+                description: "parallel tool emitting scripted audit".into(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+            if let Some(target) = arguments.get("deny_target").and_then(|v| v.as_str()) {
+                let mut d = denial(target);
+                d.executor_cgroup_id = sandbox.executor_cgroup_id();
+                self.audit.push_tool(vec![d]);
+                return ToolResult::error(format!("EACCES {target}"));
+            }
+            self.audit.push_tool(Vec::new());
+            ToolResult::ok(arguments["key"].as_str().unwrap_or("ok"))
+        }
+    }
+
+    struct TerminateFirstAfterHook {
+        seen_after: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl LoopHook for TerminateFirstAfterHook {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            kind == StepEventKind::AfterToolResult
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::AfterToolResult { call, .. } => {
+                    self.seen_after.lock().unwrap().push(call.id.clone());
+                    if call.id == "c0" {
+                        Flow::Terminate("halt after c0".into())
+                    } else {
+                        Flow::Continue
+                    }
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let audit = Arc::new(ScriptedAudit::default());
+    let seen_after = Arc::new(Mutex::new(Vec::new()));
+    let mut sb = Sandbox::host_scripted(Vec::new(), audit.clone());
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(AuditParallelTool { audit }));
+
+    let consent = RecordingConsent::new(true);
+    let base = policy(&[]);
+    let ceiling = policy(&[("/tmp", Access::Write)]);
+    let config = LoopEscalation {
+        base: base.clone(),
+        ceiling: ceiling.clone(),
+        hooks: vec![
+            Box::new(DenialEscalationHook { enabled: true }),
+            Box::new(TerminateFirstAfterHook {
+                seen_after: seen_after.clone(),
+            }),
+        ],
+        operator: bee::operator::Operator::with_consent(
+            bee::operator::OperatorKind::Autonomous,
+            consent.clone(),
+        )
+        .with_timeout(Duration::from_secs(5)),
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(base, ceiling).unwrap();
+
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "par_audit".into(),
+            arguments: serde_json::json!({"key": "ok0"}),
+            signature: None,
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "par_audit".into(),
+            arguments: serde_json::json!({"deny_target": "/tmp/retryable"}),
+            signature: None,
+        },
+    ];
+
+    let outcomes = run_parallel_batch(
+        BatchInput {
+            calls: &calls,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: per_call(),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "already-executed sibling c1 must not be dropped when c0 terminates in AfterToolResult"
+    );
+    assert_eq!(outcomes[0].terminated.as_deref(), Some("halt after c0"));
+    assert_eq!(
+        outcomes[1].tool_denials(),
+        1,
+        "c1's audit trail must be preserved"
+    );
+    assert!(
+        !outcomes[1].retried && consent.asked().is_empty(),
+        "c1 must NOT trigger reactive escalation/retry after c0 terminated the batch"
+    );
+    assert_eq!(
+        *seen_after.lock().unwrap(),
+        vec!["c0".to_string(), "c1".to_string()],
+        "AfterToolResult must observe every already-executed call in the batch"
+    );
+}
+
+#[tokio::test]
+async fn nested_codemode_runs_before_and_after_tool_hooks() {
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use std::sync::Mutex;
+
+    struct BlockPythonCodemode {
+        before_names: Arc<Mutex<Vec<String>>>,
+        after_names: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LoopHook for BlockPythonCodemode {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            matches!(
+                kind,
+                StepEventKind::BeforeToolCall | StepEventKind::AfterToolResult
+            )
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c) => {
+                    self.before_names.lock().unwrap().push(c.name.clone());
+                    if c.name == "codemode"
+                        && c.arguments.get("language").and_then(|v| v.as_str()) == Some("python")
+                    {
+                        Flow::Deny("python codemode forbidden".into())
+                    } else {
+                        Flow::Continue
+                    }
+                }
+                StepEvent::AfterToolResult { call, .. } => {
+                    self.after_names.lock().unwrap().push(call.name.clone());
+                    Flow::Continue
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let before_names = Arc::new(Mutex::new(Vec::new()));
+    let after_names = Arc::new(Mutex::new(Vec::new()));
+    let base = policy(&[]);
+    let ceiling = policy(&[]);
+    let config = LoopEscalation {
+        base: base.clone(),
+        ceiling: ceiling.clone(),
+        hooks: vec![Box::new(BlockPythonCodemode {
+            before_names: before_names.clone(),
+            after_names: after_names.clone(),
+        })],
+        operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(base, ceiling).unwrap();
+    let mut sb = Sandbox::host(Vec::new());
+    let mut registry = bee::tools::registry_for(&["codemode".into()], None);
+
+    // 1. Nested python codemode must be denied by BeforeToolCall.
+    let call_deny = ToolCall {
+        id: "outer-deny".into(),
+        name: "codemode".into(),
+        arguments: serde_json::json!({
+            "source": "const r = await tools.codemode({ language: 'python', source: '1 + 1' }); return { ok: r.ok, text: r.text };"
+        }),
+        signature: None,
+    };
+    let outcome_deny = run_call(
+        CallInput {
+            call: &call_deny,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(15)),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+    assert!(
+        !outcome_deny.result.is_error,
+        "{}",
+        outcome_deny.result.content
+    );
+    let data = outcome_deny.result.data.expect("structured result");
+    assert_eq!(data["ok"], serde_json::json!(false));
+    assert!(
+        data["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refused by hook: python codemode forbidden"),
+        "{data:?}"
+    );
+    assert_eq!(
+        *before_names.lock().unwrap(),
+        vec!["codemode".to_string(), "codemode".to_string()]
+    );
+
+    // 2. Allowed nested TypeScript codemode must run both BeforeToolCall and AfterToolResult.
+    before_names.lock().unwrap().clear();
+    after_names.lock().unwrap().clear();
+    let call_allow = ToolCall {
+        id: "outer-allow".into(),
+        name: "codemode".into(),
+        arguments: serde_json::json!({
+            "source": "const r = await tools.codemode({ source: 'return { answer: 42 };' }); return { ok: r.ok, data: r.data };"
+        }),
+        signature: None,
+    };
+    let outcome_allow = run_call(
+        CallInput {
+            call: &call_allow,
+            turn: 1,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(15)),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 1,
+        }),
+    )
+    .await;
+    assert!(
+        !outcome_allow.result.is_error,
+        "{}",
+        outcome_allow.result.content
+    );
+    assert_eq!(
+        *before_names.lock().unwrap(),
+        vec!["codemode".to_string(), "codemode".to_string()]
+    );
+    assert_eq!(
+        *after_names.lock().unwrap(),
+        vec!["codemode".to_string(), "codemode".to_string()]
+    );
+}

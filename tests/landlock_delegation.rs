@@ -11,7 +11,7 @@ use bee::provider::mock_model::MockModel;
 use bee::provider::{ToolCall, Turn};
 use bee::scenario::Scenario;
 use bee::skills::SkillRegistry;
-use bee::tools::{ToolDeps, ToolRegistry};
+use bee::tools::{Tool, ToolDeps, ToolRegistry};
 use bee::transcript::DelegationOutcome;
 use bee::Sandbox;
 use bee_core::{Access, Mode, Policy};
@@ -216,4 +216,282 @@ async fn landlock_parent_delegation_confines_subagent_in_kernel() {
         !attempt_write.exists(),
         "escaped.txt must not have been created by read-only Landlock subagent"
     );
+}
+
+/// Regression test: `bash({ command, cwd })` must apply `cwd` AFTER Landlock mount masks
+/// (`EmptyTmpfs` deny carve-outs and `ReadOnlyBind` read-only carve-outs) and `landlock_restrict_self`
+/// are active — never via pre-`pre_exec` `Command::current_dir`, which previously pinned the child
+/// inside the unmasked underlying directory.
+#[tokio::test]
+async fn landlock_bash_cwd_cannot_bypass_deny_or_readonly_mount_masks() {
+    let Some(abi) = bee_userspace::landlock::probe_abi() else {
+        return;
+    };
+    if !bee_userspace::landlock::probe_userns() {
+        return;
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let secrets = project.path().join("secrets");
+    let readonly = project.path().join("readonly");
+    let writable = project.path().join("writable");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::create_dir_all(&readonly).unwrap();
+    std::fs::create_dir_all(&writable).unwrap();
+    std::fs::write(secrets.join("secret.key"), "TOP_SECRET_VALUE").unwrap();
+    std::fs::write(readonly.join("protected.txt"), "ORIGINAL_CONTENT").unwrap();
+
+    let policy = policy_with_fs(&[
+        (":project_root", Access::Write),
+        (":project_root/secrets", Access::Deny),
+        (":project_root/readonly", Access::Read),
+    ]);
+    let resolver = bee_userspace::SystemResolver::with_root(project.path()).unwrap();
+    let compiled = policy.compile(&resolver).unwrap();
+    let plan = bee_userspace::LandlockPlan::prepare(&compiled, abi, true).unwrap();
+    let mut sb = Sandbox::landlock(plan, project.path().to_path_buf(), Vec::new());
+    sb.set_cwd(Some(project.path().to_path_buf()));
+    sb.set_policy_root(Some(project.path().to_path_buf()));
+
+    let jobs = Arc::new(bee::tools::job::JobTable::default());
+    let bash = bee::tools::bash::Bash::new(jobs.clone());
+
+    // 1. Deny carve-out (`EmptyTmpfs`, mode=000): `bash(cwd="secrets")` must NOT read `secret.key`.
+    let deny_res = bash
+        .call(
+            json!({ "command": "cat secret.key", "cwd": "secrets" }),
+            &sb,
+        )
+        .await;
+    assert!(
+        deny_res.is_error,
+        "bash(cwd='secrets') must fail under EmptyTmpfs deny carve-out; got: {}",
+        deny_res.content
+    );
+    assert!(
+        !deny_res.content.contains("TOP_SECRET_VALUE"),
+        "bash(cwd='secrets') leaked denied secret: {}",
+        deny_res.content
+    );
+
+    // 2. Background job with `cwd="secrets"` must also never read the denied secret (either
+    //    failing to spawn or failing inside the EmptyTmpfs overmount with no secret visible).
+    let bg_res = bash
+        .call(
+            json!({ "command": "cat secret.key", "cwd": "secrets", "background": true }),
+            &sb,
+        )
+        .await;
+    if !bg_res.is_error {
+        let id = bg_res
+            .content
+            .split_whitespace()
+            .find(|tok| tok.starts_with("job-"))
+            .expect("background job id")
+            .trim_end_matches('.');
+        let wait_tool = bee::tools::job::JobWait(jobs.clone());
+        let waited = wait_tool
+            .call(json!({ "id": id, "timeout_secs": 10 }), &sb)
+            .await;
+        assert!(
+            waited.is_error && !waited.content.contains("TOP_SECRET_VALUE"),
+            "background bash(cwd='secrets') must fail without leaking secret; got: {}",
+            waited.content
+        );
+    }
+
+    // 3. Read-only carve-out (`ReadOnlyBind`): writing in `cwd="readonly"` must fail, reading must succeed.
+    let ro_write = bash
+        .call(
+            json!({ "command": "echo PWNED > protected.txt", "cwd": "readonly" }),
+            &sb,
+        )
+        .await;
+    assert!(
+        ro_write.is_error,
+        "bash(cwd='readonly') must not write into ReadOnlyBind carve-out; got: {}",
+        ro_write.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(readonly.join("protected.txt")).unwrap(),
+        "ORIGINAL_CONTENT"
+    );
+
+    let ro_read = bash
+        .call(
+            json!({ "command": "cat protected.txt", "cwd": "readonly" }),
+            &sb,
+        )
+        .await;
+    assert!(
+        !ro_read.is_error && ro_read.content.contains("ORIGINAL_CONTENT"),
+        "reading inside ReadOnlyBind carve-out must still work; got: {}",
+        ro_read.content
+    );
+
+    // 4. Ordinary writable subdirectory `cwd` still works as expected.
+    let ok_write = bash
+        .call(
+            json!({ "command": "echo OK > note.txt && cat note.txt", "cwd": "writable" }),
+            &sb,
+        )
+        .await;
+    assert!(
+        !ok_write.is_error && ok_write.content.contains("OK"),
+        "writing inside allowed writable subdir must succeed; got: {}",
+        ok_write.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(writable.join("note.txt"))
+            .unwrap()
+            .trim(),
+        "OK"
+    );
+}
+
+/// Regression test: in `run_parallel_batch`, all `BeforeToolCall` hooks (including `Flow::Deescalate`
+/// lease revocations that reload the sandbox) must finish BEFORE `parallel_slot` snapshots
+/// value-cloned Landlock plans, so an earlier call in the batch never runs with revoked permissions.
+#[tokio::test]
+async fn parallel_batch_landlock_slot_reflects_later_call_deescalation() {
+    use bee::call::{run_parallel_batch, BatchInput, Escalation, TimeoutPolicy};
+    use bee::grants::{ActivePolicy, GrantDelta, GrantId, GrantOrigin};
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::provider::ToolSchema;
+    use bee::sandbox::CallOrigin;
+    use bee::tools::ToolResult;
+    use std::time::Duration;
+
+    let Some(abi) = bee_userspace::landlock::probe_abi() else {
+        return;
+    };
+    if !bee_userspace::landlock::probe_userns() {
+        return;
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let secret = project.path().join("vault.txt");
+    std::fs::write(&secret, "REVOKED_SECRET").unwrap();
+
+    // Base policy denies `vault.txt`; ceiling allows reading it; we hold a live lease for it.
+    let base = policy_with_fs(&[
+        (":project_root", Access::Read),
+        (":project_root/vault.txt", Access::Deny),
+    ]);
+    let ceiling = policy_with_fs(&[(":project_root", Access::Read)]);
+    let mut active = ActivePolicy::new(base.clone(), ceiling.clone()).unwrap();
+    let mut delta = GrantDelta::default();
+    delta
+        .filesystem
+        .insert(":project_root/vault.txt".into(), Access::Read);
+    let lease_id = active
+        .try_apply(GrantOrigin::Explicit, delta, Ttl::Forever, 0)
+        .unwrap();
+
+    let resolver = bee_userspace::SystemResolver::with_root(project.path()).unwrap();
+    let compiled = active.active().compile(&resolver).unwrap();
+    let plan = bee_userspace::LandlockPlan::prepare(&compiled, abi, true).unwrap();
+    let mut sb = Sandbox::landlock(plan, project.path().to_path_buf(), Vec::new());
+    sb.set_cwd(Some(project.path().to_path_buf()));
+    sb.set_policy_root(Some(project.path().to_path_buf()));
+
+    struct ParReadVault(std::path::PathBuf);
+    #[async_trait::async_trait]
+    impl Tool for ParReadVault {
+        fn name(&self) -> &'static str {
+            "par_vault"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "par_vault".into(),
+                description: "read vault in child".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn call(&self, args: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
+            if args.get("noop").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return ToolResult::ok("noop");
+            }
+            bee::tools::exec::run_child(
+                sandbox,
+                "sh",
+                &["-c".into(), format!("cat '{}'", self.0.display())],
+                None,
+                4096,
+            )
+            .await
+        }
+    }
+
+    struct RevokeOnSecond {
+        lease_id: GrantId,
+    }
+    #[async_trait::async_trait]
+    impl LoopHook for RevokeOnSecond {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            kind == StepEventKind::BeforeToolCall
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c) if c.id == "c1" => {
+                    Flow::Deescalate(self.lease_id.clone())
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let config = LoopEscalation {
+        base,
+        ceiling,
+        hooks: vec![Box::new(RevokeOnSecond { lease_id })],
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        default_ttl: Ttl::Forever,
+    };
+
+    let mut registry = ToolRegistry::new();
+    registry.insert(Box::new(ParReadVault(secret)));
+
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "par_vault".into(),
+            arguments: json!({}),
+            signature: None,
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "par_vault".into(),
+            arguments: json!({"noop": true}),
+            signature: None,
+        },
+    ];
+
+    let outcomes = run_parallel_batch(
+        BatchInput {
+            calls: &calls,
+            turn: 0,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut registry,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 0,
+        }),
+    )
+    .await;
+
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes[0].result.is_error && !outcomes[0].result.content.contains("REVOKED_SECRET"),
+        "c0 must see the Landlock plan reloaded after c1's Deescalate hook, not a stale wider clone; got: {}",
+        outcomes[0].result.content
+    );
+    assert_eq!(outcomes[1].result.content, "noop");
 }

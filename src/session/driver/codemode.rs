@@ -105,10 +105,23 @@ pub(super) struct Cursor {
     floor: crate::provider::Provenance,
 }
 
-enum Advance {
-    Leaf(ToolCall),
+enum DeliveredNext {
     Done,
     Again,
+}
+
+struct DeliveredScript {
+    next: DeliveredNext,
+    call: ToolCall,
+    result: ToolResult,
+    audit: Vec<bee_core::AuditEvent>,
+    run_after_hook: bool,
+}
+
+enum Advance {
+    Leaf(ToolCall),
+    Again,
+    Delivered(Box<DeliveredScript>),
 }
 
 impl Cursor {
@@ -428,12 +441,15 @@ impl Driver {
     }
 
     /// None means the outer result was committed and delivered. Some is an ordinary leaf call.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn script_next(
         &mut self,
         outer: ToolCall,
-        registry: &ToolRegistry,
+        registry: &mut ToolRegistry,
         sandbox: &mut Sandbox,
         output: &dyn ReplOutput,
+        hooks: Option<&crate::grants::escalate::LoopEscalation>,
+        active_policy: &mut Option<crate::grants::ActivePolicy>,
     ) -> Result<Option<ToolCall>, DriverError> {
         let compatibility = self.script_compatibility(registry)?;
         // Every resumed frame must still be codemode or a script plugin in this registry.
@@ -478,12 +494,49 @@ impl Driver {
         }
         loop {
             match self
-                .script_advance(&compatibility, registry, sandbox, output)
+                .script_advance(
+                    &compatibility,
+                    registry,
+                    sandbox,
+                    output,
+                    hooks,
+                    active_policy,
+                )
                 .await?
             {
                 Advance::Leaf(call) => return Ok(Some(call)),
-                Advance::Done => return Ok(None),
                 Advance::Again => {}
+                Advance::Delivered(delivered) => {
+                    let DeliveredScript {
+                        next,
+                        call,
+                        result,
+                        audit,
+                        run_after_hook,
+                    } = *delivered;
+                    if run_after_hook {
+                        if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
+                            let future = crate::grants::escalate::lifecycle_step(
+                                h,
+                                active,
+                                crate::hooks::StepEvent::AfterToolResult {
+                                    call: &call,
+                                    result: &result,
+                                    audit: &audit,
+                                },
+                                sandbox,
+                                registry,
+                            );
+                            let outcome =
+                                self.wait(future, self.active().deadline_ms, output).await?;
+                            outcome.map_err(DriverError::Refused)?;
+                        }
+                    }
+                    match next {
+                        DeliveredNext::Done => return Ok(None),
+                        DeliveredNext::Again => {}
+                    }
+                }
             }
         }
     }
@@ -496,12 +549,15 @@ impl Driver {
             .map(|i| scripts[i].outer.id.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn script_advance(
         &mut self,
         compatibility: &str,
-        registry: &ToolRegistry,
+        registry: &mut ToolRegistry,
         sandbox: &mut Sandbox,
         output: &dyn ReplOutput,
+        hooks: Option<&crate::grants::escalate::LoopEscalation>,
+        active_policy: &mut Option<crate::grants::ActivePolicy>,
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor().clone();
         let Some(language) = ScriptLanguage::from_runtime_id(&cursor.spec.runtime) else {
@@ -523,12 +579,52 @@ impl Driver {
                 .phase,
             Phase::Ready
         ) {
+            let mut refusal =
+                if parent_call.is_none() && registry.is_codemode_only(&cursor.outer.name) {
+                    Some(ToolResult::error(format!(
+                    "tool '{}' is configured as codemode-only; call it inside a codemode script",
+                    cursor.outer.name
+                )))
+                } else {
+                    None
+                };
+            if refusal.is_none() {
+                if let (Some(h), Some(active)) = (hooks, active_policy.as_mut()) {
+                    let mut escalation = crate::call::Escalation {
+                        config: h,
+                        active,
+                        lease_turn: self.active().model_calls.saturating_sub(1),
+                    };
+                    let future =
+                        crate::call::before_call(&mut escalation, &cursor.outer, sandbox, registry);
+                    match self.wait(future, cursor.spec.deadline_ms, output).await? {
+                        crate::call::Before::Refused(reason) => {
+                            refusal = Some(ToolResult::refused_by_hook(&reason));
+                        }
+                        crate::call::Before::Stopped(reason) => {
+                            return Err(DriverError::Refused(reason));
+                        }
+                        crate::call::Before::Run(_) => {}
+                    }
+                }
+            }
             self.authorize(cursor.root).await?;
             presentation::start(
                 output,
                 self.call_context(&cursor.outer.id, parent_call.as_deref()),
                 &cursor.outer,
             );
+            if let Some(refusal) = refusal {
+                let id = cursor.id.clone();
+                let generation = self.state.committed().scripts()[&id].suspensions.len() as u32;
+                self.script_event(ScriptEvent::Finish {
+                    id,
+                    generation,
+                    output: serde_json::to_value(&refusal)?,
+                })
+                .await?;
+                return self.script_deliver(refusal, output, false).await;
+            }
         }
         if let Some(call) = cursor.current().cloned() {
             let child = cursor
@@ -565,7 +661,7 @@ impl Driver {
         {
             ScriptResume::Completed(value) => {
                 let result = serde_json::from_value(value.clone())?;
-                return self.script_deliver(result, output).await;
+                return self.script_deliver(result, output, true).await;
             }
             ScriptResume::Start if scope.plugin.is_some() => {
                 // The plugin's own script, its arguments checked against its schema.
@@ -886,7 +982,7 @@ impl Driver {
             output: serde_json::to_value(&result)?,
         })
         .await?;
-        self.script_deliver(result, output).await
+        self.script_deliver(result, output, true).await
     }
 
     /// Complete the innermost script's operation. The root result enters the conversation;
@@ -895,6 +991,7 @@ impl Driver {
         &mut self,
         result: ToolResult,
         output: &dyn ReplOutput,
+        run_after_hook: bool,
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor().clone();
         let parent_call = self.parent_call();
@@ -966,19 +1063,19 @@ impl Driver {
             .saturating_add(cursor.worker_time_charge_ms);
         self.active_mut().scripts.pop();
         self.script_step(None);
-        let advance = if let Some(owner) = self.active_mut().scripts.last_mut() {
+        let next = if let Some(owner) = self.active_mut().scripts.last_mut() {
             owner.descendant_runs = owner.descendant_runs.saturating_add(cursor.total_runs());
             owner.record_child_provenance(&result.provenance);
             owner.child_delivered();
-            Advance::Again
+            DeliveredNext::Again
         } else {
             if let Step::Tools { next, .. } = &mut self.active_mut().step {
                 *next += 1;
             }
-            Advance::Done
+            DeliveredNext::Done
         };
         self.save().await?;
-        if matches!(advance, Advance::Done) {
+        if matches!(next, DeliveredNext::Done) {
             // Delivered: nothing reads the tree again. A crash before this commit leaves it for
             // pruning, which drops finished scripts together with their operations.
             self.script_event(ScriptEvent::Forget {
@@ -993,7 +1090,13 @@ impl Driver {
             &result,
             &cursor.worker_audit,
         );
-        Ok(advance)
+        Ok(Advance::Delivered(Box::new(DeliveredScript {
+            next,
+            call: cursor.outer,
+            result,
+            audit: cursor.worker_audit,
+            run_after_hook,
+        })))
     }
 
     pub(super) async fn cancel_script(&mut self) -> Result<(), DriverError> {

@@ -2306,3 +2306,58 @@ fn cli_workflow_run_honors_user_config_ceiling_and_attenuates_policy_against_cei
         "expected --policy vs --ceiling-policy error, got: {stderr2}"
     );
 }
+
+#[tokio::test]
+async fn deterministic_stage_refuses_codemode_to_preserve_hooks_and_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Direct deterministic tool = "codemode" must be refused rather than bypassing hooks/budget.
+    let direct_toml = r#"
+version = 1
+name = "det-direct-codemode"
+entry = "a"
+
+[stages.a]
+kind = "deterministic"
+tool = "codemode"
+args = { source = "return { ok: true };" }
+"#;
+    let wf_direct: bee_core::workflow::WorkflowSpec = toml::from_str(direct_toml).unwrap();
+    let registry = Arc::new(bee::tools::registry_for(
+        &["codemode".into(), "read_file".into()],
+        None,
+    ));
+    let opts = WorkflowRunOptions {
+        workflow_dir: root.to_path_buf(),
+        validate_opts: ValidateOptions {
+            skip_policy_compile: true,
+        },
+        deterministic_registry: Some(registry),
+        ..Default::default()
+    };
+    let err = run_workflow(&wf_direct, &opts).await.unwrap_err();
+    assert!(
+        err.to_string().contains("disallowed tool 'codemode'"),
+        "expected disallowed tool 'codemode', got: {err}"
+    );
+
+    // 2. Script deterministic stage listing tools = ["codemode"] must also refuse invoking codemode.
+    let script_toml = r#"
+version = 1
+name = "det-script-codemode"
+entry = "a"
+
+[stages.a]
+kind = "deterministic"
+tools = ["codemode"]
+script = "return await tools.codemode({ source: 'return { ok: true };' });"
+"#;
+    let wf_script: bee_core::workflow::WorkflowSpec = toml::from_str(script_toml).unwrap();
+    let err2 = run_workflow(&wf_script, &opts).await.unwrap_err();
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("codemode"),
+        "expected deterministic script stage to reject codemode call, got: {msg2}"
+    );
+}

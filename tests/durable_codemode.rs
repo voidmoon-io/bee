@@ -2408,3 +2408,312 @@ async fn in_memory_codemode_enforces_before_tool_call_deny_hooks() {
         "{data:?}"
     );
 }
+
+#[tokio::test]
+async fn durable_codemode_enforces_before_and_after_hooks() {
+    use bee::grants::escalate::LoopEscalation;
+    use bee::grants::Ttl;
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::operator::{NullOutput, Operator};
+    use std::sync::Mutex;
+
+    struct ScriptHook {
+        deny_codemode: bool,
+        terminate_after_codemode: bool,
+        before: Arc<Mutex<Vec<String>>>,
+        after: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl LoopHook for ScriptHook {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            matches!(
+                kind,
+                StepEventKind::BeforeToolCall | StepEventKind::AfterToolResult
+            )
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c) => {
+                    self.before.lock().unwrap().push(c.name.clone());
+                    if self.deny_codemode && c.name == "codemode" {
+                        Flow::Deny("codemode blocked by durable hook".into())
+                    } else {
+                        Flow::Continue
+                    }
+                }
+                StepEvent::AfterToolResult { call, .. } => {
+                    self.after.lock().unwrap().push(call.name.clone());
+                    if self.terminate_after_codemode && call.name == "codemode" {
+                        Flow::Terminate("stop after durable codemode".into())
+                    } else {
+                        Flow::Continue
+                    }
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let ts_model = |source: &str| {
+        MockModel::scripted(vec![
+            Turn::calls(vec![ToolCall {
+                id: "outer".into(),
+                name: "codemode".into(),
+                arguments: json!({ "source": source }),
+                signature: None,
+            }]),
+            Turn::text("done"),
+        ])
+    };
+
+    let policy: bee_core::Policy =
+        toml::from_str("name = \"durable-hook\"\nmode = \"observe\"\n").unwrap();
+
+    // 1. BeforeToolCall Deny blocks durable codemode before running any script VM or inner tools.
+    let dir1 = tempfile::tempdir().unwrap();
+    let count1 = Arc::new(AtomicUsize::new(0));
+    let before1 = Arc::new(Mutex::new(Vec::new()));
+    let after1 = Arc::new(Mutex::new(Vec::new()));
+    let esc1 = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy.clone(),
+        hooks: vec![Box::new(ScriptHook {
+            deny_codemode: true,
+            terminate_after_codemode: false,
+            before: before1.clone(),
+            after: after1.clone(),
+        })],
+        default_ttl: Ttl::Forever,
+    };
+    let session1 = open(dir1.path(), None).await;
+    let mut reg1 = registry(&session1, count1.clone());
+    let (report1, _) = session1
+        .run(
+            "req-deny",
+            Some("go"),
+            "system",
+            limits(),
+            &ts_model("const a = await tools.read_file({ path: 'k' }); return a;"),
+            &mut reg1,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            Some(&esc1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count1.load(Ordering::SeqCst),
+        0,
+        "denied durable codemode must never execute inner tools"
+    );
+    assert_eq!(*before1.lock().unwrap(), vec!["codemode".to_string()]);
+    assert!(
+        after1.lock().unwrap().is_empty(),
+        "BeforeToolCall-refused durable codemode must not invoke AfterToolResult"
+    );
+    assert!(
+        report1.turns[0].calls[0]
+            .result
+            .content
+            .contains("refused by hook: codemode blocked by durable hook"),
+        "{:?}",
+        report1.turns[0].calls[0].result
+    );
+
+    // 2. Allowed durable codemode invokes both BeforeToolCall and AfterToolResult;
+    //    AfterToolResult Terminate stops the durable session cleanly.
+    let dir2 = tempfile::tempdir().unwrap();
+    let count2 = Arc::new(AtomicUsize::new(0));
+    let before2 = Arc::new(Mutex::new(Vec::new()));
+    let after2 = Arc::new(Mutex::new(Vec::new()));
+    let esc2 = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy,
+        hooks: vec![Box::new(ScriptHook {
+            deny_codemode: false,
+            terminate_after_codemode: true,
+            before: before2.clone(),
+            after: after2.clone(),
+        })],
+        default_ttl: Ttl::Forever,
+    };
+    let session2 = open(dir2.path(), None).await;
+    let mut reg2 = registry(&session2, count2.clone());
+    let (report2, _) = session2
+        .run(
+            "req-after",
+            Some("go"),
+            "system",
+            limits(),
+            &ts_model("return { ok: true };"),
+            &mut reg2,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            Some(&esc2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        report2.status,
+        bee::transcript::EpisodeStatus::Terminated {
+            detail: "stop after durable codemode".into(),
+        }
+    );
+    assert_eq!(*before2.lock().unwrap(), vec!["codemode".to_string()]);
+    assert_eq!(*after2.lock().unwrap(), vec!["codemode".to_string()]);
+}
+
+#[tokio::test]
+async fn durable_overlap_batch_aborts_before_authorization_on_before_stopped() {
+    use bee::grants::escalate::LoopEscalation;
+    use bee::grants::Ttl;
+    use bee::hooks::{Flow, LoopHook, StepEvent, StepEventKind};
+    use bee::operator::{NullOutput, Operator};
+
+    struct StopSecondRead;
+    #[async_trait::async_trait]
+    impl LoopHook for StopSecondRead {
+        fn observes(&self, kind: StepEventKind) -> bool {
+            kind == StepEventKind::BeforeToolCall
+        }
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            match ev {
+                StepEvent::BeforeToolCall(c)
+                    if c.name == "read_file"
+                        && c.arguments.get("path").and_then(|v| v.as_str()) == Some("b") =>
+                {
+                    Flow::Terminate("stop overlap batch".into())
+                }
+                _ => Flow::Continue,
+            }
+        }
+    }
+
+    let policy: bee_core::Policy =
+        toml::from_str("name = \"overlap-hook\"\nmode = \"observe\"\n").unwrap();
+    let esc = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy,
+        hooks: vec![Box::new(StopSecondRead)],
+        default_ttl: Ttl::Forever,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let session = open(dir.path(), None).await;
+    let mut reg = registry(&session, count.clone());
+    let script = "const [a, b] = await Promise.all([tools.read_file({ path: 'a' }), tools.read_file({ path: 'b' })]); return { a, b };";
+    let ts_model = MockModel::scripted(vec![
+        Turn::calls(vec![ToolCall {
+            id: "outer".into(),
+            name: "codemode".into(),
+            arguments: json!({ "source": script }),
+            signature: None,
+        }]),
+        Turn::text("done"),
+    ]);
+    let (report, _) = session
+        .run(
+            "req-overlap",
+            Some("go"),
+            "system",
+            limits(),
+            &ts_model,
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            Some(&esc),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        report.status,
+        bee::transcript::EpisodeStatus::Terminated {
+            detail: "stop overlap batch".into(),
+        }
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "earlier leaf in overlap batch must not execute when a later leaf stops in BeforeToolCall"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn durable_session_rejects_sandbox_backend_change_on_resume() {
+    use bee::grants::escalate::LoopEscalation;
+    use bee::grants::Ttl;
+    use bee::operator::{NullOutput, Operator};
+
+    let Some(abi) = bee_userspace::landlock::probe_abi() else {
+        return;
+    };
+    if !bee_userspace::landlock::probe_userns() {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let policy = bee_core::Policy::from_toml(
+        "[policy]\nname = \"durable-backend\"\nmode = \"enforce\"\n[policy.filesystem]\n\":project_root\" = \"read\"\n",
+    )
+    .unwrap();
+    let resolver = bee_userspace::SystemResolver::with_root(project.path()).unwrap();
+    let compiled = policy.compile(&resolver).unwrap();
+    let plan = bee_userspace::LandlockPlan::prepare(&compiled, abi, true).unwrap();
+    let mut ll_sb = Sandbox::landlock(plan, project.path().to_path_buf(), Vec::new());
+    ll_sb.set_cwd(Some(project.path().to_path_buf()));
+    ll_sb.set_policy_root(Some(project.path().to_path_buf()));
+
+    let esc = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy,
+        hooks: Vec::new(),
+        default_ttl: Ttl::Forever,
+    };
+
+    let session = open(root.path(), None).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, count.clone());
+    let done = MockModel::scripted(vec![Turn::text("done")]);
+    session
+        .run(
+            "req-backend",
+            Some("go"),
+            "system",
+            limits(),
+            &done,
+            &mut reg,
+            &mut ll_sb,
+            &Output,
+            Some(&esc),
+        )
+        .await
+        .unwrap();
+    drop(session);
+
+    // Attempting to reopen/replay the same Landlock durable request under Host must fail closed.
+    let resumed = open(root.path(), None).await;
+    let mut reg2 = registry(&resumed, count);
+    let err = resumed
+        .run(
+            "req-backend",
+            None,
+            "system",
+            limits(),
+            &done,
+            &mut reg2,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            Some(&esc),
+        )
+        .await;
+    assert!(
+        matches!(err, Err(bee::session::driver::DriverError::Incompatible)),
+        "resuming a Landlock durable session under Host must fail with Incompatible, got: {err:?}"
+    );
+}

@@ -389,16 +389,31 @@ impl RigModel {
                 mapped,
                 Some(RigToolChoice::Required | RigToolChoice::Specific { .. })
             );
-            req.tool_choice = mapped;
-            // Anthropic forbids extended/adaptive thinking when `tool_choice` forces tool use
-            // (`any` or `tool`). Drop thinking on forced-tool turns so the request succeeds instead
-            // of failing with HTTP 400.
-            if self.provider == ProviderType::Anthropic && forces_tool {
-                req.options.reasoning = None;
-                if let Some(serde_json::Value::Object(ref mut obj)) = req.additional_params {
-                    obj.remove("thinking");
-                    if obj.is_empty() {
-                        req.additional_params = None;
+            let rejects_forced = self
+                .model
+                .spec()
+                .is_some_and(|spec| spec.compat.rejects_forced_tool_choice);
+            if forces_tool && rejects_forced {
+                // Models such as Claude 5.5 / Fable 5.1+ reject `tool_choice: any/tool` even with
+                // thinking disabled. Downgrade to `auto` so the request succeeds instead of failing
+                // with HTTP 400, and keep thinking intact.
+                eprintln!(
+                    "[bee] warning: model {:?}: model rejects forced tool_choice — downgrading to auto",
+                    self.id
+                );
+                req.tool_choice = Some(RigToolChoice::Auto);
+            } else {
+                req.tool_choice = mapped;
+                // Anthropic forbids extended/adaptive thinking when `tool_choice` forces tool use
+                // (`any` or `tool`). Drop thinking on forced-tool turns so the request succeeds
+                // instead of failing with HTTP 400.
+                if self.provider == ProviderType::Anthropic && forces_tool {
+                    req.options.reasoning = None;
+                    if let Some(serde_json::Value::Object(ref mut obj)) = req.additional_params {
+                        obj.remove("thinking");
+                        if obj.is_empty() {
+                            req.additional_params = None;
+                        }
                     }
                 }
             }

@@ -1735,4 +1735,31 @@ async fn tool_choice_maps_across_anthropic_openai_and_gemini_and_validates() {
         .await
         .expect("None with empty tools omits tool_choice cleanly");
     assert!(no_tools_http.bodies()[0].get("tool_choice").is_none());
+
+    // 6. Models that reject forced tool_choice unconditionally (e.g. Claude 5.5) downgrade
+    //    Required/Specific to `auto` instead of failing with HTTP 400, preserving thinking.
+    let s55_reply = serde_json::json!({
+        "id": "msg_s55",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "tool_use", "id": "tu_1", "name": "finish", "input": {"summary": "done"}}],
+        "stop_reason": "tool_use",
+        "stop_sequence": null,
+        "usage": { "input_tokens": 10, "output_tokens": 5 }
+    });
+    let s55_http = Scripted::json(s55_reply);
+    let mut s55_cfg = cfg(ProviderType::Anthropic, "claude-sonnet-5-5");
+    s55_cfg.thinking = Some(ThinkingMode::Adaptive);
+    let s55 = connect(&s55_cfg, &s55_http);
+    let _ = s55
+        .complete_with_choice(&sample_convo(), &tools, Some(&ToolChoice::Required))
+        .await
+        .expect("claude-sonnet-5-5 downgrades forced tool_choice to auto");
+    let s55_body = &s55_http.bodies()[0];
+    assert_eq!(s55_body["tool_choice"], serde_json::json!({"type": "auto"}));
+    assert!(
+        s55_body.get("thinking").is_some(),
+        "thinking should remain intact when forced tool_choice degrades to auto: {s55_body}"
+    );
 }

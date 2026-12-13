@@ -54,7 +54,13 @@ pub(super) async fn resolve_grants(spec: &SessionSpec, skills: &SkillRegistry) -
     let mut outcome =
         crate::skills::resolve_grants(&skill_refs, base, &ceiling, &spec.operator).await;
     // Declaring a skills root authorizes reading it: read, never write — a skill's files are inputs.
+    // Never carve out a project skill directory over an explicit `Access::Deny` in the policy.
     for s in &skill_refs {
+        if s.source == crate::skills::SkillSource::Project
+            && policy_explicitly_denies_path(&outcome.policy, &s.dir, &spec.workdir)
+        {
+            continue;
+        }
         if let Some(dir) = s.dir.to_str() {
             outcome
                 .policy
@@ -70,6 +76,38 @@ pub(super) async fn resolve_grants(spec: &SessionSpec, skills: &SkillRegistry) -
         granted: outcome.granted,
         refused: outcome.refused,
     }
+}
+
+/// True when `policy.filesystem` declares an explicit `Access::Deny` on `target` or one of its
+/// ancestor prefixes (expanding `:project_root` against `workdir`).
+pub(super) fn policy_explicitly_denies_path(
+    policy: &Policy,
+    target: &std::path::Path,
+    workdir: &std::path::Path,
+) -> bool {
+    let target_canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let workdir_canon = (!workdir.as_os_str().is_empty())
+        .then(|| std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf()));
+    policy.filesystem.iter().any(|(raw, access)| {
+        if *access != Access::Deny {
+            return false;
+        }
+        let expanded = if raw == ":project_root" {
+            match &workdir_canon {
+                Some(w) => w.clone(),
+                None => return false,
+            }
+        } else if let Some(rest) = raw.strip_prefix(":project_root/") {
+            match &workdir_canon {
+                Some(w) => w.join(rest),
+                None => return false,
+            }
+        } else {
+            std::path::PathBuf::from(raw)
+        };
+        let rule_canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        target.starts_with(&rule_canon) || target_canon.starts_with(&rule_canon)
+    })
 }
 
 /// Granting a scanner authorizes the report exchange the scan is made of (017, FR-010).

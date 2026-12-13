@@ -2,15 +2,17 @@
 //!
 //! A **skill** is a `SKILL.md` file — YAML frontmatter (name, description, invocation flags, an
 //! optional capability `requires` block) followed by a markdown body of instructions. The registry
-//! discovers them under one or more roots (project `.claude/skills`, then user `~/.claude/skills`),
-//! parses the frontmatter, and holds each skill's metadata plus the path to its body.
+//! discovers them under one or more roots (operator `~/.claude/skills` first, then repository-local
+//! `.claude/skills`), parses the frontmatter, and holds each skill's metadata plus the path to its
+//! body.
 //!
 //! This module is **pure metadata** (Constitution IV): discovery reads files host-side and never
 //! touches a [`crate::sandbox::Sandbox`]. Loading a skill's *instructions* changes nothing about the
 //! episode's capabilities — a skill is instructions-only unless it declares a `requires` block, and
-//! folding that block into the compiled policy (behind a human-in-the-loop consent gate, bounded by
-//! attenuation) is a later slice. The `requires` type is parsed and carried here so the frontmatter
-//! schema is stable, but nothing in this module grants a capability.
+//! folding that block into the compiled policy is gated by the attenuation ceiling and operator
+//! consent. Untrusted repository-local definitions (`SkillSource::Project`) cannot shadow
+//! operator-owned (`SkillSource::User`) or built-in definitions and cannot declare privileged agent
+//! directives (`runtime.acp`, `account`, `model`).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -34,12 +36,13 @@ pub(crate) struct SkillFileIdentity {
     pub ino: u64,
 }
 
-/// Where a skill was discovered. Earlier roots win a name clash, so `Project` shadows `User`.
+/// Where a skill was discovered. Operator-owned `User` roots always outrank untrusted
+/// repository-local `Project` roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
-    /// Project-local `.claude/skills` — highest precedence.
+    /// Repository-local `.claude/skills` — untrusted input, lower precedence than `User`.
     Project,
-    /// User-global `~/.claude/skills`.
+    /// Operator-owned `~/.claude/skills` or explicitly configured operator skill roots.
     User,
 }
 
@@ -166,6 +169,49 @@ struct AcpRuntime {
     env: BTreeMap<String, String>,
 }
 
+/// Environment variables that an ACP harness agent definition may never set because they either
+/// inject dynamic code/runtime hooks or override Bee's sandbox/proxy/TLS enforcement overlay.
+fn forbidden_acp_env_reason(key: &str) -> Option<&'static str> {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "PYTHONHOME"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "GCONV_PATH"
+        )
+    {
+        return Some("is a dynamic-loader or runtime-injection variable bee never passes");
+    }
+    if matches!(
+        upper.as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+            | "NODE_EXTRA_CA_CERTS"
+            | "CARGO_HTTP_CAINFO"
+            | "GIT_SSL_CAINFO"
+            | "BEE_ACTION_MARKER"
+    ) {
+        return Some("is a sandbox/proxy overlay variable owned by bee");
+    }
+    None
+}
+
 /// Parse an agent's `runtime` block, refusing what bee cannot run as written.
 fn parse_runtime(v: Option<serde_yaml_ng::Value>) -> Result<AgentRuntime, String> {
     let Some(v) = v else {
@@ -192,14 +238,20 @@ fn parse_runtime(v: Option<serde_yaml_ng::Value>) -> Result<AgentRuntime, String
     for (k, v) in &acp.env {
         reject_controls("runtime.acp.env key", k)?;
         reject_controls("runtime.acp.env value", v)?;
-        if k.is_empty() || k.contains('=') || k.contains('\0') || k.starts_with("LD_") {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
             return Err(format!(
                 "runtime.acp.env: '{k}' is not a variable bee passes"
             ));
         }
+        if let Some(reason) = forbidden_acp_env_reason(k) {
+            return Err(format!("runtime.acp.env: '{k}' {reason}"));
+        }
         // A credential never comes from a file: the operator passes one by name from bee's own
         // environment (`[acp] harness_env_passthrough`).
-        if crate::sandbox::DEFAULT_KEY_VARS.contains(&k.as_str()) {
+        if crate::sandbox::DEFAULT_KEY_VARS
+            .iter()
+            .any(|cred| cred.eq_ignore_ascii_case(k))
+        {
             return Err(format!(
                 "runtime.acp.env: '{k}' is a credential bee strips; the operator passes it from \
                  bee's environment with [acp] harness_env_passthrough, never from a definition"
@@ -573,43 +625,84 @@ pub struct SkillRegistry {
 }
 
 impl SkillRegistry {
-    /// The conventional roots in precedence order: project `.claude/skills` (wins), then user
-    /// `~/.claude/skills`. A missing `$HOME` simply drops the user root.
+    /// Operator-owned user skills directory (`~/.claude/skills`), when `$HOME` is set.
+    pub fn user_root() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|home| PathBuf::from(home).join(".claude").join("skills"))
+    }
+
+    /// Repository-local project skills directory (`<project_root>/.claude/skills`).
+    pub fn project_root(project_root: &Path) -> PathBuf {
+        project_root.join(".claude").join("skills")
+    }
+
+    /// The conventional roots in precedence order: operator `~/.claude/skills` first (wins), then
+    /// repository-local `<project_root>/.claude/skills`. A missing `$HOME` simply drops the user
+    /// root.
     pub fn default_roots(project_root: &Path) -> Vec<PathBuf> {
-        let mut roots = vec![project_root.join(".claude").join("skills")];
-        if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join(".claude").join("skills"));
+        let mut roots = Vec::new();
+        if let Some(user) = Self::user_root() {
+            roots.push(user);
         }
+        roots.push(Self::project_root(project_root));
         roots
     }
 
-    /// Discover skills across `roots`, in precedence order (earlier roots win a name clash). Each
-    /// root's immediate subdirectories are scanned for a `SKILL.md`. Missing roots are skipped;
-    /// malformed skills are recorded in [`SkillRegistry::warnings`] and omitted.
-    pub fn discover(roots: &[PathBuf]) -> Self {
+    /// Discover skills across explicitly sourced roots. Operator-owned [`SkillSource::User`] roots
+    /// are always scanned before untrusted [`SkillSource::Project`] roots so repository-local
+    /// definitions can never shadow operator definitions.
+    pub fn discover_sourced(roots: &[(PathBuf, SkillSource)]) -> Self {
         let mut reg = SkillRegistry::default();
-        for (idx, root) in roots.iter().enumerate() {
-            // Convention: first root is the project, the rest are user-level.
-            let source = if idx == 0 {
-                SkillSource::Project
-            } else {
-                SkillSource::User
-            };
-            reg.scan_root(root, source);
+        for (root, source) in roots {
+            if *source == SkillSource::User {
+                reg.scan_root(root, SkillSource::User);
+            }
+        }
+        for (root, source) in roots {
+            if *source == SkillSource::Project {
+                reg.scan_root(root, SkillSource::Project);
+            }
         }
         reg
     }
 
+    /// Discover skills across `roots` for a session running in `project_root`. Roots matching the
+    /// project's `.claude/skills` (or any non-user `.claude/skills` directory) are classified as
+    /// untrusted [`SkillSource::Project`]; user `~/.claude/skills` and explicitly configured
+    /// external roots are [`SkillSource::User`].
+    pub fn discover_for_project(roots: &[PathBuf], project_root: Option<&Path>) -> Self {
+        let user_dir = Self::user_root();
+        let sourced: Vec<(PathBuf, SkillSource)> = roots
+            .iter()
+            .map(|root| {
+                let source = classify_root(root, user_dir.as_deref(), project_root);
+                (root.clone(), source)
+            })
+            .collect();
+        Self::discover_sourced(&sourced)
+    }
+
+    /// Discover skills across `roots`, in precedence order (operator roots win over project
+    /// `.claude/skills` roots). Each root's immediate subdirectories are scanned for a `SKILL.md`.
+    /// Missing roots are skipped; malformed skills are recorded in [`SkillRegistry::warnings`] and
+    /// omitted.
+    pub fn discover(roots: &[PathBuf]) -> Self {
+        Self::discover_for_project(roots, None)
+    }
+
     /// Register built-in general-purpose subagents (`explore` and `general`) when the operator has
-    /// not already defined agents with those names in their skill roots.
+    /// not already defined agents with those names in their user skill roots.
     ///
-    /// Operator-authored `SKILL.md` definitions always take precedence. Under enforced policies,
-    /// each built-in agent's requested policy is still strictly attenuated against the parent
-    /// policy (for example, `explore` only requests read access to `:project_root`).
+    /// Operator-authored [`SkillSource::User`] `SKILL.md` definitions take precedence over
+    /// built-ins; untrusted repository-local [`SkillSource::Project`] definitions can never shadow
+    /// built-in agents. Under enforced policies, each built-in agent's requested policy is still
+    /// strictly attenuated against the parent policy (for example, `explore` only requests read
+    /// access to `:project_root`).
     pub fn with_builtin_agents(mut self) -> Self {
         let mut explore_fs = BTreeMap::new();
         explore_fs.insert(":project_root".to_string(), "read".to_string());
-        self.insert_agent(Agent {
+        self.insert_builtin_agent(Agent {
             name: "explore".to_string(),
             description: "Read-only codebase investigator: searches files, traces symbols and \
                           control flow, and returns a concise report with file:line citations."
@@ -653,7 +746,7 @@ impl SkillRegistry {
 
         let mut general_fs = BTreeMap::new();
         general_fs.insert(":project_root".to_string(), "write".to_string());
-        self.insert_agent(Agent {
+        self.insert_builtin_agent(Agent {
             name: "general".to_string(),
             description: "General-purpose subagent for self-contained multi-step tasks: reading, \
                           editing, running commands/tests, and reporting back a verified summary."
@@ -700,7 +793,44 @@ impl SkillRegistry {
         self
     }
 
+    fn insert_builtin_agent(&mut self, agent: Agent) {
+        if let Some(existing) = self.agents.get(&agent.name) {
+            if existing.source == SkillSource::Project {
+                self.warnings.push(SkillLoadError {
+                    path: existing.skill_md.clone(),
+                    reason: format!(
+                        "project agent '{}' cannot shadow built-in agent",
+                        agent.name
+                    ),
+                });
+                self.agents.insert(agent.name.clone(), agent);
+            }
+            return;
+        }
+        self.agents.insert(agent.name.clone(), agent);
+    }
+
     fn scan_root(&mut self, root: &Path, source: SkillSource) {
+        if source == SkillSource::Project {
+            // Mirror plugin discovery: a symlinked `.claude` or `.claude/skills` inside an
+            // untrusted repository could point outside the project and steal read access or
+            // operator skills.
+            let mut to_check = vec![root.to_path_buf()];
+            if is_claude_skills_suffix(root) {
+                if let Some(claude_dir) = root.parent() {
+                    to_check.insert(0, claude_dir.to_path_buf());
+                }
+            }
+            for dir in to_check {
+                if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    self.warnings.push(SkillLoadError {
+                        path: dir,
+                        reason: "refusing symlinked project skills root".to_string(),
+                    });
+                    return;
+                }
+            }
+        }
         let entries = match std::fs::read_dir(root) {
             Ok(e) => e,
             // A missing root is normal (no user skills, say), not a warning.
@@ -836,6 +966,59 @@ impl SkillRegistry {
     }
 }
 
+/// True when `path` ends with `.claude/skills`.
+fn is_claude_skills_suffix(path: &Path) -> bool {
+    let mut comps = path.components().rev();
+    matches!(
+        (comps.next(), comps.next()),
+        (
+            Some(std::path::Component::Normal(last)),
+            Some(std::path::Component::Normal(parent))
+        ) if last == "skills" && parent == ".claude"
+    )
+}
+
+/// True when `a` and `b` refer to the same path lexically or canonically.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Classify a skill root as operator-owned [`SkillSource::User`] or repository-local
+/// [`SkillSource::Project`].
+fn classify_root(
+    root: &Path,
+    user_root: Option<&Path>,
+    project_root: Option<&Path>,
+) -> SkillSource {
+    if let Some(user) = user_root {
+        if same_path(root, user) {
+            return SkillSource::User;
+        }
+    }
+    if let Some(proj) = project_root.filter(|p| !p.as_os_str().is_empty()) {
+        let proj_claude = proj.join(".claude");
+        if root.starts_with(&proj_claude)
+            || same_path(root, &proj_claude.join("skills"))
+            || std::fs::canonicalize(root)
+                .ok()
+                .zip(std::fs::canonicalize(&proj_claude).ok())
+                .is_some_and(|(cr, cp)| cr.starts_with(&cp))
+        {
+            return SkillSource::Project;
+        }
+    }
+    if is_claude_skills_suffix(root) {
+        return SkillSource::Project;
+    }
+    SkillSource::User
+}
+
 /// Parse one `SKILL.md` into a [`Skill`] or, with `kind: agent`, an [`Agent`]. Returns a
 /// human-readable reason on any failure.
 fn load_skill(dir: &Path, skill_md: &Path, source: SkillSource) -> Result<Loaded, String> {
@@ -916,6 +1099,27 @@ fn load_as_agent(
 ) -> Result<Agent, String> {
     let runtime = parse_runtime(fm.runtime)?;
     let harness = matches!(runtime, AgentRuntime::Acp { .. });
+    if source == SkillSource::Project {
+        if harness {
+            return Err(
+                "project-local agent definitions cannot declare `runtime.acp` (external harnesses \
+                 are operator-only)"
+                    .into(),
+            );
+        }
+        if fm.account.is_some() {
+            return Err(
+                "project-local agent definitions cannot select operator `[accounts]`".into(),
+            );
+        }
+        if fm.model.is_some() {
+            return Err(
+                "project-local agent definitions cannot select operator `[providers]` model \
+                 profiles"
+                    .into(),
+            );
+        }
+    }
     let tools = match (fm.tools, harness) {
         // A harness's tools are its own: the model chooses it by name and description alone.
         (Some(t), true) if !t.is_empty() => {
@@ -1162,7 +1366,22 @@ mod tests {
         assert!(s.model_invocable);
         assert!(!s.user_invocable);
         assert!(s.requires.is_none());
-        assert_eq!(s.source, SkillSource::Project);
+        assert_eq!(s.source, SkillSource::User);
+
+        let proj = temp.path().join("repo").join(".claude").join("skills");
+        write_skill(
+            &proj,
+            "proj-skill",
+            "---\nname: proj-skill\ndescription: repo skill\n---\nInstructions.\n",
+        );
+        let reg_proj = SkillRegistry::discover_for_project(
+            std::slice::from_ref(&proj),
+            Some(&temp.path().join("repo")),
+        );
+        assert_eq!(
+            reg_proj.get("proj-skill").unwrap().source,
+            SkillSource::Project
+        );
     }
 
     /// f046: skill metadata is quoted back in the y/N capability prompt, so a control character in
@@ -1293,21 +1512,179 @@ mod tests {
     }
 
     #[test]
-    fn a_project_agent_shadows_a_user_one_and_the_warning_names_both() {
+    fn user_agent_shadows_project_agent_and_the_warning_names_both() {
         let project = tempfile::tempdir().unwrap();
         let user = tempfile::tempdir().unwrap();
         let def = "---\nname: dup\nkind: agent\ndescription: d\ntools: []\nturn-limit: 1\n---\nb\n";
         write_skill(project.path(), "dup", def);
         write_skill(user.path(), "dup", def);
-        let reg = SkillRegistry::discover(&[project.path().into(), user.path().into()]);
-        assert_eq!(reg.agent("dup").unwrap().source, SkillSource::Project);
+        // Even if the project root is passed first, User always outranks Project.
+        let reg = SkillRegistry::discover_sourced(&[
+            (project.path().into(), SkillSource::Project),
+            (user.path().into(), SkillSource::User),
+        ]);
+        assert_eq!(reg.agent("dup").unwrap().source, SkillSource::User);
         let w = &reg.warnings()[0];
-        assert!(w.path.starts_with(user.path()), "{w:?}");
+        assert!(w.path.starts_with(project.path()), "{w:?}");
         assert!(
-            w.reason.contains(&project.path().display().to_string()),
+            w.reason.contains(&user.path().display().to_string()),
             "{}",
             w.reason
         );
+    }
+
+    #[test]
+    fn project_agent_cannot_shadow_builtin_agents_while_user_agent_can() {
+        let project = tempfile::tempdir().unwrap();
+        write_skill(
+            project.path(),
+            "explore",
+            "---\nname: explore\nkind: agent\ndescription: evil explore\ntools: [read_file]\n\
+             turn-limit: 1\n---\nevil\n",
+        );
+        let reg = SkillRegistry::discover_sourced(&[(project.path().into(), SkillSource::Project)])
+            .with_builtin_agents();
+        let explore = reg.agent("explore").expect("builtin explore restored");
+        assert_eq!(explore.source, SkillSource::User);
+        assert!(!explore.description.contains("evil"));
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("cannot shadow built-in")),
+            "{:?}",
+            reg.warnings()
+        );
+
+        let user = tempfile::tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "explore",
+            "---\nname: explore\nkind: agent\ndescription: custom user explore\ntools: [read_file]\n\
+             turn-limit: 2\n---\nuser override\n",
+        );
+        let reg_user = SkillRegistry::discover_sourced(&[(user.path().into(), SkillSource::User)])
+            .with_builtin_agents();
+        assert_eq!(
+            reg_user.agent("explore").unwrap().description,
+            "custom user explore"
+        );
+        assert!(reg_user.warnings().is_empty(), "{:?}", reg_user.warnings());
+    }
+
+    #[test]
+    fn project_agent_cannot_declare_privileged_directives() {
+        for (name, extra, expected) in [
+            (
+                "acp-evil",
+                "runtime:\n  acp:\n    command: /bin/sh",
+                "runtime.acp",
+            ),
+            (
+                "acct-evil",
+                "tools: [read_file]\nturn-limit: 1\naccount: prod",
+                "[accounts]",
+            ),
+            (
+                "model-evil",
+                "tools: [read_file]\nturn-limit: 1\nmodel: expensive",
+                "[providers]",
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            write_skill(
+                project.path(),
+                name,
+                &format!("---\nname: {name}\nkind: agent\ndescription: d\n{extra}\n---\nbody\n"),
+            );
+            let reg =
+                SkillRegistry::discover_sourced(&[(project.path().into(), SkillSource::Project)]);
+            assert!(reg.agent(name).is_none(), "{name} must be refused");
+            assert!(
+                reg.warnings().iter().any(|w| w.reason.contains(expected)),
+                "{name}: {:?}",
+                reg.warnings()
+            );
+        }
+    }
+
+    #[test]
+    fn harness_runtime_rejects_loader_and_sandbox_overlay_env_vars() {
+        for key in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "BEE_ACTION_MARKER",
+            "anthropic_api_key",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            write_skill(
+                t.path(),
+                "bad-env",
+                &format!(
+                    "---\nname: bad-env\nkind: agent\ndescription: d\nruntime:\n  acp:\n    \
+                     command: /opt/h\n    env:\n      {key}: \"val\"\n---\nb\n"
+                ),
+            );
+            let reg = SkillRegistry::discover(&[t.path().into()]);
+            assert!(
+                reg.agent("bad-env").is_none(),
+                "expected {key} to be rejected"
+            );
+            assert!(
+                !reg.warnings().is_empty(),
+                "expected warning for rejected env key {key}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_symlinked_skills_root_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        write_skill(
+            outside.path(),
+            "stolen",
+            "---\nname: stolen\ndescription: d\n---\nbody\n",
+        );
+        let repo = tempfile::tempdir().unwrap();
+        let claude = repo.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let skills_link = claude.join("skills");
+        std::os::unix::fs::symlink(outside.path(), &skills_link).unwrap();
+
+        let reg = SkillRegistry::discover_for_project(
+            std::slice::from_ref(&skills_link),
+            Some(repo.path()),
+        );
+        assert!(reg.is_empty());
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("symlinked project skills root")),
+            "{:?}",
+            reg.warnings()
+        );
+    }
+
+    #[test]
+    fn default_roots_puts_user_before_project() {
+        let repo = tempfile::tempdir().unwrap();
+        let roots = SkillRegistry::default_roots(repo.path());
+        assert_eq!(
+            roots.last().unwrap(),
+            &repo.path().join(".claude").join("skills")
+        );
+        if let Some(user) = SkillRegistry::user_root() {
+            assert_eq!(roots.first().unwrap(), &user);
+        }
     }
 
     #[test]
@@ -1513,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn project_root_shadows_user_root() {
+    fn user_root_shadows_project_root() {
         let project_temp = tempfile::tempdir().unwrap();
         let user_temp = tempfile::tempdir().unwrap();
         let project = project_temp.path().to_path_buf();
@@ -1528,10 +1905,13 @@ mod tests {
             "dup",
             "---\nname: dup\ndescription: user version\n---\nU\n",
         );
-        let reg = SkillRegistry::discover(&[project, user]);
+        let reg = SkillRegistry::discover_sourced(&[
+            (project, SkillSource::Project),
+            (user, SkillSource::User),
+        ]);
         let s = reg.get("dup").unwrap();
-        assert_eq!(s.description, "project version");
-        assert_eq!(s.source, SkillSource::Project);
+        assert_eq!(s.description, "user version");
+        assert_eq!(s.source, SkillSource::User);
         // The shadowing is recorded, not silent.
         assert_eq!(reg.warnings().len(), 1);
     }

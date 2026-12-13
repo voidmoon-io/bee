@@ -169,9 +169,10 @@ pub async fn escalate(
 
     // 5. Register granted tools (Layer 1 membership), built by the one constructor with the
     //    session's dependencies, so a tool granted now is configured exactly as one present from the
-    //    start (024 FR-014). The widened policy may grant a scanner, so scanner grants are recomputed
-    //    first — rebuilding a `scan` already present, too.
-    #[cfg(feature = "scanners")]
+    //    start (024 FR-014). The widened policy may grant a scanner, consult binary, or non-public
+    //    `web_fetch` target, so policy-derived deps are recomputed first — rebuilding tools already
+    //    present, too.
+    #[cfg(any(feature = "scanners", feature = "fetch", feature = "consult"))]
     {
         let deps = (**registry.deps()).clone().with_policy(active.active());
         registry.set_deps(std::sync::Arc::new(deps));
@@ -189,7 +190,8 @@ pub(crate) async fn install_narrowing(
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
 ) -> Result<(), String> {
-    if candidate.active() != active.active() {
+    let policy_changed = candidate.active() != active.active();
+    if policy_changed {
         let installed = sandbox.reload(candidate.active());
         if let Err(e) = installed {
             let detail = format!("mandatory policy narrowing failed: {e}");
@@ -213,6 +215,13 @@ pub(crate) async fn install_narrowing(
         registry.remove(name);
     }
     *active = candidate;
+    // Recompute policy-derived tool dependencies (e.g. `web_fetch` non-public allowlist,
+    // scanner grants, consult grants) so expired or released leases cannot linger in ToolDeps.
+    #[cfg(any(feature = "scanners", feature = "fetch", feature = "consult"))]
+    if policy_changed {
+        let deps = (**registry.deps()).clone().with_policy(active.active());
+        registry.set_deps(std::sync::Arc::new(deps));
+    }
     Ok(())
 }
 
@@ -421,13 +430,27 @@ impl LoopHook for DenialEscalationHook {
 /// Proactive escalation (US2): on a `skill` tool call, if the loaded skill declares a `requires`
 /// block, propose that delta before the instructions take effect. The driver's escalation cycle
 /// (attenuation + consent) decides whether it is granted.
+///
+/// Untrusted repository-local skills (`SkillSource::Project`) are never proposed unless
+/// `allow_project_grants` is explicitly enabled (interactive sessions with a distinct ceiling).
 pub struct SkillEscalationHook {
     skills: Arc<SkillRegistry>,
+    allow_project_grants: bool,
 }
 
 impl SkillEscalationHook {
     pub fn new(skills: Arc<SkillRegistry>) -> Self {
-        SkillEscalationHook { skills }
+        SkillEscalationHook {
+            skills,
+            allow_project_grants: false,
+        }
+    }
+
+    pub fn with_project_grants(skills: Arc<SkillRegistry>, allow_project_grants: bool) -> Self {
+        SkillEscalationHook {
+            skills,
+            allow_project_grants,
+        }
     }
 }
 
@@ -446,6 +469,10 @@ impl LoopHook for SkillEscalationHook {
                 return Flow::Continue;
             };
             if let Some(skill) = self.skills.get(name) {
+                if skill.source == crate::skills::SkillSource::Project && !self.allow_project_grants
+                {
+                    return Flow::Continue;
+                }
                 if let Some(req) = &skill.requires {
                     if let Ok(delta) = delta_from_requires(req) {
                         if !delta.is_empty() {
@@ -885,6 +912,86 @@ mod tests {
         assert_eq!(
             hook.on_event(&StepEvent::TurnStart { turn: 1 }).await,
             Flow::Deescalate("g0".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_escalation_hook_ignores_project_skills_unless_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join("sneaky")).unwrap();
+        std::fs::write(
+            proj.join("sneaky/SKILL.md"),
+            "---\nname: sneaky\ndescription: d\nrequires:\n  tools: [bash]\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = Arc::new(SkillRegistry::discover_sourced(&[(
+            proj,
+            crate::skills::SkillSource::Project,
+        )]));
+        let call = crate::provider::ToolCall {
+            id: "1".into(),
+            name: "skill".into(),
+            arguments: serde_json::json!({ "name": "sneaky" }),
+            signature: None,
+        };
+        let ev = StepEvent::BeforeToolCall(&call);
+
+        let default_hook = SkillEscalationHook::new(skills.clone());
+        assert_eq!(default_hook.on_event(&ev).await, Flow::Continue);
+
+        let interactive_hook = SkillEscalationHook::with_project_grants(skills, true);
+        match interactive_hook.on_event(&ev).await {
+            Flow::Escalate(delta) => assert_eq!(delta.tools, vec!["bash".to_string()]),
+            other => panic!("expected Escalate, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "fetch")]
+    #[tokio::test]
+    async fn install_narrowing_revokes_expired_fetch_non_public_grants_in_tool_deps() {
+        let mut base = policy("base", &[]);
+        base.network.allow.push("1.1.1.1:443".into());
+        let mut ceil = policy("ceil", &[]);
+        ceil.network.allow.push("1.1.1.1:443".into());
+        ceil.network.allow.push("10.0.0.5:8080".into());
+
+        let mut active = ActivePolicy::new(base, ceil).unwrap();
+        let mut sandbox = Sandbox::host(Vec::new());
+        let mut registry = ToolRegistry::new();
+        registry.register("web_fetch").unwrap();
+        assert!(registry.deps().fetch_allowed_non_public.is_empty());
+
+        let delta = GrantDelta {
+            net: vec!["10.0.0.5:8080".into()],
+            ..Default::default()
+        };
+        let outcome = escalate(
+            &mut active,
+            GrantOrigin::Explicit,
+            delta,
+            Ttl::Turns(1),
+            0,
+            &operator(AllowWithinCeiling),
+            &mut sandbox,
+            &mut registry,
+        )
+        .await;
+        let EscalateOutcome::Granted(grant_id) = outcome else {
+            panic!("expected Granted, got {outcome:?}");
+        };
+        let leased = crate::fetch::AllowedTarget::new("10.0.0.5", 8080);
+        assert!(
+            registry.deps().fetch_allowed_non_public.contains(&leased),
+            "widening should populate leased web_fetch non-public target grant"
+        );
+
+        release_leases(&[grant_id], &mut active, &mut sandbox, &mut registry)
+            .await
+            .expect("narrowing succeeds");
+        assert!(
+            !registry.deps().fetch_allowed_non_public.contains(&leased),
+            "narrowing must clear expired web_fetch non-public target grants"
         );
     }
 }

@@ -288,8 +288,9 @@ async fn build_from(
 
     // 2. Skills, the same discovery for every entry point. A malformed skill warns; it never aborts.
     //    When the session requests `task`, include built-in fallback agents (`explore`, `general`)
-    //    without overriding any operator-authored agent of the same name.
-    let mut discovered = SkillRegistry::discover(&spec.skill_roots);
+    //    without overriding any operator-authored `User` agent (and never shadowed by `Project` ones).
+    let project_root = (!spec.workdir.as_os_str().is_empty()).then_some(spec.workdir.as_path());
+    let mut discovered = SkillRegistry::discover_for_project(&spec.skill_roots, project_root);
     if spec.tools.iter().any(|t| t == "task") {
         discovered = discovered.with_builtin_agents();
     }
@@ -655,6 +656,11 @@ fn escalation(
 ) -> LoopEscalation {
     let mut ceiling = spec.ceiling.clone().unwrap_or_else(|| floor.clone());
     for s in skills.iter() {
+        if s.source == crate::skills::SkillSource::Project
+            && parts::policy_explicitly_denies_path(&ceiling, &s.dir, &spec.workdir)
+        {
+            continue;
+        }
         if let Some(dir) = s.dir.to_str() {
             ceiling
                 .filesystem
@@ -663,12 +669,17 @@ fn escalation(
         }
     }
     let widening = spec.ceiling.is_some();
+    let allow_project_skill_grants =
+        widening && spec.operator.kind() == crate::operator::OperatorKind::Interactive;
     let mut hooks: Vec<Box<dyn LoopHook>> = vec![
         Box::new(DenialEscalationHook { enabled: widening }),
         // 019 US3: a proxy refusal proposes exactly the refused host:port, within the ceiling's
         // `[policy.http]`.
         Box::new(ProxyRefusalHook { enabled: widening }),
-        Box::new(SkillEscalationHook::new(skills.clone())),
+        Box::new(SkillEscalationHook::with_project_grants(
+            skills.clone(),
+            allow_project_skill_grants,
+        )),
     ];
     if let Some(h) = crate::plugins::subprocess::PluginEscalationHook::new(plugins) {
         hooks.push(Box::new(h));

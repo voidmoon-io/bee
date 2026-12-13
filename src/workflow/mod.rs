@@ -16,10 +16,9 @@ pub use bee_core::workflow::{
     WorkflowSpecError,
 };
 pub use runner::{
-    build_framed_agent_task, build_framed_agent_task_with_context, extract_json_output,
-    extract_stage_feedback, run_workflow, AgentStageExecutor, AgentStageInput, AgentStageOutput,
-    LiveAgentExecutor, WorkflowRunError, WorkflowRunOptions, WorkflowRunReport,
-    WorkflowTriggerContext,
+    build_framed_agent_task_with_context, extract_json_output, extract_stage_feedback,
+    run_workflow, AgentStageExecutor, AgentStageInput, AgentStageOutput, LiveAgentExecutor,
+    WorkflowRunError, WorkflowRunOptions, WorkflowRunReport, WorkflowTriggerContext,
 };
 pub use store::{
     CheckpointError, ForeachItemRecord, StageFeedback, StageRecord, WorkflowCheckpoint,

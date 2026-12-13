@@ -81,8 +81,8 @@ pub mod siem;
 pub use crate::provider::Provenance;
 pub use outcome::{ToolOutcome, UnavailableReason};
 pub use runtime::{
-    EffectClass, InvocationMode, OutputBudget, ToolContext, ToolFailure, ToolFailureKind,
-    TypedOutput, TypedTool, TypedToolAdapter,
+    EffectClass, OutputBudget, ToolContext, ToolFailure, ToolFailureKind, TypedOutput, TypedTool,
+    TypedToolAdapter,
 };
 
 use crate::render_spec::{EffectSpec, PanelOp, RenderSpec, RenderTarget};

@@ -462,8 +462,8 @@ impl LoopHook for SkillEscalationHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grants::{DenyAll, GrantOrigin};
-    use crate::operator::{AllowWithinCeiling, OperatorKind, Verdict};
+    use crate::grants::GrantOrigin;
+    use crate::operator::{AllowWithinCeiling, DenyAll, OperatorKind, Verdict};
     use crate::sandbox::Sandbox;
     use bee_core::{Mode, Policy};
     use std::collections::BTreeMap;

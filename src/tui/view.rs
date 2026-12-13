@@ -1411,9 +1411,8 @@ pub fn viewport_for(app: &App) -> crate::viz::viewport::Viewport {
         // Net of `render_chat`'s scrollbar gutter, or the tool would accept a widget one column
         // wider than the flow can actually draw (010). `cols` above stays the true terminal width.
         inline_cols: inline_cols.saturating_sub(CHAT_GUTTER),
-        // Interior width/height of a panel, net of its border.
+        // Interior width of a panel, net of its border.
         panel_cols: panel_w.saturating_sub(2),
-        panel_rows: MIN_PANEL_ROWS.saturating_sub(2).max(1),
         panel_slots_free,
         live_panels: app.panels.iter().map(|(id, _)| id.to_string()).collect(),
         full_screen: true,

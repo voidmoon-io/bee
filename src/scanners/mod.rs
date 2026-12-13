@@ -36,13 +36,6 @@ use bee_core::Policy;
 use crate::security::SecurityConfig;
 use crate::tools::outcome::UnavailableReason;
 
-/// What kind of report a scanner writes. Both current adapters write SARIF; the enum exists so a
-/// future adapter with another format cannot be silently mis-parsed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportKind {
-    Sarif,
-}
-
 /// A binary's identity at a moment in time: the device and inode it resolved to.
 ///
 /// Cheap, and sufficient for what it has to catch — a binary replaced at the same path between the
@@ -178,11 +171,6 @@ pub trait ScannerAdapter: Send + Sync {
         scratch: &Path,
         out: &Path,
     ) -> Result<Vec<Vec<String>>, String>;
-
-    /// Where this scanner writes its report.
-    fn report_kind(&self) -> ReportKind {
-        ReportKind::Sarif
-    }
 }
 
 /// The adapter for `name`, or `None` if bee has none.

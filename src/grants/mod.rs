@@ -15,9 +15,6 @@ use bee_core::{Access, Policy};
 
 pub mod escalate;
 
-pub use crate::operator::{AllowWithinCeiling, Consent, ConsentRequest, Decision, DenyAll};
-pub use crate::skills::grant::{resolve_grants, GrantOutcome};
-
 /// Stable identifier for a lease, targetable by de-escalation. Deterministic (a per-policy counter),
 /// so tests and audits are reproducible.
 pub type GrantId = String;

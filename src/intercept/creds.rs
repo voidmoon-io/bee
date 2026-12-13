@@ -17,8 +17,6 @@ use crate::sandbox::{CallContext, CallHooks, CallOrigin, EnvOverlay};
 use super::control::WireCtx;
 use super::sidecar::Interceptor;
 
-pub use comb::client::{CA_VARS, PROXY_VARS};
-
 /// The [`CallHooks`] and environment provider for an interception session.
 pub struct ProxyCredentials {
     interceptor: Interceptor,

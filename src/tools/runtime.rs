@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::provider::{Attachment, Provenance, ToolSchema};
+use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::session::durable::RecoveryPolicy;
 use crate::tools::{Tool, ToolContract, ToolResult};
@@ -196,14 +196,6 @@ impl ToolFailure {
     }
 }
 
-/// Whether a tool was invoked directly by the LLM or from inside a codemode script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InvocationMode {
-    #[default]
-    Direct,
-    Codemode,
-}
-
 /// Per-call output budget so every tool can cut cleanly on logical boundaries with a cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputBudget {
@@ -243,7 +235,6 @@ impl OutputBudget {
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub budget: OutputBudget,
-    pub mode: InvocationMode,
 }
 
 /// Structured output returned by a [`TypedTool`].
@@ -261,8 +252,6 @@ pub struct TypedOutput<T> {
     pub provenance: Provenance,
     /// Display-only unified diff (never sent to the model).
     pub diff: Option<String>,
-    /// Display/multimodal binary attachments.
-    pub attachments: Vec<Attachment>,
 }
 
 impl<T: Serialize> TypedOutput<T> {
@@ -274,7 +263,6 @@ impl<T: Serialize> TypedOutput<T> {
             next_cursor: None,
             provenance: Provenance::Harness,
             diff: None,
-            attachments: Vec::new(),
         }
     }
 
@@ -298,11 +286,6 @@ impl<T: Serialize> TypedOutput<T> {
         self
     }
 
-    pub fn with_attachments(mut self, attachments: Vec<Attachment>) -> Self {
-        self.attachments = attachments;
-        self
-    }
-
     pub fn into_tool_result(self) -> ToolResult {
         let mut res = ToolResult::ok(self.summary);
         res.data = serde_json::to_value(&self.data).ok();
@@ -310,7 +293,6 @@ impl<T: Serialize> TypedOutput<T> {
         res.next_cursor = self.next_cursor;
         res.provenance = self.provenance;
         res.diff = self.diff;
-        res.attachments = self.attachments;
         res
     }
 }
@@ -391,7 +373,6 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
         };
         let ctx = ToolContext {
             budget: OutputBudget::new(crate::tools::files::read_budget_for(sandbox)),
-            mode: InvocationMode::Direct,
         };
         match self.0.execute(input, &ctx, sandbox).await {
             Ok(out) => out.into_tool_result(),

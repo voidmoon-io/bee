@@ -175,7 +175,6 @@ fn roomy() -> Viewport {
         rows: 40,
         inline_cols: 70,
         panel_cols: 48,
-        panel_rows: 1,
         panel_slots_free: 5,
         live_panels: vec!["existing".into()],
         full_screen: true,

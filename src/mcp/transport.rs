@@ -107,16 +107,6 @@ impl StderrTail {
         String::from_utf8_lossy(&bytes[skip..]).trim().to_string()
     }
 
-    /// Wait briefly (up to `wait`) for the stderr reader task to reach EOF (e.g. after a child
-    /// crash/exit) before snapshotting the captured tail.
-    pub async fn snapshot_settled(&self, wait: Duration) -> String {
-        if !*self.closed.borrow() {
-            let mut rx = self.closed.clone();
-            let _ = tokio::time::timeout(wait, rx.wait_for(|&done| done)).await;
-        }
-        self.snapshot()
-    }
-
     /// Format a diagnostic suffix (`" (stderr: ...)"`) when stderr captured non-empty output,
     /// waiting up to `wait` for EOF first.
     pub async fn format_suffix_settled(&self, wait: Duration) -> String {

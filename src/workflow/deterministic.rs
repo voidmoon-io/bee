@@ -52,38 +52,6 @@ pub struct DeterministicStageResult {
     pub duration_ms: u64,
 }
 
-/// Execute a `kind = "deterministic"` stage with **zero LLM calls**.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_deterministic_stage(
-    workflow_name: &str,
-    stage_id: &str,
-    stage: &StageSpec,
-    workflow_dir: &Path,
-    prior_outputs: &BTreeMap<String, Value>,
-    workflow_inputs: &BTreeMap<String, Value>,
-    trigger_payload: Option<&Value>,
-    foreach_item: Option<&Value>,
-    registry: &ToolRegistry,
-    sandbox: &mut Sandbox,
-    deadline: Instant,
-) -> Result<DeterministicStageResult, DeterministicError> {
-    run_deterministic_stage_with_hooks(
-        workflow_name,
-        stage_id,
-        stage,
-        workflow_dir,
-        prior_outputs,
-        workflow_inputs,
-        trigger_payload,
-        foreach_item,
-        registry,
-        sandbox,
-        &[],
-        deadline,
-    )
-    .await
-}
-
 /// Execute a `kind = "deterministic"` stage with **zero LLM calls**, enforcing configured
 /// `BeforeToolCall` and `AfterToolResult` lifecycle hooks on every tool invocation.
 #[allow(clippy::too_many_arguments)]

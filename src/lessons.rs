@@ -48,8 +48,7 @@ use crate::provider::ToolCall;
 use crate::reproduction::{Decision, Plan, Report};
 use crate::sandbox::Sandbox;
 use crate::scenario::Scenario;
-pub use crate::security::LessonsConfig;
-use crate::security::ReproductionProfile;
+use crate::security::{LessonsConfig, ReproductionProfile};
 use crate::source::SourcePin;
 use crate::tools::ToolResult;
 use crate::transcript::{

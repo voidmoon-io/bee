@@ -192,19 +192,8 @@ pub trait TriggerExecutor: Send + Sync {
 
 /// Expand files and directories into sorted trigger TOML paths, validate every trigger up front
 /// (failing closed on any syntax, read-only probe policy, or ceiling error, or duplicate trigger
-/// names), and open each trigger's [`TriggerStore`].
-pub fn load_and_validate_triggers(
-    paths: &[PathBuf],
-    ceiling_path: Option<&Path>,
-    val_opts: &ValidateOptions,
-    state_dir_base: Option<&Path>,
-) -> Result<Vec<ManagedTrigger>, Vec<String>> {
-    load_and_validate_triggers_with_reports(paths, ceiling_path, val_opts, state_dir_base)
-        .map(|(managed, _)| managed)
-}
-
-/// [`load_and_validate_triggers`], also returning each trigger's [`ValidationReport`] (in the
-/// same order) so the caller can show its warnings.
+/// names), open each trigger's [`TriggerStore`], and return each trigger's [`ValidationReport`]
+/// (in the same order) so the caller can show its warnings.
 pub fn load_and_validate_triggers_with_reports(
     paths: &[PathBuf],
     ceiling_path: Option<&Path>,
@@ -392,15 +381,6 @@ impl<E: TriggerExecutor> TriggerScheduler<E> {
 
     pub fn triggers(&self) -> &[ManagedTrigger] {
         &self.triggers
-    }
-
-    /// Names of all loaded triggers subscribed to `event_name`.
-    pub fn matching_event_triggers(&self, event_name: &str) -> Vec<String> {
-        self.triggers
-            .iter()
-            .filter(|m| m.spec.trigger.event.as_deref() == Some(event_name))
-            .map(|m| m.spec.trigger.name.clone())
-            .collect()
     }
 
     /// Precomputed map of `event_name -> matched trigger count` for decoupled webhook ingress.

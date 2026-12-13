@@ -608,24 +608,6 @@ impl Default for WorkflowRunOptions {
     }
 }
 
-/// Frame upstream stage outputs and optional `foreach` item as `<untrusted-data>` envelopes so
-/// downstream agent stages treat prior outputs as untrusted data, never instructions.
-pub fn build_framed_agent_task(
-    stage: &StageSpec,
-    prior_outputs: &BTreeMap<String, Value>,
-    foreach_item: Option<&Value>,
-    nonces: &NonceCache,
-) -> String {
-    build_framed_agent_task_with_context(
-        stage,
-        prior_outputs,
-        &BTreeMap::new(),
-        None,
-        foreach_item,
-        nonces,
-    )
-}
-
 /// Frame validated runtime inputs, optional trigger wake envelope, upstream stage outputs, and
 /// optional `foreach` item as nonced `<untrusted-data>` envelopes for an `agent` stage
 /// (MOON-379 / MOON-381).

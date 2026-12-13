@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -139,29 +140,55 @@ const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
 /// covers exactly what can run.
 pub fn fingerprint(dir: &Path) -> Result<String, String> {
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let root_fd = super::open_dir_nofollow(dir)?;
     let root = dir
         .canonicalize()
         .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-    let mut files = Vec::new();
+    let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
     let mut entries_seen = 0usize;
-    let mut stack = vec![root.clone()];
-    while let Some(d) = stack.pop() {
-        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let abs_dir = if rel_dir.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            let candidate = root.join(&rel_dir);
+            let meta = std::fs::symlink_metadata(&candidate)
+                .map_err(|e| format!("{}: {e}", candidate.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; a subprocess plugin's directory must hold only real files",
+                    candidate.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "{} is not a regular file or directory; a subprocess plugin's directory must \
+                     hold only real files",
+                    candidate.display()
+                ));
+            }
+            candidate
+        };
+        let entries =
+            std::fs::read_dir(&abs_dir).map_err(|e| format!("{}: {e}", abs_dir.display()))?;
         for e in entries {
-            let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+            let e = e.map_err(|e| format!("{}: {e}", abs_dir.display()))?;
             let path = e.path();
             let ft = e
                 .file_type()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            let rel_path = rel_dir.join(e.file_name());
             if ft.is_symlink() {
                 return Err(format!(
                     "{} is a symlink; a subprocess plugin's directory must hold only real files",
                     path.display()
                 ));
             } else if ft.is_dir() {
-                stack.push(path);
+                stack.push(rel_path);
             } else if ft.is_file() {
-                files.push(path);
+                let rel_str = rel_path.to_string_lossy().into_owned();
+                rel_files.push((rel_str, rel_path));
             } else {
                 return Err(format!(
                     "{} is not a regular file or directory; a subprocess plugin's directory must \
@@ -177,23 +204,16 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
             }
         }
     }
-    files.sort();
+    rel_files.sort_by(|a, b| a.1.cmp(&b.1));
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
-    for f in &files {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(f)
-            .to_string_lossy()
-            .into_owned();
-        // No following a symlink swapped in since the walk, and no blocking on a FIFO.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(f)
-            .map_err(|e| format!("{rel}: {e}"))?;
+    for (rel, rel_path) in &rel_files {
+        // Walk every component from `root_fd` with `O_NOFOLLOW`, and open the file with
+        // `O_NOFOLLOW | O_NONBLOCK`, so neither a leaf nor an intermediate directory can be
+        // swapped for a symlink or FIFO between the walk and the read.
+        let file =
+            super::open_rel_nofollow(&root_fd, rel_path).map_err(|e| format!("{rel}: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("{rel}: {e}"))?;
         if !meta.is_file() {
             return Err(format!("{rel} is not a regular file"));
@@ -213,8 +233,8 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
         hasher.update((rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
         hasher.update(meta.len().to_le_bytes());
-        // Exactly the length committed above: a file that changes size mid-read is refused.
-        let mut limited = file.take(meta.len());
+        // Read up to `meta.len() + 1` bytes: catches both shrinkage and growth mid-read.
+        let mut limited = file.take(meta.len().saturating_add(1));
         let mut read = 0u64;
         loop {
             let n = limited.read(&mut buf).map_err(|e| format!("{rel}: {e}"))?;
@@ -222,6 +242,9 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
                 break;
             }
             read += n as u64;
+            if read > meta.len() {
+                return Err(format!("{rel} changed while it was read"));
+            }
             hasher.update(&buf[..n]);
         }
         if read != meta.len() {
@@ -319,8 +342,22 @@ fn approvals(user_dir: &Path) -> Result<BTreeMap<String, String>, String> {
     }
 }
 
+/// Whether any approval record exists for `dir` (without hashing its directory tree).
+pub(super) fn has_approval_entry(dir: &Path) -> bool {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let (Some(user), Ok(dir)) = (super::user_dir(), dir.canonicalize()) else {
+        return false;
+    };
+    approvals(&user).is_ok_and(|a| a.contains_key(dir.to_string_lossy().as_ref()))
+}
+
 /// Whether the operator approved the project subprocess plugin in `dir` with this exact content.
 pub fn approved(dir: &Path, fingerprint: &str) -> bool {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     let (Some(user), Ok(dir)) = (super::user_dir(), dir.canonicalize()) else {
         return false;
     };
@@ -328,6 +365,45 @@ pub fn approved(dir: &Path, fingerprint: &str) -> bool {
         a.get(dir.to_string_lossy().as_ref())
             .is_some_and(|f| f == fingerprint)
     })
+}
+
+fn project_approval_failure(dir: &Path, expected_fingerprint: &str) -> Option<&'static str> {
+    if fingerprint(dir).as_deref().ok() != Some(expected_fingerprint) {
+        Some("changed since it was approved")
+    } else if !approved(dir, expected_fingerprint) {
+        Some("is no longer approved")
+    } else {
+        None
+    }
+}
+
+fn lock_approvals(user: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = user.join(format!(".{APPROVALS}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: `lock` owns its descriptor until dropped after the rename completes.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(format!("cannot lock {}: {err}", lock_path.display()));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {}", lock_path.display()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The key an approval is stored under: the canonical directory. Approving needs the directory to
@@ -370,7 +446,18 @@ fn approval_key(dir: &Path, must_exist: bool) -> Result<String, String> {
 
 /// Record the operator's approval of `dir` at `fingerprint`, or with `None` withdraw it.
 pub fn set_approval(dir: &Path, fingerprint: Option<&str>) -> Result<PathBuf, String> {
+    static APPROVAL_SEQ: AtomicU64 = AtomicU64::new(0);
+    if fingerprint.is_some()
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!(
+            "{} is a symlink; approve the real directory",
+            dir.display()
+        ));
+    }
     let user = super::user_dir().ok_or("no plugin directory: set HOME or XDG_CONFIG_HOME")?;
+    std::fs::create_dir_all(&user).map_err(|e| format!("cannot create {}: {e}", user.display()))?;
+    let _lock = lock_approvals(&user)?;
     let mut all = approvals(&user)?;
     let key = approval_key(dir, fingerprint.is_some())?;
     match fingerprint {
@@ -383,13 +470,15 @@ pub fn set_approval(dir: &Path, fingerprint: Option<&str>) -> Result<PathBuf, St
             }
         }
     }
-    std::fs::create_dir_all(&user).map_err(|e| format!("cannot create {}: {e}", user.display()))?;
     let path = user.join(APPROVALS);
-    let tmp = user.join(format!(".{APPROVALS}.{}", std::process::id()));
+    let seq = APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = user.join(format!(".{APPROVALS}.{}.{seq}", std::process::id()));
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
     Ok(path)
 }
 
@@ -440,14 +529,7 @@ pub async fn run(
     // A repository's plugin runs only as approved: its files are checked again now, so a change
     // made after the session loaded it (a pull, a checkout, a write) is never run.
     if plugin.origin == super::Origin::Project {
-        let why = if fingerprint(&plugin.dir).as_deref().ok() != Some(spec.fingerprint.as_str()) {
-            Some("changed since it was approved")
-        } else if !approved(&plugin.dir, &spec.fingerprint) {
-            Some("is no longer approved")
-        } else {
-            None
-        };
-        if let Some(why) = why {
+        if let Some(why) = project_approval_failure(&plugin.dir, &spec.fingerprint) {
             return ToolFailure::not_granted(
                 format!(
                     "plugin `{name}` {why}; run `bee plugin approve {}` after reviewing it",
@@ -577,24 +659,44 @@ fn reply_result(plugin: &super::Plugin, reply: Reply) -> ToolResult {
     out
 }
 
+struct HookEntry {
+    requires: GrantDelta,
+    origin: super::Origin,
+    dir: PathBuf,
+    fingerprint: String,
+    parameters: Value,
+}
+
 /// Proposes a subprocess plugin's `requires` before each of its calls, as
 /// [`crate::grants::escalate::SkillEscalationHook`] does for a skill. Escalation asks only for what
 /// is not already held, so the operator is asked once.
+///
+/// Arguments and (for project plugins) content approval are verified before proposing any grant so
+/// a revoked, modified, or malformed call can never widen the session's kernel policy.
 pub struct PluginEscalationHook {
-    requires: BTreeMap<String, GrantDelta>,
+    entries: BTreeMap<String, HookEntry>,
 }
 
 impl PluginEscalationHook {
     /// A hook over the subprocess plugins among `plugins`, or `None` when there are none.
     pub fn new<'a>(plugins: impl IntoIterator<Item = &'a super::Plugin>) -> Option<Self> {
-        let requires: BTreeMap<String, GrantDelta> = plugins
+        let entries: BTreeMap<String, HookEntry> = plugins
             .into_iter()
             .filter_map(|p| match &p.runtime {
-                super::Runtime::Subprocess(s) => Some((p.name.clone(), s.requires.clone())),
+                super::Runtime::Subprocess(s) => Some((
+                    p.name.clone(),
+                    HookEntry {
+                        requires: s.requires.clone(),
+                        origin: p.origin,
+                        dir: p.dir.clone(),
+                        fingerprint: s.fingerprint.clone(),
+                        parameters: p.parameters.clone(),
+                    },
+                )),
                 super::Runtime::Script => None,
             })
             .collect();
-        (!requires.is_empty()).then_some(Self { requires })
+        (!entries.is_empty()).then_some(Self { entries })
     }
 }
 
@@ -606,10 +708,28 @@ impl LoopHook for PluginEscalationHook {
 
     async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
         match ev {
-            StepEvent::BeforeToolCall(call) => match self.requires.get(&call.name) {
-                Some(d) if !d.is_empty() => Flow::Escalate(d.clone()),
-                _ => Flow::Continue,
-            },
+            StepEvent::BeforeToolCall(call) => {
+                let Some(entry) = self.entries.get(&call.name) else {
+                    return Flow::Continue;
+                };
+                if entry.requires.is_empty() {
+                    return Flow::Continue;
+                }
+                let args = if call.arguments.is_null() {
+                    serde_json::json!({})
+                } else {
+                    call.arguments.clone()
+                };
+                if super::check(&entry.parameters, &args, "arguments").is_err() {
+                    return Flow::Continue;
+                }
+                if entry.origin == super::Origin::Project
+                    && project_approval_failure(&entry.dir, &entry.fingerprint).is_some()
+                {
+                    return Flow::Continue;
+                }
+                Flow::Escalate(entry.requires.clone())
+            }
             _ => Flow::Continue,
         }
     }
@@ -775,6 +895,61 @@ mod tests {
         let c = call("read_file");
         assert!(matches!(
             hook.on_event(&StepEvent::BeforeToolCall(&c)).await,
+            Flow::Continue
+        ));
+    }
+
+    #[test]
+    fn fingerprint_refuses_symlink_plugin_directory() {
+        let t = plugin_dir(&format!("{BASE}command = [\"./run\"]\n"));
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("linked_plugin");
+        std::os::unix::fs::symlink(t.path(), &link).unwrap();
+        let err = fingerprint(&link).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn escalation_hook_skips_escalation_on_invalid_args_or_modified_project_plugin() {
+        let t = plugin_dir(&format!(
+            "{BASE}command = [\"./run\"]\n\
+             [parameters]\ntype = \"object\"\nrequired = [\"text\"]\n\
+             [parameters.properties.text]\ntype = \"string\"\n\
+             [requires]\nnet = [\"example.com:443\"]\n"
+        ));
+        let p = load(t.path(), Origin::User).unwrap();
+        let hook = PluginEscalationHook::new([&p]).unwrap();
+        let bad_call = crate::provider::ToolCall {
+            id: "1".into(),
+            name: "wc".into(),
+            arguments: serde_json::json!({}),
+            signature: None,
+        };
+        assert!(matches!(
+            hook.on_event(&StepEvent::BeforeToolCall(&bad_call)).await,
+            Flow::Continue
+        ));
+        let ok_call = crate::provider::ToolCall {
+            id: "2".into(),
+            name: "wc".into(),
+            arguments: serde_json::json!({"text": "hello"}),
+            signature: None,
+        };
+        assert!(matches!(
+            hook.on_event(&StepEvent::BeforeToolCall(&ok_call)).await,
+            Flow::Escalate(_)
+        ));
+
+        // For a project plugin whose files changed after load, the hook must NOT propose an
+        // escalation before `subprocess::run` rejects it.
+        let mut proj = p;
+        proj.origin = Origin::Project;
+        let proj_hook = PluginEscalationHook::new([&proj]).unwrap();
+        std::fs::write(t.path().join("tampered.txt"), "evil").unwrap();
+        assert!(matches!(
+            proj_hook
+                .on_event(&StepEvent::BeforeToolCall(&ok_call))
+                .await,
             Flow::Continue
         ));
     }

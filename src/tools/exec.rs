@@ -1406,7 +1406,7 @@ pub(crate) async fn run_protocol(
         protocol: true,
         cwd,
         isolate_home: false,
-        parent_death: false,
+        parent_death: true,
         stream: None,
         keep_tail: false,
         deadline: None,

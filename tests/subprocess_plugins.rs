@@ -353,4 +353,78 @@ async fn a_repository_subprocess_plugin_loads_only_once_approved() {
         problems.iter().any(|p| p.reason.contains("symlink")),
         "{problems:?}"
     );
+
+    // Unapproved project subprocess plugins short-circuit before hashing the plugin directory:
+    // even a FIFO inside an unapproved plugin directory yields the approval refusal immediately
+    // without touching the tree.
+    let unapproved_fifo = plugin(
+        &plugins::project_dir(&project),
+        "fifo_repo_tool",
+        "",
+        r#"echo '{"content":"x"}'"#,
+    );
+    let fifo = unapproved_fifo.join("pipe");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    let err = plugins::load(&unapproved_fifo, Origin::Project).unwrap_err();
+    assert!(err.contains("operator-only"), "{err}");
+    std::fs::remove_dir_all(&unapproved_fifo).unwrap();
+
+    // Approving a symlinked directory is refused.
+    let dir_link = t.path().join("repo_tool_link");
+    std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+    let err = plugins::subprocess::set_approval(&dir_link, Some(&fingerprint(&dir))).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+
+    // PluginEscalationHook must stop proposing grants once approval is revoked or files change.
+    let req_dir = plugin(
+        &plugins::project_dir(&project),
+        "req_tool",
+        "[requires]\nnet = [\"example.com:443\"]\n",
+        r#"echo '{"content":"x"}'"#,
+    );
+    plugins::subprocess::set_approval(&req_dir, Some(&fingerprint(&req_dir))).unwrap();
+    let loaded = plugins::load(&req_dir, Origin::Project).unwrap();
+    let hook = plugins::subprocess::PluginEscalationHook::new([&loaded]).unwrap();
+    let c = call("req_tool", json!({}));
+    assert!(matches!(
+        bee::hooks::LoopHook::on_event(&hook, &bee::hooks::StepEvent::BeforeToolCall(&c)).await,
+        bee::hooks::Flow::Escalate(_)
+    ));
+    plugins::subprocess::set_approval(&req_dir, None).unwrap();
+    assert!(matches!(
+        bee::hooks::LoopHook::on_event(&hook, &bee::hooks::StepEvent::BeforeToolCall(&c)).await,
+        bee::hooks::Flow::Continue
+    ));
+    plugins::subprocess::set_approval(&req_dir, Some(&fingerprint(&req_dir))).unwrap();
+    std::fs::write(req_dir.join("added.txt"), "tampered").unwrap();
+    assert!(matches!(
+        bee::hooks::LoopHook::on_event(&hook, &bee::hooks::StepEvent::BeforeToolCall(&c)).await,
+        bee::hooks::Flow::Continue
+    ));
+    std::fs::remove_dir_all(&req_dir).unwrap();
+
+    // Concurrent `set_approval` calls serialize via lockfile without losing updates.
+    let mut handles = Vec::new();
+    let mut dirs = Vec::new();
+    for i in 0..6 {
+        let d = plugin(
+            &plugins::project_dir(&project),
+            &format!("par_{i}"),
+            "",
+            r#"echo '{"content":"ok"}'"#,
+        );
+        let fp = fingerprint(&d);
+        dirs.push((d.clone(), fp.clone()));
+        handles.push(std::thread::spawn(move || {
+            plugins::subprocess::set_approval(&d, Some(&fp)).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    for (d, fp) in &dirs {
+        assert!(plugins::subprocess::approved(d, fp), "{}", d.display());
+    }
 }

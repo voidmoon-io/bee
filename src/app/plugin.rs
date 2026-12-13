@@ -444,7 +444,10 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
         }
         match &active {
             Some(a) => {
-                println!("    replaces the active plugin at {}:", a.dir.display());
+                println!(
+                    "    replaces the active plugin at {}:",
+                    safe_line(&a.dir.display().to_string())
+                );
                 // The manifest too: parameters, uses or the timeout can change alone.
                 // What is on disk, whatever kind of plugin it is.
                 let manifest = |p: &Plugin| {
@@ -474,8 +477,8 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
         }
         println!(
             "    promote: bee plugin promote {} --id {}{}",
-            c.name,
-            c.id,
+            safe_line(&c.name),
+            safe_line(&c.id),
             if active.is_some() { " --replace" } else { "" }
         );
     }

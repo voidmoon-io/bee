@@ -37,6 +37,54 @@ const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
 const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
 const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
 
+/// Linux mount API syscall numbers (Linux 5.2+, identical on `x86_64` and `aarch64`), used to
+/// mask denied regular files with an invisible detached `0000`-mode empty tmpfs file.
+const SYS_OPEN_TREE: libc::c_long = 428;
+const SYS_MOVE_MOUNT: libc::c_long = 429;
+const SYS_FSOPEN: libc::c_long = 430;
+const SYS_FSCONFIG: libc::c_long = 431;
+const SYS_FSMOUNT: libc::c_long = 432;
+
+const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
+const FSCONFIG_CMD_CREATE: u32 = 6;
+const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: u32 = 0x0000_0002;
+const MOUNT_ATTR_NODEV: u32 = 0x0000_0004;
+const MOUNT_ATTR_NOEXEC: u32 = 0x0000_0008;
+const OPEN_TREE_CLONE: u32 = 1;
+const OPEN_TREE_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
+const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x0000_0004;
+
+/// Linux UAPI `struct statfs` (`<asm-generic/statfs.h>`, identical on `x86_64` and `aarch64`).
+/// Used with `SYS_statfs` because `libc::statfs` hides `f_flags` inside private `f_spare` padding.
+#[repr(C)]
+struct LinuxStatfs {
+    f_type: libc::c_long,
+    f_bsize: libc::c_long,
+    f_blocks: libc::c_long,
+    f_bfree: libc::c_long,
+    f_bavail: libc::c_long,
+    f_files: libc::c_long,
+    f_ffree: libc::c_long,
+    f_fsid: [i32; 2],
+    f_namelen: libc::c_long,
+    f_frsize: libc::c_long,
+    f_flags: libc::c_long,
+    f_spare: [libc::c_long; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<LinuxStatfs>() == std::mem::size_of::<libc::statfs>());
+
+/// Mount flags that Linux locks inside unprivileged user namespaces (`MNT_LOCK_*`): omitting an
+/// already-set flag during `MS_BIND | MS_REMOUNT | MS_RDONLY` causes the kernel to return `EPERM`.
+const PRESERVE_MOUNT_FLAGS: libc::c_ulong = libc::MS_NOSUID
+    | libc::MS_NODEV
+    | libc::MS_NOEXEC
+    | libc::MS_SYNCHRONOUS
+    | libc::MS_NOATIME
+    | libc::MS_NODIRATIME
+    | libc::MS_RELATIME;
+
 /// `landlock_create_ruleset` flag to query the highest supported ABI version.
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 
@@ -355,7 +403,7 @@ impl LandlockPlan {
             if deny_paths.iter().any(|d| path_covers(d, &rp)) {
                 continue;
             }
-            if let Some(d) = deny_paths.iter().find(|d| is_strict_descendant(&rp, d)) {
+            for d in deny_paths.iter().filter(|d| is_strict_descendant(&rp, d)) {
                 mount_masks.push((rp.clone(), d.clone(), MaskKind::EmptyTmpfs));
             }
             runtime_exec_dirs.push(rp);
@@ -367,7 +415,7 @@ impl LandlockPlan {
             if deny_paths.iter().any(|d| path_covers(d, &rp)) {
                 continue;
             }
-            if let Some(d) = deny_paths.iter().find(|d| is_strict_descendant(&rp, d)) {
+            for d in deny_paths.iter().filter(|d| is_strict_descendant(&rp, d)) {
                 mount_masks.push((rp.clone(), d.clone(), MaskKind::EmptyTmpfs));
             }
             runtime_ro_paths.push(rp);
@@ -757,37 +805,67 @@ fn apply_mount_masks(masks: &PreparedMasks) -> io::Result<()> {
     }
 
     for (path, kind) in &masks.entries {
-        // Verify target exists; fail closed if a required carve-out target cannot be masked.
+        // Inspect the target without following symlinks: a symlink (including a dangling one) at a
+        // carve-out path must fail closed rather than masking an attacker-chosen target or
+        // silently skipping via ENOENT.
         let mut st = MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::stat(path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        // SAFETY: valid C string and writable stat buffer.
+        if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENOENT) {
                 continue;
             }
             return Err(err);
         }
+        // SAFETY: lstat succeeded.
+        let st = unsafe { st.assume_init() };
+        let file_type = st.st_mode & libc::S_IFMT;
+        if file_type == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let is_dir = file_type == libc::S_IFDIR;
+
         match kind {
             MaskKind::ReadOnlyBind => {
+                let bind_flags = if is_dir {
+                    libc::MS_BIND | libc::MS_REC
+                } else {
+                    libc::MS_BIND
+                };
                 // SAFETY: valid C string path for self-bind mount.
                 if unsafe {
                     libc::mount(
                         path.as_ptr(),
                         path.as_ptr(),
                         std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REC,
+                        bind_flags,
                         std::ptr::null(),
                     )
                 } != 0
                 {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: remount the bind mount read-only.
+                // Preserve any locked mount flags (e.g. nosuid/nodev/noexec/noatime/relatime) so
+                // remounting read-only inside an unprivileged userns never fails with EPERM.
+                let mut sfs = MaybeUninit::<LinuxStatfs>::uninit();
+                let preserved =
+                    // SAFETY: valid C string and writable `LinuxStatfs` buffer for `SYS_statfs`.
+                    if unsafe { libc::syscall(libc::SYS_statfs, path.as_ptr(), sfs.as_mut_ptr()) }
+                        == 0
+                    {
+                        // SAFETY: SYS_statfs succeeded.
+                        let sfs = unsafe { sfs.assume_init() };
+                        (sfs.f_flags as libc::c_ulong) & PRESERVE_MOUNT_FLAGS
+                    } else {
+                        0
+                    };
+                // SAFETY: remount the bind mount read-only, preserving locked mount flags.
                 if unsafe {
                     libc::mount(
                         std::ptr::null(),
                         path.as_ptr(),
                         std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | preserved,
                         std::ptr::null(),
                     )
                 } != 0
@@ -796,21 +874,138 @@ fn apply_mount_masks(masks: &PreparedMasks) -> io::Result<()> {
                 }
             }
             MaskKind::EmptyTmpfs => {
-                // SAFETY: mount an empty read-only tmpfs over the denied subtree.
-                if unsafe {
-                    libc::mount(
-                        c"tmpfs".as_ptr(),
-                        path.as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                        c"size=0,mode=000".as_ptr().cast(),
-                    )
-                } != 0
-                {
-                    return Err(io::Error::last_os_error());
+                if is_dir {
+                    // SAFETY: mount an empty read-only tmpfs over the denied directory subtree.
+                    if unsafe {
+                        libc::mount(
+                            c"tmpfs".as_ptr(),
+                            path.as_ptr(),
+                            c"tmpfs".as_ptr(),
+                            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                            c"size=0,mode=000".as_ptr().cast(),
+                        )
+                    } != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    mask_non_dir_inaccessible_raw(path)?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Fork-safe masking of a denied non-directory (regular file, FIFO, etc.): creates a zero-byte
+/// `mode=0000` regular file inside a detached, invisible in-memory `tmpfs`, bind-mounts it onto
+/// `target` via Linux's mount API (`fsopen`/`fsconfig`/`fsmount`/`open_tree`/`move_mount`), and
+/// remounts it read-only. Leaves zero footprint on the host filesystem.
+fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
+    // SAFETY: valid C string and flags for `fsopen`.
+    let fs_fd = unsafe { libc::syscall(SYS_FSOPEN, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) };
+    if fs_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fs_fd = fs_fd as i32;
+    let cfg_rc = unsafe {
+        libc::syscall(
+            SYS_FSCONFIG,
+            fs_fd,
+            FSCONFIG_CMD_CREATE,
+            std::ptr::null::<libc::c_char>(),
+            std::ptr::null::<libc::c_void>(),
+            0i32,
+        )
+    };
+    if cfg_rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fs_fd) };
+        return Err(err);
+    }
+    let mnt_fd = unsafe {
+        libc::syscall(
+            SYS_FSMOUNT,
+            fs_fd,
+            FSMOUNT_CLOEXEC,
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+        )
+    };
+    unsafe { libc::close(fs_fd) };
+    if mnt_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mnt_fd = mnt_fd as i32;
+
+    // Create a zero-byte mode-0000 file inside the detached tmpfs.
+    let file_fd = unsafe {
+        libc::openat(
+            mnt_fd,
+            c"denied".as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o000 as libc::c_uint,
+        )
+    };
+    if file_fd < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(mnt_fd) };
+        return Err(err);
+    }
+    let fchmod_rc = unsafe { libc::fchmod(file_fd, 0) };
+    unsafe { libc::close(file_fd) };
+    if fchmod_rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(mnt_fd) };
+        return Err(err);
+    }
+
+    let tree_fd = unsafe {
+        libc::syscall(
+            SYS_OPEN_TREE,
+            mnt_fd,
+            c"denied".as_ptr(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+        )
+    };
+    unsafe { libc::close(mnt_fd) };
+    if tree_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let tree_fd = tree_fd as i32;
+
+    // `MOVE_MOUNT_T_SYMLINKS` is intentionally omitted so the kernel refuses to follow a trailing
+    // symlink at `target` even if one raced in after `lstat`.
+    let move_rc = unsafe {
+        libc::syscall(
+            SYS_MOVE_MOUNT,
+            tree_fd,
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    };
+    unsafe { libc::close(tree_fd) };
+    if move_rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND
+                | libc::MS_REMOUNT
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1480,5 +1675,173 @@ mod tests {
             LandlockPlan::prepare(&compiled, 4, false),
             Err(LandlockPlanError::UnsupportedLimits)
         );
+    }
+
+    #[test]
+    fn multiple_deny_rules_under_runtime_dirs_are_all_masked() {
+        let compiled = CompiledPolicy {
+            fs: vec![
+                prefix(b"/tmp/work", AccessMode::READ),
+                prefix(b"/usr/bin/curl", AccessMode::DENY),
+                prefix(b"/usr/bin/wget", AccessMode::DENY),
+                prefix(b"/etc/ssl/private", AccessMode::DENY),
+                prefix(b"/etc/ssl/certs", AccessMode::DENY),
+            ],
+            ..CompiledPolicy::default()
+        };
+        let plan = LandlockPlan::prepare(&compiled, 4, true).unwrap();
+        let masked: Vec<&Path> = plan.mount_masks.iter().map(|m| m.path.as_path()).collect();
+        for want in [
+            Path::new("/usr/bin/curl"),
+            Path::new("/usr/bin/wget"),
+            Path::new("/etc/ssl/private"),
+            Path::new("/etc/ssl/certs"),
+        ] {
+            assert!(
+                masked.contains(&want),
+                "expected {} in mount_masks, got {masked:?}",
+                want.display()
+            );
+        }
+    }
+
+    #[test]
+    fn live_landlock_masks_denied_and_ro_regular_files_and_refuses_symlinks() {
+        let Some(abi) = probe_abi() else {
+            eprintln!("Landlock unavailable on this kernel; skipping live test");
+            return;
+        };
+        if !probe_userns() {
+            eprintln!("unprivileged userns restricted on this host; skipping live test");
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("bee-ll-filemask-{}", std::process::id()));
+        let work = base.join("work");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&work).unwrap();
+        let secret_file = work.join(".env");
+        let ro_file = work.join("locked.txt");
+        let ok_file = work.join("ok.txt");
+        std::fs::write(&secret_file, "TOP_SECRET=42\n").unwrap();
+        std::fs::write(&ro_file, "immutable-content\n").unwrap();
+
+        let compiled = CompiledPolicy {
+            fs: vec![
+                prefix(
+                    work.as_os_str().as_bytes(),
+                    AccessMode::READ.union(AccessMode::WRITE),
+                ),
+                prefix(secret_file.as_os_str().as_bytes(), AccessMode::DENY),
+                prefix(ro_file.as_os_str().as_bytes(), AccessMode::READ),
+            ],
+            ..CompiledPolicy::default()
+        };
+        let plan = LandlockPlan::prepare(&compiled, abi, true).unwrap();
+
+        // 1. Writing a sibling file inside `work` succeeds.
+        let status = plan
+            .command(
+                "/bin/sh",
+                &["-c".into(), format!("echo hi > {}", ok_file.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.success(), "write to sibling file must succeed");
+
+        // 2. Reading, writing, or unlinking the denied regular file fails and leaks nothing.
+        let read_secret = plan
+            .command("/bin/cat", &[secret_file.display().to_string()])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(
+            !read_secret.status.success(),
+            "reading denied regular file must fail"
+        );
+        assert!(
+            read_secret.stdout.is_empty(),
+            "denied regular file leaked bytes: {:?}",
+            String::from_utf8_lossy(&read_secret.stdout)
+        );
+        let write_secret = plan
+            .command(
+                "/bin/sh",
+                &["-c".into(), format!("echo pwn > {}", secret_file.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(
+            !write_secret.success(),
+            "writing denied regular file must fail"
+        );
+        let rm_secret = plan
+            .command("/bin/rm", &["-f".into(), secret_file.display().to_string()])
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(
+            !rm_secret.success(),
+            "unlinking denied regular file must fail"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&secret_file).unwrap(),
+            "TOP_SECRET=42\n",
+            "host secret file must remain untouched"
+        );
+
+        // 3. Reading the read-only regular file succeeds; writing to it fails.
+        let read_ro = plan
+            .command("/bin/cat", &[ro_file.display().to_string()])
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(read_ro.status.success(), "reading ro file must succeed");
+        assert_eq!(
+            String::from_utf8_lossy(&read_ro.stdout),
+            "immutable-content\n"
+        );
+        let write_ro = plan
+            .command(
+                "/bin/sh",
+                &["-c".into(), format!("echo nope > {}", ro_file.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(!write_ro.success(), "writing ro file must fail");
+
+        // 4. A symlink (valid or dangling) at a denied carve-out path must fail closed with ELOOP.
+        let symlink_target = base.join("outside.txt");
+        std::fs::write(&symlink_target, "outside\n").unwrap();
+        std::fs::remove_file(&secret_file).unwrap();
+        std::os::unix::fs::symlink(&symlink_target, &secret_file).unwrap();
+        let err = plan
+            .command("/bin/true", &[])
+            .unwrap()
+            .status()
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "symlink at carve-out target must fail closed with ELOOP, got {err:?}"
+        );
+
+        // Dangling symlink must ALSO fail closed with ELOOP (never silently skipped as ENOENT).
+        std::fs::remove_file(&symlink_target).unwrap();
+        let err = plan
+            .command("/bin/true", &[])
+            .unwrap()
+            .status()
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "dangling symlink at carve-out target must fail closed with ELOOP, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

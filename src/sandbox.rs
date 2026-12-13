@@ -1719,7 +1719,7 @@ impl Sandbox {
                 let procs = bee_userspace::cgroup::procs_path_c(&path)?;
                 let join = move || bee_userspace::cgroup::raw_join_self(&procs);
                 let mut cmd = hardened_command(program, args, Some(join))?;
-                self.child_env().apply(&mut cmd, None)?;
+                self.child_env().apply_with_extra_env(&mut cmd, None, &[])?;
                 Ok(cmd)
             })();
             return match result {

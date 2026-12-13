@@ -31,7 +31,7 @@ impl Driver {
         } else {
             None
         };
-        let runtime = fingerprint(&(
+        let base = (
             system,
             model.id(),
             codemode::schemas(registry),
@@ -41,7 +41,20 @@ impl Driver {
             ),
             enforced,
             policy,
-        ))?;
+        );
+        // Whether each plugin is a script or a subprocess decides how its calls are journaled, and
+        // the schemas alone cannot tell them apart. Added only when plugins are registered, so a
+        // session without plugins keeps the fingerprint it was saved with.
+        let plugins: Vec<(String, bool)> = registry
+            .registered_names()
+            .into_iter()
+            .filter_map(|n| registry.plugin(&n).map(|p| (n, p.is_script())))
+            .collect();
+        let runtime = if plugins.is_empty() {
+            fingerprint(&base)?
+        } else {
+            fingerprint(&(base, plugins))?
+        };
         if let Some(report) = self.begin(request, text, system, limits, runtime).await? {
             self.replay_report(&report, registry, output)?;
             return Ok((report, self.journal().conversation.conversation().clone()));

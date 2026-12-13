@@ -701,3 +701,34 @@ async fn a_completed_subprocess_child_replaced_by_a_script_is_refused_on_resume(
     );
     assert_eq!(count.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_direct_subprocess_call_replaced_by_a_script_is_refused_on_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(root.path(), TWICE);
+    make_subprocess(&dir, r#"echo '{"content":"from subprocess"}'"#);
+    // Crash once the top-level subprocess call has completed, before it is delivered.
+    let crash = Arc::new(Crash {
+        point: "root",
+        fired: AtomicBool::new(false),
+    });
+    let session = open(root.path(), Some(crash)).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
+    assert!(run(&session, Some("go"), json!({}), &mut reg)
+        .await
+        .is_err());
+    drop(session);
+    std::fs::remove_file(dir.join("run")).unwrap();
+    std::fs::write(dir.join("tool.toml"), MANIFEST).unwrap();
+    std::fs::write(dir.join("main.ts"), TWICE).unwrap();
+    let resumed = open(root.path(), None).await;
+    let mut reg = registry(&resumed, &dir, Origin::User, count.clone(), Arc::default());
+    let result = run(&resumed, None, json!({}), &mut reg).await;
+    assert!(
+        matches!(result, Err(DriverError::Incompatible)),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}

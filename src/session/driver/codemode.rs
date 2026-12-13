@@ -441,6 +441,21 @@ impl Driver {
             script_scope(registry, &cursor.outer)?;
         }
         if self.active().scripts.is_empty() {
+            // An operation already admitted for this call must have been admitted as a script,
+            // checked before recovery touches it.
+            if let Some(op) = self
+                .active()
+                .step
+                .operation()
+                .and_then(|id| self.state.committed().operation(id))
+            {
+                if op.spec.kind != WorkKind::Tool
+                    || op.spec.name != outer.name
+                    || op.spec.recovery != RecoveryPolicy::Reconcile
+                {
+                    return Err(DriverError::Incompatible);
+                }
+            }
             // A plugin's own timeout shortens the call's.
             let timeout_ms = registry
                 .plugin(&outer.name)

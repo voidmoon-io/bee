@@ -137,6 +137,7 @@ impl AgentStageExecutor for RecordingAgentExecutor {
             error: None,
             transcript_path: None,
             feedback: Vec::new(),
+            exit_gate_unmet: Vec::new(),
         })
     }
 }
@@ -1134,5 +1135,735 @@ output_schema = {{ type = "object", required = ["done"], properties = {{ done = 
             .unwrap()
             .contains("RULE-XYZ: always cite receipts."),
         "project_guidance = true must inject workdir AGENTS.md into stage system prompt"
+    );
+}
+
+/// Records the arguments every call arrives with.
+struct RecordingArgsTool {
+    seen: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+#[async_trait]
+impl Tool for RecordingArgsTool {
+    fn name(&self) -> &'static str {
+        "read_file"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "read_file".into(),
+            description: "Argument recording stub".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    async fn call(&self, args: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        self.seen.lock().unwrap().push(args);
+        ToolResult::ok(json!({ "ok": true }).to_string())
+    }
+}
+
+#[tokio::test]
+async fn foreach_item_containing_a_placeholder_reaches_the_tool_as_literal_text() {
+    // An upstream stage's output (attacker-influenceable) names a runtime input. Substitution is
+    // single-pass, so the tool gets the literal `{{input.token}}`, never the input's value.
+    let dir = tempfile::tempdir().unwrap();
+    let wf_toml = r#"
+version = 1
+name = "single-pass-wf"
+entry = "discover"
+max_turns = 4
+timeout_secs = 60
+
+[inputs.token]
+type = "string"
+required = true
+
+[stages.discover]
+kind = "deterministic"
+tool = "search"
+args = { pattern = "x" }
+
+[[stages.discover.transitions]]
+when = "completed"
+to = "fan"
+
+[stages.fan]
+kind = "deterministic"
+foreach = "discover.targets"
+tool = "read_file"
+args = { path = "dir/{{item}}", whole = "{{item}}", own = "{{input.token}}" }
+"#;
+    let spec = WorkflowSpec::from_toml(wf_toml).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(ListTargetsTool {
+        calls: Arc::new(AtomicUsize::new(0)),
+        targets: vec!["{{input.token}}".to_string()],
+    }));
+    reg.insert(Box::new(RecordingArgsTool { seen: seen.clone() }));
+
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.insert("token".to_string(), json!("SECRET-TOKEN"));
+    let report = run_workflow(
+        &spec,
+        &WorkflowRunOptions {
+            workflow_dir: dir.path().to_path_buf(),
+            inputs,
+            validate_opts: ValidateOptions {
+                skip_policy_compile: true,
+            },
+            deterministic_registry: Some(Arc::new(reg)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, WorkflowRunStatus::Completed);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["path"], "dir/{{input.token}}");
+    assert_eq!(seen[0]["whole"], "{{input.token}}");
+    // The template's own placeholder is still resolved.
+    assert_eq!(seen[0]["own"], "SECRET-TOKEN");
+    assert!(!seen[0]["path"].as_str().unwrap().contains("SECRET-TOKEN"));
+}
+
+#[tokio::test]
+async fn policy_root_defaults_to_the_workflow_dir_and_follows_an_explicit_workdir() {
+    // `:project_root` in a stage policy is the session's project root. Unless a workdir is set
+    // explicitly it must be the workflow directory, not wherever the process was started; the
+    // tools' cwd still defaults to the caller's cwd.
+    let dir = tempfile::tempdir().unwrap();
+    let wf_dir = dir.path().join("wf");
+    let explicit = dir.path().join("explicit");
+    let stage_dir = dir.path().join("stage-dir");
+    for d in [&wf_dir, &explicit, &stage_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let cwd = std::env::current_dir().unwrap();
+    assert_ne!(cwd, wf_dir);
+
+    let run = |toml: String, cli_workdir: Option<std::path::PathBuf>| {
+        let wf_dir = wf_dir.clone();
+        async move {
+            let spec = WorkflowSpec::from_toml(&toml).unwrap();
+            let agent = RecordingAgentExecutor::new();
+            run_workflow(
+                &spec,
+                &WorkflowRunOptions {
+                    workflow_dir: wf_dir,
+                    workdir: cli_workdir,
+                    validate_opts: ValidateOptions {
+                        skip_policy_compile: true,
+                    },
+                    agent_executor: Some(agent.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let seen = agent.seen_inputs.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            (seen[0].policy_root.clone(), seen[0].workdir.clone())
+        }
+    };
+    let wf = |workflow_extra: &str, stage_extra: &str| {
+        format!(
+            "version = 1\nname = \"root-wf\"\nentry = \"review\"\nmax_turns = 4\n\
+             timeout_secs = 60\n{workflow_extra}\n[stages.review]\nkind = \"agent\"\n\
+             task = \"t\"\n{stage_extra}"
+        )
+    };
+
+    // No workdir anywhere: the root is the workflow directory; tools run in the caller's cwd.
+    let (root, workdir) = run(wf("", ""), None).await;
+    assert_eq!(root, wf_dir, "policy root must not be the caller's cwd");
+    assert_eq!(workdir, cwd);
+
+    // CLI `--workdir`, `[workflow].workdir` and a stage `workdir` each move both.
+    let (root, workdir) = run(wf("", ""), Some(explicit.clone())).await;
+    assert_eq!((root, workdir), (explicit.clone(), explicit.clone()));
+
+    let (root, workdir) = run(wf(&format!("workdir = {explicit:?}\n"), ""), None).await;
+    assert_eq!((root, workdir), (explicit.clone(), explicit.clone()));
+
+    let (root, workdir) = run(wf("", &format!("workdir = {stage_dir:?}\n")), None).await;
+    assert_eq!((root, workdir), (stage_dir.clone(), stage_dir.clone()));
+}
+
+fn finish_call(id: &str, summary: &str) -> bee::provider::ToolCall {
+    bee::provider::ToolCall {
+        id: id.into(),
+        name: "finish".into(),
+        arguments: json!({ "outcome": "completed", "summary": summary }),
+        signature: None,
+    }
+}
+
+async fn run_live_stage(
+    wf_toml: &str,
+    turns: Vec<bee::provider::Turn>,
+) -> Result<bee::workflow::WorkflowRunReport, WorkflowRunError> {
+    use bee::provider::mock_model::MockModel;
+    use bee::workflow::LiveAgentExecutor;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("notes.txt"), "notes").unwrap();
+    let spec = WorkflowSpec::from_toml(wf_toml).unwrap();
+    let executor = Arc::new(LiveAgentExecutor::new(
+        Arc::new(MockModel::scripted(turns)),
+        bee::session::Enforcement::Host,
+        vec![],
+    ));
+    run_workflow(
+        &spec,
+        &WorkflowRunOptions {
+            workflow_dir: dir.path().to_path_buf(),
+            workdir: Some(dir.path().to_path_buf()),
+            validate_opts: ValidateOptions {
+                skip_policy_compile: true,
+            },
+            agent_executor: Some(executor),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+fn text_and_calls(text: &str, calls: Vec<bee::provider::ToolCall>) -> bee::provider::Turn {
+    let mut turn = bee::provider::Turn::calls(calls);
+    turn.text = Some(text.to_string());
+    turn
+}
+
+fn read_notes(id: &str) -> bee::provider::ToolCall {
+    bee::provider::ToolCall {
+        id: id.into(),
+        name: "read_file".into(),
+        arguments: json!({ "path": "notes.txt" }),
+        signature: None,
+    }
+}
+
+const FINISH_STAGE_WF: &str = r#"
+version = 1
+name = "finish-output-wf"
+entry = "review"
+max_turns = 8
+timeout_secs = 60
+
+[stages.review]
+kind = "agent"
+tools = ["read_file"]
+finish = true
+task = "Review."
+output_schema = { type = "object", required = ["ok"], properties = { ok = "boolean" } }
+"#;
+
+#[tokio::test]
+async fn a_stage_that_ends_through_finish_outputs_its_summary_not_earlier_prose() {
+    // Prose in an earlier turn, then `finish` with no text: the summary is the output.
+    let report = run_live_stage(
+        FINISH_STAGE_WF,
+        vec![
+            text_and_calls("Let me read the files.", vec![read_notes("r1")]),
+            bee::provider::Turn::calls(vec![finish_call("f1", r#"{"ok": true}"#)]),
+        ],
+    )
+    .await
+    .expect("stale prose must not fail the output_schema check");
+    assert_eq!(report.status, WorkflowRunStatus::Completed);
+    assert_eq!(report.outputs["review"], json!({ "ok": true }));
+
+    // Prose in the finishing turn itself ("Done.") does not replace the summary either, even
+    // when that prose holds JSON of its own.
+    let report = run_live_stage(
+        FINISH_STAGE_WF,
+        vec![
+            text_and_calls(r#"Plan: {"ok": false}"#, vec![read_notes("r1")]),
+            text_and_calls("Done.", vec![finish_call("f1", r#"{"ok": true}"#)]),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outputs["review"], json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn a_stage_without_finish_outputs_the_final_turns_text_only() {
+    let wf = r#"
+version = 1
+name = "prose-output-wf"
+entry = "review"
+max_turns = 8
+timeout_secs = 60
+
+[stages.review]
+kind = "agent"
+tools = ["read_file"]
+task = "Review."
+"#;
+    // The JSON in turn 1 is stale: the final turn's prose is the output.
+    let report = run_live_stage(
+        wf,
+        vec![
+            text_and_calls(r#"{"stale": true}"#, vec![read_notes("r1")]),
+            bee::provider::Turn::text("all done"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outputs["review"], json!({ "text": "all done" }));
+
+    // A final turn with no text does not fall back to the earlier turn's JSON.
+    let report = run_live_stage(
+        wf,
+        vec![
+            text_and_calls(r#"{"stale": true}"#, vec![read_notes("r1")]),
+            bee::provider::Turn::calls(Vec::new()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outputs["review"], json!({ "text": "" }));
+}
+
+#[tokio::test]
+async fn an_unmet_exit_gate_fails_the_stage_and_is_recorded_for_routing() {
+    std::env::set_var("BEE_FEEDBACK_REPO", "off");
+    let wf = r#"
+version = 1
+name = "unmet-gate-wf"
+entry = "review"
+max_turns = 8
+timeout_secs = 60
+
+[stages.review]
+kind = "agent"
+tools = ["read_file", "feedback"]
+required_tools = ["feedback"]
+task = "Review, then send feedback."
+
+[[stages.review.transitions]]
+when = "failed"
+to = "blocked"
+"#;
+    // The model never calls `feedback`: two reminders, then the episode gives up.
+    let report = run_live_stage(
+        wf,
+        vec![
+            bee::provider::Turn::calls(vec![read_notes("r1")]),
+            bee::provider::Turn::text(r#"{"ok": true}"#),
+            bee::provider::Turn::text(r#"{"ok": true}"#),
+            bee::provider::Turn::text(r#"{"ok": true}"#),
+            bee::provider::Turn::text("must not be reached"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let stage = &report.stages[0];
+    assert_eq!(stage.llm_calls, 4, "the give-up stays bounded");
+    assert_eq!(stage.status, StageStatus::Failed);
+    assert_eq!(stage.exit_gate_unmet, vec!["feedback".to_string()]);
+    let error = stage.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("exit gate unmet") && error.contains("feedback"),
+        "{error}"
+    );
+    // Routing reacted to the non-success status instead of proceeding to `done`.
+    assert_eq!(stage.next_target, "blocked");
+    assert_eq!(report.status, WorkflowRunStatus::Blocked);
+    // And the run report carries it.
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["stages"][0]["exit_gate_unmet"], json!(["feedback"]));
+}
+
+/// Runs a one-agent-stage workflow under the recording executor and returns the policy root and
+/// tool cwd the stage was handed, or the run's error.
+async fn stage_dirs_for(
+    wf_dir: &std::path::Path,
+    toml: &str,
+    cli_workdir: Option<&std::path::Path>,
+    ceiling: bool,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), WorkflowRunError> {
+    let spec = WorkflowSpec::from_toml(toml).unwrap();
+    let agent = RecordingAgentExecutor::new();
+    let parent_policy = ceiling.then(|| {
+        bee_core::Policy::from_toml(
+            "[policy]\nname = 'ceiling'\n[policy.filesystem]\n\":project_root\" = \"write\"\n",
+        )
+        .unwrap()
+    });
+    let result = run_workflow(
+        &spec,
+        &WorkflowRunOptions {
+            workflow_dir: wf_dir.to_path_buf(),
+            workdir: cli_workdir.map(std::path::Path::to_path_buf),
+            parent_policy,
+            validate_opts: ValidateOptions {
+                skip_policy_compile: true,
+            },
+            agent_executor: Some(agent.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let seen = agent.seen_inputs.lock().unwrap();
+    match result {
+        Ok(_) => Ok((seen[0].policy_root.clone(), seen[0].workdir.clone())),
+        Err(e) => {
+            assert!(seen.is_empty(), "a rejected run must not start a stage");
+            Err(e)
+        }
+    }
+}
+
+fn root_wf(workflow_extra: &str, stage_extra: &str) -> String {
+    format!(
+        "version = 1\nname = \"root-wf\"\nentry = \"review\"\nmax_turns = 4\n\
+         timeout_secs = 60\n{workflow_extra}\n[stages.review]\nkind = \"agent\"\n\
+         task = \"t\"\n{stage_extra}"
+    )
+}
+
+#[tokio::test]
+async fn a_workflow_cannot_move_project_root_outside_the_operators_root() {
+    // The operator ran `bee workflow run --policy ceiling.toml --workdir <repo>`. The ceiling's
+    // `:project_root` (and the protected `.git`/`.bee` under it) must expand against <repo>, so
+    // a workflow or stage `workdir` that leaves <repo> is refused before anything runs.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let wf_dir = base.join("wf");
+    let repo = base.join("repo");
+    let sub = repo.join("sub");
+    let outside = base.join("outside");
+    for d in [&wf_dir, &sub, &outside] {
+        fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, repo.join("link")).unwrap();
+
+    let rejected = |result: Result<_, WorkflowRunError>, what: &str| match result {
+        Err(WorkflowRunError::Validation(errors)) => {
+            assert!(
+                errors.iter().any(|e| e.contains("operator's root")),
+                "{what}: {errors:?}"
+            );
+        }
+        other => panic!("{what}: expected a validation error, got {other:?}"),
+    };
+
+    // Ceiling and `--workdir`: every way of leaving the root is refused.
+    for (what, wf) in [
+        ("stage workdir = /", root_wf("", "workdir = \"/\"\n")),
+        (
+            "stage workdir = / under a workflow workdir",
+            root_wf("workdir = \"sub\"\n", "workdir = \"/\"\n"),
+        ),
+        (
+            "absolute stage workdir elsewhere",
+            root_wf("", &format!("workdir = {outside:?}\n")),
+        ),
+        (
+            "stage workdir with ..",
+            root_wf("", "workdir = \"../outside\"\n"),
+        ),
+        (
+            "stage workdir through a symlink",
+            root_wf("", "workdir = \"link\"\n"),
+        ),
+        (
+            "stage workdir that does not exist",
+            root_wf("", "workdir = \"missing\"\n"),
+        ),
+    ] {
+        rejected(stage_dirs_for(&wf_dir, &wf, Some(&repo), true).await, what);
+    }
+
+    // A workdir inside the root is accepted: tools start there, and `:project_root` stays the
+    // operator's root.
+    let (root, workdir) = stage_dirs_for(
+        &wf_dir,
+        &root_wf("", "workdir = \"sub\"\n"),
+        Some(&repo),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!((root, workdir), (repo.clone(), sub.clone()));
+    let (root, workdir) = stage_dirs_for(&wf_dir, &root_wf("", ""), Some(&repo), true)
+        .await
+        .unwrap();
+    assert_eq!((root, workdir), (repo.clone(), repo.clone()));
+    // `--workdir` replaces `[workflow].workdir`: one pointing elsewhere has no effect.
+    let (root, workdir) = stage_dirs_for(
+        &wf_dir,
+        &root_wf("workdir = \"/\"\n", ""),
+        Some(&repo),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!((root, workdir), (repo.clone(), repo.clone()));
+
+    // `--workdir` without a ceiling is a boundary too; inside it the root follows the stage.
+    rejected(
+        stage_dirs_for(
+            &wf_dir,
+            &root_wf("", "workdir = \"/\"\n"),
+            Some(&repo),
+            false,
+        )
+        .await,
+        "--workdir alone",
+    );
+    let (root, workdir) = stage_dirs_for(
+        &wf_dir,
+        &root_wf("", "workdir = \"sub\"\n"),
+        Some(&repo),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((root, workdir), (sub.clone(), sub.clone()));
+
+    // A ceiling without `--workdir`: the operator's root is the workflow directory.
+    rejected(
+        stage_dirs_for(&wf_dir, &root_wf("workdir = \"/\"\n", ""), None, true).await,
+        "ceiling alone",
+    );
+    let (root, _) = stage_dirs_for(&wf_dir, &root_wf("", ""), None, true)
+        .await
+        .unwrap();
+    assert_eq!(root, wf_dir);
+
+    // Neither: the workflow file is the trusted input and may point anywhere, as before.
+    let (root, workdir) = stage_dirs_for(
+        &wf_dir,
+        &root_wf(&format!("workdir = {outside:?}\n"), ""),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((root, workdir), (outside.clone(), outside.clone()));
+}
+
+#[test]
+fn validation_compiles_each_stage_policy_against_its_policy_root() {
+    // A stage whose policy root cannot be resolved must fail validation, before any stage has
+    // run. Compiling against the caller's cwd (always resolvable) would let it through.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("stage.toml"),
+        "[policy]\nname = 'stage'\n[policy.filesystem]\n\":project_root\" = \"read\"\n",
+    )
+    .unwrap();
+    let wf = |workdir: &str| {
+        format!(
+            "version = 1\nname = \"compile-root\"\nentry = \"a\"\n\
+             [stages.a]\nkind = \"agent\"\ntask = \"t\"\npolicy = \"stage.toml\"\n\
+             workdir = \"{workdir}\"\n"
+        )
+    };
+    let validate = |workdir: &str| {
+        let spec = WorkflowSpec::from_toml(&wf(workdir)).unwrap();
+        bee::workflow::validate_workflow(&spec, root, None, &ValidateOptions::default())
+    };
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    validate("src").expect("a resolvable policy root compiles");
+
+    let errors = validate("gone/../nowhere").unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("stage 'a' policy root") && e.contains("cannot be resolved")),
+        "{errors:?}"
+    );
+}
+
+/// Item 0 ends with its exit gate unmet, the next call crashes the run, later calls succeed.
+struct CrashAfterAFailedItem {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl AgentStageExecutor for CrashAfterAFailedItem {
+    async fn run_agent_stage(&self, _input: AgentStageInput) -> Result<AgentStageOutput, String> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 1 {
+            return Err("simulated crash".into());
+        }
+        Ok(AgentStageOutput {
+            status: StageStatus::Completed,
+            output: json!({ "n": n }),
+            llm_calls: 1,
+            tool_calls: 0,
+            usage: None,
+            duration_ms: 1,
+            error: None,
+            transcript_path: None,
+            feedback: Vec::new(),
+            exit_gate_unmet: if n == 0 {
+                vec!["feedback".into()]
+            } else {
+                Vec::new()
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn resuming_a_foreach_stage_remembers_the_items_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = WorkflowStore::open(dir.path().join("checkpoints")).unwrap();
+    let spec = WorkflowSpec::from_toml(
+        r#"
+version = 1
+name = "foreach-resume"
+entry = "discover"
+max_turns = 10
+timeout_secs = 60
+
+[stages.discover]
+kind = "deterministic"
+tool = "search"
+
+[[stages.discover.transitions]]
+when = "completed"
+to = "analyze"
+
+[stages.analyze]
+kind = "agent"
+task = "Analyze."
+foreach = "discover.targets"
+max_concurrent = 1
+"#,
+    )
+    .unwrap();
+    let reg = Arc::new(ToolRegistry::new().with(Box::new(ListTargetsTool {
+        calls: Arc::new(AtomicUsize::new(0)),
+        targets: vec!["a.rs".into(), "b.rs".into()],
+    })));
+    let agent = Arc::new(CrashAfterAFailedItem {
+        calls: AtomicUsize::new(0),
+    });
+    let opts = |run_id: &str, resume: bool| WorkflowRunOptions {
+        workflow_dir: dir.path().to_path_buf(),
+        validate_opts: ValidateOptions {
+            skip_policy_compile: true,
+        },
+        checkpoint_store: Some(store.clone()),
+        run_id: Some(run_id.into()),
+        resume,
+        agent_executor: Some(agent.clone()),
+        deterministic_registry: Some(reg.clone()),
+        ..Default::default()
+    };
+
+    // Item 0 fails its exit gate and is checkpointed; item 1 takes the run down.
+    let crashed = run_workflow(&spec, &opts("foreach-1", false)).await;
+    assert!(matches!(crashed, Err(WorkflowRunError::Stage { .. })));
+    let checkpoint = store.load("foreach-1").unwrap();
+    assert_eq!(checkpoint.foreach_partial["analyze"].len(), 1);
+
+    // A copy as an older bee wrote it: item outputs only, no per-item status.
+    let mut legacy = checkpoint.clone();
+    legacy.run_id = "foreach-legacy".into();
+    legacy.foreach_items.clear();
+    store.save(&legacy).unwrap();
+
+    // Resume: item 0 is not re-run, item 1 completes, and the stage is still `failed`.
+    let resumed = run_workflow(&spec, &opts("foreach-1", true)).await.unwrap();
+    assert_eq!(agent.calls.load(Ordering::SeqCst), 3);
+    let analyze = &resumed.stages[1];
+    assert_eq!(analyze.stage_id, "analyze");
+    assert_eq!(analyze.status, StageStatus::Failed);
+    assert_eq!(analyze.exit_gate_unmet, vec!["feedback".to_string()]);
+    assert!(
+        analyze
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exit gate unmet"),
+        "{:?}",
+        analyze.error
+    );
+    assert_eq!(analyze.output, json!([{ "n": 0 }, { "n": 2 }]));
+    assert_eq!(analyze.llm_calls, 2, "the checkpointed item's calls count");
+    assert_eq!(resumed.status, WorkflowRunStatus::Failed);
+
+    // A checkpoint without per-item status still loads; its items count as completed.
+    let resumed = run_workflow(&spec, &opts("foreach-legacy", true))
+        .await
+        .unwrap();
+    assert_eq!(resumed.stages[1].status, StageStatus::Completed);
+    assert_eq!(resumed.stages[1].output, json!([{ "n": 0 }, { "n": 3 }]));
+    assert_eq!(resumed.status, WorkflowRunStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_live_agent_stage_session_is_rooted_at_the_workflow_dir_by_default() {
+    // The recording executor only shows what the runner computed. Here the real executor builds
+    // the stage session: `project_guidance` reads AGENTS.md from the session's project root, so
+    // the marker reaches the model only if that root is the workflow directory. With no workdir
+    // set, the tools' cwd is the caller's cwd, which has no such marker.
+    use bee::provider::mock_model::MockModel;
+    use bee::workflow::LiveAgentExecutor;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("AGENTS.md"),
+        "ROOT-MARKER-7391: guidance from the workflow directory.\n",
+    )
+    .unwrap();
+    let spec = WorkflowSpec::from_toml(
+        r#"
+version = 1
+name = "live-root"
+entry = "a"
+max_turns = 4
+timeout_secs = 60
+project_guidance = true
+finish = true
+
+[stages.a]
+kind = "agent"
+tools = ["read_file"]
+task = "Finish."
+"#,
+    )
+    .unwrap();
+    let seen_sys = Arc::new(Mutex::new(String::new()));
+    let seen_sys_c = seen_sys.clone();
+    let model = Arc::new(MockModel::from_fn(move |convo| {
+        *seen_sys_c.lock().unwrap() = convo.system.clone();
+        bee::provider::Turn::calls(vec![finish_call("f1", "done")])
+    }));
+    let report = run_workflow(
+        &spec,
+        &WorkflowRunOptions {
+            workflow_dir: dir.path().to_path_buf(),
+            validate_opts: ValidateOptions {
+                skip_policy_compile: true,
+            },
+            agent_executor: Some(Arc::new(LiveAgentExecutor::new(
+                model,
+                bee::session::Enforcement::Host,
+                vec![],
+            ))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, WorkflowRunStatus::Completed);
+    assert!(
+        seen_sys.lock().unwrap().contains("ROOT-MARKER-7391"),
+        "the stage session's project root must be the workflow directory"
     );
 }

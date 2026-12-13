@@ -469,6 +469,11 @@ pub struct EpisodeTranscript {
     /// What the lessons ledger did for this episode (harness-factory 04). Absent when it did nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lessons: Option<LessonsRecord>,
+    /// `Scenario::required_tools` that had still not succeeded when the episode ended in a success
+    /// status (`completed`, `no_tool_calls`, `finished (completed)`): the exit gate ran out of
+    /// reminders and let the run end anyway. Empty when the gate was met or does not apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_gate_unmet: Vec<String>,
 }
 
 /// What the lessons ledger did for an episode (harness-factory 04): the lessons injected before its
@@ -677,6 +682,7 @@ impl EpisodeTranscript {
             compactions: Vec::new(),
             summary_usage: None,
             sandbox_backend: None,
+            exit_gate_unmet: Vec::new(),
             lessons: None,
             http_scope: None,
             scenario_id,

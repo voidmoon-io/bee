@@ -723,7 +723,9 @@ pub fn probe_abi() -> Option<u32> {
 /// state keeps `bee check` honest: it answers whether a session can set up mount masks, not
 /// whether a fresh dumpable process could.
 pub fn probe_userns() -> bool {
+    // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
     let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` is a side-effect-free syscall with no preconditions.
     let gid = unsafe { libc::getegid() };
     let uid_map = format!("{uid} {uid} 1\n");
     let gid_map = format!("{gid} {gid} 1\n");
@@ -736,12 +738,14 @@ pub fn probe_userns() -> bool {
     if pid == 0 {
         // SAFETY: PR_SET_DUMPABLE takes one integer argument; the rest are ignored.
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            // SAFETY: async-signal-safe termination of the forked probe child.
             unsafe { libc::_exit(1) };
         }
         let code = match setup_userns_raw(uid_map.as_bytes(), gid_map.as_bytes()) {
             Ok(()) => 0,
             Err(_) => 1,
         };
+        // SAFETY: async-signal-safe termination of the forked probe child.
         unsafe { libc::_exit(code) };
     }
 
@@ -770,7 +774,9 @@ fn prepare_mount_masks(masks: &[MountMask]) -> io::Result<Option<PreparedMasks>>
     if masks.is_empty() {
         return Ok(None);
     }
+    // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
     let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` is a side-effect-free syscall with no preconditions.
     let gid = unsafe { libc::getegid() };
     let mut entries = Vec::with_capacity(masks.len());
     for m in masks {
@@ -908,6 +914,7 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let fs_fd = fs_fd as i32;
+    // SAFETY: `fs_fd` is an open fsopen context; `FSCONFIG_CMD_CREATE` ignores null key/value pointers.
     let cfg_rc = unsafe {
         libc::syscall(
             SYS_FSCONFIG,
@@ -920,9 +927,11 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
     };
     if cfg_rc != 0 {
         let err = io::Error::last_os_error();
+        // SAFETY: `fs_fd` is owned by this function and closed on error exit.
         unsafe { libc::close(fs_fd) };
         return Err(err);
     }
+    // SAFETY: `fs_fd` is a finalized fsopen context ready to be instantiated with `fsmount`.
     let mnt_fd = unsafe {
         libc::syscall(
             SYS_FSMOUNT,
@@ -931,6 +940,7 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
             MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
         )
     };
+    // SAFETY: `fs_fd` is owned by this function and no longer needed after `fsmount`.
     unsafe { libc::close(fs_fd) };
     if mnt_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -938,6 +948,7 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
     let mnt_fd = mnt_fd as i32;
 
     // Create a zero-byte mode-0000 file inside the detached tmpfs.
+    // SAFETY: `mnt_fd` is an open detached mount fd and `c"denied"` is a valid NUL-terminated name.
     let file_fd = unsafe {
         libc::openat(
             mnt_fd,
@@ -948,17 +959,22 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
     };
     if file_fd < 0 {
         let err = io::Error::last_os_error();
+        // SAFETY: `mnt_fd` is owned by this function and closed on error exit.
         unsafe { libc::close(mnt_fd) };
         return Err(err);
     }
+    // SAFETY: `file_fd` is an open regular file descriptor in our private tmpfs.
     let fchmod_rc = unsafe { libc::fchmod(file_fd, 0) };
+    // SAFETY: `file_fd` is owned by this function and closed once permissions are set.
     unsafe { libc::close(file_fd) };
     if fchmod_rc != 0 {
         let err = io::Error::last_os_error();
+        // SAFETY: `mnt_fd` is owned by this function and closed on error exit.
         unsafe { libc::close(mnt_fd) };
         return Err(err);
     }
 
+    // SAFETY: `mnt_fd` is an open mount fd containing `"denied"`, cloned as a detached mount tree.
     let tree_fd = unsafe {
         libc::syscall(
             SYS_OPEN_TREE,
@@ -967,6 +983,7 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
             OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
         )
     };
+    // SAFETY: `mnt_fd` is owned by this function and no longer needed after `open_tree`.
     unsafe { libc::close(mnt_fd) };
     if tree_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -975,6 +992,7 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
 
     // `MOVE_MOUNT_T_SYMLINKS` is intentionally omitted so the kernel refuses to follow a trailing
     // symlink at `target` even if one raced in after `lstat`.
+    // SAFETY: `tree_fd` is an open detached mount fd, and `c""` / `target` are valid C strings.
     let move_rc = unsafe {
         libc::syscall(
             SYS_MOVE_MOUNT,
@@ -985,12 +1003,14 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
             MOVE_MOUNT_F_EMPTY_PATH,
         )
     };
+    // SAFETY: `tree_fd` is owned by this function and closed after `move_mount`.
     unsafe { libc::close(tree_fd) };
     if move_rc != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    if unsafe {
+    // SAFETY: `target` is a valid C string; `MS_BIND | MS_REMOUNT` accepts null source/fstype/data.
+    let remount_rc = unsafe {
         libc::mount(
             std::ptr::null(),
             target.as_ptr(),
@@ -1003,8 +1023,8 @@ fn mask_non_dir_inaccessible_raw(target: &std::ffi::CStr) -> io::Result<()> {
                 | libc::MS_NOEXEC,
             std::ptr::null(),
         )
-    } != 0
-    {
+    };
+    if remount_rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -1068,6 +1088,7 @@ fn raw_write_file(path: &std::ffi::CStr, data: &[u8]) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is open for writing and `data` is valid for `data.len()` bytes.
     let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
     let write_err = if written < 0 {
         Some(io::Error::last_os_error())
@@ -1076,6 +1097,7 @@ fn raw_write_file(path: &std::ffi::CStr, data: &[u8]) -> io::Result<()> {
     } else {
         None
     };
+    // SAFETY: `fd` is owned by this function and closed before returning.
     unsafe { libc::close(fd) };
     match write_err {
         Some(e) => Err(e),
@@ -1101,6 +1123,7 @@ fn add_proc_self_raw(ruleset_fd: i32, access: u64) -> io::Result<()> {
         allowed_access: access,
         parent_fd: fd,
     };
+    // SAFETY: `ruleset_fd` is an open Landlock ruleset and `attr` is a valid repr(C) struct.
     let rc = unsafe {
         libc::syscall(
             SYS_LANDLOCK_ADD_RULE,
@@ -1115,6 +1138,7 @@ fn add_proc_self_raw(ruleset_fd: i32, access: u64) -> io::Result<()> {
     } else {
         None
     };
+    // SAFETY: `fd` is owned by this function and closed after adding the rule.
     unsafe { libc::close(fd) };
     match err {
         Some(e) => Err(e),

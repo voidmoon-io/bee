@@ -495,19 +495,21 @@ pub fn procs_path_c(cgroup: &Path) -> io::Result<std::ffi::CString> {
 /// # Safety
 /// Must be called in a context where issuing raw syscalls is sound (e.g. a `pre_exec` child).
 pub fn raw_join_self(procs_path: &std::ffi::CStr) -> io::Result<()> {
-    // SAFETY: open/write/close are async-signal-safe; `procs_path` is a valid NUL-terminated path.
+    // SAFETY: `open` is async-signal-safe and `procs_path` is a valid NUL-terminated path.
+    let fd = unsafe { libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let buf = b"0\n";
+    // SAFETY: `write` is async-signal-safe; `fd` is open and `buf` is valid for `buf.len()` bytes.
+    let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+    let werr = io::Error::last_os_error();
+    // SAFETY: `close` is async-signal-safe and `fd` is owned by this function.
     unsafe {
-        let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let buf = b"0\n";
-        let n = libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len());
-        let werr = io::Error::last_os_error();
         libc::close(fd);
-        if n < 0 {
-            return Err(werr);
-        }
+    }
+    if n < 0 {
+        return Err(werr);
     }
     Ok(())
 }

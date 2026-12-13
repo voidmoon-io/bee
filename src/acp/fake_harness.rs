@@ -193,12 +193,16 @@ async fn run_script(
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                // SAFETY: setsid is async-signal-safe; it detaches the sleeper from our session.
-                unsafe {
-                    c.pre_exec(|| {
+                let pre_exec_fn = || {
+                    // SAFETY: `setsid` is async-signal-safe and detaches the sleeper from our session.
+                    unsafe {
                         libc::setsid();
-                        Ok(())
-                    });
+                    }
+                    Ok(())
+                };
+                // SAFETY: `pre_exec_fn` only invokes async-signal-safe `setsid` between fork and exec.
+                unsafe {
+                    c.pre_exec(pre_exec_fn);
                 }
                 match c.spawn() {
                     Ok(ch) => format!("fork_sleeper: pid {}", ch.id()),
@@ -292,6 +296,10 @@ async fn run_script(
             }
             "exit" => {
                 let _ = std::io::stderr().flush();
+                #[expect(
+                    clippy::exit,
+                    reason = "test-only ACP fake harness simulates an abrupt worker crash"
+                )]
                 std::process::exit(arg.as_i64().unwrap_or(3) as i32);
             }
             "stop" => {

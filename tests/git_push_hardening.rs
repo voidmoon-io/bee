@@ -291,9 +291,13 @@ fn askpass_binary_only_answers_for_exact_expected_github_repo() {
 
     let run_askpass = |prompt: &str, expected_url: &str, token: &str| -> (i32, String) {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let (read_end, write_end) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        // SAFETY: `pipe2` initializes `fds` on success; both descriptors are owned below.
+        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(pipe_rc, 0);
+        // SAFETY: `fds[0]` is a fresh owned descriptor returned by `pipe2`.
+        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is a fresh owned descriptor returned by `pipe2`.
+        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         {
             let mut w = std::fs::File::from(write_end);
             writeln!(w, "{token}").unwrap();
@@ -306,18 +310,28 @@ fn askpass_binary_only_answers_for_exact_expected_github_repo() {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        unsafe {
-            cmd.pre_exec(move || {
-                if rfd == ASKPASS_FD {
-                    let flags = libc::fcntl(rfd, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                } else if libc::dup2(rfd, ASKPASS_FD) < 0 {
+        let pre_exec_fn = move || {
+            if rfd == ASKPASS_FD {
+                // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live pipe descriptor `rfd`.
+                let flags = unsafe { libc::fcntl(rfd, libc::F_GETFD) };
+                if flags < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
-            });
+                // SAFETY: `fcntl(F_SETFD)` is async-signal-safe; clears CLOEXEC so the child inherits fd 3.
+                if unsafe { libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else {
+                // SAFETY: `dup2` is async-signal-safe; duplicates `rfd` onto `ASKPASS_FD` without CLOEXEC.
+                if unsafe { libc::dup2(rfd, ASKPASS_FD) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: `pre_exec_fn` only runs async-signal-safe `dup2`/`fcntl` syscalls between fork and exec.
+        unsafe {
+            cmd.pre_exec(pre_exec_fn);
         }
         let out = cmd.output().expect("spawn askpass");
         drop(read_end);

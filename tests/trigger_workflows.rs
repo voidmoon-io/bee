@@ -2964,10 +2964,9 @@ fn cli_trigger_watch_shuts_down_cleanly_on_sigterm() {
             }
         }
     }
-    assert_eq!(
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
+    // SAFETY: `child` is a live subprocess owned by this test and not yet reaped.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0);
 
     // Stderr closes when the daemon exits; a daemon that ignores the signal trips the timeout.
     while next_line(&mut seen).is_some() {}

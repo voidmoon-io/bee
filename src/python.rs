@@ -338,10 +338,12 @@ fn evaluate(request: Request) -> Result<Response, String> {
 pub fn worker_main(parent: u32) -> std::process::ExitCode {
     // Arm before reading or compiling untrusted input, then close the fork/exec parent-death race.
     #[cfg(target_os = "linux")]
-    unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
-            || libc::getppid() as u32 != parent
-        {
+    {
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` only configures the calling thread's parent-death signal.
+        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        // SAFETY: `getppid` is a side-effect-free syscall returning the current parent PID.
+        let ppid = unsafe { libc::getppid() };
+        if rc != 0 || ppid as u32 != parent {
             return std::process::ExitCode::FAILURE;
         }
     }

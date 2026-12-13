@@ -539,14 +539,16 @@ impl HookChildGuard {
     fn spawn(cmd: &mut tokio::process::Command, program: &str) -> Result<Self, String> {
         #[cfg(unix)]
         {
-            // SAFETY: `setpgid(0, 0)` is async-signal-safe and touches no Rust state.
+            let pre_exec_fn = || {
+                // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the hook into its own process group.
+                if unsafe { libc::setpgid(0, 0) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            // SAFETY: `pre_exec_fn` only invokes async-signal-safe `setpgid` and touches no Rust state.
             unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                cmd.pre_exec(pre_exec_fn);
             }
         }
         let child = cmd

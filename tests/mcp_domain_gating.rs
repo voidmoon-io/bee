@@ -121,5 +121,6 @@ async fn token_value_never_leaks_in_status() {
             "server {name} leaked the token in: {label}"
         );
     }
+    // SAFETY: single-threaded test cleanup for the unique test env var set above.
     unsafe { std::env::remove_var("BEE_TEST_MCP_TOKEN") };
 }

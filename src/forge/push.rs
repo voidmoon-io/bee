@@ -468,9 +468,10 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: fresh fds from pipe2, owned exactly once.
-    let (read_end, write_end) =
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: `fds[0]` is a fresh, owned descriptor returned by `pipe2`.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is a fresh, owned descriptor returned by `pipe2`.
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     {
         // A few copies cover git asking more than once; far below the pipe buffer.
         let mut w = std::fs::File::from(write_end);
@@ -492,21 +493,29 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
         .env(ASKPASS_MODE_ENV, "1")
         .env(ASKPASS_URL_ENV, &req.push_url)
         .stdin(std::process::Stdio::null());
-    // SAFETY: dup2 and fcntl are async-signal-safe. fd 3 ends up without CLOEXEC, so git and its
-    // https helper (which runs askpass) inherit it.
-    unsafe {
-        cmd.pre_exec(move || {
-            if rfd == ASKPASS_FD {
-                // dup2 onto itself is a no-op that keeps CLOEXEC: clear the flag instead.
-                let flags = libc::fcntl(rfd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if libc::dup2(rfd, ASKPASS_FD) < 0 {
+    let pre_exec_fn = move || {
+        if rfd == ASKPASS_FD {
+            // dup2 onto itself is a no-op that keeps CLOEXEC: clear the flag instead.
+            // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live pipe descriptor `rfd`.
+            let flags = unsafe { libc::fcntl(rfd, libc::F_GETFD) };
+            if flags < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(())
-        });
+            // SAFETY: `fcntl(F_SETFD)` is async-signal-safe; clears CLOEXEC so git inherits fd 3.
+            if unsafe { libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else {
+            // SAFETY: `dup2` is async-signal-safe; duplicates `rfd` onto `ASKPASS_FD` without CLOEXEC.
+            if unsafe { libc::dup2(rfd, ASKPASS_FD) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: `pre_exec_fn` only invokes async-signal-safe `dup2`/`fcntl` syscalls between fork and exec.
+    unsafe {
+        cmd.pre_exec(pre_exec_fn);
     }
     let output = cmd.output()?;
     drop(read_end);

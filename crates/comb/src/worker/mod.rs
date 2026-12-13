@@ -759,18 +759,18 @@ async fn fuzz_batch(
 fn take_fd3() -> Result<std::net::TcpListener, String> {
     use std::os::fd::FromRawFd;
     const FD: libc::c_int = 3;
-    // SAFETY: `sockaddr_in` is POD; `getsockname` writes at most `len` bytes into it.
-    let (family, addr) = unsafe {
-        let mut sa: libc::sockaddr_in = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        if libc::getsockname(FD, (&mut sa as *mut libc::sockaddr_in).cast(), &mut len) != 0 {
-            return Err(format!(
-                "fd 3 is not a socket: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        (sa.sin_family, u32::from_be(sa.sin_addr.s_addr))
-    };
+    // SAFETY: `sockaddr_in` is a C POD struct where all-zero bytes are a valid representation.
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `sa` is valid for `len` bytes and `getsockname` writes at most `len` bytes into it.
+    let rc = unsafe { libc::getsockname(FD, (&mut sa as *mut libc::sockaddr_in).cast(), &mut len) };
+    if rc != 0 {
+        return Err(format!(
+            "fd 3 is not a socket: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let (family, addr) = (sa.sin_family, u32::from_be(sa.sin_addr.s_addr));
     if family != libc::AF_INET as libc::sa_family_t {
         return Err("fd 3 is not an IPv4 socket".into());
     }

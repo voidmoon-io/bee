@@ -166,7 +166,9 @@ async fn kernel_child() {
 #[tokio::test]
 #[ignore = "requires root and BPF-LSM kernel; run in the VM"]
 async fn kernel_recovery_stops_detached_descendants_before_replacement() {
-    assert_eq!(unsafe { libc::geteuid() }, 0);
+    // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    assert_eq!(euid, 0);
     assert!(std::fs::read_to_string("/sys/kernel/security/lsm")
         .unwrap()
         .split(',')

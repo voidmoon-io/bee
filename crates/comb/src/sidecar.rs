@@ -976,19 +976,20 @@ impl Interceptor {
             Some(l) => l.as_raw_fd(),
             None => return Err("the proxy listener is closed".into()),
         };
-        // SAFETY: runs between fork and exec using only async-signal-safe syscalls (dup2, fcntl).
-        // fd 3 becomes the listener and is the only descriptor beyond stdio that survives exec:
-        // CLOEXEC is cleared on it alone.
+        let pre_exec_fn = move || {
+            // SAFETY: `dup2` is async-signal-safe and duplicates the live listener `fd` onto fd 3.
+            if fd != 3 && unsafe { libc::dup2(fd, 3) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fcntl(F_SETFD)` is async-signal-safe; clears CLOEXEC on fd 3 so it survives exec.
+            if unsafe { libc::fcntl(3, libc::F_SETFD, 0) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: `pre_exec_fn` only invokes async-signal-safe `dup2`/`fcntl` syscalls between fork and exec.
         unsafe {
-            cmd.pre_exec(move || {
-                if fd != 3 && libc::dup2(fd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(pre_exec_fn);
         }
         cmd.env_clear()
             .stdin(Stdio::piped())

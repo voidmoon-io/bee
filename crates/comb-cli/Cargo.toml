@@ -10,6 +10,7 @@ description = "The `comb` binary: the interception proxy and its tools over a JS
 [[bin]]
 name = "comb"
 path = "src/main.rs"
+doc = false
 
 [features]
 vm-test = ["comb/vm-test"]
@@ -24,3 +25,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

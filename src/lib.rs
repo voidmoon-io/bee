@@ -18,8 +18,6 @@
 //! The multi-turn loop, tool execution, retry/backoff, truncation, and audit correlation all live
 //! here — not in Rig, which is confined behind the [`provider::Model`] seam (research H2/H3).
 
-#![warn(rust_2018_idioms)]
-
 // Structural code search (016-native-tools US1). Gated: the grammars are compiled C, so a build that
 // wants none of them compiles none of them.
 #[cfg(feature = "astgrep")]

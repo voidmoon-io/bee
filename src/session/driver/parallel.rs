@@ -20,7 +20,7 @@ impl Driver {
         hooks: Option<&crate::grants::escalate::LoopEscalation>,
         active_policy: &mut Option<crate::grants::ActivePolicy>,
     ) -> Result<(), DriverError> {
-        let ready = self.overlap_candidates(registry)?;
+        let ready = self.overlap_candidates(registry);
         if ready.len() < 2 {
             return Ok(());
         }
@@ -151,12 +151,9 @@ impl Driver {
     }
 
     /// Never-started leaves from the innermost cursor's current position in a batch.
-    fn overlap_candidates(
-        &self,
-        registry: &ToolRegistry,
-    ) -> Result<Vec<(OperationId, ToolCall)>, DriverError> {
+    fn overlap_candidates(&self, registry: &ToolRegistry) -> Vec<(OperationId, ToolCall)> {
         let Some(cursor) = self.active().scripts.last() else {
-            return Ok(vec![]);
+            return vec![];
         };
         let snapshot = self.state.committed();
         let Some(last) = snapshot
@@ -164,11 +161,11 @@ impl Driver {
             .get(cursor.id())
             .and_then(|s| s.suspensions.last())
         else {
-            return Ok(vec![]);
+            return vec![];
         };
         let start = cursor.delivered();
         if !last.batch || last.children.len() != cursor.pending.len() {
-            return Ok(vec![]);
+            return vec![];
         }
         let mut ready = Vec::with_capacity(MAX_BATCH);
         for (id, call) in last.children.iter().zip(&cursor.pending).skip(start) {
@@ -181,7 +178,7 @@ impl Driver {
                 || registry.mcp_server(&call.name).is_some()
                 || !registry.is_parallel_safe(&call.name)
             {
-                return Ok(vec![]);
+                return vec![];
             }
             if matches!(
                 snapshot.operation(*id).map(|op| &op.phase),
@@ -191,7 +188,7 @@ impl Driver {
             }
         }
         assert!(ready.len() <= MAX_BATCH);
-        Ok(ready)
+        ready
     }
 }
 

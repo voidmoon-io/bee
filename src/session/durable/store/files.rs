@@ -135,10 +135,11 @@ impl Directory {
         }
         // SAFETY: successful fstatat initialized stat.
         let stat = unsafe { stat.assume_init() };
-        // SAFETY: geteuid has no preconditions.
+        // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG
             || stat.st_nlink != 1
-            || stat.st_uid != unsafe { libc::geteuid() }
+            || stat.st_uid != euid
             || stat.st_mode & 0o077 != 0
         {
             return Err(StoreError::UnsafePath);

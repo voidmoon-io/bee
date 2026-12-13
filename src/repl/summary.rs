@@ -84,7 +84,7 @@ pub fn outcome(name: &str, args: &Value, result: &ToolResult) -> Option<String> 
         "ensure_line" => ensure_line_outcome(&result.content),
         "list_directory" => count(lines(&result.content), "entry", result.truncated),
         "glob" => glob_outcome(&result.content, result.truncated),
-        "search" => search_outcome(&result.content),
+        "search" => search_outcome(&result.content, result.truncated),
         _ => return None,
     };
     Some(clip(&safe_line(&o), MAX_TARGET_CHARS))
@@ -293,9 +293,30 @@ fn test_tally(output: &str) -> Option<String> {
     })
 }
 
-/// `N hits in M files` for `path:line:text` output; the worker caps results, so a capped count says
-/// so.
-fn search_outcome(output: &str) -> String {
+/// `N hits in M files` for `path:line:text` output, and whether the results were cut short.
+///
+/// The tool ends its output with one notice line when it cut something: `[results capped at …]`
+/// for its own result limit, or the harness's truncation marker for the output byte cap. Only that
+/// trailing line is read. A matched line can contain either text (search this repository for
+/// "results capped at"), so looking anywhere else would report a complete search as capped.
+/// `truncated` is the tool result's own flag, for a cut that left no notice this recognises.
+fn search_outcome(output: &str, truncated: bool) -> String {
+    let notice = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let cut = if notice.starts_with("[results capped at ") {
+        " (capped)"
+    } else if truncated
+        || notice.starts_with(crate::transcript::TRUNCATION_MARKER_PREFIX)
+        || notice.starts_with("[output truncated at ")
+    {
+        " (truncated)"
+    } else {
+        ""
+    };
     let mut hits = 0usize;
     let mut files = std::collections::BTreeSet::new();
     for line in output.lines() {
@@ -308,16 +329,14 @@ fn search_outcome(output: &str) -> String {
         }
     }
     if hits == 0 {
-        return "no matches".to_string();
+        return if cut.is_empty() {
+            "no matches".to_string()
+        } else {
+            format!("no complete matches{cut}")
+        };
     }
-    // The tool says so itself when results were cut; a count that merely equals the limit is not.
-    let capped = if output.contains("[results capped at ") {
-        " (capped)"
-    } else {
-        ""
-    };
     format!(
-        "{} in {}{capped}",
+        "{} in {}{cut}",
         count(hits, "hit", false),
         count(files.len(), "file", false)
     )
@@ -429,6 +448,57 @@ mod tests {
         assert!(outcome("search", &args, &ok(&capped))
             .unwrap()
             .ends_with("(capped)"));
+    }
+
+    /// Finding: the cap was detected by substring anywhere in the output, so a search whose
+    /// *matches* contain the notice text was reported as capped, and a search cut by the output
+    /// byte cap was not reported at all.
+    #[test]
+    fn search_reads_a_cut_from_the_trailing_notice_never_from_matched_text() {
+        let args = json!({ "pattern": "results capped at" });
+        // Matched source lines that quote both notices, in a complete result.
+        let quoting =
+            "src/tools/search.rs:244:    \"[results capped at {limit} {cap_noun}; narrow]\"\n\
+                       src/repl/summary.rs:9:[results capped at 200 matches; narrow with `glob`]\n\
+                       src/transcript.rs:17:[truncated: 9 bytes, showing 3]\n";
+        assert_eq!(
+            outcome("search", &args, &ok(quoting)).as_deref(),
+            Some("3 hits in 3 files")
+        );
+        // The same matches, really capped: the notice is the last line.
+        let capped = format!("{quoting}[results capped at 3 matches; narrow with `glob`]\n");
+        assert_eq!(
+            outcome("search", &args, &ok(&capped)).as_deref(),
+            Some("3 hits in 3 files (capped)")
+        );
+        // Cut by the byte cap: the parser ends with the truncation marker instead.
+        let cut = "src/a.rs:1:x\n[truncated: 70000 bytes, showing 65536] (showing 1 complete \
+                   match(es); narrow with `glob` or a more specific `pattern`)\n";
+        assert_eq!(
+            outcome("search", &args, &ok(cut)).as_deref(),
+            Some("1 hit in 1 file (truncated)")
+        );
+        let fallback = "src/a.rs:1:x\n[output truncated at 65536 bytes] (showing 1 complete \
+                        match(es); narrow with `glob` or a more specific `pattern`)\n";
+        assert_eq!(
+            outcome("search", &args, &ok(fallback)).as_deref(),
+            Some("1 hit in 1 file (truncated)")
+        );
+        // The result's own flag, with no notice this recognises.
+        let flagged = ToolResult {
+            truncated: true,
+            ..ok("src/a.rs:1:x\n")
+        };
+        assert_eq!(
+            outcome("search", &args, &flagged).as_deref(),
+            Some("1 hit in 1 file (truncated)")
+        );
+        // Cut before the first complete match.
+        let nothing = "[truncated: 70000 bytes, showing 65536] (showing 0 complete match(es))\n";
+        assert_eq!(
+            outcome("search", &args, &ok(nothing)).as_deref(),
+            Some("no complete matches (truncated)")
+        );
     }
 
     #[test]

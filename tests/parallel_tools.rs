@@ -1018,3 +1018,108 @@ return res.map((r) => r.text);
     assert!(!outcome.result.is_error, "{}", outcome.result.content);
     assert_eq!(outcome.result.data, Some(json!(["ok:s1", "ok:s2"])));
 }
+
+/// Review follow-up: the unit test for a script batch's timeout text hands the message to the
+/// private batch function itself, so it would still pass if `run_codemode_in_call` stopped passing
+/// it on. This goes through the real path: `run_call` on a script tool whose own limit (a
+/// plugin's `timeout_secs`) is shorter than the call's, and whose script batches two reads that
+/// stall. The script never gets those results back, since its limit has passed by then, so they
+/// are read where the harness itself reports them: the `AfterToolResult` step of each inner call.
+#[tokio::test]
+async fn a_script_batch_through_run_call_times_out_with_the_scripts_own_message() {
+    use bee::call::{run_call, CallInput, Escalation, TimeoutPolicy};
+    use bee::grants::ActivePolicy;
+    use bee::hooks::{Flow, LoopHook, StepEvent};
+    use bee::operator::NullOutput;
+    use bee::plugins::{Origin, Plugin, PluginTool};
+
+    /// Records the result each call ended with.
+    struct Results(Arc<Mutex<Vec<(String, String)>>>);
+    #[async_trait]
+    impl LoopHook for Results {
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            if let StepEvent::AfterToolResult { call, result, .. } = ev {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((call.name.clone(), result.content.clone()));
+            }
+            Flow::Continue
+        }
+    }
+
+    let policy: Policy = toml::from_str("name = \"batch-timeout\"\nmode = \"observe\"\n").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let config = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy.clone(),
+        hooks: vec![Box::new(Results(seen.clone()))],
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(policy.clone(), policy).unwrap();
+
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(CodemodeParRead {
+        probe: Arc::new(ConcurrencyProbe::default()),
+    }));
+    reg.insert(Box::new(PluginTool::new(Plugin {
+        name: "stall_pair".into(),
+        description: "Two stalling reads at once.".into(),
+        dir: std::env::temp_dir(),
+        origin: Origin::User,
+        source: r#"
+const res = await Promise.all([
+    tools.cm_par_read({ id: "a", delay_ms: 30000 }),
+    tools.cm_par_read({ id: "b", delay_ms: 30000 }),
+]);
+return res.map((r) => r.text);
+"#
+        .into(),
+        uses: vec!["cm_par_read".into()],
+        parameters: json!({ "type": "object" }),
+        output_schema: None,
+        timeout_secs: Some(1),
+        effect: bee::tools::EffectClass::PureRead,
+    })));
+    let mut sb = Sandbox::host(vec![]);
+    let call = ToolCall {
+        id: "p".into(),
+        name: "stall_pair".into(),
+        arguments: json!({}),
+        signature: None,
+    };
+
+    let outcome = run_call(
+        CallInput {
+            call: &call,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            // Well past the plugin's limit, so the call's own deadline plays no part.
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(20)),
+        },
+        &mut sb,
+        &mut reg,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 1,
+        }),
+    )
+    .await;
+
+    let own = "plugin `stall_pair` timed out after 1s";
+    assert_eq!(outcome.result.content, own);
+    let inner: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == "cm_par_read")
+        .map(|(_, content)| content.clone())
+        .collect();
+    assert_eq!(
+        inner,
+        vec![own.to_string(), own.to_string()],
+        "each batched call reports the script's limit, not the episode's wall clock"
+    );
+}

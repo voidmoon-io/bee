@@ -2573,6 +2573,58 @@ mod tests {
         assert_eq!(entries, vec!["link.sh", "script.sh"], "no temp files");
     }
 
+    /// The same in a directory that *does* allow new entries, where a temp-file-and-rename
+    /// implementation succeeds instead of falling back: the inode would change, the hard link
+    /// would keep the old content, and the directory's mtime would move when the sibling was
+    /// created and renamed. An in-place write changes none of them.
+    #[cfg(unix)]
+    #[test]
+    fn edit_in_a_writable_directory_keeps_the_inode_and_never_touches_the_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::fs::hard_link(&file, &link).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let dir_stamp = |d: &std::path::Path| {
+            let m = std::fs::metadata(d).unwrap();
+            (m.mtime(), m.mtime_nsec())
+        };
+        let before = dir_stamp(dir.path());
+        // Timestamps come from a coarse clock; step past its granularity so a directory change
+        // during the edit cannot land on the same stamp.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        for request in [
+            serde_json::json!({
+                "op": "edit", "path": file, "old_string": "two", "new_string": "three",
+            }),
+            serde_json::json!({"op": "ensure_line", "path": file, "line": "four"}),
+        ] {
+            let (code, _, err) = run_json(request);
+            assert_eq!(code, 0, "{err}");
+        }
+
+        assert_eq!(
+            dir_stamp(dir.path()),
+            before,
+            "no entry was created, renamed or removed beside the file at any point"
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(
+            std::fs::read_to_string(&link).unwrap(),
+            "one\nthree\nfour\n",
+            "a hard link still names the edited file"
+        );
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["link.txt", "notes.txt"], "no temp files");
+    }
+
     #[test]
     fn multi_edit_batch_is_atomic_emits_one_diff_and_rejects_conflicts() {
         let dir = tempfile::tempdir().unwrap();

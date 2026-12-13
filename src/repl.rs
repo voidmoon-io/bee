@@ -900,7 +900,7 @@ pub async fn run_exchange_with_attachments(
 ) -> ExchangeResult {
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &config.durable {
-        return crate::session::driver::exchange(
+        return Box::pin(crate::session::driver::exchange(
             user_message,
             model,
             conversation,
@@ -910,7 +910,7 @@ pub async fn run_exchange_with_attachments(
             output,
             steering,
             session,
-        )
+        ))
         .await;
     }
     // Phase 3 commit (MOON-350): if the operator staged an `/undo` and did not `/redo`, sending

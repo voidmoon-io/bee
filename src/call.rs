@@ -698,25 +698,20 @@ async fn run_parallel_batch_from(
 
                 if outcome.terminated.is_none() {
                     if let Some(e) = esc.as_mut() {
-                        match tokio::time::timeout_at(
-                            deadline.into(),
-                            crate::grants::escalate::lifecycle_step(
-                                e.config,
-                                e.active,
-                                StepEvent::AfterToolResult {
-                                    call: tc,
-                                    result: &outcome.result,
-                                    audit: &outcome.audit,
-                                },
-                                sandbox,
-                                registry,
-                            ),
+                        if let Err(reason) = crate::grants::escalate::lifecycle_step(
+                            e.config,
+                            e.active,
+                            StepEvent::AfterToolResult {
+                                call: tc,
+                                result: &outcome.result,
+                                audit: &outcome.audit,
+                            },
+                            sandbox,
+                            registry,
                         )
                         .await
                         {
-                            Ok(Ok(())) => {}
-                            Ok(Err(reason)) => outcome.terminated = Some(reason),
-                            Err(_) => outcome.timed_out = true,
+                            outcome.terminated = Some(reason);
                         }
                     }
                 }

@@ -2,7 +2,7 @@
 //! list. Pure declarative data (Constitution IV, always compiled). Domain *matching* and resolution
 //! land in the remote slice (US9/T025); this module carries the types and their parsing.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,39 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
             None => IpAddr::V6(v6),
         },
     }
+}
+
+/// Whether `host` is `localhost` or a `*.localhost` subdomain (RFC 6761 §6.3), after
+/// case-folding and stripping any trailing root dot.
+pub fn is_localhost_name(host: &str) -> bool {
+    let norm = bee_core::pattern::normalize_host(host);
+    norm == "localhost" || norm.ends_with(".localhost")
+}
+
+/// Parse `host` (after trimming and stripping any trailing dot) as an IP address and canonicalize
+/// IPv4-mapped IPv6 addresses.
+fn parse_canonical_ip(host: &str) -> Option<IpAddr> {
+    let norm = bee_core::pattern::normalize_host(host);
+    norm.parse::<IpAddr>().ok().map(canonical_ip)
+}
+
+/// Whether `pattern` matches `host` for the **denylist**: matches normal domain rules and also
+/// treats alternate IP encodings with the same canonical address (e.g. `::ffff:7f00:1` vs
+/// `127.0.0.1`, or expanded IPv6 vs compressed IPv6) as matching an exact IP rule.
+fn denied_pattern_matches(
+    pattern: &DomainPattern,
+    norm_host: &str,
+    host_ip: Option<IpAddr>,
+) -> bool {
+    if pattern.matches(norm_host) {
+        return true;
+    }
+    if let (DomainPattern::Exact(entry), Some(ip)) = (pattern, host_ip) {
+        if let Ok(entry_ip) = entry.parse::<IpAddr>() {
+            return canonical_ip(entry_ip) == ip;
+        }
+    }
+    false
 }
 
 fn is_non_public_v4(v4: Ipv4Addr) -> bool {
@@ -179,23 +212,136 @@ impl McpPolicy {
     }
 
     /// Decide whether a remote MCP server at `host` may be connected (FR-035). Resolution order:
-    /// **denied → allowed → deny-by-default**. IP literals never match wildcard domain rules.
+    /// **denied → allowed → deny-by-default**. IP literals never match wildcard domain rules, and
+    /// denylist IP entries also block alternate encodings (such as IPv4-mapped IPv6) of the same
+    /// canonical address.
     pub fn allow_host(&self, host: &str) -> Result<(), String> {
-        if self.denied_domains.iter().any(|p| p.matches(host)) {
+        let norm = bee_core::pattern::normalize_host(host);
+        let host_ip = norm.parse::<IpAddr>().ok().map(canonical_ip);
+        if self
+            .denied_domains
+            .iter()
+            .any(|p| denied_pattern_matches(p, &norm, host_ip))
+        {
             return Err(format!(
                 "connection refused by MCP policy — domain {host} is in the denylist"
             ));
         }
-        let is_ip = host.parse::<IpAddr>().is_ok();
+        let is_ip = host_ip.is_some();
         if self.allowed_domains.iter().any(|p| match p {
-            DomainPattern::Exact(_) => p.matches(host),
-            DomainPattern::Wildcard(_) => !is_ip && p.matches(host),
+            DomainPattern::Exact(_) => p.matches(&norm),
+            DomainPattern::Wildcard(_) => !is_ip && p.matches(&norm),
         }) {
             return Ok(());
         }
         Err(format!(
             "connection refused by MCP policy — domain {host} not in the allowlist"
         ))
+    }
+
+    /// True only when `host` is a `localhost` name that passes [`Self::allow_host`] via an
+    /// explicit [`DomainPattern::Exact`] rule (never a wildcard).
+    pub fn exact_allows_localhost(&self, host: &str) -> bool {
+        let norm = bee_core::pattern::normalize_host(host);
+        is_localhost_name(&norm)
+            && self.allow_host(&norm).is_ok()
+            && self
+                .allowed_domains
+                .iter()
+                .any(|p| matches!(p, DomainPattern::Exact(_)) && p.matches(&norm))
+    }
+
+    /// Validate DNS-resolved addresses for `host` before opening a socket from the unsandboxed
+    /// harness process.
+    ///
+    /// Re-verifies [`Self::allow_host`], requires at least one resolved address, and refuses **any**
+    /// non-public IP (`127.0.0.0/8`, `::1`, `169.254.169.254`, RFC1918, CGNAT, ULA, link-local,
+    /// unspecified, multicast, reserved) — preventing DNS-rebinding and hostname-to-private-IP
+    /// SSRF. Loopback addresses are permitted only when `host` is an exact-allowed `localhost`
+    /// entry and matches `initial_host` (when pinned), so redirects or off-origin lookups cannot
+    /// pivot onto loopback.
+    pub fn validate_resolved_addrs(
+        &self,
+        host: &str,
+        initial_host: Option<&str>,
+        addrs: &[SocketAddr],
+    ) -> Result<(), String> {
+        self.allow_host(host)?;
+        if addrs.is_empty() {
+            return Err(format!(
+                "connection refused by MCP policy — DNS returned no addresses for {host}"
+            ));
+        }
+        let norm = bee_core::pattern::normalize_host(host);
+        let same_as_initial =
+            initial_host.is_none_or(|init| bee_core::pattern::normalize_host(init) == norm);
+        let allow_loopback = same_as_initial && self.exact_allows_localhost(&norm);
+        let literal_ip = parse_canonical_ip(&norm);
+        let initial_ip = initial_host.and_then(parse_canonical_ip);
+
+        for addr in addrs {
+            let ip = canonical_ip(addr.ip());
+            if let Some(lit) = literal_ip {
+                if ip != lit {
+                    return Err(format!(
+                        "connection refused by MCP policy — host {host} resolved to unexpected address {ip}"
+                    ));
+                }
+                if is_non_public_ip(ip) && initial_host.is_some() && initial_ip != Some(lit) {
+                    return Err(format!(
+                        "connection refused by MCP policy — non-public IP {ip} is forbidden"
+                    ));
+                }
+                continue;
+            }
+            if is_non_public_ip(ip) {
+                if allow_loopback && ip.is_loopback() {
+                    continue;
+                }
+                return Err(format!(
+                    "connection refused by MCP policy — host {host} resolved to non-public address {ip}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse pivoting from `origin` to a non-public IP literal or `localhost` target unless
+    /// `origin` already targeted that exact same canonical IP or `localhost` host.
+    pub fn validate_non_public_pivot(
+        &self,
+        origin: &reqwest::Url,
+        target: &reqwest::Url,
+        context: &str,
+    ) -> Result<(), String> {
+        let Some(target_host) = parsed_url_host(target) else {
+            return Err(format!(
+                "{context} refused — cannot parse host from {:?}",
+                target.as_str()
+            ));
+        };
+        let norm_target = bee_core::pattern::normalize_host(target_host);
+        let norm_origin = parsed_url_host(origin).map(bee_core::pattern::normalize_host);
+
+        if let Some(ip) = parse_canonical_ip(&norm_target) {
+            let origin_same_ip = norm_origin
+                .as_deref()
+                .and_then(parse_canonical_ip)
+                .is_some_and(|orig_ip| orig_ip == ip);
+            if is_non_public_ip(ip) && !origin_same_ip {
+                return Err(format!(
+                    "{context} refused — target non-public IP {ip} is forbidden"
+                ));
+            }
+        } else if is_localhost_name(&norm_target) {
+            let origin_same_host = norm_origin.as_deref() == Some(norm_target.as_str());
+            if !origin_same_host {
+                return Err(format!(
+                    "{context} refused — target loopback host {target_host} is forbidden"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Decide whether a remote MCP server at `url` may be connected (FR-035). Resolution order:
@@ -279,16 +425,7 @@ impl McpPolicy {
             )
         })?;
         self.allow_host(target_host)?;
-        if let Ok(ip) = target_host.parse::<IpAddr>() {
-            let initial_same_ip = parsed_url_host(initial)
-                .and_then(|h| h.parse::<IpAddr>().ok())
-                .is_some_and(|init_ip| canonical_ip(init_ip) == canonical_ip(ip));
-            if is_non_public_ip(ip) && !initial_same_ip {
-                return Err(format!(
-                    "MCP redirect refused — redirect to non-public IP {ip} is forbidden"
-                ));
-            }
-        }
+        self.validate_non_public_pivot(initial, target, "MCP redirect")?;
         if has_bearer_auth && !same_origin(initial, target) {
             return Err(
                 "MCP redirect refused — cross-origin redirect is forbidden when bearer auth is configured"
@@ -596,6 +733,190 @@ mod tests {
                 &u("https://app.company.com/final"),
                 false,
             )
+            .is_err());
+    }
+
+    #[test]
+    fn denylist_canonicalizes_ip_literals_and_wildcards_never_match_ips() {
+        let pol = McpPolicy {
+            enabled: true,
+            allowed_domains: vec![
+                parse("*.1").unwrap(),
+                parse("*.localhost").unwrap(),
+                parse("127.0.0.1").unwrap(),
+                parse("::ffff:7f00:1").unwrap(),
+                parse("0:0:0:0:0:0:0:1").unwrap(),
+            ],
+            denied_domains: vec![parse("127.0.0.1").unwrap(), parse("::1").unwrap()],
+            ..Default::default()
+        };
+        for denied in [
+            "127.0.0.1",
+            "127.0.0.1.",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+        ] {
+            let err = pol.allow_host(denied).unwrap_err();
+            assert!(
+                err.contains("denylist"),
+                "expected denylist refusal for {denied}: {err}"
+            );
+        }
+        // Wildcard `*.1` must never match an IP literal, even with a trailing dot.
+        let wild_only = McpPolicy {
+            enabled: true,
+            allowed_domains: vec![parse("*.1").unwrap(), parse("*.localhost").unwrap()],
+            ..Default::default()
+        };
+        assert!(wild_only.allow_host("10.0.0.1").is_err());
+        assert!(wild_only.allow_host("10.0.0.1.").is_err());
+        assert!(!wild_only.exact_allows_localhost("sub.localhost"));
+    }
+
+    #[test]
+    fn redirect_refuses_localhost_pivot_and_trailing_dot_non_public_ip() {
+        let pol = McpPolicy {
+            enabled: true,
+            allowed_domains: vec![
+                parse("*.company.com").unwrap(),
+                parse("localhost").unwrap(),
+                parse("127.0.0.1").unwrap(),
+            ],
+            ..Default::default()
+        };
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let init_remote = pol
+            .validate_remote_url("https://app.company.com/mcp")
+            .unwrap();
+
+        for target in [
+            "https://localhost/mcp",
+            "https://localhost./mcp",
+            "https://127.0.0.1/mcp",
+        ] {
+            assert!(
+                pol.validate_redirect(
+                    &init_remote,
+                    std::slice::from_ref(&init_remote),
+                    &u(target),
+                    false,
+                )
+                .is_err(),
+                "expected redirect refusal from remote domain to {target}"
+            );
+        }
+
+        // Same-host localhost redirect when initial request was already localhost is allowed.
+        let init_local = pol.validate_remote_url("http://localhost:8080/a").unwrap();
+        assert!(pol
+            .validate_redirect(
+                &init_local,
+                std::slice::from_ref(&init_local),
+                &u("http://localhost:8080/b"),
+                false,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn validate_resolved_addrs_blocks_dns_rebinding_and_non_public_ips() {
+        let pol = McpPolicy {
+            enabled: true,
+            allowed_domains: vec![
+                parse("*.company.com").unwrap(),
+                parse("mcp.partner.io").unwrap(),
+                parse("localhost").unwrap(),
+                parse("*.localhost").unwrap(),
+            ],
+            ..Default::default()
+        };
+        let sa = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 443);
+
+        // Public IPv4 and IPv6 pass for allowed domains.
+        assert!(pol
+            .validate_resolved_addrs(
+                "app.company.com",
+                Some("app.company.com"),
+                &[sa("93.184.216.34")]
+            )
+            .is_ok());
+        assert!(pol
+            .validate_resolved_addrs(
+                "mcp.partner.io",
+                Some("mcp.partner.io"),
+                &[sa("2606:2800:220:1:248:1893:25c8:1946")]
+            )
+            .is_ok());
+
+        // Empty DNS response fails closed.
+        assert!(pol
+            .validate_resolved_addrs("app.company.com", Some("app.company.com"), &[])
+            .is_err());
+
+        // Every non-public IP class fails closed for both wildcard and exact public hostnames.
+        for bad_ip in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "0.0.0.0",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                pol.validate_resolved_addrs(
+                    "rebind.company.com",
+                    Some("rebind.company.com"),
+                    &[sa(bad_ip)],
+                )
+                .is_err(),
+                "expected refusal for {bad_ip}"
+            );
+            assert!(
+                pol.validate_resolved_addrs(
+                    "mcp.partner.io",
+                    Some("mcp.partner.io"),
+                    &[sa(bad_ip)],
+                )
+                .is_err(),
+                "expected refusal for exact host -> {bad_ip}"
+            );
+        }
+
+        // Mixed public + non-public DNS records fail closed.
+        assert!(pol
+            .validate_resolved_addrs(
+                "app.company.com",
+                Some("app.company.com"),
+                &[sa("93.184.216.34"), sa("169.254.169.254")],
+            )
+            .is_err());
+
+        // Exact-allowed `localhost` permits loopback ONLY when initial_host is also `localhost`.
+        assert!(pol
+            .validate_resolved_addrs(
+                "localhost",
+                Some("localhost"),
+                &[sa("127.0.0.1"), sa("::1")]
+            )
+            .is_ok());
+        // Even exact-allowed `localhost` refuses IMDS/private IPs and pivots from remote hosts.
+        assert!(pol
+            .validate_resolved_addrs("localhost", Some("localhost"), &[sa("169.254.169.254")])
+            .is_err());
+        assert!(pol
+            .validate_resolved_addrs("localhost", Some("app.company.com"), &[sa("127.0.0.1")])
+            .is_err());
+        // Wildcard `*.localhost` never permits loopback DNS resolution.
+        assert!(pol
+            .validate_resolved_addrs("sub.localhost", Some("sub.localhost"), &[sa("127.0.0.1")])
             .is_err());
     }
 }

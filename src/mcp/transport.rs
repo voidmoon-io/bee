@@ -10,17 +10,22 @@
 //! inner command's `pre_exec` (research R3/§3.2).
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rmcp::transport::TokioChildProcess;
 use tokio::io::AsyncReadExt;
 
 use crate::sandbox::Sandbox;
 
 use super::config::McpServerConfig;
-use super::policy::McpPolicy;
+use super::policy::{parsed_url_host, McpPolicy};
 
 /// Maximum bytes of recent stdio MCP server `stderr` retained for error diagnostics.
 pub const STDERR_TAIL_BYTES: usize = 4096;
@@ -133,14 +138,128 @@ impl StderrTail {
     }
 }
 
+/// Hostname resolution seam for remote MCP and OAuth HTTP clients so tests can exercise
+/// DNS-to-non-public-IP blocking and DNS rebinding deterministically without real DNS.
+pub trait McpHostResolver: Send + Sync {
+    fn resolve(
+        &self,
+        host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send + '_>>;
+}
+
+/// Default system DNS resolver backed by [`tokio::net::lookup_host`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemMcpResolver;
+
+impl McpHostResolver for SystemMcpResolver {
+    fn resolve(
+        &self,
+        host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send + '_>> {
+        let host = host.to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("DNS resolution returned no addresses for {host}"));
+            }
+            Ok(addrs)
+        })
+    }
+}
+
+/// Validating [`reqwest::dns::Resolve`] wrapper installed on every remote MCP and OAuth HTTP
+/// client (`build_remote_http_client`, `PolicyOAuthHttp`).
+///
+/// Re-checks `[mcp]` domain policy before issuing DNS, validates every resolved IP via
+/// [`McpPolicy::validate_resolved_addrs`], and hands only the validated addresses to `reqwest` so
+/// the socket connects directly to them without a DNS-rebinding TOCTOU window.
+#[derive(Clone)]
+pub struct PolicyDnsResolver {
+    policy: McpPolicy,
+    initial_host: Option<String>,
+    only_host: Arc<Mutex<Option<String>>>,
+    inner: Arc<dyn McpHostResolver>,
+}
+
+impl PolicyDnsResolver {
+    pub fn new(
+        policy: McpPolicy,
+        initial_host: Option<String>,
+        only_host: Option<String>,
+        inner: Arc<dyn McpHostResolver>,
+    ) -> Self {
+        Self {
+            policy,
+            initial_host: initial_host.map(|h| bee_core::pattern::normalize_host(&h)),
+            only_host: Arc::new(Mutex::new(
+                only_host.map(|h| bee_core::pattern::normalize_host(&h)),
+            )),
+            inner,
+        }
+    }
+
+    /// Pin all future DNS resolutions through this resolver to a single normalized host.
+    pub fn pin_only_host(&self, host: &str) {
+        let norm = bee_core::pattern::normalize_host(host);
+        *self.only_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(norm);
+    }
+}
+
+impl Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let policy = self.policy.clone();
+        let initial_host = self.initial_host.clone();
+        let only_host = self
+            .only_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let norm = bee_core::pattern::normalize_host(&host);
+            if let Some(only) = &only_host {
+                if &norm != only {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "connection refused by MCP policy — host {host} does not match pinned host {only}"
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            policy.allow_host(&host).map_err(|reason| {
+                Box::new(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+                    as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let addrs = inner.resolve(&host).await.map_err(|reason| {
+                Box::new(io::Error::other(reason)) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            policy
+                .validate_resolved_addrs(&host, initial_host.as_deref(), &addrs)
+                .map_err(|reason| {
+                    Box::new(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Build a hardened [`reqwest::Client`] for a remote MCP server (`TRIAGE f049`).
 ///
 /// Validates `initial_url` against `policy` **before** opening any socket, disables ambient proxy
-/// environment variables, bounds TCP/TLS connection setup to `connect_timeout`, and installs a
-/// custom redirect policy via [`reqwest::redirect::Policy::custom`] that:
+/// environment variables, bounds TCP/TLS connection setup to `connect_timeout`, validates every
+/// DNS resolution against non-public IPs via [`PolicyDnsResolver`], and installs a custom redirect
+/// policy via [`reqwest::redirect::Policy::custom`] that:
 /// - caps redirect hops (`<= 5`) and aborts redirect loops;
 /// - re-validates every redirect target URL against `policy` (`allow_host`) and refuses
-///   loopback/private/link-local/metadata IP SSRF targets and HTTPS-to-HTTP downgrades;
+///   loopback/private/link-local/metadata IP and `localhost` SSRF targets and HTTPS-to-HTTP
+///   downgrades;
 /// - when `has_bearer_auth` (`token_env` or `auth = "oauth"`) is set, refuses any cross-origin redirect
 ///   (`scheme`, `host`, or `port` differs from `initial_url`).
 pub fn build_remote_http_client(
@@ -149,7 +268,28 @@ pub fn build_remote_http_client(
     has_bearer_auth: bool,
     connect_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
+    build_remote_http_client_with_resolver(
+        policy,
+        initial_url,
+        has_bearer_auth,
+        connect_timeout,
+        Arc::new(SystemMcpResolver),
+    )
+}
+
+/// [`build_remote_http_client`] with an injectable [`McpHostResolver`] for deterministic DNS SSRF
+/// and DNS-rebinding tests.
+pub fn build_remote_http_client_with_resolver(
+    policy: &McpPolicy,
+    initial_url: &str,
+    has_bearer_auth: bool,
+    connect_timeout: Duration,
+    resolver: Arc<dyn McpHostResolver>,
+) -> Result<reqwest::Client, String> {
     let initial = policy.validate_remote_url(initial_url)?;
+    let initial_host = parsed_url_host(&initial).map(bee_core::pattern::normalize_host);
+    let only_host = has_bearer_auth.then(|| initial_host.clone()).flatten();
+    let dns = PolicyDnsResolver::new(policy.clone(), initial_host, only_host, resolver);
     let policy_clone = policy.clone();
     let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         match policy_clone.validate_redirect(
@@ -164,6 +304,7 @@ pub fn build_remote_http_client(
     });
     reqwest::Client::builder()
         .redirect(redirect)
+        .dns_resolver(Arc::new(dns))
         .no_proxy()
         .connect_timeout(connect_timeout)
         .build()

@@ -858,27 +858,29 @@ fn immediate_reopen_while_fork_child_holds_inherited_descriptors() {
     let session = SessionId("fork-lock".into());
     let store = Store::open(&path, session.clone()).unwrap();
     let mut pipe = [0; 2];
-    // SAFETY: writable two-descriptor buffer.
-    assert_eq!(
-        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
-    // SAFETY: both descriptors were freshly allocated by pipe2.
-    let (reader, writer) = unsafe {
-        (
-            std::fs::File::from_raw_fd(pipe[0]),
-            std::fs::File::from_raw_fd(pipe[1]),
-        )
-    };
+    // SAFETY: `pipe` is a writable two-descriptor buffer.
+    let pipe_rc = unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) };
+    assert_eq!(pipe_rc, 0);
+    // SAFETY: `pipe[0]` is a fresh descriptor allocated by `pipe2`.
+    let reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
+    // SAFETY: `pipe[1]` is a fresh descriptor allocated by `pipe2`.
+    let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
     // SAFETY: the child executes only async-signal-safe syscalls and never
     // returns to Rust, touches SQLite, or runs inherited destructors.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
+        // SAFETY: async-signal-safe close of inherited write end in the forked child.
         unsafe {
             libc::close(writer.as_raw_fd());
-            let mut byte = 0u8;
+        }
+        let mut byte = 0u8;
+        // SAFETY: async-signal-safe read of 1 byte into a valid stack buffer until parent closes pipe.
+        unsafe {
             libc::read(reader.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+        }
+        // SAFETY: async-signal-safe exit without running inherited destructors.
+        unsafe {
             libc::_exit(0);
         }
     }
@@ -892,8 +894,9 @@ fn immediate_reopen_while_fork_child_holds_inherited_descriptors() {
     // Release and reap even when the regression assertion below fails.
     drop(writer);
     let mut status = 0;
-    // SAFETY: pid is our child and status is writable.
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    // SAFETY: `pid` is our forked child and `status` is a writable `c_int`.
+    let wait_rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(wait_rc, pid);
     let reopened = reopened.expect("a pre-exec child must not retain the closed writer's lock");
     assert!(matches!(
         Store::open(&path, session),

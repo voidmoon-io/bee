@@ -172,12 +172,14 @@ impl Driver {
         }
         let mut ready = Vec::with_capacity(MAX_BATCH);
         for (id, call) in last.children.iter().zip(&cursor.pending).skip(start) {
-            // Nested scripts, journaled tools, and MCP tools always run sequentially:
-            // stdio MCP servers share one server tgid/cgroup and cannot overlap per-call slots.
+            // Nested scripts, journaled tools, MCP tools, and non-parallel-safe tools (including
+            // subprocess plugins whose BeforeToolCall hook may reload the sandbox policy) always
+            // run sequentially.
             if call.name == "codemode"
                 || registry.is_script_tool(&call.name)
                 || registry.supports_journal(call)
                 || registry.mcp_server(&call.name).is_some()
+                || !registry.is_parallel_safe(&call.name)
             {
                 return Ok(vec![]);
             }

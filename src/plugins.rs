@@ -33,6 +33,13 @@ pub const RUNTIME: &str = "psychoscript";
 /// Longest script a plugin may ship (the `codemode` source limit).
 pub const MAX_SOURCE: usize = crate::tools::codemode::MAX_SOURCE_BYTES;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
+/// Maximum number of project plugins scanned from `.bee/plugins/` so an untrusted repository
+/// cannot flood session startup or model tool schemas.
+pub const MAX_PROJECT_PLUGINS: usize = 64;
+/// Maximum byte length of a plugin's description.
+pub const MAX_DESCRIPTION_BYTES: usize = 4 * 1024;
+/// Maximum serialized JSON byte length of a plugin's `parameters` or `output_schema`.
+pub const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 
 /// Where a plugin came from, which decides its trust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,20 +209,149 @@ fn json_of(v: Option<toml::Value>, what: &str) -> Result<Option<Value>, String> 
         .map_err(|e| format!("{what}: {e}"))
 }
 
-/// Read `path` as UTF-8 text of at most `cap` bytes. Refuses a symlink or anything but a regular
-/// file, so a repository cannot point a plugin at a file outside it or at a device.
-fn read_regular(path: &Path, cap: usize) -> Result<String, String> {
+#[cfg(unix)]
+pub(super) fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| {
+            // Linux returns ENOTDIR (not ELOOP) when O_DIRECTORY | O_NOFOLLOW hits a symlink.
+            let is_symlink = e.raw_os_error() == Some(libc::ELOOP)
+                || (e.raw_os_error() == Some(libc::ENOTDIR)
+                    && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()));
+            if is_symlink {
+                "is a symlink; a plugin must be a real directory".into()
+            } else {
+                format!("cannot open plugin directory: {e}")
+            }
+        })
+}
+
+#[cfg(unix)]
+fn is_symlink_at(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a live directory descriptor, `cname` is NUL-terminated, and `st` is
+    // writable storage for `fstatat`.
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            cname.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return false;
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+pub(super) fn open_rel_nofollow(root: &std::fs::File, rel: &Path) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parts: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(p) => Ok(p),
+            _ => Err("must be a relative path inside the plugin directory".to_string()),
+        })
+        .collect::<Result<_, _>>()?;
+    if parts.is_empty() {
+        return Err("must be a relative path inside the plugin directory".into());
+    }
+    let mut owned_dir: Option<std::fs::File> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let last = idx + 1 == parts.len();
+        let cname = CString::new(part.as_bytes())
+            .map_err(|_| "path contains an interior NUL byte".to_string())?;
+        let dir_fd = owned_dir.as_ref().unwrap_or(root).as_raw_fd();
+        let flags = if last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        // SAFETY: `dir_fd` is a live directory descriptor and `cname` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), flags, 0) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let is_symlink = err.raw_os_error() == Some(libc::ELOOP)
+                || (!last
+                    && err.raw_os_error() == Some(libc::ENOTDIR)
+                    && is_symlink_at(dir_fd, &cname));
+            return Err(if is_symlink {
+                "is a symlink; plugin files must be regular files".into()
+            } else if !last && err.raw_os_error() == Some(libc::ENOTDIR) {
+                "is not a regular file".into()
+            } else {
+                format!("cannot read: {err}")
+            });
+        }
+        // SAFETY: `openat` returned a fresh file descriptor owned here.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if last {
+            let meta = file.metadata().map_err(|e| format!("cannot read: {e}"))?;
+            if !meta.is_file() {
+                return Err("is not a regular file".into());
+            }
+            return Ok(file);
+        }
+        owned_dir = Some(file);
+    }
+    unreachable!("parts is non-empty")
+}
+
+/// Read `rel` under `dir` as UTF-8 text of at most `cap` bytes. Walks every path component
+/// without following symlinks and opens with `O_NONBLOCK`, so a repository cannot point a plugin
+/// at a file outside it or hang startup on a FIFO/device.
+pub(super) fn read_regular_in(dir: &Path, rel: &Path, cap: usize) -> Result<String, String> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err("is a symlink; plugin files must be regular files".into());
-    }
-    if !meta.is_file() {
-        return Err("is not a regular file".into());
-    }
+    #[cfg(unix)]
+    let file = {
+        let root = open_dir_nofollow(dir)?;
+        open_rel_nofollow(&root, rel)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read: {e}"))?;
+        if dir_meta.file_type().is_symlink() {
+            return Err("is a symlink; a plugin must be a real directory".into());
+        }
+        let mut cur = dir.to_path_buf();
+        let mut count = 0usize;
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(p) => {
+                    cur.push(p);
+                    count += 1;
+                    let meta =
+                        std::fs::symlink_metadata(&cur).map_err(|e| format!("cannot read: {e}"))?;
+                    if meta.file_type().is_symlink() {
+                        return Err("is a symlink; plugin files must be regular files".into());
+                    }
+                }
+                _ => return Err("must be a relative path inside the plugin directory".into()),
+            }
+        }
+        if count == 0 {
+            return Err("must be a relative path inside the plugin directory".into());
+        }
+        let f = std::fs::File::open(&cur).map_err(|e| format!("cannot read: {e}"))?;
+        let meta = f.metadata().map_err(|e| format!("cannot read: {e}"))?;
+        if !meta.is_file() {
+            return Err("is not a regular file".into());
+        }
+        f
+    };
     let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut buf))
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read: {e}"))?;
     if buf.len() > cap {
         return Err(format!("exceeds {} KiB", cap / 1024));
@@ -238,8 +374,8 @@ pub struct Draft {
 
 /// Load and validate the plugin in `dir`.
 pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
-    let raw =
-        read_regular(&dir.join(MANIFEST), 64 * 1024).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let raw = read_regular_in(dir, Path::new(MANIFEST), 64 * 1024)
+        .map_err(|e| format!("{MANIFEST}: {e}"))?;
     let m: Manifest = toml::from_str(&raw).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if m.runtime == subprocess::RUNTIME {
         return load_subprocess(dir, origin, m);
@@ -266,6 +402,7 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
     }
     let entry = Path::new(&m.entry);
     if entry.is_absolute()
+        || entry.components().next().is_none()
         || entry
             .components()
             .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -275,8 +412,8 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
             m.entry
         ));
     }
-    let source = read_regular(&dir.join(entry), MAX_SOURCE)
-        .map_err(|e| format!("entry `{}`: {e}", m.entry))?;
+    let source =
+        read_regular_in(dir, entry, MAX_SOURCE).map_err(|e| format!("entry `{}`: {e}", m.entry))?;
     let draft = Draft {
         name: m.name,
         description: m.description,
@@ -295,11 +432,27 @@ pub fn load(dir: &Path, origin: Origin) -> Result<Plugin, String> {
 /// Load a Tier 2 subprocess plugin (MOON-375). A project one is refused unless the operator
 /// approved its exact content.
 fn load_subprocess(dir: &Path, origin: Origin, m: Manifest) -> Result<Plugin, String> {
+    if origin == Origin::Agent {
+        return Err("agents cannot create subprocess plugins".into());
+    }
     if !m.uses.is_empty() {
         return Err("`uses` is for script plugins; a subprocess plugin declares `requires`".into());
     }
     if m.entry != default_entry() {
         return Err("`entry` is for script plugins; a subprocess plugin declares `command`".into());
+    }
+    let not_approved = || {
+        format!(
+            "subprocess plugins in a repository are operator-only: review {} and run \
+             `bee plugin approve {}` to allow this exact content",
+            dir.display(),
+            dir.display()
+        )
+    };
+    // Avoid walking and hashing up to 256 MiB of an unapproved repository plugin directory on
+    // startup when the operator has not recorded any approval for it.
+    if origin == Origin::Project && !subprocess::has_approval_entry(dir) {
+        return Err(not_approved());
     }
     let (spec, effect) = subprocess::spec(
         dir,
@@ -308,18 +461,8 @@ fn load_subprocess(dir: &Path, origin: Origin, m: Manifest) -> Result<Plugin, St
         m.recovery.as_deref(),
         m.requires,
     )?;
-    match origin {
-        Origin::User => {}
-        Origin::Project if subprocess::approved(dir, &spec.fingerprint) => {}
-        Origin::Project => {
-            return Err(format!(
-                "subprocess plugins in a repository are operator-only: review {} and run \
-                 `bee plugin approve {}` to allow this exact content",
-                dir.display(),
-                dir.display()
-            ))
-        }
-        Origin::Agent => return Err("agents cannot create subprocess plugins".into()),
+    if origin == Origin::Project && !subprocess::approved(dir, &spec.fingerprint) {
+        return Err(not_approved());
     }
     let d = Draft {
         name: m.name,
@@ -369,8 +512,15 @@ fn validated(
             d.name
         ));
     }
-    if d.description.trim().is_empty() {
+    let description = d.description.trim();
+    if description.is_empty() {
         return Err("description is empty".into());
+    }
+    if description.len() > MAX_DESCRIPTION_BYTES {
+        return Err(format!(
+            "description exceeds {} KiB",
+            MAX_DESCRIPTION_BYTES / 1024
+        ));
     }
     if let Some(t) = d.timeout_secs {
         if t == 0 || t > MAX_TIMEOUT_SECS {
@@ -387,14 +537,26 @@ fn validated(
             serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
         }
     };
+    if serde_json::to_vec(&parameters).map_or(usize::MAX, |b| b.len()) > MAX_SCHEMA_BYTES {
+        return Err(format!(
+            "parameters schema exceeds {} KiB",
+            MAX_SCHEMA_BYTES / 1024
+        ));
+    }
     if let Some(o) = &d.output_schema {
         if !o.is_object() {
             return Err("output_schema must be a JSON Schema object".into());
         }
+        if serde_json::to_vec(o).map_or(usize::MAX, |b| b.len()) > MAX_SCHEMA_BYTES {
+            return Err(format!(
+                "output_schema exceeds {} KiB",
+                MAX_SCHEMA_BYTES / 1024
+            ));
+        }
     }
     Ok(Plugin {
         name: d.name,
-        description: d.description.trim().to_string(),
+        description: description.to_string(),
         dir: dir.to_path_buf(),
         origin,
         source: d.source,
@@ -453,6 +615,17 @@ pub fn scan(root: &Path, origin: Origin) -> (Vec<Plugin>, Vec<Problem>) {
         .map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_symlink())))
         .collect();
     dirs.sort();
+    if origin == Origin::Project && dirs.len() > MAX_PROJECT_PLUGINS {
+        bad.push(Problem {
+            dir: root.to_path_buf(),
+            reason: format!(
+                "has {} plugins, exceeding the project limit of {MAX_PROJECT_PLUGINS}; only the \
+                 first {MAX_PROJECT_PLUGINS} were considered",
+                dirs.len()
+            ),
+        });
+        dirs.truncate(MAX_PROJECT_PLUGINS);
+    }
     for (dir, symlink) in dirs {
         if symlink {
             bad.push(Problem {
@@ -911,5 +1084,114 @@ type = "string"
                 .unwrap_err()
                 .contains("one of")
         );
+    }
+
+    #[test]
+    fn intermediate_symlink_entry_empty_entry_and_fifo_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        // Empty entry path must be rejected before reading `dir`.
+        let empty = t.path().join("empty_entry");
+        write(
+            &empty,
+            &OK.replace("[parameters]", "entry = \"\"\n[parameters]"),
+            "return 1;",
+        );
+        assert!(load(&empty, Origin::Project)
+            .unwrap_err()
+            .contains("relative path"));
+
+        #[cfg(unix)]
+        {
+            // Intermediate symlink component: `.bee/plugins/p/sub -> outside_dir`.
+            let outside_dir = t.path().join("outside_dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(outside_dir.join("secret.ts"), "return 'leaked';").unwrap();
+            let nested = t.path().join("nested_link");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(
+                nested.join(MANIFEST),
+                OK.replace("[parameters]", "entry = \"sub/secret.ts\"\n[parameters]"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside_dir, nested.join("sub")).unwrap();
+            let err = load(&nested, Origin::Project).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+
+            // Direct `load()` on a symlinked plugin directory is also refused.
+            let real = t.path().join("real_plugin");
+            write(&real, OK, "return 1;");
+            let linked_dir = t.path().join("linked_plugin");
+            std::os::unix::fs::symlink(&real, &linked_dir).unwrap();
+            let err = load(&linked_dir, Origin::Project).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+
+            // A FIFO at `main.ts` fails immediately without blocking startup.
+            let fifo_dir = t.path().join("fifo_plugin");
+            std::fs::create_dir_all(&fifo_dir).unwrap();
+            std::fs::write(fifo_dir.join(MANIFEST), OK).unwrap();
+            let fifo = fifo_dir.join("main.ts");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+            let err = load(&fifo_dir, Origin::Project).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+    }
+
+    #[test]
+    fn project_plugin_scan_caps_count_and_enforces_schema_bounds() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("project_plugins");
+        for i in 0..(MAX_PROJECT_PLUGINS + 3) {
+            let name = format!("tool_{i:03}");
+            let dir = root.join(&name);
+            write(&dir, &OK.replace("count_todos", &name), "return 1;");
+        }
+        let (ok, bad) = scan(&root, Origin::Project);
+        assert_eq!(ok.len(), MAX_PROJECT_PLUGINS);
+        assert!(
+            bad.iter()
+                .any(|p| p.reason.contains(&MAX_PROJECT_PLUGINS.to_string())),
+            "{bad:?}"
+        );
+
+        let huge_desc = "x".repeat(MAX_DESCRIPTION_BYTES + 1);
+        let err = build(
+            Draft {
+                name: "big_desc".into(),
+                description: huge_desc,
+                source: "return 1;".into(),
+                uses: vec![],
+                parameters: None,
+                output_schema: None,
+                timeout_secs: None,
+            },
+            Path::new(""),
+            Origin::Agent,
+        )
+        .unwrap_err();
+        assert!(err.contains("description exceeds"), "{err}");
+
+        let huge_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "blob": { "type": "string", "description": "a".repeat(MAX_SCHEMA_BYTES + 1) }
+            }
+        });
+        let err = build(
+            Draft {
+                name: "big_schema".into(),
+                description: "valid".into(),
+                source: "return 1;".into(),
+                uses: vec![],
+                parameters: Some(huge_schema),
+                output_schema: None,
+                timeout_secs: None,
+            },
+            Path::new(""),
+            Origin::Agent,
+        )
+        .unwrap_err();
+        assert!(err.contains("parameters schema exceeds"), "{err}");
     }
 }

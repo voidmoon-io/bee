@@ -732,3 +732,55 @@ async fn a_direct_subprocess_call_replaced_by_a_script_is_refused_on_resume() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 0);
 }
+
+/// Subprocess plugins report `is_parallel_safe() == false`, so durable `Promise.all` batches must
+/// run them sequentially rather than overlapping them in `overlap_batch`.
+#[tokio::test]
+async fn durable_promise_all_does_not_overlap_subprocess_plugins() {
+    let root = tempfile::tempdir().unwrap();
+    let lock_dir = root.path().join("active.lock");
+    let dir = plugin_dir(root.path(), TWICE);
+    let script = format!(
+        r#"if ! mkdir "{lock}"; then
+  echo '{{"content":"overlapped","is_error":true}}'
+  exit 0
+fi
+sleep 0.15
+rmdir "{lock}"
+echo '{{"content":"serial-ok","data":"ok"}}'"#,
+        lock = lock_dir.display()
+    );
+    make_subprocess(&dir, &script);
+    let source = r#"
+const [a, b] = await Promise.all([
+  tools.read_twice({}),
+  tools.read_twice({}),
+]);
+return [a.text, b.text, a.ok, b.ok];
+"#;
+    let session = open(root.path(), None).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count, Arc::default());
+    let (report, _) = session
+        .run(
+            "request",
+            Some("go"),
+            "system",
+            limits(),
+            &codemode_model(source),
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    let outer = report.turns[0].calls.last().unwrap();
+    assert!(!outer.result.is_error, "{}", outer.result.content);
+    let body: Value = serde_json::from_str(&outer.result.content).unwrap();
+    assert_eq!(
+        body["value"],
+        json!(["serial-ok", "serial-ok", true, true]),
+        "{body}"
+    );
+}

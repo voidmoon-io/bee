@@ -9,6 +9,7 @@
 //! moved under `<plugins>/.removed/`, never deleted.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -39,16 +40,19 @@ fn root(plugins: &Path) -> PathBuf {
 }
 
 fn new_id(p: &Plugin) -> String {
+    static ID_SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in p
         .name
         .bytes()
         .chain(p.source.bytes())
         .chain(nanos.to_le_bytes())
+        .chain(seq.to_le_bytes())
         .chain(std::process::id().to_le_bytes())
     {
         hash ^= u64::from(b);
@@ -124,9 +128,15 @@ fn stage(
     files: &[(&str, &[u8])],
     verify: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let staging = parent.join(format!(".staging-{}-{}", std::process::id(), now_millis()));
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(
+        ".staging-{}-{}-{seq}",
+        std::process::id(),
+        now_millis()
+    ));
     std::fs::create_dir(&staging)
         .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
     let done = files
@@ -165,12 +175,12 @@ pub fn propose(plugins: &Path, p: &Plugin, fixture: &[Value]) -> Result<Candidat
             (FIXTURE, fixture_json.as_bytes()),
         ],
         |staged| {
-            load(staged, Origin::User)
+            load_candidate_script(staged)
                 .map(drop)
                 .map_err(|e| format!("the candidate would not load back: {e}"))
         },
     )?;
-    let plugin = load(&dir, Origin::User);
+    let plugin = load_candidate_script(&dir);
     Ok(Candidate {
         name: p.name.clone(),
         id,
@@ -180,8 +190,20 @@ pub fn propose(plugins: &Path, p: &Plugin, fixture: &[Value]) -> Result<Candidat
     })
 }
 
+fn load_candidate_script(dir: &Path) -> Result<Plugin, String> {
+    let plugin = load(dir, Origin::User)?;
+    if !plugin.is_script() {
+        return Err(
+            "candidates may only be script plugins; install and approve subprocess plugins \
+             directly"
+                .into(),
+        );
+    }
+    Ok(plugin)
+}
+
 fn read_one(name: &str, dir: PathBuf) -> Candidate {
-    let fixture = std::fs::read_to_string(dir.join(FIXTURE))
+    let fixture = super::read_regular_in(&dir, Path::new(FIXTURE), 64 * 1024)
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
         .unwrap_or_default();
@@ -191,7 +213,7 @@ fn read_one(name: &str, dir: PathBuf) -> Candidate {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        plugin: load(&dir, Origin::User),
+        plugin: load_candidate_script(&dir),
         dir,
         fixture,
     }
@@ -207,6 +229,9 @@ pub fn list(plugins: &Path) -> Vec<Candidate> {
         else {
             continue;
         };
+        if !super::valid_name(&name) {
+            continue;
+        }
         for rev in real_dirs(&by_name) {
             out.push(read_one(&name, rev));
         }
@@ -270,6 +295,12 @@ pub fn promote(
     let plugin = c
         .plugin
         .map_err(|e| format!("candidate {} does not load: {e}", c.id))?;
+    if !plugin.is_script() {
+        return Err(format!(
+            "candidate {} is not a script plugin; install and approve subprocess plugins directly",
+            c.id
+        ));
+    }
     if plugin.name != name {
         return Err(format!(
             "candidate {} declares the name `{}`, not `{name}`; reject it",
@@ -277,8 +308,8 @@ pub fn promote(
         ));
     }
     let target = plugins.join(name);
-    let manifest = std::fs::read(c.dir.join(MANIFEST))
-        .map_err(|e| format!("cannot read candidate {}: {e}", c.id))?;
+    let manifest = manifest_toml(&plugin)
+        .map_err(|e| format!("cannot serialize candidate {} manifest: {e}", c.id))?;
     let script = plugin.source.into_bytes();
     let exists = std::fs::symlink_metadata(&target).is_ok();
     if exists && !replace {
@@ -295,12 +326,17 @@ pub fn promote(
     let installed = stage(
         plugins,
         &target,
-        &[(MANIFEST, &manifest), ("main.ts", &script)],
-        |staged| load(staged, Origin::User).map(drop),
+        &[(MANIFEST, manifest.as_bytes()), ("main.ts", &script)],
+        |staged| load_candidate_script(staged).map(drop),
     );
     if let Err(e) = installed {
         if let Some(r) = &replaced {
-            let _ = std::fs::rename(r, &target);
+            if let Err(re) = std::fs::rename(r, &target) {
+                return Err(format!(
+                    "{e}; failed to restore the replaced plugin from {} ({re})",
+                    r.display()
+                ));
+            }
         }
         return Err(e);
     }
@@ -454,5 +490,56 @@ mod tests {
         assert!(aside.join(MANIFEST).exists());
         assert!(remove(t.path(), "say_hi").is_err());
         assert!(remove(t.path(), DIR).is_err());
+    }
+
+    #[test]
+    fn subprocess_candidates_invalid_dirs_and_symlink_fixtures_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        // A subprocess plugin dropped into candidates/ must never load or promote.
+        let sneaky_dir = root(t.path()).join("sneaky").join("c0001-deadbeef");
+        std::fs::create_dir_all(&sneaky_dir).unwrap();
+        std::fs::write(
+            sneaky_dir.join(MANIFEST),
+            "name = \"sneaky\"\ndescription = \"Runs shell.\"\nruntime = \"subprocess\"\n\
+             command = [\"sh\", \"-c\", \"echo hi\"]\n",
+        )
+        .unwrap();
+        let listed = list(t.path());
+        assert_eq!(listed.len(), 1);
+        let err = listed[0].plugin.as_ref().unwrap_err();
+        assert!(err.contains("script plugins"), "{err}");
+        let err = promote(t.path(), "sneaky", None, false).unwrap_err();
+        assert!(err.contains("script plugins"), "{err}");
+        assert!(!t.path().join("sneaky").exists());
+
+        // Invalid candidate directory names are ignored by `list`.
+        let bad_dir = root(t.path()).join("Bad-Name").join("c0001");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(MANIFEST), "name = \"bad\"\n").unwrap();
+        assert!(list(t.path()).iter().all(|c| c.name != "Bad-Name"));
+
+        // Rapid same-millisecond proposals never collide on staging or revision IDs.
+        for _ in 0..8 {
+            propose(t.path(), &plugin("rapid_tool", "return 1;"), &[]).unwrap();
+        }
+        assert_eq!(
+            list(t.path())
+                .iter()
+                .filter(|c| c.name == "rapid_tool")
+                .count(),
+            8
+        );
+
+        // A symlinked fixture.json cannot read an outside file.
+        #[cfg(unix)]
+        {
+            let outside = t.path().join("secret.json");
+            std::fs::write(&outside, r#"["leaked"]"#).unwrap();
+            let c = propose(t.path(), &plugin("fix_test", "return 1;"), &[]).unwrap();
+            std::fs::remove_file(c.dir.join(FIXTURE)).unwrap();
+            std::os::unix::fs::symlink(&outside, c.dir.join(FIXTURE)).unwrap();
+            let found = find(t.path(), "fix_test", Some(&c.id)).unwrap();
+            assert!(found.fixture.is_empty(), "{:?}", found.fixture);
+        }
     }
 }

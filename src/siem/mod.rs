@@ -28,14 +28,16 @@ pub use bee_core::siem::{
     TypedQuery,
 };
 pub use bee_core::siem_rules::{
-    assess_coverage, builtin_field_mapping, compile_bounded_regex, count_alert_rows_for_rule,
-    evaluate_filter, evaluate_filter_mapped, evaluate_rule, evaluate_rule_mapped, ip_in_cidr,
-    is_valid_mitre_technique, parse_cidr, parse_finite_f64, parse_in_values, render_sigma_yaml,
-    replay_rule, replay_rule_multi, rule_matches_row, rule_matches_row_mapped, yaml_quote,
-    ControlReplaySummary, CoverageAssessment, CoverageRecord, CoverageState, DetectionRule,
-    FieldMappingEntry, FieldMappingProfile, FieldMappingRef, FieldMappingSpec, RuleEvalResult,
-    RuleExpr, RuleReplayReport, RuleReplayVerdict, RuleSeverity, RuleTestRecord,
-    ALERT_RULE_ID_FIELD, ALERT_STARTS_AT_FIELD, BUILTIN_FIELD_MAPPINGS,
+    assess_coverage, builtin_field_mapping, char_has_case, compile_bounded_regex,
+    compile_ignore_case_literal, count_alert_rows_for_rule, evaluate_filter,
+    evaluate_filter_mapped, evaluate_rule, evaluate_rule_mapped, ip_in_cidr, is_alert_observation,
+    is_firing_alert_state, is_valid_mitre_technique, parse_cidr, parse_finite_f64, parse_in_values,
+    regex_matches_empty, render_sigma_yaml, replay_rule, replay_rule_multi, rule_matches_row,
+    rule_matches_row_mapped, yaml_quote, ControlReplaySummary, CoverageAssessment, CoverageRecord,
+    CoverageState, DetectionRule, FieldMappingEntry, FieldMappingProfile, FieldMappingRef,
+    FieldMappingSpec, RuleEvalResult, RuleExpr, RuleReplayReport, RuleReplayVerdict, RuleSeverity,
+    RuleTestRecord, ALERT_OBSERVATION_SOURCE, ALERT_RULE_ID_FIELD, ALERT_STARTS_AT_FIELD,
+    ALERT_STATE_FIELD, BUILTIN_FIELD_MAPPINGS,
 };
 pub use bee_core::CompiledSiem;
 

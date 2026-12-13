@@ -830,6 +830,7 @@ scan_bytes = "5MiB"
             "positive_observation_id": pos_obs_id
         })
     };
+    let mut last_rule_test_receipt = String::new();
     for (step, rule_id, want_state, want_matched) in [
         (7, "Watchdog", "telemetry_only", 0),
         (9, "auth-bruteforce", "detection_verified", 1),
@@ -849,6 +850,7 @@ scan_bytes = "5MiB"
             "true_positive_only"
         );
         let rt_receipt = rt_res.receipt_id.clone().unwrap();
+        last_rule_test_receipt = rt_receipt.clone();
 
         let cov_call = format!("call-cov-{rule_id}");
         set_ctx(&mut sandbox, &cov_call, step + 1);
@@ -877,6 +879,79 @@ scan_bytes = "5MiB"
         );
         assert_eq!(cov_data["assessment"]["alert_row_count"], 2);
     }
+
+    // 11. Only an observation recorded by `siem_alerts` is alert evidence. A telemetry
+    //     observation is refused however its rows look: a log line can carry
+    //     `{"alert":{"rule_id":...,"starts_at":...}}` and flatten to the fields of an alert row.
+    set_ctx(&mut sandbox, "call-cov-forged", 11);
+    let forged = registry
+        .execute(
+            &call(
+                "call-cov-forged",
+                "siem_coverage",
+                json!({
+                    "action_receipt_id": act_receipt,
+                    "positive_observation_id": pos_obs_id,
+                    "alert_observation_id": pos_obs_id,
+                    "rule_test_receipt_id": last_rule_test_receipt,
+                    "mitre_techniques": ["T1110"]
+                }),
+            ),
+            &sandbox,
+        )
+        .await;
+    assert!(forged.is_error, "{}", forged.content);
+    assert!(
+        forged.content.contains("is the positive observation"),
+        "{}",
+        forged.content
+    );
+    //     The alert observation is not telemetry either.
+    set_ctx(&mut sandbox, "call-cov-swapped", 12);
+    let swapped = registry
+        .execute(
+            &call(
+                "call-cov-swapped",
+                "siem_coverage",
+                json!({
+                    "action_receipt_id": act_receipt,
+                    "positive_observation_id": alert_obs_id,
+                    "alert_observation_id": pos_obs_id,
+                    "mitre_techniques": ["T1110"]
+                }),
+            ),
+            &sandbox,
+        )
+        .await;
+    assert!(swapped.is_error, "{}", swapped.content);
+    assert!(
+        swapped.content.contains("is an alert observation"),
+        "{}",
+        swapped.content
+    );
+    //     And the reserved alert source cannot be queried, so `siem_query` can never record an
+    //     observation under it.
+    set_ctx(&mut sandbox, "call-q-reserved", 13);
+    let reserved = registry
+        .execute(
+            &call(
+                "call-q-reserved",
+                "siem_query",
+                json!({
+                    "source": "_alerts",
+                    "start": "2026-12-12T12:00:00Z",
+                    "end": "2026-12-12T12:15:00Z"
+                }),
+            ),
+            &sandbox,
+        )
+        .await;
+    assert!(reserved.is_error, "{}", reserved.content);
+    assert!(
+        reserved.content.contains("reserved for `siem_alerts`"),
+        "{}",
+        reserved.content
+    );
 
     siem_sess.shutdown().await;
 }

@@ -11,10 +11,18 @@
 //! same values replay does. A construct that cannot be expressed exactly in the target dialect is
 //! an error at export time, never a silently different pattern.
 //!
+//! Case-insensitive matching means Unicode *simple* case folding, as in the Rust engine. RE2 has
+//! the same folding behind `(?i:...)`. Elasticsearch's `case_insensitive` query parameter folds
+//! ASCII only (through at least 8.x), so it is never used: every case-insensitive literal is
+//! written out as a character class of its case variants, which is exact on every version.
+//!
 //! Known residual differences (both outside what the pattern itself controls): Unicode tables are
 //! those of the backend's runtime, and RE2 caps counted repetition at 1000.
 
-use super::{compile_bounded_regex, TelemetryError};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use super::{char_has_case, compile_bounded_regex, TelemetryError};
 
 /// Characters Rust's `\s` matches (Unicode `White_Space`), as inclusive ranges.
 const WHITE_SPACE: &[(char, char)] = &[
@@ -472,8 +480,92 @@ fn parse_pattern(pattern: &str) -> Result<Alt, TelemetryError> {
     Ok(alt)
 }
 
+/// Whether `ch` may have case variants. Titlecase letters (U+01C5) count, and so does every
+/// non-ASCII character: wrapping a caseless one in `(?i:...)` changes nothing.
 fn has_case(ch: char) -> bool {
-    ch.is_lowercase() || ch.is_uppercase()
+    char_has_case(ch) || !ch.is_ascii()
+}
+
+/// Every character the Rust engine's `(?i)` treats as equal to `ch` (its simple case folding
+/// orbit), `ch` included, in code point order.
+///
+/// The orbit is read off the replay engine itself, so the exported class holds exactly the
+/// characters replay accepts. One orbit costs a pass over all code points; results are cached.
+fn case_fold_orbits(chars: &[char]) -> Result<BTreeMap<char, Vec<char>>, TelemetryError> {
+    static CACHE: OnceLock<Mutex<BTreeMap<char, Vec<char>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut out = BTreeMap::new();
+    let mut missing: Vec<char> = Vec::new();
+    {
+        let cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        for &ch in chars {
+            match cached.get(&ch) {
+                Some(orbit) => {
+                    out.insert(ch, orbit.clone());
+                }
+                None if !missing.contains(&ch) => missing.push(ch),
+                None => {}
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    let class: String = missing
+        .iter()
+        .map(|c| format!("\\x{{{:x}}}", *c as u32))
+        .collect();
+    let union = compile_bounded_regex(&format!("(?i)^[{class}]$"))?;
+    let mut singles = Vec::with_capacity(missing.len());
+    for &ch in &missing {
+        singles.push((
+            ch,
+            compile_bounded_regex(&format!("(?i)^\\x{{{:x}}}$", ch as u32))?,
+            Vec::new(),
+        ));
+    }
+    let mut buf = [0u8; 4];
+    for candidate in (0..=char::MAX as u32).filter_map(char::from_u32) {
+        let text: &str = candidate.encode_utf8(&mut buf);
+        if !union.is_match(text) {
+            continue;
+        }
+        for (_, re, orbit) in &mut singles {
+            if re.is_match(text) {
+                orbit.push(candidate);
+            }
+        }
+    }
+    let mut cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    for (ch, _, orbit) in singles {
+        cached.insert(ch, orbit.clone());
+        out.insert(ch, orbit);
+    }
+    Ok(out)
+}
+
+/// The case folding orbit of one character.
+fn case_fold_orbit(ch: char) -> Result<Vec<char>, TelemetryError> {
+    Ok(case_fold_orbits(&[ch])?
+        .remove(&ch)
+        .unwrap_or_else(|| vec![ch]))
+}
+
+/// Collect the case-insensitive literals of `alt`, so their orbits are computed in one pass.
+fn collect_ci_literals(alt: &Alt, out: &mut Vec<char>) {
+    fn node(n: &Node, out: &mut Vec<char>) {
+        match n {
+            Node::Lit { ch, ci: true } if !out.contains(ch) => out.push(*ch),
+            Node::Group(alt) => collect_ci_literals(alt, out),
+            Node::Repeat { node: inner, .. } => node(inner, out),
+            _ => {}
+        }
+    }
+    for seq in &alt.0 {
+        for n in seq {
+            node(n, out);
+        }
+    }
 }
 
 fn quantifier(min: u32, max: Option<u32>) -> String {
@@ -673,7 +765,7 @@ fn lucene_fold_ranges(pattern: &str, ranges: &mut Vec<(char, char)>) -> Result<(
             let covers_all_non_ascii = from == '\u{80}' && hi == char::MAX;
             let span = hi as u32 - from as u32;
             let has_cased = span > 0x3000
-                || (from..=hi).any(|c| has_case(c) && c != KELVIN_SIGN && c != LONG_S);
+                || (from..=hi).any(|c| char_has_case(c) && c != KELVIN_SIGN && c != LONG_S);
             if !covers_all_non_ascii && has_cased {
                 return Err(unsupported(
                     pattern,
@@ -710,16 +802,19 @@ fn lucene_seq(pattern: &str, seq: &[Node]) -> Result<String, TelemetryError> {
 fn lucene_node(pattern: &str, node: &Node) -> Result<String, TelemetryError> {
     Ok(match node {
         Node::Lit { ch, ci } => {
-            if *ci && has_case(*ch) {
-                if !ch.is_ascii() {
-                    return Err(unsupported(
-                        pattern,
-                        format!("case-insensitive matching of non-ASCII letter '{ch}'"),
-                    ));
-                }
-                let mut ranges = vec![(*ch, *ch)];
-                lucene_fold_ranges(pattern, &mut ranges)?;
-                let body: String = ranges.iter().map(|&(c, _)| lucene_char(c, true)).collect();
+            // Lucene has no inline flags, so a case-insensitive literal is the class of its
+            // case variants (`[mM]`, `[üÜ]`, `[kK\\u{212a}]`).
+            let orbit = if *ci {
+                case_fold_orbit(*ch)?
+            } else {
+                vec![*ch]
+            };
+            if orbit.len() > 1 {
+                // The literal itself first, then its other case variants.
+                let body: String = std::iter::once(*ch)
+                    .chain(orbit.iter().copied().filter(|c| c != ch))
+                    .map(|c| lucene_char(c, true))
+                    .collect();
                 format!("[{body}]")
             } else {
                 lucene_char(*ch, false)
@@ -775,14 +870,11 @@ fn lucene_node(pattern: &str, node: &Node) -> Result<String, TelemetryError> {
 /// Lucene always matches the whole value, so each top-level alternative is padded with "any
 /// string" on every side that is not anchored by `^` / `$` in the Rust pattern.
 pub(crate) fn rust_regex_to_lucene(pattern: &str) -> Result<String, TelemetryError> {
-    let mut alt = parse_pattern(pattern)?;
-    // `(?:^a$|^b$)` is the same as `^a$|^b$`.
-    while let [seq] = alt.0.as_slice() {
-        let [Node::Group(inner)] = seq.as_slice() else {
-            break;
-        };
-        alt = inner.clone();
-    }
+    let alt = flatten_alternatives(parse_pattern(pattern)?);
+    let mut literals = Vec::new();
+    collect_ci_literals(&alt, &mut literals);
+    // One pass over the code points for every case-insensitive literal of the pattern.
+    let _ = case_fold_orbits(&literals)?;
     let mut parts = Vec::with_capacity(alt.0.len());
     for seq in &alt.0 {
         let mut body: &[Node] = seq;
@@ -823,6 +915,35 @@ pub(crate) fn rust_regex_to_lucene(pattern: &str) -> Result<String, TelemetryErr
         parts.push(part);
     }
     Ok(parts.join("|"))
+}
+
+/// Lift a group that is a whole alternative into its own alternatives, at every level:
+/// `(?:(?:^a)|(?:b$))` is `^a|b$`. The anchors of each branch are then visible to the caller.
+fn flatten_alternatives(alt: Alt) -> Alt {
+    let mut out = Vec::with_capacity(alt.0.len());
+    for seq in alt.0 {
+        match <[Node; 1]>::try_from(seq) {
+            Ok([Node::Group(inner)]) => out.extend(flatten_alternatives(inner).0),
+            Ok([node]) => out.push(vec![node]),
+            Err(seq) => out.push(seq),
+        }
+    }
+    Alt(out)
+}
+
+/// Lucene `regexp` matching the values that contain `needle` under simple case folding: the
+/// Elastic form of a `contains_ignore_case` filter.
+pub(crate) fn lucene_contains_ignore_case(needle: &str) -> Result<String, TelemetryError> {
+    let seq: Vec<Node> = needle
+        .chars()
+        .map(|ch| Node::Lit { ch, ci: true })
+        .collect();
+    let literals: Vec<char> = needle.chars().collect();
+    let _ = case_fold_orbits(&literals)?;
+    Ok(format!(
+        "{LUCENE_ANY}{}{LUCENE_ANY}",
+        lucene_seq(needle, &seq)?
+    ))
 }
 
 #[cfg(test)]
@@ -960,10 +1081,86 @@ mod tests {
             assert!(rust_regex_to_re2_search(pattern).is_err(), "re2 {pattern}");
             assert!(rust_regex_to_lucene(pattern).is_err(), "lucene {pattern}");
         }
-        for pattern in [r"\d+", r"(?m)^a", r"a(?:^|/)sh", r"(?i)é"] {
+        for pattern in [r"\d+", r"(?m)^a", r"a(?:^|/)sh", r"(?i)[à-é]"] {
             assert!(rust_regex_to_lucene(pattern).is_err(), "lucene {pattern}");
         }
         // Invalid for replay is invalid everywhere.
         assert!(rust_regex_to_re2_search("(unclosed").is_err());
+    }
+
+    /// A group that is a whole alternative is transparent: its anchors are the alternative's.
+    #[test]
+    fn lucene_reads_anchors_inside_per_branch_groups() {
+        for (pattern, want) in [
+            (
+                r"(?i)(?:(?:^foo)|(?:bar$))",
+                "[fF][oO][oO](.|\n)*|(.|\n)*[bB][aA][rR]",
+            ),
+            (r"(?:^a$)|(?:(?:^b)|(?:c$))", "a|b(.|\n)*|(.|\n)*c"),
+            (r"((^a$))", "a"),
+            // A group that is only part of an alternative keeps its meaning.
+            (r"x(?:a|b)$", "(.|\n)*x(a|b)"),
+        ] {
+            assert_eq!(rust_regex_to_lucene(pattern).unwrap(), want, "{pattern}");
+        }
+        for value in ["FOO", "foobar", "xBAR", "xfoo", "barx", ""] {
+            assert_eq!(
+                lucene_matches(r"(?i)(?:(?:^foo)|(?:bar$))", value),
+                replay_matches(r"(?i)(?:(?:^foo)|(?:bar$))", value),
+                "{value:?}"
+            );
+        }
+        // An anchor in the middle of a branch is still refused.
+        assert!(rust_regex_to_lucene(r"(?:a(?:^b))|c").is_err());
+    }
+
+    /// Case-insensitive literals become the class of their case variants, taken from the replay
+    /// engine's own folding: non-ASCII letters, titlecase letters, and the Kelvin / long-s folds.
+    #[test]
+    fn case_insensitive_literals_fold_like_replay() {
+        for (pattern, lucene, re2) in [
+            (
+                "(?i)^M\u{fc}ller$",
+                "[Mm][\u{fc}\u{dc}][lL][lL][eE][rR]",
+                "^(?i:M\\x{fc}ller)$",
+            ),
+            (
+                "(?i)\u{1c5}",
+                "(.|\n)*[\u{1c5}\u{1c4}\u{1c6}](.|\n)*",
+                "(?i:\\x{1c5})",
+            ),
+            ("(?i)ks", "(.|\n)*[kK\u{212a}][sS\u{17f}](.|\n)*", "(?i:ks)"),
+            (
+                "(?i)\u{3c3}",
+                "(.|\n)*[\u{3c3}\u{3a3}\u{3c2}](.|\n)*",
+                "(?i:\\x{3c3})",
+            ),
+            // No case, no class.
+            (
+                "(?i)\u{4e2d}1",
+                "(.|\n)*\u{4e2d}1(.|\n)*",
+                "(?i:\\x{4e2d})1",
+            ),
+        ] {
+            assert_eq!(rust_regex_to_lucene(pattern).unwrap(), lucene, "{pattern}");
+            assert_eq!(rust_regex_to_re2_search(pattern).unwrap(), re2, "{pattern}");
+        }
+        for value in ["M\u{dc}LLER", "m\u{fc}ller", "Muller", "M\u{fc}llers"] {
+            assert_eq!(
+                lucene_matches("(?i)^M\u{fc}ller$", value),
+                replay_matches("(?i)^M\u{fc}ller$", value),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            lucene_contains_ignore_case("a.B").unwrap(),
+            "(.|\n)*[aA]\\.[Bb](.|\n)*"
+        );
+        // Every orbit in one pass: the cache answers the second request.
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            rust_regex_to_lucene("(?i)^M\u{fc}ller$").unwrap();
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

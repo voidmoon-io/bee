@@ -22,7 +22,7 @@ use crate::siem_config::{SiemBackendConfig, SiemSourceConfig};
 
 use super::control::ResolvedAuth;
 use super::loki::{flatten_json_object, map_http_status, LokiRequestLimits};
-use super::regex_dialect::rust_regex_to_lucene;
+use super::regex_dialect::{lucene_contains_ignore_case, rust_regex_to_lucene};
 use super::{
     parse_cidr, parse_finite_f64, parse_in_values, AlertRecord, BackendCapabilities, DetectionRule,
     ExportedRule, FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage,
@@ -559,10 +559,29 @@ pub fn render_elastic_watcher_json(
     })
 }
 
+/// Render one predicate as an Elasticsearch query clause selecting the rows replay selects.
+///
+/// Reference semantics are replay's: a positive predicate is false when the field is absent and
+/// is evaluated against the value otherwise, the empty string included. Term-level queries
+/// already behave that way. The two exceptions are `exists`, which replay reads as "present and
+/// not empty" while Elasticsearch counts an indexed empty string as existing, and `neq ""`, which
+/// replay reads the same way.
 fn build_elastic_filter_clause(
     f: &QueryFilter,
     profile: Option<&FieldMappingSpec>,
 ) -> Result<Value, TelemetryError> {
+    // `neq ""` is false for an absent field and for an empty value: it is `exists`.
+    let as_exists;
+    let f = if f.op == FilterOp::Neq && f.value.as_deref() == Some("") {
+        as_exists = QueryFilter {
+            field: f.field.clone(),
+            op: FilterOp::Exists,
+            value: None,
+        };
+        &as_exists
+    } else {
+        f
+    };
     let paths = if f.field == "_line" {
         // `_line` is matched with term-level queries, which only see whole values on a
         // `keyword` / `wildcard` field. A profile may map `_line` to such a field (for example
@@ -636,7 +655,15 @@ fn build_elastic_field_clause(path: &str, f: &QueryFilter) -> Result<Value, Tele
         })
     };
     Ok(match f.op {
-        FilterOp::Exists => json!({ "exists": { "field": path } }),
+        // Present and not empty. `exists` alone is true for an indexed empty string, which replay
+        // treats like an absent field. The `term` guard assumes a string (keyword-family) field,
+        // as the other string operators here do.
+        FilterOp::Exists => json!({
+            "bool": {
+                "filter": [{ "exists": { "field": path } }],
+                "must_not": [{ "term": { path: "" } }]
+            }
+        }),
         FilterOp::Eq => {
             let v = require_val()?;
             json!({ "term": { path: v } })
@@ -660,15 +687,10 @@ fn build_elastic_field_clause(path: &str, f: &QueryFilter) -> Result<Value, Tele
             })
         }
         FilterOp::ContainsIgnoreCase => {
-            let v = require_val()?;
-            json!({
-                "wildcard": {
-                    path: {
-                        "value": format!("*{}*", escape_es_wildcard(v)),
-                        "case_insensitive": true
-                    }
-                }
-            })
+            // Not `wildcard` with `case_insensitive`: that parameter folds ASCII only, while
+            // replay (and RE2) fold every cased letter. The regexp spells the case variants out.
+            let v = lucene_contains_ignore_case(require_val()?)?;
+            json!({ "regexp": { path: { "value": v } } })
         }
         FilterOp::Prefix => {
             let v = require_val()?;
@@ -701,9 +723,8 @@ fn build_elastic_field_clause(path: &str, f: &QueryFilter) -> Result<Value, Tele
             json!({ "range": { path: { op_key: num } } })
         }
         FilterOp::Cidr => {
-            let v = require_val()?;
-            let _ = parse_cidr(v)?;
-            json!({ "term": { path: v.trim() } })
+            let (net, prefix) = parse_cidr(require_val()?)?;
+            json!({ "term": { path: format!("{net}/{prefix}") } })
         }
     })
 }
@@ -854,8 +875,15 @@ pub fn parse_elastic_alerts_response(body: &[u8]) -> Result<Vec<AlertRecord>, Te
             "name",
         ])
         .unwrap_or_else(|| id.clone());
-        let state = str_field(&["kibana.alert.status", "alert.state", "state"])
-            .unwrap_or_else(|| "firing".to_string());
+        // A closed alert document is not a firing alert, whatever its rule status says.
+        let closed = str_field(&["kibana.alert.workflow_status", "signal.status"])
+            .is_some_and(|s| s.eq_ignore_ascii_case("closed"));
+        let state = if closed {
+            "closed".to_string()
+        } else {
+            str_field(&["kibana.alert.status", "alert.state", "state"])
+                .unwrap_or_else(|| "firing".to_string())
+        };
         let severity = str_field(&[
             "kibana.alert.severity",
             "signal.rule.severity",
@@ -958,7 +986,15 @@ mod tests {
         assert!(serialized.contains("eventName"));
         assert!(serialized.contains("sourceIPAddress"));
         assert!(serialized.contains("198.51.100.0/24"));
-        assert!(serialized.contains("\"case_insensitive\":true"));
+        // Case-insensitive `contains` is a regexp of explicit case classes (`s` also folds with
+        // U+017F), never the ASCII-only `case_insensitive` parameter.
+        assert!(
+            serialized.contains(
+                r#"{"regexp":{"userAgent":{"value":"(.|\n)*[aA][wW][sSſ]-[cC][lL][iI](.|\n)*"}}}"#
+            ),
+            "{serialized}"
+        );
+        assert!(!serialized.contains("case_insensitive"), "{serialized}");
         assert!(serialized.contains("\"gte\":1024.0"));
     }
 
@@ -1208,6 +1244,205 @@ mod tests {
                     ] } }
                 ] } }
             ] } })
+        );
+    }
+
+    fn row(fields: &[(&str, serde_json::Value)]) -> QueryRow {
+        QueryRow {
+            source: "sysmon".into(),
+            timestamp: "2026-12-12T00:00:00Z".into(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            raw_line: String::new(),
+        }
+    }
+
+    fn replay(rule: &DetectionRule, rows: &[QueryRow]) -> Vec<bool> {
+        rows.iter()
+            .map(|r| super::super::rule_matches_row(rule, r, None))
+            .collect()
+    }
+
+    fn watcher_bool(rule: &DetectionRule) -> Value {
+        let exported = render_elastic_watcher_json(&plain_source(), rule, None).unwrap();
+        let watcher: Value = serde_json::from_str(&exported.content).unwrap();
+        watcher["input"]["search"]["request"]["body"]["query"]["bool"].clone()
+    }
+
+    /// Finding 2a/2b: replay reads `exists` (and `neq ""`) as "present and not empty", while
+    /// Elasticsearch's `exists` is true for an indexed empty string. Both export as `exists`
+    /// plus a non-empty check, and their negations wrap that same clause.
+    #[test]
+    fn exists_and_neq_empty_match_replay_for_absent_and_empty_values() {
+        let rows = [
+            row(&[("User", json!("alice"))]),
+            row(&[("User", json!(""))]),
+            row(&[("Other", json!("x"))]),
+        ];
+        let non_empty = json!({
+            "bool": {
+                "filter": [{ "exists": { "field": "User" } }],
+                "must_not": [{ "term": { "User": "" } }]
+            }
+        });
+        let exists = QueryFilter {
+            field: "User".into(),
+            op: FilterOp::Exists,
+            value: None,
+        };
+        for f in [exists, filter("User", FilterOp::Neq, "")] {
+            let mut rule = plain_rule();
+            rule.all_of = vec![f.clone()];
+            assert_eq!(watcher_bool(&rule)["filter"][1], non_empty, "{f:?}");
+            assert_eq!(replay(&rule, &rows), [true, false, false], "{f:?}");
+
+            // `exists: false` / `none_of`: absent or empty.
+            let mut negated = plain_rule();
+            negated.none_of = vec![f.clone()];
+            assert_eq!(
+                watcher_bool(&negated)["must_not"],
+                json!([non_empty]),
+                "{f:?}"
+            );
+            let mut want = replay(&negated, &rows);
+            // `plain_rule` keeps its own `all_of` predicate; only the exclusion matters here.
+            want.iter_mut().for_each(|m| *m = !*m);
+            let mut only_exclusion = negated.clone();
+            only_exclusion.all_of.clear();
+            assert_eq!(replay(&only_exclusion, &rows), [false, true, true], "{f:?}");
+        }
+
+        // The other string predicates already agree: a term-level query never matches an absent
+        // field, matches an indexed empty string when the predicate does, and `must_not` is true
+        // for an absent field exactly like replay's negative operators.
+        let cases = [
+            (
+                filter("User", FilterOp::Eq, ""),
+                json!({ "term": { "User": "" } }),
+                [false, true, false],
+            ),
+            (
+                filter("User", FilterOp::Neq, "alice"),
+                json!({ "bool": { "must_not": [{ "term": { "User": "alice" } }] } }),
+                [false, true, true],
+            ),
+            (
+                filter("User", FilterOp::Contains, ""),
+                json!({ "wildcard": { "User": { "value": "**" } } }),
+                [true, true, false],
+            ),
+            (
+                filter("User", FilterOp::Regex, "^$"),
+                json!({ "regexp": { "User": { "value": "()" } } }),
+                [false, true, false],
+            ),
+            (
+                filter("User", FilterOp::NotRegex, "^a"),
+                json!({ "bool": { "must_not": [{ "regexp": { "User": { "value": "a(.|\n)*" } } }] } }),
+                [false, true, true],
+            ),
+        ];
+        for (f, clause, want) in cases {
+            let mut rule = plain_rule();
+            rule.all_of = vec![f.clone()];
+            assert_eq!(watcher_bool(&rule)["filter"][1], clause, "{f:?}");
+            assert_eq!(replay(&rule, &rows), want, "{f:?}");
+        }
+    }
+
+    /// Finding 6: a Sigma `|re` list compiles to `(?i)(?:(?:^foo)|(?:bar$))`. Each branch sits
+    /// in its own group, and its anchor must still be read as an anchor.
+    #[test]
+    fn sigma_regex_list_with_anchors_exports_to_lucene() {
+        let rule = DetectionRule::from_sigma_yaml(
+            "title: t\nid: t-1\ndetection:\n  selection:\n    Image|re|i:\n      - '^foo'\n      - 'bar$'\n  condition: selection\n",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule.all_of,
+            vec![filter(
+                "Image",
+                FilterOp::Regex,
+                "(?i)(?:(?:^foo)|(?:bar$))"
+            )]
+        );
+        assert_eq!(
+            watcher_bool(&rule)["filter"][1],
+            json!({ "regexp": { "Image": { "value": "[fF][oO][oO](.|\n)*|(.|\n)*[bB][aA][rR]" } } })
+        );
+        let rows = [
+            row(&[("Image", json!("FOObaz"))]),
+            row(&[("Image", json!("xBAR"))]),
+            row(&[("Image", json!("xfoo bary"))]),
+        ];
+        assert_eq!(replay(&rule, &rows), [true, true, false]);
+    }
+
+    /// Finding 10a: a non-ASCII letter under `(?i)`. Elasticsearch's `case_insensitive` folds
+    /// ASCII only (through 8.x), so the case variants are written out instead.
+    #[test]
+    fn case_insensitive_non_ascii_letters_export_as_explicit_classes() {
+        let rule = DetectionRule::from_sigma_yaml(
+            "title: t\nid: t-1\ndetection:\n  selection:\n    User: \"M\u{fc}ller\"\n  condition: selection\n",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule.all_of,
+            vec![filter("User", FilterOp::Regex, "(?i)^M\u{fc}ller$")]
+        );
+        let clause = watcher_bool(&rule)["filter"][1].clone();
+        assert_eq!(
+            clause,
+            json!({ "regexp": { "User": { "value": "[Mm][\u{fc}\u{dc}][lL][lL][eE][rR]" } } })
+        );
+        assert!(!clause.to_string().contains("case_insensitive"));
+        let rows = [
+            row(&[("User", json!("M\u{dc}LLER"))]),
+            row(&[("User", json!("m\u{fc}ller"))]),
+            row(&[("User", json!("Muller"))]),
+        ];
+        assert_eq!(replay(&rule, &rows), [true, true, false]);
+
+        // `contains_ignore_case` takes the same route, titlecase letters included.
+        let mut cic = plain_rule();
+        cic.all_of = vec![filter("User", FilterOp::ContainsIgnoreCase, "\u{1c5}k")];
+        assert_eq!(
+            watcher_bool(&cic)["filter"][1],
+            json!({ "regexp": { "User": {
+                "value": "(.|\n)*[\u{1c5}\u{1c4}\u{1c6}][kK\u{212a}](.|\n)*"
+            } } })
+        );
+        let rows = [
+            row(&[("User", json!("x\u{1c4}\u{212a}"))]),
+            row(&[("User", json!("\u{1c6}K"))]),
+            row(&[("User", json!("dzk"))]),
+        ];
+        assert_eq!(replay(&cic, &rows), [true, true, false]);
+    }
+
+    /// Finding 5b: a closed alert document is not a firing alert.
+    #[test]
+    fn closed_alert_documents_are_not_reported_as_firing() {
+        let body = json!({
+            "hits": { "total": { "value": 3, "relation": "eq" }, "hits": [
+                { "_id": "1", "_source": { "kibana.alert.status": "active", "kibana.alert.workflow_status": "open" } },
+                { "_id": "2", "_source": { "kibana.alert.status": "active", "kibana.alert.workflow_status": "closed" } },
+                { "_id": "3", "_source": { "kibana.alert.status": "recovered" } }
+            ] }
+        });
+        let alerts = parse_elastic_alerts_response(body.to_string().as_bytes()).unwrap();
+        let states: Vec<&str> = alerts.iter().map(|a| a.state.as_str()).collect();
+        assert_eq!(states, ["active", "closed", "recovered"]);
+        assert_eq!(
+            states
+                .iter()
+                .map(|s| super::super::is_firing_alert_state(s))
+                .collect::<Vec<_>>(),
+            [true, false, false]
         );
     }
 }

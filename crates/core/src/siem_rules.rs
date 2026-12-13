@@ -1080,9 +1080,16 @@ impl DetectionRule {
                 self.source
             )));
         }
-        if self.all_of.is_empty() && self.any_of.is_empty() && self.condition.is_none() {
+        // A rule made only of exclusions (`none_of`, or a negated `condition`) is accepted in every
+        // form. Sigma allows `condition: not filter`, and "only negation" cannot be told apart from
+        // `neq` / `not_contains` predicates in `all_of`, which were always accepted.
+        if self.all_of.is_empty()
+            && self.any_of.is_empty()
+            && self.none_of.is_empty()
+            && self.condition.is_none()
+        {
             return Err(TelemetryError::failed(
-                "detection rule must specify at least one predicate in `all_of`, `any_of` or `condition`",
+                "detection rule must specify at least one predicate in `all_of`, `any_of`, `none_of` or `condition`",
             ));
         }
         let mut total_filters = self.all_of.len() + self.any_of.len() + self.none_of.len();
@@ -1234,6 +1241,9 @@ fn validate_rule_filter(f: &QueryFilter) -> Result<(), TelemetryError> {
             FilterOp::Regex | FilterOp::NotRegex => {
                 let _ = compile_bounded_regex(val)?;
             }
+            FilterOp::ContainsIgnoreCase => {
+                let _ = compile_ignore_case_literal(val)?;
+            }
             FilterOp::In => {
                 let _ = parse_in_values(val)?;
             }
@@ -1255,6 +1265,21 @@ pub fn compile_bounded_regex(pattern: &str) -> Result<Regex, TelemetryError> {
         .size_limit(MAX_FILTER_REGEX_BYTES)
         .build()
         .map_err(|e| TelemetryError::failed(format!("invalid regex pattern '{pattern}': {e}")))
+}
+
+/// Compile the matcher of a `contains_ignore_case` filter: `needle` as a literal, searched
+/// anywhere, under Unicode *simple* case folding.
+///
+/// This is the folding RE2 (Loki) applies for `(?i)` and the one the Elastic export spells out
+/// character by character, so replay and the exported queries agree. Full lowercasing
+/// (`str::to_lowercase`) differs from it for characters such as U+017F, U+0130 and U+03C2.
+pub fn compile_ignore_case_literal(needle: &str) -> Result<Regex, TelemetryError> {
+    compile_bounded_regex(&format!("(?i){}", regex::escape(needle)))
+}
+
+/// Whether the regex `pattern` (as replay searches it) matches the empty string.
+pub fn regex_matches_empty(pattern: &str) -> Result<bool, TelemetryError> {
+    Ok(compile_bounded_regex(pattern)?.is_match(""))
 }
 
 /// Parse a finite floating-point number for numeric comparison filters (`gt`/`gte`/`lt`/`lte`).
@@ -1540,8 +1565,10 @@ pub fn evaluate_filter_mapped(
             let Some(needle) = filter.value.as_deref() else {
                 return false;
             };
-            let needle_lc = needle.to_lowercase();
-            values.iter().any(|v| v.to_lowercase().contains(&needle_lc))
+            let Ok(re) = compile_ignore_case_literal(needle) else {
+                return false;
+            };
+            values.iter().any(|v| re.is_match(v))
         }
         FilterOp::Prefix => {
             let Some(prefix) = filter.value.as_deref() else {
@@ -1646,7 +1673,7 @@ fn eval_str_op(op: FilterOp, actual: Option<&str>, expected: Option<&str>) -> bo
             _ => false,
         },
         FilterOp::ContainsIgnoreCase => match (actual, expected) {
-            (Some(a), Some(e)) => a.to_lowercase().contains(&e.to_lowercase()),
+            (Some(a), Some(e)) => compile_ignore_case_literal(e).is_ok_and(|re| re.is_match(a)),
             _ => false,
         },
         FilterOp::Prefix => matches!((actual, expected), (Some(a), Some(e)) if a.starts_with(e)),
@@ -2023,8 +2050,9 @@ pub enum CoverageState {
     TelemetryBlindspot,
     /// Telemetry observed the action, but no existing alert or verified detection rule covers it.
     TelemetryOnly,
-    /// Telemetry observed the action with a strong join AND either a live alert fired or a
-    /// candidate rule passed positive + control replay verification (`RuleReplayVerdict::Verified`).
+    /// Telemetry observed the action with a strong join AND the rule under test either passed
+    /// positive + control replay (`RuleReplayVerdict::Verified`), or matched in replay
+    /// (`TruePositiveOnly`) and raised a live, firing alert inside the action window.
     DetectionVerified,
 }
 
@@ -2065,6 +2093,11 @@ pub struct CoverageAssessment {
     pub rule_verdict: Option<RuleReplayVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
+    /// Set when the live alert and the replay verdict contradict each other (the rule's alert
+    /// fired although replay says the rule missed the action or is noisy). The assessment then
+    /// takes the conservative state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disagreement: Option<String>,
     pub detail: String,
 }
 
@@ -2078,11 +2111,38 @@ pub const ALERT_RULE_ID_FIELD: &str = "alert.rule_id";
 /// backend reported one, never a fallback).
 pub const ALERT_STARTS_AT_FIELD: &str = "alert.starts_at";
 
-/// Count the rows of an alert observation that were raised by `rule_id` and started inside
-/// `window` (extended by [`ALERT_ACTION_GRACE_SECS`] at the end).
+/// Row field carrying the alert state the backend reported (set by `siem_alerts`).
+pub const ALERT_STATE_FIELD: &str = "alert.state";
+
+/// Source name of the observations `siem_alerts` records. It is reserved: no telemetry query may
+/// use it, so an observation carrying it was produced by the alerts query and its `alert.*`
+/// fields were set by the harness, not flattened out of a log line.
+pub const ALERT_OBSERVATION_SOURCE: &str = "_alerts";
+
+/// Whether `obs` was recorded by the alerts query (`siem_alerts`), judged by its recorded
+/// source and query, never by the fields its rows carry.
+pub fn is_alert_observation(obs: &Observation) -> bool {
+    obs.source == ALERT_OBSERVATION_SOURCE
+        && obs.query.source == ALERT_OBSERVATION_SOURCE
+        && obs.query.filters.is_empty()
+}
+
+/// Whether an alert state means the alert is firing now and reaching its receivers.
 ///
-/// A row without a rule id or without a parseable start time never counts: an alert that cannot
-/// be tied to the rule and the action is not evidence that the action was detected.
+/// Alertmanager reports `active` (as opposed to `suppressed` for silenced or inhibited alerts
+/// and `unprocessed`); Elastic alert documents report `active`, and `firing` is what bee records
+/// for an alert document that carries no status at all.
+pub fn is_firing_alert_state(state: &str) -> bool {
+    let state = state.trim();
+    state.eq_ignore_ascii_case("active") || state.eq_ignore_ascii_case("firing")
+}
+
+/// Count the rows of an alert observation that were raised by `rule_id`, are firing, and started
+/// inside `window` (extended by [`ALERT_ACTION_GRACE_SECS`] at the end).
+///
+/// A row without a rule id, without a firing state or without a parseable start time never
+/// counts: an alert that cannot be tied to the rule and the action, or that is silenced,
+/// inhibited or closed, is not evidence that the action was detected.
 pub fn count_alert_rows_for_rule(
     alert: &Observation,
     rule_id: &str,
@@ -2106,6 +2166,9 @@ pub fn count_alert_rows_for_rule(
             if row_rule != rule_id {
                 return false;
             }
+            if !field_str(row, ALERT_STATE_FIELD).is_some_and(|s| is_firing_alert_state(&s)) {
+                return false;
+            }
             let Some(started) = field_str(row, ALERT_STARTS_AT_FIELD)
                 .and_then(|ts| OffsetDateTime::parse(&ts, &Rfc3339).ok())
             else {
@@ -2118,10 +2181,15 @@ pub fn count_alert_rows_for_rule(
 
 /// Classify purple-team coverage strictly from persisted harness evidence (never model prose).
 ///
-/// A live alert observation verifies the detection only through rows that were raised by the
-/// rule under test (the rule id of `rule_verdict`) and that started inside the positive
-/// observation's query window. An alert that is merely active, such as an always-firing
-/// watchdog, never counts.
+/// A live alert observation counts only through rows that were raised by the rule under test
+/// (the rule id of `rule_verdict`), are firing, and started inside the positive observation's
+/// query window. An alert that is merely active, such as an always-firing watchdog, never counts.
+///
+/// The alert observation must be one recorded by the alerts query and must not be the positive
+/// observation itself. A live alert never overrides replay: it verifies the detection only when
+/// replay also matched the action (`Verified` or `TruePositiveOnly`). When the alert fired but
+/// replay says `Missed` or `Noisy`, the state stays `TelemetryOnly` and the contradiction is
+/// reported in `disagreement`.
 pub fn assess_coverage(
     action_receipt_id: &str,
     positive: &Observation,
@@ -2136,7 +2204,25 @@ pub fn assess_coverage(
             )));
         }
     }
+    if is_alert_observation(positive) {
+        return Err(TelemetryError::failed(format!(
+            "positive observation '{}' is an alert observation; coverage needs a telemetry observation from `siem_query`",
+            positive.id
+        )));
+    }
     if let Some(a) = alert {
+        if a.id == positive.id {
+            return Err(TelemetryError::failed(format!(
+                "alert observation '{}' is the positive observation; an alert observation must come from a separate `siem_alerts` query",
+                a.id
+            )));
+        }
+        if !is_alert_observation(a) {
+            return Err(TelemetryError::failed(format!(
+                "observation '{}' (source '{}') was not recorded by `siem_alerts` and cannot be used as an alert observation",
+                a.id, a.source
+            )));
+        }
         if let Some(obs_receipt) = a.action_receipt_id.as_deref() {
             if obs_receipt != action_receipt_id {
                 return Err(TelemetryError::failed(format!(
@@ -2159,19 +2245,35 @@ pub fn assess_coverage(
         (Some(_), None) => Some(0),
         (None, _) => None,
     };
+    let live_alert_rows = alert_matched_rows.filter(|n| *n > 0);
+    let replay_verdict = rule_verdict.as_ref().map(|(_, v)| *v);
     let verified_basis = if strong_join {
-        match (alert, alert_matched_rows, rule_id_under_test) {
-            (Some(a), Some(n), Some(rid)) if n > 0 => Some(format!(
-                "live alert observation '{}' ({n} alert rows for rule '{rid}' inside the action window)",
-                a.id
-            )),
-            _ => rule_verdict
-                .as_ref()
-                .filter(|(_, v)| *v == RuleReplayVerdict::Verified)
-                .map(|(rid, _)| format!("verified detection rule '{rid}'")),
+        match (alert, live_alert_rows, rule_id_under_test, replay_verdict) {
+            (_, _, Some(rid), Some(RuleReplayVerdict::Verified)) => Some(match live_alert_rows {
+                Some(n) => format!(
+                    "verified detection rule '{rid}' and {n} live alert rows for it inside the action window"
+                ),
+                None => format!("verified detection rule '{rid}'"),
+            }),
+            (Some(a), Some(n), Some(rid), Some(RuleReplayVerdict::TruePositiveOnly)) => {
+                Some(format!(
+                    "live alert observation '{}' ({n} firing alert rows for rule '{rid}' inside the action window; replay matched the action)",
+                    a.id
+                ))
+            }
+            _ => None,
         }
     } else {
         None
+    };
+    // The alert fired for the rule, yet replay says the rule does not detect the action cleanly.
+    let disagreement = match (live_alert_rows, rule_id_under_test, replay_verdict) {
+        (Some(n), Some(rid), Some(v @ (RuleReplayVerdict::Missed | RuleReplayVerdict::Noisy))) => {
+            Some(format!(
+                "{n} live alert rows fired for rule '{rid}' inside the action window, but its replay verdict is '{v}'; the deployed rule and the replayed rule disagree, so the live alert does not verify the detection"
+            ))
+        }
+        _ => None,
     };
 
     let (state, detail) = if positive.rows.is_empty() {
@@ -2194,11 +2296,15 @@ pub fn assess_coverage(
         )
     } else {
         let alert_note = match (alert, rule_id_under_test) {
-            (Some(a), Some(rid)) => format!(
-                "; alert observation '{}' has {} rows but none raised by rule '{rid}' inside the action window",
+            (Some(_), Some(_)) if disagreement.is_some() => {
+                format!("; {}", disagreement.as_deref().unwrap_or_default())
+            }
+            (Some(a), Some(rid)) if live_alert_rows.is_none() => format!(
+                "; alert observation '{}' has {} rows but none firing for rule '{rid}' inside the action window",
                 a.id,
                 a.rows.len()
             ),
+            (Some(_), Some(_)) => String::new(),
             (Some(a), None) => format!(
                 "; alert observation '{}' cannot count without a `siem_rule_test` receipt naming the rule under test",
                 a.id
@@ -2238,6 +2344,7 @@ pub fn assess_coverage(
         alert_matched_rows,
         rule_id: rule_verdict.as_ref().map(|(id, _)| id.clone()),
         rule_verdict: rule_verdict.map(|(_, v)| v),
+        disagreement,
         detail,
     })
 }
@@ -2365,9 +2472,11 @@ fn write_sigma_condition_expr(
         }
         RuleExpr::Not(inner) => {
             let text = write_sigma_condition_expr(out, inner, counter)?;
+            // Parentheses only where precedence needs them: each pair costs the importer one
+            // nesting level, and a `not` chain must not cost two levels per tree level.
             Ok(match **inner {
-                RuleExpr::Pred(_) => format!("not {text}"),
-                _ => format!("not ({text})"),
+                RuleExpr::Pred(_) | RuleExpr::Not(_) => format!("not {text}"),
+                RuleExpr::All(_) | RuleExpr::Any(_) => format!("not ({text})"),
             })
         }
         RuleExpr::All(items) | RuleExpr::Any(items) => {
@@ -2391,7 +2500,16 @@ fn write_sigma_condition_expr(
 
 /// Whether case matters for `s` (it contains a character that has another case).
 fn has_cased_letters(s: &str) -> bool {
-    s.chars().any(|c| c.is_lowercase() || c.is_uppercase())
+    s.chars().any(char_has_case)
+}
+
+/// Whether `c` has another case. Titlecase letters such as U+01C5 are neither lowercase nor
+/// uppercase, so the case mappings are consulted as well.
+pub fn char_has_case(c: char) -> bool {
+    c.is_lowercase()
+        || c.is_uppercase()
+        || !c.to_lowercase().eq(std::iter::once(c))
+        || !c.to_uppercase().eq(std::iter::once(c))
 }
 
 /// Escape a literal string so the Sigma importer reads it back as the same literal.
@@ -2734,8 +2852,9 @@ fn split_sigma_condition_agg(raw: &str) -> Result<(String, u32, Vec<String>), Te
     let mut group_by = Vec::new();
     if !after_paren.is_empty() {
         let by_rest = after_paren
-            .strip_prefix("by ")
-            .or_else(|| after_paren.strip_prefix("BY "))
+            .split_once(char::is_whitespace)
+            .filter(|(kw, _)| kw.eq_ignore_ascii_case("by"))
+            .map(|(_, rest)| rest)
             .ok_or_else(|| {
                 TelemetryError::failed(format!(
                     "unsupported Sigma aggregation clause '{after_paren}'"
@@ -2983,46 +3102,92 @@ fn compile_sigma_condition(
     blocks: &BTreeMap<String, &YamlValue>,
 ) -> Result<RuleExpr, TelemetryError> {
     let cond = parse_sigma_condition(expr)?;
-    sigma_cond_to_expr(&cond, blocks)
+    let mut expander = SigmaCondExpander {
+        blocks,
+        compiled: BTreeMap::new(),
+        predicates: 0,
+    };
+    expander.expand(&cond)
 }
 
-fn sigma_cond_to_expr(
-    cond: &SigmaCond,
-    blocks: &BTreeMap<String, &YamlValue>,
-) -> Result<RuleExpr, TelemetryError> {
-    Ok(match cond {
-        SigmaCond::Or(items) => RuleExpr::Any(
-            items
-                .iter()
-                .map(|c| sigma_cond_to_expr(c, blocks))
-                .collect::<Result<_, _>>()?,
-        ),
-        SigmaCond::And(items) => RuleExpr::All(
-            items
-                .iter()
-                .map(|c| sigma_cond_to_expr(c, blocks))
-                .collect::<Result<_, _>>()?,
-        ),
-        SigmaCond::Not(inner) => RuleExpr::Not(Box::new(sigma_cond_to_expr(inner, blocks)?)),
-        SigmaCond::Block(name) => {
-            let val = blocks.get(name).ok_or_else(|| {
+/// Expands a parsed condition into a [`RuleExpr`] under a running predicate budget.
+///
+/// A condition may name the same block many times (`1 of s_* or 1 of s_* or ...`), and every
+/// occurrence copies the block's predicates into the tree. The budget is charged per occurrence
+/// and the expansion stops as soon as the rule would exceed [`MAX_RULE_FILTERS`], instead of
+/// building a huge tree that validation rejects afterwards. Each block is compiled once.
+struct SigmaCondExpander<'a> {
+    blocks: &'a BTreeMap<String, &'a YamlValue>,
+    /// Compiled blocks with their predicate counts.
+    compiled: BTreeMap<String, (RuleExpr, usize)>,
+    predicates: usize,
+}
+
+impl SigmaCondExpander<'_> {
+    /// Charge one use of block `name` against the budget, compiling the block on first use.
+    fn charge_block(&mut self, name: &str) -> Result<(), TelemetryError> {
+        if !self.compiled.contains_key(name) {
+            let val = self.blocks.get(name).ok_or_else(|| {
                 TelemetryError::failed(format!("Sigma condition references unknown block '{name}'"))
             })?;
-            compile_sigma_block(name, val)?
+            let expr = compile_sigma_block(name, val)?;
+            let count = expr.predicate_count();
+            self.compiled.insert(name.to_string(), (expr, count));
         }
-        SigmaCond::Of { all, pattern } => {
-            let names = match_sigma_wildcard_blocks(pattern, blocks)?;
-            let mut items = Vec::with_capacity(names.len());
-            for name in &names {
-                items.push(compile_sigma_block(name, blocks[name])?);
-            }
-            if *all {
-                RuleExpr::All(items)
-            } else {
-                RuleExpr::Any(items)
-            }
+        let count = self.compiled.get(name).map_or(0, |(_, count)| *count);
+        self.predicates = self.predicates.saturating_add(count);
+        if self.predicates > MAX_RULE_FILTERS {
+            return Err(TelemetryError::failed(format!(
+                "Sigma condition expands to more than {MAX_RULE_FILTERS} predicates (block '{name}' is counted once per use)"
+            )));
         }
-    })
+        Ok(())
+    }
+
+    /// One use of block `name`. Every use is charged before anything is copied.
+    fn block(&mut self, name: &str) -> Result<RuleExpr, TelemetryError> {
+        self.charge_block(name)?;
+        self.compiled
+            .get(name)
+            .map(|(expr, _)| expr.clone())
+            .ok_or_else(|| TelemetryError::failed(format!("unknown Sigma block '{name}'")))
+    }
+
+    fn expand(&mut self, cond: &SigmaCond) -> Result<RuleExpr, TelemetryError> {
+        Ok(match cond {
+            SigmaCond::Or(items) => RuleExpr::Any(
+                items
+                    .iter()
+                    .map(|c| self.expand(c))
+                    .collect::<Result<_, _>>()?,
+            ),
+            SigmaCond::And(items) => RuleExpr::All(
+                items
+                    .iter()
+                    .map(|c| self.expand(c))
+                    .collect::<Result<_, _>>()?,
+            ),
+            SigmaCond::Not(inner) => RuleExpr::Not(Box::new(self.expand(inner)?)),
+            SigmaCond::Block(name) => self.block(name)?,
+            SigmaCond::Of { all, pattern } => {
+                let names = match_sigma_wildcard_blocks(pattern, self.blocks)?;
+                // Charge the whole selection first so nothing is cloned for a rule that is
+                // already over budget.
+                for name in &names {
+                    self.charge_block(name)?;
+                }
+                let items: Vec<RuleExpr> = names
+                    .iter()
+                    .filter_map(|name| self.compiled.get(name).map(|(expr, _)| expr.clone()))
+                    .collect();
+                if *all {
+                    RuleExpr::All(items)
+                } else {
+                    RuleExpr::Any(items)
+                }
+            }
+        })
+    }
 }
 
 /// Compile one detection block. A mapping is the AND of its fields; a list is the OR of its
@@ -3569,7 +3734,8 @@ fn parse_yaml_document(src: &str) -> Result<YamlValue, TelemetryError> {
             continue;
         }
         let indent = stripped.bytes().take_while(|&b| b == b' ').count();
-        if stripped[..indent].contains('\t') {
+        // A tab anywhere in the leading whitespace, including after spaces.
+        if stripped[indent..].starts_with('\t') {
             return Err(TelemetryError::failed(format!(
                 "YAML line {}: tabs are not allowed for indentation",
                 idx + 1
@@ -3651,8 +3817,14 @@ fn parse_yaml_seq(
             break;
         };
         let rest = after_dash.trim_start();
-        let item_indent = base_indent + 2;
+        // Further keys of a mapping item align with its first key, wherever that starts.
+        let item_indent = base_indent + 1 + (after_dash.len() - rest.len());
         *pos += 1;
+        if is_yaml_seq_line(rest) {
+            return Err(TelemetryError::failed(format!(
+                "YAML line {line_no}: a sequence nested on one line (`- - ...`) is not supported"
+            )));
+        }
 
         if rest.is_empty() {
             if *pos < lines.len() && lines[*pos].indent > base_indent {
@@ -3751,9 +3923,8 @@ fn parse_yaml_value_after_colon(
 
 fn parse_yaml_inline_value(raw: &str, line_no: usize) -> Result<YamlValue, TelemetryError> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let items = split_yaml_flow_list(inner, line_no)?;
+    if trimmed.starts_with('[') {
+        let items = split_yaml_flow_list(trimmed, line_no)?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             out.push(parse_yaml_inline_value(&item, line_no)?);
@@ -3776,8 +3947,6 @@ fn parse_yaml_inline_value(raw: &str, line_no: usize) -> Result<YamlValue, Telem
         Some("block scalars (`|` and `>`) are not supported; use a quoted single-line string")
     } else if trimmed.starts_with('{') {
         Some("flow mappings (`{...}`) are not supported; use block mappings")
-    } else if trimmed.starts_with('[') {
-        Some("unterminated or multi-line flow sequence")
     } else if trimmed.starts_with('&') || trimmed.starts_with("!!") {
         Some("anchors and tags are not supported")
     } else {
@@ -3789,7 +3958,7 @@ fn parse_yaml_inline_value(raw: &str, line_no: usize) -> Result<YamlValue, Telem
         )));
     }
     match trimmed {
-        "null" | "~" => Ok(YamlValue::Null),
+        "null" | "Null" | "NULL" | "~" => Ok(YamlValue::Null),
         "true" | "True" | "TRUE" => Ok(YamlValue::Bool(true)),
         "false" | "False" | "FALSE" => Ok(YamlValue::Bool(false)),
         other => Ok(YamlValue::Scalar(other.to_string())),
@@ -3803,194 +3972,287 @@ fn is_yaml_block_scalar_header(text: &str) -> bool {
         && chars.all(|c| matches!(c, '+' | '-') || c.is_ascii_digit())
 }
 
-fn split_yaml_flow_list(inner: &str, line_no: usize) -> Result<Vec<String>, TelemetryError> {
+/// Split a single-line flow sequence `[a, 'b', "c"]` into its raw items.
+///
+/// `text` starts at the opening `[`. Anything after the closing `]`, a nested flow collection and
+/// an empty item are errors: reading them as part of a scalar would change the document.
+fn split_yaml_flow_list(text: &str, line_no: usize) -> Result<Vec<String>, TelemetryError> {
+    let err = |what: &str| TelemetryError::failed(format!("YAML line {line_no}: {what}"));
+    let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escape = false;
-    for ch in inner.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
+    let mut start = 1usize;
+    let mut idx = 1usize;
+    let mut closed_at = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        // A quote opens a quoted scalar only at the start of an item.
+        if matches!(b, b'"' | b'\'') && text[start..idx].trim().is_empty() {
+            let close = yaml_quote_end(&text[idx..])
+                .ok_or_else(|| err("unterminated quoted string in flow sequence"))?;
+            idx += close + 1;
             continue;
         }
-        if in_double {
-            cur.push(ch);
-            if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                cur.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(ch);
-            }
-            ',' => {
-                let item = cur.trim().to_string();
-                if !item.is_empty() {
-                    out.push(item);
+        match b {
+            b',' | b']' => {
+                let item = text[start..idx].trim();
+                if item.is_empty() {
+                    // `[]` and a trailing comma are fine; `[a,,b]` and `[,a]` are not.
+                    if b == b',' || (!out.is_empty() && bytes[start - 1] != b',') {
+                        return Err(err("empty item in flow sequence"));
+                    }
+                } else {
+                    out.push(item.to_string());
                 }
-                cur.clear();
+                if b == b']' {
+                    closed_at = Some(idx);
+                    break;
+                }
+                start = idx + 1;
             }
-            _ => cur.push(ch),
+            b'[' | b'{' | b'}' => {
+                return Err(err(
+                    "nested flow collections are not supported; quote the value if the bracket is literal",
+                ));
+            }
+            _ => {}
         }
+        idx += 1;
     }
-    if in_double || in_single {
-        return Err(TelemetryError::failed(format!(
-            "YAML line {line_no}: unterminated quoted string in flow sequence"
-        )));
-    }
-    let last = cur.trim().to_string();
-    if !last.is_empty() {
-        out.push(last);
+    let Some(closed_at) = closed_at else {
+        return Err(err("unterminated or multi-line flow sequence"));
+    };
+    if !text[closed_at + 1..].trim().is_empty() {
+        return Err(err(
+            "unexpected content after the closing `]` of a flow sequence",
+        ));
     }
     Ok(out)
 }
 
-fn split_yaml_kv(line: &str) -> Option<(String, &str)> {
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escape = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if escape {
-            escape = false;
+/// Byte index of the quote closing the quoted scalar that `text` starts with.
+fn yaml_quote_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.first()?;
+    let mut idx = 1usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if quote == b'"' && b == b'\\' {
+            idx += 2;
             continue;
         }
-        if in_double {
-            if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_double = false;
+        if b == quote {
+            // `''` is an escaped quote inside a single-quoted scalar.
+            if quote == b'\'' && bytes.get(idx + 1) == Some(&b'\'') {
+                idx += 2;
+                continue;
             }
-            continue;
+            return Some(idx);
         }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b':' => {
-                let next_is_sep = idx + 1 == bytes.len() || bytes[idx + 1] == b' ';
-                if next_is_sep {
-                    let raw_key = line[..idx].trim();
-                    let key = if raw_key.starts_with('"') {
-                        parse_yaml_double_quoted(raw_key, 0).ok()?
-                    } else if raw_key.starts_with('\'') {
-                        parse_yaml_single_quoted(raw_key, 0).ok()?
-                    } else {
-                        raw_key.to_string()
-                    };
-                    if key.is_empty() {
-                        return None;
-                    }
-                    return Some((key, &line[idx + 1..]));
-                }
-            }
-            _ => {}
-        }
+        idx += 1;
     }
     None
 }
 
+/// Whether the byte at `idx` is a `:` that ends a mapping key (followed by a space or the end).
+fn is_yaml_key_separator(bytes: &[u8], idx: usize) -> bool {
+    bytes.get(idx) == Some(&b':') && matches!(bytes.get(idx + 1), None | Some(b' '))
+}
+
+/// Split `key: rest`. A quote starts a quoted key only as the first character; inside a plain
+/// key or value it is an ordinary character.
+fn split_yaml_kv(line: &str) -> Option<(String, &str)> {
+    let bytes = line.as_bytes();
+    if line.starts_with(['"', '\'']) {
+        let close = yaml_quote_end(line)?;
+        let after = close + 1 + (line[close + 1..].len() - line[close + 1..].trim_start().len());
+        if !is_yaml_key_separator(bytes, after) {
+            return None;
+        }
+        let raw_key = &line[..=close];
+        let key = if raw_key.starts_with('"') {
+            parse_yaml_double_quoted(raw_key, 0).ok()?
+        } else {
+            parse_yaml_single_quoted(raw_key, 0).ok()?
+        };
+        if key.is_empty() {
+            return None;
+        }
+        return Some((key, &line[after + 1..]));
+    }
+    let idx = (0..bytes.len()).find(|&idx| is_yaml_key_separator(bytes, idx))?;
+    let key = line[..idx].trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), &line[idx + 1..]))
+}
+
+/// Cut a trailing `# comment` off one line.
+///
+/// A `#` starts a comment when it is preceded by whitespace and is not inside a quoted scalar. A
+/// quote opens a quoted scalar only where a scalar starts (a key, a value, a sequence item, a flow
+/// sequence item); the apostrophe in `don't # note` is part of a plain scalar.
 fn strip_yaml_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escape = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if escape {
-            escape = false;
-            continue;
+    let len = bytes.len();
+    let skip_ws = |mut idx: usize| {
+        while idx < len && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
         }
-        if in_double {
-            if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_double = false;
+        idx
+    };
+    let comment_at =
+        |idx: usize| bytes[idx] == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace());
+    let cut_from = |from: usize| match (from..len).find(|&idx| comment_at(idx)) {
+        Some(idx) => &line[..idx],
+        None => line,
+    };
+
+    let mut idx = skip_ws(0);
+    // Sequence entry indicators: `- `.
+    while idx < len && bytes[idx] == b'-' && matches!(bytes.get(idx + 1), None | Some(b' ')) {
+        idx = skip_ws(idx + 1);
+    }
+    let mut seen_key = false;
+    // `idx` is where a key or a value starts.
+    while idx < len {
+        match bytes[idx] {
+            b'#' => return &line[..idx],
+            b'"' | b'\'' => {
+                let Some(close) = yaml_quote_end(&line[idx..]) else {
+                    return line;
+                };
+                let after = skip_ws(idx + close + 1);
+                if !seen_key && is_yaml_key_separator(bytes, after) {
+                    seen_key = true;
+                    idx = skip_ws(after + 1);
+                    continue;
+                }
+                return cut_from(after);
             }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+            b'[' => {
+                let mut item_start = true;
+                let mut pos = idx + 1;
+                while pos < len {
+                    let b = bytes[pos];
+                    if item_start && matches!(b, b'"' | b'\'') {
+                        let Some(close) = yaml_quote_end(&line[pos..]) else {
+                            return line;
+                        };
+                        pos += close + 1;
+                        item_start = false;
+                        continue;
+                    }
+                    if comment_at(pos) {
+                        return &line[..pos];
+                    }
+                    if b == b',' {
+                        item_start = true;
+                    } else if !b.is_ascii_whitespace() {
+                        item_start = false;
+                    }
+                    pos += 1;
+                }
+                return line;
             }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
-                return &line[..idx];
+            _ => {
+                let mut pos = idx;
+                let mut value_start = None;
+                while pos < len {
+                    if comment_at(pos) {
+                        return &line[..pos];
+                    }
+                    if !seen_key && is_yaml_key_separator(bytes, pos) {
+                        value_start = Some(pos + 1);
+                        break;
+                    }
+                    pos += 1;
+                }
+                match value_start {
+                    Some(next) => {
+                        seen_key = true;
+                        idx = skip_ws(next);
+                    }
+                    None => return line,
+                }
             }
-            _ => {}
         }
     }
     line
 }
 
+/// Read exactly `digits` hex digits of a `\x`, `\u` or `\U` escape.
+fn parse_yaml_hex_escape(
+    chars: &mut std::str::Chars<'_>,
+    intro: char,
+    digits: usize,
+    line_no: usize,
+) -> Result<char, TelemetryError> {
+    let hex: String = chars.by_ref().take(digits).collect();
+    let invalid = || {
+        TelemetryError::failed(format!(
+            "YAML line {line_no}: invalid escape '\\{intro}{hex}' (expected {digits} hex digits naming a Unicode scalar)"
+        ))
+    };
+    if hex.len() != digits || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    u32::from_str_radix(&hex, 16)
+        .ok()
+        .and_then(char::from_u32)
+        .ok_or_else(invalid)
+}
+
 fn parse_yaml_double_quoted(raw: &str, line_no: usize) -> Result<String, TelemetryError> {
-    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+    let close = if raw.starts_with('"') {
+        yaml_quote_end(raw)
+    } else {
+        None
+    };
+    let Some(close) = close else {
         return Err(TelemetryError::failed(format!(
             "YAML line {line_no}: unterminated double-quoted string"
         )));
+    };
+    if close + 1 != raw.len() {
+        return Err(TelemetryError::failed(format!(
+            "YAML line {line_no}: unexpected content after closing double quote"
+        )));
     }
-    let inner = &raw[1..raw.len() - 1];
+    let inner = &raw[1..close];
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
-        if ch == '"' {
-            return Err(TelemetryError::failed(format!(
-                "YAML line {line_no}: unexpected content after closing double quote"
-            )));
-        }
         if ch != '\\' {
             out.push(ch);
             continue;
         }
+        // The YAML 1.2 escape set. Anything else is an error in YAML, not a literal backslash.
         match chars.next() {
             Some('\\') => out.push('\\'),
             Some('"') => out.push('"'),
+            Some('/') => out.push('/'),
+            Some(' ') => out.push(' '),
+            Some('\t' | 't') => out.push('\t'),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
             Some('0') => out.push('\0'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                    TelemetryError::failed(format!(
-                        "YAML line {line_no}: invalid \\u escape '\\u{hex}'"
-                    ))
-                })?;
-                let c = char::from_u32(code).ok_or_else(|| {
-                    TelemetryError::failed(format!(
-                        "YAML line {line_no}: invalid unicode scalar \\u{hex}"
-                    ))
-                })?;
-                out.push(c);
-            }
+            Some('a') => out.push('\u{07}'),
+            Some('b') => out.push('\u{08}'),
+            Some('v') => out.push('\u{0b}'),
+            Some('f') => out.push('\u{0c}'),
+            Some('e') => out.push('\u{1b}'),
+            Some('N') => out.push('\u{85}'),
+            Some('_') => out.push('\u{a0}'),
+            Some('L') => out.push('\u{2028}'),
+            Some('P') => out.push('\u{2029}'),
+            Some('x') => out.push(parse_yaml_hex_escape(&mut chars, 'x', 2, line_no)?),
+            Some('u') => out.push(parse_yaml_hex_escape(&mut chars, 'u', 4, line_no)?),
+            Some('U') => out.push(parse_yaml_hex_escape(&mut chars, 'U', 8, line_no)?),
             Some(other) => {
-                out.push('\\');
-                out.push(other);
+                return Err(TelemetryError::failed(format!(
+                    "YAML line {line_no}: unknown escape '\\{other}' in a double-quoted string; write a literal backslash as '\\\\' or use single quotes"
+                )));
             }
             None => {
                 return Err(TelemetryError::failed(format!(
@@ -4284,6 +4546,8 @@ mod tests {
         let mut r = sa_token_rule();
         r.all_of.clear();
         r.any_of.clear();
+        r.none_of.clear();
+        r.condition = None;
         assert!(r.validate().is_err());
 
         let mut r = sa_token_rule();
@@ -5347,19 +5611,23 @@ detection:
         );
     }
 
-    fn alert_obs(id: &str, rows: &[(&str, Option<&str>)]) -> Observation {
+    /// An observation as `siem_alerts` records it: rows of (rule id, start time, state).
+    fn alert_obs_with_state(id: &str, rows: &[(&str, Option<&str>, &str)]) -> Observation {
         let mut obs = make_obs(id, vec![], JoinKind::TimeWindow);
-        obs.source = "_alerts".into();
+        obs.source = ALERT_OBSERVATION_SOURCE.into();
+        obs.query.source = ALERT_OBSERVATION_SOURCE.into();
         obs.rows = rows
             .iter()
-            .map(|(rule_id, starts_at)| {
-                let mut fields =
-                    BTreeMap::from([(ALERT_RULE_ID_FIELD.to_string(), serde_json::json!(rule_id))]);
+            .map(|(rule_id, starts_at, state)| {
+                let mut fields = BTreeMap::from([
+                    (ALERT_RULE_ID_FIELD.to_string(), serde_json::json!(rule_id)),
+                    (ALERT_STATE_FIELD.to_string(), serde_json::json!(state)),
+                ]);
                 if let Some(ts) = starts_at {
                     fields.insert(ALERT_STARTS_AT_FIELD.to_string(), serde_json::json!(ts));
                 }
                 QueryRow {
-                    source: "_alerts".into(),
+                    source: ALERT_OBSERVATION_SOURCE.into(),
                     timestamp: starts_at.unwrap_or("2026-12-11T12:03:00Z").to_string(),
                     fields,
                     raw_line: "{}".into(),
@@ -5367,6 +5635,14 @@ detection:
             })
             .collect();
         obs
+    }
+
+    fn alert_obs(id: &str, rows: &[(&str, Option<&str>)]) -> Observation {
+        let rows: Vec<(&str, Option<&str>, &str)> = rows
+            .iter()
+            .map(|(rule_id, starts_at)| (*rule_id, *starts_at, "active"))
+            .collect();
+        alert_obs_with_state(id, &rows)
     }
 
     #[test]
@@ -5386,11 +5662,12 @@ detection:
             )
             .unwrap()
         };
-        let missed = Some(("sa-token-read", RuleReplayVerdict::Missed));
+        // Replay matched the action but no control was tested: a live alert can finish the job.
+        let matched = Some(("sa-token-read", RuleReplayVerdict::TruePositiveOnly));
 
         // An always-firing watchdog alert used to mark any action detection_verified.
         let watchdog = alert_obs("O-watchdog", &[("Watchdog", Some("2026-12-11T12:01:00Z"))]);
-        let a = assess(&watchdog, missed);
+        let a = assess(&watchdog, matched);
         assert_eq!(a.state, CoverageState::TelemetryOnly, "{}", a.detail);
         assert_eq!(
             (a.alert_row_count, a.alert_matched_rows),
@@ -5408,7 +5685,7 @@ detection:
             Some("garbage"),
         ] {
             let stale = alert_obs("O-stale", &[("sa-token-read", starts_at)]);
-            let a = assess(&stale, missed);
+            let a = assess(&stale, matched);
             assert_eq!(
                 a.state,
                 CoverageState::TelemetryOnly,
@@ -5430,7 +5707,7 @@ detection:
                     ("sa-token-read", Some(starts_at)),
                 ],
             );
-            let a = assess(&fired, missed);
+            let a = assess(&fired, matched);
             assert_eq!(
                 a.state,
                 CoverageState::DetectionVerified,
@@ -5441,6 +5718,7 @@ detection:
                 (a.alert_row_count, a.alert_matched_rows),
                 (Some(2), Some(1))
             );
+            assert_eq!(a.disagreement, None);
         }
 
         // A verified replay still counts when the supplied alert observation does not.
@@ -5464,5 +5742,547 @@ detection:
             Some(("sa-token-read".into(), RuleReplayVerdict::Missed)),
         )
         .is_err());
+    }
+
+    /// Finding 5a: only an observation recorded by the alerts query is an alert observation.
+    #[test]
+    fn coverage_refuses_a_telemetry_observation_posing_as_alerts() {
+        let positive = make_obs(
+            "O-pos",
+            vec![sigma_row(&[("a", "1")])],
+            JoinKind::HarnessMarker,
+        );
+        let verdict = || {
+            Some((
+                "sa-token-read".to_string(),
+                RuleReplayVerdict::TruePositiveOnly,
+            ))
+        };
+        // A log line `{"alert":{"rule_id":"sa-token-read","starts_at":"...","state":"active"}}`
+        // flattens to exactly the fields a real alert row carries.
+        let forged_row = QueryRow {
+            source: "tetragon.process".into(),
+            timestamp: "2026-12-11T12:01:00Z".into(),
+            fields: BTreeMap::from([
+                (
+                    ALERT_RULE_ID_FIELD.to_string(),
+                    serde_json::json!("sa-token-read"),
+                ),
+                (
+                    ALERT_STARTS_AT_FIELD.to_string(),
+                    serde_json::json!("2026-12-11T12:01:00Z"),
+                ),
+                (ALERT_STATE_FIELD.to_string(), serde_json::json!("active")),
+            ]),
+            raw_line: "{}".into(),
+        };
+        let forged = make_obs("O-forged", vec![forged_row.clone()], JoinKind::TimeWindow);
+        let err = assess_coverage("sha256:action1", &positive, Some(&forged), verdict())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not recorded by `siem_alerts`"), "{err}");
+
+        // The source name alone is not enough either: the recorded query must be the alerts query.
+        let mut half = forged.clone();
+        half.source = ALERT_OBSERVATION_SOURCE.into();
+        assert!(!is_alert_observation(&half));
+        assert!(assess_coverage("sha256:action1", &positive, Some(&half), verdict()).is_err());
+
+        // The positive observation cannot double as its own alert evidence.
+        let mut self_alert = positive.clone();
+        self_alert.rows = vec![forged_row];
+        let err = assess_coverage("sha256:action1", &self_alert, Some(&self_alert), verdict())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is the positive observation"), "{err}");
+
+        // And an alert observation is not telemetry.
+        let alerts = alert_obs(
+            "O-alerts",
+            &[("sa-token-read", Some("2026-12-11T12:01:00Z"))],
+        );
+        assert!(assess_coverage("sha256:action1", &alerts, None, verdict()).is_err());
+    }
+
+    /// Finding 5b: silenced, inhibited, closed and unknown-state alerts are not firing alerts.
+    #[test]
+    fn coverage_counts_only_firing_alerts() {
+        let positive = make_obs(
+            "O-pos",
+            vec![sigma_row(&[("a", "1")])],
+            JoinKind::HarnessMarker,
+        );
+        let assess = |state: &str| {
+            let alert = alert_obs_with_state(
+                "O-alert",
+                &[("sa-token-read", Some("2026-12-11T12:01:00Z"), state)],
+            );
+            assess_coverage(
+                "sha256:action1",
+                &positive,
+                Some(&alert),
+                Some(("sa-token-read".into(), RuleReplayVerdict::TruePositiveOnly)),
+            )
+            .unwrap()
+        };
+        for state in ["active", "firing", "Active"] {
+            let a = assess(state);
+            assert_eq!(a.state, CoverageState::DetectionVerified, "{state}");
+            assert_eq!(a.alert_matched_rows, Some(1), "{state}");
+        }
+        for state in [
+            "suppressed",
+            "unprocessed",
+            "closed",
+            "recovered",
+            "unknown",
+            "",
+        ] {
+            let a = assess(state);
+            assert_eq!(
+                a.state,
+                CoverageState::TelemetryOnly,
+                "{state}: {}",
+                a.detail
+            );
+            assert_eq!(a.alert_matched_rows, Some(0), "{state}");
+        }
+    }
+
+    /// Finding 5c: a live alert does not turn a failed replay verdict into `detection_verified`.
+    #[test]
+    fn coverage_live_alert_does_not_override_a_failed_replay_verdict() {
+        let positive = make_obs(
+            "O-pos",
+            vec![sigma_row(&[("a", "1")])],
+            JoinKind::HarnessMarker,
+        );
+        let fired = alert_obs(
+            "O-fired",
+            &[("sa-token-read", Some("2026-12-11T12:01:00Z"))],
+        );
+        for verdict in [RuleReplayVerdict::Missed, RuleReplayVerdict::Noisy] {
+            let a = assess_coverage(
+                "sha256:action1",
+                &positive,
+                Some(&fired),
+                Some(("sa-token-read".into(), verdict)),
+            )
+            .unwrap();
+            assert_eq!(
+                a.state,
+                CoverageState::TelemetryOnly,
+                "{verdict}: {}",
+                a.detail
+            );
+            assert_eq!(a.alert_matched_rows, Some(1), "{verdict}");
+            let note = a.disagreement.as_deref().unwrap_or_default();
+            assert!(
+                note.contains("disagree") && note.contains(verdict.as_str()),
+                "{verdict}: {note}"
+            );
+            assert!(a.detail.contains("disagree"), "{verdict}: {}", a.detail);
+        }
+        // No alert, no disagreement to report.
+        let a = assess_coverage(
+            "sha256:action1",
+            &positive,
+            None,
+            Some(("sa-token-read".into(), RuleReplayVerdict::Missed)),
+        )
+        .unwrap();
+        assert_eq!(
+            (a.state, a.disagreement),
+            (CoverageState::TelemetryOnly, None)
+        );
+    }
+
+    fn pred_filter(field: &str, op: FilterOp, value: Option<&str>) -> QueryFilter {
+        QueryFilter {
+            field: field.into(),
+            op,
+            value: value.map(str::to_string),
+        }
+    }
+
+    fn bare_rule() -> DetectionRule {
+        DetectionRule {
+            id: "t-1".into(),
+            title: "t".into(),
+            description: None,
+            source: "win".into(),
+            severity: RuleSeverity::Medium,
+            mitre_techniques: vec![],
+            all_of: vec![],
+            any_of: vec![],
+            none_of: vec![],
+            condition: None,
+            threshold: 1,
+            window_secs: 300,
+            group_by: vec![],
+        }
+    }
+
+    fn matched(rule: &DetectionRule, rows: &[QueryRow]) -> Vec<bool> {
+        rows.iter()
+            .map(|row| rule_matches_row(rule, row, None))
+            .collect()
+    }
+
+    /// Finding 7: a rule whose only content is negation is accepted in every form.
+    #[test]
+    fn pure_negation_rules_are_accepted_in_every_form_and_round_trip() {
+        let rows = [
+            sigma_row(&[("Image", "evil.exe")]),
+            sigma_row(&[("Image", "good.exe")]),
+            sigma_row(&[("Other", "x")]),
+        ];
+        // One-field filter (used to fail import) and two-field filter (always imported).
+        let one = sigma_rule("  filter:\n    Image|cased: 'good.exe'\n  condition: not filter\n");
+        assert_eq!(matched(&one, &rows), [true, false, true]);
+        let two = sigma_rule(
+            "  filter:\n    Image|cased: 'good.exe'\n    Other|cased: 'x'\n  condition: not filter\n",
+        );
+        assert_eq!(matched(&two, &rows), [true, true, true]);
+
+        // The same rule written directly: `none_of` only, a negated `condition` only, one `neq`.
+        let eq_good = pred_filter("Image", FilterOp::Eq, Some("good.exe"));
+        let mut none_only = bare_rule();
+        none_only.none_of = vec![eq_good.clone()];
+        let mut cond_only = bare_rule();
+        cond_only.condition = Some(RuleExpr::Not(Box::new(RuleExpr::Pred(eq_good))));
+        let mut neq_only = bare_rule();
+        neq_only.all_of = vec![pred_filter("Image", FilterOp::Neq, Some("good.exe"))];
+        for (what, rule) in [
+            ("imported", &one),
+            ("none_of only", &none_only),
+            ("negated condition", &cond_only),
+            ("one neq", &neq_only),
+        ] {
+            rule.validate().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(matched(rule, &rows), [true, false, true], "{what}");
+            let yaml = render_sigma_yaml(rule).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let back = DetectionRule::from_sigma_yaml(&yaml.content, "win")
+                .unwrap_or_else(|e| panic!("{what}: re-import failed: {e}\n{}", yaml.content));
+            assert_eq!(
+                matched(&back, &rows),
+                [true, false, true],
+                "{what} round trip"
+            );
+        }
+        // A rule with no predicate at all is still refused.
+        assert!(bare_rule().validate().is_err());
+    }
+
+    fn yaml_scalar(doc: &str, key: &str) -> Result<String, String> {
+        match parse_yaml_document(doc) {
+            Ok(YamlValue::Map(entries)) => yaml_map_str(&entries, key)
+                .map(str::to_string)
+                .ok_or_else(|| format!("no scalar `{key}` in {entries:?}")),
+            Ok(other) => Err(format!("not a mapping: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Finding 8a: every spelling of null is null, never the text "NULL".
+    #[test]
+    fn yaml_null_spellings_are_null() {
+        for null in ["null", "Null", "NULL", "~"] {
+            let doc = format!("a: {null}\n");
+            assert_eq!(
+                parse_yaml_document(&doc).unwrap(),
+                YamlValue::Map(vec![("a".into(), YamlValue::Null)]),
+                "{null}"
+            );
+            let err = sigma_err(&format!(
+                "  selection:\n    ParentImage: {null}\n  condition: selection\n"
+            ));
+            assert!(err.contains("null value"), "{null}: {err}");
+        }
+        // Quoted, it is the text.
+        assert_eq!(yaml_scalar("a: 'NULL'\n", "a").unwrap(), "NULL");
+    }
+
+    /// Finding 8b: a quote inside a plain scalar does not hide a comment.
+    #[test]
+    fn yaml_comment_after_an_apostrophe_is_stripped() {
+        assert_eq!(yaml_scalar("a: don't # note\n", "a").unwrap(), "don't");
+        assert_eq!(
+            yaml_scalar("a: say \"hi # there\n", "a").unwrap(),
+            "say \"hi"
+        );
+        let rule = sigma_rule(
+            "  selection:\n    CommandLine|contains: don't # note\n  condition: selection\n",
+        );
+        assert_eq!(rule.all_of[0].value.as_deref(), Some("don't"));
+        // A `#` inside a quoted scalar is content, wherever the scalar starts.
+        assert_eq!(yaml_scalar("a: 'x # y' # c\n", "a").unwrap(), "x # y");
+        assert_eq!(yaml_scalar("a: \"x # y\"\n", "a").unwrap(), "x # y");
+        assert_eq!(
+            yaml_scalar("'k # 1': 'v # 2' # c\n", "k # 1").unwrap(),
+            "v # 2"
+        );
+        assert_eq!(
+            parse_yaml_document("a: ['x # y', z] # c\n").unwrap(),
+            YamlValue::Map(vec![(
+                "a".into(),
+                YamlValue::Seq(vec![
+                    YamlValue::Scalar("x # y".into()),
+                    YamlValue::Scalar("z".into())
+                ])
+            )])
+        );
+        assert_eq!(
+            parse_yaml_document("- 'x # y' # c\n- it's # c\n").unwrap(),
+            YamlValue::Seq(vec![
+                YamlValue::Scalar("x # y".into()),
+                YamlValue::Scalar("it's".into())
+            ])
+        );
+        // `#` without a space before it is not a comment.
+        assert_eq!(yaml_scalar("a: b#c\n", "a").unwrap(), "b#c");
+    }
+
+    /// Finding 8c: double-quoted escapes follow YAML 1.2 or are errors.
+    #[test]
+    fn yaml_double_quoted_escapes_follow_the_spec() {
+        assert_eq!(
+            yaml_scalar(r#"a: "x\/y\x41\u00e9\U0001F600\ z\b\f\e""#, "a").unwrap(),
+            "x/yA\u{e9}\u{1F600} z\u{8}\u{c}\u{1b}"
+        );
+        assert_eq!(yaml_scalar(r#"a: "q\"\\""#, "a").unwrap(), "q\"\\");
+        for bad in [
+            r#"a: "\u41""#,
+            r#"a: "\u41 x""#,
+            r#"a: "\x4""#,
+            r#"a: "\U0001F60""#,
+            r#"a: "\uD800""#,
+            r#"a: "C:\Windows""#,
+            r#"a: "\q""#,
+            r#"a: "tail\""#,
+        ] {
+            assert!(yaml_scalar(bad, "a").is_err(), "{bad} must be rejected");
+        }
+    }
+
+    /// Finding 8d: a tab in the indentation is an error, also after spaces.
+    #[test]
+    fn yaml_tab_indentation_is_rejected() {
+        for doc in ["a:\n\tb: 1\n", "a:\n  \tb: 1\n", "\ta: 1\n"] {
+            let err = parse_yaml_document(doc).unwrap_err().to_string();
+            assert!(err.contains("tabs are not allowed"), "{doc:?}: {err}");
+        }
+        // A tab inside a value is fine.
+        assert_eq!(yaml_scalar("a: 'x\ty'\n", "a").unwrap(), "x\ty");
+    }
+
+    /// Finding 8e: keys of a sequence item align with its first key, wherever that is.
+    #[test]
+    fn yaml_sequence_item_keys_align_with_the_first_key() {
+        let item = |pairs: &[(&str, &str)]| {
+            YamlValue::Map(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), YamlValue::Scalar((*v).to_string())))
+                    .collect(),
+            )
+        };
+        let want = YamlValue::Seq(vec![
+            item(&[("a", "1"), ("b", "2")]),
+            item(&[("c", "3"), ("d", "4")]),
+        ]);
+        for doc in [
+            "- a: '1'\n  b: '2'\n- c: '3'\n  d: '4'\n",
+            "-   a: '1'\n    b: '2'\n-   c: '3'\n    d: '4'\n",
+        ] {
+            assert_eq!(parse_yaml_document(doc).unwrap(), want, "{doc:?}");
+        }
+        // Misaligned keys and one-line nested sequences are refused.
+        assert!(parse_yaml_document("-   a: '1'\n  b: '2'\n").is_err());
+        assert!(parse_yaml_document("- - a\n").is_err());
+        let rule = sigma_rule(
+            "  selection:\n    -   Image|cased: 'a.exe'\n        User|cased: 'root'\n  condition: selection\n",
+        );
+        assert_eq!(rule.all_of.len(), 2, "{rule:?}");
+    }
+
+    /// Finding 8f: nothing may follow a flow sequence, and its brackets must balance.
+    #[test]
+    fn yaml_flow_sequence_must_be_the_whole_value() {
+        assert_eq!(
+            parse_yaml_document("a: [x, 'y, z', \"w]\"]\n").unwrap(),
+            YamlValue::Map(vec![(
+                "a".into(),
+                YamlValue::Seq(vec![
+                    YamlValue::Scalar("x".into()),
+                    YamlValue::Scalar("y, z".into()),
+                    YamlValue::Scalar("w]".into()),
+                ])
+            )])
+        );
+        assert_eq!(
+            parse_yaml_document("a: []\nb: [x, ]\n").unwrap(),
+            YamlValue::Map(vec![
+                ("a".into(), YamlValue::Seq(vec![])),
+                (
+                    "b".into(),
+                    YamlValue::Seq(vec![YamlValue::Scalar("x".into())])
+                ),
+            ])
+        );
+        for bad in [
+            "a: [x] [y]\n",
+            "a: [x] y\n",
+            "a: [x, [y]]\n",
+            "a: [x,, y]\n",
+            "a: [x\n",
+            "a: [x, 'y]\n",
+            "a: ['x' y]\n",
+        ] {
+            assert!(
+                parse_yaml_document(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let err = sigma_err("  selection:\n    Image: [a] [b]\n  condition: selection\n");
+        assert!(err.contains("flow sequence"), "{err}");
+    }
+
+    /// Finding 9: the predicate budget stops the expansion, not validation afterwards.
+    #[test]
+    fn sigma_condition_expansion_stops_at_the_predicate_budget() {
+        let mut detection = String::new();
+        for idx in 0..200 {
+            detection.push_str(&format!("  s_{idx}:\n    f{idx}|cased: 'v'\n"));
+        }
+        let condition = vec!["1 of s_*"; 400].join(" or ");
+        detection.push_str(&format!("  condition: {condition}\n"));
+        let started = std::time::Instant::now();
+        let err = sigma_err(&detection);
+        assert!(err.contains("expands to more than 64 predicates"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "expansion was not cut short: {:?}",
+            started.elapsed()
+        );
+
+        // One block named again and again is charged per use.
+        let repeated = format!(
+            "  sel:\n    a|cased: 'v'\n  condition: {}\n",
+            vec!["sel"; 65].join(" and ")
+        );
+        let err = sigma_err(&repeated);
+        assert!(err.contains("expands to more than 64 predicates"), "{err}");
+        // Within the budget a block may be reused.
+        let rule = sigma_rule("  sel:\n    a|cased: 'v'\n  other:\n    b|cased: 'w'\n  condition: (sel and other) or (sel and not other)\n");
+        assert_eq!(
+            matched(&rule, &[sigma_row(&[("a", "v")]), sigma_row(&[("b", "w")])]),
+            [true, false]
+        );
+    }
+
+    /// Finding 10b/10c: case-insensitive matching is Unicode simple case folding everywhere.
+    #[test]
+    fn contains_ignore_case_uses_simple_case_folding() {
+        let cic = |needle: &str, value: &str| {
+            evaluate_filter(
+                &pred_filter("f", FilterOp::ContainsIgnoreCase, Some(needle)),
+                &sigma_row(&[("f", value)]),
+                None,
+            )
+        };
+        assert!(cic("powershell", "PowerShell.exe"));
+        assert!(cic("M\u{fc}ller", "herr M\u{dc}LLER"));
+        // U+017F LONG S folds to `s`, U+212A KELVIN SIGN to `k` (full lowercasing keeps U+017F).
+        assert!(cic("s", "\u{17f}"));
+        assert!(cic("k", "\u{212a}"));
+        // U+0130 has no simple folding to `i` (full lowercasing turns it into `i` + U+0307).
+        assert!(!cic("i", "\u{130}"));
+        // U+03C2 FINAL SIGMA folds with U+03A3 / U+03C3.
+        assert!(cic("\u{3c2}", "\u{3a3}"));
+        assert!(cic("a.b", "xA.Bx") && !cic("a.b", "xAxBx"));
+        // The raw line goes through the same matcher.
+        let line = QueryFilter {
+            field: "_line".into(),
+            op: FilterOp::ContainsIgnoreCase,
+            value: Some("S".into()),
+        };
+        assert!(evaluate_filter(
+            &line,
+            &sigma_row(&[("f", "\u{17f}")]),
+            None
+        ));
+
+        // Titlecase letters have case: a Sigma value holding one is matched case-insensitively.
+        assert!(char_has_case('\u{1c5}') && has_cased_letters("\u{1c5}"));
+        assert!(!char_has_case('1') && !char_has_case('\u{4e2d}'));
+        let rule = sigma_rule("  selection:\n    User: '\u{1c5}'\n  condition: selection\n");
+        assert_eq!(
+            matched(
+                &rule,
+                &[
+                    sigma_row(&[("User", "\u{1c4}")]),
+                    sigma_row(&[("User", "\u{1c6}")]),
+                    sigma_row(&[("User", "x")])
+                ]
+            ),
+            [true, true, false]
+        );
+    }
+
+    /// Finding 11: a tree the model accepts exports to Sigma the importer accepts.
+    #[test]
+    fn sigma_export_of_deep_trees_re_imports() {
+        let rows = [sigma_row(&[("a", "1")]), sigma_row(&[("a", "2")])];
+        let leaf = RuleExpr::Pred(pred_filter("a", FilterOp::Eq, Some("1")));
+        // 23 negations over one predicate: depth 24.
+        let mut chain = leaf.clone();
+        for _ in 0..23 {
+            chain = RuleExpr::Not(Box::new(chain));
+        }
+        // `not (x and not (x and ...))`: depth 31.
+        let mut nested = leaf.clone();
+        for _ in 0..15 {
+            nested = RuleExpr::Not(Box::new(RuleExpr::All(vec![leaf.clone(), nested])));
+        }
+        // `x or (x and (x or ...))`: depth 32, the deepest tree validation accepts.
+        let mut groups = leaf.clone();
+        for level in 0..31 {
+            groups = if level % 2 == 0 {
+                RuleExpr::All(vec![leaf.clone(), groups])
+            } else {
+                RuleExpr::Any(vec![leaf.clone(), groups])
+            };
+        }
+        for (what, tree) in [
+            ("not chain", chain),
+            ("not/and", nested),
+            ("groups", groups),
+        ] {
+            let mut rule = bare_rule();
+            rule.condition = Some(tree);
+            rule.validate().unwrap_or_else(|e| panic!("{what}: {e}"));
+            let yaml = render_sigma_yaml(&rule).unwrap();
+            let back = DetectionRule::from_sigma_yaml(&yaml.content, "win")
+                .unwrap_or_else(|e| panic!("{what}: re-import failed: {e}"));
+            assert_eq!(matched(&back, &rows), matched(&rule, &rows), "{what}");
+        }
+    }
+
+    /// Finding 11: the `by` keyword is case-insensitive.
+    #[test]
+    fn sigma_aggregation_by_keyword_is_case_insensitive() {
+        for by in ["by", "BY", "By", "bY"] {
+            let (expr, threshold, group_by) =
+                split_sigma_condition_agg(&format!("selection | count() {by} host, user >= 3"))
+                    .unwrap_or_else(|e| panic!("{by}: {e}"));
+            assert_eq!(
+                (expr.as_str(), threshold, group_by),
+                ("selection", 3, vec!["host".to_string(), "user".to_string()]),
+                "{by}"
+            );
+        }
+        assert!(split_sigma_condition_agg("selection | count() bye host >= 3").is_err());
+        assert!(split_sigma_condition_agg("selection | count() by >= 3").is_err());
     }
 }

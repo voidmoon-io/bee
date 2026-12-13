@@ -24,10 +24,10 @@ use crate::siem_config::{
 use super::control::ResolvedAuth;
 use super::regex_dialect::{rust_regex_to_re2_full_match, rust_regex_to_re2_search};
 use super::{
-    parse_cidr, parse_finite_f64, parse_in_values, yaml_quote, AlertRecord, BackendCapabilities,
-    CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule, FieldMappingSpec, FilterOp,
-    LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow, QueryWindow, RuleExportRequest,
-    RuleExpr, TelemetryBackend, TelemetryError,
+    parse_cidr, parse_finite_f64, parse_in_values, regex_matches_empty, yaml_quote, AlertRecord,
+    BackendCapabilities, CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule,
+    FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow,
+    QueryWindow, RuleExportRequest, RuleExpr, TelemetryBackend, TelemetryError,
 };
 
 /// Maximum error body snippet included in a `Failed` diagnostic (bytes).
@@ -535,12 +535,14 @@ pub fn build_loki_rule_logql_with_profile(
         for f in &any_line {
             let pat = match f.op {
                 FilterOp::Contains => escape_re2(require_filter_value(f)?),
+                // `(?i:...)`, not `(?i)...`: in RE2 a bare flag also applies to every later
+                // alternative of the enclosing group.
                 FilterOp::ContainsIgnoreCase => {
-                    format!("(?i){}", escape_re2(require_filter_value(f)?))
+                    format!("(?i:{})", escape_re2(require_filter_value(f)?))
                 }
                 FilterOp::Eq => format!("^{}$", escape_re2(require_filter_value(f)?)),
                 FilterOp::Prefix => format!("^{}", escape_re2(require_filter_value(f)?)),
-                FilterOp::Exists => ".+".to_string(),
+                FilterOp::Exists => "(?s:.)".to_string(),
                 FilterOp::Regex => {
                     format!(
                         "(?:{})",
@@ -682,7 +684,7 @@ fn append_logql_line_filter(out: &mut String, f: &QueryFilter) -> Result<(), Tel
         }
         FilterOp::ContainsIgnoreCase => {
             let val = require_filter_value(f)?;
-            let pat = format!("(?i){}", escape_re2(val));
+            let pat = format!("(?i:{})", escape_re2(val));
             out.push_str(" |~ \"");
             out.push_str(&escape_logql_string(&pat));
             out.push('"');
@@ -758,7 +760,7 @@ fn append_negated_logql_line_filter(
         }
         FilterOp::ContainsIgnoreCase => {
             let val = require_filter_value(f)?;
-            let pat = format!("(?i){}", escape_re2(val));
+            let pat = format!("(?i:{})", escape_re2(val));
             out.push_str(" !~ \"");
             out.push_str(&escape_logql_string(&pat));
             out.push('"');
@@ -814,218 +816,189 @@ fn append_negated_logql_line_filter(
     Ok(())
 }
 
-fn format_logql_field_filter(
+/// RE2 for "any string", newlines included. A bare `.*` stops at a newline, and field values
+/// (script blocks, command lines) can span lines.
+const RE2_ANY: &str = "(?s:.*)";
+
+/// Values LogQL's numeric label filter and replay both read as a finite number. A label that
+/// does not match is not a number for either side; without this guard LogQL would keep the row
+/// with an `__error__` label instead of dropping it.
+const LOGQL_NUMERIC_GUARD: &str =
+    r"[+-]?(?:[0-9]{1,30}(?:\.[0-9]{0,30})?|\.[0-9]{1,30})(?:[eE][+-]?[0-9]{1,2})?";
+
+/// Label values that are one whole IPv4 / IPv6 address. LogQL's `ip()` matcher also finds an
+/// address inside a longer value; replay parses the whole value.
+const LOGQL_IPV4_GUARD: &str = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}";
+const LOGQL_IPV6_GUARD: &str = r"(?:[0-9A-Fa-f]{1,4}:|::[0-9A-Fa-f])[0-9A-Fa-f:]*";
+
+/// Reduce a filter to a positive base operator and a polarity (`true` = negated).
+///
+/// `neq`, `not_contains` and `not_regex` are the negations of `eq`, `contains` and `regex` in
+/// replay (true for an absent field). The exception is `neq ""`, which replay evaluates as
+/// "present and not empty", the same as `exists`.
+fn logql_base_op(f: &QueryFilter, negated: bool) -> (FilterOp, bool) {
+    match f.op {
+        FilterOp::Neq if f.value.as_deref() == Some("") => (FilterOp::Exists, negated),
+        FilterOp::Neq => (FilterOp::Eq, !negated),
+        FilterOp::NotContains => (FilterOp::Contains, !negated),
+        FilterOp::NotRegex => (FilterOp::Regex, !negated),
+        other => (other, negated),
+    }
+}
+
+/// Render `f` (or its negation) as a LogQL label filter over every source path mapped to its
+/// field, selecting the rows replay selects.
+///
+/// Replay reads the one mapped path the row carries. A positive predicate is false on an absent
+/// path, so the paths are ORed; a negated one is true on an absent path, so they are ANDed.
+fn format_logql_field_filter_as(
     f: &QueryFilter,
     profile: Option<&FieldMappingSpec>,
+    negated: bool,
 ) -> Result<String, TelemetryError> {
     let paths = profile
         .map(|p| p.resolve_to_source_fields(&f.field))
         .unwrap_or_else(|| vec![f.field.clone()]);
-    if paths.len() == 1 {
-        return format_logql_field_expr_for(&paths[0], f);
-    }
     let mut exprs = Vec::with_capacity(paths.len());
     for path in &paths {
-        exprs.push(format_logql_field_expr_for(path, f)?);
+        exprs.push(format_logql_field_expr_for(path, f, negated)?);
     }
-    // Positive predicates match if ANY mapped source path matches; negative predicates (`!=`, `!~`)
-    // match only if ALL mapped source paths satisfy the exclusion (since absent fields evaluate `""`).
-    let joiner = match f.op {
-        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => " and ",
-        FilterOp::Exists
-        | FilterOp::Eq
-        | FilterOp::Contains
-        | FilterOp::ContainsIgnoreCase
-        | FilterOp::Prefix
-        | FilterOp::Regex
-        | FilterOp::In
-        | FilterOp::Gt
-        | FilterOp::Gte
-        | FilterOp::Lt
-        | FilterOp::Lte
-        | FilterOp::Cidr => " or ",
-    };
-    Ok(format!("({})", exprs.join(joiner)))
+    if exprs.len() == 1 {
+        return Ok(exprs.remove(0));
+    }
+    let (_, effective_negated) = logql_base_op(f, negated);
+    Ok(format!(
+        "({})",
+        exprs.join(if effective_negated { " and " } else { " or " })
+    ))
+}
+
+fn format_logql_field_filter(
+    f: &QueryFilter,
+    profile: Option<&FieldMappingSpec>,
+) -> Result<String, TelemetryError> {
+    format_logql_field_filter_as(f, profile, false)
 }
 
 fn format_negated_logql_field_filter(
     f: &QueryFilter,
     profile: Option<&FieldMappingSpec>,
 ) -> Result<String, TelemetryError> {
-    let paths = profile
-        .map(|p| p.resolve_to_source_fields(&f.field))
-        .unwrap_or_else(|| vec![f.field.clone()]);
-    if paths.len() == 1 {
-        return format_negated_logql_field_expr_for(&paths[0], f);
-    }
-    let mut exprs = Vec::with_capacity(paths.len());
-    for path in &paths {
-        exprs.push(format_negated_logql_field_expr_for(path, f)?);
-    }
-    // De Morgan's law: NOT(p1 OR p2) == (NOT p1 AND NOT p2); NOT(p1 AND p2) == (NOT p1 OR NOT p2).
-    let joiner = match f.op {
-        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => " or ",
-        FilterOp::Exists
-        | FilterOp::Eq
-        | FilterOp::Contains
-        | FilterOp::ContainsIgnoreCase
-        | FilterOp::Prefix
-        | FilterOp::Regex
-        | FilterOp::In
-        | FilterOp::Gt
-        | FilterOp::Gte
-        | FilterOp::Lt
-        | FilterOp::Lte
-        | FilterOp::Cidr => " and ",
-    };
-    Ok(format!("({})", exprs.join(joiner)))
+    format_logql_field_filter_as(f, profile, true)
 }
 
-fn format_logql_field_expr_for(field: &str, f: &QueryFilter) -> Result<String, TelemetryError> {
-    let ident = sanitize_logql_field(field)?;
-    Ok(match f.op {
-        FilterOp::Exists => format!(r#"{ident}!="""#),
-        FilterOp::Eq => {
-            let val = require_filter_value(f)?;
-            format!("{ident}=\"{}\"", escape_logql_string(val))
-        }
-        FilterOp::Neq => {
-            let val = require_filter_value(f)?;
-            format!("{ident}!=\"{}\"", escape_logql_string(val))
-        }
-        FilterOp::Contains => {
-            let val = require_filter_value(f)?;
-            let pat = format!(".*{}.*", escape_re2(val));
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::NotContains => {
-            let val = require_filter_value(f)?;
-            let pat = format!(".*{}.*", escape_re2(val));
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::ContainsIgnoreCase => {
-            let val = require_filter_value(f)?;
-            let pat = format!("(?i).*{}.*", escape_re2(val));
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::Prefix => {
-            let val = require_filter_value(f)?;
-            let pat = format!("{}.*", escape_re2(val));
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::Regex => {
-            // Label matchers are fully anchored; replay searches anywhere in the value.
-            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::NotRegex => {
-            // Label matchers are fully anchored; replay searches anywhere in the value.
-            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::In => {
-            let vals = parse_in_values(require_filter_value(f)?)?;
-            let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
-            let pat = format!("(?:{})", alts.join("|"));
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::Gt => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} > {num}")
-        }
-        FilterOp::Gte => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} >= {num}")
-        }
-        FilterOp::Lt => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} < {num}")
-        }
-        FilterOp::Lte => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} <= {num}")
-        }
-        FilterOp::Cidr => {
-            let raw = require_filter_value(f)?;
-            let _ = parse_cidr(raw)?;
-            format!("{ident}=ip(\"{}\")", escape_logql_string(raw.trim()))
-        }
-    })
-}
-
-fn format_negated_logql_field_expr_for(
+/// One LogQL label filter on one label for `f`, or for its negation.
+///
+/// Reference semantics are replay's: a positive predicate is false when the field is absent, its
+/// negation is true. LogQL reads an absent label as the empty string in string matchers and as
+/// "no match" in numeric and `ip()` filters, so:
+/// - a string predicate that the empty string satisfies (`eq ""`, `contains ""`, a regex that
+///   matches empty, an `in` list holding `""`) is refused: LogQL cannot tell the empty value replay
+///   matches from the absent field replay does not;
+/// - numeric and CIDR predicates carry a guard on the label's shape, so their negation is true
+///   for an absent label and a non-numeric / non-address value never raises `__error__`.
+fn format_logql_field_expr_for(
     field: &str,
     f: &QueryFilter,
+    negated: bool,
 ) -> Result<String, TelemetryError> {
     let ident = sanitize_logql_field(field)?;
-    Ok(match f.op {
-        FilterOp::Exists => format!(r#"{ident}="""#),
+    let (op, negated) = logql_base_op(f, negated);
+    let matcher = |regex: bool, value: &str, matches_empty: bool| {
+        if matches_empty {
+            return Err(TelemetryError::failed(format!(
+                "Loki LogQL cannot express operator {:?} on '{}' with a value the empty string satisfies: \
+                 LogQL reads an absent label as an empty one, while the rule matches an empty value \
+                 but not an absent field; test presence with `exists` instead",
+                f.op, f.field
+            )));
+        }
+        let sign = match (regex, negated) {
+            (false, false) => "=",
+            (false, true) => "!=",
+            (true, false) => "=~",
+            (true, true) => "!~",
+        };
+        Ok(format!("{ident}{sign}\"{}\"", escape_logql_string(value)))
+    };
+    match op {
+        FilterOp::Exists => Ok(if negated {
+            format!(r#"{ident}="""#)
+        } else {
+            format!(r#"{ident}!="""#)
+        }),
         FilterOp::Eq => {
             let val = require_filter_value(f)?;
-            format!("{ident}!=\"{}\"", escape_logql_string(val))
-        }
-        FilterOp::Neq => {
-            let val = require_filter_value(f)?;
-            format!("{ident}=\"{}\"", escape_logql_string(val))
+            matcher(false, val, val.is_empty())
         }
         FilterOp::Contains => {
             let val = require_filter_value(f)?;
-            let pat = format!(".*{}.*", escape_re2(val));
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::NotContains => {
-            let val = require_filter_value(f)?;
-            let pat = format!(".*{}.*", escape_re2(val));
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+            let pat = format!("{RE2_ANY}{}{RE2_ANY}", escape_re2(val));
+            matcher(true, &pat, val.is_empty())
         }
         FilterOp::ContainsIgnoreCase => {
             let val = require_filter_value(f)?;
-            let pat = format!("(?i).*{}.*", escape_re2(val));
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+            let pat = format!("{RE2_ANY}(?i:{}){RE2_ANY}", escape_re2(val));
+            matcher(true, &pat, val.is_empty())
         }
         FilterOp::Prefix => {
             let val = require_filter_value(f)?;
-            let pat = format!("{}.*", escape_re2(val));
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+            let pat = format!("{}{RE2_ANY}", escape_re2(val));
+            matcher(true, &pat, val.is_empty())
         }
         FilterOp::Regex => {
             // Label matchers are fully anchored; replay searches anywhere in the value.
-            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
-        }
-        FilterOp::NotRegex => {
-            // Label matchers are fully anchored; replay searches anywhere in the value.
-            let pat = rust_regex_to_re2_full_match(require_filter_value(f)?)?;
-            format!("{ident}=~\"{}\"", escape_logql_string(&pat))
+            let raw = require_filter_value(f)?;
+            let pat = rust_regex_to_re2_full_match(raw)?;
+            matcher(true, &pat, regex_matches_empty(raw)?)
         }
         FilterOp::In => {
             let vals = parse_in_values(require_filter_value(f)?)?;
             let alts: Vec<String> = vals.iter().map(|s| escape_re2(s)).collect();
             let pat = format!("(?:{})", alts.join("|"));
-            format!("{ident}!~\"{}\"", escape_logql_string(&pat))
+            matcher(true, &pat, vals.iter().any(String::is_empty))
         }
-        FilterOp::Gt => {
+        FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte => {
             let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} <= {num}")
-        }
-        FilterOp::Gte => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} < {num}")
-        }
-        FilterOp::Lt => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} >= {num}")
-        }
-        FilterOp::Lte => {
-            let num = parse_finite_f64(require_filter_value(f)?)?;
-            format!("{ident} > {num}")
+            let cmp = match (op, negated) {
+                (FilterOp::Gt, false) | (FilterOp::Lte, true) => ">",
+                (FilterOp::Gte, false) | (FilterOp::Lt, true) => ">=",
+                (FilterOp::Lt, false) | (FilterOp::Gte, true) => "<",
+                _ => "<=",
+            };
+            // `or` short-circuits, so the comparison only runs on a label that is a number.
+            Ok(if negated {
+                format!(
+                    "({ident}!~\"{0}\" or {ident} {cmp} {num})",
+                    escape_logql_string(LOGQL_NUMERIC_GUARD)
+                )
+            } else {
+                format!(
+                    "({ident}=~\"{0}\" and {ident} {cmp} {num})",
+                    escape_logql_string(LOGQL_NUMERIC_GUARD)
+                )
+            })
         }
         FilterOp::Cidr => {
-            let raw = require_filter_value(f)?;
-            let _ = parse_cidr(raw)?;
-            format!("{ident}!=ip(\"{}\")", escape_logql_string(raw.trim()))
+            let (net, prefix) = parse_cidr(require_filter_value(f)?)?;
+            let guard = escape_logql_string(if net.is_ipv4() {
+                LOGQL_IPV4_GUARD
+            } else {
+                LOGQL_IPV6_GUARD
+            });
+            Ok(if negated {
+                format!("({ident}!~\"{guard}\" or {ident}!=ip(\"{net}/{prefix}\"))")
+            } else {
+                format!("({ident}=~\"{guard}\" and {ident}=ip(\"{net}/{prefix}\"))")
+            })
         }
-    })
+        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex => {
+            Err(TelemetryError::failed(format!(
+                "Loki LogQL cannot express operator {:?} on '{}'",
+                f.op, f.field
+            )))
+        }
+    }
 }
 
 fn sanitize_alert_name(rule_id: &str) -> String {
@@ -1575,12 +1548,22 @@ pub fn parse_alertmanager_alerts(
         let id = parsed
             .fingerprint
             .unwrap_or_else(|| format!("am-{}-{}", name, out.len()));
+        // No reported state is not "active": only an alert Alertmanager reports as active counts
+        // as firing.
         let state = parsed
             .status
             .and_then(|s| s.state)
-            .unwrap_or_else(|| "active".to_string());
+            .unwrap_or_else(|| "unknown".to_string());
         let severity = parsed.labels.get("severity").cloned();
-        let rule_id = parsed.labels.get("bee_rule_id").cloned();
+        // A `bee_rule_id` label can come from log content: a non-bee alerting rule without an
+        // aggregation passes every extracted label through to its alerts. The alert name cannot,
+        // the ruler sets it from the rule definition. So the label only counts on an alert that
+        // also carries the name bee gave that rule when it exported it.
+        let rule_id = parsed
+            .labels
+            .get("bee_rule_id")
+            .filter(|rid| name == sanitize_alert_name(rid))
+            .cloned();
         out.push(AlertRecord {
             id,
             name,
@@ -1637,7 +1620,10 @@ mod tests {
         let q = build_logql(&src, &filters).unwrap();
         assert!(q.starts_with(r#"{app="tetragon"}"#));
         assert!(q.contains(r#"|= "bee-marker-\"quoted\"\\n""#));
-        assert!(q.contains(r#"| json | process_binary="/bin/cat" | k8s_pod_name=~"bee-pt-.*""#));
+        assert!(
+            q.contains(r#"| json | process_binary="/bin/cat" | k8s_pod_name=~"bee-pt-(?s:.*)""#),
+            "{q}"
+        );
 
         // Attempted LogQL injection in field name is rejected.
         let bad = vec![QueryFilter {
@@ -1855,9 +1841,9 @@ mod tests {
         )
         .unwrap();
         assert!(q.contains("| logfmt"));
-        assert!(q.contains(r#"msg=~"(?i).*Failed.*""#));
-        assert!(q.contains("status >= 400"));
-        assert!(q.contains(r#"src_ip=ip("10.0.0.0/8")"#));
+        assert!(q.contains(r#"msg=~"(?s:.*)(?i:Failed)(?s:.*)""#), "{q}");
+        assert!(q.contains(" and status >= 400)"), "{q}");
+        assert!(q.contains(r#" and src_ip=ip("10.0.0.0/8"))"#), "{q}");
         assert!(q.contains(r#"level=~"(?:warn|error)""#));
         assert!(q.contains(r#"msg!~"(?s:.*)(?:healthcheck)(?s:.*)""#));
 
@@ -1975,7 +1961,7 @@ mod tests {
         let q = build_loki_rule_logql(&src, &rule).unwrap();
         assert_eq!(
             q,
-            r#"{app="sysmon"} | json | EventID="1" | (a="1" or (b="1" and (c!="1" or d!~".*x.*")))"#
+            r#"{app="sysmon"} | json | EventID="1" | (a="1" or (b="1" and (c!="1" or d!~"(?s:.*)x(?s:.*)")))"#
         );
 
         // A raw-line predicate inside the tree has no LogQL form; refuse rather than drop it.
@@ -1984,5 +1970,547 @@ mod tests {
             pred("_line", FilterOp::Contains, "x"),
         ]));
         assert!(build_loki_rule_logql(&src, &rule).is_err());
+    }
+
+    // --- Replay equivalence -------------------------------------------------------------------
+    //
+    // Each test below pins the exact LogQL emitted for a rule and, next to it, what replay says
+    // for rows where the field is present, absent, empty or multi-line. The LogQL is written so
+    // that Loki selects the same rows; the comments name the Loki behaviour each shape relies on.
+
+    const NUMERIC_GUARD: &str =
+        r"[+-]?(?:[0-9]{1,30}(?:\\.[0-9]{0,30})?|\\.[0-9]{1,30})(?:[eE][+-]?[0-9]{1,2})?";
+    const IPV4_GUARD: &str = r"(?:[0-9]{1,3}\\.){3}[0-9]{1,3}";
+
+    fn json_row(fields: &[(&str, serde_json::Value)], raw_line: &str) -> QueryRow {
+        QueryRow {
+            source: "sysmon".into(),
+            timestamp: "2026-12-12T00:00:00Z".into(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            raw_line: raw_line.to_string(),
+        }
+    }
+
+    fn rule_with(
+        all_of: Vec<QueryFilter>,
+        any_of: Vec<QueryFilter>,
+        none_of: Vec<QueryFilter>,
+    ) -> DetectionRule {
+        DetectionRule {
+            id: "eq".into(),
+            title: "eq".into(),
+            description: None,
+            source: "sysmon".into(),
+            severity: super::super::RuleSeverity::Medium,
+            mitre_techniques: vec![],
+            all_of,
+            any_of,
+            none_of,
+            condition: None,
+            threshold: 1,
+            window_secs: 300,
+            group_by: vec![],
+        }
+    }
+
+    fn replay(rule: &DetectionRule, rows: &[QueryRow]) -> Vec<bool> {
+        rows.iter()
+            .map(|row| super::super::rule_matches_row(rule, row, None))
+            .collect()
+    }
+
+    /// Finding 1: `not (status >= 400)` is true for a row without `status`. LogQL's numeric
+    /// filter is false for an absent label whichever way the comparison points, so the negation
+    /// is "not a number, or the flipped comparison".
+    #[test]
+    fn negated_numeric_and_cidr_filters_match_replay_for_absent_labels() {
+        let src = raw_json_source();
+        let rows = [
+            json_row(&[("status", serde_json::json!(500))], "a"),
+            json_row(&[("status", serde_json::json!(200))], "b"),
+            json_row(&[("other", serde_json::json!("x"))], "c"),
+            json_row(&[("status", serde_json::json!(""))], "d"),
+            json_row(&[("status", serde_json::json!("n/a"))], "e"),
+        ];
+
+        let positive = rule_with(vec![filter("status", FilterOp::Gte, "400")], vec![], vec![]);
+        assert_eq!(
+            build_loki_rule_logql(&src, &positive).unwrap(),
+            format!(r#"{{app="sysmon"}} | json | (status=~"{NUMERIC_GUARD}" and status >= 400)"#)
+        );
+        assert_eq!(replay(&positive, &rows), [true, false, false, false, false]);
+
+        // Loki: `status!~guard` is true for an absent, empty or non-numeric label and `or`
+        // short-circuits; otherwise `status < 400` decides.
+        let negated = rule_with(vec![], vec![], vec![filter("status", FilterOp::Gte, "400")]);
+        assert_eq!(
+            build_loki_rule_logql(&src, &negated).unwrap(),
+            format!(r#"{{app="sysmon"}} | json | (status!~"{NUMERIC_GUARD}" or status < 400)"#)
+        );
+        assert_eq!(replay(&negated, &rows), [false, true, true, true, true]);
+
+        // The same negation inside a condition tree, for every comparison.
+        for (op, flipped) in [
+            (FilterOp::Gt, "<="),
+            (FilterOp::Gte, "<"),
+            (FilterOp::Lt, ">="),
+            (FilterOp::Lte, ">"),
+        ] {
+            let mut tree = rule_with(vec![filter("EventID", FilterOp::Eq, "1")], vec![], vec![]);
+            tree.condition = Some(RuleExpr::Not(Box::new(RuleExpr::Pred(filter(
+                "status", op, "400",
+            )))));
+            assert_eq!(
+                build_loki_rule_logql(&src, &tree).unwrap(),
+                format!(
+                    r#"{{app="sysmon"}} | json | EventID="1" | (status!~"{NUMERIC_GUARD}" or status {flipped} 400)"#
+                ),
+                "{op:?}"
+            );
+        }
+
+        // CIDR. Loki's `ip()` filter is false for an absent label for both `=` and `!=`, and it
+        // also finds an address inside a longer value, which replay does not.
+        let ip_rows = [
+            json_row(&[("src_ip", serde_json::json!("10.1.2.3"))], "a"),
+            json_row(&[("src_ip", serde_json::json!("192.168.1.1"))], "b"),
+            json_row(&[("other", serde_json::json!("x"))], "c"),
+            json_row(&[("src_ip", serde_json::json!(""))], "d"),
+            json_row(&[("src_ip", serde_json::json!("via 10.1.2.3"))], "e"),
+        ];
+        let in_net = rule_with(
+            vec![filter("src_ip", FilterOp::Cidr, " 10.0.0.0/8 ")],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            build_loki_rule_logql(&src, &in_net).unwrap(),
+            format!(
+                r#"{{app="sysmon"}} | json | (src_ip=~"{IPV4_GUARD}" and src_ip=ip("10.0.0.0/8"))"#
+            )
+        );
+        assert_eq!(
+            replay(&in_net, &ip_rows),
+            [true, false, false, false, false]
+        );
+        let not_in_net = rule_with(
+            vec![],
+            vec![],
+            vec![filter("src_ip", FilterOp::Cidr, "10.0.0.0/8")],
+        );
+        assert_eq!(
+            build_loki_rule_logql(&src, &not_in_net).unwrap(),
+            format!(
+                r#"{{app="sysmon"}} | json | (src_ip!~"{IPV4_GUARD}" or src_ip!=ip("10.0.0.0/8"))"#
+            )
+        );
+        assert_eq!(
+            replay(&not_in_net, &ip_rows),
+            [false, true, true, true, true]
+        );
+        let v6 = rule_with(
+            vec![],
+            vec![],
+            vec![filter("src_ip", FilterOp::Cidr, "fd00::/8")],
+        );
+        assert_eq!(
+            build_loki_rule_logql(&src, &v6).unwrap(),
+            r#"{app="sysmon"} | json | (src_ip!~"(?:[0-9A-Fa-f]{1,4}:|::[0-9A-Fa-f])[0-9A-Fa-f:]*" or src_ip!=ip("fd00::/8"))"#
+        );
+    }
+
+    /// Finding 1: a canonical field mapped to several paths. A row carries at most one of them,
+    /// so ANDing plain flipped comparisons over all paths matched nothing.
+    #[test]
+    fn negated_numeric_filter_over_several_mapped_paths_matches_replay() {
+        let src = tetragon_source();
+        let profile = FieldMappingSpec::resolve("tetragon-v1", &BTreeMap::new()).unwrap();
+        let paths = profile.resolve_to_source_fields("process.pid");
+        assert!(paths.len() > 1, "{paths:?}");
+        let rule = rule_with(
+            vec![filter("_line", FilterOp::Contains, "exec")],
+            vec![],
+            vec![filter("process.pid", FilterOp::Gt, "100")],
+        );
+        let per_path: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                let label = p.replace('.', "_");
+                format!(r#"({label}!~"{NUMERIC_GUARD}" or {label} <= 100)"#)
+            })
+            .collect();
+        assert_eq!(
+            build_loki_rule_logql(&src, &rule).unwrap(),
+            format!(
+                r#"{{app="tetragon"}} |= "exec" | json | ({})"#,
+                per_path.join(" and ")
+            )
+        );
+        let row = |fields: &[(&str, serde_json::Value)]| {
+            let mut row = json_row(fields, "exec");
+            row.source = "tetragon.process".into();
+            row
+        };
+        let rows = [
+            row(&[(paths[0].as_str(), serde_json::json!(50))]),
+            row(&[(paths[0].as_str(), serde_json::json!(500))]),
+            row(&[(paths[1].as_str(), serde_json::json!(50))]),
+            row(&[(paths[1].as_str(), serde_json::json!(500))]),
+            row(&[("node_name", serde_json::json!("n1"))]),
+        ];
+        let got: Vec<bool> = rows
+            .iter()
+            .map(|r| super::super::rule_matches_row_mapped(&rule, r, Some((&profile).into())))
+            .collect();
+        assert_eq!(got, [true, false, true, false, true]);
+    }
+
+    /// Finding 2: LogQL reads an absent label as the empty string. Replay matches an empty value
+    /// and not an absent field, and no LogQL filter can tell the two apart, so a predicate the
+    /// empty string satisfies is refused instead of being exported with a different meaning.
+    #[test]
+    fn predicates_the_empty_string_satisfies_are_refused_for_loki() {
+        let src = raw_json_source();
+        let rows = [
+            json_row(&[("f", serde_json::json!("abc"))], "a"),
+            json_row(&[("f", serde_json::json!(""))], "b"),
+            json_row(&[("other", serde_json::json!("x"))], "c"),
+        ];
+        // (predicate, replay on [present, empty, absent]): empty and absent differ every time.
+        let cases = [
+            (filter("f", FilterOp::Eq, ""), [false, true, false]),
+            (filter("f", FilterOp::Contains, ""), [true, true, false]),
+            (
+                filter("f", FilterOp::ContainsIgnoreCase, ""),
+                [true, true, false],
+            ),
+            (filter("f", FilterOp::Prefix, ""), [true, true, false]),
+            (filter("f", FilterOp::Regex, "^$"), [false, true, false]),
+            (filter("f", FilterOp::Regex, ".*"), [true, true, false]),
+            (filter("f", FilterOp::Regex, "x*"), [true, true, false]),
+            (
+                filter("f", FilterOp::In, r#"["", "abc"]"#),
+                [true, true, false],
+            ),
+            (filter("f", FilterOp::NotContains, ""), [false, false, true]),
+            (filter("f", FilterOp::NotRegex, "x*"), [false, false, true]),
+        ];
+        for (f, want) in cases {
+            let positive = rule_with(vec![f.clone()], vec![], vec![]);
+            assert_eq!(replay(&positive, &rows), want, "{f:?}");
+            for rule in [
+                positive,
+                rule_with(vec![], vec![f.clone()], vec![]),
+                rule_with(vec![], vec![], vec![f.clone()]),
+            ] {
+                let err = build_loki_rule_logql(&src, &rule).unwrap_err().to_string();
+                assert!(
+                    err.contains("the empty string satisfies") && err.contains("'f'"),
+                    "{f:?}: {err}"
+                );
+            }
+            let mut tree = rule_with(vec![], vec![], vec![]);
+            tree.condition = Some(RuleExpr::Not(Box::new(RuleExpr::Pred(f.clone()))));
+            assert!(build_loki_rule_logql(&src, &tree).is_err(), "{f:?}");
+            assert!(
+                build_logql(&src, std::slice::from_ref(&f)).is_err(),
+                "{f:?}"
+            );
+        }
+    }
+
+    /// Finding 2: the presence tests and every predicate the empty string does not satisfy keep
+    /// an exact LogQL form. For those, "absent" and "empty" get the same answer from replay,
+    /// which is the only thing LogQL can give.
+    #[test]
+    fn presence_and_non_empty_predicates_match_replay_for_absent_and_empty_labels() {
+        let src = raw_json_source();
+        let rows = [
+            json_row(&[("f", serde_json::json!("abc"))], "a"),
+            json_row(&[("f", serde_json::json!(""))], "b"),
+            json_row(&[("other", serde_json::json!("x"))], "c"),
+        ];
+        let exists = QueryFilter {
+            field: "f".into(),
+            op: FilterOp::Exists,
+            value: None,
+        };
+        // (predicate, LogQL, replay) and (LogQL, replay) for the predicate under `none_of`.
+        type Case = (
+            QueryFilter,
+            &'static str,
+            [bool; 3],
+            &'static str,
+            [bool; 3],
+        );
+        let cases: [Case; 9] = [
+            (
+                exists,
+                r#"f!="""#,
+                [true, false, false],
+                r#"f="""#,
+                [false, true, true],
+            ),
+            // `neq ""` is "present and not empty" in replay: the same filter as `exists`.
+            (
+                filter("f", FilterOp::Neq, ""),
+                r#"f!="""#,
+                [true, false, false],
+                r#"f="""#,
+                [false, true, true],
+            ),
+            (
+                filter("f", FilterOp::Eq, "abc"),
+                r#"f="abc""#,
+                [true, false, false],
+                r#"f!="abc""#,
+                [false, true, true],
+            ),
+            (
+                filter("f", FilterOp::Neq, "abc"),
+                r#"f!="abc""#,
+                [false, true, true],
+                r#"f="abc""#,
+                [true, false, false],
+            ),
+            (
+                filter("f", FilterOp::Contains, "b"),
+                r#"f=~"(?s:.*)b(?s:.*)""#,
+                [true, false, false],
+                r#"f!~"(?s:.*)b(?s:.*)""#,
+                [false, true, true],
+            ),
+            (
+                filter("f", FilterOp::NotContains, "b"),
+                r#"f!~"(?s:.*)b(?s:.*)""#,
+                [false, true, true],
+                r#"f=~"(?s:.*)b(?s:.*)""#,
+                [true, false, false],
+            ),
+            (
+                filter("f", FilterOp::Regex, "^a.c$"),
+                r#"f=~"(?s:.*)(?:^a[^\\n]c$)(?s:.*)""#,
+                [true, false, false],
+                r#"f!~"(?s:.*)(?:^a[^\\n]c$)(?s:.*)""#,
+                [false, true, true],
+            ),
+            (
+                filter("f", FilterOp::NotRegex, "b+"),
+                r#"f!~"(?s:.*)(?:b+)(?s:.*)""#,
+                [false, true, true],
+                r#"f=~"(?s:.*)(?:b+)(?s:.*)""#,
+                [true, false, false],
+            ),
+            (
+                filter("f", FilterOp::In, "abc,xyz"),
+                r#"f=~"(?:abc|xyz)""#,
+                [true, false, false],
+                r#"f!~"(?:abc|xyz)""#,
+                [false, true, true],
+            ),
+        ];
+        for (f, logql, want, negated_logql, negated_want) in cases {
+            let positive = rule_with(vec![f.clone()], vec![], vec![]);
+            assert_eq!(
+                build_loki_rule_logql(&src, &positive).unwrap(),
+                format!(r#"{{app="sysmon"}} | json | {logql}"#),
+                "{f:?}"
+            );
+            assert_eq!(replay(&positive, &rows), want, "{f:?}");
+            let negated = rule_with(vec![], vec![], vec![f.clone()]);
+            assert_eq!(
+                build_loki_rule_logql(&src, &negated).unwrap(),
+                format!(r#"{{app="sysmon"}} | json | {negated_logql}"#),
+                "not {f:?}"
+            );
+            assert_eq!(replay(&negated, &rows), negated_want, "not {f:?}");
+        }
+    }
+
+    /// Finding 3: in RE2 a bare `(?i)` runs to the end of the enclosing group, across `|`.
+    #[test]
+    fn case_insensitive_flag_stays_inside_its_own_line_alternative() {
+        let src = raw_json_source();
+        let rule = rule_with(
+            vec![],
+            vec![
+                filter("_line", FilterOp::ContainsIgnoreCase, "foo"),
+                filter("_line", FilterOp::Contains, "Bar"),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            build_loki_rule_logql(&src, &rule).unwrap(),
+            r#"{app="sysmon"} |~ "(?:(?i:foo)|Bar)""#
+        );
+        let rows = [
+            json_row(&[], "a FOO b"),
+            json_row(&[], "a Bar b"),
+            json_row(&[], "a bar b"),
+        ];
+        assert_eq!(replay(&rule, &rows), [true, true, false]);
+
+        // Every other place a flag is emitted is scoped the same way.
+        let all = rule_with(
+            vec![
+                filter("_line", FilterOp::ContainsIgnoreCase, "foo"),
+                filter("f", FilterOp::ContainsIgnoreCase, "a.b"),
+            ],
+            vec![filter("_line", FilterOp::Regex, "(?i)x|y")],
+            vec![filter("_line", FilterOp::ContainsIgnoreCase, "zed")],
+        );
+        let q = build_loki_rule_logql(&src, &all).unwrap();
+        assert_eq!(
+            q,
+            r#"{app="sysmon"} |~ "(?i:foo)" !~ "(?i:zed)" |~ "(?:(?:(?i:x)|(?i:y)))" | json | f=~"(?s:.*)(?i:a\\.b)(?s:.*)""#
+        );
+        assert!(!q.contains("(?i)"), "{q}");
+    }
+
+    /// Finding 4: `.` does not match a newline in RE2, and label matchers are fully anchored, so
+    /// an unflagged `.*` pad fails on a value that spans lines.
+    #[test]
+    fn wildcard_pads_cross_newlines_like_replay() {
+        let src = raw_json_source();
+        let script = "function a {\n  Invoke-Mimikatz -DumpCreds\n}";
+        let rows = [
+            json_row(&[("ScriptBlockText", serde_json::json!(script))], "a"),
+            json_row(
+                &[("ScriptBlockText", serde_json::json!("Get-Date\nGet-Host"))],
+                "b",
+            ),
+            json_row(&[("other", serde_json::json!("x"))], "c"),
+        ];
+        let cases = [
+            (
+                filter("ScriptBlockText", FilterOp::Contains, "Invoke-Mimikatz"),
+                r#"ScriptBlockText=~"(?s:.*)Invoke-Mimikatz(?s:.*)""#,
+                [true, false, false],
+            ),
+            (
+                filter("ScriptBlockText", FilterOp::NotContains, "Invoke-Mimikatz"),
+                r#"ScriptBlockText!~"(?s:.*)Invoke-Mimikatz(?s:.*)""#,
+                [false, true, true],
+            ),
+            (
+                filter(
+                    "ScriptBlockText",
+                    FilterOp::ContainsIgnoreCase,
+                    "invoke-mimikatz",
+                ),
+                r#"ScriptBlockText=~"(?s:.*)(?i:invoke-mimikatz)(?s:.*)""#,
+                [true, false, false],
+            ),
+            (
+                filter("ScriptBlockText", FilterOp::Prefix, "function"),
+                r#"ScriptBlockText=~"function(?s:.*)""#,
+                [true, false, false],
+            ),
+            (
+                filter("ScriptBlockText", FilterOp::Regex, "Mimikatz"),
+                r#"ScriptBlockText=~"(?s:.*)(?:Mimikatz)(?s:.*)""#,
+                [true, false, false],
+            ),
+        ];
+        for (f, logql, want) in cases {
+            let rule = rule_with(vec![f.clone()], vec![], vec![]);
+            let q = build_loki_rule_logql(&src, &rule).unwrap();
+            assert_eq!(q, format!(r#"{{app="sysmon"}} | json | {logql}"#), "{f:?}");
+            assert!(!q.contains(".*\"") || q.contains("(?s:.*)\""), "{q}");
+            assert_eq!(replay(&rule, &rows), want, "{f:?}");
+            // The negation, as `none_of` renders it, flips the matcher and nothing else.
+            let negated = rule_with(vec![], vec![], vec![f.clone()]);
+            let nq = build_loki_rule_logql(&src, &negated).unwrap();
+            let flipped = if logql.contains("=~") {
+                logql.replace("=~", "!~")
+            } else {
+                logql.replace("!~", "=~")
+            };
+            assert_eq!(
+                nq,
+                format!(r#"{{app="sysmon"}} | json | {flipped}"#),
+                "not {f:?}"
+            );
+            let negated_want: Vec<bool> = want.iter().map(|m| !m).collect();
+            assert_eq!(replay(&negated, &rows), negated_want, "not {f:?}");
+        }
+        // A raw line may span lines too: "any character" must not stop at a newline.
+        let any_line = rule_with(
+            vec![],
+            vec![QueryFilter {
+                field: "_line".into(),
+                op: FilterOp::Exists,
+                value: None,
+            }],
+            vec![],
+        );
+        assert_eq!(
+            build_loki_rule_logql(&src, &any_line).unwrap(),
+            r#"{app="sysmon"} |~ "(?:(?s:.))""#
+        );
+        assert_eq!(replay(&any_line, &[json_row(&[], "\n")]), [true]);
+    }
+
+    /// Finding 5d: the `bee_rule_id` label only names the rule on an alert that also carries the
+    /// alert name bee exported for that rule; the state is what Alertmanager reported.
+    #[test]
+    fn alertmanager_rule_id_needs_the_exported_alert_name() {
+        let body = serde_json::json!([
+            {
+                "fingerprint": "a1",
+                "labels": { "alertname": "Bee_sa_token_read", "bee_rule_id": "sa-token-read" },
+                "startsAt": "2026-12-11T12:01:00Z",
+                "status": { "state": "active" }
+            },
+            {
+                "fingerprint": "a2",
+                "labels": { "alertname": "AnyLogLine", "bee_rule_id": "sa-token-read" },
+                "startsAt": "2026-12-11T12:01:00Z",
+                "status": { "state": "active" }
+            },
+            {
+                "fingerprint": "a3",
+                "labels": { "alertname": "Bee_sa_token_read", "bee_rule_id": "sa-token-read" },
+                "startsAt": "2026-12-11T12:01:00Z",
+                "status": { "state": "suppressed", "silencedBy": ["s1"] }
+            },
+            {
+                "fingerprint": "a4",
+                "labels": { "alertname": "Bee_sa_token_read", "bee_rule_id": "sa-token-read" },
+                "startsAt": "2026-12-11T12:01:00Z"
+            }
+        ]);
+        let alerts = parse_alertmanager_alerts(body.to_string().as_bytes(), None, 10).unwrap();
+        let got: Vec<(Option<&str>, &str)> = alerts
+            .iter()
+            .map(|a| (a.rule_id.as_deref(), a.state.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("sa-token-read"), "active"),
+                (None, "active"),
+                (Some("sa-token-read"), "suppressed"),
+                (Some("sa-token-read"), "unknown"),
+            ]
+        );
+        // The name checked is the one the ruler export writes.
+        let rule = rule_with(vec![filter("a", FilterOp::Eq, "1")], vec![], vec![]);
+        let mut rule = rule;
+        rule.id = "sa-token-read".into();
+        let yaml = render_loki_ruler_yaml(&raw_json_source(), &rule).unwrap();
+        assert!(
+            yaml.content.contains(r#"- alert: "Bee_sa_token_read""#),
+            "{}",
+            yaml.content
+        );
+        assert!(
+            yaml.content.contains(r#"bee_rule_id: "sa-token-read""#),
+            "{}",
+            yaml.content
+        );
     }
 }

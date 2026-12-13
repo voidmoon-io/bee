@@ -72,38 +72,6 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// One pass of percent-decoding; with `plus_space`, `+` is a space (form encoding). A `%` not
-/// followed by two hex digits stays as it is.
-fn percent_decode(b: &[u8], plus_space: bool) -> Vec<u8> {
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let pair = if b[i] == b'%' {
-            b.get(i + 1)
-                .zip(b.get(i + 2))
-                .and_then(|(&h, &l)| Some((hex(h)?, hex(l)?)))
-        } else {
-            None
-        };
-        match (b[i], pair) {
-            (_, Some((hi, lo))) => {
-                out.push(hi << 4 | lo);
-                i += 3;
-            }
-            (b'+', None) if plus_space => {
-                out.push(b' ');
-                i += 1;
-            }
-            (c, None) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 /// Whether `signal` occurs in any of `sent`, raw or percent-decoded. Decoding repeats (bounded) so
 /// a double-encoded signal (`%2541`) is found too.
 fn sent_contains(sent: &[Vec<u8>], signal: &[u8]) -> bool {
@@ -114,7 +82,7 @@ fn sent_contains(sent: &[Vec<u8>], signal: &[u8]) -> bool {
                 if has(&cur, signal) {
                     return true;
                 }
-                let next = percent_decode(&cur, plus_space);
+                let next = crate::bound::percent_decode(&cur, plus_space);
                 if next == cur {
                     return false;
                 }
@@ -251,12 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn percent_decoding_handles_plus_bad_escapes_and_double_encoding() {
-        assert_eq!(percent_decode(b"a%41b", false), b"aAb");
-        assert_eq!(percent_decode(b"a+b", false), b"a+b");
-        assert_eq!(percent_decode(b"a+b", true), b"a b");
-        assert_eq!(percent_decode(b"50%", false), b"50%");
-        assert_eq!(percent_decode(b"%zz%4", false), b"%zz%4");
+    fn sent_contains_handles_plus_and_double_encoding() {
         let sent = vec![b"GET /?q=welcome%2C%2561dmin HTTP/1.1\r\n".to_vec()];
         assert!(sent_contains(&sent, b"welcome,%61dmin"));
         assert!(sent_contains(&sent, b"welcome,admin"));

@@ -311,7 +311,7 @@ pub fn cluster(run_id: &str, obs: &[Observed]) -> Value {
         let reflected = o.payloads.iter().any(|p| {
             !p.is_empty()
                 && (text.contains(p.as_str())
-                    || text.contains(&url_decode(p))
+                    || text.contains(&crate::bound::percent_decode_str(p, true))
                     || text.contains(&html_escape(p)))
         });
         let key = GroupKey {
@@ -357,24 +357,6 @@ pub fn cluster(run_id: &str, obs: &[Observed]) -> Value {
         "common": common,
         "omitted_groups": list.len().saturating_sub(shown),
     })
-}
-
-fn url_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn html_escape(s: &str) -> String {
@@ -458,5 +440,20 @@ mod tests {
         let outliers = v["outliers"].as_array().unwrap();
         assert_eq!(outliers.len(), 1, "{v}");
         assert_eq!(outliers[0]["samples"][0]["id"], "Ebad");
+    }
+
+    #[test]
+    fn cluster_handles_multibyte_utf8_after_percent_in_payloads() {
+        let obs = vec![Observed {
+            exchange_id: "E1".into(),
+            status: Some(200),
+            body: b"echo a b<c".to_vec(),
+            elapsed_ms: 5,
+            payloads: vec!["%aé".into(), "%€".into(), "a+b%3Cc".into()],
+        }];
+        let v = cluster("r", &obs);
+        let outliers = v["outliers"].as_array().unwrap();
+        assert_eq!(outliers.len(), 1, "{v}");
+        assert_eq!(outliers[0]["key"]["reflected"], true);
     }
 }

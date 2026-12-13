@@ -122,12 +122,18 @@ fn credentials(req: &Request<Incoming>) -> Option<(String, String)> {
         // The token is hex and never holds a colon; the call id may (`mcp:<server>`), and clients
         // percent-decode userinfo before encoding it, so split on the last one.
         let (u, t) = s.rsplit_once(':')?;
-        return Some((percent_decode(u), percent_decode(t)));
+        return Some((
+            crate::bound::percent_decode_str(u, false),
+            crate::bound::percent_decode_str(t, false),
+        ));
     }
     let auth = req.uri().authority()?.as_str();
     let (userinfo, _) = auth.rsplit_once('@')?;
     let (u, t) = userinfo.rsplit_once(':')?;
-    Some((percent_decode(u), percent_decode(t)))
+    Some((
+        crate::bound::percent_decode_str(u, false),
+        crate::bound::percent_decode_str(t, false),
+    ))
 }
 
 pub fn refusal_response(r: &Refusal) -> Response<ProxyBody> {
@@ -155,58 +161,13 @@ pub fn empty() -> ProxyBody {
         .boxed()
 }
 
-/// Standard (padded or unpadded) base64.
+/// Standard (padded or unpadded) base64 for `Proxy-Authorization: Basic` tokens (rejects
+/// embedded ASCII whitespace rather than ignoring it).
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        } as u32)
-    }
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
-    if bytes.len() % 4 == 1 {
+    if s.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut n: u32 = 0;
-        for (i, c) in chunk.iter().enumerate() {
-            n |= val(*c)? << (18 - 6 * i);
-        }
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        // Hex digits are read as bytes, never by slicing `s`: the input is client-sent, and a
-        // multibyte character after `%` would put a `str` slice off a char boundary and panic.
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = |c: u8| (c as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::bound::b64(s).ok()
 }
 
 #[cfg(test)]
@@ -223,15 +184,6 @@ mod tests {
         assert_eq!(base64_decode("YWI").as_deref(), Some(&b"ab"[..]));
         assert!(base64_decode("a").is_none());
         assert!(base64_decode("!!!!").is_none());
-    }
-
-    #[test]
-    fn percent_decoding() {
-        assert_eq!(percent_decode("a%3Ab"), "a:b");
-        assert_eq!(percent_decode("plain"), "plain");
-        assert_eq!(percent_decode("50%"), "50%");
-        // Client-sent; a multibyte char after `%` once panicked on a str slice (review of #21).
-        assert_eq!(percent_decode("%aé:tok"), "%aé:tok");
-        assert_eq!(percent_decode("x%é"), "x%é");
+        assert!(base64_decode("YQ= =").is_none());
     }
 }

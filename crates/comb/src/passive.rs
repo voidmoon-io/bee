@@ -46,7 +46,7 @@ pub fn check(rec: &ExchangeRecord, bytes: &ExchangeBytes, decoded_resp: &[u8]) -
     if let Some((_, query)) = target.split_once('?') {
         let reflected = query.split('&').any(|kv| {
             let v = kv.split_once('=').map(|(_, v)| v).unwrap_or("");
-            let v = url_decode(v);
+            let v = crate::bound::percent_decode_str(v, true);
             v.len() >= 4 && v.chars().any(|c| !c.is_ascii_alphanumeric()) && body.contains(&v)
                 || (v.len() >= 6 && body.contains(&v))
         });
@@ -144,24 +144,6 @@ pub fn check(rec: &ExchangeRecord, bytes: &ExchangeBytes, decoded_resp: &[u8]) -
     out
 }
 
-fn url_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +222,15 @@ mod tests {
     fn a_short_alphanumeric_value_is_not_a_reflection() {
         assert!(!kinds("/item?id=12", "HTTP/1.1 200 OK\r\n\r\n", "item 12")
             .contains(&"reflected_parameter"));
+    }
+
+    #[test]
+    fn multibyte_utf8_after_percent_in_query_does_not_panic() {
+        let k = kinds(
+            "/search?q=%aé&r=%€&s=hello+world!",
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "Results for hello world!",
+        );
+        assert!(k.contains(&"reflected_parameter"), "{k:?}");
     }
 }

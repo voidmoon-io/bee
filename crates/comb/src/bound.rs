@@ -112,3 +112,73 @@ pub fn b64(s: &str) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
+
+/// One pass of percent-decoding over raw bytes; with `plus_space`, `+` decodes to an ASCII space
+/// (form encoding). A `%` not followed by two ASCII hex digits stays as-is.
+///
+/// Always operates on bytes rather than slicing a `&str`, so untrusted input containing a
+/// multibyte UTF-8 character after `%` can never land off a char boundary and panic.
+pub(crate) fn percent_decode(b: &[u8], plus_space: bool) -> Vec<u8> {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let pair = if b[i] == b'%' {
+            b.get(i + 1)
+                .zip(b.get(i + 2))
+                .and_then(|(&h, &l)| Some((hex(h)?, hex(l)?)))
+        } else {
+            None
+        };
+        match (b[i], pair) {
+            (_, Some((hi, lo))) => {
+                out.push(hi << 4 | lo);
+                i += 3;
+            }
+            (b'+', None) if plus_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            (c, None) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Lossy UTF-8 [`percent_decode`] for string inputs (query parameters, userinfo, fuzz payloads).
+pub(crate) fn percent_decode_str(s: &str, plus_space: bool) -> String {
+    String::from_utf8_lossy(&percent_decode(s.as_bytes(), plus_space)).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decoding_handles_plus_bad_escapes_and_multibyte_utf8() {
+        assert_eq!(percent_decode(b"a%41b", false), b"aAb");
+        assert_eq!(percent_decode(b"a+b", false), b"a+b");
+        assert_eq!(percent_decode(b"a+b", true), b"a b");
+        assert_eq!(percent_decode(b"50%", false), b"50%");
+        assert_eq!(percent_decode(b"%zz%4", false), b"%zz%4");
+
+        assert_eq!(percent_decode_str("a%3Ab", false), "a:b");
+        assert_eq!(percent_decode_str("a+b%3Cc", true), "a b<c");
+        assert_eq!(percent_decode_str("plain", false), "plain");
+        assert_eq!(percent_decode_str("50%", false), "50%");
+        // Client/target-sent; a multibyte char after `%` once panicked on a str slice.
+        assert_eq!(percent_decode_str("%aé:tok", false), "%aé:tok");
+        assert_eq!(percent_decode_str("x%é", false), "x%é");
+        assert_eq!(percent_decode_str("%€+ok", true), "%€ ok");
+    }
+
+    #[test]
+    fn clip_respects_utf8_char_boundaries() {
+        assert_eq!(clip("abc", 5), "abc");
+        assert_eq!(clip("abcdef", 3), "abc…");
+        assert_eq!(clip("aé", 2), "a…");
+    }
+}

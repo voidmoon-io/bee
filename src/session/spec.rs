@@ -131,6 +131,9 @@ pub struct SessionSpec {
     pub prebuilt_sandbox: Option<crate::sandbox::Sandbox>,
     /// The operator's secondary models: subagent `model:` profiles and `ask_model`'s allowlist.
     pub models: Models,
+    /// Configured lifecycle hooks (`[[hooks.deny]]` and operator-only `[[hooks.commands]]`).
+    /// Built and installed once inside [`super::build`] so every entry point enforces them alike.
+    pub hooks: crate::hooks::HooksConfig,
 }
 
 /// What the builder otherwise takes from the running system. Every entry point uses the defaults;

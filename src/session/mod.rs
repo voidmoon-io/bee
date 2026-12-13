@@ -403,7 +403,24 @@ async fn build_from(
     }
 
     // 6. The escalation floor is the grant-widened policy, before it moves into the scope.
-    let escalation = escalation(&spec, &grants.policy, &skills, &loaded);
+    //    Compile configured `[hooks]` here (before creating any sandbox or sidecar) with provider,
+    //    MCP, and SIEM secret env vars stripped from subprocess hook environments.
+    let mut hook_strip_env = spec.strip_env.clone();
+    for var in spec
+        .mcp
+        .token_env_names()
+        .into_iter()
+        .chain(spec.siem.credential_env_vars())
+    {
+        if !hook_strip_env.contains(&var) {
+            hook_strip_env.push(var);
+        }
+    }
+    let configured_hooks = spec
+        .hooks
+        .build_hooks(&hook_strip_env)
+        .map_err(|e| BuildError(format!("invalid [hooks]: {e}")))?;
+    let escalation = escalation(&spec, &grants.policy, &skills, &loaded, configured_hooks);
 
     // 7. The sandbox, and with `[policy.http]` the proxy listener and proxy scope.
     let label = parts::sanitize(&spec.label);
@@ -609,6 +626,7 @@ fn escalation(
     floor: &bee_core::Policy,
     skills: &Arc<SkillRegistry>,
     plugins: &[crate::plugins::Plugin],
+    configured_hooks: Vec<Box<dyn LoopHook>>,
 ) -> LoopEscalation {
     let mut ceiling = spec.ceiling.clone().unwrap_or_else(|| floor.clone());
     for s in skills.iter() {
@@ -634,6 +652,7 @@ fn escalation(
     if let Some(h) = crate::grants::escalate::VmReleaseHook::from_env() {
         hooks.push(Box::new(h));
     }
+    hooks.extend(configured_hooks);
     LoopEscalation {
         base: floor.clone(),
         ceiling,

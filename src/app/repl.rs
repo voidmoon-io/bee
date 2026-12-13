@@ -381,13 +381,6 @@ async fn repl(args: ReplArgs) -> ExitCode {
             strip_env.push(var.clone());
         }
     }
-    let configured_hooks = match cfg.hooks.build_hooks(&strip_env) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("{CMD}: invalid [hooks]: {e}");
-            return ExitCode::from(EX_USAGE);
-        }
-    };
 
     // The operator is sitting in front of this session, so a capability asked for is a question, not
     // a pre-authorization (024 FR-001). The TUI asks in a modal; the operator reports into each
@@ -427,6 +420,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         operator,
         prebuilt_sandbox: None,
         models: session.models.clone(),
+        hooks: cfg.hooks.clone(),
     };
     let report = |line: &str| eprintln!("{CMD}: {line}");
     let building = bee::session::build(spec, &report);
@@ -442,9 +436,6 @@ async fn repl(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_USAGE);
         }
     };
-    if let Some(esc) = built.escalation.as_mut() {
-        esc.hooks.extend(configured_hooks);
-    }
     #[cfg(feature = "durable-sessions")]
     if let Some(session) = &durable {
         built.registry.enable_evidence(session.evidence());

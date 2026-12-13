@@ -695,6 +695,7 @@ async fn run_cli_trigger_tick(
         workdir,
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: Default::default(),
     };
     let mut probe_session = bee::session::build(probe_spec, &|line| {
         if !quiet {
@@ -748,7 +749,7 @@ async fn run_cli_trigger_tick(
                         .chain(s.tool.iter())
                         .any(|t| bee::tools::SIEM_TOOLS.contains(&t.as_str()))
                 });
-                let (agent_executor, strip_env, delegation_max_concurrent, siem) =
+                let (agent_executor, strip_env, delegation_max_concurrent, siem, hooks) =
                     if has_agent_stage {
                         let flags = Flags {
                             config: config_flag,
@@ -788,6 +789,7 @@ async fn run_cli_trigger_tick(
                         } else {
                             Default::default()
                         };
+                        let hooks_cfg = resolved_cfg.hooks.clone();
                         let exec: Arc<dyn bee::workflow::AgentStageExecutor> =
                             Arc::new(LiveAgentExecutor {
                                 model: Arc::from(built.model),
@@ -798,22 +800,25 @@ async fn run_cli_trigger_tick(
                                 siem: siem_cfg.clone(),
                                 context: context_inputs,
                                 stuck: resolved_cfg.stuck,
+                                hooks: hooks_cfg.clone(),
                                 siem_scope_advisory: false,
                                 http_scope_advisory: false,
                             });
-                        (Some(exec), strip, max_conc, siem_cfg)
+                        (Some(exec), strip, max_conc, siem_cfg, hooks_cfg)
                     } else {
+                        let flags = Flags {
+                            config: config_flag,
+                            ..Flags::default()
+                        };
                         let siem_cfg = if requests_siem
                             || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
                         {
-                            let flags = Flags {
-                                config: config_flag,
-                                ..Flags::default()
-                            };
                             config::resolve_siem(&cwd, &flags).map_err(|e| e.to_string())?
                         } else {
                             Default::default()
                         };
+                        let hooks_cfg =
+                            config::resolve_hooks(&cwd, &flags).map_err(|e| e.to_string())?;
                         let mut strip = bee::sandbox::key_vars(None);
                         for var in siem_cfg
                             .credential_env_vars()
@@ -829,6 +834,7 @@ async fn run_cli_trigger_tick(
                             strip,
                             bee::delegate::DEFAULT_MAX_CONCURRENT as usize,
                             siem_cfg,
+                            hooks_cfg,
                         )
                     };
 
@@ -851,6 +857,7 @@ async fn run_cli_trigger_tick(
                     enforcement,
                     strip_env,
                     siem,
+                    hooks,
                     siem_scope_advisory: false,
                     http_scope_advisory: false,
                     trigger_context: None,
@@ -889,6 +896,7 @@ async fn run_cli_trigger_tick(
                 http_scope_advisory: false,
                 models: built.models,
                 extra_strip_env: wake_strip_env,
+                hooks: resolved_cfg.hooks.clone(),
                 ..Default::default()
             };
             let transcript = run_episode_with(

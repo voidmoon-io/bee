@@ -44,6 +44,7 @@ fn make_spec(workdir: &Path, project_guidance: bool) -> SessionSpec {
         operator: Operator::autonomous(Arc::new(NullOutput)),
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: Default::default(),
     }
 }
 

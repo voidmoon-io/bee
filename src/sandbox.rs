@@ -538,6 +538,16 @@ impl LandlockSandbox {
         self.plan = plan;
         Ok(())
     }
+
+    /// Path to the bee binary permitted for self-exec inside the Landlock sandbox, if set.
+    pub fn harness_exe(&self) -> Option<&std::path::Path> {
+        self.plan.harness_exe.as_deref()
+    }
+
+    /// Working directory recorded when this Landlock sandbox was built.
+    pub fn workdir(&self) -> &std::path::Path {
+        &self.workdir
+    }
 }
 
 /// A tool child confined by experimental macOS Seatbelt (`/usr/bin/sandbox-exec`).
@@ -569,6 +579,16 @@ impl SeatbeltSandbox {
         .map_err(|e| format!("reload seatbelt plan: {e}"))?;
         self.plan = plan;
         Ok(())
+    }
+
+    /// Path to the bee binary permitted for self-exec inside the Seatbelt sandbox, if set.
+    pub fn harness_exe(&self) -> Option<&std::path::Path> {
+        self.harness_exe.as_deref()
+    }
+
+    /// Working directory recorded when this Seatbelt sandbox was built.
+    pub fn workdir(&self) -> &std::path::Path {
+        &self.workdir
     }
 }
 

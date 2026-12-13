@@ -529,6 +529,12 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
             detail,
         })?;
     }
+    if let Some(delegation) = &config.delegation {
+        delegation.validate().map_err(|detail| LoadError::Invalid {
+            path: path.to_path_buf(),
+            detail,
+        })?;
+    }
     if let Some(raw) = config.sandbox.as_ref().and_then(|s| s.backend.as_deref()) {
         raw.parse::<bee_userspace::SandboxBackend>()
             .map_err(|detail| LoadError::Invalid {

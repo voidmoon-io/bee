@@ -560,6 +560,15 @@ impl Model for FailoverModel {
         convo: &Conversation,
         tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
+        self.complete_with_choice(convo, tools, None).await
+    }
+
+    async fn complete_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&super::ToolChoice>,
+    ) -> Result<Turn, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
         let (mut queue, base_features, risk) =
             self.plan_initial_routes(convo, tools, est_tokens).await;
@@ -588,7 +597,11 @@ impl Model for FailoverModel {
             let max_attempts = self.config.max_retries_per_provider;
             for attempt in 0..=max_attempts {
                 let started = Instant::now();
-                match route.model.complete(&effective_convo, tools).await {
+                match route
+                    .model
+                    .complete_with_choice(&effective_convo, tools, choice)
+                    .await
+                {
                     Ok(turn) => {
                         let latency_ms = started.elapsed().as_millis() as u64;
                         if turn.is_refusal() && turn.tool_calls.is_empty() {
@@ -791,6 +804,15 @@ impl Model for FailoverModel {
         convo: &Conversation,
         tools: &[ToolSchema],
     ) -> Result<EventStream, ModelError> {
+        self.stream_with_choice(convo, tools, None).await
+    }
+
+    async fn stream_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&super::ToolChoice>,
+    ) -> Result<EventStream, ModelError> {
         let est_tokens = Self::estimate_request_tokens(convo, tools);
         let (mut queue, base_features, risk) =
             self.plan_initial_routes(convo, tools, est_tokens).await;
@@ -820,7 +842,11 @@ impl Model for FailoverModel {
             let max_attempts = self.config.max_retries_per_provider;
             for attempt in 0..=max_attempts {
                 let started = Instant::now();
-                match route.model.stream(&effective_convo, tools).await {
+                match route
+                    .model
+                    .stream_with_choice(&effective_convo, tools, choice)
+                    .await
+                {
                     Ok(mut inner_stream) => {
                         // When refusal fallbacks exist, peek early events until either a ToolCall
                         // arrives, prose exceeds STREAM_REFUSAL_PEEK_BYTES, or Done(turn) arrives.

@@ -7,8 +7,8 @@
 use std::sync::Mutex;
 
 use super::{
-    Attachment, Conversation, EventStream, Message, Model, ModelError, StreamEvent, ToolSchema,
-    Turn,
+    Attachment, Conversation, EventStream, Message, Model, ModelError, StreamEvent, ToolChoice,
+    ToolSchema, Turn,
 };
 
 enum Script {
@@ -23,6 +23,7 @@ pub struct MockModel {
     id: String,
     script: Script,
     recorded_attachments: Mutex<Vec<Vec<Attachment>>>,
+    recorded_tool_choices: Mutex<Vec<Option<ToolChoice>>>,
 }
 
 impl MockModel {
@@ -33,6 +34,7 @@ impl MockModel {
             id: "mock/scripted".to_string(),
             script: Script::Steps(Mutex::new(turns.into())),
             recorded_attachments: Mutex::new(Vec::new()),
+            recorded_tool_choices: Mutex::new(Vec::new()),
         }
     }
 
@@ -45,6 +47,7 @@ impl MockModel {
             id: "mock/closure".to_string(),
             script: Script::Closure(Box::new(f)),
             recorded_attachments: Mutex::new(Vec::new()),
+            recorded_tool_choices: Mutex::new(Vec::new()),
         }
     }
 
@@ -72,6 +75,15 @@ impl MockModel {
             .expect("mock attachments mutex")
             .clone()
     }
+
+    /// Every explicit [`ToolChoice`] passed to `complete_with_choice`/`stream_with_choice` (or
+    /// `None` for plain `complete`/`stream`), one entry per call.
+    pub fn seen_tool_choices(&self) -> Vec<Option<ToolChoice>> {
+        self.recorded_tool_choices
+            .lock()
+            .expect("mock tool_choices mutex")
+            .clone()
+    }
 }
 
 #[async_trait::async_trait]
@@ -83,8 +95,21 @@ impl Model for MockModel {
     async fn complete(
         &self,
         convo: &Conversation,
-        _tools: &[ToolSchema],
+        tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
+        self.complete_with_choice(convo, tools, None).await
+    }
+
+    async fn complete_with_choice(
+        &self,
+        convo: &Conversation,
+        _tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
+    ) -> Result<Turn, ModelError> {
+        self.recorded_tool_choices
+            .lock()
+            .expect("mock tool_choices mutex")
+            .push(choice.cloned());
         let turn_attachments: Vec<Attachment> = convo
             .messages
             .iter()
@@ -118,7 +143,16 @@ impl Model for MockModel {
         convo: &Conversation,
         tools: &[ToolSchema],
     ) -> Result<EventStream, ModelError> {
-        let turn = self.complete(convo, tools).await?;
+        self.stream_with_choice(convo, tools, None).await
+    }
+
+    async fn stream_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
+    ) -> Result<EventStream, ModelError> {
+        let turn = self.complete_with_choice(convo, tools, choice).await?;
         let mut events: Vec<Result<StreamEvent, ModelError>> = Vec::new();
         for block in &turn.reasoning {
             if let Some(t) = &block.text {
@@ -263,5 +297,39 @@ mod tests {
         assert_eq!(per_turn[1].len(), 2);
         assert_eq!(per_turn[1][1].kind, MediaKind::Pdf);
         assert_eq!(model.seen_attachments().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn mock_model_records_tool_choices_for_complete_and_stream() {
+        let model = MockModel::scripted(vec![
+            Turn::text("one"),
+            Turn::text("two"),
+            Turn::text("three"),
+        ]);
+        let convo = Conversation {
+            system: "sys".into(),
+            messages: vec![Message::User {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            }],
+        };
+        let _ = model.complete(&convo, &[]).await.unwrap();
+        let _ = model
+            .complete_with_choice(&convo, &[], Some(&ToolChoice::Required))
+            .await
+            .unwrap();
+        let _ = model
+            .stream_with_choice(&convo, &[], Some(&ToolChoice::tool("finish")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            model.seen_tool_choices(),
+            vec![
+                None,
+                Some(ToolChoice::Required),
+                Some(ToolChoice::tool("finish")),
+            ]
+        );
     }
 }

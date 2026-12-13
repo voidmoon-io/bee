@@ -552,6 +552,49 @@ pub fn model_from_config(
     }
 }
 
+/// Which tools a model may call on a single completion turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Let the model decide whether to call tools (default).
+    #[default]
+    Auto,
+    /// Prohibit tool calls on this turn even when tool schemas are present.
+    None,
+    /// Require the model to invoke at least one available tool.
+    Required,
+    /// Force the model to call one of the named tools (typically a single tool).
+    Specific(Vec<String>),
+}
+
+impl ToolChoice {
+    /// Force a single named tool on this turn.
+    pub fn tool(name: impl Into<String>) -> Self {
+        Self::Specific(vec![name.into()])
+    }
+}
+
+fn replay_turn_events(turn: Turn) -> EventStream {
+    let mut events: Vec<Result<StreamEvent, ModelError>> = Vec::new();
+    for block in &turn.reasoning {
+        if let Some(t) = &block.text {
+            if !t.is_empty() {
+                events.push(Ok(StreamEvent::Reasoning(t.clone())));
+            }
+        }
+    }
+    if let Some(text) = &turn.text {
+        if !text.is_empty() {
+            events.push(Ok(StreamEvent::TextDelta(text.clone())));
+        }
+    }
+    for tc in &turn.tool_calls {
+        events.push(Ok(StreamEvent::ToolCall(tc.clone())));
+    }
+    events.push(Ok(StreamEvent::Done(turn)));
+    Box::pin(stream::iter(events))
+}
+
 /// The stable interface every LLM backend implements (contracts/model-trait.md).
 #[async_trait::async_trait]
 pub trait Model: Send + Sync {
@@ -572,6 +615,17 @@ pub trait Model: Send + Sync {
         tools: &[ToolSchema],
     ) -> Result<Turn, ModelError>;
 
+    /// Like [`Model::complete`], with an optional explicit [`ToolChoice`] (`auto`, `none`,
+    /// `required`, or named tool(s)). Defaults to [`Model::complete`] for simple mock backends.
+    async fn complete_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        _choice: Option<&ToolChoice>,
+    ) -> Result<Turn, ModelError> {
+        self.complete(convo, tools).await
+    }
+
     /// Like [`Model::complete`], but yields the turn incrementally as a stream of [`StreamEvent`]s
     /// ending in exactly one [`StreamEvent::Done`]. The default implementation is a *buffered*
     /// fallback: it performs the same single round-trip as `complete` and then replays the result as
@@ -584,23 +638,17 @@ pub trait Model: Send + Sync {
         tools: &[ToolSchema],
     ) -> Result<EventStream, ModelError> {
         let turn = self.complete(convo, tools).await?;
-        let mut events: Vec<Result<StreamEvent, ModelError>> = Vec::new();
-        for block in &turn.reasoning {
-            if let Some(t) = &block.text {
-                if !t.is_empty() {
-                    events.push(Ok(StreamEvent::Reasoning(t.clone())));
-                }
-            }
-        }
-        if let Some(text) = &turn.text {
-            if !text.is_empty() {
-                events.push(Ok(StreamEvent::TextDelta(text.clone())));
-            }
-        }
-        for tc in &turn.tool_calls {
-            events.push(Ok(StreamEvent::ToolCall(tc.clone())));
-        }
-        events.push(Ok(StreamEvent::Done(turn)));
-        Ok(Box::pin(stream::iter(events)))
+        Ok(replay_turn_events(turn))
+    }
+
+    /// Like [`Model::stream`], with an optional explicit [`ToolChoice`].
+    async fn stream_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
+    ) -> Result<EventStream, ModelError> {
+        let turn = self.complete_with_choice(convo, tools, choice).await?;
+        Ok(replay_turn_events(turn))
     }
 }

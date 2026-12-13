@@ -28,7 +28,8 @@ use rig_core::completion::{
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, DocumentContent, DocumentData, DocumentMediaType,
     DocumentSourceKind, Image as RigImage, ImageMediaType, Message, Origin, Reasoning,
-    ToolFunction, ToolName, ToolResult as RigToolResult, ToolResultContent, UserContent,
+    ToolChoice as RigToolChoice, ToolFunction, ToolName, ToolResult as RigToolResult,
+    ToolResultContent, UserContent,
 };
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::completion::CacheTtl;
@@ -42,8 +43,8 @@ use rig_core::{DynModel, ProviderError};
 use crate::config::{Effort, ProviderConfig, ProviderType, ThinkingMode};
 use crate::provider::{
     framing, Attachment, Conversation, EventStream, MediaKind, Message as HMessage, Model,
-    ModelError, ReasoningBlock, StopDetails, StopReason, StreamEvent, ToolCall, ToolSchema, Turn,
-    Usage,
+    ModelError, ReasoningBlock, StopDetails, StopReason, StreamEvent, ToolCall, ToolChoice,
+    ToolSchema, Turn, Usage,
 };
 
 /// Default output token cap for providers (Anthropic *requires* `max_tokens`).
@@ -367,6 +368,7 @@ impl RigModel {
         &self,
         convo: &Conversation,
         tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
     ) -> Result<CompletionRequest, ModelError> {
         let mut req = to_completion_request(
             convo,
@@ -381,7 +383,65 @@ impl RigModel {
         req.temperature = self.temperature;
         req.options = self.options.clone();
         req.additional_params = self.additional_params.clone();
+        if let Some(tc) = choice {
+            let mapped = map_tool_choice(tc, tools)?;
+            let forces_tool = matches!(
+                mapped,
+                Some(RigToolChoice::Required | RigToolChoice::Specific { .. })
+            );
+            req.tool_choice = mapped;
+            // Anthropic forbids extended/adaptive thinking when `tool_choice` forces tool use
+            // (`any` or `tool`). Drop thinking on forced-tool turns so the request succeeds instead
+            // of failing with HTTP 400.
+            if self.provider == ProviderType::Anthropic && forces_tool {
+                req.options.reasoning = None;
+                if let Some(serde_json::Value::Object(ref mut obj)) = req.additional_params {
+                    obj.remove("thinking");
+                    if obj.is_empty() {
+                        req.additional_params = None;
+                    }
+                }
+            }
+        }
         Ok(req)
+    }
+}
+
+/// Validate and map a harness [`ToolChoice`] into Rig's [`RigToolChoice`].
+fn map_tool_choice(
+    choice: &ToolChoice,
+    tools: &[ToolSchema],
+) -> Result<Option<RigToolChoice>, ModelError> {
+    if tools.is_empty() {
+        return match choice {
+            // Providers like Anthropic reject `tool_choice` when no tools are advertised.
+            ToolChoice::Auto | ToolChoice::None => Ok(None),
+            ToolChoice::Required | ToolChoice::Specific(_) => Err(ModelError::Request(
+                "tool_choice requires at least one available tool".into(),
+            )),
+        };
+    }
+    match choice {
+        ToolChoice::Auto => Ok(Some(RigToolChoice::Auto)),
+        ToolChoice::None => Ok(Some(RigToolChoice::None)),
+        ToolChoice::Required => Ok(Some(RigToolChoice::Required)),
+        ToolChoice::Specific(names) => {
+            if names.is_empty() {
+                return Err(ModelError::Request(
+                    "tool_choice::Specific requires at least one tool name".into(),
+                ));
+            }
+            let mut function_names = Vec::with_capacity(names.len());
+            for name in names {
+                if !tools.iter().any(|t| t.name == *name) {
+                    return Err(ModelError::Request(format!(
+                        "tool_choice names unknown tool '{name}'"
+                    )));
+                }
+                function_names.push(tool_name(name)?);
+            }
+            Ok(Some(RigToolChoice::Specific { function_names }))
+        }
     }
 }
 
@@ -1176,7 +1236,16 @@ impl Model for RigModel {
         convo: &Conversation,
         tools: &[ToolSchema],
     ) -> Result<Turn, ModelError> {
-        let req = self.build_request(convo, tools)?;
+        self.complete_with_choice(convo, tools, None).await
+    }
+
+    async fn complete_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
+    ) -> Result<Turn, ModelError> {
+        let req = self.build_request(convo, tools, choice)?;
         let resp = self.model.call(req).await.map_err(to_model_error)?;
         Ok(to_turn(&resp, self.provider))
     }
@@ -1186,7 +1255,16 @@ impl Model for RigModel {
         convo: &Conversation,
         tools: &[ToolSchema],
     ) -> Result<EventStream, ModelError> {
-        let req = self.build_request(convo, tools)?;
+        self.stream_with_choice(convo, tools, None).await
+    }
+
+    async fn stream_with_choice(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+        choice: Option<&ToolChoice>,
+    ) -> Result<EventStream, ModelError> {
+        let req = self.build_request(convo, tools, choice)?;
         let mut reply = self.model.stream(req).map_err(to_model_error)?;
         // Rig sends nothing until the reply is first polled, and a refused request (a 429, a 5xx)
         // is the reply's first item. Read that item here, so a refusal is this call's error and

@@ -1285,6 +1285,29 @@ pub const HARNESS_NOTE: &str =
     "NOTE: this subagent is an external harness. bee confined its files \
                                 and network; it did not narrow which programs it ran.";
 
+/// Derive an external ACP harness's policy from `parent_policy`, applying both `HARNESS_STORES`
+/// isolation and any declared `agent.account` deny rules (MOON-384). Returns `(derived_policy,
+/// own_account_path)`.
+#[cfg_attr(
+    not(all(feature = "acp", feature = "intercept", feature = "enforce")),
+    allow(dead_code)
+)]
+fn derive_harness_policy_with_account(
+    parent_policy: &bee_core::Policy,
+    agent: &crate::skills::Agent,
+    accounts: &Accounts,
+    stores: &[&str],
+) -> Result<(bee_core::Policy, Option<PathBuf>), RefusalReason> {
+    let mut derived = parent_policy
+        .derive_harness(agent.requested_policy(), stores)
+        .map_err(|e| RefusalReason::OverGrant {
+            detail: e.to_string(),
+        })?;
+    let account_path = apply_account(accounts, agent, &mut derived)
+        .map_err(|detail| RefusalReason::Unavailable { detail })?;
+    Ok((derived, account_path))
+}
+
 /// Delegate to an external harness (026 US3/US4, contracts/harness-runtime.md): derive its policy,
 /// give it a kernel scope and a proxy scope of its own, run it as an ACP client, and report its
 /// final turn. Refused before anything exists when the session has no kernel scope.
@@ -1310,7 +1333,13 @@ async fn harness(
     #[cfg(all(feature = "acp", feature = "intercept", feature = "enforce"))]
     {
         let cfg = d.config;
-        let crate::skills::AgentRuntime::Acp { command, args, env } = &agent.runtime else {
+        let crate::skills::AgentRuntime::Acp {
+            command,
+            args,
+            env,
+            mode,
+        } = &agent.runtime
+        else {
             unreachable!("called for harness agents only")
         };
         // FR-017: a harness's own prompts are not a boundary; without a kernel scope there is none.
@@ -1322,15 +1351,32 @@ async fn harness(
                 ),
             });
         }
-        let derived =
-            match parent_policy.derive_harness(agent.requested_policy(), &present_stores()) {
-                Ok(p) => p,
-                Err(e) => {
-                    return refuse(RefusalReason::OverGrant {
-                        detail: e.to_string(),
-                    })
-                }
-            };
+        let (derived, account_path) = match derive_harness_policy_with_account(
+            parent_policy,
+            agent,
+            &cfg.accounts,
+            &present_stores(),
+        ) {
+            Ok(v) => v,
+            Err(reason) => return refuse(reason),
+        };
+        let raw_instructions = match agent.body() {
+            Ok(b) => b,
+            Err(e) => {
+                return failed(
+                    &req.agent,
+                    depth,
+                    String::new(),
+                    false,
+                    format!("could not read the agent's instructions: {e}"),
+                )
+            }
+        };
+        let instructions = account_note(
+            raw_instructions,
+            agent.account.as_deref(),
+            account_path.as_deref(),
+        );
         let worktree = match agent.isolation {
             AgentIsolation::Inherit => None,
             AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
@@ -1466,12 +1512,16 @@ async fn harness(
                 command,
                 args,
                 env: child_env,
+                instructions: (!instructions.trim().is_empty()).then_some(instructions.as_str()),
+                model: agent.model.as_deref(),
+                mode: mode.as_deref(),
                 prompt: &req.prompt,
                 deadline,
                 progress,
             },
         )
         .await;
+        run.record.account = agent.account.clone();
         http.shutdown().await;
         let mut audit = std::mem::take(&mut run.audit);
         audit.extend(sandbox.drain_sidecar_audit());
@@ -3600,5 +3650,51 @@ mod tests {
             !escape_denied.success(),
             "Landlock subagent must be blocked from reading outside :project_root"
         );
+    }
+
+    #[test]
+    fn harness_policy_derivation_denies_other_accounts_and_rejects_unknown_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills/claude");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: claude\nkind: agent\ndescription: acp harness\naccount: work\nmodel: opus\n\
+             runtime:\n  acp:\n    command: /opt/claude-agent-acp\n    mode: plan\n\
+             requires:\n  filesystem:\n    \"/work/proj\": write\n  net: [\"api.anthropic.com:443\"]\n\
+             ---\nFollow security rules.\n",
+        )
+        .unwrap();
+        let reg = crate::skills::SkillRegistry::discover(&[dir.path().join("skills")]);
+        assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
+        let agent = reg.agent("claude").unwrap();
+
+        let mut parent = policy(&[("/work/proj", Access::Write)]);
+        parent.network.allow.push("api.anthropic.com:443".into());
+
+        let mut accounts = Accounts::new();
+        accounts.insert("work".into(), PathBuf::from("/accounts/work"));
+        accounts.insert("personal".into(), PathBuf::from("/accounts/personal"));
+
+        let (derived, own_path) =
+            derive_harness_policy_with_account(&parent, agent, &accounts, &[])
+                .expect("valid account derivation");
+        assert_eq!(own_path, Some(PathBuf::from("/accounts/work")));
+        assert_eq!(
+            derived.filesystem.get("/accounts/personal"),
+            Some(&Access::Deny),
+            "other [accounts] must be denied in derived harness policy"
+        );
+        assert_ne!(
+            derived.filesystem.get("/accounts/work"),
+            Some(&Access::Deny),
+            "own account must not be denied"
+        );
+
+        // Unknown account fails closed before any scope is built.
+        let empty_accounts = Accounts::new();
+        let err = derive_harness_policy_with_account(&parent, agent, &empty_accounts, &[])
+            .expect_err("unconfigured account must be refused");
+        assert!(matches!(err, RefusalReason::Unavailable { .. }), "{err:?}");
     }
 }

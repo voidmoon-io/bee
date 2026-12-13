@@ -150,6 +150,8 @@ pub enum AgentRuntime {
         command: PathBuf,
         args: Vec<String>,
         env: BTreeMap<String, String>,
+        /// Optional ACP session mode to request via `session/set_mode` (or `mode` config option).
+        mode: Option<String>,
     },
 }
 
@@ -167,6 +169,8 @@ struct AcpRuntime {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// Environment variables that an ACP harness agent definition may never set because they either
@@ -258,10 +262,22 @@ fn parse_runtime(v: Option<serde_yaml_ng::Value>) -> Result<AgentRuntime, String
             ));
         }
     }
+    let mode = match acp.mode {
+        Some(raw) => {
+            reject_controls("runtime.acp.mode", &raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("runtime.acp.mode must not be empty".into());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     Ok(AgentRuntime::Acp {
         command,
         args: acp.args,
         env: acp.env,
+        mode,
     })
 }
 
@@ -1163,52 +1179,52 @@ fn load_as_agent(
         Some(0) => return Err("`max-task-bytes` must be at least 1".into()),
         n => n,
     };
-    let account =
-        match (fm.account, harness) {
-            (Some(_), true) => return Err(
-                "a harness agent (runtime.acp) takes no `account`: bee cannot narrow a harness's \
-                 files per account"
-                    .into(),
-            ),
-            (None, _) => None,
-            (Some(name), false) => {
-                reject_controls("account", &name)?;
-                if !is_account_name(&name) {
-                    return Err(format!(
-                        "frontmatter `account` '{name}' must name an `[accounts]` entry: letters, \
+    let account = match fm.account {
+        None => None,
+        Some(name) => {
+            reject_controls("account", &name)?;
+            if !is_account_name(&name) {
+                return Err(format!(
+                    "frontmatter `account` '{name}' must name an `[accounts]` entry: letters, \
                      digits, `-` and `_`"
-                    ));
-                }
-                Some(name)
+                ));
             }
-        };
-    let model =
-        match (fm.model, harness) {
-            (Some(_), true) => return Err(
-                "a harness agent (runtime.acp) takes no `model`: an external harness owns its own \
-                 model"
-                    .into(),
-            ),
-            (None, _) => None,
-            (Some(alias), false) => {
-                reject_controls("model", &alias)?;
-                if alias.trim().is_empty() {
-                    return Err("frontmatter `model` is empty".into());
-                }
-                if alias != alias.trim()
-                    || alias.contains('/')
-                    || alias.contains(':')
-                    || alias.contains('\\')
-                    || alias.chars().any(char::is_whitespace)
-                {
-                    return Err(format!(
+            Some(name)
+        }
+    };
+    let model = match (fm.model, harness) {
+        (None, _) => None,
+        (Some(id), true) => {
+            reject_controls("model", &id)?;
+            if id.trim().is_empty() {
+                return Err("frontmatter `model` is empty".into());
+            }
+            if id != id.trim() || id.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "frontmatter `model` '{id}' for runtime.acp must not contain whitespace"
+                ));
+            }
+            Some(id)
+        }
+        (Some(alias), false) => {
+            reject_controls("model", &alias)?;
+            if alias.trim().is_empty() {
+                return Err("frontmatter `model` is empty".into());
+            }
+            if alias != alias.trim()
+                || alias.contains('/')
+                || alias.contains(':')
+                || alias.contains('\\')
+                || alias.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
                     "frontmatter `model` '{alias}' must be a `[providers.<alias>]` profile alias, \
                      never a URL or path"
                 ));
-                }
-                Some(alias)
             }
-        };
+            Some(alias)
+        }
+    };
     let isolation = match fm.isolation {
         Some(v) => serde_yaml_ng::from_value::<AgentIsolation>(v).map_err(|e| {
             format!("frontmatter: isolation: {e} (expected `inherit` or `worktree`)")
@@ -1451,8 +1467,9 @@ mod tests {
         write_skill(
             &dir,
             "claude",
-            "---\nname: claude\nkind: agent\ndescription: Claude Code\nruntime:\n  acp:\n    \
-             command: /opt/claude-agent-acp\n    args: [\"--x\"]\n    env:\n      \
+            "---\nname: claude\nkind: agent\ndescription: Claude Code\naccount: alice\n\
+             model: anthropic/claude-sonnet-4-6\nruntime:\n  acp:\n    \
+             command: /opt/claude-agent-acp\n    args: [\"--x\"]\n    mode: plan\n    env:\n      \
              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: \"1\"\nrequires:\n  net: \
              [\"api.anthropic.com:443\"]\n---\nunused\n",
         );
@@ -1460,9 +1477,18 @@ mod tests {
         assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
         let a = reg.agent("claude").unwrap();
         assert!(a.tools.is_empty());
-        let AgentRuntime::Acp { command, args, env } = &a.runtime else {
+        assert_eq!(a.account.as_deref(), Some("alice"));
+        assert_eq!(a.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+        let AgentRuntime::Acp {
+            command,
+            args,
+            env,
+            mode,
+        } = &a.runtime
+        else {
             panic!("{:?}", a.runtime)
         };
+        assert_eq!(mode.as_deref(), Some("plan"));
         assert_eq!(command, std::path::Path::new("/opt/claude-agent-acp"));
         assert_eq!(args, &vec!["--x".to_string()]);
         assert_eq!(
@@ -1485,6 +1511,10 @@ mod tests {
                 "harness_env_passthrough",
             ),
             ("runtime:\n  mcp:\n    command: /opt/h", "runtime"),
+            (
+                "runtime:\n  acp:\n    command: /opt/h\n    mode: \"   \"",
+                "runtime.acp.mode must not be empty",
+            ),
         ] {
             let t = tempfile::tempdir().unwrap();
             write_skill(
@@ -1744,8 +1774,8 @@ mod tests {
             ),
             ("tools: []\nturn-limit: 2\naccount: \"\"", "`account`"),
             (
-                "runtime:\n  acp:\n    command: /bin/true\naccount: second",
-                "takes no `account`",
+                "runtime:\n  acp:\n    command: /bin/true\naccount: \"../second\"",
+                "`account`",
             ),
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -1976,8 +2006,8 @@ mod tests {
 
         for (front, why) in [
             (
-                "model: fast\nruntime:\n  acp:\n    command: /opt/h",
-                "takes no `model`",
+                "model: \"bad model\"\nruntime:\n  acp:\n    command: /opt/h",
+                "whitespace",
             ),
             ("tools: []\nturn-limit: 2\nmodel: \"\"", "`model` is empty"),
             (

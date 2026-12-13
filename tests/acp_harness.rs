@@ -30,20 +30,46 @@ use bee::transcript::{DelegationOutcome, RefusalReason};
 use bee_core::{Access, Policy};
 use serde_json::json;
 
-async fn harness(script: serde_json::Value, deadline: Duration) -> HarnessRun {
+async fn harness_with(
+    script: serde_json::Value,
+    extra_env: Vec<(String, String)>,
+    instructions: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    prompt: &str,
+    deadline: Duration,
+) -> HarnessRun {
     let mut sb = Sandbox::host(Vec::new());
     let args = vec!["acp-fake-harness".to_string()];
+    let mut env = vec![("FAKE_HARNESS_SCRIPT".into(), script.to_string())];
+    env.extend(extra_env);
     run(
         &mut sb,
         HarnessSpec {
             agent: "fake",
             command: Path::new(env!("CARGO_BIN_EXE_bee")),
             args: &args,
-            env: vec![("FAKE_HARNESS_SCRIPT".into(), script.to_string())],
-            prompt: "do the task",
+            env,
+            instructions,
+            model,
+            mode,
+            prompt,
             deadline: Instant::now() + deadline,
             progress: None,
         },
+    )
+    .await
+}
+
+async fn harness(script: serde_json::Value, deadline: Duration) -> HarnessRun {
+    harness_with(
+        script,
+        Vec::new(),
+        None,
+        None,
+        None,
+        "do the task",
+        deadline,
     )
     .await
 }
@@ -139,6 +165,9 @@ async fn a_command_that_does_not_exist_fails_naming_it() {
             command: Path::new("/nonexistent/harness"),
             args: &[],
             env: Vec::new(),
+            instructions: None,
+            model: None,
+            mode: None,
             prompt: "x",
             deadline: Instant::now() + Duration::from_secs(5),
             progress: None,
@@ -234,4 +263,97 @@ fn escalation(policy: Policy) -> LoopEscalation {
         operator: Operator::autonomous(Arc::new(NullOutput)),
         default_ttl: Ttl::Forever,
     }
+}
+
+// MOON-384: SKILL.md instructions, model selection, and mode selection are honored and recorded.
+#[tokio::test]
+async fn skill_instructions_model_and_mode_are_delivered_and_recorded() {
+    let r = harness_with(
+        json!([{"report_state": true}, {"echo_prompt": true}]),
+        vec![
+            ("FAKE_HARNESS_MODELS".into(), "sonnet,opus".into()),
+            ("FAKE_HARNESS_MODES".into(), "code,plan".into()),
+        ],
+        Some("Follow the security checklist strictly."),
+        Some("opus"),
+        Some("plan"),
+        "review auth.rs",
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        r.end,
+        HarnessEnd::Stopped("end_turn".into()),
+        "{:?}",
+        r.record
+    );
+    assert_eq!(r.record.selected_model.as_deref(), Some("opus"));
+    assert_eq!(r.record.selected_mode.as_deref(), Some("plan"));
+    assert!(r.record.instructions_delivered);
+    let report = r.report();
+    assert!(report.contains("model=opus mode=plan"), "{report}");
+    assert!(
+        report.contains("[bee:operator-instructions]\nFollow the security checklist strictly.\n[/bee:operator-instructions]\n\nreview auth.rs"),
+        "{report}"
+    );
+}
+
+// MOON-384: requesting an unsupported model or mode fails loudly rather than running the default.
+#[tokio::test]
+async fn unsupported_model_or_mode_fails_loudly() {
+    let bad_model = harness_with(
+        json!([{"say": "should not run"}]),
+        vec![("FAKE_HARNESS_MODELS".into(), "sonnet,opus".into())],
+        None,
+        Some("nonexistent-model"),
+        None,
+        "task",
+        Duration::from_secs(30),
+    )
+    .await;
+    let HarnessEnd::Failed(why) = &bad_model.end else {
+        panic!(
+            "expected Failed for unsupported model, got {:?}",
+            bad_model.end
+        );
+    };
+    assert!(why.contains("nonexistent-model"), "{why}");
+    assert!(bad_model.report().is_empty());
+
+    let bad_mode = harness_with(
+        json!([{"say": "should not run"}]),
+        vec![("FAKE_HARNESS_MODES".into(), "code,plan".into())],
+        None,
+        None,
+        Some("yolo"),
+        "task",
+        Duration::from_secs(30),
+    )
+    .await;
+    let HarnessEnd::Failed(why) = &bad_mode.end else {
+        panic!(
+            "expected Failed for unsupported mode, got {:?}",
+            bad_mode.end
+        );
+    };
+    assert!(why.contains("yolo"), "{why}");
+    assert!(bad_mode.report().is_empty());
+
+    let unadvertised_model = harness_with(
+        json!([{"say": "should not run"}]),
+        Vec::new(),
+        None,
+        Some("opus"),
+        None,
+        "task",
+        Duration::from_secs(30),
+    )
+    .await;
+    let HarnessEnd::Failed(why) = &unadvertised_model.end else {
+        panic!(
+            "expected Failed when harness advertises no model option, got {:?}",
+            unadvertised_model.end
+        );
+    };
+    assert!(why.contains("advertised no"), "{why}");
 }

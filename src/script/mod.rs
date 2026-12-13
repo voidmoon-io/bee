@@ -4,7 +4,7 @@
 //! TypeScript syntax, zero ambient host authority, `tools.<name>(args)` namespace bindings, native
 //! `Promise.all` atomic batching, and serializable suspend/resume checkpoints.
 //!
-//! Monty Python (`bee python-worker`, [`crate::python`]) remains available as a deprecated legacy
+//! Monty Python (`bee python-worker`, `crate::python`) remains available as a deprecated legacy
 //! fallback for older scripts, visual render scripts, workflows, and triggers.
 
 pub mod psychoscript;
@@ -82,7 +82,7 @@ impl ScriptLanguage {
     }
 }
 
-/// Runtime identifier of the Monty Python worker. Defined here, not in [`crate::python`], because
+/// Runtime identifier of the Monty Python worker. Defined here, not in `crate::python`, because
 /// durable fingerprints and checkpoint recovery name it in every build, with or without the
 /// `legacy-python` feature.
 pub const PYTHON_RUNTIME_ID: &str = "monty-1.4.0/bee-python-2/postcard-1";

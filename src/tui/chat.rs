@@ -117,7 +117,7 @@ impl ChatMessage {
         }
     }
 
-    /// A compact tool call card whose lines carry semantic [`CardLineKind`] styles.
+    /// A compact tool call card whose lines carry semantic [`crate::repl::presentation::CardLineKind`] styles.
     pub fn call_card(lines: Vec<crate::repl::presentation::CardLine>) -> Self {
         let text = lines
             .iter()

@@ -10,7 +10,7 @@
 //! A restart fails closed. The new worker is not available, and holds no credential, until every
 //! intercept rule has been restored on it: rules are replayed first, credentials last, so a request
 //! that reaches it in between is answered `407` rather than forwarded past a rule. If a rule or a
-//! credential cannot be restored, or the whole restart outlasts [`RESTART_DEADLINE`], the proxy is
+//! credential cannot be restored, or the whole restart outlasts `RESTART_DEADLINE`, the proxy is
 //! stopped for the session instead of serving without it.
 //!
 //! Everything the replay reads — rules, scope, credentials — changes only under one gate, which
@@ -406,7 +406,7 @@ impl Interceptor {
 
     /// Mint a credential for `ctx`, register it with the worker, and wait for the ack.
     ///
-    /// Waits out a restart in progress (at most [`RESTART_DEADLINE`]); if the proxy did not come
+    /// Waits out a restart in progress (at most `RESTART_DEADLINE`); if the proxy did not come
     /// back, this fails at once with [`InterceptError::Unavailable`].
     pub async fn issue(&self, ctx: WireCtx) -> Result<String, InterceptError> {
         let _gate = self.gate().await;

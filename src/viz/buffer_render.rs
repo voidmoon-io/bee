@@ -300,8 +300,8 @@ fn chart_axes(
     )
 }
 
-/// Map a [`ThemeColor`] to a ratatui [`Color`] (005-themes): `Rgb` → [`Color::Rgb`] (serialized
-/// truecolor/quantized by [`buffer_to_ansi`]); `Ansi` → the matching basic [`Color`].
+/// Map a [`ThemeColor`] to a ratatui [`Color`] (005-themes): `Rgb` → [`Color::Rgb`]; `Ansi` → the
+/// matching basic [`Color`].
 pub fn theme_to_ratatui_color(c: &ThemeColor) -> Color {
     match c {
         ThemeColor::Rgb { r, g, b } => Color::Rgb(*r, *g, *b),
@@ -1261,11 +1261,9 @@ pub fn render_into(spec: &RenderSpec, area: Rect, buf: &mut Buffer) {
 /// (008-grid-tui, T008 / research D8): two stacked pixels per cell — `fg` = the lower pixel, `bg` =
 /// the upper pixel (`▄`), or `▀` when only the top is opaque.
 ///
-/// This is the path the **full-screen TUI** uses to draw sprites *inside* grid cells and panels,
-/// where the real backend carries a per-cell background. It deliberately is **not** wired into the
-/// inline `render_into` placeholder: that path serializes through [`buffer_to_ansi`], which emits only
-/// a foreground SGR, so a background would be lost. A transparent half leaves the buffer's existing
-/// content in that cell.
+/// Used by [`render_into`] whenever a sprite or animation frame is drawn into a ratatui `Buffer`
+/// (grid cells, panels, or chat flow). A transparent half leaves the buffer's existing content in
+/// that cell.
 pub fn rasterize_sprite_into(spec: &SpriteSpec, area: Rect, buf: &mut Buffer) {
     let rows = spec.height.div_ceil(2);
     for r in 0..rows {

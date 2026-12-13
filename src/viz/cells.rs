@@ -4,9 +4,9 @@
 //! 1. **Headless core** — operates purely on flat `tone` / `glyph` / `ink` arrays.
 //! 2. **Time and chance are inputs** — deterministic `SplitMix64` hash + periodic value noise.
 //!    Given `(spec, cols, rows, time, seed)`, the output is byte-identical on every run.
-//! 3. **Dumb presenter** — [`render_canvas_into`] writes the finished cell grid into a ratatui
+//! 3. **Dumb presenter** — [`present_frame_into`] writes the finished cell grid into a ratatui
 //!    `Buffer` using the active theme's semantic ink slots.
-//! 4. **A frame is text** — [`render_canvas_text`] produces plain monochrome text for `to_ascii()`
+//! 4. **A frame is text** — [`frame_to_text`] produces plain monochrome text for `to_ascii()`
 //!    and golden tests, and `NO_COLOR` strips ink colors while keeping every glyph.
 
 use ratatui::buffer::Buffer;

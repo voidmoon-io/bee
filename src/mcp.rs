@@ -10,7 +10,7 @@
 //! ## Compilation
 //! The **config/policy data types** ([`config`], [`policy`]) are always compiled — pure `serde`, no
 //! `rmcp` — so the fail-closed guard can detect an `[mcp]` section even in a build without
-//! `--features mcp`. The **runtime** ([`bridge`], [`transport`], [`proxy`]) depends on `rmcp` and is
+//! `--features mcp`. The **runtime** (`bridge`, `transport`, `proxy`) depends on `rmcp` and is
 //! gated behind that feature (research R11, NFR-004/SC-026).
 
 pub mod config;

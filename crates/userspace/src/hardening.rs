@@ -54,11 +54,11 @@ pub fn pre_exec_hardening() -> io::Result<()> {
 ///    or from file capabilities. This is what closes the "we only checked the first executable"
 ///    hole: `sh -c` can no longer reach a privileged binary even though `sh` itself passed the
 ///    [`crate::spawn::is_privileged_target`] check.
-/// 2. Drop every capability from the **bounding set** except [`KEEP_CAPS`]. `SECBIT_NOROOT` is
+/// 2. Drop every capability from the **bounding set** except `KEEP_CAPS`. `SECBIT_NOROOT` is
 ///    deliberately *not* set: with it off, the kernel's root-magic re-derives the child's post-exec
 ///    capabilities from the bounding set, so bounding-dropping `CAP_SYS_ADMIN`/`CAP_BPF`/… removes
 ///    them from the running child while the retained DAC pair still comes through. That keeps the
-///    LSM — not DAC — the file-access decision point (see [`KEEP_CAPS`]). There is no window: the
+///    LSM — not DAC — the file-access decision point (see `KEEP_CAPS`). There is no window: the
 ///    full set only exists between this call and the immediately following `execve` of the tool.
 ///
 /// Step 2 is best-effort: an unprivileged launcher (the default host build) has no `CAP_SETPCAP`,

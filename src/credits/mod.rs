@@ -6,7 +6,7 @@
 //! `observed_remaining_usd` / `observed_at` Console anchor.
 //!
 //! Pure pacing and window math live here alongside [`fetch`] (cached Anthropic & OpenAI
-//! organization cost fetchers) and [`advise`] (advise-only spend-down recommendations). Wave 2's
+//! organization cost fetchers) and [`mod@advise`] (advise-only spend-down recommendations). Wave 2's
 //! interactive `/credits` command can call [`cached_summary`] in one line without blocking on
 //! network I/O.
 

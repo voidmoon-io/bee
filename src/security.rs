@@ -49,7 +49,7 @@ pub struct SecurityConfig {
 
 /// The `[lessons]` table (harness-factory 04): whether an episode is shown the lessons code has
 /// admitted about its target, and whether a lesson writer runs after it. Plain data here so a
-/// configuration file keeps parsing on a build without `repro`; [`crate::lessons`] applies it.
+/// configuration file keeps parsing on a build without `repro`; `crate::lessons` applies it.
 /// Every key is optional, and layers merge key by key.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

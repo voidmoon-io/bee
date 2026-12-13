@@ -1,6 +1,6 @@
 //! The batch runner (US2): one episode transcript per `(scenario, provider)` pair.
 //!
-//! This is the thin layer that composes *over* [`run_episode`] — it does not touch the loop. It
+//! This is the thin layer that composes *over* [`crate::episode::run_episode`] — it does not touch the loop. It
 //! loads every scenario and provider upfront, then runs each pair **sequentially** (concurrency is
 //! US4). The isolation property (US2 AS-2): a provider that can't be built (bad key, missing
 //! `base_url`) yields an `infra_error` transcript for each of its scenarios; every other provider's

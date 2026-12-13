@@ -8,7 +8,7 @@
 //! The kernel has one `AUDIT_RB` ring for every scope, and the engine's loaded object must outlive
 //! every scope it enforces: dropping it detaches the LSM programs, and anything still running is
 //! then unenforced. So scopes cannot each own an engine, and two readers cannot share the ring
-//! without racing for its records. The supervisor holds both, behind locks; a [`ScopeHandle`] is
+//! without racing for its records. The supervisor holds both, behind locks; a `ScopeHandle` is
 //! what a sandbox holds instead.
 //!
 //! # Audit is routed when a scope drains, not in the background

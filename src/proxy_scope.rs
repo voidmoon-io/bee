@@ -20,7 +20,7 @@
 //!
 //! The worker connects only to addresses in an answer, so every upstream connection is to an
 //! address the kernel admitted for a declared name. [`Admissions`] is that bookkeeping, pure so a
-//! host test can drive it; [`ProxyScope`] applies it to a live kernel scope.
+//! host test can drive it; `ProxyScope` applies it to a live kernel scope.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;

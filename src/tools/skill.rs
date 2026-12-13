@@ -4,7 +4,7 @@
 //! re-derived each turn) and, when called, returns that skill's markdown body as the tool result so
 //! the instructions enter the model's context on demand. It is **instructions-only**: loading a
 //! skill reads a file host-side and changes nothing about the episode's capabilities, so — like
-//! [`crate::mcp::proxy::McpToolProxy`] — it ignores the [`Sandbox`]. A skill's declared `requires`
+//! `crate::mcp::proxy::McpToolProxy` — it ignores the [`Sandbox`]. A skill's declared `requires`
 //! block (capability grants) is honored by a separate, consent-gated slice, not here.
 
 use std::sync::Arc;

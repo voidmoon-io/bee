@@ -7,7 +7,7 @@
 //! (FR-042).
 //!
 //! ## `tools/list_changed` (FR-043)
-//! Each connected server is served with a [`NotifyHandler`] whose `on_tool_list_changed` re-fetches
+//! Each connected server is served with a `NotifyHandler` whose `on_tool_list_changed` re-fetches
 //! the tool list and updates a shared cache, then sets the bridge-wide **dirty** flag. The agent
 //! loop calls [`McpBridge::take_dirty`] each turn and, when set, re-registers the current tools so
 //! the change reaches the model on its next turn.

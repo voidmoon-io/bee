@@ -59,7 +59,7 @@ const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_CHUNK: usize = 64 * 1024;
 /// The slowest a request body may move, averaged over the whole body, in either direction: from
 /// the client into the proxy, and from the proxy to the upstream. 16 KiB/s (128 kbit/s) is below
-/// any link a test is run over, and bounds the largest body ([`MAX_FORWARD_REQUEST`]) at 68
+/// any link a test is run over, and bounds the largest body (`MAX_FORWARD_REQUEST`) at 68
 /// minutes plus one `response_timeout_s` — where the per-piece progress timeout alone allowed 17
 /// hours at the default.
 pub const MIN_UPLOAD_BYTES_PER_S: u64 = 16 * 1024;

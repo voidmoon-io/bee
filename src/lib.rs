@@ -8,7 +8,7 @@
 //! ## Build modes
 //!
 //! * **default** — tools run as hardened, credential-stripped **host** processes with no kernel
-//!   scope (`Sandbox::Host`). Enough for the offline [`provider::MockModel`] tests and the live
+//!   scope (`Sandbox::Host`). Enough for the offline [`provider::mock_model::MockModel`] tests and the live
 //!   provider smoke; keeps the workspace default build free of the bpf toolchain (Constitution V,
 //!   SC-005).
 //! * **`--features enforce`** — additionally builds `bee-userspace`'s eBPF-LSM path so each tool

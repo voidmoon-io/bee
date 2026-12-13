@@ -309,13 +309,10 @@ async fn drive(
     stderr_tail: &Arc<Mutex<VecDeque<u8>>>,
 ) -> HarnessEnd {
     let program = spec.command.to_string_lossy().into_owned();
-    let mut cmd = match sandbox.tool_command_as(call, &program, spec.args) {
+    let cmd = match sandbox.tool_command_as_with_extra_env(call, &program, spec.args, &spec.env) {
         Ok(c) => c,
         Err(e) => return HarnessEnd::Failed(format!("could not start {program}: {e}")),
     };
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     let cwd: PathBuf = sandbox
         .cwd()
         .map(PathBuf::from)

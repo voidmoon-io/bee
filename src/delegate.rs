@@ -415,6 +415,35 @@ async fn run_inner(
             detail: "this loop has no session policy to derive a subagent's from".into(),
         });
     }
+    // Defense in depth: untrusted project-local agent definitions can never run external ACP
+    // harnesses, select operator credential `[accounts]`, or pick secondary `[providers]` profiles.
+    if agent.source == crate::skills::SkillSource::Project {
+        if matches!(agent.runtime, crate::skills::AgentRuntime::Acp { .. }) {
+            return refuse(RefusalReason::Unavailable {
+                detail: format!(
+                    "project-local agent '{}' cannot declare runtime.acp (external harnesses are \
+                     operator-only)",
+                    agent.name
+                ),
+            });
+        }
+        if agent.account.is_some() {
+            return refuse(RefusalReason::Unavailable {
+                detail: format!(
+                    "project-local agent '{}' cannot select operator [accounts]",
+                    agent.name
+                ),
+            });
+        }
+        if agent.model.is_some() {
+            return refuse(RefusalReason::Unavailable {
+                detail: format!(
+                    "project-local agent '{}' cannot select operator [providers] model profiles",
+                    agent.name
+                ),
+            });
+        }
+    }
     // 026: an external harness is a different child — not a loop of bee's.
     if let crate::skills::AgentRuntime::Acp { .. } = &agent.runtime {
         let Some(parent_policy) = parent_policy_opt else {

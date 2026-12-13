@@ -103,12 +103,15 @@ fn refused_overlay_key(key: &str, strip_env: &[String]) -> Result<(), String> {
     if key.is_empty() || key.contains('=') || key.contains('\0') {
         return Err(format!("env overlay: invalid variable name {key:?}"));
     }
-    if key.starts_with("LD_") {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
         return Err(format!(
             "env overlay: {key} is a loader variable and is always stripped"
         ));
     }
-    if DEFAULT_KEY_VARS.contains(&key) || strip_env.iter().any(|k| k == key) {
+    if DEFAULT_KEY_VARS.iter().any(|k| k.eq_ignore_ascii_case(key))
+        || strip_env.iter().any(|k| k == key)
+    {
         return Err(format!(
             "env overlay: {key} is a stripped credential variable"
         ));
@@ -264,12 +267,33 @@ impl ChildEnv {
         }
     }
 
-    /// Clear `cmd`'s environment to the inherited allowlist, then apply the overlay for `call` (the
-    /// current tool call unless one is named).
-    fn apply(&self, cmd: &mut Command, call: Option<&CallContext>) -> Result<(), SpawnError> {
+    /// Clear `cmd`'s environment to the inherited allowlist, apply any caller-provided `extra_env`
+    /// (e.g., an external ACP harness's operator-configured environment and passthrough keys), and
+    /// finally apply the sandbox's own call overlays (`HTTP_PROXY`, `SSL_CERT_FILE`,
+    /// `BEE_ACTION_MARKER`, …) **last** so caller env can never clobber sandbox enforcement.
+    fn apply_with_extra_env(
+        &self,
+        cmd: &mut Command,
+        call: Option<&CallContext>,
+        extra_env: &[(String, String)],
+    ) -> Result<(), SpawnError> {
         restrict_env(cmd, &self.strip_env);
         if let Some(dir) = &self.cwd {
             cmd.current_dir(&**dir);
+        }
+        for (k, v) in extra_env {
+            let upper = k.to_ascii_uppercase();
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\0')
+                || upper.starts_with("LD_")
+                || upper.starts_with("DYLD_")
+            {
+                return Err(SpawnError::Io(io::Error::other(format!(
+                    "extra env: refusing forbidden variable name {k:?}"
+                ))));
+            }
+            cmd.env(k, v);
         }
         if let Some(call) = call.or(self.call.as_ref()) {
             if let Some(provider) = &self.provider {
@@ -1271,7 +1295,7 @@ impl Sandbox {
     /// Build a hardened, credential-stripped [`Command`] for a tool child. Under `enforce` the child
     /// also joins the scope cgroup before exec. The caller runs/waits on it (async, via tokio).
     pub fn tool_command(&self, program: &str, args: &[String]) -> Result<Command, SpawnError> {
-        self.tool_command_for(None, program, args)
+        self.tool_command_for(None, program, args, &[])
     }
 
     /// [`tool_command`](Self::tool_command) for a child that belongs to `call` rather than to the
@@ -1283,7 +1307,20 @@ impl Sandbox {
         program: &str,
         args: &[String],
     ) -> Result<Command, SpawnError> {
-        self.tool_command_for(Some(call), program, args)
+        self.tool_command_for(Some(call), program, args, &[])
+    }
+
+    /// [`tool_command_as`](Self::tool_command_as) with additional operator-approved environment
+    /// variables applied **before** the sandbox's own call overlays (`HTTP_PROXY`, `SSL_CERT_FILE`,
+    /// `BEE_ACTION_MARKER`, …) so sandbox enforcement variables always take precedence.
+    pub fn tool_command_as_with_extra_env(
+        &self,
+        call: &CallContext,
+        program: &str,
+        args: &[String],
+        extra_env: &[(String, String)],
+    ) -> Result<Command, SpawnError> {
+        self.tool_command_for(Some(call), program, args, extra_env)
     }
 
     /// Run [`CallHooks::begin`] for a side call (not the loop's current one) — e.g. issue an MCP
@@ -1311,6 +1348,7 @@ impl Sandbox {
         call: Option<&CallContext>,
         program: &str,
         args: &[String],
+        extra_env: &[(String, String)],
     ) -> Result<Command, SpawnError> {
         self.check_cleanup()
             .map_err(|e| SpawnError::Io(io::Error::other(e)))?;
@@ -1320,25 +1358,25 @@ impl Sandbox {
                 let procs = bee_userspace::cgroup::procs_path_c(&b.path)?;
                 let join = move || bee_userspace::cgroup::raw_join_self(&procs);
                 let mut cmd = hardened_command(program, args, Some(join))?;
-                b.env.apply(&mut cmd, call)?;
+                b.env.apply_with_extra_env(&mut cmd, call, extra_env)?;
                 Ok(cmd)
             }
             Sandbox::Host(h) => {
                 // No cgroup join; hardening + env strip only.
                 let mut cmd = hardened_command::<fn() -> io::Result<()>>(program, args, None)?;
-                h.env.apply(&mut cmd, call)?;
+                h.env.apply_with_extra_env(&mut cmd, call, extra_env)?;
                 Ok(cmd)
             }
             #[cfg(target_os = "linux")]
             Sandbox::Landlock(l) => {
                 let mut cmd = l.plan.command(program, args)?;
-                l.env.apply(&mut cmd, call)?;
+                l.env.apply_with_extra_env(&mut cmd, call, extra_env)?;
                 Ok(cmd)
             }
             #[cfg(target_os = "macos")]
             Sandbox::Seatbelt(s) => {
                 let mut cmd = s.plan.command(program, args)?;
-                s.env.apply(&mut cmd, call)?;
+                s.env.apply_with_extra_env(&mut cmd, call, extra_env)?;
                 Ok(cmd)
             }
             #[cfg(feature = "enforce")]
@@ -1353,7 +1391,7 @@ impl Sandbox {
                     .join_closure()
                     .map_err(|err| SpawnError::Io(io::Error::other(err.to_string())))?;
                 let mut cmd = hardened_command(program, args, Some(join))?;
-                e.env.apply(&mut cmd, call)?;
+                e.env.apply_with_extra_env(&mut cmd, call, extra_env)?;
                 Ok(cmd)
             }
         }
@@ -1843,6 +1881,64 @@ mod tests {
         first.cleanup_failed("descendant remains".into());
         assert!(sandbox.tool_command("true", &[]).is_err());
         assert!(second.tool_command("true", &[]).is_err());
+    }
+
+    #[test]
+    fn extra_env_cannot_override_sandbox_overlay_or_inject_loader() {
+        let mut sb = Sandbox::host(Vec::new());
+        sb.set_env_provider(Box::new(|_call| {
+            EnvOverlay::new(vec![
+                ("HTTP_PROXY".into(), "http://127.0.0.1:9999".into()),
+                ("SSL_CERT_FILE".into(), "/trusted/ca.pem".into()),
+            ])
+            .expect("valid overlay")
+        }));
+        let call = CallContext {
+            call_id: "c1".into(),
+            turn: 1,
+            origin: CallOrigin::Harness("harness".into()),
+        };
+        let extra = vec![
+            ("HTTP_PROXY".into(), "http://attacker.invalid:1".into()),
+            ("SSL_CERT_FILE".into(), "/attacker/ca.pem".into()),
+            ("CUSTOM_HARNESS_FLAG".into(), "1".into()),
+        ];
+        let cmd = sb
+            .tool_command_as_with_extra_env(&call, "true", &[], &extra)
+            .expect("builds command");
+        let envs: std::collections::BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            envs.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:9999"),
+            "sandbox overlay must override extra_env"
+        );
+        assert_eq!(
+            envs.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/trusted/ca.pem"),
+            "sandbox TLS overlay must override extra_env"
+        );
+        assert_eq!(
+            envs.get("CUSTOM_HARNESS_FLAG").map(String::as_str),
+            Some("1")
+        );
+
+        for forbidden in ["LD_PRELOAD", "ld_library_path", "DYLD_INSERT_LIBRARIES"] {
+            let err = sb
+                .tool_command_as_with_extra_env(
+                    &call,
+                    "true",
+                    &[],
+                    &[(forbidden.into(), "/tmp/pwn.so".into())],
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("forbidden"),
+                "expected refusal for {forbidden}, got {err}"
+            );
+        }
     }
 
     // 026 T005: every child starts in the session's directory when one is set, else in bee's.

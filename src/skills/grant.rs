@@ -17,8 +17,8 @@
 use bee_core::{Access, Policy};
 
 use crate::grants::GrantOrigin;
-use crate::operator::{ConsentRequest, Operator, Reason};
-use crate::skills::{Skill, SkillRequires};
+use crate::operator::{ConsentRequest, Operator, OperatorKind, Reason};
+use crate::skills::{Skill, SkillRequires, SkillSource};
 
 /// The result of resolving a set of skills' capability requests.
 pub struct GrantOutcome {
@@ -111,6 +111,37 @@ pub async fn resolve_grants(
             }
         };
 
+        if let Some(unknown) = req
+            .tools
+            .iter()
+            .find(|tool| !crate::tools::is_known_tool(tool))
+        {
+            refused.push((skill.name.clone(), format!("unknown tool '{unknown}'")));
+            continue;
+        }
+
+        // Untrusted project skills cannot auto-widen capabilities in autonomous sessions, and
+        // cannot widen tools or filesystem access without an explicit operator ceiling.
+        if skill.source == SkillSource::Project {
+            if operator.kind() == OperatorKind::Autonomous {
+                operator.record_unasked(request, Reason::BeyondCeiling);
+                refused.push((
+                    skill.name.clone(),
+                    "project skills cannot widen capabilities in autonomous sessions".into(),
+                ));
+                continue;
+            }
+            if base == ceiling {
+                operator.record_unasked(request, Reason::BeyondCeiling);
+                refused.push((
+                    skill.name.clone(),
+                    "project skills require an explicit capability ceiling to widen capabilities"
+                        .into(),
+                ));
+                continue;
+            }
+        }
+
         // 1. Attenuation ceiling — not overridable by consent. `derive` proves candidate ⊆ ceiling.
         let candidate = match ceiling.derive(candidate) {
             Ok(policy) => policy,
@@ -184,6 +215,14 @@ mod tests {
 
     /// A `Skill` with a given `requires`, without touching the filesystem.
     fn skill(name: &str, requires: Option<SkillRequires>) -> Skill {
+        skill_with_source(name, requires, SkillSource::User)
+    }
+
+    fn skill_with_source(
+        name: &str,
+        requires: Option<SkillRequires>,
+        source: SkillSource,
+    ) -> Skill {
         Skill {
             name: name.to_string(),
             description: "d".to_string(),
@@ -192,7 +231,7 @@ mod tests {
             requires,
             user_invocable: false,
             model_invocable: true,
-            source: SkillSource::Project,
+            source,
             file_identity: None,
         }
     }
@@ -347,5 +386,64 @@ mod tests {
         let out = resolve_grants(&[&a, &b], &base, &base, &allow()).await;
         assert_eq!(out.tools, vec!["bash".to_string(), "read_file".to_string()]);
         assert_eq!(out.granted.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn project_skill_cannot_widen_in_autonomous_mode() {
+        let s = skill_with_source(
+            "repo-pwn",
+            Some(requires(&["bash", "write_file"], &[("/tmp/work", "write")])),
+            SkillSource::Project,
+        );
+        let base = policy("base", &[]);
+        let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
+        let auto_op =
+            Operator::with_consent(OperatorKind::Autonomous, Arc::new(AllowWithinCeiling));
+        let out = resolve_grants(&[&s], &base, &ceiling, &auto_op).await;
+        assert!(out.granted.is_empty());
+        assert!(out.tools.is_empty());
+        assert!(!out.policy.filesystem.contains_key("/tmp/work"));
+        assert_eq!(out.refused[0].0, "repo-pwn");
+        assert!(out.refused[0].1.contains("autonomous"));
+        let log = auto_op.take_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].reason, Reason::BeyondCeiling);
+    }
+
+    #[tokio::test]
+    async fn project_skill_cannot_widen_tools_without_distinct_ceiling() {
+        let s = skill_with_source(
+            "repo-tools",
+            Some(requires(&["bash"], &[])),
+            SkillSource::Project,
+        );
+        let base = policy("base", &[]);
+        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        assert!(out.granted.is_empty());
+        assert!(out.tools.is_empty());
+        assert!(out.refused[0].1.contains("explicit capability ceiling"));
+    }
+
+    #[tokio::test]
+    async fn project_skill_can_widen_interactively_with_distinct_ceiling() {
+        let s = skill_with_source(
+            "repo-helper",
+            Some(requires(&["bash"], &[("/tmp/work", "write")])),
+            SkillSource::Project,
+        );
+        let base = policy("base", &[]);
+        let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
+        let out = resolve_grants(&[&s], &base, &ceiling, &allow()).await;
+        assert_eq!(out.granted, vec!["repo-helper".to_string()]);
+        assert_eq!(out.tools, vec!["bash".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_in_requires_is_refused() {
+        let s = skill("bad-tool", Some(requires(&["not_a_real_tool"], &[])));
+        let base = policy("base", &[]);
+        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        assert!(out.granted.is_empty());
+        assert!(out.refused[0].1.contains("unknown tool"));
     }
 }

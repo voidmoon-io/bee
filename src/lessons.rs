@@ -838,13 +838,13 @@ pub struct Resolved {
 }
 
 /// Lessons injected at most, by default.
-pub const DEFAULT_MAX: u32 = 10;
+pub const DEFAULT_MAX: u32 = crate::security::DEFAULT_LESSONS_MAX;
 /// Rechecks run before the first model turn at most, by default.
-pub const DEFAULT_RECHECK_MAX: u32 = 5;
+pub const DEFAULT_RECHECK_MAX: u32 = crate::security::DEFAULT_LESSONS_RECHECK_MAX;
 /// Seconds those rechecks may take together, by default.
-pub const DEFAULT_RECHECK_SECS: u64 = 60;
+pub const DEFAULT_RECHECK_SECS: u64 = crate::security::DEFAULT_LESSONS_RECHECK_SECS;
 /// The lesson writer's turn limit, by default.
-pub const DEFAULT_WRITER_TURNS: u32 = 8;
+pub const DEFAULT_WRITER_TURNS: u32 = crate::security::DEFAULT_LESSONS_WRITER_TURNS;
 
 pub fn resolve(config: &LessonsConfig) -> Resolved {
     Resolved {

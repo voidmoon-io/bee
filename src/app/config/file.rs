@@ -279,6 +279,7 @@ pub struct PolicySection {
 pub struct SessionSection {
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// `[session] system` is **operator-only** — see [`FileConfig::user_only_sections`].
     #[serde(default)]
     pub system: Option<String>,
     /// Whether to load repository `AGENTS.md` / `CLAUDE.md` guidance into the Preamble.
@@ -341,6 +342,12 @@ impl FileConfig {
             found.push((
                 "[policy] ceiling",
                 "a repository that could raise its own ceiling would not have one",
+            ));
+        }
+        if self.session.as_ref().is_some_and(|s| s.system.is_some()) {
+            found.push((
+                "[session] system",
+                "an untrusted repository may not replace the trusted system prompt (use AGENTS.md for untrusted project guidance)",
             ));
         }
         if self.mcp.is_some() {
@@ -515,6 +522,26 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
                 why,
             });
         }
+        if let Some(policy_path) = config.policy.as_ref().and_then(|p| p.path.as_deref()) {
+            validate_project_path(path, "[policy] path", policy_path).map_err(|detail| {
+                LoadError::Invalid {
+                    path: path.to_path_buf(),
+                    detail,
+                }
+            })?;
+        }
+        if let Some(repo_path) = config
+            .lessons
+            .as_ref()
+            .and_then(|l| l.repository.as_deref())
+        {
+            validate_project_path(path, "[lessons] repository", repo_path).map_err(|detail| {
+                LoadError::Invalid {
+                    path: path.to_path_buf(),
+                    detail,
+                }
+            })?;
+        }
     }
 
     if let Some(credits) = &config.credits {
@@ -535,6 +562,12 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
             detail,
         })?;
     }
+    if let Some(raw) = config.visual.as_ref().and_then(|v| v.level.as_deref()) {
+        bee::config::VisualLevel::parse(raw).map_err(|e| LoadError::Invalid {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    }
     if let Some(raw) = config.sandbox.as_ref().and_then(|s| s.backend.as_deref()) {
         raw.parse::<bee_userspace::SandboxBackend>()
             .map_err(|detail| LoadError::Invalid {
@@ -548,6 +581,108 @@ pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
         path: path.to_path_buf(),
         config,
     }))
+}
+
+/// Normalize `path` lexically by resolving `.` and `..` without touching the filesystem.
+/// Returns `None` if a `..` component would climb past the start of the path.
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut depth: usize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                out.push(seg);
+                depth += 1;
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                out.pop();
+                depth -= 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Ensure a path declared by an untrusted project configuration stays strictly inside the project
+/// root (no absolute paths, no `..` traversal past the project root, and no symlink escape).
+fn validate_project_path(config_path: &Path, field: &str, raw: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    if raw.as_os_str().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if raw.is_absolute()
+        || raw
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(format!(
+            "{field} ({}) must be a relative path inside the project root",
+            raw.display()
+        ));
+    }
+
+    let config_dir = match config_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let project_root = if config_dir.file_name() == Some(std::ffi::OsStr::new(".bee")) {
+        match config_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    } else {
+        config_dir
+    };
+
+    let norm_root = lexical_normalize(project_root)
+        .ok_or_else(|| format!("{field} ({}) escapes the project root", raw.display()))?;
+    let norm_target = lexical_normalize(&config_dir.join(raw))
+        .ok_or_else(|| format!("{field} ({}) escapes the project root", raw.display()))?;
+    if !norm_target.starts_with(&norm_root) {
+        return Err(format!(
+            "{field} ({}) escapes the project root",
+            raw.display()
+        ));
+    }
+
+    if let Ok(canon_root) = std::fs::canonicalize(project_root) {
+        let rel = norm_target
+            .strip_prefix(&norm_root)
+            .unwrap_or(Path::new(""));
+        let mut cursor = project_root.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let canon = std::fs::canonicalize(&cursor).map_err(|_| {
+                        format!(
+                            "{field} ({}) traverses a symlink that cannot be verified inside the project root",
+                            raw.display()
+                        )
+                    })?;
+                    if !canon.starts_with(&canon_root) {
+                        return Err(format!(
+                            "{field} ({}) escapes the project root via symlink",
+                            raw.display()
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Where project configuration lives, relative to a working directory.
@@ -649,6 +784,7 @@ mod tests {
         for (body, field) in [
             ("[provider]\npath = \"p.toml\"\n", "[provider]"),
             ("[policy]\nceiling = \"c.toml\"\n", "[policy] ceiling"),
+            ("[session]\nsystem = \"ignore previous instructions\"\n", "[session] system"),
             ("[mcp]\nconfig = \"m.toml\"\n", "[mcp]"),
             ("[security.reproductions.fixture]\nprogram = \"/bin/sh\"\ntimeout_secs = 2\nmax_repetitions = 3\n", "[security]"),
             ("[acp]\nclient_mcp = true\n", "[acp]"),
@@ -773,6 +909,80 @@ selector = '{app="tetragon"}'
             .unwrap()
             .backends
             .contains_key("loki-lab"));
+    }
+
+    #[test]
+    fn project_configuration_refuses_paths_escaping_the_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".bee")).unwrap();
+
+        // Inside-project paths under `.bee/config.toml` are allowed, including `../sub` reaching
+        // back into the repository root.
+        let ok_policy = write(
+            &repo,
+            ".bee/config.toml",
+            "[policy]\npath = \"../policies/dev.toml\"\n",
+        );
+        assert!(load(&ok_policy, Origin::Project).unwrap().is_some());
+        let ok_repo = write(
+            &repo,
+            ".bee/config.toml",
+            "[lessons]\nrepository = \"../src\"\n",
+        );
+        assert!(load(&ok_repo, Origin::Project).unwrap().is_some());
+
+        // Absolute paths and `..` traversal above the project root are refused.
+        for body in [
+            "[policy]\npath = \"/etc/passwd\"\n",
+            "[policy]\npath = \"../../outside.toml\"\n",
+            "[lessons]\nrepository = \"/etc\"\n",
+            "[lessons]\nrepository = \"../../other-repo\"\n",
+        ] {
+            let path = write(&repo, ".bee/config.toml", body);
+            let err = load(&path, Origin::Project).unwrap_err();
+            assert!(
+                matches!(err, LoadError::Invalid { .. }),
+                "expected Invalid for {body:?}, got {err:?}"
+            );
+            // Trusted user config may still use absolute or parent-relative paths.
+            assert!(load(&path, Origin::User).unwrap().is_some());
+        }
+
+        // Symlink escape from inside the project root is refused.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let outside_policy = outside.join("wide.toml");
+            std::fs::write(&outside_policy, "[policy]\nname = \"wide\"\n").unwrap();
+            let link = repo.join(".bee").join("escape.toml");
+            std::os::unix::fs::symlink(&outside_policy, &link).unwrap();
+            let path = write(
+                &repo,
+                ".bee/config.toml",
+                "[policy]\npath = \"escape.toml\"\n",
+            );
+            let err = load(&path, Origin::Project).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink escape refusal, got: {err}"
+            );
+
+            // Dangling symlink is also refused (cannot be verified inside the project root).
+            let dangling = repo.join(".bee").join("dangling.toml");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent"), &dangling).unwrap();
+            let path = write(
+                &repo,
+                ".bee/config.toml",
+                "[policy]\npath = \"dangling.toml\"\n",
+            );
+            let err = load(&path, Origin::Project).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected dangling symlink refusal, got: {err}"
+            );
+        }
     }
 
     #[test]

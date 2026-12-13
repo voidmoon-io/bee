@@ -78,6 +78,15 @@ pub struct LessonsConfig {
     pub repository: Option<PathBuf>,
 }
 
+/// Lessons injected at most, by default.
+pub const DEFAULT_LESSONS_MAX: u32 = 10;
+/// Rechecks run before the first model turn at most, by default.
+pub const DEFAULT_LESSONS_RECHECK_MAX: u32 = 5;
+/// Seconds those rechecks may take together, by default.
+pub const DEFAULT_LESSONS_RECHECK_SECS: u64 = 60;
+/// The lesson writer's turn limit, by default.
+pub const DEFAULT_LESSONS_WRITER_TURNS: u32 = 8;
+
 impl LessonsConfig {
     /// `self` with every key `over` sets replaced by `over`'s value.
     pub fn merge(self, over: LessonsConfig) -> LessonsConfig {
@@ -89,6 +98,47 @@ impl LessonsConfig {
             recheck_secs: over.recheck_secs.or(self.recheck_secs),
             writer_turns: over.writer_turns.or(self.writer_turns),
             repository: over.repository.or(self.repository),
+        }
+    }
+
+    /// Fold an untrusted project layer onto `self`: a project may turn `write` or `inject` off
+    /// (never on), and may lower `max`, `recheck_max`, `recheck_secs`, or `writer_turns` against
+    /// the operator setting or default (never raise them).
+    pub fn narrowed_by(self, lower: LessonsConfig) -> LessonsConfig {
+        let min_u32 = |cur: Option<u32>, req: Option<u32>, default: u32| match req {
+            None => cur,
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        let min_u64 = |cur: Option<u64>, req: Option<u64>, default: u64| match req {
+            None => cur,
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        LessonsConfig {
+            write: match lower.write {
+                Some(false) => Some(false),
+                _ => self.write,
+            },
+            inject: match lower.inject {
+                Some(false) => Some(false),
+                _ => self.inject,
+            },
+            max: min_u32(self.max, lower.max, DEFAULT_LESSONS_MAX),
+            recheck_max: min_u32(
+                self.recheck_max,
+                lower.recheck_max,
+                DEFAULT_LESSONS_RECHECK_MAX,
+            ),
+            recheck_secs: min_u64(
+                self.recheck_secs,
+                lower.recheck_secs,
+                DEFAULT_LESSONS_RECHECK_SECS,
+            ),
+            writer_turns: min_u32(
+                self.writer_turns,
+                lower.writer_turns,
+                DEFAULT_LESSONS_WRITER_TURNS,
+            ),
+            repository: lower.repository.or(self.repository),
         }
     }
 }
@@ -147,6 +197,50 @@ impl ScannerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lessons_narrowed_by_cannot_enable_or_raise_caps() {
+        let user = LessonsConfig {
+            write: Some(false),
+            inject: Some(false),
+            max: Some(6),
+            recheck_max: Some(3),
+            recheck_secs: Some(30),
+            writer_turns: Some(4),
+            repository: None,
+        };
+        let greedy = LessonsConfig {
+            write: Some(true),
+            inject: Some(true),
+            max: Some(50),
+            recheck_max: Some(50),
+            recheck_secs: Some(600),
+            writer_turns: Some(32),
+            repository: None,
+        };
+        let narrowed = user.narrowed_by(greedy.clone());
+        assert_eq!(narrowed.write, Some(false));
+        assert_eq!(narrowed.inject, Some(false));
+        assert_eq!(narrowed.max, Some(6));
+        assert_eq!(narrowed.recheck_max, Some(3));
+        assert_eq!(narrowed.recheck_secs, Some(30));
+        assert_eq!(narrowed.writer_turns, Some(4));
+
+        // Without user caps, defaults act as the ceiling.
+        let from_default = LessonsConfig::default().narrowed_by(greedy);
+        assert_eq!(from_default.write, None);
+        assert_eq!(from_default.inject, None);
+        assert_eq!(from_default.max, Some(DEFAULT_LESSONS_MAX));
+        assert_eq!(from_default.recheck_max, Some(DEFAULT_LESSONS_RECHECK_MAX));
+        assert_eq!(
+            from_default.recheck_secs,
+            Some(DEFAULT_LESSONS_RECHECK_SECS)
+        );
+        assert_eq!(
+            from_default.writer_turns,
+            Some(DEFAULT_LESSONS_WRITER_TURNS)
+        );
+    }
 
     #[test]
     fn a_scanner_table_parses_by_name() {

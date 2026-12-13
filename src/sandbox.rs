@@ -499,6 +499,20 @@ fn cleanup_slot_cgroup(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reload_resolver(
+    policy_root: Option<&std::path::Path>,
+    workdir: &std::path::Path,
+) -> Result<bee_userspace::SystemResolver, String> {
+    let root = policy_root.or_else(|| (!workdir.as_os_str().is_empty()).then_some(workdir));
+    match root {
+        Some(r) => {
+            bee_userspace::SystemResolver::with_root(r).map_err(|e| format!("reload compile: {e}"))
+        }
+        None => Ok(bee_userspace::SystemResolver::current()),
+    }
+}
+
 /// A tool child confined by Linux Landlock + seccomp (unprivileged, no BPF-LSM or root required).
 #[cfg(target_os = "linux")]
 pub struct LandlockSandbox {
@@ -514,12 +528,7 @@ impl LandlockSandbox {
     /// Recompile `policy` into a fresh [`bee_userspace::LandlockPlan`]. Fail-closed: if compilation
     /// or planning fails, the prior plan remains active unchanged.
     fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
-        let resolver = if self.workdir.as_os_str().is_empty() {
-            bee_userspace::SystemResolver::current()
-        } else {
-            bee_userspace::SystemResolver::with_root(&self.workdir)
-                .map_err(|e| format!("reload compile: {e}"))?
-        };
+        let resolver = reload_resolver(self.env.policy_root.as_deref(), &self.workdir)?;
         let mut compiled = policy
             .compile(&resolver)
             .map_err(|e| format!("reload compile: {e}"))?;
@@ -552,12 +561,7 @@ pub struct SeatbeltSandbox {
 #[cfg(target_os = "macos")]
 impl SeatbeltSandbox {
     fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
-        let resolver = if self.workdir.as_os_str().is_empty() {
-            bee_userspace::SystemResolver::current()
-        } else {
-            bee_userspace::SystemResolver::with_root(&self.workdir)
-                .map_err(|e| format!("reload compile: {e}"))?
-        };
+        let resolver = reload_resolver(self.env.policy_root.as_deref(), &self.workdir)?;
         let compiled = policy
             .compile(&resolver)
             .map_err(|e| format!("reload compile: {e}"))?;
@@ -1058,7 +1062,9 @@ impl Sandbox {
             let mut env = ChildEnv::new(e.env.strip_env.to_vec());
             env.cleanup_error = e.env.cleanup_error.clone();
             env.cwd = e.env.cwd.clone();
+            env.policy_root = e.env.policy_root.clone();
             env.provider = e.env.provider.clone();
+            env.extra_providers = e.env.extra_providers.clone();
             let child = Sandbox::Enforced(Box::new(EnforcedSandbox {
                 scope: child_scope,
                 env,
@@ -1503,7 +1509,9 @@ impl Sandbox {
             let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
+            env.policy_root = self.child_env().policy_root.clone();
             env.provider = self.child_env().provider.clone();
+            env.extra_providers = self.child_env().extra_providers.clone();
             env.read_budget = self.child_env().read_budget;
             env.call = Some(call);
             return Ok(ParallelSlot {
@@ -1531,7 +1539,9 @@ impl Sandbox {
         let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
         env.cleanup_error = self.child_env().cleanup_error.clone();
         env.cwd = self.child_env().cwd.clone();
+        env.policy_root = self.child_env().policy_root.clone();
         env.provider = self.child_env().provider.clone();
+        env.extra_providers = self.child_env().extra_providers.clone();
         env.read_budget = self.child_env().read_budget;
         env.call = Some(call);
         let sandbox = match self {
@@ -1934,6 +1944,105 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reload_resolver_prefers_policy_root_over_workdir() {
+        use bee_core::Resolver;
+        let workdir = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+
+        let from_workdir = reload_resolver(None, workdir.path()).unwrap();
+        assert_eq!(
+            from_workdir.project_root(),
+            workdir.path().canonicalize().unwrap().to_str().unwrap()
+        );
+
+        let from_policy_root = reload_resolver(Some(policy_root.path()), workdir.path()).unwrap();
+        assert_eq!(
+            from_policy_root.project_root(),
+            policy_root.path().canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_reload_honors_policy_root_over_workdir() {
+        let Some(abi) = bee_userspace::landlock::probe_abi() else {
+            return;
+        };
+        if !bee_userspace::landlock::probe_userns() || crate::tools::exec::bee_executable().is_err()
+        {
+            return;
+        }
+        let workdir = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let initial = bee_core::CompiledPolicy {
+            fs: vec![bee_core::FsPrimitive::Prefix {
+                path: workdir.path().as_os_str().as_encoded_bytes().to_vec(),
+                subtree: true,
+                mode: bee_common::AccessMode::READ,
+            }],
+            ..Default::default()
+        };
+        let plan = bee_userspace::LandlockPlan::prepare(&initial, abi, false).unwrap();
+        let mut sb = Sandbox::landlock(plan, workdir.path().to_path_buf(), Vec::new());
+        sb.set_policy_root(Some(policy_root.path().to_path_buf()));
+
+        let reloaded = bee_core::Policy::from_toml(
+            "[policy]\nname = \"root-test\"\n[policy.filesystem]\n\":project_root\" = \"write\"\n",
+        )
+        .unwrap();
+        sb.reload(&reloaded).unwrap();
+
+        let in_policy_root = policy_root.path().join("ok.txt");
+        let status = sb
+            .tool_command(
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    format!("echo ok > {}", in_policy_root.display()),
+                ],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "write in policy_root must succeed after Landlock reload"
+        );
+
+        let in_workdir = workdir.path().join("nope.txt");
+        let status = sb
+            .tool_command(
+                "/bin/sh",
+                &["-c".into(), format!("echo nope > {}", in_workdir.display())],
+            )
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "write in old workdir must fail after Landlock reload resolved :project_root to policy_root"
+        );
+    }
+
+    #[test]
+    fn parallel_slot_preserves_extra_env_providers_and_policy_root() {
+        let mut sb = Sandbox::host(Vec::new());
+        let root = std::path::PathBuf::from("/tmp/bee-policy-root");
+        sb.set_policy_root(Some(root.clone()));
+        sb.add_env_provider(Box::new(|c: &CallContext| {
+            EnvOverlay::new(vec![("BEE_ACTION_MARKER".into(), c.call_id.clone())]).unwrap()
+        }));
+        let slot = sb.parallel_slot(ctx("marker-42")).unwrap();
+        assert_eq!(slot.sandbox.policy_root(), Some(root.as_path()));
+        let cmd = slot.sandbox.tool_command("true", &[]).unwrap();
+        assert!(
+            env_of(&cmd).contains(&("BEE_ACTION_MARKER".into(), Some("marker-42".into()))),
+            "extra_providers must propagate into parallel_slot"
+        );
     }
 
     fn env_of(cmd: &Command) -> Vec<(String, Option<String>)> {

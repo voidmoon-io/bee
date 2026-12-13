@@ -2,11 +2,15 @@
 //!
 //! Applied in `pre_exec` right after `PR_SET_NO_NEW_PRIVS` and `landlock_restrict_self`:
 //! * Always validates `seccomp_data.arch` so compat/x32 syscall tables cannot bypass filtering.
-//! * Always denies `io_uring_setup` (`EPERM`) to block io_uring-based sandbox bypasses.
-//! * When network egress is enforced by Landlock ABI v4 (which mediates TCP `connect` only),
-//!   additionally denies `socket(AF_UNIX, ...)`, `socket(AF_INET|AF_INET6, SOCK_DGRAM, ...)`
-//!   (masking out `SOCK_NONBLOCK`/`SOCK_CLOEXEC`), and `sendto(..., dest_addr != NULL, ...)`
-//!   so UDP/QUIC and Unix-socket egress cannot bypass the TCP-only network ruleset.
+//! * Always denies `io_uring_setup`, `io_uring_enter`, and `io_uring_register` (`EPERM`) to block
+//!   io_uring-based sandbox bypasses even if a ring descriptor were ever inherited.
+//! * When network egress is enforced by Landlock ABI v4 (which mediates `AF_INET`/`AF_INET6`
+//!   TCP `connect` only), allowlists `socket` strictly to `(AF_INET | AF_INET6)` with
+//!   `(type & SOCK_TYPE_MASK) == SOCK_STREAM` and `protocol` in `{0, IPPROTO_TCP}`, denying every
+//!   other domain (`AF_UNIX`, `AF_VSOCK`, `AF_PACKET`, `AF_NETLINK`, ...), socket type
+//!   (`SOCK_DGRAM`, `SOCK_RAW`, `SOCK_SEQPACKET`, ...), and non-TCP stream protocol
+//!   (`IPPROTO_MPTCP`, `IPPROTO_SCTP`, ...), and additionally denies
+//!   `sendto(..., dest_addr != NULL, ...)`.
 
 use std::io;
 
@@ -15,6 +19,7 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LO: u32 = 16;
 const OFFSET_ARG1_LO: u32 = 24;
+const OFFSET_ARG2_LO: u32 = 32;
 const OFFSET_ARG4_LO: u32 = 48;
 const OFFSET_ARG4_HI: u32 = 52;
 
@@ -48,6 +53,8 @@ pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 pub struct SeccompArch {
     pub audit_arch: u32,
     pub sys_io_uring_setup: u32,
+    pub sys_io_uring_enter: u32,
+    pub sys_io_uring_register: u32,
     pub sys_socket: u32,
     pub sys_sendto: u32,
 }
@@ -57,6 +64,8 @@ impl SeccompArch {
     pub const X86_64: Self = Self {
         audit_arch: AUDIT_ARCH_X86_64,
         sys_io_uring_setup: 425,
+        sys_io_uring_enter: 426,
+        sys_io_uring_register: 427,
         sys_socket: 41,
         sys_sendto: 44,
     };
@@ -65,6 +74,8 @@ impl SeccompArch {
     pub const AARCH64: Self = Self {
         audit_arch: AUDIT_ARCH_AARCH64,
         sys_io_uring_setup: 425,
+        sys_io_uring_enter: 426,
+        sys_io_uring_register: 427,
         sys_socket: 198,
         sys_sendto: 206,
     };
@@ -184,8 +195,10 @@ impl SeccompFilter {
     }
 }
 
-/// Base filter: reject wrong arch and `io_uring_setup` with `EPERM`, allow everything else.
+/// Base filter: reject wrong arch and `io_uring_{setup,enter,register}` with `EPERM`, allow
+/// everything else.
 fn build_base(arch: SeccompArch) -> Vec<SockFilter> {
+    // Terminal return indices: ALLOW = 7, DENY = 8.
     vec![
         // 0: load seccomp_data.arch
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
@@ -195,57 +208,70 @@ fn build_base(arch: SeccompArch) -> Vec<SockFilter> {
         bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
         // 3: load seccomp_data.nr
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
-        // 4: if nr == io_uring_setup -> 5 (DENY), else -> 6 (ALLOW)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 0, 1),
-        // 5: io_uring_setup -> EPERM
-        bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
-        // 6: allow
+        // 4: nr == io_uring_setup -> 8 (DENY; 8 - 5 = 3), else -> 5
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 3, 0),
+        // 5: nr == io_uring_enter -> 8 (DENY; 8 - 6 = 2), else -> 6
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_enter, 2, 0),
+        // 6: nr == io_uring_register -> 8 (DENY; 8 - 7 = 1), else -> 7 (ALLOW)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_register, 1, 0),
+        // 7: allow
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // 8: deny with EPERM
+        bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
     ]
 }
 
-/// Network-enforced filter: base rules + deny `socket(AF_UNIX, ...)`,
-/// `socket(AF_INET|AF_INET6, SOCK_DGRAM, ...)`, and `sendto(..., dest_addr != NULL, ...)`.
+/// Network-enforced filter: base rules + strict `socket()` allowlist (`AF_INET`/`AF_INET6`
+/// `SOCK_STREAM` with protocol `0` or `IPPROTO_TCP`, matching Linux Landlock's TCP-only hook) +
+/// deny `sendto(..., dest_addr != NULL, ...)`.
 fn build_network_enforced(arch: SeccompArch) -> Vec<SockFilter> {
-    // Terminal return indices: DENY = 17, ALLOW = 18.
+    // Terminal return indices: DENY = 21, ALLOW = 22.
     vec![
         // 0: load arch
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
-        // 1: arch == expected -> 2, else -> 17 (DENY; 17 - 2 = 15)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch, 0, 15),
+        // 1: arch == expected -> 2, else -> 21 (DENY; 21 - 2 = 19)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch, 0, 19),
         // 2: load nr
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
-        // 3: nr == io_uring_setup -> 17 (DENY; 17 - 4 = 13), else -> 4
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 13, 0),
-        // 4: nr == socket -> 5, else -> 12 (12 - 5 = 7)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_socket, 0, 7),
-        // 5: load socket domain (arg0 low 32 bits)
+        // 3: nr == io_uring_setup -> 21 (DENY; 21 - 4 = 17), else -> 4
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 17, 0),
+        // 4: nr == io_uring_enter -> 21 (DENY; 21 - 5 = 16), else -> 5
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_enter, 16, 0),
+        // 5: nr == io_uring_register -> 21 (DENY; 21 - 6 = 15), else -> 6
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_register, 15, 0),
+        // 6: nr == socket -> 7, else -> 16 (sendto; 16 - 7 = 9)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_socket, 0, 9),
+        // 7: load socket domain (arg0 low 32 bits)
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO),
-        // 6: domain == AF_UNIX -> 17 (DENY; 17 - 7 = 10), else -> 7
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 10, 0),
-        // 7: domain == AF_INET -> 9 (9 - 8 = 1), else -> 8
+        // 8: domain == AF_INET -> 10 (10 - 9 = 1), else -> 9
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET as u32, 1, 0),
-        // 8: domain == AF_INET6 -> 9, else -> 18 (ALLOW; 18 - 9 = 9)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET6 as u32, 0, 9),
-        // 9: load socket type (arg1 low 32 bits)
+        // 9: domain == AF_INET6 -> 10, else -> 21 (DENY; 21 - 10 = 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET6 as u32, 0, 11),
+        // 10: load socket type (arg1 low 32 bits)
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG1_LO),
-        // 10: mask out SOCK_NONBLOCK / SOCK_CLOEXEC
+        // 11: mask out SOCK_NONBLOCK / SOCK_CLOEXEC
         bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK),
-        // 11: type == SOCK_DGRAM -> 17 (DENY; 17 - 12 = 5), else -> 18 (ALLOW; 18 - 12 = 6)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_DGRAM as u32, 5, 6),
-        // 12: A still holds nr; nr == sendto -> 13, else -> 18 (ALLOW; 18 - 13 = 5)
+        // 12: type == SOCK_STREAM -> 13, else -> 21 (DENY; 21 - 13 = 8)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_STREAM as u32, 0, 8),
+        // 13: load socket protocol (arg2 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO),
+        // 14: protocol == 0 (default TCP for SOCK_STREAM) -> 22 (ALLOW; 22 - 15 = 7), else -> 15
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 7, 0),
+        // 15: protocol == IPPROTO_TCP -> 22 (ALLOW; 22 - 16 = 6), else -> 21 (DENY; 21 - 16 = 5)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::IPPROTO_TCP as u32, 6, 5),
+        // 16: A still holds nr; nr == sendto -> 17, else -> 22 (ALLOW; 22 - 17 = 5)
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_sendto, 0, 5),
-        // 13: load sendto dest_addr low 32 bits (arg4)
+        // 17: load sendto dest_addr low 32 bits (arg4)
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG4_LO),
-        // 14: arg4_lo == 0 -> 15, else -> 17 (DENY; 17 - 15 = 2)
+        // 18: arg4_lo == 0 -> 19, else -> 21 (DENY; 21 - 19 = 2)
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2),
-        // 15: load sendto dest_addr high 32 bits (arg4)
+        // 19: load sendto dest_addr high 32 bits (arg4)
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG4_HI),
-        // 16: arg4_hi == 0 -> 18 (ALLOW; 18 - 17 = 1), else -> 17 (DENY; 17 - 17 = 0)
+        // 20: arg4_hi == 0 -> 22 (ALLOW; 22 - 21 = 1), else -> 21 (DENY; 21 - 21 = 0)
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
-        // 17: DENY with EPERM
+        // 21: DENY with EPERM
         bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
-        // 18: ALLOW
+        // 22: ALLOW
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     ]
 }
@@ -348,13 +374,19 @@ mod tests {
             };
             assert_eq!(eval(&f, &wrong_arch), DENY_EPERM);
 
-            // io_uring_setup -> EPERM
-            let uring = SeccompData {
-                nr: arch.sys_io_uring_setup,
-                arch: arch.audit_arch,
-                args: [0; 6],
-            };
-            assert_eq!(eval(&f, &uring), DENY_EPERM);
+            // io_uring_setup / enter / register -> EPERM
+            for nr in [
+                arch.sys_io_uring_setup,
+                arch.sys_io_uring_enter,
+                arch.sys_io_uring_register,
+            ] {
+                let uring = SeccompData {
+                    nr,
+                    arch: arch.audit_arch,
+                    args: [0; 6],
+                };
+                assert_eq!(eval(&f, &uring), DENY_EPERM);
+            }
 
             // Regular syscall (e.g. socket AF_UNIX) -> ALLOW when network is not enforced
             let unix_sock = SeccompData {
@@ -451,6 +483,94 @@ mod tests {
                 SECCOMP_RET_ALLOW
             );
 
+            // socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP) -> ALLOW
+            assert_eq!(
+                eval(
+                    &f,
+                    &SeccompData {
+                        nr: arch.sys_socket,
+                        arch: arch.audit_arch,
+                        args: [
+                            libc::AF_INET6 as u64,
+                            (libc::SOCK_STREAM | libc::SOCK_NONBLOCK) as u64,
+                            libc::IPPROTO_TCP as u64,
+                            0,
+                            0,
+                            0,
+                        ],
+                    }
+                ),
+                SECCOMP_RET_ALLOW
+            );
+
+            // Non-TCP stream protocols (MPTCP = 262, SCTP = 132) bypass Landlock TCP hooks -> EPERM
+            for proto in [262u64, 132u64, libc::IPPROTO_UDP as u64] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [libc::AF_INET as u64, stream_flags, proto, 0, 0, 0],
+                        }
+                    ),
+                    DENY_EPERM,
+                    "protocol {proto} must be denied"
+                );
+            }
+
+            // Non-STREAM socket types on AF_INET/AF_INET6 (SOCK_RAW, SOCK_SEQPACKET) -> EPERM
+            for ty in [libc::SOCK_RAW as u64, libc::SOCK_SEQPACKET as u64] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [libc::AF_INET as u64, ty, 0, 0, 0, 0],
+                        }
+                    ),
+                    DENY_EPERM,
+                    "socket type {ty} must be denied"
+                );
+            }
+
+            // Non-INET socket domains (AF_VSOCK, AF_PACKET, AF_NETLINK, AF_BLUETOOTH) -> EPERM
+            for domain in [
+                libc::AF_VSOCK as u64,
+                libc::AF_PACKET as u64,
+                libc::AF_NETLINK as u64,
+                libc::AF_BLUETOOTH as u64,
+            ] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [domain, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+                        }
+                    ),
+                    DENY_EPERM,
+                    "socket domain {domain} must be denied"
+                );
+            }
+
+            // io_uring_enter / io_uring_register -> EPERM
+            for nr in [arch.sys_io_uring_enter, arch.sys_io_uring_register] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr,
+                            arch: arch.audit_arch,
+                            args: [0; 6],
+                        }
+                    ),
+                    DENY_EPERM
+                );
+            }
+
             // sendto(..., NULL, 0) -> ALLOW (connected TCP send)
             assert_eq!(
                 eval(
@@ -544,8 +664,25 @@ mod tests {
                 if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                     return false;
                 }
-                // 4. socket(AF_INET, SOCK_STREAM, 0) must succeed (left to Landlock).
+                // 4. socket(AF_INET, SOCK_STREAM, IPPROTO_MPTCP=262) must return EPERM
+                //    (MPTCP bypasses Landlock's IPPROTO_TCP-only connect hook).
+                let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 262) };
+                if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    return false;
+                }
+                // 5. socket(AF_VSOCK, SOCK_STREAM, 0) must return EPERM.
+                let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+                if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    return false;
+                }
+                // 6. socket(AF_INET, SOCK_STREAM, 0) and explicit IPPROTO_TCP must succeed (left to Landlock).
                 let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+                if fd < 0 {
+                    return false;
+                }
+                unsafe { libc::close(fd) };
+                let fd =
+                    unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
                 if fd < 0 {
                     return false;
                 }

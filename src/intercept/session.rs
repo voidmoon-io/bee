@@ -269,8 +269,8 @@ fn ca_bundle_dir() -> Result<PathBuf, String> {
             std::env::temp_dir().join(format!("bee-{}", unsafe { libc::getuid() }))
         });
     let mut rand = [0u8; 8];
-    // SAFETY: `rand` is a valid writable 8-byte buffer.
-    unsafe { libc::getrandom(rand.as_mut_ptr().cast(), rand.len(), 0) };
+    bee_userspace::hardening::fill_random_bytes(&mut rand)
+        .map_err(|e| format!("CSPRNG failed creating CA bundle directory: {e}"))?;
     let id: String = rand.iter().map(|b| format!("{b:02x}")).collect();
     let dir = base.join(format!("session-{}-{id}", std::process::id()));
     std::fs::DirBuilder::new()

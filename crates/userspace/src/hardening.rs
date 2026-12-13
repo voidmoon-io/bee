@@ -119,6 +119,43 @@ pub fn set_non_dumpable() -> io::Result<()> {
     Ok(())
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG
+/// (`getrandom(2)` on Linux, `/dev/urandom` on other Unix targets).
+///
+/// Retries on `EINTR`, handles partial reads, and fails closed if the kernel returns `0` bytes.
+#[cfg(target_os = "linux")]
+pub fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        // SAFETY: `buf[offset..]` is a valid writable byte slice for the duration of the syscall.
+        let rc =
+            unsafe { libc::getrandom(buf[offset..].as_mut_ptr().cast(), buf.len() - offset, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0 bytes",
+            ));
+        }
+        offset += rc as usize;
+    }
+    Ok(())
+}
+
+/// Fill `buf` with cryptographically secure random bytes from `/dev/urandom`.
+#[cfg(not(target_os = "linux"))]
+pub fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(buf)
+}
+
 /// Remove every `LD_*` variable from the current process environment.
 pub fn strip_ld_env() {
     for key in ld_env_keys(std::env::vars().map(|(k, _)| k)) {
@@ -169,5 +206,19 @@ mod tests {
         // These affect the test process itself; both should succeed on Linux.
         disable_core_dumps().expect("setrlimit RLIMIT_CORE");
         set_non_dumpable().expect("prctl PR_SET_DUMPABLE");
+    }
+
+    #[test]
+    fn fill_random_bytes_populates_non_zero_distinct_buffers() {
+        let mut empty = [];
+        fill_random_bytes(&mut empty).expect("empty buffer succeeds");
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_random_bytes(&mut a).expect("first CSPRNG fill");
+        fill_random_bytes(&mut b).expect("second CSPRNG fill");
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

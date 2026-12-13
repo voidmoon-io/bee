@@ -410,7 +410,7 @@ impl Interceptor {
     /// back, this fails at once with [`InterceptError::Unavailable`].
     pub async fn issue(&self, ctx: WireCtx) -> Result<String, InterceptError> {
         let _gate = self.gate().await;
-        let token = mint_token();
+        let token = mint_token()?;
         let token_for_msg = token.clone();
         let ctx_for_msg = ctx.clone();
         self.request(
@@ -1529,13 +1529,47 @@ impl Drop for FuzzWaiterGuard {
     }
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG
+/// (`getrandom(2)` on Linux, `/dev/urandom` on other Unix targets).
+#[cfg(target_os = "linux")]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        // SAFETY: `buf[offset..]` is a valid writable byte slice for the duration of the syscall.
+        let rc =
+            unsafe { libc::getrandom(buf[offset..].as_mut_ptr().cast(), buf.len() - offset, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0 bytes",
+            ));
+        }
+        offset += rc as usize;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(buf)
+}
+
 /// 16 random bytes from the kernel CSPRNG, hex.
-fn mint_token() -> String {
+fn mint_token() -> Result<String, InterceptError> {
     let mut b = [0u8; 16];
-    // SAFETY: `b` is a valid writable 16-byte buffer for the duration of the call.
-    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
-    assert_eq!(n, 16, "getrandom failed minting a proxy credential");
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    fill_random_bytes(&mut b).map_err(|e| {
+        InterceptError::Unavailable(format!("CSPRNG failed minting a proxy credential: {e}"))
+    })?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// Run the passive checks over a stored exchange and record any leads (US8).

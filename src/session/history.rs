@@ -139,10 +139,7 @@ pub fn generate_session_id(prefix: &str) -> String {
 
 fn random_hex_16(seq: u64) -> String {
     let mut bytes = [0u8; 8];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
+    if bee_userspace::hardening::fill_random_bytes(&mut bytes).is_err() {
         let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos() as u64;
         let mix =
             nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);

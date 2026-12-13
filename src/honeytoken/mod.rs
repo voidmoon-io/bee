@@ -31,33 +31,8 @@ use time::OffsetDateTime;
 /// Fill `buf` with cryptographically secure random bytes (OS CSPRNG via `libc::getrandom` on
 /// Linux, falling back to `/dev/urandom` on other Unix targets).
 pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut offset = 0;
-        while offset < buf.len() {
-            // SAFETY: `buf[offset..]` is a valid writable byte slice.
-            let rc = unsafe {
-                libc::getrandom(buf[offset..].as_mut_ptr().cast(), buf.len() - offset, 0)
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("CSPRNG getrandom failed: {err}"));
-            }
-            offset += rc as usize;
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        use std::io::Read;
-        let mut f = std::fs::File::open("/dev/urandom")
-            .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
-        f.read_exact(buf)
-            .map_err(|e| format!("failed to read /dev/urandom: {e}"))
-    }
+    bee_userspace::hardening::fill_random_bytes(buf)
+        .map_err(|err| format!("CSPRNG getrandom failed: {err}"))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

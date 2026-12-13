@@ -196,7 +196,11 @@ pub fn apply(view: &View, head: &[u8], body: &[u8], bound: usize) -> Result<Stri
                 let to = (i + context_lines + 1).min(lines.len());
                 for (j, cl) in lines.iter().enumerate().take(to).skip(from) {
                     let mark = if j == i { ':' } else { '-' };
-                    out.push_str(&format!("{}{mark} {}\n", j + 1, clip_line(cl, 400)));
+                    out.push_str(&format!(
+                        "{}{mark} {}\n",
+                        j + 1,
+                        crate::bound::clip(cl, 400)
+                    ));
                 }
                 if context_lines > &0 {
                     out.push_str("--\n");
@@ -222,17 +226,6 @@ pub fn apply(view: &View, head: &[u8], body: &[u8], bound: usize) -> Result<Stri
             }
         }
     }
-}
-
-fn clip_line(l: &str, max: usize) -> String {
-    if l.len() <= max {
-        return l.to_string();
-    }
-    let mut c = max;
-    while !l.is_char_boundary(c) {
-        c -= 1;
-    }
-    format!("{}…", &l[..c])
 }
 
 fn lossy_bounded(b: &[u8], bound: usize) -> String {

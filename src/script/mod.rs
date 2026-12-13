@@ -227,11 +227,38 @@ fn one_line_summary(desc: &str) -> String {
 
 fn known_return_data_type(name: &str) -> &'static str {
     match name {
+        // Core file & search tools
         "read_file" => "{ path: string; next_offset?: number | null }",
         "write_file" | "edit_file" | "ensure_line" => "{ path: string; changed: boolean }",
         "list_directory" => "{ path: string; entries: string[] }",
         "glob" => "{ pattern: string; path: string; paths: string[]; count: number }",
-        "search" => "{ pattern: string; path: string; matches: { path: string; line: number; text: string }[]; count: number }",
+        "search" => "{ pattern: string; path: string; matches?: { path: string; line: number; text: string }[]; files?: string[]; count: number; truncated: boolean }",
+        // On-demand MCP catalog tools
+        "mcp_list_tools" => "{ servers: string[]; tools: { name: string; server: string; description: string; codemode_only: boolean }[] }",
+        "mcp_describe_tool" => "{ name: string; server: string; description: string; parameters: Record<string, unknown>; codemode_only: boolean }",
+        // Git & forge tools
+        "git_push" => "{ repo: string; remote: string; branch: string; action: string; url: string }",
+        "git_fetch" => "{ repo: string; remote: string; branches: number; moved: { branch: string; from: string | null; to: string }[] }",
+        "gh_edit" | "gh_ensure_line" | "linear_edit" | "linear_ensure_line" => "{ platform: string; target: string; field: string; changed: boolean; url?: string }",
+        "gh_ensure_issue" => "{ repo: string; number: number; key: string; action: string; state: string; url: string }",
+        "gh_ensure_comment" => "{ repo: string; target: string; key: string; action: string; url: string }",
+        "gh_ensure_pr" => "{ repo: string; number: number; head: string; base: string; action: string; state: string; url: string }",
+        "gh_list" => "{ repo?: string; kind: string; items: Record<string, unknown>[]; next_cursor?: string | null }",
+        "gh_search" => "{ kind: string; query: string; total_count?: number; items: Record<string, unknown>[]; next_cursor?: string | null }",
+        "linear_ensure_issue" => "{ team: string; identifier: string; key: string; action: string; state: string; url: string }",
+        "linear_ensure_comment" => "{ target: string; key: string; action: string; url: string }",
+        "linear_list" => "{ items: Record<string, unknown>[]; next_cursor?: string | null }",
+        // SIEM / purple-teaming tools
+        "siem_sources" => "{ outcome: string; backends: { backend: string; capabilities: Record<string, unknown>; sources: string[] }[]; limits: Record<string, unknown> }",
+        "siem_query" => "{ outcome: string; observation_id: string; backend: string; source: string; returned_rows: number; total_rows: number; rows: { index: number; timestamp: string; fields: Record<string, unknown>; raw_line: string }[] }",
+        "siem_get" => "{ observation_id: string; offset?: number; grep?: string; returned: number; total_rows: number; rows: { index: number; timestamp: string; fields: Record<string, unknown>; raw_line: string }[] }",
+        "siem_await" => "{ outcome: string; status: string; action_receipt_id: string; source: string; observation_id?: string }",
+        "siem_rule_test" => "{ outcome: string; rule_test_id: string; rule_id: string; mitre_techniques: string[]; classification: string }",
+        "siem_rule_export" => "{ outcome: string; rule_id: string; source: string; backend: string; format: string; content: string }",
+        "siem_coverage" => "{ outcome: string; coverage_id: string; coverage_state: string; mitre_techniques: string[] }",
+        "siem_coverage_matrix" => "{ outcome: string; format: string; total_records: number; gaps: string[] }",
+        "siem_list" => "{ outcome: string; mode: string; backend: string; rule_count?: number; alert_count?: number; observation_id?: string }",
+        "siem_alerts" => "{ outcome: string; backend: string; observation_id?: string; alert_count: number; alerts: Record<string, unknown>[] }",
         _ => "unknown",
     }
 }
@@ -291,6 +318,24 @@ fn render_ts_value_type(schema: &Value) -> String {
             if !rendered.is_empty() {
                 return rendered.join(" | ");
             }
+        }
+    }
+    if let Some(types) = schema.get("type").and_then(Value::as_array) {
+        let rendered: Vec<&str> = types
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|t| match t {
+                "string" => "string",
+                "integer" | "number" => "number",
+                "boolean" => "boolean",
+                "null" => "null",
+                "array" => "unknown[]",
+                "object" => "Record<string, unknown>",
+                _ => "unknown",
+            })
+            .collect();
+        if !rendered.is_empty() {
+            return rendered.join(" | ");
         }
     }
     match schema.get("type").and_then(Value::as_str) {
@@ -357,5 +402,59 @@ mod tests {
         assert!(dts.contains(
             "read_file(args: { offset?: number; path: string }): Promise<ToolResult<{ path: string; next_offset?: number | null }>>;"
         ));
+    }
+
+    #[test]
+    fn ts_catalog_types_extended_tools_and_nullable_type_arrays() {
+        let schemas = vec![
+            crate::provider::ToolSchema {
+                name: "search".into(),
+                description: "Search files".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "glob": { "type": ["string", "null"] }
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+            crate::provider::ToolSchema {
+                name: "mcp_list_tools".into(),
+                description: "List MCP tools".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            crate::provider::ToolSchema {
+                name: "git_push".into(),
+                description: "Push branch".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            crate::provider::ToolSchema {
+                name: "siem_query".into(),
+                description: "Query SIEM".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+        ];
+        let dts = render_ts_catalog(&schemas);
+        assert!(
+            dts.contains("glob?: string | null"),
+            "nullable type array must render as union:\n{dts}"
+        );
+        assert!(
+            dts.contains("truncated: boolean"),
+            "search return type must include truncated flag:\n{dts}"
+        );
+        assert!(
+            dts.contains("mcp_list_tools(args: Record<string, never>): Promise<ToolResult<{ servers: string[];"),
+            "mcp_list_tools must have typed return:\n{dts}"
+        );
+        assert!(
+            dts.contains("git_push(args: Record<string, never>): Promise<ToolResult<{ repo: string; remote: string;"),
+            "git_push must have typed return:\n{dts}"
+        );
+        assert!(
+            dts.contains("siem_query(args: Record<string, never>): Promise<ToolResult<{ outcome: string; observation_id: string;"),
+            "siem_query must have typed return:\n{dts}"
+        );
     }
 }

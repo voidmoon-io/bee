@@ -280,7 +280,7 @@ fn maps_system_tools_and_limits() {
     let http = Scripted::json(ok_reply(ProviderType::Anthropic));
     let model = connect(&cfg(ProviderType::Anthropic, "claude-opus-4-6"), &http);
     let req = model
-        .build_request(&sample_convo(), &sample_tools())
+        .build_request(&sample_convo(), &sample_tools(), None)
         .expect("build request");
     // The scenario prompt first, then the fixed untrusted-data clause (019 P1).
     let system = req.system_instructions().expect("system prompt");
@@ -306,7 +306,7 @@ fn reasoning_model_without_explicit_max_tokens_gets_higher_default() {
     c.max_tokens = None;
     let model = connect(&c, &http);
     let req = model
-        .build_request(&sample_convo(), &sample_tools())
+        .build_request(&sample_convo(), &sample_tools(), None)
         .expect("build request");
     assert_eq!(req.max_tokens, Some(DEFAULT_REASONING_MAX_TOKENS));
 }
@@ -1613,4 +1613,126 @@ async fn anthropic_refusal_extracts_structured_stop_details() {
     assert_eq!(sd.category.as_deref(), Some("cyber"));
     assert_eq!(sd.cyber_verification_type.as_deref(), Some("active"));
     assert_eq!(sd.cyber_verification_tier.as_deref(), Some("c"));
+}
+
+#[tokio::test]
+async fn tool_choice_maps_across_anthropic_openai_and_gemini_and_validates() {
+    let tools = vec![ToolSchema {
+        name: "finish".into(),
+        description: "End the run".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"]
+        }),
+    }];
+
+    // 1. Anthropic: forced named tool drops thinking so Anthropic doesn't 400.
+    let anth_reply = serde_json::json!({
+        "id": "msg_tc",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-6",
+        "content": [{"type": "tool_use", "id": "tu_1", "name": "finish", "input": {"summary": "done"}}],
+        "stop_reason": "tool_use",
+        "stop_sequence": null,
+        "usage": { "input_tokens": 10, "output_tokens": 5 }
+    });
+    let anth_http = Scripted::json(anth_reply);
+    let mut anth_cfg = cfg(ProviderType::Anthropic, "claude-opus-4-6");
+    anth_cfg.thinking = Some(ThinkingMode::Adaptive);
+    let anth = connect(&anth_cfg, &anth_http);
+    let turn = anth
+        .complete_with_choice(&sample_convo(), &tools, Some(&ToolChoice::tool("finish")))
+        .await
+        .expect("anthropic forced tool call succeeds");
+    assert_eq!(turn.tool_calls.len(), 1);
+    let body = &anth_http.bodies()[0];
+    assert_eq!(
+        body["tool_choice"],
+        serde_json::json!({"type": "tool", "name": "finish"})
+    );
+    assert!(
+        body.get("thinking").is_none(),
+        "thinking must be stripped when tool_choice forces tool use: {body}"
+    );
+
+    // 2. OpenAI: required tool choice reaches wire.
+    let oai_reply = serde_json::json!({
+        "id": "resp_tc",
+        "object": "response",
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "finish",
+            "arguments": "{\"summary\":\"ok\"}",
+            "status": "completed"
+        }],
+        "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+    });
+    let oai_http = Scripted::json(oai_reply);
+    let oai = connect(&cfg(ProviderType::OpenAi, "gpt-5"), &oai_http);
+    let _ = oai
+        .complete_with_choice(&sample_convo(), &tools, Some(&ToolChoice::Required))
+        .await
+        .expect("openai required tool choice succeeds");
+    assert_eq!(oai_http.bodies()[0]["tool_choice"], "required");
+
+    // 3. Gemini: none tool choice reaches wire as mode NONE.
+    let gem_reply = serde_json::json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "summary only" }] },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 4, "totalTokenCount": 14 }
+    });
+    let gem_http = Scripted::json(gem_reply);
+    let gem = connect(&cfg(ProviderType::Gemini, "gemini-2.5-pro"), &gem_http);
+    let _ = gem
+        .complete_with_choice(&sample_convo(), &tools, Some(&ToolChoice::None))
+        .await
+        .expect("gemini none tool choice succeeds");
+    assert_eq!(
+        gem_http.bodies()[0]["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+
+    // 4. Validation: unknown tool name or forcing tools with empty schema list fails locally.
+    let err_unknown = anth
+        .complete_with_choice(&sample_convo(), &tools, Some(&ToolChoice::tool("nope")))
+        .await
+        .expect_err("unknown tool name must fail locally");
+    assert!(matches!(err_unknown, ModelError::Request(m) if m.contains("unknown tool")));
+
+    let err_empty = anth
+        .complete_with_choice(&sample_convo(), &[], Some(&ToolChoice::Required))
+        .await
+        .expect_err("Required with empty tools must fail locally");
+    assert!(
+        matches!(err_empty, ModelError::Request(m) if m.contains("at least one available tool"))
+    );
+
+    // 5. Auto/None with empty tools omits `tool_choice` cleanly instead of failing.
+    let no_tools_http = Scripted::json(serde_json::json!({
+        "id": "msg_no_tools",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-6",
+        "content": [{"type": "text", "text": "plain text"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": { "input_tokens": 5, "output_tokens": 3 }
+    }));
+    let anth_plain = connect(
+        &cfg(ProviderType::Anthropic, "claude-opus-4-6"),
+        &no_tools_http,
+    );
+    let _ = anth_plain
+        .complete_with_choice(&sample_convo(), &[], Some(&ToolChoice::None))
+        .await
+        .expect("None with empty tools omits tool_choice cleanly");
+    assert!(no_tools_http.bodies()[0].get("tool_choice").is_none());
 }

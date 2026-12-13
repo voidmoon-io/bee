@@ -9,7 +9,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use bee_common::AccessMode;
+pub use bee_common::AccessMode;
 
 use crate::error::CompileError;
 use crate::policy::{Mode, Policy, ResourceLimits};

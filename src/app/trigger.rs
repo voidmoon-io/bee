@@ -28,12 +28,13 @@ use tokio::sync::{mpsc, watch};
 use bee::session::{EntryPoint, SessionSpec};
 use bee::trigger::runner::try_lock_tick_at;
 use bee::trigger::scheduler::{load_and_validate_triggers_with_reports, wait_for_abort};
-use bee::trigger::validate::load_probe_mcp_policy;
+use bee::trigger::validate::{load_probe_mcp_policy_confined, resolve_probe_dirs};
 use bee::trigger::{
     busy_report, check_probe_policy_read_only, execute_workflow_wake, record_tick_error,
-    schedule_skip_report, tick_locked, validate_trigger_file, wake_backoff_secs, ShutdownSignals,
-    TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor, TriggerScheduler,
-    TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig, WebhookServer,
+    schedule_skip_report, tick_locked_with_hooks, validate_trigger_file, wake_backoff_secs,
+    ShutdownSignals, TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor,
+    TriggerScheduler, TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig,
+    WebhookServer,
 };
 use bee::workflow::{
     LiveAgentExecutor, StageKind, ValidateOptions as WorkflowValidateOptions, WorkflowRunOptions,
@@ -551,6 +552,7 @@ struct CliExecConfig {
     provider: Option<PathBuf>,
     config: Option<PathBuf>,
     ceiling_policy: Option<PathBuf>,
+    hooks: bee::hooks::HooksConfig,
     extra_strip_env: Vec<String>,
     quiet: bool,
 }
@@ -637,11 +639,29 @@ async fn run_cli_trigger_tick(
         return Ok(Some(skipped));
     }
 
+    let has_ceiling = cfg.ceiling_policy.is_some();
+
+    // Re-check probe script path containment and probe working directory under a ceiling policy
+    // on every tick: files/symlinks can change under a long-running `bee trigger watch`.
+    let probe_dirs = resolve_probe_dirs(spec, has_ceiling)?;
+
     // Load probe policy (attenuated against ceiling if provided) unless running in host mode.
     let probe_policy = if cfg.is_host {
         None
     } else {
-        let p = bee_core::Policy::from_path(&spec.probe_policy_path())
+        let probe_policy_path = if has_ceiling {
+            let root = spec.trigger_root();
+            let base = spec.base_dir.as_deref().unwrap_or(&root);
+            bee::workflow::validate::resolve_contained_path(
+                &root,
+                base,
+                &spec.probe.policy,
+                "probe.policy",
+            )?
+        } else {
+            spec.probe_policy_path()
+        };
+        let p = bee_core::Policy::from_path(&probe_policy_path)
             .map_err(|e| format!("probe policy error: {e}"))?;
         let effective = if let Some(ceiling_path) = &cfg.ceiling_policy {
             let ceiling = bee_core::Policy::from_path(ceiling_path)
@@ -659,19 +679,13 @@ async fn run_cli_trigger_tick(
     };
 
     // The MCP config can change under a long `watch` as well: every probe MCP server must still
-    // name its `allowed_tools`.
-    let probe_mcp = load_probe_mcp_policy(spec)?;
+    // name its `allowed_tools`, and under a ceiling policy untrusted triggers may not declare MCP.
+    let probe_mcp = load_probe_mcp_policy_confined(spec, has_ceiling)?;
 
     // Build the read-only probe session WITHOUT touching provider keys or constructing any Model.
     let mut strip_env = bee::sandbox::key_vars(None);
     strip_env.extend(probe_mcp.token_env_names());
     strip_env.extend(cfg.extra_strip_env.iter().cloned());
-    let workdir = spec
-        .probe
-        .workdir
-        .as_deref()
-        .map(|p| spec.resolve_path(p))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let quiet = cfg.quiet;
     let probe_spec = SessionSpec {
         entry: EntryPoint::Headless,
@@ -692,10 +706,11 @@ async fn run_cli_trigger_tick(
         project_guidance: false,
         ctf_flag: None,
         security: Default::default(),
-        workdir,
+        // Pin `:project_root` to `policy_root` (trigger root under a ceiling), and set tool cwd below.
+        workdir: probe_dirs.policy_root,
         prebuilt_sandbox: None,
         models: Default::default(),
-        hooks: Default::default(),
+        hooks: cfg.hooks.clone(),
     };
     let mut probe_session = bee::session::build(probe_spec, &|line| {
         if !quiet {
@@ -704,6 +719,7 @@ async fn run_cli_trigger_tick(
     })
     .await
     .map_err(|e| format!("probe session setup failed: {e}"))?;
+    probe_session.sandbox.set_cwd(Some(probe_dirs.workdir));
 
     let wake_spec = spec.clone();
     let provider_flag = cfg.provider.clone();
@@ -714,13 +730,19 @@ async fn run_cli_trigger_tick(
     let is_host = cfg.is_host;
     let extra_strip_env = cfg.extra_strip_env.clone();
     let workflow_store_dir = store.dir().join("workflow-runs");
+    let probe_hooks = probe_session
+        .escalation
+        .as_ref()
+        .map_or(&[][..], |e| e.hooks.as_slice());
 
-    let tick_fut = tick_locked(
+    let tick_fut = tick_locked_with_hooks(
         spec,
         store,
         &lock,
         &probe_session.registry,
         &mut probe_session.sandbox,
+        probe_hooks,
+        has_ceiling,
         tick_opts,
         |wake_ctx| async move {
             // ONLY reached when the deterministic probe fired and passed cooldown/rate-limit!
@@ -728,20 +750,28 @@ async fn run_cli_trigger_tick(
 
             // MOON-381: `wake.workflow` executes a declarative multi-stage workflow with the
             // framed trigger envelope + structured trigger payload.
-            if let Some(wf_path) = wake_spec.wake_workflow_path() {
+            if let Some(wf_rel) = wake_spec.wake.workflow.as_deref() {
+                let wf_path = if ceiling_flag.is_some() {
+                    let root = wake_spec.trigger_root();
+                    let base = wake_spec.base_dir.as_deref().unwrap_or(&root);
+                    bee::workflow::validate::resolve_contained_path(
+                        &root,
+                        base,
+                        wf_rel,
+                        "wake.workflow",
+                    )?
+                } else {
+                    wake_spec.resolve_path(wf_rel)
+                };
                 let (wf_spec, wf_dir) = WorkflowSpec::from_path(&wf_path)
                     .map_err(|e| format!("wake.workflow '{}' error: {e}", wf_path.display()))?;
-                let parent_policy =
-                    if is_host {
-                        None
-                    } else {
-                        match &ceiling_flag {
-                            Some(p) => Some(bee_core::Policy::from_path(p).map_err(|e| {
-                                format!("ceiling policy '{}' error: {e}", p.display())
-                            })?),
-                            None => None,
-                        }
-                    };
+                let parent_policy = match &ceiling_flag {
+                    Some(p) => Some(
+                        bee_core::Policy::from_path(p)
+                            .map_err(|e| format!("ceiling policy '{}' error: {e}", p.display()))?,
+                    ),
+                    None => None,
+                };
                 let has_agent_stage = wf_spec.stages.values().any(|s| s.kind == StageKind::Agent);
                 let requests_siem = wf_spec.stages.values().any(|s| {
                     s.tools
@@ -808,17 +838,20 @@ async fn run_cli_trigger_tick(
                     } else {
                         let flags = Flags {
                             config: config_flag,
+                            ceiling_policy: ceiling_flag.clone(),
+                            sandbox: requested_sandbox,
                             ..Flags::default()
                         };
+                        let bounds = config::resolve_operator_bounds(&cwd, &flags)
+                            .map_err(|e| e.to_string())?;
                         let siem_cfg = if requests_siem
                             || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
                         {
-                            config::resolve_siem(&cwd, &flags).map_err(|e| e.to_string())?
+                            bounds.siem
                         } else {
                             Default::default()
                         };
-                        let hooks_cfg =
-                            config::resolve_hooks(&cwd, &flags).map_err(|e| e.to_string())?;
+                        let hooks_cfg = bounds.hooks;
                         let mut strip = bee::sandbox::key_vars(None);
                         for var in siem_cfg
                             .credential_env_vars()
@@ -885,8 +918,28 @@ async fn run_cli_trigger_tick(
             };
             let resolved_cfg = config::resolve(&cwd, &flags).map_err(|e| e.to_string())?;
             let built = session::build(&resolved_cfg, CMD).map_err(|e| e.detail)?;
-            let scenario =
-                wake_spec.build_wake_scenario(&wake_ctx.framed_envelope, ceiling_flag)?;
+            let effective_ceiling_path = ceiling_flag.or(resolved_cfg.ceiling_path.clone());
+            let scenario = wake_spec
+                .build_wake_scenario(&wake_ctx.framed_envelope, effective_ceiling_path.clone())?;
+            // Re-verify wake policy attenuation against the operator ceiling before launching the
+            // woken episode (protects against policy edits during a long-running `bee trigger watch`).
+            if !is_host {
+                if let Some(ceiling_path) = &effective_ceiling_path {
+                    let ceiling = bee_core::Policy::from_path(ceiling_path).map_err(|e| {
+                        format!("ceiling policy '{}' error: {e}", ceiling_path.display())
+                    })?;
+                    let wake_pol =
+                        bee_core::Policy::from_path(&scenario.policy_path).map_err(|e| {
+                            format!(
+                                "wake policy '{}' error: {e}",
+                                scenario.policy_path.display()
+                            )
+                        })?;
+                    ceiling
+                        .derive(wake_pol)
+                        .map_err(|e| format!("wake policy exceeds ceiling: {e}"))?;
+                }
+            }
             let progress = (!quiet)
                 .then(|| Box::new(|line: &str| eprintln!("[wake] {line}")) as bee::ProgressSink);
             let mut wake_strip_env = built.extra_key_envs;
@@ -966,13 +1019,29 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
         return ExitCode::from(EX_USAGE);
     }
 
-    let requested_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
+    let cli_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{CMD}: {}", e.detail);
             return ExitCode::from(e.code);
         }
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let bounds_flags = Flags {
+        config: args.config.clone(),
+        ceiling_policy: args.ceiling_policy.clone(),
+        sandbox: cli_sandbox,
+        ..Flags::default()
+    };
+    let bounds = match config::resolve_operator_bounds(&cwd, &bounds_flags) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    let requested_sandbox = cli_sandbox.or(bounds.sandbox);
+    let effective_ceiling_policy = bounds.ceiling_path;
     let is_host = requested_sandbox == Some(bee_userspace::SandboxBackend::Host);
     let enforcement = match session::resolve_enforcement(!is_host, false, requested_sandbox) {
         Ok(e) => e,
@@ -987,7 +1056,7 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
     };
     let managed = match load_and_validate_triggers_with_reports(
         &args.paths,
-        args.ceiling_policy.as_deref(),
+        effective_ceiling_policy.as_deref(),
         &val_opts,
         args.state_dir.as_deref(),
     ) {
@@ -1053,7 +1122,8 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
             is_host,
             provider: args.provider,
             config: args.config,
-            ceiling_policy: args.ceiling_policy,
+            ceiling_policy: effective_ceiling_policy,
+            hooks: bounds.hooks,
             extra_strip_env: webhook_strip_env,
             quiet: args.quiet,
         },
@@ -1360,18 +1430,38 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
             return ExitCode::from(EX_USAGE);
         }
     };
-    let requested_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
+    let cli_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{CMD}: {}", e.detail);
             return ExitCode::from(e.code);
         }
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let bounds_flags = Flags {
+        config: args.config.clone(),
+        ceiling_policy: args.ceiling_policy.clone(),
+        sandbox: cli_sandbox,
+        ..Flags::default()
+    };
+    let bounds = match config::resolve_operator_bounds(&cwd, &bounds_flags) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    let requested_sandbox = cli_sandbox.or(bounds.sandbox);
+    let effective_ceiling_policy = bounds.ceiling_path;
     let is_host = requested_sandbox == Some(bee_userspace::SandboxBackend::Host);
     let val_opts = ValidateOptions {
         skip_policy_compile: is_host,
     };
-    match validate_trigger_file(&args.trigger, args.ceiling_policy.as_deref(), &val_opts) {
+    match validate_trigger_file(
+        &args.trigger,
+        effective_ceiling_policy.as_deref(),
+        &val_opts,
+    ) {
         // To stderr, so `--json` output on stdout stays one report.
         Ok(validation) => print_validation_warnings(&validation),
         Err(errors) => {
@@ -1477,7 +1567,8 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
         is_host,
         provider: args.provider,
         config: args.config,
-        ceiling_policy: args.ceiling_policy,
+        ceiling_policy: effective_ceiling_policy,
+        hooks: bounds.hooks,
         extra_strip_env: vec![],
         quiet: args.quiet,
     };

@@ -17,8 +17,9 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 
 use bee::workflow::{
-    parse_cli_input_value, run_workflow, validate_workflow_file, LiveAgentExecutor, StageKind,
-    ValidateOptions, WorkflowRunOptions, WorkflowRunStatus, WorkflowSpec, WorkflowStore,
+    parse_cli_input_value, run_workflow, validate_workflow_file, validate_workflow_rooted,
+    LiveAgentExecutor, StageKind, ValidateOptions, WorkflowRunOptions, WorkflowRunStatus,
+    WorkflowSpec, WorkflowStore,
 };
 
 use crate::app::config::{self, Flags};
@@ -61,6 +62,10 @@ pub struct WorkflowRunArgs {
     /// Parent capability ceiling policy enforced statically across every stage.
     #[arg(long, alias = "parent")]
     pub policy: Option<PathBuf>,
+    /// Operator capability ceiling policy (also honored from user config `[policy] ceiling`).
+    /// When combined with `--policy`, `--policy` is attenuated against this ceiling.
+    #[arg(long)]
+    pub ceiling_policy: Option<PathBuf>,
     /// Provider TOML (required only if the workflow reaches an `agent` stage).
     #[arg(long)]
     pub provider: Option<PathBuf>,
@@ -176,28 +181,78 @@ pub fn cmd_validate(
 
 /// Execute a workflow from `bee workflow run` or `bee run --workflow`.
 pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
-    let requested_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
+    let cli_sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("{CMD}: {}", e.detail);
             return ExitCode::from(e.code);
         }
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let bounds_flags = Flags {
+        config: args.config.clone(),
+        ceiling_policy: args.ceiling_policy.clone(),
+        sandbox: cli_sandbox,
+        ..Flags::default()
+    };
+    let bounds = match config::resolve_operator_bounds(&cwd, &bounds_flags) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    let requested_sandbox = cli_sandbox.or(bounds.sandbox);
     let host_mode = requested_sandbox == Some(bee_userspace::SandboxBackend::Host);
     let validate_opts = ValidateOptions {
         skip_policy_compile: host_mode,
     };
 
-    let (spec, workflow_dir, _val_report) =
-        match validate_workflow_file(&args.workflow, args.policy.as_deref(), &validate_opts) {
-            Ok(v) => v,
-            Err(errors) => {
-                for e in errors {
-                    eprintln!("{CMD}: {e}");
-                }
+    // Derive effective parent ceiling from operator bounds (`--ceiling-policy` / user config
+    // `[policy] ceiling`) and explicit CLI `--policy` (attenuating `--policy` against the ceiling
+    // when both are present).
+    let explicit_policy = match &args.policy {
+        Some(p) => match bee_core::Policy::from_path(p) {
+            Ok(pol) => Some(pol),
+            Err(e) => {
+                eprintln!("{CMD}: parent policy '{}' error: {e}", p.display());
                 return ExitCode::from(EX_USAGE);
             }
-        };
+        },
+        None => None,
+    };
+    let parent_policy = match (bounds.ceiling, explicit_policy) {
+        (Some(ceiling), Some(explicit)) => match ceiling.derive(explicit) {
+            Ok(derived) => Some(derived),
+            Err(e) => {
+                eprintln!("{CMD}: --policy exceeds operator ceiling: {e}");
+                return ExitCode::from(EX_USAGE);
+            }
+        },
+        (Some(ceiling), None) => Some(ceiling),
+        (None, Some(explicit)) => Some(explicit),
+        (None, None) => None,
+    };
+
+    let (spec, workflow_dir) = match WorkflowSpec::from_path(&args.workflow) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{CMD}: {e}");
+            return ExitCode::from(EX_USAGE);
+        }
+    };
+    if let Err(errors) = validate_workflow_rooted(
+        &spec,
+        &workflow_dir,
+        parent_policy.as_ref(),
+        args.workdir.as_deref(),
+        &validate_opts,
+    ) {
+        for e in errors {
+            eprintln!("{CMD}: {e}");
+        }
+        return ExitCode::from(EX_USAGE);
+    }
 
     // Parse and validate CLI `--input-json` + `--input key=value` against `[inputs]` before
     // building any model client or sandbox scope (MOON-379).
@@ -215,33 +270,40 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         return ExitCode::from(EX_USAGE);
     }
 
-    let has_policy = args.policy.is_some() || spec.stages.values().any(|s| s.policy.is_some());
-    let enforcement =
-        match session::resolve_enforcement(has_policy, args.policy.is_some(), requested_sandbox) {
-            Ok(e) => {
-                if e == bee::session::Enforcement::Host {
-                    session::announce_host_mode(CMD);
-                } else if let Err(err) = session::require_backend_support(e) {
-                    eprintln!("{CMD}: {}", err.detail);
-                    return ExitCode::from(err.code);
-                }
-                e
+    let all_stages_have_policy =
+        parent_policy.is_some() || spec.stages.values().all(|s| s.policy.is_some());
+    if !host_mode && !all_stages_have_policy && spec.stages.values().any(|s| s.policy.is_some()) {
+        let missing: Vec<&str> = spec
+            .stages
+            .iter()
+            .filter_map(|(id, s)| s.policy.is_none().then_some(id.as_str()))
+            .collect();
+        eprintln!(
+            "{CMD}: stage(s) {} omit `policy` while other stages declare one (and no parent/ceiling \
+             policy is set); declare `policy` on every stage, pass --policy/--ceiling-policy, or \
+             pass --host",
+            missing.join(", ")
+        );
+        return ExitCode::from(EX_USAGE);
+    }
+    let enforcement = match session::resolve_enforcement(
+        all_stages_have_policy,
+        parent_policy.is_some(),
+        requested_sandbox,
+    ) {
+        Ok(e) => {
+            if e == bee::session::Enforcement::Host {
+                session::announce_host_mode(CMD);
+            } else if let Err(err) = session::require_backend_support(e) {
+                eprintln!("{CMD}: {}", err.detail);
+                return ExitCode::from(err.code);
             }
-            Err(e) => {
-                eprintln!("{CMD}: {}", e.detail);
-                return ExitCode::from(e.code);
-            }
-        };
-
-    let parent_policy = match &args.policy {
-        Some(p) => match bee_core::Policy::from_path(p) {
-            Ok(pol) => Some(pol),
-            Err(e) => {
-                eprintln!("{CMD}: parent policy '{}' error: {e}", p.display());
-                return ExitCode::from(EX_USAGE);
-            }
-        },
-        None => None,
+            e
+        }
+        Err(e) => {
+            eprintln!("{CMD}: {}", e.detail);
+            return ExitCode::from(e.code);
+        }
     };
 
     // Only construct an LLM model if the workflow actually contains an `agent` stage!
@@ -252,12 +314,12 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             .chain(s.tool.iter())
             .any(|t| bee::tools::SIEM_TOOLS.contains(&t.as_str()))
     });
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (agent_executor, strip_env, delegation_max_concurrent, siem, hooks) = if has_agent_stage {
         let flags = Flags {
             config: args.config.clone(),
             provider: args.provider.clone(),
             policy: args.policy.clone(),
+            ceiling_policy: bounds.ceiling_path.clone(),
             sandbox: requested_sandbox,
             ..Flags::default()
         };
@@ -306,29 +368,13 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         });
         (Some(exec), strip, max_conc, siem_cfg, hooks_cfg)
     } else {
-        let flags = Flags {
-            config: args.config.clone(),
-            ..Flags::default()
-        };
         let siem_cfg = if requests_siem || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
         {
-            match config::resolve_siem(&cwd, &flags) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{CMD}: {e}");
-                    return ExitCode::from(EX_USAGE);
-                }
-            }
+            bounds.siem
         } else {
             Default::default()
         };
-        let hooks_cfg = match config::resolve_hooks(&cwd, &flags) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{CMD}: {e}");
-                return ExitCode::from(EX_USAGE);
-            }
-        };
+        let hooks_cfg = bounds.hooks;
         let mut strip = bee::sandbox::key_vars(None);
         for var in siem_cfg.credential_env_vars() {
             if !strip.contains(&var) {

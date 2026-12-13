@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::hooks::{self, LoopHook, StepEvent};
 use crate::provider::{Provenance, ToolCall};
 use crate::sandbox::Sandbox;
 use crate::script::{self, Request, Response, ScriptLanguage};
-use crate::tools::{ToolRegistry, MCP_DISCOVERY_TOOLS};
+use crate::tools::{ToolRegistry, ToolResult, MCP_DISCOVERY_TOOLS};
 
 use super::spec::{MAX_VERDICT_JSON_BYTES, PROBE_ALLOWED_TOOLS};
 
@@ -111,6 +112,17 @@ pub async fn run_probe(
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
 ) -> Result<ProbeResult, ProbeError> {
+    run_probe_with_hooks(cfg, registry, sandbox, &[]).await
+}
+
+/// Execute one deterministic probe script with **strictly zero LLM calls**, enforcing configured
+/// `BeforeToolCall` and `AfterToolResult` lifecycle hooks on every probe tool invocation.
+pub async fn run_probe_with_hooks(
+    cfg: &ProbeRunConfig,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
+) -> Result<ProbeResult, ProbeError> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(cfg.timeout_secs);
     let inputs = json!({
@@ -175,7 +187,8 @@ pub async fn run_probe(
                 snapshot,
             } => {
                 let result = execute_probe_call(
-                    &name, arguments, cfg, deadline, registry, sandbox, &mut calls, &mut audit,
+                    &name, arguments, cfg, deadline, registry, sandbox, hooks, &mut calls,
+                    &mut audit,
                 )
                 .await?;
                 request = Request::Resume {
@@ -199,6 +212,7 @@ pub async fn run_probe(
                         deadline,
                         registry,
                         sandbox,
+                        hooks,
                         &mut calls,
                         &mut audit,
                     )
@@ -223,6 +237,7 @@ async fn execute_probe_call(
     deadline: Instant,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
     calls: &mut Vec<ProbeToolCall>,
     audit: &mut Vec<bee_core::AuditEvent>,
 ) -> Result<Value, ProbeError> {
@@ -232,10 +247,14 @@ async fn execute_probe_call(
     if !is_probe_tool_allowed(name, registry) {
         return Err(ProbeError::DisallowedTool(name.to_string()));
     }
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(ProbeError::Timeout(cfg.timeout_secs));
-    }
+    let remaining_or_timeout = || {
+        let now = Instant::now();
+        if now >= deadline {
+            Err(ProbeError::Timeout(cfg.timeout_secs))
+        } else {
+            Ok(deadline.saturating_duration_since(now))
+        }
+    };
     let call_id = format!("probe:{}:{}", cfg.trigger_name, calls.len() + 1);
     let call = ToolCall {
         id: call_id.clone(),
@@ -243,16 +262,63 @@ async fn execute_probe_call(
         arguments,
         signature: None,
     };
+
+    if !hooks.is_empty() {
+        let remaining = remaining_or_timeout()?;
+        let before = tokio::time::timeout(
+            remaining,
+            hooks::dispatch(hooks, &StepEvent::BeforeToolCall(&call)),
+        )
+        .await
+        .map_err(|_| ProbeError::Timeout(cfg.timeout_secs))?;
+        if let Some(reason) = before.terminate {
+            return Err(ProbeError::Script(reason));
+        }
+        if let Some(reason) = before.deny {
+            let refused = ToolResult::refused_by_hook(&reason);
+            calls.push(ProbeToolCall {
+                call_id,
+                name: name.to_string(),
+                is_error: refused.is_error,
+                receipt_id: refused.receipt_id.clone(),
+                provenance: refused.provenance.clone(),
+            });
+            return Ok(crate::tools::runtime::format_codemode_result(&refused));
+        }
+    }
+
     let mcp_server = registry.mcp_server(name).map(str::to_string);
-    let remaining = deadline.saturating_duration_since(now);
+    let remaining = remaining_or_timeout()?;
     let tool_result = match tokio::time::timeout(remaining, registry.execute(&call, sandbox)).await
     {
         Ok(res) => res,
         Err(_) => return Err(ProbeError::Timeout(cfg.timeout_secs)),
     };
     sandbox.settle().await;
-    audit.extend(sandbox.drain_audit(mcp_server.as_deref()));
+    let call_audit = sandbox.drain_audit(mcp_server.as_deref());
 
+    if !hooks.is_empty() {
+        let remaining = remaining_or_timeout()?;
+        let after = tokio::time::timeout(
+            remaining,
+            hooks::dispatch(
+                hooks,
+                &StepEvent::AfterToolResult {
+                    call: &call,
+                    result: &tool_result,
+                    audit: &call_audit,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| ProbeError::Timeout(cfg.timeout_secs))?;
+        if let Some(reason) = after.terminate.or(after.deny) {
+            audit.extend(call_audit);
+            return Err(ProbeError::Script(reason));
+        }
+    }
+
+    audit.extend(call_audit);
     calls.push(ProbeToolCall {
         call_id,
         name: name.to_string(),

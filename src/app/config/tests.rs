@@ -1317,3 +1317,60 @@ fn project_configuration_cannot_inflate_context_window_above_provider_baseline()
     let cfg = resolve_from_layers(&[user, tighter], &Flags::default()).unwrap();
     assert_eq!(cfg.context.window_tokens, Some(16_000));
 }
+
+#[test]
+fn resolve_operator_bounds_loads_ceiling_sandbox_and_hooks_without_provider() {
+    let f = Fixture::new();
+    let ceiling_path = f.write(
+        "ceiling.toml",
+        "[policy]\nname = \"op-ceiling\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n[policy.filesystem]\n\":project_root\" = \"read\"\n",
+    );
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[policy]\nceiling = \"ceiling.toml\"\n[sandbox]\nbackend = \"landlock\"\n[[hooks.deny]]\ntool = \"bash\"\nreason = \"no shell\"\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[[hooks.deny]]\ntool = \"web_fetch\"\nreason = \"no fetch\"\n",
+    );
+
+    // Succeeds even with zero `[provider]` configured.
+    let bounds = resolve_operator_bounds_from_layers(&[user.clone(), project], &Flags::default())
+        .expect("operator bounds resolve without a provider");
+    assert_eq!(bounds.ceiling_path.as_deref(), Some(ceiling_path.as_path()));
+    assert_eq!(
+        bounds.ceiling.as_ref().map(|p| p.name.as_str()),
+        Some("op-ceiling")
+    );
+    assert_eq!(
+        bounds.sandbox,
+        Some(bee_userspace::SandboxBackend::Landlock)
+    );
+    assert_eq!(bounds.hooks.deny.len(), 2);
+
+    // CLI `--ceiling-policy` and `--sandbox` override user config.
+    let cli_ceiling = f.write(
+        "cli-ceiling.toml",
+        "[policy]\nname = \"cli-ceiling\"\nmode = \"enforce\"\n[policy.defaults]\ndeny_unmatched_writes = true\n",
+    );
+    let flags = Flags {
+        ceiling_policy: Some(cli_ceiling.clone()),
+        sandbox: Some(bee_userspace::SandboxBackend::Host),
+        ..Flags::default()
+    };
+    let overridden = resolve_operator_bounds_from_layers(&[user], &flags).unwrap();
+    assert_eq!(
+        overridden.ceiling_path.as_deref(),
+        Some(cli_ceiling.as_path())
+    );
+    assert_eq!(
+        overridden.ceiling.as_ref().map(|p| p.name.as_str()),
+        Some("cli-ceiling")
+    );
+    assert_eq!(
+        overridden.sandbox,
+        Some(bee_userspace::SandboxBackend::Host)
+    );
+}

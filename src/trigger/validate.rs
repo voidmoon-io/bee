@@ -29,17 +29,66 @@
 //! None of the policy checks apply under `--host`: no sandbox is installed there, so the policy
 //! is never loaded and the probe is confined by the tool and MCP allowlists alone.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bee_core::policy::DEFAULT_HTTP_METHODS;
 use bee_core::{Access, Mode, Policy};
 use bee_userspace::SystemResolver;
 use serde::Serialize;
 
+use crate::workflow::validate::{resolve_contained_path, resolve_contained_skill_root};
+
 use super::cron::CronSchedule;
 use super::spec::{
     TriggerSpec, MAX_PROBE_CALLS, MAX_PROBE_RUNS, MAX_PROBE_TIMEOUT_SECS, PROBE_ALLOWED_TOOLS,
 };
+
+/// Where a trigger's probe runs, and what `:project_root` means in its policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeDirs {
+    /// Working directory the probe's tools start in.
+    pub workdir: PathBuf,
+    /// Directory `:project_root` resolves to in the probe's policy.
+    pub policy_root: PathBuf,
+}
+
+/// Resolve a trigger probe's tool working directory and policy `:project_root`.
+///
+/// Under a ceiling policy (`has_ceiling = true`), the trigger spec is bounded to its own root
+/// directory (`spec.trigger_root()`): `probe.workdir` must resolve (symlinks and `..` included)
+/// inside that root, and `:project_root` stays pinned to the trigger root so the trigger cannot
+/// shift `:project_root` to `/` or another host directory.
+pub fn resolve_probe_dirs(spec: &TriggerSpec, has_ceiling: bool) -> Result<ProbeDirs, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if !has_ceiling {
+        let workdir = spec
+            .probe
+            .workdir
+            .as_deref()
+            .map(|p| spec.resolve_path(p))
+            .unwrap_or(cwd);
+        return Ok(ProbeDirs {
+            policy_root: workdir.clone(),
+            workdir,
+        });
+    }
+    let trigger_root = spec.trigger_root();
+    let root = trigger_root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve trigger root '{}': {e}",
+            trigger_root.display()
+        )
+    })?;
+    let base = spec.base_dir.as_deref().unwrap_or(&root);
+    let workdir = match spec.probe.workdir.as_deref() {
+        Some(p) => resolve_contained_path(&root, base, p, "probe.workdir")?,
+        None => cwd,
+    };
+    Ok(ProbeDirs {
+        workdir,
+        policy_root: root,
+    })
+}
 
 /// Options controlling static validation.
 #[derive(Debug, Clone, Default)]
@@ -185,8 +234,15 @@ fn validate_trigger_inner(
         }
     }
 
+    let confined = ceiling.is_some();
+    let trigger_root = spec.trigger_root();
+    let trigger_base = spec.base_dir.as_deref().unwrap_or(&trigger_root);
+
     // 5. Probe script language & syntax compilation (zero execution).
-    match (spec.probe_language(), spec.load_probe_source()) {
+    match (
+        spec.probe_language(),
+        spec.load_probe_source_confined(confined),
+    ) {
         (Ok(lang), Ok(source)) => {
             if let Err(e) = crate::script::compile_check(lang, &source) {
                 errors.push(format!("probe script compile error: {e}"));
@@ -200,21 +256,40 @@ fn validate_trigger_inner(
         }
     }
 
-    // 6. Optional probe MCP config validation.
+    // 5b. Probe working directory & `:project_root` containment under a ceiling policy.
+    let probe_dirs = match resolve_probe_dirs(spec, confined) {
+        Ok(dirs) => Some(dirs),
+        Err(e) => {
+            errors.push(e);
+            None
+        }
+    };
+
+    // 6. Optional probe MCP config validation. Under a ceiling policy, untrusted triggers must
+    //    not declare MCP servers (remote MCP connects from the unsandboxed host harness with
+    //    arbitrary `token_env` / OAuth credentials outside `[policy.network]`).
     if let Some(mcp_path) = spec.probe_mcp_config_path() {
-        match crate::mcp::McpPolicy::from_path(&mcp_path) {
-            Ok(mcp) => errors.extend(probe_mcp_allowlist_errors(&mcp_path, &mcp)),
-            Err(e) => errors.push(format!(
-                "probe.mcp_config '{}' error: {e}",
-                mcp_path.display()
-            )),
+        if confined {
+            errors.push(
+                "probe.mcp_config is not permitted under a ceiling policy: \
+                 MCP servers run in the harness with host network and credential access"
+                    .into(),
+            );
+        } else {
+            match crate::mcp::McpPolicy::from_path(&mcp_path) {
+                Ok(mcp) => errors.extend(probe_mcp_allowlist_errors(&mcp_path, &mcp)),
+                Err(e) => errors.push(format!(
+                    "probe.mcp_config '{}' error: {e}",
+                    mcp_path.display()
+                )),
+            }
         }
     }
 
     // 7. Wake target structure validation (MOON-381: `workflow` is mutually exclusive with
     //    `scenario` and inline `policy` + `task`).
     let mut workflow_report: Option<crate::workflow::WorkflowValidationReport> = None;
-    if let Some(wf_path) = spec.wake_workflow_path() {
+    if let Some(wf_rel) = spec.wake.workflow.as_deref() {
         let has_conflicting = spec.wake.scenario.is_some()
             || spec.wake.policy.is_some()
             || spec.wake.task.is_some()
@@ -227,38 +302,52 @@ fn validate_trigger_inner(
                     .into(),
             );
         } else {
-            let wf_opts = crate::workflow::ValidateOptions {
-                skip_policy_compile: opts.skip_policy_compile,
-            };
-            let wf_res = if ceiling_path.is_some() || ceiling.is_none() {
-                crate::workflow::validate_workflow_file(&wf_path, ceiling_path, &wf_opts)
-                    .map(|(wf_spec, _, r)| (wf_spec, r))
+            let wf_path = if confined {
+                match resolve_contained_path(&trigger_root, trigger_base, wf_rel, "wake.workflow") {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
+                }
             } else {
-                match bee_core::workflow::WorkflowSpec::from_path(&wf_path) {
-                    Ok((wf_spec, wf_dir)) => {
-                        crate::workflow::validate_workflow(&wf_spec, &wf_dir, ceiling, &wf_opts)
-                            .map(|r| (wf_spec, r))
-                    }
-                    Err(e) => Err(vec![e.to_string()]),
-                }
+                Some(spec.resolve_path(wf_rel))
             };
-            match wf_res {
-                Ok((wf_spec, r)) => {
-                    // A trigger wake passes no workflow inputs, so an input the workflow insists
-                    // on can never be supplied and every wake would fail.
-                    for (name, input) in &wf_spec.inputs {
-                        if input.required && input.default.is_none() {
-                            errors.push(format!(
-                                "wake.workflow '{}' requires input '{name}', which has no default; a trigger wake cannot supply workflow inputs",
-                                wf_path.display()
-                            ));
+            if let Some(wf_path) = wf_path {
+                let wf_opts = crate::workflow::ValidateOptions {
+                    skip_policy_compile: opts.skip_policy_compile,
+                };
+                let wf_res = if ceiling_path.is_some() || ceiling.is_none() {
+                    crate::workflow::validate_workflow_file(&wf_path, ceiling_path, &wf_opts)
+                        .map(|(wf_spec, _, r)| (wf_spec, r))
+                } else {
+                    match bee_core::workflow::WorkflowSpec::from_path(&wf_path) {
+                        Ok((wf_spec, wf_dir)) => {
+                            crate::workflow::validate_workflow(&wf_spec, &wf_dir, ceiling, &wf_opts)
+                                .map(|r| (wf_spec, r))
                         }
+                        Err(e) => Err(vec![e.to_string()]),
                     }
-                    workflow_report = Some(r);
-                }
-                Err(wf_errs) => {
-                    for e in wf_errs {
-                        errors.push(format!("wake.workflow '{}' error: {e}", wf_path.display()));
+                };
+                match wf_res {
+                    Ok((wf_spec, r)) => {
+                        // A trigger wake passes no workflow inputs, so an input the workflow insists
+                        // on can never be supplied and every wake would fail.
+                        for (name, input) in &wf_spec.inputs {
+                            if input.required && input.default.is_none() {
+                                errors.push(format!(
+                                    "wake.workflow '{}' requires input '{name}', which has no default; a trigger wake cannot supply workflow inputs",
+                                    wf_path.display()
+                                ));
+                            }
+                        }
+                        workflow_report = Some(r);
+                    }
+                    Err(wf_errs) => {
+                        for e in wf_errs {
+                            errors
+                                .push(format!("wake.workflow '{}' error: {e}", wf_path.display()));
+                        }
                     }
                 }
             }
@@ -289,12 +378,69 @@ fn validate_trigger_inner(
             }
         }
         if let Some(mcp_rel) = &spec.wake.mcp_config {
-            let mcp_path = spec.resolve_path(mcp_rel);
-            if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
-                errors.push(format!(
-                    "wake.mcp_config '{}' error: {e}",
-                    mcp_path.display()
-                ));
+            if confined {
+                errors.push(
+                    "wake.mcp_config is not permitted under a ceiling policy: \
+                     MCP servers run in the harness with host network and credential access"
+                        .into(),
+                );
+            } else {
+                let mcp_path = spec.resolve_path(mcp_rel);
+                if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
+                    errors.push(format!(
+                        "wake.mcp_config '{}' error: {e}",
+                        mcp_path.display()
+                    ));
+                }
+            }
+        }
+        if confined {
+            if let Some(scenario_rel) = &spec.wake.scenario {
+                match resolve_contained_path(
+                    &trigger_root,
+                    trigger_base,
+                    scenario_rel,
+                    "wake.scenario",
+                ) {
+                    Ok(scenario_path) => match crate::scenario::Scenario::from_path(&scenario_path)
+                    {
+                        Ok(scenario) => {
+                            if scenario.mcp.enabled || !scenario.mcp.servers.is_empty() {
+                                errors.push(format!(
+                                    "wake.scenario '{}' configures [mcp], which is not permitted \
+                                     under a ceiling policy: MCP servers run in the harness with \
+                                     host network and credential access",
+                                    scenario_path.display()
+                                ));
+                            }
+                            for skill_root in &scenario.skills {
+                                if let Err(e) = resolve_contained_skill_root(
+                                    &trigger_root,
+                                    &trigger_root,
+                                    skill_root,
+                                    "wake.scenario skills",
+                                ) {
+                                    errors.push(e);
+                                }
+                            }
+                            if !opts.skip_policy_compile {
+                                if let Err(e) = resolve_contained_path(
+                                    &trigger_root,
+                                    &trigger_root,
+                                    &scenario.policy_path,
+                                    "wake.scenario policy",
+                                ) {
+                                    errors.push(e);
+                                }
+                            }
+                        }
+                        Err(e) => errors.push(format!(
+                            "wake.scenario '{}' error: {e}",
+                            scenario_path.display()
+                        )),
+                    },
+                    Err(e) => errors.push(e),
+                }
             }
         }
     }
@@ -305,17 +451,48 @@ fn validate_trigger_inner(
     let mut probe_policy_name = None;
     let mut action_policy_name = None;
     if !opts.skip_policy_compile {
-        let resolver = SystemResolver::current();
-        let probe_path = spec.probe_policy_path();
-        match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver, true) {
-            Ok((name, warns)) => {
-                probe_policy_name = Some(name);
-                warnings.extend(warns);
+        let resolver = match &probe_dirs {
+            Some(dirs) => SystemResolver::with_root(&dirs.policy_root)
+                .unwrap_or_else(|_| SystemResolver::current()),
+            None => SystemResolver::current(),
+        };
+        let probe_path = if confined {
+            match resolve_contained_path(
+                &trigger_root,
+                trigger_base,
+                &spec.probe.policy,
+                "probe.policy",
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
             }
-            Err(errs) => errors.extend(errs),
+        } else {
+            Some(spec.probe_policy_path())
+        };
+        if let Some(probe_path) = probe_path {
+            match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver, true) {
+                Ok((name, warns)) => {
+                    probe_policy_name = Some(name);
+                    warnings.extend(warns);
+                }
+                Err(errs) => errors.extend(errs),
+            }
         }
         if spec.wake.workflow.is_none() {
-            match spec.action_policy_path() {
+            let action_path = if confined && spec.wake.scenario.is_none() {
+                match spec.wake.policy.as_deref() {
+                    Some(rel) => {
+                        resolve_contained_path(&trigger_root, trigger_base, rel, "wake.policy")
+                    }
+                    None => spec.action_policy_path(),
+                }
+            } else {
+                spec.action_policy_path()
+            };
+            match action_path {
                 Ok(action_path) => {
                     match load_and_check_policy(
                         "wake.policy",
@@ -386,9 +563,23 @@ fn probe_mcp_allowlist_errors(mcp_path: &Path, mcp: &crate::mcp::McpPolicy) -> V
 /// `allowed_tools`. Validation makes the same check, but a tick cannot rely on it: the file may
 /// have changed since a long-running `bee trigger watch` validated it.
 pub fn load_probe_mcp_policy(spec: &TriggerSpec) -> Result<crate::mcp::McpPolicy, String> {
+    load_probe_mcp_policy_confined(spec, false)
+}
+
+/// [`load_probe_mcp_policy`] with ceiling confinement: refuses any `probe.mcp_config` when
+/// `has_ceiling` is true, so a long-running `watch` cannot pick up an untrusted MCP config.
+pub fn load_probe_mcp_policy_confined(
+    spec: &TriggerSpec,
+    has_ceiling: bool,
+) -> Result<crate::mcp::McpPolicy, String> {
     let Some(path) = spec.probe_mcp_config_path() else {
         return Ok(crate::mcp::McpPolicy::default());
     };
+    if has_ceiling {
+        return Err("probe.mcp_config is not permitted under a ceiling policy: \
+             MCP servers run in the harness with host network and credential access"
+            .into());
+    }
     let mcp = crate::mcp::McpPolicy::from_path(&path)
         .map_err(|e| format!("probe mcp_config error: {e}"))?;
     let errors = probe_mcp_allowlist_errors(&path, &mcp);

@@ -17,7 +17,7 @@ use crate::workflow::{
 };
 
 use super::cron::CronSchedule;
-use super::probe::{run_probe, ProbeRunConfig, ProbeToolCall};
+use super::probe::{run_probe_with_hooks, ProbeRunConfig, ProbeToolCall};
 use super::spec::TriggerSpec;
 use super::store::{
     DeadLetterEntry, TickHistoryEntry, TickOutcomeKind, TriggerState, TriggerStore,
@@ -819,7 +819,7 @@ where
 /// Execute one trigger tick with the tick lock already held (take it with [`try_lock_tick`]
 /// before building the probe session):
 /// 1. Check cron schedule match and per-minute guard (unless `opts.force` or event trigger).
-/// 2. Run the zero-LLM script probe via [`run_probe`].
+/// 2. Run the zero-LLM script probe via [`run_probe_with_hooks`].
 /// 3. Apply retry backoff, dedup cooldown and sliding rate-window checks.
 /// 4. ONLY if `wake == true` and not suppressed (and not `dry_run`), count the wake against the
 ///    cooldown and rate window, persist that, and then invoke `wake_fn`.
@@ -841,6 +841,38 @@ pub async fn tick_locked<F, Fut>(
     lock: &TickLock,
     probe_registry: &ToolRegistry,
     probe_sandbox: &mut Sandbox,
+    opts: &TickOptions,
+    wake_fn: F,
+) -> Result<TickReport, String>
+where
+    F: FnOnce(WakeContext) -> Fut,
+    Fut: Future<Output = Result<WakeOutcome, String>>,
+{
+    tick_locked_with_hooks(
+        spec,
+        store,
+        lock,
+        probe_registry,
+        probe_sandbox,
+        &[],
+        false,
+        opts,
+        wake_fn,
+    )
+    .await
+}
+
+/// [`tick_locked`] with configured lifecycle hooks for probe tool calls and optional ceiling
+/// confinement for `probe.script_path`.
+#[allow(clippy::too_many_arguments)]
+pub async fn tick_locked_with_hooks<F, Fut>(
+    spec: &TriggerSpec,
+    store: &TriggerStore,
+    lock: &TickLock,
+    probe_registry: &ToolRegistry,
+    probe_sandbox: &mut Sandbox,
+    probe_hooks: &[Box<dyn crate::hooks::LoopHook>],
+    confined: bool,
     opts: &TickOptions,
     wake_fn: F,
 ) -> Result<TickReport, String>
@@ -900,7 +932,7 @@ where
         spec.trigger.rate_window_secs,
     );
     let language = spec.probe_language()?;
-    let source = spec.load_probe_source()?;
+    let source = spec.load_probe_source_confined(confined)?;
     let probe_cfg = ProbeRunConfig {
         trigger_name: spec.trigger.name.clone(),
         language,
@@ -913,7 +945,8 @@ where
         timeout_secs: spec.probe.timeout_secs,
     };
 
-    let probe_result = run_probe(&probe_cfg, probe_registry, probe_sandbox).await;
+    let probe_result =
+        run_probe_with_hooks(&probe_cfg, probe_registry, probe_sandbox, probe_hooks).await;
     state.last_tick_unix = Some(now_unix);
     if is_scheduled && !opts.force {
         // A catch-up tick evaluates an earlier minute; never move the guard backwards.

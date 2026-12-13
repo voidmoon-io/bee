@@ -20,7 +20,7 @@ use crate::sandbox::Sandbox;
 use crate::script::{self, Request, Response};
 use crate::tools::{ToolRegistry, ToolResult};
 
-use super::validate::{load_stage_script, resolve_stage_language};
+use super::validate::{load_stage_script_confined, resolve_stage_language};
 
 /// Default maximum tool calls permitted inside a single deterministic Monty stage.
 pub const DEFAULT_STAGE_MAX_CALLS: u32 = 32;
@@ -67,6 +67,7 @@ pub(crate) async fn run_deterministic_stage_with_hooks(
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
     hooks: &[Box<dyn LoopHook>],
+    confined: bool,
     deadline: Instant,
 ) -> Result<DeterministicStageResult, DeterministicError> {
     let started = Instant::now();
@@ -90,7 +91,7 @@ pub(crate) async fn run_deterministic_stage_with_hooks(
         )
         .await?
     } else {
-        let source = load_stage_script(stage, workflow_dir)
+        let source = load_stage_script_confined(stage, workflow_dir, confined)
             .map_err(|detail| DeterministicError::Script {
                 stage: stage_id.to_string(),
                 detail,

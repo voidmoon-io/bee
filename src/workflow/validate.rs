@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use bee_core::compiler::{AccessMode, CompiledPolicy, FsPrimitive};
 use bee_core::workflow::{effective_agent_tools, StageKind, StageSpec, WorkflowSpec};
 use bee_core::Policy;
 use bee_userspace::{EnforcementPlan, SystemResolver};
@@ -82,8 +83,22 @@ pub fn validate_workflow_rooted(
     let mut agent_stages = Vec::new();
     let mut stage_policies = BTreeMap::new();
 
+    let confined = parent.is_some();
+    let has_any_stage_policy = spec.stages.values().any(|s| s.policy.is_some());
+
     // Load workflow-level MCP configuration if declared (MOON-380).
+    // Under a parent/ceiling policy, the workflow file is untrusted input and must not configure
+    // MCP servers (remote MCP connects from the unsandboxed host harness with `token_env` / OAuth
+    // credentials outside `[policy.network]`, matching `.bee/config.toml`'s user-only `[mcp]` rule).
     let workflow_mcp = match &spec.mcp_config {
+        Some(_) if confined => {
+            errors.push(
+                "workflow mcp_config is not permitted under a parent/ceiling policy: \
+                 MCP servers run in the harness with host network and credential access"
+                    .into(),
+            );
+            None
+        }
         Some(rel) => {
             let mcp_path = resolve_rel(workflow_dir, rel);
             match crate::mcp::McpPolicy::from_path(&mcp_path) {
@@ -108,6 +123,13 @@ pub fn validate_workflow_rooted(
 
         // 0. Load stage-level MCP config if declared (overrides workflow-level, MOON-380).
         let stage_mcp_owned = match &stage.mcp_config {
+            Some(_) if confined => {
+                errors.push(format!(
+                    "stage '{id}' mcp_config is not permitted under a parent/ceiling policy: \
+                     MCP servers run in the harness with host network and credential access"
+                ));
+                None
+            }
             Some(rel) => {
                 let mcp_path = resolve_rel(workflow_dir, rel);
                 match crate::mcp::McpPolicy::from_path(&mcp_path) {
@@ -174,7 +196,7 @@ pub fn validate_workflow_rooted(
         if stage.kind == StageKind::Deterministic {
             match (
                 resolve_stage_language(stage),
-                load_stage_script(stage, workflow_dir),
+                load_stage_script_confined(stage, workflow_dir, confined),
             ) {
                 (Ok(lang), Ok(Some(source))) => {
                     if let Err(e) = crate::script::compile_check(lang, &source) {
@@ -191,18 +213,37 @@ pub fn validate_workflow_rooted(
         }
 
         // 3. Check optional operator agent definition file exists and is readable.
+        //    Under a parent/ceiling policy, confine the path inside `workflow_dir` so an untrusted
+        //    workflow cannot read arbitrary host files into `system_prompt`.
         if let Some(agent_rel) = &stage.agent {
-            let agent_path = resolve_rel(workflow_dir, agent_rel);
-            if !agent_path.is_file() {
-                errors.push(format!(
-                    "stage '{id}' agent definition '{}' does not exist",
-                    agent_path.display()
-                ));
-            } else if let Err(e) = std::fs::read_to_string(&agent_path) {
-                errors.push(format!(
-                    "stage '{id}' agent definition '{}' unreadable: {e}",
-                    agent_path.display()
-                ));
+            let agent_path = if confined {
+                match resolve_contained_path(
+                    workflow_dir,
+                    workflow_dir,
+                    agent_rel,
+                    "agent definition",
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        errors.push(format!("stage '{id}' {e}"));
+                        None
+                    }
+                }
+            } else {
+                Some(resolve_rel(workflow_dir, agent_rel))
+            };
+            if let Some(agent_path) = agent_path {
+                if !agent_path.is_file() {
+                    errors.push(format!(
+                        "stage '{id}' agent definition '{}' does not exist",
+                        agent_path.display()
+                    ));
+                } else if let Err(e) = std::fs::read_to_string(&agent_path) {
+                    errors.push(format!(
+                        "stage '{id}' agent definition '{}' unreadable: {e}",
+                        agent_path.display()
+                    ));
+                }
             }
         }
 
@@ -241,10 +282,61 @@ pub fn validate_workflow_rooted(
             _ => None,
         };
 
+        // 3c. Under a parent/ceiling policy, confine `skill_roots` to the operator's root (and
+        //     forbid protected `.git`/`.bee` or ceiling-denied paths), because discovered skill
+        //     directories are granted `Access::Read` when the stage session is built.
+        if confined {
+            let skill_bound = dirs
+                .as_ref()
+                .map(|d| d.policy_root.as_path())
+                .unwrap_or(workflow_dir);
+            let compiled_parent = parent.and_then(|p| {
+                resolver
+                    .as_ref()
+                    .and_then(|r| p.compile(r).ok())
+                    .or_else(|| {
+                        SystemResolver::with_root(skill_bound)
+                            .ok()
+                            .and_then(|r| p.compile(&r).ok())
+                    })
+            });
+            for raw_root in stage.skill_roots.iter().chain(spec.skill_roots.iter()) {
+                match resolve_contained_skill_root(
+                    skill_bound,
+                    workflow_dir,
+                    raw_root,
+                    "skill_roots",
+                ) {
+                    Ok(resolved) => {
+                        if let Some(compiled) = &compiled_parent {
+                            if path_denied_by_compiled_policy(compiled, &resolved) {
+                                errors.push(format!(
+                                    "stage '{id}' skill_roots '{}' resolves to '{}', which is denied by the parent/ceiling policy",
+                                    raw_root.display(),
+                                    resolved.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(format!("stage '{id}' {e}")),
+                }
+            }
+        }
+
         // 4. Static policy attenuation (`stage_policy ⊆ parent`) and compilation BEFORE any scope.
         let mut effective_stage_policy: Option<Policy> = None;
         if let Some(policy_rel) = &stage.policy {
-            let policy_path = resolve_rel(workflow_dir, policy_rel);
+            let policy_path = if confined {
+                match resolve_contained_path(workflow_dir, workflow_dir, policy_rel, "policy") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(format!("stage '{id}' {e}"));
+                        continue;
+                    }
+                }
+            } else {
+                resolve_rel(workflow_dir, policy_rel)
+            };
             match Policy::from_path(&policy_path) {
                 Ok(stage_pol) => {
                     let effective = match parent {
@@ -286,8 +378,27 @@ pub fn validate_workflow_rooted(
             }
         } else if let Some(ceiling) = parent {
             // Stage inherits the parent ceiling directly (trivially `parent ⊆ parent`).
+            if let Some(resolver) = &resolver {
+                match ceiling.compile(resolver) {
+                    Ok(compiled) => {
+                        if let Err(e) = EnforcementPlan::prepare(&compiled, ceiling.mode.into()) {
+                            errors.push(format!("stage '{id}' enforcement plan error: {e}"));
+                        }
+                    }
+                    Err(e) => errors.push(format!(
+                        "stage '{id}' inherited parent policy '{}' compile error: {e}",
+                        ceiling.name
+                    )),
+                }
+            }
             stage_policies.insert(id.clone(), ceiling.name.clone());
             effective_stage_policy = Some(ceiling.clone());
+        } else if !opts.skip_policy_compile && has_any_stage_policy {
+            errors.push(format!(
+                "stage '{id}' omits `policy` while other stages declare one (and no parent/ceiling \
+                 policy is set); declare `policy` on every stage, pass --policy/--ceiling-policy, \
+                 or pass --host"
+            ));
         }
 
         // 5. Fail closed when SIEM tools are requested under an enforced policy that lacks
@@ -448,6 +559,123 @@ pub fn resolve_rel(base_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Resolve `path` relative to `base_dir` and prove (after canonicalization, resolving symlinks and
+/// `..`) that it stays within `root`. Used whenever a workflow or trigger is bounded by an operator
+/// ceiling policy so an untrusted spec cannot read host files or reference configs outside its root.
+pub fn resolve_contained_path(
+    root: &Path,
+    base_dir: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let root_canon = root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve containment root '{}' for {label}: {e}",
+            root.display()
+        )
+    })?;
+    let raw = resolve_rel(base_dir, path);
+    let resolved = raw.canonicalize().map_err(|e| {
+        format!(
+            "{label} '{}' cannot be resolved inside '{}': {e}",
+            raw.display(),
+            root_canon.display()
+        )
+    })?;
+    if !resolved.starts_with(&root_canon) {
+        return Err(format!(
+            "{label} '{}' resolves to '{}', outside containment root '{}'",
+            path.display(),
+            resolved.display(),
+            root_canon.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolve a `skill_roots` entry confined inside `root` and forbid targeting protected `.git` or
+/// `.bee` directories (which must never be widened to `Access::Read` by an untrusted spec).
+pub fn resolve_contained_skill_root(
+    root: &Path,
+    base_dir: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let root_canon = root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve containment root '{}' for {label}: {e}",
+            root.display()
+        )
+    })?;
+    let resolved = resolve_contained_path(&root_canon, base_dir, path, label)?;
+    if let Ok(rel) = resolved.strip_prefix(&root_canon) {
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if seg == ".git" || seg == ".bee" {
+                    return Err(format!(
+                        "{label} '{}' resolves into protected directory '{}' inside '{}'",
+                        path.display(),
+                        seg.to_string_lossy(),
+                        root_canon.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether `target` (a canonical absolute path) is denied by `compiled`'s filesystem rules.
+pub(crate) fn path_denied_by_compiled_policy(compiled: &CompiledPolicy, target: &Path) -> bool {
+    let target_str = target.to_string_lossy();
+    let target_bytes = target_str.as_bytes();
+    let mut best_prefix: Option<(usize, AccessMode)> = None;
+
+    for prim in &compiled.fs {
+        match prim {
+            FsPrimitive::Prefix {
+                path,
+                subtree,
+                mode,
+            } => {
+                let matches = target_bytes == path.as_slice()
+                    || (*subtree
+                        && target_bytes.starts_with(path)
+                        && target_bytes.get(path.len()) == Some(&b'/'));
+                if matches {
+                    let replace = match best_prefix {
+                        None => true,
+                        Some((best_len, best_mode)) => {
+                            path.len() > best_len
+                                || (path.len() == best_len && *mode == AccessMode::DENY && best_mode != AccessMode::DENY)
+                        }
+                    };
+                    if replace {
+                        best_prefix = Some((path.len(), *mode));
+                    }
+                }
+            }
+            FsPrimitive::Segment { name, mode } if *mode == AccessMode::DENY => {
+                if target.components().any(|c| {
+                    matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().as_bytes() == name.as_slice())
+                }) {
+                    return true;
+                }
+            }
+            FsPrimitive::Postfix { suffix, mode } if *mode == AccessMode::DENY => {
+                if target_bytes.ends_with(suffix) {
+                    return true;
+                }
+            }
+            FsPrimitive::BoundedStar { .. }
+            | FsPrimitive::Segment { .. }
+            | FsPrimitive::Postfix { .. } => {}
+        }
+    }
+
+    matches!(best_prefix, Some((_, AccessMode::DENY)))
+}
+
 /// Resolve which bounded script runtime executes a deterministic stage (`TypeScript` by default;
 /// explicit `language = "python"` or a `.py` `script_file` selects the deprecated Monty fallback).
 pub fn resolve_stage_language(stage: &StageSpec) -> Result<crate::script::ScriptLanguage, String> {
@@ -468,11 +696,25 @@ pub fn resolve_stage_language(stage: &StageSpec) -> Result<crate::script::Script
 
 /// Load a deterministic stage's script source from `script` or `script_file`.
 pub fn load_stage_script(stage: &StageSpec, workflow_dir: &Path) -> Result<Option<String>, String> {
+    load_stage_script_confined(stage, workflow_dir, false)
+}
+
+/// Load a deterministic stage's script source, confining `script_file` inside `workflow_dir`
+/// when `confined` is true (i.e. when a parent/ceiling policy bounds the workflow).
+pub fn load_stage_script_confined(
+    stage: &StageSpec,
+    workflow_dir: &Path,
+    confined: bool,
+) -> Result<Option<String>, String> {
     if let Some(inline) = &stage.script {
         return Ok(Some(inline.clone()));
     }
     if let Some(file) = &stage.script_file {
-        let path = resolve_rel(workflow_dir, file);
+        let path = if confined {
+            resolve_contained_path(workflow_dir, workflow_dir, file, "script_file")?
+        } else {
+            resolve_rel(workflow_dir, file)
+        };
         let src = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read script_file '{}': {e}", path.display()))?;
         return Ok(Some(src));

@@ -40,24 +40,7 @@ async fn tls_through(
         })
         .await
         .unwrap();
-    let auth = {
-        let raw = format!("{call}:{token}");
-        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for c in raw.as_bytes().chunks(3) {
-            let n = (u32::from(c[0]) << 16)
-                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-                | u32::from(*c.get(2).unwrap_or(&0));
-            for i in 0..4 {
-                out.push(if i <= c.len() {
-                    T[((n >> (18 - 6 * i)) & 63) as usize] as char
-                } else {
-                    '='
-                });
-            }
-        }
-        out
-    };
+    let auth = bee::provider::media::base64_encode(format!("{call}:{token}").as_bytes());
     let proxy = SocketAddr::from(([127, 0, 0, 1], s.icpt.port()));
     let mut sock = TcpStream::connect(proxy).await.unwrap();
     sock.write_all(
@@ -93,39 +76,11 @@ async fn tls_through(
 fn roots_from_pem(pem: &str) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-    let der = decode_b64(&b64);
+    let der = bee::provider::media::base64_decode_bounded(&b64, 64 * 1024).unwrap();
     roots
         .add(rustls::pki_types::CertificateDer::from(der))
         .unwrap();
     roots
-}
-
-fn decode_b64(s: &str) -> Vec<u8> {
-    let val = |c: u8| -> u32 {
-        match c {
-            b'A'..=b'Z' => (c - b'A') as u32,
-            b'a'..=b'z' => (c - b'a' + 26) as u32,
-            b'0'..=b'9' => (c - b'0' + 52) as u32,
-            b'+' => 62,
-            _ => 63,
-        }
-    };
-    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        for (i, c) in chunk.iter().enumerate() {
-            n |= val(*c) << (18 - 6 * i);
-        }
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    out
 }
 
 async fn get(tls: &mut tokio_rustls::client::TlsStream<TcpStream>, path: &str) -> String {

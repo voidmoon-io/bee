@@ -24,24 +24,6 @@ async fn session(http: SocketAddr) -> Session {
     .await
 }
 
-fn b64(s: &str) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for c in s.as_bytes().chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                T[((n >> (18 - 6 * i)) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
 /// A forwarded request from "another tool": plain HTTP through the proxy with a credential.
 async fn forwarded(proxy: u16, token: &str, call: &str, port: u16, path: &str) -> String {
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy))
@@ -51,7 +33,7 @@ async fn forwarded(proxy: u16, token: &str, call: &str, port: u16, path: &str) -
         format!(
             "GET http://127.0.0.1:{port}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
              Proxy-Authorization: Basic {}\r\nConnection: close\r\n\r\n",
-            b64(&format!("{call}:{token}"))
+            bee::provider::media::base64_encode(format!("{call}:{token}").as_bytes())
         )
         .as_bytes(),
     )
@@ -483,7 +465,7 @@ async fn a_rule_that_cannot_be_restored_stops_the_proxy() {
                     "GET http://127.0.0.1:{0}/search?q=x HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\
                      Proxy-Authorization: Basic {1}\r\nConnection: close\r\n\r\n",
                     http.port(),
-                    b64(&format!("c_lost:{tok}"))
+                    bee::provider::media::base64_encode(format!("c_lost:{tok}").as_bytes())
                 );
                 let _ = c.write_all(req.as_bytes()).await;
                 let mut buf = Vec::new();

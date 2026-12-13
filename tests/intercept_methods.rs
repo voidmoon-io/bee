@@ -155,24 +155,6 @@ async fn replay_fuzz_and_raw_bytes_cannot_send_another_method() {
 
 // ── Traffic from other tools (bash children) ────────────────────────────────────────────────────
 
-fn b64(s: &str) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for c in s.as_bytes().chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                T[((n >> (18 - 6 * i)) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
 /// A plain-HTTP request from "another tool", through the proxy with a credential.
 async fn forwarded(s: &Session, call: &str, method: &str, port: u16) -> String {
     let token = s
@@ -191,7 +173,7 @@ async fn forwarded(s: &Session, call: &str, method: &str, port: u16) -> String {
         format!(
             "{method} http://127.0.0.1:{port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
              Proxy-Authorization: Basic {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            b64(&format!("{call}:{token}"))
+            bee::provider::media::base64_encode(format!("{call}:{token}").as_bytes())
         )
         .as_bytes(),
     )

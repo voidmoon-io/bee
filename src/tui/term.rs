@@ -137,7 +137,7 @@ impl Drop for RestoreGuard {
 /// where the *local* emulator interprets the escape (with tmux `set-clipboard on`). Best-effort.
 pub fn osc52_copy(text: &str) -> io::Result<()> {
     use std::io::Write;
-    let payload = base64_encode(text.as_bytes()); // tiny inline encoder below — no new dependency
+    let payload = crate::provider::media::base64_encode(text.as_bytes());
     let mut out = io::stdout();
     write!(out, "\x1b]52;c;{payload}\x07")?;
     out.flush()
@@ -163,33 +163,6 @@ pub fn message_from_event(ev: CtEvent) -> Option<Message> {
         },
         _ => None,
     }
-}
-
-/// Minimal standard-base64 encoder (OSC 52 payloads only) — avoids pulling a base64 crate.
-fn base64_encode(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            T[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            T[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]
@@ -254,14 +227,5 @@ mod tests {
         assert!(message_from_event(ev(MouseEventKind::Moved, 1, 2)).is_none());
         assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Right), 1, 2)).is_none());
         assert!(message_from_event(ev(MouseEventKind::Down(MouseButton::Middle), 1, 2)).is_none());
-    }
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
     }
 }

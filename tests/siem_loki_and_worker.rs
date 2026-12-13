@@ -350,6 +350,7 @@ async fn loki_adapter_queries_maps_errors_and_never_leaks_credentials() {
         }],
         any_of: vec![],
         none_of: vec![],
+        condition: None,
         threshold: 1,
         window_secs: 300,
         group_by: vec![],

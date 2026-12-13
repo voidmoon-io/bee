@@ -29,7 +29,8 @@ use crate::siem::{
     replay_rule_multi, AlertRecord, CouldNotRunKind, CoverageRecord, CoverageState, DetectionRule,
     FieldMappingRef, FieldMappingSpec, JoinKind, JoinMeta, Observation, ObservationFilter,
     ObservationId, QueryFilter, QueryPolicyContext, QueryRow, QueryWindow, RuleReplayVerdict,
-    RuleTestRecord, TelemetryOutcome, TypedQuery,
+    RuleTestRecord, TelemetryOutcome, TypedQuery, ALERT_OBSERVATION_SOURCE, ALERT_RULE_ID_FIELD,
+    ALERT_STARTS_AT_FIELD, ALERT_STATE_FIELD,
 };
 use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
 
@@ -431,6 +432,16 @@ impl Tool for SiemQuery {
             Ok(rt) => rt,
             Err(r) => return r,
         };
+        // Reserved for `siem_alerts`: `siem_coverage` trusts the `alert.*` fields of an observation
+        // recorded under this source, so a telemetry query must never be able to record one.
+        if args.source == ALERT_OBSERVATION_SOURCE {
+            return ToolResult::invalid_args(
+                self.name(),
+                format!(
+                    "source '{ALERT_OBSERVATION_SOURCE}' is reserved for `siem_alerts` and cannot be queried"
+                ),
+            );
+        }
         let (backend_name, backend) = match select_backend(rt, args.backend.as_deref()) {
             Ok(b) => b,
             Err(r) => return r,
@@ -1125,6 +1136,10 @@ fn detection_rule_json_schema() -> serde_json::Value {
             "all_of": { "type": "array", "items": filter_schema },
             "any_of": { "type": "array", "items": filter_schema },
             "none_of": { "type": "array", "items": filter_schema },
+            "condition": {
+                "type": "object",
+                "description": "Optional boolean expression ANDed with `all_of` / `any_of` / `none_of`, for conditions they cannot express (nested OR groups, negated AND). An expression is exactly one of `{\"all\": [expr, ...]}`, `{\"any\": [expr, ...]}`, `{\"not\": expr}` or `{\"pred\": {\"field\": ..., \"op\": ..., \"value\": ...}}`."
+            },
             "threshold": { "type": "integer", "minimum": 1, "description": "Minimum matching rows (or per-group rows when `group_by` is set; default 1)." },
             "window_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Alert window in seconds (default 300)." },
             "group_by": {
@@ -1621,11 +1636,11 @@ impl Tool for SiemCoverage {
                     },
                     "alert_observation_id": {
                         "type": "string",
-                        "description": "Optional observation id from `siem_alerts` or an alert source that fired on the action."
+                        "description": "Optional observation id from `siem_alerts` (an observation from `siem_query` is refused). It counts only through firing alerts raised by the rule named in `rule_test_receipt_id` (matching `alert.rule_id`) that started inside the positive observation's query window; silenced, inhibited, closed and unrelated alerts are ignored. A live alert verifies the detection only when the rule also matched the action in replay; if replay says `missed` or `noisy`, the state stays `telemetry_only` and `assessment.disagreement` says why."
                     },
                     "rule_test_receipt_id": {
                         "type": "string",
-                        "description": "Optional receipt id (`sha256:...`) from `siem_rule_test` over the same positive observation."
+                        "description": "Optional receipt id (`sha256:...`) from `siem_rule_test` over the same positive observation. Required for `alert_observation_id` to count, because it names the rule under test."
                     },
                     "mitre_techniques": {
                         "type": "array",
@@ -2479,10 +2494,10 @@ impl Tool for SiemAlerts {
             call_id,
             action_receipt_id: args.action_receipt_id.clone(),
             backend: backend_name.clone(),
-            source: "_alerts".to_string(),
+            source: ALERT_OBSERVATION_SOURCE.to_string(),
             query: TypedQuery {
                 backend: backend_name.clone(),
-                source: "_alerts".to_string(),
+                source: ALERT_OBSERVATION_SOURCE.to_string(),
                 filters: Vec::new(),
                 window: obs_window,
                 limit,
@@ -2519,12 +2534,17 @@ fn alert_to_query_row(alert: &AlertRecord, fallback_ts: &str) -> QueryRow {
     let mut fields = BTreeMap::new();
     fields.insert("alert.id".into(), json!(alert.id));
     fields.insert("alert.name".into(), json!(alert.name));
-    fields.insert("alert.state".into(), json!(alert.state));
+    fields.insert(ALERT_STATE_FIELD.into(), json!(alert.state));
     if let Some(sev) = &alert.severity {
         fields.insert("alert.severity".into(), json!(sev));
     }
     if let Some(rid) = &alert.rule_id {
-        fields.insert("alert.rule_id".into(), json!(rid));
+        fields.insert(ALERT_RULE_ID_FIELD.into(), json!(rid));
+    }
+    // Only a start time the backend reported: `siem_coverage` uses it to place the alert in the
+    // action's window, and the fallback row timestamp below is the query time, not evidence.
+    if let Some(started) = &alert.starts_at {
+        fields.insert(ALERT_STARTS_AT_FIELD.into(), json!(started));
     }
     for (k, v) in &alert.labels {
         fields.insert(format!("labels.{k}"), json!(v));
@@ -2538,7 +2558,7 @@ fn alert_to_query_row(alert: &AlertRecord, fallback_ts: &str) -> QueryRow {
         .unwrap_or_else(|| fallback_ts.to_string());
     let raw_line = serde_json::to_string(alert).unwrap_or_default();
     QueryRow {
-        source: "_alerts".to_string(),
+        source: ALERT_OBSERVATION_SOURCE.to_string(),
         timestamp,
         fields,
         raw_line,

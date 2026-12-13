@@ -468,6 +468,7 @@ async fn host_repl_session_enables_builtin_subagents_and_delegates_without_polic
         operator: Operator::autonomous(Arc::new(NullOutput)),
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: Default::default(),
     };
 
     let mut built = build(spec, &|_| {}).await.expect("host session builds");
@@ -610,6 +611,7 @@ async fn policy_scoped_session_still_attenuates_builtin_agents() {
         operator: Operator::autonomous(Arc::new(NullOutput)),
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: Default::default(),
     };
 
     let mut built = build(spec, &|_| {}).await.expect("ro session builds");

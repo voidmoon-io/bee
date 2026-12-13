@@ -638,6 +638,16 @@ pub fn resolve_siem(
     Ok(m.siem)
 }
 
+/// Resolve `[hooks]` across discovered configuration files without requiring `[provider]`
+/// (for deterministic-only workflows and triggers that still enforce `[[hooks.deny]]` and
+/// operator-only `[[hooks.commands]]`).
+pub fn resolve_hooks(cwd: &Path, flags: &Flags) -> Result<bee::hooks::HooksConfig, ResolveError> {
+    let layers = file::discover(cwd, flags.config.as_deref())?;
+    let m = Merged::build(&layers, flags);
+    m.hooks.validate().map_err(ResolveError::Hooks)?;
+    Ok(m.hooks)
+}
+
 /// Pure core of [`resolve_credits`] over already-discovered layers.
 pub fn resolve_credits_from_layers(
     layers: &[Layer],

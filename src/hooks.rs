@@ -525,18 +525,160 @@ fn event_payload<'a>(
     }
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> Result<(Vec<u8>, bool), std::io::Error> {
-    let mut buf = Vec::new();
-    let mut capped = reader.take((limit + 1) as u64);
-    capped.read_to_end(&mut buf).await?;
-    let overflow = buf.len() > limit;
-    if overflow {
-        buf.truncate(limit);
+/// RAII owner for a [`CommandHook`] subprocess. Puts the child in its own process group on Unix
+/// so a timeout, stdout overflow, or future cancellation kills the entire process tree (including
+/// grandchildren) and reaps the child before returning.
+struct HookChildGuard {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    reaped: bool,
+}
+
+impl HookChildGuard {
+    fn spawn(cmd: &mut tokio::process::Command, program: &str) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and touches no Rust state.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("hook '{program}' failed to start: {e}"))?;
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            reaped: false,
+        })
     }
-    Ok((buf, overflow))
+
+    fn signal_kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: `pgid` belongs to this unreaped child's process group (cannot be recycled
+            // until the group leader is reaped).
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        Ok(status)
+    }
+
+    async fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.signal_kill();
+        if tokio::time::timeout(Duration::from_secs(1), self.child.wait())
+            .await
+            .is_ok()
+        {
+            self.reaped = true;
+            #[cfg(unix)]
+            {
+                self.pgid = None;
+            }
+        }
+    }
+}
+
+impl Drop for HookChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.signal_kill();
+            if self.child.try_wait().ok().flatten().is_some() {
+                self.reaped = true;
+                #[cfg(unix)]
+                {
+                    self.pgid = None;
+                }
+            }
+        }
+    }
+}
+
+async fn write_stdin_all(
+    mut stdin: tokio::process::ChildStdin,
+    input: &[u8],
+    program: &str,
+) -> Result<(), String> {
+    if let Err(e) = stdin.write_all(input).await {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("hook '{program}' stdin error: {e}"));
+        }
+    }
+    drop(stdin);
+    Ok(())
+}
+
+/// Read up to `limit` bytes from stdout, failing fast as soon as a byte past `limit` arrives so a
+/// chatty or runaway hook never blocks waiting for timeout.
+async fn read_stdout_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    program: &str,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut capped = (&mut reader).take((limit + 1) as u64);
+    capped
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("hook '{program}' stdout read error: {e}"))?;
+    if buf.len() > limit {
+        return Err(format!("hook '{program}' stdout exceeded {limit} bytes"));
+    }
+    Ok(buf)
+}
+
+/// Read stderr while keeping at most `limit` bytes in memory and draining any excess until EOF so
+/// a hook writing verbose diagnostics never deadlocks on a full pipe buffer.
+async fn read_stderr_bounded_drain<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    program: &str,
+) -> Result<Vec<u8>, String> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("hook '{program}' stderr read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < limit {
+            let take = (limit - kept.len()).min(n);
+            kept.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(kept)
 }
 
 #[async_trait::async_trait]
@@ -561,50 +703,50 @@ impl LoopHook for CommandHook {
             ));
         };
 
+        let mut cmd = tokio::process::Command::new(&self.program);
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for var in &self.strip_env {
+            cmd.env_remove(var);
+        }
+        let mut guard = match HookChildGuard::spawn(&mut cmd, &self.program) {
+            Ok(g) => g,
+            Err(reason) => return Flow::Terminate(reason),
+        };
+
         let run = async {
-            let mut cmd = tokio::process::Command::new(&self.program);
-            cmd.args(&self.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            for var in &self.strip_env {
-                cmd.env_remove(var);
-            }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("hook '{}' failed to start: {e}", self.program))?;
-
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(e) = stdin.write_all(&input_bytes).await {
-                    if e.kind() != std::io::ErrorKind::BrokenPipe {
-                        return Err(format!("hook '{}' stdin error: {e}", self.program));
-                    }
-                }
-                drop(stdin);
-            }
-
-            let mut stdout_pipe = child
+            let stdin_pipe = guard
+                .child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("hook '{}' missing stdin pipe", self.program))?;
+            let stdout_pipe = guard
+                .child
                 .stdout
                 .take()
                 .ok_or_else(|| format!("hook '{}' missing stdout pipe", self.program))?;
-            let mut stderr_pipe = child
+            let stderr_pipe = guard
+                .child
                 .stderr
                 .take()
                 .ok_or_else(|| format!("hook '{}' missing stderr pipe", self.program))?;
 
-            let (out_res, err_res, status_res) = tokio::join!(
-                read_bounded(&mut stdout_pipe, MAX_HOOK_OUTPUT_BYTES),
-                read_bounded(&mut stderr_pipe, MAX_HOOK_OUTPUT_BYTES),
-                child.wait()
-            );
+            // Drive stdin, stdout, and stderr concurrently so large event payloads (>64 KiB) or
+            // verbose stderr diagnostics never deadlock against OS pipe buffers, and stdout
+            // overflows fail fast.
+            let ((), stdout, stderr) = tokio::try_join!(
+                write_stdin_all(stdin_pipe, &input_bytes, &self.program),
+                read_stdout_capped(stdout_pipe, MAX_HOOK_OUTPUT_BYTES, &self.program),
+                read_stderr_bounded_drain(stderr_pipe, MAX_HOOK_OUTPUT_BYTES, &self.program),
+            )?;
 
-            let (stdout, stdout_overflow) =
-                out_res.map_err(|e| format!("hook '{}' stdout read error: {e}", self.program))?;
-            let (stderr, _) =
-                err_res.map_err(|e| format!("hook '{}' stderr read error: {e}", self.program))?;
-            let status =
-                status_res.map_err(|e| format!("hook '{}' wait error: {e}", self.program))?;
+            let status = guard
+                .wait()
+                .await
+                .map_err(|e| format!("hook '{}' wait error: {e}", self.program))?;
 
             if !status.success() {
                 let err_preview = String::from_utf8_lossy(&stderr);
@@ -615,12 +757,6 @@ impl LoopHook for CommandHook {
                     format!(": {err_line}")
                 };
                 return Err(format!("hook '{}' failed ({status}){detail}", self.program));
-            }
-            if stdout_overflow {
-                return Err(format!(
-                    "hook '{}' stdout exceeded {MAX_HOOK_OUTPUT_BYTES} bytes",
-                    self.program
-                ));
             }
             let text = std::str::from_utf8(&stdout)
                 .map_err(|_| format!("hook '{}' produced non-UTF-8 stdout", self.program))?
@@ -657,12 +793,18 @@ impl LoopHook for CommandHook {
 
         match tokio::time::timeout(self.timeout, run).await {
             Ok(Ok(flow)) => flow,
-            Ok(Err(reason)) => Flow::Terminate(reason),
-            Err(_) => Flow::Terminate(format!(
-                "hook '{}' timed out after {}s",
-                self.program,
-                self.timeout.as_secs()
-            )),
+            Ok(Err(reason)) => {
+                guard.kill_and_reap().await;
+                Flow::Terminate(reason)
+            }
+            Err(_) => {
+                guard.kill_and_reap().await;
+                Flow::Terminate(format!(
+                    "hook '{}' timed out after {}s",
+                    self.program,
+                    self.timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -1006,6 +1148,143 @@ mod tests {
         assert_eq!(
             dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await,
             Dispatch::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn command_hook_handles_large_stdin_and_large_stderr_without_deadlock() {
+        // Payload larger than the 64 KiB OS pipe buffer: sequential stdin write before reading
+        // stdout/stderr would deadlock if the hook writes >64 KiB to stderr before draining stdin.
+        let big_arg = "x".repeat(200 * 1024);
+        let tc = call("write_file", serde_json::json!({"content": big_arg}));
+
+        let cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    // Write 192 KiB to stderr BEFORE reading stdin, then drain stdin and continue.
+                    "dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'e' >&2; \
+                     cat >/dev/null; \
+                     printf '{\"action\":\"continue\"}'"
+                        .into(),
+                ],
+                tool: None,
+                timeout_secs: Some(10),
+            }],
+        };
+        let hooks = cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert_eq!(d, Dispatch::default(), "unexpected hook flow: {d:?}");
+
+        // Large stderr on non-zero exit must still preserve the beginning of stderr and fail
+        // cleanly without hanging until timeout.
+        let err_cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'first-diagnostic-line\\n' >&2; \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'z' >&2; \
+                     exit 3"
+                        .into(),
+                ],
+                tool: None,
+                timeout_secs: Some(10),
+            }],
+        };
+        let hooks = err_cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("first-diagnostic-line")),
+            "{d:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_hook_fails_fast_on_stdout_overflow() {
+        let tc = call("bash", serde_json::json!({"command": "echo hi"}));
+        let cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    // Unbounded stdout stream: must fail fast with overflow rather than waiting
+                    // for the 15s timeout.
+                    "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                ],
+                tool: None,
+                timeout_secs: Some(15),
+            }],
+        };
+        let hooks = cfg.build_hooks(&[]).unwrap();
+        let started = std::time::Instant::now();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("stdout exceeded")),
+            "{d:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stdout overflow should fail fast, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_hook_timeout_kills_grandchild_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let tc = call("bash", serde_json::json!({"command": "echo hi"}));
+        let script = format!(
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+            pid_file.display()
+        );
+        let cfg = HooksConfig {
+            deny: Vec::new(),
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                tool: None,
+                timeout_secs: Some(1),
+            }],
+        };
+        let hooks = cfg.build_hooks(&[]).unwrap();
+        let d = dispatch(&hooks, &StepEvent::BeforeToolCall(&tc)).await;
+        assert!(
+            d.terminate
+                .as_deref()
+                .is_some_and(|m| m.contains("timed out")),
+            "{d:?}"
+        );
+        let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
+        let grandchild_pid: i32 = pid_text.trim().parse().expect("valid pid");
+        // Give the kernel a brief moment to finish reaping/signaling the process group.
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: `kill(pid, 0)` only probes process existence.
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !alive,
+            "grandchild process {grandchild_pid} survived hook timeout"
         );
     }
 }

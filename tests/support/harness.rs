@@ -112,6 +112,7 @@ impl Session {
             operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
             prebuilt_sandbox: None,
             models: Default::default(),
+            hooks: Default::default(),
         };
         edit(&mut spec);
         let hosts = names

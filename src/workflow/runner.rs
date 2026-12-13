@@ -37,7 +37,7 @@ use crate::spend::SpendCap;
 use crate::tools::ToolRegistry;
 use crate::transcript::{EpisodeStatus, EpisodeTranscript};
 
-use super::deterministic::run_deterministic_stage;
+use super::deterministic::run_deterministic_stage_with_hooks;
 use super::store::{
     ForeachItemRecord, StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus,
     WorkflowStore,
@@ -174,6 +174,8 @@ pub struct LiveAgentExecutor {
     pub context: crate::context::ContextInputs,
     /// Effective configuration `[stuck]` defaults below workflow/stage overrides (MOON-380).
     pub stuck: crate::stuck::StuckConfig,
+    /// Configured lifecycle hooks (`[[hooks.deny]]` and operator-only `[[hooks.commands]]`).
+    pub hooks: crate::hooks::HooksConfig,
     pub siem_scope_advisory: bool,
     pub http_scope_advisory: bool,
 }
@@ -193,9 +195,16 @@ impl LiveAgentExecutor {
             siem: Default::default(),
             context: Default::default(),
             stuck: Default::default(),
+            hooks: Default::default(),
             siem_scope_advisory: false,
             http_scope_advisory: false,
         }
+    }
+
+    /// Attach configured lifecycle hooks (`[hooks]`) to every agent stage this executor runs.
+    pub fn with_hooks(mut self, hooks: crate::hooks::HooksConfig) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Resolve the model to run for `stage` from `[providers]` aliases without embedding
@@ -345,6 +354,7 @@ impl AgentStageExecutor for LiveAgentExecutor {
             operator,
             prebuilt_sandbox: None,
             models: self.models.clone(),
+            hooks: self.hooks.clone(),
         };
 
         let mut built = crate::session::build(spec, &|_| {})
@@ -354,6 +364,7 @@ impl AgentStageExecutor for LiveAgentExecutor {
         scenario.system_prompt = built.system_prompt.clone();
 
         let opts = LoopOptions {
+            escalation: built.escalation.take(),
             budget: Some(input.shared_budget.clone()),
             spend: input.spend_cap.clone(),
             metrics: Recorder::new(
@@ -557,6 +568,8 @@ pub struct WorkflowRunOptions {
     pub strip_env: Vec<String>,
     /// Operator `[siem]` config inherited from effective configuration (MOON-380).
     pub siem: crate::siem_config::SiemConfig,
+    /// Configured lifecycle hooks (`[[hooks.deny]]` and operator-only `[[hooks.commands]]`).
+    pub hooks: crate::hooks::HooksConfig,
     pub siem_scope_advisory: bool,
     pub http_scope_advisory: bool,
     /// Optional trigger context when woken by a `wake.workflow` trigger (MOON-381).
@@ -585,6 +598,7 @@ impl Default for WorkflowRunOptions {
             enforcement: crate::session::Enforcement::Host,
             strip_env: Vec::new(),
             siem: Default::default(),
+            hooks: Default::default(),
             siem_scope_advisory: false,
             http_scope_advisory: false,
             trigger_context: None,
@@ -893,9 +907,21 @@ async fn run_single_stage(
     match stage.kind {
         StageKind::Deterministic => {
             let result = if let Some(reg) = &opts.deterministic_registry {
+                let mut hook_strip_env = opts.strip_env.clone();
+                for var in opts.siem.credential_env_vars() {
+                    if !hook_strip_env.contains(&var) {
+                        hook_strip_env.push(var);
+                    }
+                }
+                let stage_hooks = opts.hooks.build_hooks(&hook_strip_env).map_err(|e| {
+                    WorkflowRunError::Stage {
+                        stage: stage_id.to_string(),
+                        detail: format!("invalid [hooks]: {e}"),
+                    }
+                })?;
                 let mut sandbox = Sandbox::host(opts.strip_env.clone());
                 sandbox.set_cwd(Some(stage_workdir.clone()));
-                run_deterministic_stage(
+                run_deterministic_stage_with_hooks(
                     &spec.name,
                     stage_id,
                     stage,
@@ -906,6 +932,7 @@ async fn run_single_stage(
                     foreach_item,
                     reg.as_ref(),
                     &mut sandbox,
+                    &stage_hooks,
                     deadline,
                 )
                 .await
@@ -924,7 +951,11 @@ async fn run_single_stage(
                     stage: stage_id.to_string(),
                     detail,
                 })?;
-                let res = run_deterministic_stage(
+                let stage_hooks = built
+                    .escalation
+                    .as_ref()
+                    .map_or(&[][..], |e| e.hooks.as_slice());
+                let res = run_deterministic_stage_with_hooks(
                     &spec.name,
                     stage_id,
                     stage,
@@ -935,6 +966,7 @@ async fn run_single_stage(
                     foreach_item,
                     &built.registry,
                     &mut built.sandbox,
+                    stage_hooks,
                     deadline,
                 )
                 .await;
@@ -1211,6 +1243,7 @@ async fn run_foreach_stage(
             enforcement: opts.enforcement,
             strip_env: opts.strip_env.clone(),
             siem: opts.siem.clone(),
+            hooks: opts.hooks.clone(),
             siem_scope_advisory: opts.siem_scope_advisory,
             http_scope_advisory: opts.http_scope_advisory,
             trigger_context: opts.trigger_context.clone(),
@@ -1447,6 +1480,7 @@ async fn build_deterministic_session(
         operator,
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: opts.hooks.clone(),
     };
     let mut built = crate::session::build(spec, &|_| {})
         .await

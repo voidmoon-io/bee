@@ -50,6 +50,7 @@ fn spec(entry: EntryPoint) -> SessionSpec {
         operator: Operator::autonomous(Arc::new(NullOutput)),
         prebuilt_sandbox: None,
         models: Default::default(),
+        hooks: Default::default(),
     }
 }
 

@@ -1571,6 +1571,8 @@ pub struct EpisodeOptions {
     pub breaker: crate::breaker::BreakerConfig,
     /// Optional advisory judge for the circuit breaker's Check step (MOON-334).
     pub judge: Option<std::sync::Arc<dyn crate::breaker::Judge>>,
+    /// Configured lifecycle hooks (`[[hooks.deny]]` and operator-only `[[hooks.commands]]`).
+    pub hooks: crate::hooks::HooksConfig,
 }
 
 impl std::fmt::Debug for EpisodeOptions {
@@ -1590,6 +1592,7 @@ impl std::fmt::Debug for EpisodeOptions {
             .field("extra_strip_env", &self.extra_strip_env)
             .field("breaker", &self.breaker)
             .field("judge", &self.judge.is_some())
+            .field("hooks", &self.hooks)
             .finish()
     }
 }
@@ -1918,6 +1921,7 @@ pub(crate) fn spec_from_scenario(
         operator,
         prebuilt_sandbox: None,
         models: eopts.models.clone(),
+        hooks: eopts.hooks.clone(),
     }
 }
 

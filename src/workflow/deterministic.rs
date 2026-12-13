@@ -14,10 +14,11 @@ use bee_core::workflow::{check_output_schema, resolve_json_field, StageSpec, Sta
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::hooks::{self, LoopHook, StepEvent};
 use crate::provider::ToolCall;
 use crate::sandbox::Sandbox;
 use crate::script::{self, Request, Response};
-use crate::tools::ToolRegistry;
+use crate::tools::{ToolRegistry, ToolResult};
 
 use super::validate::{load_stage_script, resolve_stage_language};
 
@@ -66,6 +67,40 @@ pub async fn run_deterministic_stage(
     sandbox: &mut Sandbox,
     deadline: Instant,
 ) -> Result<DeterministicStageResult, DeterministicError> {
+    run_deterministic_stage_with_hooks(
+        workflow_name,
+        stage_id,
+        stage,
+        workflow_dir,
+        prior_outputs,
+        workflow_inputs,
+        trigger_payload,
+        foreach_item,
+        registry,
+        sandbox,
+        &[],
+        deadline,
+    )
+    .await
+}
+
+/// Execute a `kind = "deterministic"` stage with **zero LLM calls**, enforcing configured
+/// `BeforeToolCall` and `AfterToolResult` lifecycle hooks on every tool invocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_deterministic_stage_with_hooks(
+    workflow_name: &str,
+    stage_id: &str,
+    stage: &StageSpec,
+    workflow_dir: &Path,
+    prior_outputs: &BTreeMap<String, Value>,
+    workflow_inputs: &BTreeMap<String, Value>,
+    trigger_payload: Option<&Value>,
+    foreach_item: Option<&Value>,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
+    deadline: Instant,
+) -> Result<DeterministicStageResult, DeterministicError> {
     let started = Instant::now();
     let stage_timeout = stage.timeout_secs.unwrap_or(DEFAULT_STAGE_TIMEOUT_SECS);
     let stage_deadline = deadline.min(started + Duration::from_secs(stage_timeout));
@@ -81,6 +116,7 @@ pub async fn run_deterministic_stage(
             foreach_item,
             registry,
             sandbox,
+            hooks,
             stage_deadline,
             stage_timeout,
         )
@@ -111,6 +147,7 @@ pub async fn run_deterministic_stage(
             foreach_item,
             registry,
             sandbox,
+            hooks,
             stage_deadline,
             stage_timeout,
         )
@@ -136,6 +173,88 @@ pub async fn run_deterministic_stage(
     })
 }
 
+async fn execute_tool_with_hooks(
+    stage_id: &str,
+    call: &ToolCall,
+    registry: &ToolRegistry,
+    sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
+    deadline: Instant,
+    timeout_secs: u64,
+) -> Result<ToolResult, DeterministicError> {
+    let remaining_or_timeout = || {
+        let now = Instant::now();
+        if now >= deadline {
+            Err(DeterministicError::Timeout {
+                stage: stage_id.to_string(),
+                secs: timeout_secs,
+            })
+        } else {
+            Ok(deadline.saturating_duration_since(now))
+        }
+    };
+
+    if !hooks.is_empty() {
+        let remaining = remaining_or_timeout()?;
+        let before = tokio::time::timeout(
+            remaining,
+            hooks::dispatch(hooks, &StepEvent::BeforeToolCall(call)),
+        )
+        .await
+        .map_err(|_| DeterministicError::Timeout {
+            stage: stage_id.to_string(),
+            secs: timeout_secs,
+        })?;
+        if let Some(reason) = before.terminate {
+            return Err(DeterministicError::Script {
+                stage: stage_id.to_string(),
+                detail: reason,
+            });
+        }
+        if let Some(reason) = before.deny {
+            return Ok(ToolResult::refused_by_hook(&reason));
+        }
+    }
+
+    let remaining = remaining_or_timeout()?;
+    let res = tokio::time::timeout(remaining, registry.execute(call, sandbox))
+        .await
+        .map_err(|_| DeterministicError::Timeout {
+            stage: stage_id.to_string(),
+            secs: timeout_secs,
+        })?;
+    sandbox.settle().await;
+
+    if !hooks.is_empty() {
+        let audit = sandbox.drain_audit(None);
+        let remaining = remaining_or_timeout()?;
+        let after = tokio::time::timeout(
+            remaining,
+            hooks::dispatch(
+                hooks,
+                &StepEvent::AfterToolResult {
+                    call,
+                    result: &res,
+                    audit: &audit,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| DeterministicError::Timeout {
+            stage: stage_id.to_string(),
+            secs: timeout_secs,
+        })?;
+        if let Some(reason) = after.terminate.or(after.deny) {
+            return Err(DeterministicError::Script {
+                stage: stage_id.to_string(),
+                detail: reason,
+            });
+        }
+    }
+
+    Ok(res)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_direct_tool(
     stage_id: &str,
@@ -147,6 +266,7 @@ async fn run_direct_tool(
     foreach_item: Option<&Value>,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
     deadline: Instant,
     timeout_secs: u64,
 ) -> Result<(StageStatus, Value, u32), DeterministicError> {
@@ -154,13 +274,6 @@ async fn run_direct_tool(
         return Err(DeterministicError::DisallowedTool {
             stage: stage_id.to_string(),
             tool: tool_name.to_string(),
-        });
-    }
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(DeterministicError::Timeout {
-            stage: stage_id.to_string(),
-            secs: timeout_secs,
         });
     }
     let args = raw_args
@@ -180,14 +293,16 @@ async fn run_direct_tool(
         arguments: args,
         signature: None,
     };
-    let remaining = deadline.saturating_duration_since(now);
-    let result = tokio::time::timeout(remaining, registry.execute(&call, sandbox))
-        .await
-        .map_err(|_| DeterministicError::Timeout {
-            stage: stage_id.to_string(),
-            secs: timeout_secs,
-        })?;
-    sandbox.settle().await;
+    let result = execute_tool_with_hooks(
+        stage_id,
+        &call,
+        registry,
+        sandbox,
+        hooks,
+        deadline,
+        timeout_secs,
+    )
+    .await?;
 
     let parsed = serde_json::from_str::<Value>(&result.content).unwrap_or_else(|_| {
         json!({
@@ -216,6 +331,7 @@ async fn run_script_stage(
     foreach_item: Option<&Value>,
     registry: &ToolRegistry,
     sandbox: &mut Sandbox,
+    hooks: &[Box<dyn LoopHook>],
     deadline: Instant,
     timeout_secs: u64,
 ) -> Result<(StageStatus, Value, u32), DeterministicError> {
@@ -307,14 +423,16 @@ async fn run_script_stage(
                     arguments,
                     signature: None,
                 };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let res = tokio::time::timeout(remaining, registry.execute(&call, sandbox))
-                    .await
-                    .map_err(|_| DeterministicError::Timeout {
-                        stage: stage_id.to_string(),
-                        secs: timeout_secs,
-                    })?;
-                sandbox.settle().await;
+                let res = execute_tool_with_hooks(
+                    stage_id,
+                    &call,
+                    registry,
+                    sandbox,
+                    hooks,
+                    deadline,
+                    timeout_secs,
+                )
+                .await?;
                 let result = crate::tools::runtime::format_codemode_result(&res);
                 request = Request::Resume {
                     snapshot,
@@ -346,14 +464,16 @@ async fn run_script_stage(
                         arguments,
                         signature: None,
                     };
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let res = tokio::time::timeout(remaining, registry.execute(&call, sandbox))
-                        .await
-                        .map_err(|_| DeterministicError::Timeout {
-                            stage: stage_id.to_string(),
-                            secs: timeout_secs,
-                        })?;
-                    sandbox.settle().await;
+                    let res = execute_tool_with_hooks(
+                        stage_id,
+                        &call,
+                        registry,
+                        sandbox,
+                        hooks,
+                        deadline,
+                        timeout_secs,
+                    )
+                    .await?;
                     results.push(crate::tools::runtime::format_codemode_result(&res));
                 }
                 request = Request::Resume {

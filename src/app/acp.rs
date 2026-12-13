@@ -206,10 +206,6 @@ impl SessionFactory for Factory {
                 strip_env.push(var.clone());
             }
         }
-        let configured_hooks = cfg
-            .hooks
-            .build_hooks(&strip_env)
-            .map_err(|e| format!("invalid [hooks]: {e}"))?;
 
         let system_prompt = cfg
             .system
@@ -237,6 +233,7 @@ impl SessionFactory for Factory {
             operator: req.operator,
             prebuilt_sandbox: None,
             models: model.models.clone(),
+            hooks: cfg.hooks.clone(),
         };
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let report = |line: &str| {
@@ -244,9 +241,6 @@ impl SessionFactory for Factory {
             lines.lock().expect("report").push(line.to_string());
         };
         let mut built = self.build(spec, &report).await?;
-        if let Some(esc) = built.escalation.as_mut() {
-            esc.hooks.extend(configured_hooks);
-        }
         notices.extend(lines.into_inner().expect("report"));
 
         let context_inputs = bee::context::ContextInputs {

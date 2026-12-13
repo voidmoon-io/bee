@@ -253,7 +253,7 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             .any(|t| bee::tools::SIEM_TOOLS.contains(&t.as_str()))
     });
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (agent_executor, strip_env, delegation_max_concurrent, siem) = if has_agent_stage {
+    let (agent_executor, strip_env, delegation_max_concurrent, siem, hooks) = if has_agent_stage {
         let flags = Flags {
             config: args.config.clone(),
             provider: args.provider.clone(),
@@ -290,6 +290,7 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         } else {
             Default::default()
         };
+        let hooks_cfg = cfg.hooks.clone();
         let exec: Arc<dyn bee::workflow::AgentStageExecutor> = Arc::new(LiveAgentExecutor {
             model: Arc::from(built.model),
             models: built.models,
@@ -299,17 +300,18 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             siem: siem_cfg.clone(),
             context: context_inputs,
             stuck: cfg.stuck,
+            hooks: hooks_cfg.clone(),
             siem_scope_advisory: args.siem_scope_advisory,
             http_scope_advisory: args.http_scope_advisory,
         });
-        (Some(exec), strip, max_conc, siem_cfg)
+        (Some(exec), strip, max_conc, siem_cfg, hooks_cfg)
     } else {
+        let flags = Flags {
+            config: args.config.clone(),
+            ..Flags::default()
+        };
         let siem_cfg = if requests_siem || parent_policy.as_ref().is_some_and(|p| p.siem.is_some())
         {
-            let flags = Flags {
-                config: args.config.clone(),
-                ..Flags::default()
-            };
             match config::resolve_siem(&cwd, &flags) {
                 Ok(s) => s,
                 Err(e) => {
@@ -319,6 +321,13 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             }
         } else {
             Default::default()
+        };
+        let hooks_cfg = match config::resolve_hooks(&cwd, &flags) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("{CMD}: {e}");
+                return ExitCode::from(EX_USAGE);
+            }
         };
         let mut strip = bee::sandbox::key_vars(None);
         for var in siem_cfg.credential_env_vars() {
@@ -331,6 +340,7 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             strip,
             bee::delegate::DEFAULT_MAX_CONCURRENT as usize,
             siem_cfg,
+            hooks_cfg,
         )
     };
 
@@ -366,6 +376,7 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         enforcement,
         strip_env,
         siem,
+        hooks,
         siem_scope_advisory: args.siem_scope_advisory,
         http_scope_advisory: args.http_scope_advisory,
         trigger_context: None,

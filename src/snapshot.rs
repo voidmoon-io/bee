@@ -212,10 +212,6 @@ impl SnapshotStore {
         &self.workspace_root
     }
 
-    pub fn store_dir(&self) -> &Path {
-        &self.store_dir
-    }
-
     pub fn turns(&self) -> &[TurnSnapshot] {
         &self.turns
     }

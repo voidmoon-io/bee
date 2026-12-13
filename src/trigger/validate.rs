@@ -3,10 +3,36 @@
 //! Validates cron/event syntax, read-only probe tool bounds, Monty script compilation, MCP config,
 //! and static policy compilation + ceiling attenuation (`probe_policy ⊆ ceiling` and
 //! `action_policy ⊆ ceiling`) without executing the probe or touching kernel state.
+//!
+//! # What "read-only probe" means
+//!
+//! A probe runs unattended on every tick, so it must not change anything. Three things hold that:
+//!
+//! - **Built-in tools** are limited to [`PROBE_ALLOWED_TOOLS`], all of them reads.
+//! - **Filesystem**: the effective probe policy (after ceiling attenuation) must deny every
+//!   write. See [`check_probe_policy_read_only`].
+//! - **MCP tools** are whatever the server implements, so each server in `probe.mcp_config` must
+//!   name the tools the probe may call in `allowed_tools`. See [`load_probe_mcp_policy`].
+//! - **HTTP**: a `[policy.http]` section may list only the safe request methods (`GET`, `HEAD`,
+//!   `OPTIONS`); a method that changes state on the far side is refused.
+//!
+//! The policy and MCP checks run again on every tick, not only at validation: the files can
+//! change under a long-running `bee trigger watch`.
+//!
+//! `[policy.exec]` and `[policy.network]` are not required to be closed. A probe legitimately
+//! starts helper processes (`git_log`, `search`, stdio MCP servers) and reaches the network
+//! (`web_fetch`, remote MCP servers), and this policy model has no way to write "none" short of a
+//! placeholder entry. With writes denied, an unrestricted list cannot change local state; what it
+//! leaves open is which binaries run and which hosts are reached. Validation reports an empty
+//! list as a warning, and an operator ceiling still bounds both.
+//!
+//! None of the policy checks apply under `--host`: no sandbox is installed there, so the policy
+//! is never loaded and the probe is confined by the tool and MCP allowlists alone.
 
 use std::path::Path;
 
-use bee_core::{Access, Policy};
+use bee_core::policy::DEFAULT_HTTP_METHODS;
+use bee_core::{Access, Mode, Policy};
 use bee_userspace::SystemResolver;
 use serde::Serialize;
 
@@ -34,6 +60,10 @@ pub struct ValidationReport {
     /// Offline validation report for `wake.workflow`, when configured (MOON-381).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<crate::workflow::WorkflowValidationReport>,
+    /// Things that are allowed but that the operator should know about (an unrestricted probe
+    /// exec or network list, a probe policy that `--host` leaves unenforced).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Validate a trigger TOML file at `path`, optionally proving both `probe.policy` and the wake
@@ -70,6 +100,7 @@ fn validate_trigger_inner(
     opts: &ValidateOptions,
 ) -> Result<ValidationReport, Vec<String>> {
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
 
     // 1. Trigger identity.
     if spec.trigger.name.is_empty()
@@ -171,11 +202,12 @@ fn validate_trigger_inner(
 
     // 6. Optional probe MCP config validation.
     if let Some(mcp_path) = spec.probe_mcp_config_path() {
-        if let Err(e) = crate::mcp::McpPolicy::from_path(&mcp_path) {
-            errors.push(format!(
+        match crate::mcp::McpPolicy::from_path(&mcp_path) {
+            Ok(mcp) => errors.extend(probe_mcp_allowlist_errors(&mcp_path, &mcp)),
+            Err(e) => errors.push(format!(
                 "probe.mcp_config '{}' error: {e}",
                 mcp_path.display()
-            ));
+            )),
         }
     }
 
@@ -200,17 +232,30 @@ fn validate_trigger_inner(
             };
             let wf_res = if ceiling_path.is_some() || ceiling.is_none() {
                 crate::workflow::validate_workflow_file(&wf_path, ceiling_path, &wf_opts)
-                    .map(|(_, _, r)| r)
+                    .map(|(wf_spec, _, r)| (wf_spec, r))
             } else {
                 match bee_core::workflow::WorkflowSpec::from_path(&wf_path) {
                     Ok((wf_spec, wf_dir)) => {
                         crate::workflow::validate_workflow(&wf_spec, &wf_dir, ceiling, &wf_opts)
+                            .map(|r| (wf_spec, r))
                     }
                     Err(e) => Err(vec![e.to_string()]),
                 }
             };
             match wf_res {
-                Ok(r) => workflow_report = Some(r),
+                Ok((wf_spec, r)) => {
+                    // A trigger wake passes no workflow inputs, so an input the workflow insists
+                    // on can never be supplied and every wake would fail.
+                    for (name, input) in &wf_spec.inputs {
+                        if input.required && input.default.is_none() {
+                            errors.push(format!(
+                                "wake.workflow '{}' requires input '{name}', which has no default; a trigger wake cannot supply workflow inputs",
+                                wf_path.display()
+                            ));
+                        }
+                    }
+                    workflow_report = Some(r);
+                }
                 Err(wf_errs) => {
                     for e in wf_errs {
                         errors.push(format!("wake.workflow '{}' error: {e}", wf_path.display()));
@@ -263,7 +308,10 @@ fn validate_trigger_inner(
         let resolver = SystemResolver::current();
         let probe_path = spec.probe_policy_path();
         match load_and_check_policy("probe.policy", &probe_path, ceiling, &resolver, true) {
-            Ok(name) => probe_policy_name = Some(name),
+            Ok((name, warns)) => {
+                probe_policy_name = Some(name);
+                warnings.extend(warns);
+            }
             Err(errs) => errors.extend(errs),
         }
         if spec.wake.workflow.is_none() {
@@ -276,13 +324,18 @@ fn validate_trigger_inner(
                         &resolver,
                         false,
                     ) {
-                        Ok(name) => action_policy_name = Some(name),
+                        Ok((name, _)) => action_policy_name = Some(name),
                         Err(errs) => errors.extend(errs),
                     }
                 }
                 Err(e) => errors.push(e),
             }
         }
+    } else {
+        warnings.push(
+            "host mode: probe.policy is not loaded or enforced; the probe is confined only by its tool and MCP allowlists"
+                .into(),
+        );
     }
 
     if errors.is_empty() {
@@ -293,10 +346,137 @@ fn validate_trigger_inner(
             action_policy_name,
             attenuated_against_ceiling: ceiling.is_some(),
             workflow: workflow_report,
+            warnings,
         })
     } else {
         Err(errors)
     }
+}
+
+/// Names of the servers in a probe's MCP config that would expose every tool they implement.
+fn probe_mcp_servers_without_allowlist(mcp: &crate::mcp::McpPolicy) -> Vec<&str> {
+    if !mcp.enabled {
+        return Vec::new();
+    }
+    mcp.servers
+        .iter()
+        .filter(|s| {
+            s.allowed_tools
+                .as_ref()
+                .is_none_or(|tools| tools.is_empty())
+        })
+        .map(|s| s.name.as_str())
+        .collect()
+}
+
+fn probe_mcp_allowlist_errors(mcp_path: &Path, mcp: &crate::mcp::McpPolicy) -> Vec<String> {
+    probe_mcp_servers_without_allowlist(mcp)
+        .into_iter()
+        .map(|server| {
+            format!(
+                "probe.mcp_config '{}': server '{server}' must set `allowed_tools`; a probe may call every tool its MCP servers expose, so name the read-only ones it needs",
+                mcp_path.display()
+            )
+        })
+        .collect()
+}
+
+/// Load the MCP policy a probe session runs with, as a tick must: `probe.mcp_config` when set
+/// (the default, MCP-less policy otherwise), refused unless every server names its
+/// `allowed_tools`. Validation makes the same check, but a tick cannot rely on it: the file may
+/// have changed since a long-running `bee trigger watch` validated it.
+pub fn load_probe_mcp_policy(spec: &TriggerSpec) -> Result<crate::mcp::McpPolicy, String> {
+    let Some(path) = spec.probe_mcp_config_path() else {
+        return Ok(crate::mcp::McpPolicy::default());
+    };
+    let mcp = crate::mcp::McpPolicy::from_path(&path)
+        .map_err(|e| format!("probe mcp_config error: {e}"))?;
+    let errors = probe_mcp_allowlist_errors(&path, &mcp);
+    if errors.is_empty() {
+        Ok(mcp)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Check that `policy`, as it will be installed, denies every filesystem write and every
+/// state-changing HTTP method.
+///
+/// Having no `write` rule is not enough in this policy model. A scope denies writes to paths no
+/// rule matches only when it has a write rule or sets `defaults.deny_unmatched_writes`, so a
+/// policy with read rules alone, or with no rules, leaves the filesystem writable. And
+/// `mode = "observe"` audits a denied operation instead of blocking it. An accepted probe policy
+/// therefore has `mode = "enforce"`, sets `defaults.deny_unmatched_writes`, and grants no write.
+///
+/// `[policy.http]` forwards only the safe methods unless `methods` widens it. A probe policy
+/// that lists any other method (`POST`, `PUT`, `PATCH`, `DELETE`, ...) lets the probe change
+/// state on the hosts it may reach, so it is refused too.
+///
+/// Pass the effective policy: attenuation can add rules the file does not show (a policy with no
+/// filesystem rules inherits its ceiling's, write rules included).
+pub fn check_probe_policy_read_only(policy: &Policy) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if policy.mode != Mode::Enforce {
+        errs.push(
+            "must set mode = \"enforce\": observe mode audits writes instead of blocking them"
+                .to_string(),
+        );
+    }
+    let write_paths: Vec<&str> = policy
+        .filesystem
+        .iter()
+        .filter_map(|(p, access)| (*access == Access::Write).then_some(p.as_str()))
+        .collect();
+    if !write_paths.is_empty() {
+        errs.push(format!(
+            "must be read-only, but grants filesystem write access to: {}",
+            write_paths.join(", ")
+        ));
+    } else if !policy.defaults.deny_unmatched_writes {
+        errs.push(
+            "must set `deny_unmatched_writes = true` under [policy.defaults]: without it, writes to any path no rule matches are allowed"
+                .to_string(),
+        );
+    }
+    if let Some(http) = &policy.http {
+        let unsafe_methods: Vec<String> = http
+            .methods()
+            .iter()
+            .filter(|m| !DEFAULT_HTTP_METHODS.contains(&m.as_str()))
+            .map(|m| m.to_string())
+            .collect();
+        if !unsafe_methods.is_empty() {
+            errs.push(format!(
+                "must be read-only, but [policy.http] allows state-changing request methods: {} (a probe may use only {})",
+                unsafe_methods.join(", "),
+                DEFAULT_HTTP_METHODS.join(", ")
+            ));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
+    }
+}
+
+/// What a read-only probe policy still leaves open, for the operator to see.
+fn probe_policy_warnings(label: &str, path: &Path, policy: &Policy) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if policy.exec.allow.is_empty() {
+        warnings.push(format!(
+            "{label} '{}' has no [policy.exec] allowlist: processes started by probe tools or probe MCP servers may run any binary",
+            path.display()
+        ));
+    }
+    let intercepted = policy.http.as_ref().is_some_and(|h| h.is_active());
+    if policy.network.allow.is_empty() && !intercepted {
+        warnings.push(format!(
+            "{label} '{}' has no [policy.network] allowlist: the probe may connect to any destination",
+            path.display()
+        ));
+    }
+    warnings
 }
 
 fn load_and_check_policy(
@@ -305,24 +485,19 @@ fn load_and_check_policy(
     ceiling: Option<&Policy>,
     resolver: &SystemResolver,
     require_read_only: bool,
-) -> Result<String, Vec<String>> {
+) -> Result<(String, Vec<String>), Vec<String>> {
     let policy = Policy::from_path(path)
         .map_err(|e| vec![format!("{label} '{}' error: {e}", path.display())])?;
     let mut errs = Vec::new();
-    if require_read_only {
-        let write_paths: Vec<&str> = policy
-            .filesystem
-            .iter()
-            .filter_map(|(p, access)| (*access == Access::Write).then_some(p.as_str()))
-            .collect();
-        if !write_paths.is_empty() {
-            errs.push(format!(
-                "{label} '{}' must be read-only, but grants filesystem write access to: {}",
-                path.display(),
-                write_paths.join(", ")
-            ));
-        }
-    }
+    let mut warnings = Vec::new();
+    // The file itself must be read-only, whatever a ceiling would add or take away.
+    let mut read_only_errs = if require_read_only {
+        check_probe_policy_read_only(&policy)
+            .err()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let effective = match ceiling {
         Some(parent) => match parent.derive(policy) {
             Ok(eff) => Some(eff),
@@ -339,12 +514,28 @@ fn load_and_check_policy(
     let mut name = None;
     if let Some(eff) = effective {
         name = Some(eff.name.clone());
+        if require_read_only {
+            // And so must what gets installed: a ceiling's rules are inherited by omission.
+            if let Err(more) = check_probe_policy_read_only(&eff) {
+                for e in more {
+                    if !read_only_errs.contains(&e) {
+                        read_only_errs.push(format!("{e} (after ceiling attenuation)"));
+                    }
+                }
+            }
+            warnings = probe_policy_warnings(label, path, &eff);
+        }
         if let Err(e) = eff.compile(resolver) {
             errs.push(format!("{label} '{}' compile error: {e}", path.display()));
         }
     }
+    errs.extend(
+        read_only_errs
+            .into_iter()
+            .map(|e| format!("{label} '{}' {e}", path.display())),
+    );
     if errs.is_empty() {
-        Ok(name.unwrap_or_default())
+        Ok((name.unwrap_or_default(), warnings))
     } else {
         Err(errs)
     }

@@ -478,13 +478,8 @@ pub fn render_loki_ruler_yaml_with_profile(
     })
 }
 
-/// Build a safe LogQL pipeline from a [`DetectionRule`] (supporting `all_of`, `any_of`, `none_of`).
-///
-/// Canonical fields mapped to multiple source paths (e.g. `process.executable` across
-/// `process_exec`, `process_exit`, `process_kprobe`, and flat `process.binary`) expand across all
-/// mapped paths with sound boolean semantics (OR for positive matches, AND for negative matches /
-/// `none_of` exclusions).
-pub fn build_loki_rule_logql(
+#[cfg(test)]
+fn build_loki_rule_logql(
     src: &SiemSourceConfig,
     rule: &DetectionRule,
 ) -> Result<String, TelemetryError> {
@@ -495,6 +490,12 @@ pub fn build_loki_rule_logql(
     build_loki_rule_logql_with_profile(src, rule, profile.as_ref())
 }
 
+/// Build a safe LogQL pipeline from a [`DetectionRule`] (supporting `all_of`, `any_of`, `none_of`).
+///
+/// Canonical fields mapped to multiple source paths (e.g. `process.executable` across
+/// `process_exec`, `process_exit`, `process_kprobe`, and flat `process.binary`) expand across all
+/// mapped paths with sound boolean semantics (OR for positive matches, AND for negative matches /
+/// `none_of` exclusions).
 pub fn build_loki_rule_logql_with_profile(
     src: &SiemSourceConfig,
     rule: &DetectionRule,

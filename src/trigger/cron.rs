@@ -110,6 +110,25 @@ impl CronSchedule {
         }
     }
 
+    /// Return the latest matching minute `m` with `after < m <= at`, or `None` when the schedule
+    /// has no fire in that window.
+    ///
+    /// Scans back from `at` one minute at a time. [`CronSchedule::next_after`] first proves a
+    /// fire exists in the window, so the scan always ends there at the latest.
+    pub fn latest_in(&self, after: OffsetDateTime, at: OffsetDateTime) -> Option<OffsetDateTime> {
+        let first = self.next_after(after).filter(|fire| *fire <= at)?;
+        let mut minute = at.unix_timestamp().div_euclid(60);
+        let first_minute = first.unix_timestamp().div_euclid(60);
+        while minute > first_minute {
+            let candidate = OffsetDateTime::from_unix_timestamp(minute.checked_mul(60)?).ok()?;
+            if self.matches(candidate) {
+                return Some(candidate);
+            }
+            minute -= 1;
+        }
+        Some(first)
+    }
+
     /// Return the next UTC timestamp strictly after `from` (at minute granularity, `second == 0`,
     /// `nanosecond == 0`) that matches this cron schedule.
     ///
@@ -281,6 +300,31 @@ mod tests {
             .unwrap();
         let t = time::Time::from_hms(hour, minute, second).unwrap();
         time::PrimitiveDateTime::new(date, t).assume_utc()
+    }
+
+    #[test]
+    fn latest_in_finds_the_last_fire_of_a_window() {
+        let every_5 = CronSchedule::parse("*/5 * * * *").unwrap();
+        // Fires at 11:00 and 11:05 fall in the window; the latest one is returned.
+        assert_eq!(
+            every_5.latest_in(utc(2026, 12, 6, 10, 59, 30), utc(2026, 12, 6, 11, 7, 20)),
+            Some(utc(2026, 12, 6, 11, 5, 0))
+        );
+        // `after` is exclusive, at minute granularity; `at` is inclusive.
+        assert_eq!(
+            every_5.latest_in(utc(2026, 12, 6, 11, 0, 59), utc(2026, 12, 6, 11, 5, 0)),
+            Some(utc(2026, 12, 6, 11, 5, 0))
+        );
+        assert_eq!(
+            every_5.latest_in(utc(2026, 12, 6, 11, 5, 0), utc(2026, 12, 6, 11, 9, 59)),
+            None
+        );
+        // A sparse schedule over a long window still ends at its only fire.
+        let yearly = CronSchedule::parse("0 0 1 1 *").unwrap();
+        assert_eq!(
+            yearly.latest_in(utc(2026, 12, 6, 0, 0, 0), utc(2027, 6, 1, 12, 0, 0)),
+            Some(utc(2027, 1, 1, 0, 0, 0))
+        );
     }
 
     #[test]

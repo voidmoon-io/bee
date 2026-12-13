@@ -1983,6 +1983,7 @@ pub(crate) fn build_transcript(
             .filter_map(|e| e.usage)
             .reduce(|a, b| a + b),
         sandbox_backend: None,
+        exit_gate_unmet: Vec::new(),
         lessons: None,
         http_scope: None,
         scenario_id: "repl".to_string(),

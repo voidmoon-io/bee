@@ -112,13 +112,6 @@ impl Renderable {
     pub fn plain(spec: RenderSpec) -> Self {
         Renderable { spec, effect: None }
     }
-
-    /// Attach (or replace) the requested transition. Last write wins, matching every other
-    /// builder setter on the drawing API.
-    pub fn with_effect(mut self, effect: EffectSpec) -> Self {
-        self.effect = Some(effect);
-        self
-    }
 }
 
 impl From<RenderSpec> for Renderable {
@@ -441,20 +434,6 @@ fn default_contour_threshold() -> f64 {
 }
 fn default_edge_threshold() -> f64 {
     0.22
-}
-
-/// A full-screen takeover request (009-tachyonfx-effects, FR-013a) — what `render_fullscreen` and
-/// `render_fullscreen_ttl` produce. At most one survives a script (last writer wins, like the inline
-/// commit), which is how FR-020's "no stacking" starts being true before the TUI ever sees it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OverlayRequest {
-    pub spec: RenderSpec,
-    /// Requested lifetime. `None` uses the configured default. The configured maximum is a hard cap:
-    /// a longer request is clamped down, a shorter one is honored (FR-021).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<EffectSpec>,
 }
 
 /// A pixel-art sprite (003-visual-render, Slice 2, FR-028): a `width × height` grid of RGB pixels,

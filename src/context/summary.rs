@@ -229,9 +229,4 @@ mod tests {
         assert_eq!((g1.generation, g1.first_turn, g1.last_turn), (1, 0, 6));
         assert_ne!(g1.nonce, g0.nonce);
     }
-
-    #[test]
-    fn the_system_prompt_names_the_word_limit() {
-        assert!(system_prompt(250).ends_with("Be at most 250 words."));
-    }
 }

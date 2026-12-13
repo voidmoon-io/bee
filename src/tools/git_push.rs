@@ -93,6 +93,14 @@ async fn git(sandbox: &Sandbox, dir: Option<&str>, args: &[&str]) -> Result<Stri
         full.push("-C".into());
         full.push(d.into());
     }
+    full.extend([
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.pager=cat".into(),
+    ]);
     full.extend(args.iter().map(|s| s.to_string()));
     let res = crate::tools::exec::run_child(sandbox, "git", &full, None, GIT_CAP).await;
     if res.is_error {
@@ -284,34 +292,44 @@ impl TypedTool for GitPush {
         let slug = format!("{owner}/{repo}");
         if resp.exit_code != 0 {
             let lower = out.to_ascii_lowercase();
-            return Err(if lower.contains("stale info") {
-                ToolFailure::precondition(
-                        format!("force_with_lease refused: bee has no current record of `{remote}/{branch}`:\n{out}"),
-                        "The lease only protects commits you have seen. Fetch the branch first with git_fetch, check what it holds, then push again.",
-                    )
-            } else if lower.contains("rejected") || lower.contains("non-fast-forward") {
-                ToolFailure::precondition(
-                    format!("push of `{branch}` to {slug} was rejected:\n{out}"),
-                    "The remote has commits you lack: git_fetch the branch, rebase onto it in bash, then push again. Use force_with_lease only to overwrite your own branch.",
-                )
-            } else if lower.contains("authentication failed")
-                || lower.contains("403")
-                || lower.contains("permission")
-            {
-                creds::forget_github();
-                ToolFailure::not_granted(
-                    format!("GitHub refused the push of `{branch}` to {slug}:\n{out}"),
+            return Err(
+                if lower.contains("refused unsafe") || lower.contains("invalid push request") {
+                    ToolFailure::not_granted(
+                    format!("git_push refused unsafe repository configuration:\n{out}"),
                     Some(
-                        "The token needs push access (repo scope). `bee auth github` shows it."
+                        "Remove untrusted url.*/credential.*/http.*/protocol.*/core.* overrides from .git/config before pushing."
                             .into(),
                     ),
                 )
-            } else {
-                ToolFailure::execution_failed(
-                    format!("git push failed ({}):\n{out}", resp.exit_code),
-                    false,
+                } else if lower.contains("stale info") {
+                    ToolFailure::precondition(
+                        format!("force_with_lease refused: bee has no current record of `{remote}/{branch}`:\n{out}"),
+                        "The lease only protects commits you have seen. Fetch the branch first with git_fetch, check what it holds, then push again.",
+                    )
+                } else if lower.contains("rejected") || lower.contains("non-fast-forward") {
+                    ToolFailure::precondition(
+                    format!("push of `{branch}` to {slug} was rejected:\n{out}"),
+                    "The remote has commits you lack: git_fetch the branch, rebase onto it in bash, then push again. Use force_with_lease only to overwrite your own branch.",
                 )
-            });
+                } else if lower.contains("authentication failed")
+                    || lower.contains("403")
+                    || lower.contains("permission")
+                {
+                    creds::forget_github();
+                    ToolFailure::not_granted(
+                        format!("GitHub refused the push of `{branch}` to {slug}:\n{out}"),
+                        Some(
+                            "The token needs push access (repo scope). `bee auth github` shows it."
+                                .into(),
+                        ),
+                    )
+                } else {
+                    ToolFailure::execution_failed(
+                        format!("git push failed ({}):\n{out}", resp.exit_code),
+                        false,
+                    )
+                },
+            );
         }
         let action = if out.contains("Everything up-to-date") {
             "unchanged"
@@ -467,33 +485,44 @@ impl TypedTool for GitFetch {
         let out = resp.output.trim().to_string();
         if resp.exit_code != 0 {
             let lower = out.to_ascii_lowercase();
-            return Err(if lower.contains("couldn't find remote ref") {
-                ToolFailure::precondition(
+            return Err(
+                if lower.contains("refused unsafe") || lower.contains("invalid push request") {
+                    ToolFailure::not_granted(
+                    format!("git_fetch refused unsafe repository configuration:\n{out}"),
+                    Some(
+                        "Remove untrusted url.*/credential.*/http.*/protocol.*/core.* overrides from .git/config before fetching."
+                            .into(),
+                    ),
+                )
+                } else if lower.contains("couldn't find remote ref") {
+                    ToolFailure::precondition(
                     format!("{slug} has no branch `{branch}`"),
                     "Check the name with gh_list (kind: branches), or omit branch to fetch all.",
                 )
-            } else if lower.contains("authentication failed")
-                || lower.contains("could not read password")
-                || lower.contains("repository not found")
-                || lower.contains("403")
-            {
-                if had_token {
-                    creds::forget_github();
-                }
-                ToolFailure::not_granted(
-                    format!("GitHub refused the fetch from {slug}:\n{out}"),
-                    Some(if had_token {
-                        "The token cannot read this repository. `bee auth github` shows it.".into()
-                    } else {
-                        creds::GITHUB_HINT.into()
-                    }),
-                )
-            } else {
-                ToolFailure::execution_failed(
-                    format!("git fetch failed ({}):\n{out}", resp.exit_code),
-                    true,
-                )
-            });
+                } else if lower.contains("authentication failed")
+                    || lower.contains("could not read password")
+                    || lower.contains("repository not found")
+                    || lower.contains("403")
+                {
+                    if had_token {
+                        creds::forget_github();
+                    }
+                    ToolFailure::not_granted(
+                        format!("GitHub refused the fetch from {slug}:\n{out}"),
+                        Some(if had_token {
+                            "The token cannot read this repository. `bee auth github` shows it."
+                                .into()
+                        } else {
+                            creds::GITHUB_HINT.into()
+                        }),
+                    )
+                } else {
+                    ToolFailure::execution_failed(
+                        format!("git fetch failed ({}):\n{out}", resp.exit_code),
+                        true,
+                    )
+                },
+            );
         }
         let after = refs_under(sandbox, dir, &prefix).await;
         let mut moved = Vec::new();

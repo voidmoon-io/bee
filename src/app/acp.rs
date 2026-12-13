@@ -201,12 +201,11 @@ impl SessionFactory for Factory {
         add_client_mcp(&mut mcp, req.client_mcp, cfg.acp.client_mcp(), &mut notices);
         let mut strip_env = session::strip_vars(model.key_env.as_deref());
         strip_env.extend(mcp.token_env_names());
-        strip_env.extend(
-            cfg.providers
-                .values()
-                .filter(|p| !p.api_key_env.is_empty())
-                .map(|p| p.api_key_env.clone()),
-        );
+        for var in &model.extra_key_envs {
+            if !strip_env.contains(var) {
+                strip_env.push(var.clone());
+            }
+        }
         let configured_hooks = cfg
             .hooks
             .build_hooks(&strip_env)

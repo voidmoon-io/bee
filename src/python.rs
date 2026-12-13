@@ -290,7 +290,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
             let calls: Vec<ProposedCall> = serde_json::from_value(value)
                 .map_err(|_| "each call requires only name and arguments".to_string())?;
             if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
-                return Err("call_tools requires between one and four calls".into());
+                return Err(format!("call_tools requires between 1 and {} calls; split a longer list into chunks of {}", crate::script::MAX_BATCH_CALLS, crate::script::MAX_BATCH_CALLS));
             }
             if calls
                 .iter()

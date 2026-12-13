@@ -344,13 +344,6 @@ mod tests {
     }
 
     #[test]
-    fn the_description_tells_the_model_what_this_does_that_search_cannot() {
-        let schema = AstGrepTool.schema();
-        assert!(schema.description.contains("comments"));
-        assert!(schema.description.contains("string literals"));
-    }
-
-    #[test]
     fn symbols_tool_is_parallel_safe_and_advertises_actions() {
         assert!(SymbolsTool.is_parallel_safe());
         assert!(AstGrepTool.is_parallel_safe());

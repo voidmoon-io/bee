@@ -3,7 +3,7 @@
 //! A wait costs one step however long it blocks, and a read returns only what is new, so a long
 //! scan or build no longer costs a retry (and a re-read of the whole context) per timeout.
 //!
-//! A job's child is spawned through the foreground path ([`exec::spawn_background`]): the same
+//! A job's child is spawned through the foreground path ([`exec::spawn_background_with_cwd`]): the same
 //! hardened command, the same per-call cgroup under the tool scope, the same environment. Only its
 //! owner differs — the job's task instead of the call. A job ends with its session
 //! ([`JobTable::kill_all`], run before the scopes are torn down), with the table's last owner, and

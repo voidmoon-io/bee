@@ -460,12 +460,6 @@ impl ToolResult {
         }
     }
 
-    /// A successful `render`-tool result committed to the **inline** target: `content` is the text
-    /// summary, `render_spec` the widget (003-visual-render, FR-023).
-    pub fn rendered(summary: impl Into<String>, spec: RenderSpec) -> Self {
-        ToolResult::rendered_to(summary, spec, RenderTarget::Inline)
-    }
-
     /// A successful `render`-tool result committed to `target` — inline (chat) or a named panel
     /// (008-grid-tui, FR-008). The model still receives only the text `summary`.
     pub fn rendered_to(summary: impl Into<String>, spec: RenderSpec, target: RenderTarget) -> Self {
@@ -568,7 +562,8 @@ pub trait Tool: Send + Sync {
         None
     }
     /// The plugin behind this tool, if it is one ([`crate::plugins`]). The registry and
-    /// `crate::call` run a plugin as a scoped script instead of calling [`Tool::call`].
+    /// `crate::call` run a script plugin as a scoped script instead of calling [`Tool::call`]; a
+    /// subprocess plugin runs through [`Tool::call`] like any other tool.
     fn plugin(&self) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
         None
     }
@@ -1115,7 +1110,8 @@ impl ToolRegistry {
 
     /// Whether a call to `name` runs as a script: `codemode` itself, or a plugin.
     pub fn is_script_tool(&self, name: &str) -> bool {
-        (name == "codemode" && self.tools.contains_key("codemode")) || self.plugin(name).is_some()
+        (name == "codemode" && self.tools.contains_key("codemode"))
+            || self.plugin(name).is_some_and(|p| p.is_script())
     }
 
     pub fn is_codemode_callable(&self, name: &str) -> bool {

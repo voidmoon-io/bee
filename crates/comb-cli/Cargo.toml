@@ -18,9 +18,8 @@ vm-test = ["comb/vm-test"]
 comb = { workspace = true }
 bee-core = { workspace = true }
 clap = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "sync"] }
+tokio = { workspace = true, features = ["io-std", "sync"] }
 libc = { workspace = true }
 
 [dev-dependencies]

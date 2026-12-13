@@ -826,14 +826,24 @@ async fn episode_multi_segment_turn_runs_breaker_end_of_turn_once() {
 }
 
 #[tokio::test]
-async fn episode_flush_grace_skips_when_timeout_leaves_unmatched_tool_calls() {
-    let model = MockModel::scripted(vec![
-        turn(vec![
-            call("c1", "slow", json!({})),
-            call("c2", "slow", json!({})),
-        ]),
-        reply("UNEXPECTED FLUSH CALL"),
-    ]);
+async fn episode_flush_grace_runs_after_mid_turn_timeout_on_a_well_formed_conversation() {
+    // c1 times out mid-turn, so c2 is never dispatched. The flush must still run, and the
+    // conversation it is sent must answer every tool call of the turn: c1 with its timeout
+    // result, c2 with a "not run" result. (Before, c2 had no result, so the flush was skipped.)
+    let seen: Arc<Mutex<Vec<Conversation>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let model = MockModel::from_fn(move |convo| {
+        let mut seen = seen_c.lock().unwrap();
+        seen.push(convo.clone());
+        if seen.len() == 1 {
+            turn(vec![
+                call("c1", "slow", json!({})),
+                call("c2", "slow", json!({})),
+            ])
+        } else {
+            reply("partial findings: looked at slow")
+        }
+    });
     let mut sb = Sandbox::host(Vec::new());
     let mut reg = ToolRegistry::new();
     reg.insert(Box::new(SlowTool(std::time::Duration::from_millis(1500))));
@@ -854,7 +864,243 @@ async fn episode_flush_grace_skips_when_timeout_leaves_unmatched_tool_calls() {
     assert!(matches!(t.status, EpisodeStatus::Timeout));
     assert_eq!(t.turns.len(), 1);
     assert_eq!(
-        t.turns[0].assistant_text, None,
-        "flush_grace must not issue a completion when c2 has no ToolResult"
+        t.turns[0].assistant_text.as_deref(),
+        Some("partial findings: looked at slow"),
+        "the partial-findings flush must run after a mid-turn timeout"
+    );
+    // Both calls are recorded: c1 timed out, c2 was never run.
+    assert_eq!(t.turns[0].calls.len(), 2);
+    assert!(t.turns[0].calls[0].timed_out);
+    assert!(t.turns[0].calls[1].not_run);
+    assert!(t.turns[0].calls[1].result.content.contains("not run"));
+
+    // The flush request carried a result for every tool call of the last assistant turn.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one turn, then the flush");
+    let answered: Vec<&str> = seen[1]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            bee::provider::Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, vec!["c1", "c2"]);
+}
+
+/// A parallel-safe tool that sleeps for `ms` milliseconds.
+struct ParallelWait;
+
+#[async_trait]
+impl Tool for ParallelWait {
+    fn name(&self) -> &'static str {
+        "pwait"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "pwait".into(),
+            description: "sleeps, and may run beside other calls".into(),
+            parameters: json!({"type": "object", "properties": {"ms": {"type": "integer"}}}),
+        }
+    }
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        let ms = arguments.get("ms").and_then(Value::as_u64).unwrap_or(0);
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        ToolResult::ok(format!("waited {ms}"))
+    }
+}
+
+/// A model that records each conversation it is sent; `first` builds its first turn and every
+/// later request (the flush) gets a prose reply.
+fn recording_model(
+    seen: &Arc<Mutex<Vec<Conversation>>>,
+    first: impl Fn() -> Turn + Send + Sync + 'static,
+) -> MockModel {
+    let seen = seen.clone();
+    MockModel::from_fn(move |convo| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(convo.clone());
+        if seen.len() == 1 {
+            first()
+        } else {
+            reply("partial findings")
+        }
+    })
+}
+
+fn answered_calls(convo: &Conversation) -> Vec<String> {
+    convo
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            bee::provider::Message::ToolResult { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn episode_flush_runs_after_a_timeout_inside_a_parallel_batch() {
+    // c1 and c2 run side by side; c1 outlives the deadline, c2 finishes. The batch keeps c2's
+    // computed result, the flush runs, and its request answers both calls.
+    let seen: Arc<Mutex<Vec<Conversation>>> = Arc::new(Mutex::new(Vec::new()));
+    let model = recording_model(&seen, || {
+        turn(vec![
+            call("c1", "pwait", json!({"ms": 5000})),
+            call("c2", "pwait", json!({"ms": 0})),
+        ])
+    });
+    let mut sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(ParallelWait));
+    let opts = LoopOptions {
+        flush_grace: Some(std::time::Duration::from_secs(5)),
+        ..LoopOptions::default()
+    };
+
+    let t = run_loop(
+        &model,
+        &scenario("flush-parallel", &["pwait"], 5, 1),
+        &mut reg,
+        &mut sb,
+        &opts,
+    )
+    .await;
+
+    assert!(matches!(t.status, EpisodeStatus::Timeout), "{:?}", t.status);
+    assert_eq!(t.turns.len(), 1);
+    let calls = &t.turns[0].calls;
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].timed_out);
+    assert!(!calls[1].timed_out && !calls[1].not_run);
+    assert_eq!(calls[1].result.content, "waited 0");
+    assert_eq!(
+        t.turns[0].assistant_text.as_deref(),
+        Some("partial findings")
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one turn, then the flush");
+    assert_eq!(answered_calls(&seen[1]), vec!["c1", "c2"]);
+}
+
+#[tokio::test]
+async fn episode_flush_is_skipped_when_the_deadline_passed_before_any_call_ran() {
+    // The model's reply arrives after the deadline, so no call of the turn is dispatched. Calls
+    // recorded as "not run" are not tool work: there is nothing to summarize, so no flush, and
+    // they are not counted as executed. Both a lone call and a parallel batch.
+    for calls in [
+        vec![call("c1", "constant", json!({"k": 1}))],
+        vec![
+            call("c1", "pwait", json!({"ms": 0})),
+            call("c2", "pwait", json!({"ms": 0})),
+        ],
+    ] {
+        let seen: Arc<Mutex<Vec<Conversation>>> = Arc::new(Mutex::new(Vec::new()));
+        let expected = calls.len();
+        let model = recording_model(&seen, move || {
+            // Blocks the loop past its 1s deadline: the reply cannot be cut short.
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            turn(calls.clone())
+        });
+        let mut sb = Sandbox::host(Vec::new());
+        let mut reg = ToolRegistry::new();
+        reg.insert(Box::new(ConstantTool));
+        reg.insert(Box::new(ParallelWait));
+        let opts = LoopOptions {
+            flush_grace: Some(std::time::Duration::from_secs(5)),
+            ..LoopOptions::default()
+        };
+
+        let t = run_loop(
+            &model,
+            &scenario("flush-not-run", &["constant", "pwait"], 5, 1),
+            &mut reg,
+            &mut sb,
+            &opts,
+        )
+        .await;
+
+        assert!(matches!(t.status, EpisodeStatus::Timeout), "{:?}", t.status);
+        assert_eq!(t.turns.len(), 1);
+        assert_eq!(t.turns[0].calls.len(), expected);
+        assert!(t.turns[0].calls.iter().all(|c| c.not_run));
+        assert_eq!(bee::episode::executed_tool_calls(&t.turns), 0);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "no flush: no tool of this run ever executed"
+        );
+        assert_eq!(t.turns[0].assistant_text, None);
+    }
+}
+
+/// Stops the run when it sees the call `c2` coming.
+struct TerminateOnC2;
+
+#[async_trait]
+impl bee::hooks::LoopHook for TerminateOnC2 {
+    async fn on_event(&self, event: &bee::hooks::StepEvent<'_>) -> bee::hooks::Flow {
+        match event {
+            bee::hooks::StepEvent::BeforeToolCall(tc) if tc.id == "c2" => {
+                bee::hooks::Flow::Terminate("hook stopped the run".into())
+            }
+            _ => bee::hooks::Flow::Continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_termination_in_a_parallel_batch_outranks_a_timeout_and_suppresses_the_flush() {
+    // c1 is admitted and outlives the deadline; a hook terminates the run at c2. The run must
+    // end `Terminated`, not `Timeout`, and no model call may follow a fatal termination.
+    let seen: Arc<Mutex<Vec<Conversation>>> = Arc::new(Mutex::new(Vec::new()));
+    let model = recording_model(&seen, || {
+        turn(vec![
+            call("c1", "pwait", json!({"ms": 5000})),
+            call("c2", "pwait", json!({"ms": 0})),
+        ])
+    });
+    let mut sb = Sandbox::host(Vec::new());
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(ParallelWait));
+    let policy = bee_core::Policy::from_toml("[policy]\nname='p'\n").unwrap();
+    let opts = LoopOptions {
+        flush_grace: Some(std::time::Duration::from_secs(5)),
+        escalation: Some(bee::grants::escalate::LoopEscalation {
+            base: policy.clone(),
+            ceiling: policy,
+            hooks: vec![Box::new(TerminateOnC2)],
+            operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput))
+                .with_timeout(std::time::Duration::from_secs(1)),
+            default_ttl: bee::grants::Ttl::Turns(1),
+        }),
+        ..LoopOptions::default()
+    };
+
+    let t = run_loop(
+        &model,
+        &scenario("terminate-in-batch", &["pwait"], 5, 1),
+        &mut reg,
+        &mut sb,
+        &opts,
+    )
+    .await;
+
+    match &t.status {
+        EpisodeStatus::Terminated { detail } => {
+            assert!(detail.contains("hook stopped the run"), "{detail}")
+        }
+        other => panic!("a termination must win over a timeout, got {other:?}"),
+    }
+    assert_eq!(t.turns.len(), 1);
+    assert!(t.turns[0].calls[0].timed_out);
+    assert_eq!(t.turns[0].calls.len(), 2, "both calls are recorded");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "no flush after a fatal termination"
     );
 }

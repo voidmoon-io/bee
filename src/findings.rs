@@ -660,11 +660,6 @@ impl Ledger {
         })?;
         storage.publish(&json).map_err(|e| self.io_error(e))
     }
-
-    /// Publish a derived cache through an exclusively created temporary.
-    pub fn materialise(&self, view: &View) -> Result<(), LedgerError> {
-        self.publish(&self.storage()?, view)
-    }
 }
 
 /// Serialise `event`, bounding `evidence` until the line fits.

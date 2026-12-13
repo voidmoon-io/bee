@@ -90,6 +90,12 @@ pub enum ProbeError {
 }
 
 /// Returns true iff `name` is permitted inside a deterministic probe script.
+///
+/// Built-in tools must be on the read-only [`PROBE_ALLOWED_TOOLS`] list. MCP tools are admitted
+/// by registration alone, because nothing here can tell what a server's tool does: the registry
+/// holds only the tools each server's `allowed_tools` let through, and trigger validation refuses
+/// a `probe.mcp_config` server without that list. So every MCP tool a validated probe can reach
+/// is one its operator named.
 pub fn is_probe_tool_allowed(name: &str, registry: &ToolRegistry) -> bool {
     if !registry.contains(name) {
         return false;

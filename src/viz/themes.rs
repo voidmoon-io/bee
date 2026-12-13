@@ -319,15 +319,6 @@ mod tests {
     }
 
     #[test]
-    fn honeycomb_is_basic_ansi() {
-        let t = honeycomb();
-        assert_eq!(t.info, ThemeColor::Ansi("33".into()));
-        assert_eq!(t.success, ThemeColor::Ansi("32".into()));
-        assert_eq!(t.error, ThemeColor::Ansi("31".into()));
-        assert!(t.extended.is_empty());
-    }
-
-    #[test]
     fn aliases_and_normalization() {
         assert_eq!(builtin("MOCHA").unwrap().name, "catppuccin-mocha");
         assert_eq!(

@@ -1180,7 +1180,8 @@ async fn harness(
             None => {
                 let root = parent
                     .sandbox
-                    .cwd()
+                    .policy_root()
+                    .or_else(|| parent.sandbox.cwd())
                     .map(PathBuf::from)
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
@@ -1439,6 +1440,7 @@ fn child_sandbox(
     let child_cwd: Option<PathBuf> = workdir_override
         .map(Path::to_path_buf)
         .or_else(|| parent.cwd().map(Into::into));
+    let child_root = child_policy_root(parent, workdir_override);
     let intercepts = harness || policy.http.as_ref().is_some_and(|h| h.is_active());
     #[cfg(feature = "intercept")]
     let prepared = match (intercepts, proxies) {
@@ -1471,13 +1473,9 @@ fn child_sandbox(
     };
     #[cfg(feature = "enforce")]
     if let Some(parent_scope) = parent.scope_handle() {
-        use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
+        use bee_userspace::{EnforcementPlan, ScopeMode};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let resolver = match &child_cwd {
-            Some(dir) if !dir.as_os_str().is_empty() => SystemResolver::with_root(dir)
-                .map_err(|e| format!("subagent policy compile: {e}"))?,
-            _ => SystemResolver::current(),
-        };
+        let resolver = child_resolver(child_root.as_deref())?;
         #[cfg_attr(not(feature = "intercept"), allow(unused_mut))]
         let mut compiled = policy
             .compile(&resolver)
@@ -1525,11 +1523,35 @@ fn child_sandbox(
             })?;
         }
         sandbox.set_cwd(child_cwd);
+        sandbox.set_policy_root(child_root);
         return Ok((sandbox, id, true, prepared));
     }
     let mut sandbox = Sandbox::host(parent.strip_env());
     sandbox.set_cwd(child_cwd);
+    sandbox.set_policy_root(child_root);
     Ok((sandbox, String::new(), false, prepared))
+}
+
+/// The directory `:project_root` stands for in a child's derived policy. A child that works in
+/// its own worktree is rooted there. Any other child is rooted where its parent is: the parent's
+/// policy root, which is not its tool cwd when the two were set apart (a workflow stage). The cwd
+/// is the fallback for a parent that recorded no root; `None` then means the process cwd.
+fn child_policy_root(parent: &Sandbox, workdir_override: Option<&Path>) -> Option<PathBuf> {
+    workdir_override
+        .or_else(|| parent.policy_root())
+        .or_else(|| parent.cwd())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// The resolver a child's derived policy is compiled with (see [`child_policy_root`]).
+#[cfg_attr(not(feature = "enforce"), allow(dead_code))]
+fn child_resolver(root: Option<&Path>) -> Result<bee_userspace::SystemResolver, String> {
+    match root {
+        Some(dir) => bee_userspace::SystemResolver::with_root(dir)
+            .map_err(|e| format!("subagent policy compile: {e}")),
+        None => Ok(bee_userspace::SystemResolver::current()),
+    }
 }
 
 /// How a child's loop ended, and the report's first line.
@@ -2084,6 +2106,57 @@ mod tests {
         };
         assert!(err.contains("without --features intercept"), "{err}");
         assert!(child_sandbox(&host, "a", &policy(&[]), None, false, None).is_ok());
+    }
+
+    // A workflow stage's policy root is the workflow directory while its tools run somewhere
+    // else (the caller's cwd). A subagent it spawns must be confined to the same root.
+    #[test]
+    fn a_child_resolves_project_root_against_its_parents_policy_root_not_its_cwd() {
+        use bee_core::Resolver;
+
+        let wf = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let wf_canon = wf.path().canonicalize().unwrap();
+        let mut parent = Sandbox::host(Vec::new());
+        parent.set_policy_root(Some(wf.path().to_path_buf()));
+        parent.set_cwd(Some(home.path().to_path_buf()));
+
+        let root = child_policy_root(&parent, None);
+        assert_eq!(root.as_deref(), Some(wf.path()));
+        let resolver = child_resolver(root.as_deref()).unwrap();
+        assert_eq!(resolver.project_root(), wf_canon.to_str().unwrap());
+        let compiled = policy(&[(":project_root", Access::Read)])
+            .compile(&resolver)
+            .unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let prefixes: Vec<PathBuf> = compiled
+            .fs
+            .iter()
+            .filter_map(|rule| match rule {
+                bee_core::FsPrimitive::Prefix { path, .. } => {
+                    Some(PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(prefixes.contains(&wf_canon), "{prefixes:?}");
+        assert!(
+            !prefixes.iter().any(|p| p.starts_with(&home_canon)),
+            "the child's policy must not reach the parent's cwd: {prefixes:?}"
+        );
+
+        // The child keeps the parent's tool cwd, and hands the same root to its own children.
+        let (child, ..) = child_sandbox(&parent, "a", &policy(&[]), None, false, None).unwrap();
+        assert_eq!(child.cwd(), Some(home.path()));
+        assert_eq!(child.policy_root(), Some(wf.path()));
+
+        // A worktree child is rooted in its worktree; a parent with no root falls back to its cwd.
+        let wt = Path::new("/tmp/bee-wt");
+        assert_eq!(child_policy_root(&parent, Some(wt)).as_deref(), Some(wt));
+        let mut bare = Sandbox::host(Vec::new());
+        assert_eq!(child_policy_root(&bare, None), None);
+        bare.set_cwd(Some(home.path().to_path_buf()));
+        assert_eq!(child_policy_root(&bare, None).as_deref(), Some(home.path()));
     }
 
     // Found untested by the first cargo-mutants run (test/mutants.sh).

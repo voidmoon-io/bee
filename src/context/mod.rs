@@ -832,7 +832,8 @@ impl ContextManager {
     /// Emergency compaction pass after a provider rejects a request with a context-length /
     /// overflow error (meaning the local token estimate ran low).
     ///
-    /// Runs regardless of the normal `soft`/`hard` thresholds:
+    /// Does nothing to the conversation when compaction is switched off (`[context] compaction =
+    /// false`). Otherwise runs regardless of the normal `soft`/`hard` thresholds:
     /// 1. Tightens `self.ratio` conservatively for subsequent turns.
     /// 2. Elides bulky tool results and attachments (including inside the only turn when fewer
     ///    than two turns exist yet).
@@ -850,7 +851,16 @@ impl ContextManager {
         turn: u32,
     ) -> (bool, Option<Usage>) {
         self.precompute.cancel();
+        // The provider just proved the local estimate ran low: correct it either way, so the next
+        // `prepare` measures (and, with compaction off, refuses) against a truer figure.
         self.ratio = (self.ratio * 0.75).max(budget::MIN_RATIO);
+        // `[context] compaction = false` means history is never rewritten and no summary call is
+        // paid for — on an overflow as much as on a threshold (`prepare` honours the same switch).
+        // The caller reports the overflow instead of retrying.
+        if !self.cfg.compaction {
+            self.last_media_tokens = budget::estimate_media_tokens(convo);
+            return (false, None);
+        }
 
         let initial_text_bytes = budget::estimate_bytes(convo, tools);
         let initial_media_tokens = budget::estimate_media_tokens(convo);

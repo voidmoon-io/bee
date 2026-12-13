@@ -311,12 +311,44 @@ pub async fn run_parallel_batch(
     input: BatchInput<'_>,
     sandbox: &mut Sandbox,
     registry: &mut ToolRegistry,
-    mut esc: Option<Escalation<'_>>,
+    esc: Option<Escalation<'_>>,
 ) -> Vec<CallOutcome> {
+    run_parallel_batch_from(input, sandbox, registry, esc, None).await
+}
+
+/// The refusal of a direct call to a tool registered codemode-only (an MCP server with
+/// `codemode = true`), or `None` when the call may run. The one place both the serial path and the
+/// parallel batch ask, so neither can admit what the other refuses; a call made from inside a
+/// codemode script is what such a tool is for.
+fn codemode_only_refusal(
+    registry: &ToolRegistry,
+    name: &str,
+    from_codemode: bool,
+) -> Option<ToolResult> {
+    (!from_codemode && registry.is_codemode_only(name)).then(|| {
+        ToolResult::error(format!(
+            "tool '{name}' is configured as codemode-only; call it inside a codemode script"
+        ))
+    })
+}
+
+/// [`run_parallel_batch`], for the model's direct calls (`codemode_timeout_message` is `None`) or
+/// for a batch a codemode script issued. The script's batch runs under the script's own limit —
+/// the REPL's per-call timeout, a plugin's `timeout_secs` — so it brings that limit's message
+/// rather than have a timed-out inner call blame the episode's wall clock.
+async fn run_parallel_batch_from(
+    input: BatchInput<'_>,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    mut esc: Option<Escalation<'_>>,
+    codemode_timeout_message: Option<&str>,
+) -> Vec<CallOutcome> {
+    let from_codemode = codemode_timeout_message.is_some();
     if input.calls.is_empty() {
         return Vec::new();
     }
-    if input.calls.len() == 1 {
+    // A script only batches two or more calls; a lone direct call takes the serial path.
+    if input.calls.len() == 1 && !from_codemode {
         let single = CallInput {
             call: &input.calls[0],
             turn: input.turn,
@@ -330,11 +362,12 @@ pub async fn run_parallel_batch(
         TimeoutPolicy::Deadline(d) => d,
         TimeoutPolicy::PerCall(t) => Instant::now() + t,
     };
-    let timeout_message = match input.timeout {
-        TimeoutPolicy::Deadline(_) => {
+    let timeout_message = match (codemode_timeout_message, input.timeout) {
+        (Some(message), _) => message.to_string(),
+        (None, TimeoutPolicy::Deadline(_)) => {
             "tool aborted: episode wall-clock deadline reached".to_string()
         }
-        TimeoutPolicy::PerCall(t) => format!("tool timed out after {}s", t.as_secs()),
+        (None, TimeoutPolicy::PerCall(t)) => format!("tool timed out after {}s", t.as_secs()),
     };
 
     enum Entry<'a> {
@@ -368,6 +401,12 @@ pub async fn run_parallel_batch(
         }
 
         let mut outcome = stopped(timeout_message.clone(), false, false);
+        // Refused before the hooks, exactly as the serial path refuses a single such call.
+        if let Some(refusal) = codemode_only_refusal(registry, &tc.name, from_codemode) {
+            outcome.result = refusal;
+            entries.push(Entry::Done(outcome));
+            continue;
+        }
         if let Some(e) = esc.as_mut() {
             match tokio::time::timeout_at(deadline.into(), before_call(e, tc, sandbox, registry))
                 .await
@@ -751,11 +790,8 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
     Box::pin(async move {
         let tc = input.call;
         let from_codemode = nested.is_some();
-        if !from_codemode && registry.is_codemode_only(&tc.name) {
-            outcome.result = ToolResult::error(format!(
-                "tool '{}' is configured as codemode-only; call it inside a codemode script",
-                tc.name
-            ));
+        if let Some(refusal) = codemode_only_refusal(registry, &tc.name, from_codemode) {
+            outcome.result = refusal;
             return;
         }
         let origin = input.origin.clone();
@@ -1341,7 +1377,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                                 active: &mut *e.active,
                                 lease_turn: e.lease_turn,
                             });
-                            let batch_outcomes = run_parallel_batch(
+                            let batch_outcomes = run_parallel_batch_from(
                                 BatchInput {
                                     calls: &batch_calls,
                                     turn: outer.turn,
@@ -1351,6 +1387,7 @@ fn run_codemode_in_call<'a, 'e: 'a>(
                                 sandbox,
                                 registry,
                                 reborrowed_esc,
+                                Some(timeout_message),
                             )
                             .await;
                             let ran = batch_outcomes.len();
@@ -1840,4 +1877,87 @@ fn _assert_send_streaming<'a>(
     send(run_call_with_sink(
         input, sandbox, registry, esc, None, sink,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ToolSchema;
+    use crate::tools::Tool;
+
+    /// A parallel-safe tool that never answers within any test's limit.
+    struct Stall;
+
+    #[async_trait::async_trait]
+    impl Tool for Stall {
+        fn name(&self) -> &'static str {
+            "stall_read"
+        }
+        fn is_parallel_safe(&self) -> bool {
+            true
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "stall_read".into(),
+                description: String::new(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        async fn call(&self, _arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            ToolResult::ok("late")
+        }
+    }
+
+    fn stalls() -> Vec<ToolCall> {
+        ["a", "b"]
+            .iter()
+            .map(|id| ToolCall {
+                id: (*id).into(),
+                name: "stall_read".into(),
+                arguments: serde_json::json!({}),
+                signature: None,
+            })
+            .collect()
+    }
+
+    /// A batch a codemode script issued is always handed an absolute deadline, whatever limit
+    /// produced it (the REPL's per-call timeout, a plugin's `timeout_secs`). Its timed-out calls
+    /// must carry that limit's message, as the serial inner-call path does, not blame the
+    /// episode's wall clock.
+    #[tokio::test]
+    async fn a_script_batch_times_out_with_the_scripts_own_message() {
+        let mut registry = ToolRegistry::new();
+        registry.insert(Box::new(Stall));
+        let mut sandbox = Sandbox::host(vec![]);
+        let calls = stalls();
+        let input = || BatchInput {
+            calls: &calls,
+            turn: 1,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::Deadline(Instant::now() + Duration::from_millis(50)),
+        };
+
+        let outcomes = run_parallel_batch_from(
+            input(),
+            &mut sandbox,
+            &mut registry,
+            None,
+            Some("tool timed out after 7s"),
+        )
+        .await;
+        assert_eq!(outcomes.len(), 2);
+        for outcome in &outcomes {
+            assert!(outcome.timed_out);
+            assert_eq!(outcome.result.content, "tool timed out after 7s");
+        }
+
+        // The model's own batch under the episode deadline keeps the episode's message.
+        let outcomes = run_parallel_batch(input(), &mut sandbox, &mut registry, None).await;
+        assert!(outcomes[0].timed_out);
+        assert_eq!(
+            outcomes[0].result.content,
+            "tool aborted: episode wall-clock deadline reached"
+        );
+    }
 }

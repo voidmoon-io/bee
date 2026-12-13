@@ -24,21 +24,72 @@ const SCANNER_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 /// later spawn once set ([`Sandbox::check_cleanup`]).
 type CleanupReport = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The three operations cleanup performs on a child's tree, behind pointers so a test can stand in
+/// for the kernel: record a group signal instead of sending it, hold a blocking step open, and
+/// replace cgroupfs (which needs root).
+#[derive(Clone, Copy)]
+struct TreeOps {
+    /// SIGKILL the process group with this id.
+    kill_group: fn(i32) -> io::Result<()>,
+    /// Kill everything in the invocation cgroup.
+    kill_cgroup: fn(&std::path::Path) -> io::Result<()>,
+    /// Remove the invocation cgroup tree once it is empty.
+    remove: fn(&std::path::Path) -> io::Result<()>,
+}
+
+const TREE_OPS: TreeOps = TreeOps {
+    kill_group: kill_process_group,
+    kill_cgroup,
+    remove: remove_cgroup_tree,
+};
+
+/// A cgroup removal that [`ChildOwner::cleanup_async`] handed to a blocking thread. The thread
+/// owns the removal from then on; this is how it and the owner agree on who reports a failure.
+#[derive(Default)]
+struct DetachedRemoval {
+    /// The removal returned.
+    done: bool,
+    /// The owner stopped waiting, so the thread reports its own failure.
+    abandoned: bool,
+    /// A failure nobody has reported yet.
+    failure: Option<String>,
+}
+
 struct ChildOwner<'a> {
     child: Child,
     pgid: i32,
     cgroup: Option<PathBuf>,
+    ops: TreeOps,
     report: CleanupReport,
     /// A foreground child borrows the sandbox until it has exited, which keeps the enforcement
     /// engine alive for as long as the child can run. A background job's child is `'static`: the
     /// session kills its jobs before it tears its scopes down ([`crate::tools::job::JobTable`]).
     sandbox: PhantomData<&'a Sandbox>,
+    /// The process group was sent SIGKILL. Set in the same synchronous step as the `kill`, never
+    /// after an await, so a cancelled future cannot make `Drop` signal the group a second time.
     signaled: bool,
+    /// The group leader has been reaped, so `pgid` no longer belongs to this child: once the
+    /// group is empty the kernel may hand the id to an unrelated process group. No group signal
+    /// is sent from then on. Shared with [`GroupKiller`], which holds the lock across its own
+    /// `kill` so it cannot interleave with the reap.
+    reaped: std::sync::Arc<std::sync::Mutex<bool>>,
+    /// `cgroup.kill` was written. A write cancelled mid-flight is simply repeated: the cgroup path
+    /// is this invocation's own, so unlike the group signal it cannot reach anything else.
+    cgroup_killed: bool,
+    /// Set once the child is reaped, the cgroup confirmed empty and its removal handed to a
+    /// blocking thread. `Drop` then waits for that thread and touches the tree no more.
+    removal: Option<std::sync::Arc<std::sync::Mutex<DetachedRemoval>>>,
     finished: bool,
 }
 
-/// SIGKILL the process group `pgid` leads, then everything in `cgroup`.
-fn kill_group(pgid: i32, cgroup: Option<&std::path::Path>) -> io::Result<()> {
+/// SIGKILL the process group `pgid` leads. Only valid while the leader is unreaped.
+fn kill_process_group(pgid: i32) -> io::Result<()> {
     // SAFETY: process_group(0) established a dedicated group led by this child.
     if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
@@ -46,40 +97,140 @@ fn kill_group(pgid: i32, cgroup: Option<&std::path::Path>) -> io::Result<()> {
             return Err(error);
         }
     }
-    if let Some(path) = cgroup {
-        std::fs::write(path.join("cgroup.kill"), "1")?;
-    }
     Ok(())
 }
 
+fn kill_cgroup(path: &std::path::Path) -> io::Result<()> {
+    std::fs::write(path.join("cgroup.kill"), "1")
+}
+
+/// Whether `error` says the cgroup entry is no longer there. `ENOENT` is the usual answer; kernfs
+/// answers `ENODEV` for a file of a cgroup that is being removed while it is read.
+fn already_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
+}
+
+/// Whether the invocation cgroup at `path` has no process left. A cgroup that no longer exists
+/// has none: the kernel refuses to remove a populated one.
+fn cgroup_is_empty(path: &std::path::Path) -> io::Result<bool> {
+    match std::fs::read_to_string(path.join("cgroup.events")) {
+        Ok(events) => Ok(events.lines().any(|line| line == "populated 0")),
+        Err(error) if already_gone(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether our direct child `pid` has exited, without reaping it. A child that was already reaped
+/// has exited.
+fn has_exited(pid: i32) -> io::Result<bool> {
+    // SAFETY: `siginfo_t` is plain data; zeroed is the value `waitid` leaves when nothing changed.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable `siginfo_t`. `WNOWAIT` leaves the child waitable.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ECHILD) => Ok(true),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: `waitid` succeeded, so the `si_pid` member is initialised (zero: still running).
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Wait until our direct child `pid` has exited, leaving it a zombie. Cancel-safe.
+async fn exited_unreaped(pid: i32) -> io::Result<()> {
+    // Subscribe before the first check so an exit between the check and the await still wakes us.
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    loop {
+        if has_exited(pid)? {
+            return Ok(());
+        }
+        sigchld.recv().await;
+    }
+}
+
 impl ChildOwner<'_> {
-    fn signal(&mut self) -> io::Result<()> {
+    /// A handle that kills this child's tree from outside the task that owns it.
+    fn killer(&self) -> GroupKiller {
+        GroupKiller {
+            pgid: self.pgid,
+            kill_group: self.ops.kill_group,
+            reaped: self.reaped.clone(),
+            cgroup: self.cgroup.clone(),
+        }
+    }
+
+    /// SIGKILL the process group, once, and only while the leader is unreaped.
+    fn signal_group(&mut self) -> io::Result<()> {
         if self.signaled {
             return Ok(());
         }
-        kill_group(self.pgid, self.cgroup.as_deref())?;
+        let reaped = lock(&self.reaped);
+        if !*reaped {
+            (self.ops.kill_group)(self.pgid)?;
+        }
+        drop(reaped);
         self.signaled = true;
         Ok(())
     }
 
-    async fn signal_async(&mut self) -> io::Result<()> {
-        if self.signaled {
-            return Ok(());
-        }
-        let pgid = self.pgid;
-        // SAFETY: process_group(0) established a dedicated group led by this child.
-        if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
+    /// Reap the leader if it has exited. Every reap goes through here, under the lock
+    /// [`GroupKiller`] signals under.
+    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        let mut reaped = lock(&self.reaped);
+        let status = self.child.try_wait()?;
+        *reaped |= status.is_some();
+        Ok(status)
+    }
+
+    /// Wait for the leader to exit, kill what is left of its group, then reap it.
+    ///
+    /// Writers the child left behind can hold the output pipes open, so the group is killed as
+    /// soon as the leader exits. That signal has to go out while the leader is still a zombie:
+    /// until it is reaped its pid, and with it the group id, cannot be reused.
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        exited_unreaped(self.pgid).await?;
+        self.signal_group()?;
+        loop {
+            if let Some(status) = self.try_reap()? {
+                return Ok(status);
             }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        if let Some(path) = self.cgroup.clone() {
-            tokio::task::spawn_blocking(move || std::fs::write(path.join("cgroup.kill"), "1"))
-                .await
-                .map_err(io::Error::other)??;
+    }
+
+    fn signal(&mut self) -> io::Result<()> {
+        self.signal_group()?;
+        if !self.cgroup_killed {
+            if let Some(path) = &self.cgroup {
+                (self.ops.kill_cgroup)(path)?;
+            }
+            self.cgroup_killed = true;
         }
-        self.signaled = true;
+        Ok(())
+    }
+
+    async fn signal_async(&mut self) -> io::Result<()> {
+        // Synchronous, and recorded before the await below: see `signaled`.
+        self.signal_group()?;
+        if !self.cgroup_killed {
+            if let Some(path) = self.cgroup.clone() {
+                let kill = self.ops.kill_cgroup;
+                // Cancellation point. `cgroup_killed` stays false, so `Drop` writes it again.
+                tokio::task::spawn_blocking(move || kill(&path))
+                    .await
+                    .map_err(io::Error::other)??;
+            }
+            self.cgroup_killed = true;
+        }
         Ok(())
     }
 
@@ -90,14 +241,11 @@ impl ChildOwner<'_> {
         self.signal_async().await?;
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         loop {
-            let reaped = self.child.try_wait()?.is_some();
+            let reaped = self.try_reap()?.is_some();
             let empty = match self.cgroup.clone() {
-                Some(path) => tokio::task::spawn_blocking(move || {
-                    let events = std::fs::read_to_string(path.join("cgroup.events"))?;
-                    Ok::<_, io::Error>(events.lines().any(|line| line == "populated 0"))
-                })
-                .await
-                .map_err(io::Error::other)??,
+                Some(path) => tokio::task::spawn_blocking(move || cgroup_is_empty(&path))
+                    .await
+                    .map_err(io::Error::other)??,
                 None => true,
             };
             if reaped && empty {
@@ -112,28 +260,74 @@ impl ChildOwner<'_> {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         if let Some(path) = self.cgroup.clone() {
-            tokio::task::spawn_blocking(move || remove_cgroup_tree(&path))
-                .await
-                .map_err(io::Error::other)??;
+            // The child is reaped and the cgroup confirmed empty; all that is left is removal, and
+            // the blocking thread owns it from here. Record that before the await, which is a
+            // cancellation point (a call deadline, a job's `task.abort()`): `Drop` must not read
+            // or remove a tree another thread is in the middle of removing.
+            let state = std::sync::Arc::new(std::sync::Mutex::new(DetachedRemoval::default()));
+            self.removal = Some(state.clone());
+            let remove = self.ops.remove;
+            let report = self.report.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let result = remove(&path);
+                let mut state = lock(&state);
+                state.done = true;
+                if let Err(error) = &result {
+                    if state.abandoned {
+                        *lock(&report) = Some(error.to_string());
+                    } else {
+                        state.failure = Some(error.to_string());
+                    }
+                }
+                result
+            })
+            .await;
+            // The removal returned and nobody abandoned it, so this path reports its outcome; on
+            // failure `Drop` retries synchronously, as it does for any other cleanup error.
+            self.removal = None;
+            result.map_err(io::Error::other)??;
         }
         self.finished = true;
         Ok(())
+    }
+
+    /// Wait, bounded, for a removal that `cleanup_async` handed off, without touching the tree.
+    /// Past the bound the removal is abandoned: its thread then reports its own failure.
+    fn settle_detached(
+        removal: &std::sync::Mutex<DetachedRemoval>,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        loop {
+            let mut state = lock(removal);
+            if state.done || Instant::now() >= deadline {
+                state.abandoned = true;
+                return match state.failure.take() {
+                    Some(failure) => Err(io::Error::other(failure)),
+                    None => Ok(()),
+                };
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn cleanup(&mut self) -> io::Result<()> {
         if self.finished {
             return Ok(());
         }
-        self.signal()?;
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        if let Some(removal) = self.removal.take() {
+            Self::settle_detached(&removal, deadline)?;
+            self.finished = true;
+            return Ok(());
+        }
+        self.signal()?;
         // Drop cannot await. Bounded synchronous cleanup retains the borrowed sandbox (and its
         // enforcement engine) until the child has exited, including when an outer future cancels.
         loop {
-            let reaped = self.child.try_wait()?.is_some();
+            let reaped = self.try_reap()?.is_some();
             let empty = match &self.cgroup {
-                Some(path) => std::fs::read_to_string(path.join("cgroup.events"))?
-                    .lines()
-                    .any(|line| line == "populated 0"),
+                Some(path) => cgroup_is_empty(path)?,
                 None => true,
             };
             if reaped && empty {
@@ -148,20 +342,38 @@ impl ChildOwner<'_> {
             std::thread::sleep(Duration::from_millis(2));
         }
         if let Some(path) = &self.cgroup {
-            remove_cgroup_tree(path)?;
+            (self.ops.remove)(path)?;
         }
         self.finished = true;
         Ok(())
     }
 }
 
+/// Remove the invocation cgroup `root` and the cgroups beneath it, deepest first.
+///
+/// Idempotent: an entry that is already gone counts as removed. Anything else (a cgroup that is
+/// still populated, a permission error) is an error.
 fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
+    fn gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if already_gone(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     let mut paths = vec![root.to_path_buf()];
     let mut index = 0;
     while index < paths.len() {
-        for entry in std::fs::read_dir(&paths[index])? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
+        let Some(entries) = gone(std::fs::read_dir(&paths[index]))? else {
+            index += 1;
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = gone(entry)? else { continue };
+            let Some(file_type) = gone(entry.file_type())? else {
+                continue;
+            };
+            if file_type.is_dir() {
                 if paths.len() >= 256 {
                     return Err(io::Error::other(
                         "invocation cgroup tree exceeds cleanup bound",
@@ -173,7 +385,7 @@ fn remove_cgroup_tree(root: &std::path::Path) -> io::Result<()> {
         index += 1;
     }
     for path in paths.iter().rev() {
-        std::fs::remove_dir(path)?;
+        gone(std::fs::remove_dir(path))?;
     }
     Ok(())
 }
@@ -190,10 +402,7 @@ impl Drop for ChildOwner<'_> {
             _ => self.cleanup(),
         };
         if let Err(error) = res {
-            *self
-                .report
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+            *lock(&self.report) = Some(error.to_string());
         }
     }
 }
@@ -549,9 +758,13 @@ fn spawn_child<'a>(
         child,
         pgid,
         cgroup,
+        ops: TREE_OPS,
         report: sandbox.cleanup_report(),
         sandbox: PhantomData,
         signaled: false,
+        reaped: Default::default(),
+        cgroup_killed: false,
+        removal: None,
         finished: false,
     };
     let stdout = owner.child.stdout.take().expect("piped stdout");
@@ -603,21 +816,22 @@ async fn capture_with(
     )?;
     let wait = async {
         let status = match &deadline {
-            None => owner.child.wait().await?,
+            None => owner.wait().await?,
             Some(limit) => {
                 tokio::select! {
-                    status = owner.child.wait() => status?,
+                    status = owner.wait() => status?,
                     () = tokio::time::sleep_until(limit.at.into()) => {
                         // Kill the whole group: the pipes then reach EOF, so both drains finish
                         // and hand back the head and tail they already hold.
                         limit.fired.store(true, std::sync::atomic::Ordering::Relaxed);
                         owner.signal_async().await?;
-                        owner.child.wait().await?
+                        owner.wait().await?
                     }
                 }
             }
         };
-        // Kill background writers before waiting for pipe EOF; they can inherit open pipes.
+        //  killed the group before reaping, so background writers that inherited the
+        // pipes are gone and the drains reach EOF. This adds the cgroup kill.
         owner.signal_async().await?;
         Ok::<_, io::Error>(status)
     };
@@ -671,10 +885,7 @@ pub(crate) struct BackgroundChild {
 impl BackgroundChild {
     /// A handle that kills this child's tree from outside the task running it.
     pub(crate) fn killer(&self) -> GroupKiller {
-        GroupKiller {
-            pgid: self.owner.pgid,
-            cgroup: self.owner.cgroup.clone(),
-        }
+        self.owner.killer()
     }
 
     /// Run the child to exit, handing every chunk of output to `sink` as it arrives. Its tree is
@@ -690,8 +901,8 @@ impl BackgroundChild {
             stderr,
         } = self;
         let wait = async {
-            let status = owner.child.wait().await?;
-            // As in the foreground: kill writers that inherited the pipes before awaiting EOF.
+            // As in the foreground:  kills writers that inherited the pipes, before the reap.
+            let status = owner.wait().await?;
             owner.signal_async().await?;
             Ok::<_, io::Error>(status)
         };
@@ -724,15 +935,26 @@ async fn pump(
 #[derive(Debug, Clone)]
 pub(crate) struct GroupKiller {
     pgid: i32,
+    kill_group: fn(i32) -> io::Result<()>,
+    /// The owner's reap flag: once the leader is reaped the group id is no longer the job's.
+    reaped: std::sync::Arc<std::sync::Mutex<bool>>,
     cgroup: Option<PathBuf>,
 }
 
 impl GroupKiller {
-    /// SIGKILL the job's tree. A cgroup already removed means the job already ended.
+    /// SIGKILL the job's tree. A leader already reaped, or a cgroup already removed, means the
+    /// job already ended.
     pub(crate) fn kill(&self) -> io::Result<()> {
-        match kill_group(self.pgid, self.cgroup.as_deref()) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        {
+            // Held across the signal so the owner cannot reap in between.
+            let reaped = lock(&self.reaped);
+            if !*reaped {
+                (self.kill_group)(self.pgid)?;
+            }
+        }
+        match self.cgroup.as_deref().map(kill_cgroup) {
+            Some(Err(e)) if !already_gone(&e) => Err(e),
+            _ => Ok(()),
         }
     }
 }
@@ -1051,7 +1273,7 @@ fn child_result(
             let shown = result.content.len();
             result
                 .content
-                .push_str(&format!("\n[truncated: {total} bytes, showing {shown}]"));
+                .push_str(&crate::transcript::truncation_marker(total, shown));
         }
         result.truncated = true;
         result.original_len = Some(total);
@@ -1351,6 +1573,432 @@ mod harness_tests {
         .await;
         assert!(!ok.is_error, "{}", ok.content);
         assert_eq!(ok.content.trim(), "async-cleanup-ok");
+        assert!(sb.check_cleanup().is_ok());
+    }
+
+    /// A stand-in for an invocation cgroup: a directory with the two control files cleanup reads
+    /// and writes, and one child cgroup. Real cgroupfs needs root.
+    fn fake_cgroup(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("bee-fake-cgroup-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        std::fs::write(root.join("cgroup.kill"), "").unwrap();
+        root
+    }
+
+    /// cgroupfs control files vanish with their directory; plain files do not, so drop them and
+    /// then run the real removal.
+    fn remove_fake_cgroup(root: &std::path::Path) -> std::io::Result<()> {
+        for name in ["cgroup.events", "cgroup.kill"] {
+            match std::fs::remove_file(root.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        super::remove_cgroup_tree(root)
+    }
+
+    fn owner_in(
+        cgroup: std::path::PathBuf,
+        remove: fn(&std::path::Path) -> std::io::Result<()>,
+        report: super::CleanupReport,
+    ) -> super::ChildOwner<'static> {
+        let ops = super::TreeOps {
+            remove,
+            ..super::TREE_OPS
+        };
+        owner_with(&["sleep", "30"], cgroup, ops, report)
+    }
+
+    fn owner_with(
+        argv: &[&str],
+        cgroup: std::path::PathBuf,
+        ops: super::TreeOps,
+        report: super::CleanupReport,
+    ) -> super::ChildOwner<'static> {
+        let child = super::Command::new(argv[0])
+            .args(&argv[1..])
+            .process_group(0)
+            .stdin(super::Stdio::null())
+            .stdout(super::Stdio::null())
+            .stderr(super::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pgid = child.id().expect("pid") as i32;
+        super::ChildOwner {
+            child,
+            pgid,
+            cgroup: Some(cgroup),
+            ops,
+            report,
+            sandbox: super::PhantomData,
+            signaled: false,
+            reaped: Default::default(),
+            cgroup_killed: false,
+            removal: None,
+            finished: false,
+        }
+    }
+
+    /// Hold a stand-in open until `released`, as a blocking kernel call would be. Bounded, so a
+    /// test that fails before releasing it fails instead of hanging the runtime's shutdown.
+    fn hold_until(released: impl Fn() -> bool) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !released() && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Whether `pid` is still this process's child, running or zombie: the only state in which a
+    /// signal to the group it leads is sure to reach that group and no other.
+    fn still_our_child(pid: i32) -> bool {
+        // SAFETY: plain-data out-parameter; `WNOWAIT` leaves the child's state untouched.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        rc == 0
+    }
+
+    #[test]
+    fn removing_a_cgroup_tree_that_is_already_gone_succeeds() {
+        let root = std::env::temp_dir().join(format!("bee-cgroup-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Never existed.
+        super::remove_cgroup_tree(&root).expect("a missing tree counts as removed");
+        // A nested tree is removed, and removing it again is still a success.
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        super::remove_cgroup_tree(&root).expect("remove nested tree");
+        assert!(!root.exists());
+        super::remove_cgroup_tree(&root).expect("second removal");
+        // A real failure is still reported: a directory that is not empty cannot be removed.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        assert!(super::remove_cgroup_tree(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// kernfs answers `ENODEV`, not `ENOENT`, for a file of a cgroup that is being removed.
+    #[test]
+    fn a_cgroup_entry_that_answers_enodev_is_already_gone() {
+        let enodev = std::io::Error::from_raw_os_error(libc::ENODEV);
+        assert_ne!(enodev.kind(), std::io::ErrorKind::NotFound);
+        assert!(super::already_gone(&enodev));
+        assert!(super::already_gone(&std::io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        for other in [libc::EBUSY, libc::EACCES, libc::EISDIR] {
+            assert!(!super::already_gone(&std::io::Error::from_raw_os_error(
+                other
+            )));
+        }
+    }
+
+    /// The cgroup branch of both cleanup paths, without root: async completion removes the tree,
+    /// and a drop without any async cleanup removes it synchronously.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_removes_the_invocation_cgroup_on_both_paths() {
+        let report = super::CleanupReport::default();
+
+        let root = fake_cgroup("async");
+        let mut owner = owner_in(root.clone(), remove_fake_cgroup, report.clone());
+        owner.cleanup_async().await.expect("async cleanup");
+        assert!(owner.finished);
+        assert!(!root.exists(), "async cleanup removes the cgroup tree");
+        drop(owner);
+
+        let root = fake_cgroup("drop");
+        let owner = owner_in(root.clone(), remove_fake_cgroup, report.clone());
+        drop(owner);
+        assert!(!root.exists(), "drop removes the cgroup tree");
+        assert_eq!(*report.lock().unwrap(), None);
+    }
+
+    /// Drop `owner.cleanup_async()` at its removal await: `entered` turns true once the blocking
+    /// removal is running.
+    async fn cancel_cleanup_at_removal(
+        owner: &mut super::ChildOwner<'static>,
+        entered: impl Fn() -> bool,
+    ) {
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                res = owner.cleanup_async() => Some(res),
+                () = async {
+                    while !entered() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                } => None,
+            }
+        })
+        .await
+        .expect("cleanup reached the removal step");
+        assert!(cancelled.is_none(), "the future was dropped mid-removal");
+    }
+
+    /// Finding: `cleanup_async` dropped while its blocking removal is in flight leaves that
+    /// removal running. `Drop` used to run the synchronous cleanup on the same tree, re-reading
+    /// `cgroup.events` of a cgroup that was being removed under it; on cgroupfs that read can
+    /// fail with something other than `ENOENT`, which poisoned the sandbox. The owner is dropped
+    /// here while the removal is still in progress, and while the control file is unreadable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_async_cleanup_during_cgroup_removal_does_not_poison_the_sandbox() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        // 0 = not started, 1 = removal entered and waiting, 2 = released, 3 = removal finished.
+        static STAGE: AtomicU8 = AtomicU8::new(0);
+        static REMOVALS: AtomicUsize = AtomicUsize::new(0);
+        fn held_remove(root: &std::path::Path) -> std::io::Result<()> {
+            REMOVALS.fetch_add(1, Ordering::SeqCst);
+            // Mid-removal, a read of the control file fails, and not with `ENOENT`: stand in for
+            // that with a directory, which `read_to_string` refuses with `EISDIR`.
+            let events = root.join("cgroup.events");
+            std::fs::remove_file(&events)?;
+            std::fs::create_dir(&events)?;
+            STAGE.store(1, Ordering::SeqCst);
+            hold_until(|| STAGE.load(Ordering::SeqCst) >= 2);
+            std::fs::remove_dir(&events)?;
+            let result = remove_fake_cgroup(root);
+            STAGE.store(3, Ordering::SeqCst);
+            result
+        }
+
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("cancel");
+        let mut owner = owner_in(root.clone(), held_remove, report.clone());
+        cancel_cleanup_at_removal(&mut owner, || STAGE.load(Ordering::SeqCst) >= 1).await;
+        assert!(owner.removal.is_some(), "the removal was handed off");
+        assert!(
+            super::cgroup_is_empty(&root).is_err(),
+            "a read of the tree fails while it is being removed"
+        );
+
+        // Drop while the removal is still held, and let it finish only once `Drop` is waiting.
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(STAGE.load(Ordering::SeqCst), 1, "removal still in progress");
+            STAGE.store(2, Ordering::SeqCst);
+        });
+        drop(owner);
+        release.join().unwrap();
+
+        assert_eq!(
+            STAGE.load(Ordering::SeqCst),
+            3,
+            "drop waited for the removal"
+        );
+        assert!(!root.exists(), "the detached removal completed");
+        assert_eq!(
+            REMOVALS.load(Ordering::SeqCst),
+            1,
+            "drop does not start a second removal of a tree another thread is removing"
+        );
+        assert_eq!(
+            *report.lock().unwrap(),
+            None,
+            "drop neither reads nor removes the tree, so there is nothing to report"
+        );
+    }
+
+    /// A removal that was handed off and then fails still reaches the cleanup report: through
+    /// `Drop` when it fails while `Drop` waits, and from its own thread when `Drop` gave up
+    /// waiting first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detached_cgroup_removal_reports_its_own_failure() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static QUICK: AtomicU8 = AtomicU8::new(0);
+        static SLOW: AtomicU8 = AtomicU8::new(0);
+        fn fail_when_released(stage: &AtomicU8, what: &str) -> std::io::Result<()> {
+            stage.store(1, Ordering::SeqCst);
+            hold_until(|| stage.load(Ordering::SeqCst) >= 2);
+            Err(std::io::Error::other(what.to_string()))
+        }
+        fn quick(_: &std::path::Path) -> std::io::Result<()> {
+            fail_when_released(&QUICK, "quick removal failed")
+        }
+        fn slow(_: &std::path::Path) -> std::io::Result<()> {
+            fail_when_released(&SLOW, "slow removal failed")
+        }
+
+        // Fails while `Drop` is waiting for it.
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("detached-quick");
+        let mut owner = owner_in(root.clone(), quick, report.clone());
+        cancel_cleanup_at_removal(&mut owner, || QUICK.load(Ordering::SeqCst) >= 1).await;
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            QUICK.store(2, Ordering::SeqCst);
+        });
+        drop(owner);
+        release.join().unwrap();
+        assert_eq!(
+            report.lock().unwrap().as_deref(),
+            Some("quick removal failed")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Still running when `Drop` stops waiting: the thread reports for itself afterwards.
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("detached-slow");
+        let mut owner = owner_in(root.clone(), slow, report.clone());
+        cancel_cleanup_at_removal(&mut owner, || SLOW.load(Ordering::SeqCst) >= 1).await;
+        drop(owner);
+        assert_eq!(*report.lock().unwrap(), None, "nothing has failed yet");
+        SLOW.store(2, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while report.lock().unwrap().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            report.lock().unwrap().as_deref(),
+            Some("slow removal failed")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Finding: `signal_async` recorded the group signal only after awaiting the blocking
+    /// `cgroup.kill` write. Dropped at that await, `Drop` signalled the group again, and on the
+    /// paths that call it after the child has exited the leader was already reaped by then: its
+    /// pid, and so the group id, was free to belong to an unrelated process group.
+    ///
+    /// The group signal and the blocking write are stand-ins, so nothing is signalled for real:
+    /// the first records whether the leader was still this process's child when it was called.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_signal_async_mid_kill_sends_no_group_signal_after_the_reap() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Mutex;
+        // One entry per group signal: was the leader still unreaped?
+        static SIGNALS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        // 0 = not started, 1 = first cgroup kill entered and waiting, 2 = released.
+        static STAGE: AtomicU8 = AtomicU8::new(0);
+        fn record_signal(pgid: i32) -> std::io::Result<()> {
+            super::lock(&SIGNALS).push(still_our_child(pgid));
+            Ok(())
+        }
+        fn held_cgroup_kill(_: &std::path::Path) -> std::io::Result<()> {
+            if STAGE
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                hold_until(|| STAGE.load(Ordering::SeqCst) >= 2);
+            }
+            Ok(())
+        }
+
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("signal-cancel");
+        let ops = super::TreeOps {
+            kill_group: record_signal,
+            kill_cgroup: held_cgroup_kill,
+            remove: remove_fake_cgroup,
+        };
+        // The child exits by itself, as on the `capture_with` and `BackgroundChild::run` paths.
+        let mut owner = owner_with(&["true"], root.clone(), ops, report.clone());
+        let pgid = owner.pgid;
+
+        // What those paths run: wait for the exit, then signal. Drop it at the blocking write.
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                res = async {
+                    owner.wait().await?;
+                    owner.signal_async().await
+                } => Some(res),
+                () = async {
+                    while STAGE.load(Ordering::SeqCst) < 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                } => None,
+            }
+        })
+        .await
+        .expect("the signal reached the blocking write");
+        assert!(cancelled.is_none(), "the future was dropped mid-kill");
+        assert!(!still_our_child(pgid), "the leader has been reaped");
+        assert!(
+            !owner.cgroup_killed,
+            "the cancelled cgroup kill is still owed"
+        );
+
+        drop(owner);
+        STAGE.store(2, Ordering::SeqCst);
+
+        assert_eq!(
+            *super::lock(&SIGNALS),
+            vec![true],
+            "exactly one group signal, sent while the leader was still unreaped"
+        );
+        assert!(!root.exists(), "drop finished the cleanup");
+        assert_eq!(*report.lock().unwrap(), None);
+    }
+
+    /// The handle a job hands out can be used at any time, including after the job's task has
+    /// reaped the child. It must not signal the group then either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_killer_sends_no_group_signal_after_the_reap() {
+        use std::sync::Mutex;
+        static SIGNALS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        fn record_signal(pgid: i32) -> std::io::Result<()> {
+            super::lock(&SIGNALS).push(still_our_child(pgid));
+            Ok(())
+        }
+
+        let report = super::CleanupReport::default();
+        let root = fake_cgroup("killer");
+        let ops = super::TreeOps {
+            kill_group: record_signal,
+            remove: remove_fake_cgroup,
+            ..super::TREE_OPS
+        };
+        let mut owner = owner_with(&["sleep", "30"], root.clone(), ops, report.clone());
+        let killer = owner.killer();
+
+        // Before the reap the handle signals the group. The stand-in sends nothing, so end the
+        // child for real, by pid: it is still unreaped, so the pid is its own.
+        killer.kill().expect("kill a running job");
+        assert_eq!(*super::lock(&SIGNALS), vec![true]);
+        owner.child.start_kill().expect("kill the child");
+        owner.wait().await.expect("reap");
+        // `wait` signals the group itself, before the reap.
+        assert_eq!(*super::lock(&SIGNALS), vec![true, true]);
+
+        killer.kill().expect("a job that already ended");
+        owner.cleanup_async().await.expect("cleanup");
+        killer.kill().expect("a job whose cgroup is gone");
+        assert_eq!(
+            *super::lock(&SIGNALS),
+            vec![true, true],
+            "no group signal once the leader is reaped"
+        );
+        assert_eq!(*report.lock().unwrap(), None);
+    }
+
+    /// A child that leaves a writer holding its output pipes: the group is killed when the leader
+    /// exits, so the call returns at once instead of waiting for the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_background_writer_left_by_the_child_is_killed_when_the_leader_exits() {
+        let sb = super::Sandbox::host(vec![]);
+        let started = std::time::Instant::now();
+        let res = super::run_child(
+            &sb,
+            "sh",
+            &["-c".into(), "sleep 30 & echo leader-done".into()],
+            None,
+            4096,
+        )
+        .await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content.trim(), "leader-done");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the call waited for the background writer: {:?}",
+            started.elapsed()
+        );
         assert!(sb.check_cleanup().is_ok());
     }
 }

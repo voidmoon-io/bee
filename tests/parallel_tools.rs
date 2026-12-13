@@ -915,3 +915,212 @@ return res.map((r) => r.text);
         );
     }
 }
+
+/// Review follow-up: a tool registered codemode-only (an MCP server with `codemode = true`) is
+/// refused when the model calls it directly. The parallel batch used to skip that refusal, so two
+/// such calls in one turn ran while one alone was refused.
+#[tokio::test]
+async fn a_parallel_batch_refuses_direct_calls_to_codemode_only_tools() {
+    let probe = Arc::new(ConcurrencyProbe::default());
+    let mut reg = bee::tools::registry_for(&["codemode".into()], None);
+    reg.insert_codemode_only(Box::new(CodemodeParRead {
+        probe: probe.clone(),
+    }));
+    reg.insert(Box::new(ParallelTool {
+        probe: probe.clone(),
+    }));
+    let direct = |id: &str| ToolCall {
+        id: id.into(),
+        name: "cm_par_read".into(),
+        arguments: json!({ "id": id, "delay_ms": 5 }),
+        signature: None,
+    };
+    assert!(bee::call::can_parallelize(&reg, &direct("x")));
+    let mut sb = Sandbox::host(vec![]);
+
+    // One direct call: refused on the serial path (as before).
+    let single = [direct("solo")];
+    let outcomes = bee::call::run_parallel_batch(
+        bee::call::BatchInput {
+            calls: &single,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert!(outcomes[0].result.is_error);
+    assert!(
+        outcomes[0].result.content.contains("codemode-only"),
+        "{}",
+        outcomes[0].result.content
+    );
+
+    // Two direct calls and an ordinary read in one batch: the same refusal for both, and the
+    // ordinary read still runs.
+    let calls = [direct("a"), par_call("ok", 5, false), direct("b")];
+    let outcomes = bee::call::run_parallel_batch(
+        bee::call::BatchInput {
+            calls: &calls,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert_eq!(outcomes.len(), 3);
+    for idx in [0, 2] {
+        assert!(outcomes[idx].result.is_error);
+        assert!(
+            outcomes[idx].result.content.contains("codemode-only"),
+            "{}",
+            outcomes[idx].result.content
+        );
+    }
+    assert_eq!(outcomes[1].result.content, "ok:ok");
+    assert_eq!(
+        probe.events(),
+        vec!["start:ok", "end:ok"],
+        "a codemode-only tool must not run from a direct call"
+    );
+
+    // From inside a script the same tools still batch and run.
+    let call = ToolCall {
+        id: "cm".into(),
+        name: "codemode".into(),
+        arguments: json!({ "source": r#"
+const res = await Promise.all([
+    tools.cm_par_read({ id: "s1", delay_ms: 40 }),
+    tools.cm_par_read({ id: "s2", delay_ms: 40 }),
+]);
+return res.map((r) => r.text);
+"# }),
+        signature: None,
+    };
+    let outcome = bee::call::run_call(
+        bee::call::CallInput {
+            call: &call,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            timeout: bee::call::TimeoutPolicy::PerCall(Duration::from_secs(10)),
+        },
+        &mut sb,
+        &mut reg,
+        None,
+    )
+    .await;
+    assert!(!outcome.result.is_error, "{}", outcome.result.content);
+    assert_eq!(outcome.result.data, Some(json!(["ok:s1", "ok:s2"])));
+}
+
+/// Review follow-up: the unit test for a script batch's timeout text hands the message to the
+/// private batch function itself, so it would still pass if `run_codemode_in_call` stopped passing
+/// it on. This goes through the real path: `run_call` on a script tool whose own limit (a
+/// plugin's `timeout_secs`) is shorter than the call's, and whose script batches two reads that
+/// stall. The script never gets those results back, since its limit has passed by then, so they
+/// are read where the harness itself reports them: the `AfterToolResult` step of each inner call.
+#[tokio::test]
+async fn a_script_batch_through_run_call_times_out_with_the_scripts_own_message() {
+    use bee::call::{run_call, CallInput, Escalation, TimeoutPolicy};
+    use bee::grants::ActivePolicy;
+    use bee::hooks::{Flow, LoopHook, StepEvent};
+    use bee::operator::NullOutput;
+    use bee::plugins::{Origin, Plugin, PluginTool};
+
+    /// Records the result each call ended with.
+    struct Results(Arc<Mutex<Vec<(String, String)>>>);
+    #[async_trait]
+    impl LoopHook for Results {
+        async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+            if let StepEvent::AfterToolResult { call, result, .. } = ev {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((call.name.clone(), result.content.clone()));
+            }
+            Flow::Continue
+        }
+    }
+
+    let policy: Policy = toml::from_str("name = \"batch-timeout\"\nmode = \"observe\"\n").unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let config = LoopEscalation {
+        operator: Operator::autonomous(Arc::new(NullOutput)),
+        base: policy.clone(),
+        ceiling: policy.clone(),
+        hooks: vec![Box::new(Results(seen.clone()))],
+        default_ttl: Ttl::Forever,
+    };
+    let mut active = ActivePolicy::new(policy.clone(), policy).unwrap();
+
+    let mut reg = ToolRegistry::new();
+    reg.insert(Box::new(CodemodeParRead {
+        probe: Arc::new(ConcurrencyProbe::default()),
+    }));
+    reg.insert(Box::new(PluginTool::new(Plugin {
+        name: "stall_pair".into(),
+        description: "Two stalling reads at once.".into(),
+        dir: std::env::temp_dir(),
+        origin: Origin::User,
+        source: r#"
+const res = await Promise.all([
+    tools.cm_par_read({ id: "a", delay_ms: 30000 }),
+    tools.cm_par_read({ id: "b", delay_ms: 30000 }),
+]);
+return res.map((r) => r.text);
+"#
+        .into(),
+        uses: vec!["cm_par_read".into()],
+        parameters: json!({ "type": "object" }),
+        output_schema: None,
+        timeout_secs: Some(1),
+        effect: bee::tools::EffectClass::PureRead,
+        runtime: bee::plugins::Runtime::Script,
+    })));
+    let mut sb = Sandbox::host(vec![]);
+    let call = ToolCall {
+        id: "p".into(),
+        name: "stall_pair".into(),
+        arguments: json!({}),
+        signature: None,
+    };
+
+    let outcome = run_call(
+        CallInput {
+            call: &call,
+            turn: 1,
+            origin: bee::sandbox::CallOrigin::Tool,
+            // Well past the plugin's limit, so the call's own deadline plays no part.
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(20)),
+        },
+        &mut sb,
+        &mut reg,
+        Some(Escalation {
+            config: &config,
+            active: &mut active,
+            lease_turn: 1,
+        }),
+    )
+    .await;
+
+    let own = "plugin `stall_pair` timed out after 1s";
+    assert_eq!(outcome.result.content, own);
+    let inner: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == "cm_par_read")
+        .map(|(_, content)| content.clone())
+        .collect();
+    assert_eq!(
+        inner,
+        vec![own.to_string(), own.to_string()],
+        "each batched call reports the script's limit, not the episode's wall clock"
+    );
+}

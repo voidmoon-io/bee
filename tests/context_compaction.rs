@@ -1449,6 +1449,7 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
         agent_attempts: AtomicUsize,
         overflow_on_attempts: Vec<usize>,
         seen_message_bytes: Mutex<Vec<usize>>,
+        summary_calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1463,6 +1464,7 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
             tools: &[ToolSchema],
         ) -> Result<Turn, ModelError> {
             if convo.system.starts_with(SUMMARY_PROMPT) {
+                self.summary_calls.fetch_add(1, Ordering::SeqCst);
                 return Ok(text("compact summary of earlier turns", None));
             }
             let attempt = self.agent_attempts.fetch_add(1, Ordering::SeqCst);
@@ -1518,6 +1520,7 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
         agent_attempts: AtomicUsize::new(0),
         overflow_on_attempts: vec![2],
         seen_message_bytes: Mutex::new(Vec::new()),
+        summary_calls: AtomicUsize::new(0),
     };
     let mut reg = ToolRegistry::new();
     reg.insert(Box::new(BigOutTool));
@@ -1561,6 +1564,7 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
         agent_attempts: AtomicUsize::new(0),
         overflow_on_attempts: vec![2, 3],
         seen_message_bytes: Mutex::new(Vec::new()),
+        summary_calls: AtomicUsize::new(0),
     };
     let mut sb2 = Sandbox::host(vec![]);
     let transcript2 = run_loop(&persistent, &sc, &mut reg, &mut sb2, &opts).await;
@@ -1573,5 +1577,36 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
         persistent.agent_attempts.load(Ordering::SeqCst),
         4,
         "must retry at most once per turn"
+    );
+
+    // 3. `[context] compaction = false` holds on an overflow too: no paid summary call, no
+    //    rewritten history, no compaction event. The overflow ends the episode instead.
+    let switched_off = OverflowRecoveryModel {
+        agent_attempts: AtomicUsize::new(0),
+        overflow_on_attempts: vec![2],
+        seen_message_bytes: Mutex::new(Vec::new()),
+        summary_calls: AtomicUsize::new(0),
+    };
+    let mut off_opts = LoopOptions {
+        context: opts.context,
+        ..LoopOptions::default()
+    };
+    off_opts.context.config.compaction = Some(false);
+    let mut sb3 = Sandbox::host(vec![]);
+    let transcript3 = run_loop(&switched_off, &sc, &mut reg, &mut sb3, &off_opts).await;
+    assert_eq!(
+        switched_off.summary_calls.load(Ordering::SeqCst),
+        0,
+        "compaction is off: no summary call may be made"
+    );
+    assert!(
+        transcript3.compactions.is_empty(),
+        "compaction is off: history must not be rewritten: {:?}",
+        transcript3.compactions
+    );
+    assert!(
+        matches!(transcript3.status, EpisodeStatus::ContextExhausted { .. }),
+        "expected the overflow to end the episode, got {:?}",
+        transcript3.status
     );
 }

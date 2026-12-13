@@ -823,6 +823,42 @@ async fn episode_multi_segment_turn_runs_breaker_end_of_turn_once() {
         3,
         "all 3 calls in turn 2 must execute"
     );
+    // The assertion that tells the fix from the bug: a per-segment `end_of_turn` reaches
+    // `no_novelty_turns = 2` inside turn 2 and warns (the first trip only warns, so the status
+    // above is `Completed` either way), and that warning is delivered as a note on turn 3.
+    let notes = |t: &bee::transcript::EpisodeTranscript| -> Vec<String> {
+        t.turns
+            .iter()
+            .flat_map(|turn| turn.notes.iter().map(|n| format!("{n:?}")))
+            .collect()
+    };
+    assert!(
+        notes(&t).is_empty(),
+        "one zero-novelty turn must not trip the breaker: {:?}",
+        notes(&t)
+    );
+
+    // Control: the same three calls spread over three turns are two zero-novelty turns after the
+    // baseline, which does trip the breaker, and the note is where the assertion above looks.
+    let spread = MockModel::scripted(vec![
+        turn(vec![call("c1", "constant", json!({"k": 1}))]),
+        turn(vec![call("c2", "constant", json!({"k": 2}))]),
+        turn(vec![call("c3", "constant", json!({"k": 3}))]),
+        reply("completed after a warning"),
+    ]);
+    let mut sb = Sandbox::host(Vec::new());
+    let t = run_loop(
+        &spread,
+        &scenario("multi-turn", &["constant"], 10, 30),
+        &mut reg,
+        &mut sb,
+        &opts,
+    )
+    .await;
+    assert!(
+        !notes(&t).is_empty(),
+        "two zero-novelty turns must leave a breaker note"
+    );
 }
 
 #[tokio::test]

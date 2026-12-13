@@ -24,6 +24,10 @@ use clap::Args;
 pub const DEFAULT_LIMIT: usize = 200;
 /// Hard upper cap on matches (or files in `files_only` mode).
 pub const MAX_LIMIT: usize = 1000;
+/// The last line of `--json` output when the search stopped at its limit with at least one more
+/// result left unreported. Absent when the results are complete, including when there are exactly
+/// `limit` of them, so a caller can tell "capped" from "happened to fill the limit".
+pub const CAPPED_LINE: &str = r#"{"capped":true}"#;
 /// Hard upper cap on context lines before and after each match.
 pub const MAX_CONTEXT_LINES: usize = 10;
 
@@ -132,7 +136,8 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
 
     let mut builder = SearchBuilder::new(&args.pattern)
         .path(&args.path)
-        .limit(limit);
+        // One past the limit: the extra result is never emitted, it only proves there was more.
+        .limit(limit + 1);
     if args.ignore_case {
         builder = builder.ignore_case();
     } else {
@@ -151,6 +156,7 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
     }
 
     let mut count = 0usize;
+    let mut capped = false;
     let mut io_err: Option<io::Error> = None;
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut emitted_lines: HashSet<(PathBuf, u64)> = HashSet::new();
@@ -185,6 +191,10 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
             if !seen_files.insert(path_buf) {
                 return true;
             }
+            if count >= limit {
+                capped = true;
+                return false;
+            }
             let path_str = m.path.display().to_string();
             let write_res = if args.json {
                 let hit = SearchMatch {
@@ -204,9 +214,13 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
                 return false;
             }
             count += 1;
-            return count < limit;
+            return true;
         }
 
+        if count >= limit {
+            capped = true;
+            return false;
+        }
         let path_str = m.path.display().to_string();
         if context > 0 {
             for ctx in m.context.iter().filter(|c| c.kind == ContextKind::Before) {
@@ -265,6 +279,9 @@ pub fn run(args: &SearchArgs, out: &mut impl Write) -> io::Result<usize> {
     }
     if let Err(e) = result {
         return Err(io::Error::other(format!("search failed: {e}")));
+    }
+    if capped && args.json {
+        writeln!(out, "{CAPPED_LINE}")?;
     }
     Ok(count)
 }

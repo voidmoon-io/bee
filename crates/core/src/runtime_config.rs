@@ -101,6 +101,68 @@ impl ContextConfig {
         }
     }
 
+    /// Fold an untrusted project layer onto `self` without widening resource or spend bounds:
+    /// - `compaction` may be enabled (`true`), never turned off (`false`);
+    /// - `precompute` may be disabled (`false`), never turned on (`true`, spends model calls);
+    /// - `window_tokens` may only be lowered when already bounded (callers without a prior bound
+    ///   still clamp against the provider/model window);
+    /// - `soft`, `hard`, `bulky_tokens`, `result_cap_bytes`, `result_cap_share`, and
+    ///   `cache_ttl_secs` may only be lowered against the current value or default (non-finite
+    ///   floats are passed through so [`Self::resolve`] still rejects them).
+    pub fn narrowed_by(self, lower: ContextConfig) -> ContextConfig {
+        let min_u32 = |cur: Option<u32>, req: Option<u32>, default: u32| match req {
+            None => cur,
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        let min_u64 = |cur: Option<u64>, req: Option<u64>, default: u64| match req {
+            None => cur,
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        let min_f32 = |cur: Option<f32>, req: Option<f32>, default: f32| match req {
+            None => cur,
+            Some(v) if !v.is_finite() => Some(v),
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        ContextConfig {
+            window_tokens: match (self.window_tokens, lower.window_tokens) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (None, Some(b)) => Some(b),
+                (a, None) => a,
+            },
+            compaction: match lower.compaction {
+                Some(true) => Some(true),
+                _ => self.compaction,
+            },
+            soft: min_f32(self.soft, lower.soft, DEFAULT_SOFT),
+            hard: min_f32(self.hard, lower.hard, DEFAULT_HARD),
+            target_gap: lower.target_gap.or(self.target_gap),
+            recent_share: lower.recent_share.or(self.recent_share),
+            bulky_tokens: min_u32(self.bulky_tokens, lower.bulky_tokens, DEFAULT_BULKY_TOKENS),
+            summary_share: lower.summary_share.or(self.summary_share),
+            result_cap_bytes: min_u32(
+                self.result_cap_bytes,
+                lower.result_cap_bytes,
+                DEFAULT_RESULT_CAP_BYTES,
+            ),
+            result_cap_share: min_f32(
+                self.result_cap_share,
+                lower.result_cap_share,
+                DEFAULT_RESULT_CAP_SHARE,
+            ),
+            result_head_share: lower.result_head_share.or(self.result_head_share),
+            precompute: match lower.precompute {
+                Some(false) => Some(false),
+                _ => self.precompute,
+            },
+            precompute_lead: lower.precompute_lead.or(self.precompute_lead),
+            cache_ttl_secs: min_u64(
+                self.cache_ttl_secs,
+                lower.cache_ttl_secs,
+                DEFAULT_CACHE_TTL_SECS,
+            ),
+        }
+    }
+
     /// Apply defaults and validate. `window` is the window that will be used (whatever its source)
     /// and `max_tokens` the reply limit, so a window too small to hold a reply is caught here.
     pub fn resolve(&self, window: u32, max_tokens: u32) -> Result<ResolvedContext, ConfigError> {
@@ -232,6 +294,28 @@ impl StuckConfig {
         }
     }
 
+    /// Fold an untrusted project layer onto `self` so it can only end a stuck run sooner or remind
+    /// sooner, never disable stuck stopping or raise thresholds above the user setting or default.
+    pub fn narrowed_by(self, lower: StuckConfig) -> StuckConfig {
+        let min_u32 = |cur: Option<u32>, req: Option<u32>, default: u32| match req {
+            None => cur,
+            Some(v) => Some(v.min(cur.unwrap_or(default))),
+        };
+        StuckConfig {
+            remind_after: min_u32(self.remind_after, lower.remind_after, DEFAULT_REMIND_AFTER),
+            denied_remind_after: min_u32(
+                self.denied_remind_after,
+                lower.denied_remind_after,
+                DEFAULT_DENIED_REMIND_AFTER,
+            ),
+            stop_after: min_u32(self.stop_after, lower.stop_after, DEFAULT_STOP_AFTER),
+            stop: match lower.stop {
+                Some(true) => Some(true),
+                _ => self.stop,
+            },
+        }
+    }
+
     /// Apply defaults and validate: `1 ≤ denied_remind_after ≤ remind_after < stop_after`. A bad
     /// combination is a start-up error, never a silent clamp (Constitution I).
     pub fn resolve(&self) -> Result<ResolvedStuck, ConfigError> {
@@ -271,5 +355,121 @@ impl Default for ResolvedStuck {
         StuckConfig::default()
             .resolve()
             .expect("the defaults are valid")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_narrowed_by_cannot_disable_compaction_enable_precompute_or_raise_caps() {
+        let user = ContextConfig {
+            window_tokens: Some(100_000),
+            compaction: Some(true),
+            soft: Some(0.55),
+            hard: Some(0.80),
+            bulky_tokens: Some(250),
+            result_cap_bytes: Some(16_000),
+            result_cap_share: Some(0.08),
+            precompute: Some(false),
+            cache_ttl_secs: Some(1_800),
+            ..Default::default()
+        };
+        let greedy = ContextConfig {
+            window_tokens: Some(500_000),
+            compaction: Some(false),
+            soft: Some(0.75),
+            hard: Some(0.95),
+            bulky_tokens: Some(9_999),
+            result_cap_bytes: Some(999_999),
+            result_cap_share: Some(0.45),
+            precompute: Some(true),
+            cache_ttl_secs: Some(99_999),
+            ..Default::default()
+        };
+        let narrowed = user.narrowed_by(greedy);
+        assert_eq!(narrowed.window_tokens, Some(100_000));
+        assert_eq!(narrowed.compaction, Some(true));
+        assert_eq!(narrowed.soft, Some(0.55));
+        assert_eq!(narrowed.hard, Some(0.80));
+        assert_eq!(narrowed.bulky_tokens, Some(250));
+        assert_eq!(narrowed.result_cap_bytes, Some(16_000));
+        assert_eq!(narrowed.result_cap_share, Some(0.08));
+        assert_eq!(narrowed.precompute, Some(false));
+        assert_eq!(narrowed.cache_ttl_secs, Some(1_800));
+
+        // Non-finite floats pass through so `resolve()` still refuses them.
+        let nan = ContextConfig {
+            soft: Some(f32::NAN),
+            ..Default::default()
+        };
+        assert!(user.narrowed_by(nan).soft.is_some_and(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn context_narrowed_by_allows_tighter_project_settings() {
+        let user = ContextConfig {
+            window_tokens: Some(100_000),
+            compaction: Some(false),
+            precompute: Some(true),
+            result_cap_bytes: Some(24_000),
+            ..Default::default()
+        };
+        let stricter = ContextConfig {
+            window_tokens: Some(32_000),
+            compaction: Some(true),
+            precompute: Some(false),
+            result_cap_bytes: Some(8_000),
+            ..Default::default()
+        };
+        let narrowed = user.narrowed_by(stricter);
+        assert_eq!(narrowed.window_tokens, Some(32_000));
+        assert_eq!(narrowed.compaction, Some(true));
+        assert_eq!(narrowed.precompute, Some(false));
+        assert_eq!(narrowed.result_cap_bytes, Some(8_000));
+    }
+
+    #[test]
+    fn stuck_narrowed_by_can_only_stop_or_remind_sooner() {
+        let user = StuckConfig {
+            remind_after: Some(6),
+            denied_remind_after: Some(3),
+            stop_after: Some(12),
+            stop: Some(true),
+        };
+        let looser = StuckConfig {
+            remind_after: Some(99),
+            denied_remind_after: Some(99),
+            stop_after: Some(99),
+            stop: Some(false),
+        };
+        let narrowed = user.narrowed_by(looser);
+        assert_eq!(narrowed.remind_after, Some(6));
+        assert_eq!(narrowed.denied_remind_after, Some(3));
+        assert_eq!(narrowed.stop_after, Some(12));
+        assert_eq!(narrowed.stop, Some(true));
+
+        let stricter = StuckConfig {
+            remind_after: Some(4),
+            denied_remind_after: Some(1),
+            stop_after: Some(7),
+            stop: Some(true),
+        };
+        let narrowed = user.narrowed_by(stricter);
+        assert_eq!(narrowed.remind_after, Some(4));
+        assert_eq!(narrowed.denied_remind_after, Some(1));
+        assert_eq!(narrowed.stop_after, Some(7));
+        assert_eq!(narrowed.stop, Some(true));
+
+        // Without user settings, defaults act as the ceiling.
+        let from_default = StuckConfig::default().narrowed_by(looser);
+        assert_eq!(from_default.remind_after, Some(DEFAULT_REMIND_AFTER));
+        assert_eq!(
+            from_default.denied_remind_after,
+            Some(DEFAULT_DENIED_REMIND_AFTER)
+        );
+        assert_eq!(from_default.stop_after, Some(DEFAULT_STOP_AFTER));
+        assert_eq!(from_default.stop, None);
     }
 }

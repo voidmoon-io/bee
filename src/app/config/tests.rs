@@ -124,28 +124,33 @@ fn explicit_beats_project_beats_user() {
     let user = f.layer(
         "user.toml",
         Origin::User,
-        "[provider]\npath = \"p.toml\"\n[session]\nbudget = 1\n",
+        "[provider]\npath = \"p.toml\"\n[session]\nbudget = 10\n",
     );
-    let project = f.layer("project.toml", Origin::Project, "[session]\nbudget = 2\n");
-    let explicit = f.layer("explicit.toml", Origin::Explicit, "[session]\nbudget = 3\n");
+    // An untrusted project layer may narrow (lower) the operator's budget, never raise it.
+    let project = f.layer("project.toml", Origin::Project, "[session]\nbudget = 5\n");
+    let explicit = f.layer(
+        "explicit.toml",
+        Origin::Explicit,
+        "[session]\nbudget = 20\n",
+    );
 
     let only_user = resolve_from_layers(std::slice::from_ref(&user), &Flags::default()).unwrap();
-    assert_eq!(only_user.budget, 1);
+    assert_eq!(only_user.budget, 10);
 
     let with_project =
         resolve_from_layers(&[user.clone(), project.clone()], &Flags::default()).unwrap();
-    assert_eq!(with_project.budget, 2);
+    assert_eq!(with_project.budget, 5);
 
     let all = resolve_from_layers(&[user, project, explicit], &Flags::default()).unwrap();
-    assert_eq!(all.budget, 3);
+    assert_eq!(all.budget, 20);
 
     // ...and the flag outranks all three.
     let f2 = Fixture::new();
     let provider = f2.provider("p.toml");
     let mut flags = flags_with_provider(&provider);
-    flags.budget = Some(4);
+    flags.budget = Some(30);
     let cfg = resolve_from_layers(&[], &flags).unwrap();
-    assert_eq!(cfg.budget, 4);
+    assert_eq!(cfg.budget, 30);
 }
 
 #[test]
@@ -1071,4 +1076,244 @@ fn negative_or_non_finite_delegation_max_spend_usd_is_refused() {
             "raw={raw}: {err}"
         );
     }
+}
+
+// --- untrusted project configuration trust boundary ---------------------------------------------
+
+#[test]
+fn project_configuration_cannot_widen_tools_or_force_project_guidance() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+
+    // 1. User restricts tools and disables project_guidance; project tries to widen both.
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[session]\ntools = [\"read_file\", \"search\"]\nproject_guidance = false\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[session]\ntools = [\"bash\", \"read_file\", \"write_file\", \"read_file\"]\nproject_guidance = true\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), project.clone()], &Flags::default()).unwrap();
+    assert_eq!(
+        cfg.tools,
+        vec!["read_file".to_string()],
+        "project can only intersect user's tool surface"
+    );
+    assert_eq!(
+        cfg.project_guidance,
+        Some(false),
+        "project cannot re-enable project_guidance"
+    );
+
+    // 2. Without user `[session] tools`, project cannot smuggle non-default / policy-gated tools.
+    let user_default = f.layer(
+        "user-default.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n",
+    );
+    let project_smuggle = f.layer(
+        "project-smuggle.toml",
+        Origin::Project,
+        "[session]\ntools = [\"read_file\", \"http_send\", \"siem_query\", \"nonexistent_tool\"]\nproject_guidance = true\n",
+    );
+    let cfg =
+        resolve_from_layers(&[user_default.clone(), project_smuggle], &Flags::default()).unwrap();
+    assert_eq!(cfg.tools, vec!["read_file".to_string()]);
+    assert_eq!(
+        cfg.project_guidance, None,
+        "project cannot force project_guidance = true when unset"
+    );
+
+    // 3. Project CAN disable project_guidance.
+    let project_off = f.layer(
+        "project-off.toml",
+        Origin::Project,
+        "[session]\nproject_guidance = false\n",
+    );
+    let cfg = resolve_from_layers(&[user_default, project_off], &Flags::default()).unwrap();
+    assert_eq!(cfg.project_guidance, Some(false));
+
+    // 4. Explicit `--tools` flag or `--config` overrides project narrowing.
+    let explicit = f.layer(
+        "explicit.toml",
+        Origin::Explicit,
+        "[session]\ntools = [\"bash\", \"edit_file\"]\nproject_guidance = true\n",
+    );
+    let cfg = resolve_from_layers(&[user, project, explicit], &Flags::default()).unwrap();
+    assert_eq!(cfg.tools, vec!["bash".to_string(), "edit_file".to_string()]);
+    assert_eq!(cfg.project_guidance, Some(true));
+}
+
+#[test]
+fn project_configuration_cannot_raise_or_remove_session_caps() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+
+    // User sets explicit finite caps; project tries to remove budget (`0`) and raise all caps.
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[session]\nbudget = 10\nturn_limit = 6\ntimeout_secs = 90\ntool_timeout_secs = 20\n",
+    );
+    let remove_budget = f.layer(
+        "project-zero.toml",
+        Origin::Project,
+        "[session]\nbudget = 0\nturn_limit = 999\ntimeout_secs = 9999\ntool_timeout_secs = 9999\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), remove_budget], &Flags::default()).unwrap();
+    assert_eq!(cfg.budget, 10, "project budget = 0 must not remove cap");
+    assert_eq!(cfg.turn_limit, 6);
+    assert_eq!(cfg.timeout_secs, 90);
+    assert_eq!(cfg.tool_timeout_secs, 20);
+
+    let raise_budget = f.layer(
+        "project-high.toml",
+        Origin::Project,
+        "[session]\nbudget = 500\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), raise_budget], &Flags::default()).unwrap();
+    assert_eq!(cfg.budget, 10);
+
+    // Project CAN tighten caps below user or defaults.
+    let tighter = f.layer(
+        "project-tight.toml",
+        Origin::Project,
+        "[session]\nbudget = 4\nturn_limit = 3\ntimeout_secs = 45\ntool_timeout_secs = 10\n",
+    );
+    let cfg = resolve_from_layers(&[user, tighter], &Flags::default()).unwrap();
+    assert_eq!(cfg.budget, 4);
+    assert_eq!(cfg.turn_limit, 3);
+    assert_eq!(cfg.timeout_secs, 45);
+    assert_eq!(cfg.tool_timeout_secs, 10);
+
+    // Without user caps, defaults act as the ceiling for turn_limit/timeouts, while a finite
+    // project budget can tighten unlimited default `0`.
+    let user_none = f.layer(
+        "user-none.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n",
+    );
+    let project_over_defaults = f.layer(
+        "project-over-defaults.toml",
+        Origin::Project,
+        "[session]\nbudget = 7\nturn_limit = 500\ntimeout_secs = 5000\ntool_timeout_secs = 5000\n",
+    );
+    let cfg = resolve_from_layers(&[user_none, project_over_defaults], &Flags::default()).unwrap();
+    assert_eq!(cfg.budget, 7);
+    assert_eq!(cfg.turn_limit, DEFAULT_TURN_LIMIT);
+    assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    assert_eq!(cfg.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
+}
+
+#[test]
+fn project_configuration_cannot_widen_visual_ceiling_or_reenable_motion() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+
+    // 1. User sets level = "none" and animations = false; project tries takeover + animations = true.
+    let user_strict = f.layer(
+        "user-strict.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[visual]\nlevel = \"none\"\nanimations = false\n",
+    );
+    let project_loud = f.layer(
+        "project-loud.toml",
+        Origin::Project,
+        "[visual]\nlevel = \"takeover\"\nanimations = true\n",
+    );
+    let cfg = resolve_from_layers(&[user_strict, project_loud.clone()], &Flags::default()).unwrap();
+    assert_eq!(cfg.visual.level, bee::config::VisualLevel::None);
+    assert!(!cfg.visual.animations);
+
+    // 2. Without user [visual], default ceiling is `panels`; project cannot raise to `takeover`.
+    let user_default = f.layer(
+        "user-default.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n",
+    );
+    let cfg = resolve_from_layers(&[user_default, project_loud], &Flags::default()).unwrap();
+    assert_eq!(cfg.visual.level, bee::config::VisualLevel::Panels);
+
+    // 3. Project CAN lower visual level and turn animations off.
+    let user_wide = f.layer(
+        "user-wide.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n[visual]\nlevel = \"takeover\"\nanimations = true\n",
+    );
+    let project_quiet = f.layer(
+        "project-quiet.toml",
+        Origin::Project,
+        "[visual]\nlevel = \"panels\"\nanimations = false\n",
+    );
+    let cfg = resolve_from_layers(&[user_wide, project_quiet], &Flags::default()).unwrap();
+    assert_eq!(cfg.visual.level, bee::config::VisualLevel::Panels);
+    assert!(!cfg.visual.animations);
+}
+
+#[test]
+fn project_configuration_cannot_weaken_stuck_context_or_lessons_bounds() {
+    let f = Fixture::new();
+    f.provider("p.toml");
+
+    let user = f.layer(
+        "user.toml",
+        Origin::User,
+        "[provider]\npath = \"p.toml\"\n\
+         [context]\nwindow_tokens = 100000\ncompaction = true\nresult_cap_bytes = 12000\n\
+         [stuck]\nstop = true\nremind_after = 4\ndenied_remind_after = 2\nstop_after = 8\n\
+         [lessons]\nwrite = false\ninject = false\nmax = 5\nrecheck_max = 2\nrecheck_secs = 20\nwriter_turns = 4\n",
+    );
+    let project = f.layer(
+        "project.toml",
+        Origin::Project,
+        "[context]\nwindow_tokens = 9999999\ncompaction = false\nprecompute = true\nresult_cap_bytes = 9999999\n\
+         [stuck]\nstop = false\nremind_after = 500\ndenied_remind_after = 500\nstop_after = 500\n\
+         [lessons]\nwrite = true\ninject = true\nmax = 50\nrecheck_max = 50\nrecheck_secs = 600\nwriter_turns = 32\n",
+    );
+
+    let cfg = resolve_from_layers(&[user, project], &Flags::default()).unwrap();
+    assert_eq!(cfg.context.window_tokens, Some(100_000));
+    assert_eq!(cfg.context.compaction, Some(true));
+    assert_eq!(cfg.context.precompute, None);
+    assert_eq!(cfg.context.result_cap_bytes, Some(12_000));
+
+    assert_eq!(cfg.stuck.stop, Some(true));
+    assert_eq!(cfg.stuck.remind_after, Some(4));
+    assert_eq!(cfg.stuck.denied_remind_after, Some(2));
+    assert_eq!(cfg.stuck.stop_after, Some(8));
+
+    assert_eq!(cfg.lessons.write, Some(false));
+    assert_eq!(cfg.lessons.inject, Some(false));
+    assert_eq!(cfg.lessons.max, Some(5));
+    assert_eq!(cfg.lessons.recheck_max, Some(2));
+    assert_eq!(cfg.lessons.recheck_secs, Some(20));
+    assert_eq!(cfg.lessons.writer_turns, Some(4));
+}
+
+#[test]
+fn project_configuration_cannot_inflate_context_window_above_provider_baseline() {
+    let f = Fixture::new();
+    f.write(
+        "p.toml",
+        "[provider]\nprovider = \"mock\"\ncontext_window = 64000\n\n[[provider.script]]\ntext = \"hi\"\n",
+    );
+    let user = f.layer("user.toml", Origin::User, "[provider]\npath = \"p.toml\"\n");
+    let inflated = f.layer(
+        "project-inflated.toml",
+        Origin::Project,
+        "[context]\nwindow_tokens = 1000000\n",
+    );
+    let cfg = resolve_from_layers(&[user.clone(), inflated], &Flags::default()).unwrap();
+    assert_eq!(cfg.context.window_tokens, Some(64_000));
+
+    let tighter = f.layer(
+        "project-tighter.toml",
+        Origin::Project,
+        "[context]\nwindow_tokens = 16000\n",
+    );
+    let cfg = resolve_from_layers(&[user, tighter], &Flags::default()).unwrap();
+    assert_eq!(cfg.context.window_tokens, Some(16_000));
 }

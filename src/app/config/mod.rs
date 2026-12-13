@@ -24,7 +24,7 @@ pub mod file;
 
 use std::path::{Path, PathBuf};
 
-use bee::config::{HarnessSection, VisualConfig};
+use bee::config::{HarnessSection, VisualConfig, VisualLevel};
 use bee::viz::theme::Theme;
 use bee::ProviderConfig;
 use bee_core::Policy;
@@ -354,6 +354,7 @@ struct Merged {
     ceiling: Option<Sourced>,
     mcp_config: Option<Sourced>,
     tools: Option<Vec<String>>,
+    project_tools: Option<Vec<String>>,
     system: Option<String>,
     project_guidance: Option<bool>,
     budget: Option<u32>,
@@ -365,6 +366,7 @@ struct Merged {
     animations: Option<bool>,
     security: Option<file::SecuritySection>,
     context: file::ContextSection,
+    window_tokens_untrusted: bool,
     stuck: file::StuckSection,
     lessons: file::LessonsSection,
     delegation: file::DelegationSection,
@@ -421,34 +423,87 @@ impl Merged {
                 }
             }
             if let Some(s) = &c.session {
-                if let Some(v) = &s.tools {
-                    m.tools = Some(v.clone());
-                }
-                if let Some(v) = &s.system {
-                    m.system = Some(v.clone());
-                }
-                if let Some(v) = s.project_guidance {
-                    m.project_guidance = Some(v);
-                }
-                if let Some(v) = s.budget {
-                    m.budget = Some(v);
-                }
-                if let Some(v) = s.turn_limit {
-                    m.turn_limit = Some(v);
-                }
-                if let Some(v) = s.timeout_secs {
-                    m.timeout_secs = Some(v);
-                }
-                if let Some(v) = s.tool_timeout_secs {
-                    m.tool_timeout_secs = Some(v);
+                if layer.origin.is_trusted() {
+                    if let Some(v) = &s.tools {
+                        m.tools = Some(v.clone());
+                        m.project_tools = None;
+                    }
+                    if let Some(v) = &s.system {
+                        m.system = Some(v.clone());
+                    }
+                    if let Some(v) = s.project_guidance {
+                        m.project_guidance = Some(v);
+                    }
+                    if let Some(v) = s.budget {
+                        m.budget = Some(v);
+                    }
+                    if let Some(v) = s.turn_limit {
+                        m.turn_limit = Some(v);
+                    }
+                    if let Some(v) = s.timeout_secs {
+                        m.timeout_secs = Some(v);
+                    }
+                    if let Some(v) = s.tool_timeout_secs {
+                        m.tool_timeout_secs = Some(v);
+                    }
+                } else {
+                    // Untrusted project configuration may only narrow the tool surface, disable
+                    // project guidance, and lower session call/turn/timeout caps — never widen
+                    // authority or replace the trusted system prompt.
+                    if let Some(v) = &s.tools {
+                        m.project_tools = Some(match m.project_tools.take() {
+                            Some(prev) => narrow_tools(&prev, v),
+                            None => v.clone(),
+                        });
+                    }
+                    if let Some(false) = s.project_guidance {
+                        m.project_guidance = Some(false);
+                    }
+                    if let Some(v) = s.budget {
+                        // `budget = 0` means unlimited; a project may tighten an unlimited budget
+                        // to a finite cap or lower a finite cap, never remove or raise one.
+                        m.budget = Some(match m.budget {
+                            Some(u) if u > 0 => {
+                                if v == 0 {
+                                    u
+                                } else {
+                                    u.min(v)
+                                }
+                            }
+                            _ => v,
+                        });
+                    }
+                    if let Some(v) = s.turn_limit {
+                        m.turn_limit = Some(v.min(m.turn_limit.unwrap_or(DEFAULT_TURN_LIMIT)));
+                    }
+                    if let Some(v) = s.timeout_secs {
+                        m.timeout_secs =
+                            Some(v.min(m.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)));
+                    }
+                    if let Some(v) = s.tool_timeout_secs {
+                        m.tool_timeout_secs =
+                            Some(v.min(m.tool_timeout_secs.unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS)));
+                    }
                 }
             }
             if let Some(v) = &c.visual {
-                if let Some(l) = &v.level {
-                    m.visual_level = Some(l.clone());
-                }
-                if let Some(a) = v.animations {
-                    m.animations = Some(a);
+                if layer.origin.is_trusted() {
+                    if let Some(l) = &v.level {
+                        m.visual_level = Some(l.clone());
+                    }
+                    if let Some(a) = v.animations {
+                        m.animations = Some(a);
+                    }
+                } else {
+                    // `[visual] level` is a ceiling and `animations = false` is sticky: an
+                    // untrusted project may lower the visual tier or turn motion off, never raise
+                    // the tier or turn motion back on.
+                    if let Some(l) = &v.level {
+                        m.visual_level = Some(narrow_visual_level(m.visual_level.as_deref(), l));
+                    }
+                    if let Some(false) = v.animations {
+                        m.animations = Some(false);
+                    }
                 }
             }
             if let Some(mcp) = &c.mcp {
@@ -470,19 +525,38 @@ impl Merged {
                 m.security = Some(s);
             }
             if let Some(c) = c.context {
-                m.context = m.context.merge(c);
+                if layer.origin.is_trusted() {
+                    m.context = m.context.merge(c);
+                    if c.window_tokens.is_some() {
+                        m.window_tokens_untrusted = false;
+                    }
+                } else {
+                    let had_trusted_window =
+                        m.context.window_tokens.is_some() && !m.window_tokens_untrusted;
+                    m.context = m.context.narrowed_by(c);
+                    if !had_trusted_window && c.window_tokens.is_some() {
+                        m.window_tokens_untrusted = true;
+                    }
+                }
             }
             if let Some(s) = c.stuck {
-                m.stuck = m.stuck.merge(s);
+                m.stuck = if layer.origin.is_trusted() {
+                    m.stuck.merge(s)
+                } else {
+                    // An untrusted project may end a stuck run sooner or remind sooner, never
+                    // disable stuck stopping or raise thresholds.
+                    m.stuck.narrowed_by(s)
+                };
             }
             if let Some(l) = &c.lessons {
                 let mut l = l.clone();
                 l.repository = l.repository.as_ref().map(|p| layer.resolve_path(p));
-                if !layer.origin.is_trusted() {
-                    // An untrusted repository may turn the lesson writer off, never on.
-                    l.write = l.write.filter(|w| !w);
-                }
-                m.lessons = std::mem::take(&mut m.lessons).merge(l);
+                m.lessons = if layer.origin.is_trusted() {
+                    std::mem::take(&mut m.lessons).merge(l)
+                } else {
+                    // An untrusted repository may turn lessons off or lower caps, never widen them.
+                    std::mem::take(&mut m.lessons).narrowed_by(l)
+                };
             }
             if let Some(d) = c.delegation {
                 m.delegation = if layer.origin.is_trusted() {
@@ -557,6 +631,7 @@ impl Merged {
         }
         if let Some(t) = &flags.tools {
             m.tools = Some(split_list(t));
+            m.project_tools = None;
         }
         if let Some(s) = &flags.system {
             m.system = Some(s.clone());
@@ -583,6 +658,33 @@ fn split_list(s: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Restrict `requested` to tools present in `allowed`, preserving requested order and deduplicating.
+fn narrow_tools(allowed: &[String], requested: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tool in requested {
+        if allowed.iter().any(|a| a == tool) && !out.iter().any(|seen| seen == tool) {
+            out.push(tool.clone());
+        }
+    }
+    out
+}
+
+/// Narrow a visual ceiling with an untrusted project's request: unknown strings are preserved so
+/// `resolve_visual` still fails closed with a hard error rather than falling back silently.
+fn narrow_visual_level(current: Option<&str>, requested: &str) -> String {
+    let Ok(req) = VisualLevel::parse(requested) else {
+        return requested.to_string();
+    };
+    let cur = match current {
+        Some(raw) => match VisualLevel::parse(raw) {
+            Ok(level) => level,
+            Err(_) => return raw.to_string(),
+        },
+        None => VisualLevel::default(),
+    };
+    req.min(cur).as_str().to_string()
 }
 
 /// Discover the configuration files and resolve them with the flags.
@@ -835,9 +937,24 @@ pub fn resolve_from_layers(
 
     m.siem.validate().map_err(ResolveError::Siem)?;
 
-    let tools = m
+    let trusted_tools = m
         .tools
         .unwrap_or_else(|| default_tools_for(policy.as_ref()));
+    let tools = match m.project_tools {
+        Some(requested) => narrow_tools(&trusted_tools, &requested),
+        None => trusted_tools,
+    };
+
+    let mut context = m.context;
+    if m.window_tokens_untrusted {
+        if let Some(req) = context.window_tokens {
+            let baseline = provider
+                .context_window
+                .or_else(|| bee::provider::limits::context_window(&provider.model_id()))
+                .unwrap_or(bee::context::budget::DEFAULT_WINDOW);
+            context.window_tokens = Some(req.min(baseline));
+        }
+    }
 
     Ok(EffectiveConfig {
         provider,
@@ -866,7 +983,7 @@ pub fn resolve_from_layers(
         theme_warning,
         visual,
         security: m.security.unwrap_or_default(),
-        context: m.context,
+        context,
         stuck: m.stuck,
         lessons: m.lessons,
         delegation: m.delegation,

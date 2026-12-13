@@ -616,6 +616,17 @@ pub trait Tool: Send + Sync {
     fn durable_contract(&self) -> ToolContract {
         self.effect_class().default_contract()
     }
+    /// The per-call limit this call needs, when it is longer than the session's ordinary one
+    /// (`base`): a tool whose work can legitimately take minutes (a large `git fetch`) takes a
+    /// `timeout_secs` argument and says so here, so every front-end honours it (#203). Never
+    /// shorter than `base`.
+    fn call_timeout(
+        &self,
+        _arguments: &serde_json::Value,
+        base: std::time::Duration,
+    ) -> std::time::Duration {
+        base
+    }
 
     /// Execute inside `sandbox`. MUST NOT panic on bad `arguments` — return an error result.
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult;
@@ -1136,6 +1147,26 @@ impl ToolRegistry {
     /// True if `name` is registered and eligible to be invoked from inside a codemode script
     /// (including `mcp__*` tools and `codemode`-only helpers).
     /// The plugin registered under `name`, if any.
+    /// Whether `name`'s schema takes a `timeout_secs` argument, so a timeout can tell the model to
+    /// pass a larger one.
+    pub fn takes_timeout_secs(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| {
+            t.schema()
+                .parameters
+                .pointer("/properties/timeout_secs")
+                .is_some()
+        })
+    }
+
+    /// The per-call limit for `call` given the session's ordinary `base`: the tool's own
+    /// [`Tool::call_timeout`], never less than `base` (#203).
+    pub fn call_timeout(&self, call: &ToolCall, base: std::time::Duration) -> std::time::Duration {
+        self.tools
+            .get(call.name.as_str())
+            .map_or(base, |t| t.call_timeout(&call.arguments, base))
+            .max(base)
+    }
+
     pub fn plugin(&self, name: &str) -> Option<std::sync::Arc<crate::plugins::Plugin>> {
         self.tools.get(name).and_then(|t| t.plugin())
     }

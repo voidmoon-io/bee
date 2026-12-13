@@ -47,7 +47,7 @@ pub enum PluginAction {
         #[arg(long)]
         json: bool,
     },
-    /// Check one plugin directory (tool.toml + its entry script).
+    /// Check one plugin directory: tool.toml, and its main.ts or subprocess command.
     Validate {
         /// The plugin's directory.
         dir: PathBuf,
@@ -252,7 +252,7 @@ fn list(as_json: bool) -> ExitCode {
     } else {
         if plugins.is_empty() && problems.is_empty() {
             println!(
-                "No plugins. Add one under {} or ./.bee/plugins/<name>/ (tool.toml + main.ts).",
+                "No plugins. Add one under {} or ./.bee/plugins/<name>/ (tool.toml with main.ts, or tool.toml with runtime = \"subprocess\"); see docs/plugins.md.",
                 plugins::user_dir()
                     .map(|d| format!("{}/<name>/", d.display()))
                     .unwrap_or_else(|| "~/.config/bee/plugins/<name>/".into())

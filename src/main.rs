@@ -100,7 +100,8 @@ enum Cmd {
     /// Triage the inbox the agent `feedback` tool writes: list entries, mark them filed or dismissed.
     #[command(subcommand_required = true)]
     Feedback(app::feedback::FeedbackArgs),
-    /// Tier 1 script plugins (tool.toml + main.ts): list them, validate one, or run one once.
+    /// Plugins (script or subprocess tools in tool.toml): list, validate, test, approve, and review
+    /// agent-written candidates.
     #[command(subcommand_required = true)]
     Plugin(app::plugin::PluginArgs),
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).

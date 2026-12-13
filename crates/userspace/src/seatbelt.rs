@@ -118,7 +118,19 @@ impl SeatbeltPlan {
                     subtree,
                     mode,
                 } => {
-                    let s = normalize_path_str(&validate_sbpl_path(path)?);
+                    let raw_s = validate_sbpl_path(path)?;
+                    let s = bee_core::compiler::normalize_prefix_pattern(&raw_s).map_err(|_| {
+                        SeatbeltPlanError::InvalidPath {
+                            target: raw_s.clone(),
+                            reason: "filesystem path must be absolute and free of '..' components",
+                        }
+                    })?;
+                    if !s.starts_with('/') {
+                        return Err(SeatbeltPlanError::InvalidPath {
+                            target: raw_s,
+                            reason: "filesystem path must be absolute",
+                        });
+                    }
                     if let Some(pos) = fs_rules.iter().position(|(p, _, _)| *p == s) {
                         fs_rules.remove(pos);
                     }
@@ -331,19 +343,6 @@ pub fn escape_sbpl(s: &str) -> String {
     out
 }
 
-fn normalize_path_str(s: &str) -> String {
-    if s.len() > 1 {
-        let trimmed = s.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    } else {
-        s.to_string()
-    }
-}
-
 fn path_components_count(s: &str) -> usize {
     PathBuf::from(s).components().count()
 }
@@ -523,6 +522,48 @@ mod tests {
                 }),
                 Err(SeatbeltPlanError::UnsupportedRule { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn normalizes_dot_and_double_slash_paths_and_rejects_traversal() {
+        // Direct CompiledPolicy with unnormalized aliases: later rule normalizes to the exact
+        // same `/project/.bee` path instead of emitting a separate `/project//.bee` allow rule
+        // after `/project/.bee` deny.
+        let compiled = CompiledPolicy {
+            fs: vec![
+                prefix(b"/project", AccessMode::READ.union(AccessMode::WRITE)),
+                prefix(b"/project//.bee", AccessMode::READ.union(AccessMode::WRITE)),
+                prefix(b"/project/./.bee", AccessMode::DENY),
+            ],
+            ..CompiledPolicy::default()
+        };
+        let plan = SeatbeltPlan::prepare(&compiled).unwrap();
+        assert!(plan
+            .profile()
+            .contains("(deny file-read* file-write* (subpath \"/project/.bee\"))"));
+        assert!(!plan.profile().contains("//.bee"));
+        assert!(!plan.profile().contains("/./.bee"));
+        assert!(!plan
+            .profile()
+            .contains("(allow file-read* file-write* (subpath \"/project/.bee\"))"));
+
+        for bad in [
+            b"/project/../etc".as_slice(),
+            b"relative/path",
+            b":project_root/.bee",
+        ] {
+            assert!(
+                matches!(
+                    SeatbeltPlan::prepare(&CompiledPolicy {
+                        fs: vec![prefix(bad, AccessMode::READ)],
+                        ..CompiledPolicy::default()
+                    }),
+                    Err(SeatbeltPlanError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for {:?}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 }

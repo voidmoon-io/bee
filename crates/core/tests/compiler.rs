@@ -435,3 +435,114 @@ fn the_proxy_scope_folds_denies_already_beneath_another() {
     ];
     assert_eq!(c.proxy_scope.fs, want);
 }
+
+#[test]
+fn normalizes_dot_and_repeated_slashes_in_lower_pattern_and_compile() {
+    use bee_core::compiler::{lower_pattern, normalize_prefix_pattern};
+
+    for (raw, want) in [
+        ("/", "/"),
+        ("///", "/"),
+        ("/.", "/"),
+        ("/./.", "/"),
+        ("/a/./b//c/", "/a/b/c"),
+        (":project_root", ":project_root"),
+        (":project_root/", ":project_root"),
+        (":project_root/.", ":project_root"),
+        (":project_root/./.bee", ":project_root/.bee"),
+        (":project_root//.bee/", ":project_root/.bee"),
+        ("~", "~"),
+        ("~/", "~"),
+        ("~/.", "~"),
+        ("~/./.ssh", "~/.ssh"),
+        ("~//.aws/", "~/.aws"),
+    ] {
+        assert_eq!(
+            normalize_prefix_pattern(raw).unwrap(),
+            want,
+            "normalize_prefix_pattern({raw:?})"
+        );
+        assert_eq!(
+            lower_pattern(raw, AccessMode::READ).unwrap(),
+            FsPrimitive::Prefix {
+                path: want.as_bytes().to_vec(),
+                subtree: true,
+                mode: AccessMode::READ,
+            }
+        );
+    }
+
+    assert!(normalize_prefix_pattern("/proj/\0evil").is_err());
+    assert!(lower_pattern("*\0.log", AccessMode::READ).is_err());
+}
+
+#[test]
+fn compile_filesystem_folds_conflicting_aliases_conservatively_while_keeping_author_override() {
+    // Two explicit aliases in the same policy resolving to `/proj/secrets` must fail closed to
+    // DENY regardless of BTreeMap key order.
+    let toml = r#"
+[policy]
+name = "t"
+[policy.filesystem]
+":project_root/secrets" = "write"
+"/proj/secrets" = "deny"
+":project_root/other" = "deny"
+":project_root//.other_ignored" = "read"
+":project_root//other" = "write"
+":project_root/.bee" = "write"
+"#;
+    let compiled = Policy::from_toml(toml).unwrap().compile(&Mock).unwrap();
+    let last_mode_for = |target: &[u8]| {
+        compiled
+            .fs
+            .iter()
+            .rev()
+            .find_map(|p| match p {
+                FsPrimitive::Prefix { path, mode, .. } if path == target => Some(*mode),
+                _ => None,
+            })
+            .expect("rule present")
+    };
+    assert_eq!(last_mode_for(b"/proj/secrets"), AccessMode::DENY);
+    assert_eq!(last_mode_for(b"/proj/other"), AccessMode::DENY);
+    // Single explicit author override of PROTECTED_DEFAULTS still wins over the default.
+    assert_eq!(
+        last_mode_for(b"/proj/.bee"),
+        AccessMode::WRITE.union(AccessMode::READ)
+    );
+}
+
+#[test]
+fn trailing_slash_resolver_roots_produce_canonical_paths() {
+    struct TrailingSlash;
+    impl Resolver for TrailingSlash {
+        fn project_root(&self) -> &str {
+            "/proj/"
+        }
+        fn home(&self) -> &str {
+            "/home/u/"
+        }
+        fn resolve_exec(&self, n: &str) -> Result<PathBuf, CompileError> {
+            Mock.resolve_exec(n)
+        }
+        fn resolve_exec_identity(&self, p: &std::path::Path) -> Result<ExecIdentity, CompileError> {
+            Mock.resolve_exec_identity(p)
+        }
+        fn resolve_host(&self, h: &str) -> Result<Vec<IpAddr>, CompileError> {
+            Mock.resolve_host(h)
+        }
+    }
+
+    let policy = Policy::from_toml(
+        "[policy]\nname = \"t\"\n[policy.filesystem]\n\":project_root/src\" = \"write\"\n",
+    )
+    .unwrap();
+    let compiled = policy.compile(&TrailingSlash).unwrap();
+    assert!(has_prefix(&compiled.fs, b"/proj/.bee", AccessMode::DENY));
+    assert!(has_prefix(&compiled.fs, b"/home/u/.ssh", AccessMode::DENY));
+    assert!(has_prefix(
+        &compiled.fs,
+        b"/proj/src",
+        AccessMode::WRITE.union(AccessMode::READ)
+    ));
+}

@@ -23,6 +23,8 @@ pub mod runtime_config;
 pub mod siem;
 // Pure field-mapping profiles, portable detection rules, replay verification, and Sigma rendering (Purple M2).
 pub mod siem_rules;
+// Pure honeytoken domain types, synthetic decoy material builders, and portable rule generation (Purple).
+pub mod honeytoken;
 // Declarative typed multi-stage workflow schema and pure structural validator (MOON-351).
 pub mod workflow;
 
@@ -34,6 +36,6 @@ pub use compiler::{
 pub use error::{AttenuationError, CompileError, PolicyError};
 pub use pattern::HostPattern;
 pub use policy::{
-    Access, CpuMax, EffectiveDefaults, ExecPolicy, ExfilPolicy, HostPort, HttpLimits, HttpMethod,
-    HttpPolicy, Mode, NetPolicy, Policy, ResourceLimits, SiemPolicy,
+    Access, CpuMax, EffectiveDefaults, ExecPolicy, ExfilPolicy, HoneytokenPolicy, HostPort,
+    HttpLimits, HttpMethod, HttpPolicy, Mode, NetPolicy, Policy, ResourceLimits, SiemPolicy,
 };

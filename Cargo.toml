@@ -566,6 +566,12 @@ name = "siem_m3_m4"
 path = "tests/siem_m3_m4.rs"
 required-features = ["findings", "purple"]
 
+# Purple honeytokens: SQLite store, sandboxed deploy/retire + tamper detection, HTTP callback listener, SIEM trip correlation, rule export.
+[[test]]
+name = "purple_honeytokens"
+path = "tests/purple_honeytokens.rs"
+required-features = ["purple"]
+
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]
 name = "intercept_latency"

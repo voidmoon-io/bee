@@ -545,6 +545,31 @@ async fn build_from(
         None
     };
 
+    // 8c. Honeytoken runtime, when `[policy.honeytoken]` is active (Purple).
+    #[cfg(feature = "purple")]
+    if let Some(ht_policy) = grants.policy.honeytoken.clone() {
+        let store_dir = crate::honeytoken::default_store_dir(&spec.workdir);
+        let store = match crate::honeytoken::SqliteHoneytokenStore::open(&store_dir) {
+            Ok(st) => Arc::new(st) as Arc<dyn crate::honeytoken::HoneytokenStore>,
+            Err(detail) => {
+                if let Some(s) = siem {
+                    s.shutdown().await;
+                }
+                let _ = sandbox.teardown();
+                return Err(BuildError(format!("honeytoken store: {detail}")));
+            }
+        };
+        let session_id = format!("{label}-{}", std::process::id());
+        let project_root = (!spec.workdir.as_os_str().is_empty())
+            .then(|| spec.workdir.to_string_lossy().into_owned());
+        let siem_rt = registry.deps().siem.clone();
+        let runtime = crate::honeytoken::HoneytokenRuntime::new(ht_policy, store, session_id)
+            .with_siem(siem_rt)
+            .with_project_root(project_root);
+        let deps = (**registry.deps()).clone().with_honeytoken(runtime);
+        registry.set_deps(Arc::new(deps));
+    }
+
     // 9. MCP servers, once the sandbox exists: their stdio children run in its scope.
     #[cfg(feature = "mcp")]
     let mcp = if spec.mcp.enabled {

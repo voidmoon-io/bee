@@ -868,6 +868,12 @@ fn check_tools_surface(cfg: &EffectiveConfig) -> DoctorCheck {
         .is_some_and(|h| !h.targets.is_empty());
     let has_siem_tools = cfg.tools.iter().any(|t| t.starts_with("siem_"));
     let has_siem_policy = cfg.policy.as_ref().and_then(|p| p.siem.as_ref()).is_some();
+    let has_honey_tools = cfg.tools.iter().any(|t| t.starts_with("honey_"));
+    let has_honey_policy = cfg
+        .policy
+        .as_ref()
+        .and_then(|p| p.honeytoken.as_ref())
+        .is_some();
 
     let mut notes = Vec::new();
     if has_http_tools && !has_http_policy {
@@ -878,6 +884,11 @@ fn check_tools_surface(cfg: &EffectiveConfig) -> DoctorCheck {
     if has_siem_tools && !has_siem_policy {
         notes.push(
             "`siem_*` tools are listed in `[session] tools`, but no `[policy.siem]` section is configured.",
+        );
+    }
+    if has_honey_tools && !has_honey_policy {
+        notes.push(
+            "`honey_*` tools are listed in `[session] tools`, but no `[policy.honeytoken]` section is configured.",
         );
     }
 

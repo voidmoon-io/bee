@@ -107,6 +107,9 @@ pub mod session;
 // Portable purple teaming telemetry adapters and observation store (MOON-356 / MOON-358).
 #[cfg(feature = "purple")]
 pub mod siem;
+// Purple-team honeytoken deployment, persistence, HTTP callback listener, and SIEM trip checking.
+#[cfg(feature = "purple")]
+pub mod honeytoken;
 // Operator-only SIEM backend configuration (MOON-360 / MOON-361). Ungated plain data so User
 // configuration files keep parsing on builds without `--features purple`.
 pub mod siem_config;

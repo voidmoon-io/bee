@@ -1,51 +1,26 @@
 //! Configurable themes (005-themes): the [`Theme`] model, the [`ThemeColor`] representation, the six
 //! semantic [`Role`]s, resolution from CLI/env/config, and the process-wide active theme.
 //!
-//! The six roles are the *only* interface between the rendering code (`palette`, `buffer_render`, the
-//! Python API) and the color system — nothing ever says "paint red", it says "paint the `error` role"
-//! and the theme resolves it (spec Design). Colors are either basic-ANSI SGR codes (work on every
-//! terminal, the `honeycomb` default) or 24-bit RGB (quantized to 256/16 colors when the terminal
-//! lacks truecolor, reusing the `sprite_render` quantizers). The theme is loaded once at startup and
-//! is immutable for the process lifetime (NFR-007) — `active_theme()` returns a `&'static Theme`.
+//! The six roles are the *only* interface between the rendering code (`buffer_render`, `tui`, and
+//! the visual APIs) and the color system — nothing ever says "paint red", it says "paint the `error`
+//! role" and the theme resolves it (spec Design). Colors are either basic-ANSI SGR codes (the
+//! `honeycomb` default) or 24-bit RGB. The theme is loaded once at startup and is immutable for the
+//! process lifetime (NFR-007) — `active_theme()` returns a `&'static Theme`.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-use crate::viz::sprite_render::{quantize_16, quantize_256, ColorMode};
 use crate::viz::themes;
 
-/// A single theme color: a basic-ANSI SGR code that works everywhere, or a 24-bit RGB value that is
-/// quantized down when the terminal cannot do truecolor.
+/// A single theme color: a basic-ANSI SGR code that works everywhere, or a 24-bit RGB value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeColor {
-    /// Basic-ANSI SGR params, e.g. `"31"` (red), `"32"` (green), `"2"` (dim), `"0"` (reset). Emitted
-    /// verbatim as `\x1b[{code}m`; the terminal's color mode never changes it.
+    /// Basic-ANSI SGR params, e.g. `"31"` (red), `"32"` (green), `"2"` (dim), `"0"` (reset).
     Ansi(String),
-    /// 24-bit RGB. Emitted as `\x1b[38;2;R;G;Bm` on truecolor terminals, else quantized to the
-    /// xterm-256 cube (`38;5;N`) or the 16 basic colors.
+    /// 24-bit RGB color.
     Rgb { r: u8, g: u8, b: u8 },
-}
-
-impl ThemeColor {
-    /// The SGR **parameters** (no `\x1b[` / `m`) for this color under `mode`. `Ansi` passes through
-    /// unchanged; `Rgb` renders truecolor or quantizes. Split out so `palette` can prepend `1;` for
-    /// the bold variant.
-    pub fn sgr_params(&self, mode: ColorMode) -> String {
-        match self {
-            ThemeColor::Ansi(code) => code.clone(),
-            ThemeColor::Rgb { r, g, b } => match mode {
-                ColorMode::TrueColor => format!("38;2;{r};{g};{b}"),
-                ColorMode::Ansi256 => format!("38;5;{}", quantize_256(*r, *g, *b)),
-                ColorMode::Ansi16 => {
-                    let n = quantize_16(*r, *g, *b);
-                    let code = if n < 8 { 30 + n } else { 90 + (n - 8) };
-                    code.to_string()
-                }
-            },
-        }
-    }
 }
 
 /// The six semantic color roles — the whole interface between rendering and the palette.
@@ -415,30 +390,6 @@ pub fn active_theme() -> &'static Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ansi_passes_through_every_mode() {
-        let c = ThemeColor::Ansi("33".into());
-        for m in [ColorMode::TrueColor, ColorMode::Ansi256, ColorMode::Ansi16] {
-            assert_eq!(c.sgr_params(m), "33");
-        }
-    }
-
-    #[test]
-    fn rgb_renders_or_quantizes_by_mode() {
-        // #f9e2af = (249, 226, 175).
-        let c = ThemeColor::Rgb {
-            r: 249,
-            g: 226,
-            b: 175,
-        };
-        assert_eq!(c.sgr_params(ColorMode::TrueColor), "38;2;249;226;175"); // SC-029 shape
-        assert!(c.sgr_params(ColorMode::Ansi256).starts_with("38;5;")); // SC-034 shape
-                                                                        // 16-color quantization yields a basic/bright fg code (30–37 or 90–97).
-        let p = c.sgr_params(ColorMode::Ansi16);
-        let n: u16 = p.parse().unwrap();
-        assert!((30..=37).contains(&n) || (90..=97).contains(&n), "got {p}");
-    }
 
     #[test]
     fn unknown_named_theme_warns_and_falls_back() {

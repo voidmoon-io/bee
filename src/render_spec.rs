@@ -1,6 +1,7 @@
 //! [`RenderSpec`] (003-visual-render, US6) — the validated, renderable output of a `render`-tool
-//! visual script (TypeScript by default; the deprecated Python path produces the same shapes). Produced by the render tool, consumed by [`crate::repl::ReplOutput::render_widget`]
-//! and [`crate::viz::render_to_ansi`].
+//! visual script (TypeScript by default; the deprecated Python path produces the same shapes).
+//! Produced by the render tool, consumed by [`crate::repl::ReplOutput::render_widget`] and
+//! [`crate::viz::buffer_render::render_into`].
 //!
 //! **This type deliberately contains NO ratatui or Monty types** (research D5): it is a pure serde
 //! value so it can be recorded verbatim in the episode transcript (`ToolResult.render_spec`) and
@@ -437,8 +438,8 @@ fn default_edge_threshold() -> f64 {
 }
 
 /// A pixel-art sprite (003-visual-render, Slice 2, FR-028): a `width × height` grid of RGB pixels,
-/// row-major, `None` = transparent. Rendered via the half-block technique (`viz::sprite_render`) to
-/// `⌈height/2⌉` terminal rows. Like every [`RenderSpec`] member it is pure serde (no ratatui/Monty) so
+/// row-major, `None` = transparent. Rendered via the half-block technique (`rasterize_sprite_into`)
+/// to `⌈height/2⌉` terminal rows. Like every [`RenderSpec`] member it is pure serde (no ratatui/Monty) so
 /// it records in the transcript and re-renders later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpriteSpec {
@@ -485,7 +486,7 @@ where
 }
 
 /// A frame animation (003-visual-render, Slice 2, FR-029): 1–16 same-dimensioned [`SpriteSpec`]
-/// frames plus playback parameters. Driven in place by `viz::animator` + `TerminalOutput`.
+/// frames plus playback parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationSpec {
     /// 1..=16 frames, all identical `(width, height)`.

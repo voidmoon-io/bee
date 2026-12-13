@@ -4,9 +4,33 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Instant;
 
-use bee::viz::animator::redraw_block;
+use bee::render_spec::SpriteSpec;
 use bee::viz::bee as mascot;
-use bee::viz::sprite_render::{render_frame_with, ColorMode};
+use bee::viz::export::buffer_to_ansi;
+use bee::viz::rasterize_sprite_into;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
+fn render_sprite_rows(spec: &SpriteSpec, color: bool) -> Vec<String> {
+    let w = spec.width;
+    let h = spec.height.div_ceil(2);
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    rasterize_sprite_into(spec, area, &mut buf);
+    if color {
+        buffer_to_ansi(&buf)
+            .lines()
+            .map(|line| format!("  {line}"))
+            .collect()
+    } else {
+        (0..h)
+            .map(|y| {
+                let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+                format!("  {row}")
+            })
+            .collect()
+    }
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
@@ -48,17 +72,17 @@ fn main() -> io::Result<()> {
     let mut first = true;
     loop {
         let (pose, delay) = mascot::frame(mood, start.elapsed(), animate);
-        let rows: Vec<_> = render_frame_with(pose, ColorMode::TrueColor, color)
-            .into_iter()
-            .map(|line| format!("  {line}"))
-            .collect();
+        let rows = render_sprite_rows(pose, color);
         if first {
             for row in &rows {
                 writeln!(stdout, "{row}")?;
             }
             first = false;
         } else {
-            write!(stdout, "{}", redraw_block(&rows))?;
+            write!(stdout, "\x1b[{}A", rows.len())?;
+            for row in &rows {
+                writeln!(stdout, "\r\x1b[2K{row}")?;
+            }
         }
         stdout.flush()?;
         match delay {

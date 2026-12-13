@@ -1,7 +1,6 @@
-//! [`render_to_ansi`] (003-visual-render, FR-025): turn a [`RenderSpec`] into inline ANSI lines via a
-//! **headless** ratatui `Buffer` — no terminal backend, no alt-screen, no raw mode (research D3/D4).
-//! Widgets render into an in-memory cell grid; each row is then serialized to an ANSI string with
-//! basic-ANSI (3/4-bit) SGR only (no truecolor in Slice 1) and handed to the caller's printer.
+//! Headless `RenderSpec` → ratatui `Buffer` renderer (003-visual-render, FR-025): draws widgets
+//! into an in-memory cell grid with no terminal backend, alt-screen, or raw mode (research D3/D4).
+//! Consumed by the full-screen TUI (`tui::panels`), headless exporters (`viz::export`), and `xtask`.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction as LayoutDir, Layout, Rect};
@@ -16,13 +15,7 @@ use ratatui::widgets::{
 use crate::render_spec::{Direction, DotState, RenderSpec, SpriteSpec};
 use crate::viz::grid::{dot_cell, Status};
 use crate::viz::palette;
-use crate::viz::sprite_render::{detect_color_mode, ColorMode};
 use crate::viz::theme::{self, ThemeColor};
-
-/// Hard caps on the rendered surface (contracts/honeycomb.md). Width is additionally clamped to the
-/// terminal width by the caller.
-const MAX_WIDTH: u16 = 120;
-const MAX_HEIGHT: u16 = 40;
 
 /// The rows a markdown block occupies at `width`, styled where a renderer exists.
 ///
@@ -34,7 +27,7 @@ fn markdown_rows(content: &str, width: u16) -> Vec<Line<'static>> {
     crate::render::markdown::render_lines(content, width)
 }
 
-/// The deterministic terminal-row height a spec occupies at `width` (before the [`MAX_HEIGHT`] clamp).
+/// The deterministic terminal-row height a spec occupies at `width` (before any caller clamp).
 /// Bordered widgets include their 2 frame rows. Exposed so tests can assert composed-layout heights
 /// (SC-014). `width` is threaded through for width-dependent wrapping (future) and nested layouts.
 #[allow(clippy::only_used_in_recursion)]
@@ -194,17 +187,6 @@ pub fn min_width(spec: &RenderSpec) -> u16 {
         RenderSpec::Canvas { cols, .. } => (*cols).clamp(MIN_ANY, 48),
         _ => MIN_ANY,
     }
-}
-
-/// Render a [`RenderSpec`] to inline ANSI lines. `max_width`/`max_height` bound the surface (each is
-/// itself clamped to [`MAX_WIDTH`]/[`MAX_HEIGHT`]).
-pub fn render_to_ansi(spec: &RenderSpec, max_width: u16, max_height: u16) -> Vec<String> {
-    let width = max_width.clamp(8, MAX_WIDTH);
-    let height = spec_height(spec, width).clamp(1, max_height.clamp(1, MAX_HEIGHT));
-    let area = Rect::new(0, 0, width, height);
-    let mut buf = Buffer::empty(area);
-    render_into(spec, area, &mut buf);
-    buffer_to_ansi(&buf, palette::is_color_enabled())
 }
 
 /// Resolve a color *name* through the active theme (005-themes, FR-051) to a ratatui [`Color`]:
@@ -1208,8 +1190,7 @@ pub fn render_into(spec: &RenderSpec, area: Rect, buf: &mut Buffer) {
         // Sprites rasterize into the buffer as truecolor half-blocks (T008), wherever they appear —
         // nested in a layout/grid cell, or inline in the full-screen chat flow. (This used to be a
         // `[sprite W×H]` placeholder, which is why the mascot and every inline sprite showed up as
-        // literal text.) An animation is one static render here, so it draws its first frame;
-        // playback is `TerminalOutput`'s job via `viz::animator` (contracts/sprite-api.md).
+        // literal text.) An animation is one static render here, so it draws its first frame.
         RenderSpec::Sprite { spec } => rasterize_sprite_into(spec, area, buf),
         RenderSpec::Animation { spec } => {
             if let Some(frame) = spec.frames.first() {
@@ -1330,83 +1311,10 @@ fn sgr_to_color(code: &str) -> Color {
     }
 }
 
-/// A ratatui foreground [`Color`] → SGR fg parameters, or `None` for the default fg. Truecolor
-/// [`Color::Rgb`] (from an RGB theme) is emitted verbatim on a truecolor terminal, else quantized to
-/// the xterm-256 cube / 16 colors per `mode` (005-themes, FR-049).
-fn color_to_sgr(c: Color, mode: ColorMode) -> Option<String> {
-    Some(match c {
-        Color::Black => "30".into(),
-        Color::Red => "31".into(),
-        Color::Green => "32".into(),
-        Color::Yellow => "33".into(),
-        Color::Blue => "34".into(),
-        Color::Magenta => "35".into(),
-        Color::Cyan => "36".into(),
-        Color::Gray => "37".into(),
-        Color::DarkGray => "90".into(),
-        Color::LightRed => "91".into(),
-        Color::LightGreen => "92".into(),
-        Color::LightYellow => "93".into(),
-        Color::LightBlue => "94".into(),
-        Color::LightMagenta => "95".into(),
-        Color::LightCyan => "96".into(),
-        Color::White => "97".into(),
-        Color::Rgb(r, g, b) => ThemeColor::Rgb { r, g, b }.sgr_params(mode),
-        Color::Indexed(i) => format!("38;5;{i}"),
-        _ => return None,
-    })
-}
-
-/// Serialize a headless [`Buffer`] to one ANSI string per row. When `color` is on, foreground SGR is
-/// emitted with run-length batching (a span per run of equal color) and reset at each run's end;
-/// when off, symbols only — no escapes (AS-3). Basic ANSI only (no truecolor, Slice 1).
-fn buffer_to_ansi(buf: &Buffer, color: bool) -> Vec<String> {
-    let area = buf.area;
-    let mode = detect_color_mode();
-    let mut out = Vec::with_capacity(area.height as usize);
-    for y in area.top()..area.bottom() {
-        let mut line = String::new();
-        let mut run = String::new();
-        let mut run_code: Option<String> = None;
-        let flush = |line: &mut String, run: &mut String, code: &Option<String>| {
-            if run.is_empty() {
-                return;
-            }
-            match code {
-                Some(c) if color => {
-                    line.push_str(&format!("\x1b[{c}m{run}\x1b[0m"));
-                }
-                _ => line.push_str(run),
-            }
-            run.clear();
-        };
-        for x in area.left()..area.right() {
-            let cell = &buf[(x, y)];
-            let code = if color {
-                color_to_sgr(cell.fg, mode)
-            } else {
-                None
-            };
-            if code != run_code {
-                flush(&mut line, &mut run, &run_code);
-                run_code = code;
-            }
-            run.push_str(cell.symbol());
-        }
-        flush(&mut line, &mut run, &run_code);
-        // Trim trailing spaces (never inside a colored run at the right edge for our widgets).
-        while line.ends_with(' ') {
-            line.pop();
-        }
-        out.push(line);
-    }
-    out
-}
-
 #[cfg(test)]
 mod log_tail_tests {
     use super::*;
-    use crate::render_spec::LogLine;
+    use crate::render_spec::{LogLine, Row};
 
     fn tail(n: usize, max_rows: Option<u16>) -> RenderSpec {
         RenderSpec::LogTail {
@@ -1460,5 +1368,37 @@ mod log_tail_tests {
         let out = symbols(&tail(2, None), 40, 4);
         assert!(out.contains("E line-0"), "error marked with E:\n{out}");
         assert!(out.contains("  line-1"), "unleveled lines unmarked:\n{out}");
+    }
+
+    #[test]
+    fn vsplit_height_is_sum_of_children_plus_separators() {
+        let gauge = RenderSpec::Gauge {
+            title: "progress".into(),
+            value: 0.5,
+            label: None,
+            color: None,
+        };
+        let table = RenderSpec::Table {
+            title: "results".into(),
+            headers: vec!["name".into(), "status".into()],
+            rows: vec![
+                Row {
+                    cells: vec!["a".into(), "ok".into()],
+                    color: None,
+                },
+                Row {
+                    cells: vec!["b".into(), "ok".into()],
+                    color: None,
+                },
+            ],
+        };
+        let layout = RenderSpec::Layout {
+            direction: Direction::Vertical,
+            children: vec![gauge.clone(), table.clone()],
+        };
+        let width = 60;
+        let gh = spec_height(&gauge, width);
+        let th = spec_height(&table, width);
+        assert_eq!(spec_height(&layout, width), gh + 1 + th);
     }
 }

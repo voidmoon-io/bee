@@ -29,10 +29,13 @@ Invariants checked by tests:
 ## Stub
 
 ```text
-[bee: result elided to save context] {tool}({args_short}) → {outcome}, {original_bytes} bytes{denials}
+[bee: result elided to save context] {tool}({args_short}) → {outcome}, {original_bytes} bytes{denials}{receipt}
 ```
 
-`{denials}` is empty or `; denied: {d1}; {d2}…`. Examples:
+`{denials}` is empty or `; denied: {d1}; {d2}…`. `{receipt}` is empty, or, when the result carried
+a harness-issued evidence receipt, `; receipt {id} (re-read with receipt_get before citing it)`, so a
+model that cites an elided result as evidence knows its content is out of view (voidmoon-io/bee#202).
+Examples:
 
 ```text
 [bee: result elided to save context] bash({"command":"cat big.log"}) → ok, 48211 bytes

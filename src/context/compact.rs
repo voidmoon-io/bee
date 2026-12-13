@@ -51,6 +51,9 @@ pub struct CallNote {
     pub outcome: NoteOutcome,
     pub original_bytes: usize,
     pub denials: Vec<String>,
+    /// The harness-issued evidence receipt for the result, when one was recorded: the stub names it
+    /// so the model can re-read an elided result with `receipt_get` instead of citing it blind.
+    pub receipt: Option<String>,
 }
 
 impl CallNote {
@@ -95,6 +98,10 @@ impl CallNote {
                 .max(result.content.len())
                 .saturating_add(att_bytes),
             denials: cap_denials(denials),
+            receipt: result
+                .receipt_id
+                .clone()
+                .or_else(|| receipt_in(&result.content)),
         }
     }
 
@@ -106,6 +113,7 @@ impl CallNote {
             outcome: NoteOutcome::NotRun,
             original_bytes: 0,
             denials: Vec::new(),
+            receipt: None,
         }
     }
 
@@ -127,6 +135,7 @@ impl CallNote {
             },
             original_bytes: content.len().saturating_add(att_bytes),
             denials: Vec::new(),
+            receipt: receipt_in(content),
         }
     }
 
@@ -142,14 +151,28 @@ impl CallNote {
         } else {
             format!("; denied: {}", self.denials.join("; "))
         };
+        let receipt = match &self.receipt {
+            Some(id) => format!("; receipt {id} (re-read with receipt_get before citing it)"),
+            None => String::new(),
+        };
         format!(
-            "[bee: result elided to save context] {}({}) → {}, {} bytes{denials}",
+            "[bee: result elided to save context] {}({}) → {}, {} bytes{denials}{receipt}",
             self.tool,
             self.args_short,
             self.outcome.word(),
             self.original_bytes
         )
     }
+}
+
+/// The receipt id in a result's leading `[Bee receipt: <id>; …]` banner, if it has one. Only a
+/// `sha256:` id of hex digits is taken, so text that merely looks like a banner names nothing odd.
+fn receipt_in(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("[Bee receipt: ")?;
+    let id = &rest[..rest.find([';', ']'])?];
+    let hex = id.strip_prefix("sha256:")?;
+    (!hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| id.to_string())
 }
 
 /// `filesystem:/etc/shadow (open)` from a kernel audit event's `op` and `target`.
@@ -526,6 +549,45 @@ mod tests {
         for (stub, word) in words {
             assert!(stub.contains(&format!(" → {word}, ")), "{stub}");
         }
+    }
+
+    /// #202: a stub for a receipted result names the receipt, so a model that later cites it as
+    /// evidence is told the content is out of view and how to re-read it.
+    #[test]
+    fn stubs_name_the_receipt_of_an_elided_result() {
+        let id = format!("sha256:{}", "ab".repeat(32));
+        let c = call("gh_read", json!({"ref": "o/r#1"}));
+        let mut r = ToolResult::ok(format!(
+            "[Bee receipt: {id}; records tool output, not verification]\nbody"
+        ));
+        r.receipt_id = Some(id.clone());
+        let stub = CallNote::from_outcome(&c, &outcome(r)).stub();
+        assert!(
+            stub.ends_with(&format!(
+                "; receipt {id} (re-read with receipt_get before citing it)"
+            )),
+            "{stub}"
+        );
+
+        // A result pushed without a note: the receipt is read back from its banner.
+        let banner = format!("[Bee receipt: {id}; marker: m; records tool output]\nx");
+        assert_eq!(receipt_in(&banner), Some(id.clone()));
+        let from_msg = CallNote::from_message("gh_read", &banner, false, &[]);
+        assert!(from_msg.stub().contains(&id), "{}", from_msg.stub());
+
+        // Lookalikes name nothing.
+        for fake in [
+            "[Bee receipt: sha256:zz; x]",
+            "[Bee receipt: md5:abcd; x]",
+            "[Bee receipt: sha256:; x]",
+            "no banner",
+            " [Bee receipt: sha256:ab; x]",
+        ] {
+            assert_eq!(receipt_in(fake), None, "{fake}");
+        }
+        // No receipt, no suffix: the contract's byte-for-byte stub is unchanged.
+        let plain = CallNote::from_outcome(&c, &outcome(ToolResult::ok("y"))).stub();
+        assert!(!plain.contains("receipt"), "{plain}");
     }
 
     #[test]

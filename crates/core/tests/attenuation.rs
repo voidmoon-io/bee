@@ -435,3 +435,168 @@ name = "c"
     let silent = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
     assert!(parent.derive(silent).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Path normalization hardening: `/./`, `//`, and trailing `/` must never
+// bypass FR-008 protected defaults, parent denials, or root containment.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unnormalized_child_paths_cannot_bypass_protected_defaults() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+"~" = "write"
+"#);
+    for (path, access) in [
+        (":project_root/./.bee", "write"),
+        (":project_root//.bee", "write"),
+        (":project_root/.bee/.", "write"),
+        (":project_root/.bee/", "write"),
+        (":project_root/./.bee/findings/ledger.jsonl", "write"),
+        (":project_root/./.git", "write"),
+        (":project_root//.git/hooks", "write"),
+        ("~/./.ssh", "read"),
+        ("~//.ssh/id_rsa", "read"),
+        ("~/./.aws/credentials", "read"),
+        ("~//.aws/", "write"),
+    ] {
+        let child = p(&format!(
+            "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{path}\" = \"{access}\"\n"
+        ));
+        let err = parent
+            .derive(child)
+            .expect_err(&format!("must reject protected bypass '{path}' = {access}"));
+        assert!(
+            err.reason.contains("protected region"),
+            "unexpected error for '{path}': {err}"
+        );
+    }
+}
+
+#[test]
+fn unnormalized_child_and_parent_paths_preserve_parent_denials() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+":project_root/secrets" = "deny"
+":project_root/trailing/" = "deny"
+":project_root/./dotted" = "read"
+"#);
+
+    for bad in [
+        ":project_root/./secrets",
+        ":project_root//secrets",
+        ":project_root/secrets/.",
+        ":project_root/secrets/",
+        ":project_root/trailing",
+        ":project_root/./trailing/file",
+        ":project_root/dotted",
+        ":project_root//dotted/sub",
+    ] {
+        let child = p(&format!(
+            "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{bad}\" = \"write\"\n"
+        ));
+        assert!(
+            parent.derive(child).is_err(),
+            "must reject write grant '{bad}' violating parent restriction"
+        );
+    }
+}
+
+#[test]
+fn conflicting_parent_aliases_fail_closed_and_child_keys_are_canonicalized() {
+    // Parent contains two spellings of the same path: Deny must beat Write.
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+":project_root/./sub" = "deny"
+":project_root/sub" = "write"
+"#);
+    let child_write = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+":project_root/sub" = "write"
+"#);
+    assert!(
+        parent.derive(child_write).is_err(),
+        "conflicting parent aliases must fail closed to Deny"
+    );
+
+    // Child narrows a parent read-only path to Deny using an unnormalized spelling:
+    // derived policy must canonicalize and keep Deny rather than inheriting Read alongside it.
+    let ro_parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+":project_root/readonly" = "read"
+"#);
+    let stricter_child = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+":project_root/./readonly" = "deny"
+"#);
+    let derived = ro_parent.derive(stricter_child).expect("narrowing to deny");
+    assert_eq!(
+        derived.filesystem.get(":project_root/readonly"),
+        Some(&Access::Deny),
+        "canonical key must retain the child's stricter Deny"
+    );
+    assert!(
+        !derived.filesystem.contains_key(":project_root/./readonly"),
+        "derived policy must not retain unnormalized alias keys"
+    );
+}
+
+#[test]
+fn root_prefix_contains_all_absolute_subpaths_and_enforces_replication() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/" = "read"
+"/etc/shadow" = "deny"
+"#);
+
+    // A subpath under `/` is covered by the parent's `/` rule and inherits `/etc/shadow = deny`.
+    let sub = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/tmp" = "read"
+"#);
+    let derived = parent.derive(sub).expect("/tmp is covered by /");
+    assert_eq!(derived.filesystem.get("/tmp"), Some(&Access::Read));
+    assert_eq!(derived.filesystem.get("/etc/shadow"), Some(&Access::Deny));
+
+    // Re-requesting `/` without replicating the inner `/etc/shadow = deny` must be rejected.
+    let missing_deny = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/" = "read"
+"#);
+    assert!(
+        parent.derive(missing_deny).is_err(),
+        "child requesting / must replicate parent's /etc/shadow deny"
+    );
+
+    // Replicating `/etc/shadow = deny` succeeds.
+    let with_deny = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/" = "read"
+"/etc/shadow" = "deny"
+"#);
+    assert!(parent.derive(with_deny).is_ok());
+}

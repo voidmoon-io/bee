@@ -211,11 +211,21 @@ impl Policy {
             fs.push(lower_resolved_pattern(&resolved, *access)?);
         }
 
+        // Fold explicit rules that resolve to the exact same normalized primitive conservatively
+        // (strictest mode wins: DENY < READ < WRITE), so conflicting aliases in one policy (e.g.
+        // `:project_root/x` vs `:project_root/./x`, or `/proj/x` vs `:project_root/x`) fail closed
+        // instead of depending on BTreeMap ASCII order.
+        let mut explicit: Vec<FsPrimitive> = Vec::with_capacity(self.filesystem.len());
         for (raw, access) in &self.filesystem {
             let resolved = resolve_tokens(raw, r);
             let prim = lower_resolved_pattern(&resolved, access.to_bits())?;
-            fs.push(prim);
+            if let Some(existing) = explicit.iter_mut().find(|e| same_fs_target(e, &prim)) {
+                narrow_primitive_mode(existing, prim_mode(&prim));
+            } else {
+                explicit.push(prim);
+            }
         }
+        fs.extend(explicit);
         Ok(fs)
     }
 
@@ -474,8 +484,10 @@ impl Policy {
 fn proxy_scope_fs(r: &dyn Resolver, worker_exe: &std::path::Path) -> Vec<FsPrimitive> {
     let mut denies: Vec<Vec<u8>> = Vec::new();
     let push_deny = |path: String, denies: &mut Vec<Vec<u8>>| {
-        let p = path.trim_end_matches('/').as_bytes().to_vec();
-        if p.is_empty() {
+        let normalized = normalize_prefix_pattern(&path)
+            .unwrap_or_else(|_| path.trim_end_matches('/').to_string());
+        let p = normalized.into_bytes();
+        if p.is_empty() || p == b"/" {
             return;
         }
         // Skip a region a deny already covers: it adds a rule, not a restriction.
@@ -752,8 +764,122 @@ fn validate_limits(limits: &ResourceLimits) -> Result<(), CompileError> {
     Ok(())
 }
 
-fn has_dotdot_component(path: &str) -> bool {
-    path.split('/').any(|seg| seg == "..")
+fn same_fs_target(a: &FsPrimitive, b: &FsPrimitive) -> bool {
+    match (a, b) {
+        (
+            FsPrimitive::Prefix {
+                path: pa,
+                subtree: sa,
+                ..
+            },
+            FsPrimitive::Prefix {
+                path: pb,
+                subtree: sb,
+                ..
+            },
+        ) => pa == pb && sa == sb,
+        (FsPrimitive::Postfix { suffix: sa, .. }, FsPrimitive::Postfix { suffix: sb, .. }) => {
+            sa == sb
+        }
+        (FsPrimitive::Segment { name: na, .. }, FsPrimitive::Segment { name: nb, .. }) => na == nb,
+        (
+            FsPrimitive::BoundedStar { pattern: pa, .. },
+            FsPrimitive::BoundedStar { pattern: pb, .. },
+        ) => pa == pb,
+        _ => false,
+    }
+}
+
+fn prim_mode(prim: &FsPrimitive) -> AccessMode {
+    match prim {
+        FsPrimitive::Prefix { mode, .. }
+        | FsPrimitive::Postfix { mode, .. }
+        | FsPrimitive::Segment { mode, .. }
+        | FsPrimitive::BoundedStar { mode, .. } => *mode,
+    }
+}
+
+fn strictest_mode(a: AccessMode, b: AccessMode) -> AccessMode {
+    if a.is_deny() || b.is_deny() {
+        AccessMode::DENY
+    } else if !a.contains(AccessMode::WRITE) || !b.contains(AccessMode::WRITE) {
+        AccessMode::READ
+    } else {
+        AccessMode::WRITE.union(AccessMode::READ)
+    }
+}
+
+fn narrow_primitive_mode(prim: &mut FsPrimitive, incoming: AccessMode) {
+    let slot = match prim {
+        FsPrimitive::Prefix { mode, .. }
+        | FsPrimitive::Postfix { mode, .. }
+        | FsPrimitive::Segment { mode, .. }
+        | FsPrimitive::BoundedStar { mode, .. } => mode,
+    };
+    *slot = strictest_mode(*slot, incoming);
+}
+
+/// Lexically normalize a filesystem prefix rule anchored at `/`, `:project_root`, or `~`.
+///
+/// Collapses repeated `/` separators, eliminates `.` components, and strips trailing `/` (while
+/// preserving root `"/"`). Fails closed on relative paths, `..` traversal components, and embedded
+/// NUL bytes so equivalent spellings (e.g. `:project_root/./.bee`, `:project_root//.bee`,
+/// `:project_root/.bee/`) always compare equal during attenuation and backend compilation.
+pub fn normalize_prefix_pattern(raw: &str) -> Result<String, CompileError> {
+    if raw.contains('\0') {
+        return Err(CompileError::RelativePath(raw.to_string()));
+    }
+    let (anchor, rest) = if let Some(rest) = raw.strip_prefix(":project_root") {
+        if rest.is_empty() || rest.starts_with('/') {
+            (":project_root", rest)
+        } else {
+            return Err(CompileError::RelativePath(raw.to_string()));
+        }
+    } else if let Some(rest) = raw.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('/') {
+            ("~", rest)
+        } else {
+            return Err(CompileError::RelativePath(raw.to_string()));
+        }
+    } else if let Some(rest) = raw.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        return Err(CompileError::RelativePath(raw.to_string()));
+    };
+
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(CompileError::RelativePath(raw.to_string()));
+        }
+        segs.push(seg);
+    }
+
+    if anchor == "/" {
+        if segs.is_empty() {
+            Ok("/".to_string())
+        } else {
+            let mut out = String::with_capacity(raw.len());
+            for seg in segs {
+                out.push('/');
+                out.push_str(seg);
+            }
+            Ok(out)
+        }
+    } else if segs.is_empty() {
+        Ok(anchor.to_string())
+    } else {
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(anchor);
+        for seg in segs {
+            out.push('/');
+            out.push_str(seg);
+        }
+        Ok(out)
+    }
 }
 
 /// Resolve `:project_root` and a leading `~` to absolute paths. Other characters pass through.
@@ -772,7 +898,7 @@ pub fn resolve_tokens(raw: &str, r: &dyn Resolver) -> String {
 }
 
 /// Lower a post-token-resolution pattern and guarantee every resulting `Prefix` path is absolute
-/// (starts with `/`) and free of `..` traversal components.
+/// (starts with `/`), lexically normalized, and free of `..` traversal components.
 fn lower_resolved_pattern(resolved: &str, mode: AccessMode) -> Result<FsPrimitive, CompileError> {
     let prim = lower_pattern(resolved, mode)?;
     if let FsPrimitive::Prefix { ref path, .. } = prim {
@@ -787,29 +913,29 @@ fn lower_resolved_pattern(resolved: &str, mode: AccessMode) -> Result<FsPrimitiv
 ///
 /// Lowering rules (research R6):
 /// * no `*` → Prefix{subtree} (covers exact and subtree; must start with `/`, `:project_root`,
-///   or `~`, and contain no `..` component)
+///   or `~`, be lexically normalized of `.`/`//`/trailing `/`, and contain no `..` component)
 /// * `**/<name>` (name no `/`,`*`) → Segment(name)
 /// * `*<suffix>` (suffix no `/`,`*`) → Postfix(suffix) (e.g. `*.log`)
 /// * single segment with `*` (no `/`) → BoundedStar
 /// * anything else (mid-path `**`, dir-anchored glob) → UnsupportedGlob
 pub fn lower_pattern(resolved: &str, mode: AccessMode) -> Result<FsPrimitive, CompileError> {
-    let b = resolved.as_bytes();
-
     if !resolved.contains('*') {
-        let valid_anchor = resolved.starts_with('/')
-            || resolved == ":project_root"
-            || resolved.starts_with(":project_root/")
-            || resolved == "~"
-            || resolved.starts_with("~/");
-        if !valid_anchor || has_dotdot_component(resolved) {
-            return Err(CompileError::RelativePath(resolved.to_string()));
-        }
+        let normalized = normalize_prefix_pattern(resolved)?;
         return Ok(FsPrimitive::Prefix {
-            path: b.to_vec(),
+            path: normalized.into_bytes(),
             subtree: true,
             mode,
         });
     }
+
+    if resolved.contains('\0') {
+        return Err(CompileError::UnsupportedGlob(
+            resolved.to_string(),
+            "glob pattern must not contain NUL bytes".into(),
+        ));
+    }
+
+    let b = resolved.as_bytes();
 
     // `**/<name>`
     if let Some(name) = resolved.strip_prefix("**/") {

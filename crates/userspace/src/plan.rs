@@ -186,21 +186,58 @@ pub fn filesystem_allows_write(
     ))
 }
 
+/// Lexically normalize an absolute filesystem prefix byte slice: collapses repeated `/`
+/// separators, removes `.` segments, strips trailing `/` (preserving `"/"`), and fails closed on
+/// relative paths, `..` components, or embedded NUL bytes.
+fn normalize_abs_path_bytes(path: &[u8]) -> Option<Vec<u8>> {
+    if !path.starts_with(b"/") || path.contains(&0) {
+        return None;
+    }
+    let mut segs: Vec<&[u8]> = Vec::new();
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return Some(b"/".to_vec());
+    }
+    let total_len: usize = segs.iter().map(|s| 1 + s.len()).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for seg in segs {
+        out.push(b'/');
+        out.extend_from_slice(seg);
+    }
+    Some(out)
+}
+
 fn plan_filesystem(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
-    let mut encoded: Vec<(u8, u8, &[u8])> = Vec::with_capacity(rules.len());
+    let mut encoded: Vec<(u8, u8, Vec<u8>)> = Vec::with_capacity(rules.len());
     for rule in rules {
         let (kind, mode, bytes) = match rule {
-            FsPrimitive::Prefix { path, mode, .. } => (FS_KIND_SUBTREE, mode.0, path.as_slice()),
-            FsPrimitive::Postfix { suffix, mode } => (FS_KIND_POSTFIX, mode.0, suffix.as_slice()),
-            FsPrimitive::Segment { name, mode } => (FS_KIND_SEGMENT, mode.0, name.as_slice()),
+            FsPrimitive::Prefix { path, mode, .. } => {
+                let norm = normalize_abs_path_bytes(path).ok_or_else(|| {
+                    PlanError::UnsupportedFilesystem {
+                        kind: "prefix",
+                        target: display_bytes(path),
+                    }
+                })?;
+                (FS_KIND_SUBTREE, mode.0, norm)
+            }
+            FsPrimitive::Postfix { suffix, mode } => (FS_KIND_POSTFIX, mode.0, suffix.clone()),
+            FsPrimitive::Segment { name, mode } => (FS_KIND_SEGMENT, mode.0, name.clone()),
             FsPrimitive::BoundedStar { pattern, mode } => {
-                (FS_KIND_BOUNDED_STAR, mode.0, pattern.as_slice())
+                (FS_KIND_BOUNDED_STAR, mode.0, pattern.clone())
             }
         };
         if bytes.len() > DENY_PREFIX_MAX {
             return Err(PlanError::RuleTooLong {
                 capability: "filesystem",
-                target: display_bytes(bytes),
+                target: display_bytes(&bytes),
                 actual: bytes.len(),
                 max: DENY_PREFIX_MAX,
             });
@@ -241,18 +278,26 @@ fn plan_filesystem(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
 }
 
 fn plan_exfiltration(rules: &[FsPrimitive]) -> Result<DenyList, PlanError> {
-    let mut encoded: Vec<(u8, &[u8])> = Vec::with_capacity(rules.len());
+    let mut encoded: Vec<(u8, Vec<u8>)> = Vec::with_capacity(rules.len());
     for rule in rules {
         let (kind, bytes) = match rule {
-            FsPrimitive::Prefix { path, .. } => (FS_KIND_SUBTREE, path.as_slice()),
-            FsPrimitive::Postfix { suffix, .. } => (FS_KIND_POSTFIX, suffix.as_slice()),
-            FsPrimitive::Segment { name, .. } => (FS_KIND_SEGMENT, name.as_slice()),
-            FsPrimitive::BoundedStar { pattern, .. } => (FS_KIND_BOUNDED_STAR, pattern.as_slice()),
+            FsPrimitive::Prefix { path, .. } => {
+                let norm = normalize_abs_path_bytes(path).ok_or_else(|| {
+                    PlanError::UnsupportedFilesystem {
+                        kind: "prefix",
+                        target: display_bytes(path),
+                    }
+                })?;
+                (FS_KIND_SUBTREE, norm)
+            }
+            FsPrimitive::Postfix { suffix, .. } => (FS_KIND_POSTFIX, suffix.clone()),
+            FsPrimitive::Segment { name, .. } => (FS_KIND_SEGMENT, name.clone()),
+            FsPrimitive::BoundedStar { pattern, .. } => (FS_KIND_BOUNDED_STAR, pattern.clone()),
         };
         if bytes.len() > DENY_PREFIX_MAX {
             return Err(PlanError::RuleTooLong {
                 capability: "exfiltration",
-                target: display_bytes(bytes),
+                target: display_bytes(&bytes),
                 actual: bytes.len(),
                 max: DENY_PREFIX_MAX,
             });
@@ -607,8 +652,10 @@ mod tests {
             }
         );
 
+        let mut too_long = vec![b'x'; DENY_PREFIX_MAX + 1];
+        too_long[0] = b'/';
         let long = CompiledPolicy {
-            fs: vec![prefix(&[b'x'; DENY_PREFIX_MAX + 1], AccessMode::READ)],
+            fs: vec![prefix(&too_long, AccessMode::READ)],
             ..CompiledPolicy::default()
         };
         assert!(matches!(
@@ -803,9 +850,11 @@ mod tests {
             }
         );
 
+        let mut too_long = vec![b'x'; DENY_PREFIX_MAX + 1];
+        too_long[0] = b'/';
         let long = CompiledPolicy {
             exfiltration_enabled: true,
-            sensitive: vec![prefix(&[b'x'; DENY_PREFIX_MAX + 1], AccessMode::READ)],
+            sensitive: vec![prefix(&too_long, AccessMode::READ)],
             ..CompiledPolicy::default()
         };
         assert!(matches!(
@@ -854,5 +903,34 @@ mod tests {
         };
         let plan = EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap();
         assert_eq!(plan.limits(), limits);
+    }
+
+    #[test]
+    fn plan_normalizes_prefix_paths_and_rejects_traversal() {
+        // A trailing-slash or `/./` write rule must normalize to `/project/.bee` so a later
+        // `/project/.bee` deny deduplicates it instead of losing on byte-length specificity.
+        let rules = vec![
+            prefix(b"/project", AccessMode::READ.union(AccessMode::WRITE)),
+            prefix(b"/project/.bee/", AccessMode::READ.union(AccessMode::WRITE)),
+            prefix(b"/project/./.bee", AccessMode::DENY),
+        ];
+        assert!(!filesystem_allows_write(&rules, true, b"/project/.bee/config.toml").unwrap());
+
+        for bad in [b"/project/../etc".as_slice(), b"relative/path", b"/a/\0b"] {
+            assert!(
+                matches!(
+                    EnforcementPlan::prepare(
+                        &CompiledPolicy {
+                            fs: vec![prefix(bad, AccessMode::READ)],
+                            ..CompiledPolicy::default()
+                        },
+                        ScopeMode::Enforce
+                    ),
+                    Err(PlanError::UnsupportedFilesystem { kind: "prefix", .. })
+                ),
+                "expected UnsupportedFilesystem for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

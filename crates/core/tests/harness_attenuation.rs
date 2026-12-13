@@ -153,3 +153,61 @@ fn only_the_stores_passed_are_denied() {
     assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
     assert_eq!(child.filesystem.get("~/.claude"), None);
 }
+
+#[test]
+fn unnormalized_and_subpath_requests_cannot_escape_harness_store_denials() {
+    let parent = policy(&["api.anthropic.com:443"], None, &[("~", Access::Write)]);
+    let child = parent
+        .derive_harness(
+            request(
+                &["api.anthropic.com:443"],
+                &[
+                    ("~//.codex", Access::Write),
+                    ("~/./.claude", Access::Read),
+                    ("~/.codex/auth.json", Access::Read),
+                    ("~/./.codex/credentials.json", Access::Write),
+                    ("~/.claude/settings.json", Access::Read),
+                ],
+            ),
+            HARNESS_STORES,
+        )
+        .unwrap();
+
+    assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
+    assert_eq!(child.filesystem.get("~/.claude"), Some(&Access::Deny));
+    for forbidden in [
+        "~//.codex",
+        "~/./.claude",
+        "~/.codex/auth.json",
+        "~/.codex/credentials.json",
+        "~/./.codex/credentials.json",
+        "~/.claude/settings.json",
+    ] {
+        assert!(
+            !child.filesystem.contains_key(forbidden),
+            "escaped store entry '{forbidden}' must not survive in derived harness policy: {:?}",
+            child.filesystem
+        );
+    }
+}
+
+#[test]
+fn canonical_harness_store_aliases_match_when_both_parent_and_agent_name_them() {
+    let parent = policy(
+        &["api.anthropic.com:443"],
+        None,
+        &[("~", Access::Write), ("~/.claude/", Access::Write)],
+    );
+    let child = parent
+        .derive_harness(
+            request(
+                &["api.anthropic.com:443"],
+                &[("~/./.claude", Access::Write)],
+            ),
+            HARNESS_STORES,
+        )
+        .unwrap();
+    assert_eq!(child.filesystem.get("~/.claude"), Some(&Access::Write));
+    assert!(!child.filesystem.contains_key("~/./.claude"));
+    assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
+}

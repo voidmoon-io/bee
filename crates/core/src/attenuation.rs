@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::compiler::{lower_pattern, FsPrimitive, PROTECTED_DEFAULTS};
+use crate::compiler::{lower_pattern, normalize_prefix_pattern, FsPrimitive, PROTECTED_DEFAULTS};
 use crate::error::AttenuationError;
 use crate::policy::{Access, Policy};
 use bee_common::AccessMode;
@@ -60,10 +60,46 @@ fn region_of(raw: &str) -> Option<Region> {
     }
 }
 
-/// True if prefix `outer` contains `inner` (inner == outer, or inner lies beneath outer).
+/// Most restrictive of two access levels (`Deny < Read < Write`).
+fn strictest_access(a: Access, b: Access) -> Access {
+    match (a, b) {
+        (Access::Deny, _) | (_, Access::Deny) => Access::Deny,
+        (Access::Read, _) | (_, Access::Read) => Access::Read,
+        (Access::Write, Access::Write) => Access::Write,
+    }
+}
+
+/// Canonical filesystem map key: normalizes non-glob prefixes so equivalent spellings
+/// (`:project_root/.bee`, `:project_root/./.bee`, `:project_root//.bee/`) share one key.
+fn canonical_fs_key(raw: &str) -> String {
+    if raw.contains('*') {
+        return raw.to_string();
+    }
+    normalize_prefix_pattern(raw).unwrap_or_else(|_| raw.to_string())
+}
+
+/// True iff `fs` explicitly names the canonical prefix `target` and its effective access (folding
+/// any duplicate aliases conservatively) is not `Deny`.
+fn fs_explicitly_grants_prefix(fs: &BTreeMap<String, Access>, target: &[u8]) -> bool {
+    let mut eff: Option<Access> = None;
+    for (raw, &access) in fs {
+        if matches!(region_of(raw), Some(Region::Prefix(p)) if p.as_slice() == target) {
+            eff = Some(match eff {
+                Some(prev) => strictest_access(prev, access),
+                None => access,
+            });
+        }
+    }
+    eff.is_some_and(|a| a != Access::Deny)
+}
+
+/// True if canonical prefix `outer` contains `inner` (inner == outer, or inner lies beneath outer).
 fn prefix_contains(outer: &[u8], inner: &[u8]) -> bool {
     if inner == outer {
         return true;
+    }
+    if outer == b"/" {
+        return inner.starts_with(b"/");
     }
     inner.len() > outer.len() && inner.starts_with(outer) && inner[outer.len()] == b'/'
 }
@@ -156,10 +192,18 @@ impl Policy {
         child.http = Some(http);
 
         for store in stores {
-            let named =
-                |fs: &BTreeMap<String, Access>| fs.get(*store).is_some_and(|a| *a != Access::Deny);
-            if !(named(&requested_fs) && named(&self.filesystem)) {
-                child.filesystem.insert((*store).to_string(), Access::Deny);
+            let store_key = canonical_fs_key(store);
+            let store_bytes = store_key.as_bytes();
+            let jointly_named = fs_explicitly_grants_prefix(&requested_fs, store_bytes)
+                && fs_explicitly_grants_prefix(&self.filesystem, store_bytes);
+            if !jointly_named {
+                // Remove any child rule targeting the store or a subpath beneath it (e.g.
+                // `~/.codex/auth.json` or `~//.codex`) so a more-specific entry can never
+                // override the store-level denial downstream.
+                child.filesystem.retain(|raw, _| {
+                    !matches!(region_of(raw), Some(Region::Prefix(kp)) if prefix_contains(store_bytes, &kp))
+                });
+                child.filesystem.insert(store_key, Access::Deny);
             }
         }
         Ok(child)
@@ -175,16 +219,31 @@ impl Policy {
         // which is the widening this exists to stop. A child that does state rules keeps them, but
         // re-acquires every parent read-only/deny restriction. Otherwise a region the child never
         // went near could become writable through the root's unmatched-path behavior.
+        //
+        // Prefix keys are canonicalized and duplicate aliases folded conservatively (strictest
+        // access wins) so two spellings of the same path can never coexist and shadow each other.
+        let mut effective_fs: BTreeMap<String, Access> = BTreeMap::new();
+        let insert_strictest = |map: &mut BTreeMap<String, Access>, raw: &str, access: Access| {
+            let key = canonical_fs_key(raw);
+            map.entry(key)
+                .and_modify(|existing| *existing = strictest_access(*existing, access))
+                .or_insert(access);
+        };
         if child.filesystem.is_empty() {
-            child.filesystem = self.filesystem.clone();
+            for (raw, &access) in &self.filesystem {
+                insert_strictest(&mut effective_fs, raw, access);
+            }
         } else {
+            for (raw, &access) in &child.filesystem {
+                insert_strictest(&mut effective_fs, raw, access);
+            }
             for (raw, &access) in &self.filesystem {
                 if access != Access::Write {
-                    // Keep an explicit child restriction; otherwise preserve the parent's access.
-                    child.filesystem.entry(raw.clone()).or_insert(access);
+                    insert_strictest(&mut effective_fs, raw, access);
                 }
             }
         }
+        child.filesystem = effective_fs;
 
         // Executables. An empty child list installs no allowlist at all, which the kernel reads as
         // unrestricted execution; inherit the parent's list instead. A child that names executables
@@ -548,11 +607,19 @@ impl Policy {
         child: &BTreeMap<String, Access>,
     ) -> Result<(), AttenuationError> {
         // 1. Parent's effective access AT pc = the most specific parent rule whose region ⊇ pc.
+        // When two parent rules normalize to the exact same prefix (equal length), the strictest
+        // access wins so conflicting aliases fail closed.
         let mut eff: Option<(Access, usize)> = None;
         for (pr, &pa) in &self.filesystem {
             if let Some(Region::Prefix(pp)) = region_of(pr) {
-                if prefix_contains(&pp, pc) && pp.len() >= eff.map_or(0, |(_, l)| l) {
-                    eff = Some((pa, pp.len()));
+                if prefix_contains(&pp, pc) {
+                    match eff {
+                        Some((prev_a, prev_len)) if pp.len() == prev_len => {
+                            eff = Some((strictest_access(prev_a, pa), prev_len));
+                        }
+                        Some((_, prev_len)) if pp.len() < prev_len => {}
+                        _ => eff = Some((pa, pp.len())),
+                    }
                 }
             }
         }

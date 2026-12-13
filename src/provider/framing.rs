@@ -227,9 +227,7 @@ fn attribute_safe(s: &str) -> String {
 /// effect, because uniqueness is what the "differs between results" guarantee rests on.
 pub fn fresh_nonce() -> String {
     let mut buf = [0u8; 12];
-    // SAFETY: `buf` is a valid, writable 12-byte buffer for the duration of the call.
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n != buf.len() as isize {
+    if bee_userspace::hardening::fill_random_bytes(&mut buf).is_err() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let t = std::time::SystemTime::now()

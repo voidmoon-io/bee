@@ -148,12 +148,7 @@ pub use repl::ReplConfig;
 /// memory provider key from the harness. Call once at startup. Env-stripping (the primary defense)
 /// happens per-child in [`sandbox`]; this closes the `/proc/self` read path.
 pub fn set_non_dumpable() -> std::io::Result<()> {
-    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` is a simple, side-effect-free process attribute set.
-    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    bee_userspace::hardening::set_non_dumpable()
 }
 pub use sandbox::Sandbox;
 pub use scenario::Scenario;

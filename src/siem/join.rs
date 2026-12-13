@@ -44,9 +44,7 @@ pub fn derive_call_marker(session_salt: &[u8], call_id: &str) -> String {
 /// Generate a fresh random 16-byte session salt for harness action markers.
 pub fn new_session_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
-    // SAFETY: `salt` is a valid writable 16-byte buffer.
-    let rc = unsafe { libc::getrandom(salt.as_mut_ptr().cast(), salt.len(), 0) };
-    if rc != 16 {
+    if bee_userspace::hardening::fill_random_bytes(&mut salt).is_err() {
         let fallback = format!(
             "{}:{}",
             std::process::id(),

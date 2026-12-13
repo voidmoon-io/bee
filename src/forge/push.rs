@@ -545,10 +545,7 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
         text = text.replace(&req.token, "<token>");
     }
     if text.len() > MAX_OUTPUT {
-        let mut cut = MAX_OUTPUT;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = text.floor_char_boundary(MAX_OUTPUT);
         text.truncate(cut);
         text.push_str("\n[output truncated]");
     }

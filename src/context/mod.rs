@@ -215,9 +215,8 @@ impl ContextManager {
             .clamp(0.0, cap as f64) as usize;
         let tail_budget = cap.saturating_sub(head_budget);
 
-        let mut head_end = crate::transcript::char_floor(content, head_budget);
-        let mut tail_start =
-            crate::transcript::char_ceil(content, content.len().saturating_sub(tail_budget));
+        let mut head_end = content.floor_char_boundary(head_budget);
+        let mut tail_start = content.ceil_char_boundary(content.len().saturating_sub(tail_budget));
         if tail_start < head_end {
             tail_start = head_end;
         }

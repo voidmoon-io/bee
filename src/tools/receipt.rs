@@ -258,7 +258,7 @@ fn render_lines(
                 if slice.is_empty() {
                     let prefix = format!("{line_no}: ");
                     let room = max_bytes.saturating_sub(prefix.len() + 1);
-                    let cut = crate::transcript::char_floor(line, room);
+                    let cut = line.floor_char_boundary(room);
                     slice.push_str(&prefix);
                     slice.push_str(&line[..cut]);
                     slice.push('…');
@@ -299,9 +299,9 @@ fn render_bytes(
 ) -> Result<String, String> {
     let content = &receipt.result.content;
     let total_bytes = content.len();
-    let start = crate::transcript::char_ceil(content, offset.min(total_bytes));
+    let start = content.ceil_char_boundary(offset.min(total_bytes));
     let raw_end = start.saturating_add(limit).min(total_bytes);
-    let end = crate::transcript::char_floor(content, raw_end).max(start);
+    let end = content.floor_char_boundary(raw_end).max(start);
     let slice = &content[start..end];
     let has_more = end < total_bytes;
 
@@ -385,7 +385,7 @@ fn render_grep(
                 let remaining = max_bytes.saturating_sub(slice.len());
                 if remaining > prefix.len() + 4 {
                     let room = remaining - prefix.len() - 4; // room for "…\n"
-                    let cut = crate::transcript::char_floor(line, room);
+                    let cut = line.floor_char_boundary(room);
                     slice.push_str(&prefix);
                     slice.push_str(&line[..cut]);
                     slice.push_str("…\n");

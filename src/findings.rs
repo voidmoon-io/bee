@@ -685,10 +685,7 @@ fn bounded_line(event: &LedgerEvent) -> Result<String, LedgerError> {
     {
         let overflow = line.len() - MAX_EVENT_BYTES + MARKER.len() + 8;
         let keep = f.evidence.len().saturating_sub(overflow);
-        let mut cut = keep.min(f.evidence.len());
-        while cut > 0 && !f.evidence.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = f.evidence.floor_char_boundary(keep);
         f.evidence.truncate(cut);
         f.evidence.push_str(MARKER);
         line = serde_json::to_string(&event).map_err(|e| LedgerError::Invalid {

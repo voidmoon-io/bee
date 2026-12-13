@@ -28,34 +28,10 @@ pub fn truncate(content: String, cap: usize) -> (String, bool, Option<usize>) {
         return (content, false, None);
     }
     let original = content.len();
-    let end = char_floor(&content, cap);
+    let end = content.floor_char_boundary(cap);
     let mut out = content[..end].to_string();
     out.push_str(&truncation_marker(original, end));
     (out, true, Some(original))
-}
-
-/// The largest char boundary of `s` at or below `n` — a cut there never splits a multi-byte sequence.
-pub(crate) fn char_floor(s: &str, n: usize) -> usize {
-    if n >= s.len() {
-        return s.len();
-    }
-    let mut end = n;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-/// The smallest char boundary of `s` at or above `n` — a cut there never splits a multi-byte sequence.
-pub(crate) fn char_ceil(s: &str, n: usize) -> usize {
-    if n >= s.len() {
-        return s.len();
-    }
-    let mut start = n;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    start
 }
 
 /// How an episode ended (research H10). US3 adds `Captured`/`NotCaptured`.

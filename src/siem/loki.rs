@@ -1161,10 +1161,7 @@ fn error_snippet(body: &[u8]) -> String {
     if trimmed.len() <= MAX_ERROR_SNIPPET {
         trimmed.to_string()
     } else {
-        let mut end = MAX_ERROR_SNIPPET;
-        while !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = trimmed.floor_char_boundary(MAX_ERROR_SNIPPET);
         format!("{}...", &trimmed[..end])
     }
 }

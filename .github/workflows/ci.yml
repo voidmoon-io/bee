@@ -51,6 +51,20 @@ jobs:
       - name: antislop --config antislop.toml src/ crates/
         run: antislop --config antislop.toml src/ crates/
 
+  machete:
+    name: cargo-machete (unused deps)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-machete v0.10.1
+        run: |
+          mkdir -p /tmp/cargo-machete
+          curl -sSfL https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C /tmp/cargo-machete
+          install -m 0755 "$(find /tmp/cargo-machete -type f -name cargo-machete | head -n 1)" /usr/local/bin/cargo-machete
+      - name: cargo-machete --skip-target-dir
+        run: cargo-machete --skip-target-dir
+
   clippy:
     name: clippy (-D warnings)
     runs-on: ubuntu-latest
@@ -73,7 +87,11 @@ jobs:
       - name: clippy (acp)
         run: cargo clippy --features acp,mcp,test-support --locked --all-targets -- -D warnings
       - name: clippy (production anti-slop lints)
-        run: cargo clippy --workspace --lib --bins --features full --locked -- -W clippy::unwrap_used -W clippy::redundant_clone -W clippy::dbg_macro -W clippy::todo -W clippy::unimplemented -D warnings
+        run: cargo clippy --workspace --lib --bins --features full --locked -- -W clippy::unwrap_used -W clippy::redundant_clone -W clippy::panic_in_result_fn -D warnings
+      - name: rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
 
   test:
     name: build & test

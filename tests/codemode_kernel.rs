@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn substrate() {
-    assert_eq!(unsafe { libc::geteuid() }, 0, "root required");
+    // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    assert_eq!(euid, 0, "root required");
     assert!(
         std::fs::read_to_string("/sys/kernel/security/lsm")
             .unwrap()
@@ -140,7 +142,9 @@ fn prepare(root: &Path) {
     std::fs::create_dir(root.join("denied")).unwrap();
     std::fs::write(root.join("denied/secret"), "NEVER-LEAK").unwrap();
     let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    // SAFETY: `fifo` is a valid NUL-terminated path inside the test tempdir.
+    let mkfifo_rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+    assert_eq!(mkfifo_rc, 0);
 }
 fn source(root: &Path, mode: &str) -> String {
     let allowed = json!(root.join("allowed").to_str().unwrap());
@@ -614,7 +618,9 @@ async fn kernel_codemode_parent_death() {
     })
     .await;
     let pid = pid.unwrap();
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    // SAFETY: `pid` is a live worker subprocess owned by this test scope.
+    let kill_rc = unsafe { libc::kill(pid, libc::SIGSTOP) };
+    assert_eq!(kill_rc, 0);
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     wait_for(|| processes(&old).is_empty()).await;

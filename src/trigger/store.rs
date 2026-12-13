@@ -532,6 +532,7 @@ fn open_and_flock(path: &Path, exclusive: bool, label: &str) -> Result<File, Str
             libc::LOCK_SH
         };
         loop {
+            // SAFETY: `file` is open for the duration of the loop and `operation` is `LOCK_EX` or `LOCK_SH`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
             if rc == 0 {
                 break;

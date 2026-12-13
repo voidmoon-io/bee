@@ -630,6 +630,7 @@ mod tests {
         assert!(probe_seccomp(), "kernel must support seccomp filter");
 
         // Fork a child so we never mutate the test runner's own seccomp state.
+        // SAFETY: test child runs raw syscalls + `_exit` to avoid mutating the test runner's seccomp state.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
@@ -642,6 +643,7 @@ mod tests {
                     return false;
                 }
                 // 1. io_uring_setup must return EPERM.
+                // SAFETY: invoking `io_uring_setup` under seccomp expecting `EPERM` before kernel dereference.
                 let rc = unsafe {
                     libc::syscall(
                         SeccompArch::current().sys_io_uring_setup as libc::c_long,
@@ -653,11 +655,13 @@ mod tests {
                     return false;
                 }
                 // 2. socket(AF_UNIX, SOCK_STREAM, 0) must return EPERM.
+                // SAFETY: valid socket domain/type/protocol arguments; returns an fd or -1.
                 let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
                 if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                     return false;
                 }
                 // 3. socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) must return EPERM.
+                // SAFETY: valid socket domain/type/protocol arguments; returns an fd or -1.
                 let fd = unsafe {
                     libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
                 };
@@ -666,32 +670,40 @@ mod tests {
                 }
                 // 4. socket(AF_INET, SOCK_STREAM, IPPROTO_MPTCP=262) must return EPERM
                 //    (MPTCP bypasses Landlock's IPPROTO_TCP-only connect hook).
+                // SAFETY: valid socket domain/type/protocol arguments; returns an fd or -1.
                 let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 262) };
                 if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                     return false;
                 }
                 // 5. socket(AF_VSOCK, SOCK_STREAM, 0) must return EPERM.
+                // SAFETY: valid socket domain/type/protocol arguments; returns an fd or -1.
                 let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
                 if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
                     return false;
                 }
                 // 6. socket(AF_INET, SOCK_STREAM, 0) and explicit IPPROTO_TCP must succeed (left to Landlock).
+                // SAFETY: valid socket domain/type/protocol arguments; owned fd closed immediately below.
                 let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
                 if fd < 0 {
                     return false;
                 }
+                // SAFETY: `fd` was just returned by `socket` and is owned by this test.
                 unsafe { libc::close(fd) };
+                // SAFETY: valid socket domain/type/protocol arguments; owned fd closed immediately below.
                 let fd =
                     unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
                 if fd < 0 {
                     return false;
                 }
+                // SAFETY: `fd` was just returned by `socket` and is owned by this test.
                 unsafe { libc::close(fd) };
                 true
             })();
+            // SAFETY: async-signal-safe termination of the forked test child.
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is our forked child and `status` is a valid writable `c_int`.
         let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
         assert_eq!(waited, pid);
         assert!(

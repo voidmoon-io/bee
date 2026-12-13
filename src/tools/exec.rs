@@ -716,18 +716,20 @@ fn spawn_child<'a>(
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
-            // SAFETY: only async-signal-safe syscalls run after fork. Install after sandbox
-            // hardening and before exec, so even a stopped loader dies with its supervisor.
+            let pre_exec_fn = move || {
+                // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and ensures the child dies with its supervisor.
+                if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `getppid` is async-signal-safe and catches a parent exit before `prctl` completed.
+                if unsafe { libc::getppid() } as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            };
+            // SAFETY: `pre_exec_fn` only runs async-signal-safe syscalls (`prctl`/`getppid`) after fork.
             unsafe {
-                command.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::getppid() as u32 != parent {
-                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                    }
-                    Ok(())
-                });
+                command.pre_exec(pre_exec_fn);
             }
         }
     }
@@ -1654,8 +1656,9 @@ mod harness_tests {
     /// Whether `pid` is still this process's child, running or zombie: the only state in which a
     /// signal to the group it leads is sure to reach that group and no other.
     fn still_our_child(pid: i32) -> bool {
-        // SAFETY: plain-data out-parameter; `WNOWAIT` leaves the child's state untouched.
+        // SAFETY: `libc::siginfo_t` is a C POD struct where all-zero bytes are valid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid out-parameter; `WNOWAIT` peeks without reaping `pid`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,

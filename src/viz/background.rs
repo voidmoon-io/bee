@@ -127,21 +127,20 @@ fn query_osc11() -> Option<Background> {
     // Raw-ish mode just long enough for the reply: no echo (the reply must not print), no canonical
     // buffering (it arrives without a newline). Polling against a single wall-clock deadline in
     // `read_osc11_reply` bounds the whole probe to `OSC11_PROBE_TIMEOUT`.
-    // SAFETY: termios is POD; tcgetattr/tcsetattr only read/write it and report failure by return.
-    let saved = unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(fd, &mut t) != 0 {
-            return None;
-        }
-        let saved = t;
-        t.c_lflag &= !(libc::ICANON | libc::ECHO);
-        t.c_cc[libc::VMIN] = 0;
-        t.c_cc[libc::VTIME] = 0;
-        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
-            return None;
-        }
-        saved
-    };
+    // SAFETY: `libc::termios` is a C POD struct where all-zero bytes are valid before `tcgetattr`.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `t` is a valid out-parameter.
+    if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+        return None;
+    }
+    let saved = t;
+    t.c_lflag &= !(libc::ICANON | libc::ECHO);
+    t.c_cc[libc::VMIN] = 0;
+    t.c_cc[libc::VTIME] = 0;
+    // SAFETY: `t` is a valid `termios` modified from `tcgetattr` for the open tty `fd`.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) } != 0 {
+        return None;
+    }
 
     let result = (|| {
         tty.write_all(b"\x1b]11;?\x07").ok()?;

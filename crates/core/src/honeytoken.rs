@@ -184,7 +184,7 @@ impl FromStr for HoneytokenStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TripChannel {
-    /// Direct HTTP callback observed by `bee honey watch` / [`HoneytokenListener`].
+    /// Direct HTTP callback observed by `bee honey watch` / `HoneytokenListener`.
     HttpCallback,
     /// Live SIEM hit correlated to a stored [`crate::siem::ObservationId`].
     SiemMatch,

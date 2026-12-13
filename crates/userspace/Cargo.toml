@@ -29,3 +29,6 @@ enforce = ["dep:aya", "bee-common/aya"]
 # in-process. Carried over from the `bee-hardening` package it came from (consolidation issue 07);
 # nothing in the workspace enables it, but it is a public capability an embedder can still ask for.
 ctor = ["dep:ctor"]
+
+[lints]
+workspace = true

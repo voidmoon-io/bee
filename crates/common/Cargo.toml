@@ -14,3 +14,6 @@ aya = ["dep:aya"]
 
 [dependencies]
 aya = { workspace = true, optional = true }
+
+[lints]
+workspace = true

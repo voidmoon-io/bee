@@ -204,6 +204,7 @@ mod tests {
         // Bounding-set restriction needs CAP_SETPCAP, so only assert it when we ran as root. The
         // kept set is exactly CAP_DAC_OVERRIDE (bit 1) | CAP_DAC_READ_SEARCH (bit 2) == 0x6, and
         // CAP_SYS_ADMIN (bit 21) must be gone.
+        // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             assert_eq!(
                 field("CapBnd:"),

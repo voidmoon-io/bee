@@ -644,7 +644,13 @@ pub async fn run_loop(
                 tool_calls: Vec::new(),
                 reasoning: turn.reasoning,
             });
-            let missing_req = missing_required_tools(&scenario.required_tools, &succeeded_tools);
+            // While `finish` is offered, a `finish` entry in `required_tools` is met by the call
+            // that ends the run, so it is not listed as missing: the finish reminder asks for it.
+            let missing_req = if finish_offered {
+                unmet_at_finish(&scenario.required_tools, &succeeded_tools)
+            } else {
+                missing_required_tools(&scenario.required_tools, &succeeded_tools)
+            };
             // With `finish` offered, prose does not end the run: the first time, the model is told
             // how a run ends; the second time, the run ends without finishing (FR-035).
             if finish_offered {
@@ -987,6 +993,15 @@ pub async fn run_loop(
                     for (later_at, later) in seg_iter.by_ref() {
                         let later_tc = &calls[later_at];
                         audit_trail.extend(later.audit_trail().cloned());
+                        // A termination elsewhere in the batch is fatal and outranks the timeout:
+                        // the run ends `Terminated`, which also keeps the flush from running.
+                        if let Some(detail) = &later.terminated {
+                            if !matches!(status, EpisodeStatus::Terminated { .. }) {
+                                status = EpisodeStatus::Terminated {
+                                    detail: detail.clone(),
+                                };
+                            }
+                        }
                         convo.push(Message::ToolResult {
                             call_id: later_tc.id.clone(),
                             name: later_tc.name.clone(),
@@ -1121,7 +1136,8 @@ pub async fn run_loop(
             status,
             EpisodeStatus::Timeout | EpisodeStatus::BudgetExhausted
         );
-        let did_tool_work = turns.iter().any(|t| !t.calls.is_empty());
+        // A call recorded as "not run" did no work: there is nothing to summarize from it.
+        let did_tool_work = executed_tool_calls(&turns) > 0;
         let convo_ready = !convo_has_unmatched_tool_calls(&convo.messages);
         let spend_ok = opts.spend.as_ref().and_then(|c| c.exhausted()).is_none();
         if cut_short && did_tool_work && convo_ready && spend_ok && !grace.is_zero() {
@@ -1324,6 +1340,16 @@ fn exit_gate_reminder(missing: &[&str], custom_prompt: Option<&str>) -> String {
             "[bee] Before finishing, you must still successfully invoke the following required tool(s): {list}. Invoke them now while you still have full context, then finish."
         ),
     }
+}
+
+/// How many of the recorded calls were dispatched. A call recorded as "not run" (it came after
+/// the call that ended the run, or the deadline passed first) never executed and is not counted.
+pub fn executed_tool_calls(turns: &[TranscriptTurn]) -> u32 {
+    turns
+        .iter()
+        .flat_map(|t| &t.calls)
+        .filter(|c| !c.not_run)
+        .count() as u32
 }
 
 /// What a call is told when the run's deadline passed before it was dispatched.

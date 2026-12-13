@@ -200,6 +200,9 @@ struct ChildEnv {
     strip_env: std::sync::Arc<[String]>,
     /// The directory every child starts in (026: an ACP session's `cwd`). `None`: bee's own.
     cwd: Option<std::sync::Arc<std::path::Path>>,
+    /// What `:project_root` means in this sandbox's policy, when it is not the process cwd. A
+    /// reload and a subagent's scope resolve against it, never against `cwd`.
+    policy_root: Option<std::sync::Arc<std::path::Path>>,
     call: Option<CallContext>,
     provider: Option<std::sync::Arc<EnvProvider>>,
     /// Additional per-call environment overlays (e.g. `BEE_ACTION_MARKER` for SIEM correlation)
@@ -706,7 +709,12 @@ impl EnforcedSandbox {
     /// that could not be rolled back the sandbox is poisoned and refuses every further tool child.
     fn reload(&mut self, policy: &bee_core::Policy) -> Result<(), String> {
         use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
-        let resolver = SystemResolver::current();
+        let resolver = match &self.env.policy_root {
+            Some(root) => {
+                SystemResolver::with_root(&**root).map_err(|e| format!("reload compile: {e}"))?
+            }
+            None => SystemResolver::current(),
+        };
         let mut compiled = policy
             .compile(&resolver)
             .map_err(|e| format!("reload compile: {e}"))?;
@@ -1428,6 +1436,19 @@ impl Sandbox {
     /// directory still overrides it.
     pub fn set_cwd(&mut self, dir: Option<std::path::PathBuf>) {
         self.child_env_mut().cwd = dir.map(Into::into);
+    }
+
+    /// The directory `:project_root` stands for in this sandbox's policy, when one was set. `None`:
+    /// the process cwd.
+    pub fn policy_root(&self) -> Option<&std::path::Path> {
+        self.child_env().policy_root.as_deref()
+    }
+
+    /// Resolve `:project_root` against `dir` on every later recompile of this sandbox's policy,
+    /// and for the subagents spawned from it. An empty path means the process cwd.
+    pub fn set_policy_root(&mut self, dir: Option<std::path::PathBuf>) {
+        self.child_env_mut().policy_root =
+            dir.filter(|d| !d.as_os_str().is_empty()).map(Into::into);
     }
 
     /// The executor slot cgroup id when this sandbox is a parallel/batch slot under `enforce`

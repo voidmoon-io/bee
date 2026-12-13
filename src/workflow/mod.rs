@@ -22,9 +22,10 @@ pub use runner::{
     WorkflowTriggerContext,
 };
 pub use store::{
-    CheckpointError, StageFeedback, StageRecord, WorkflowCheckpoint, WorkflowRunStatus,
-    WorkflowStore,
+    CheckpointError, ForeachItemRecord, StageFeedback, StageRecord, WorkflowCheckpoint,
+    WorkflowRunStatus, WorkflowStore,
 };
 pub use validate::{
-    validate_workflow, validate_workflow_file, ValidateOptions, WorkflowValidationReport,
+    resolve_stage_dirs, validate_workflow, validate_workflow_file, validate_workflow_rooted,
+    StageDirs, ValidateOptions, WorkflowValidationReport,
 };

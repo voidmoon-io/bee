@@ -203,6 +203,22 @@ pub(super) fn build_sandbox(
     )]
     system: &SystemParts,
 ) -> Result<(Sandbox, HttpPrepared), String> {
+    let (mut sandbox, prepared) = build_backend_sandbox(spec, policy, scope_id, system)?;
+    // The root the policy was just compiled against: a reload and a subagent's scope reuse it.
+    sandbox.set_policy_root(Some(spec.workdir.clone()));
+    Ok((sandbox, prepared))
+}
+
+fn build_backend_sandbox(
+    spec: &SessionSpec,
+    policy: &Policy,
+    scope_id: &str,
+    #[cfg_attr(
+        not(any(feature = "intercept", feature = "enforce")),
+        allow(unused_variables)
+    )]
+    system: &SystemParts,
+) -> Result<(Sandbox, HttpPrepared), String> {
     match spec.enforcement {
         Enforcement::Kernel => {
             #[cfg(feature = "enforce")]

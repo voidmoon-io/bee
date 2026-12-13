@@ -82,6 +82,52 @@ pub struct StageRecord {
     pub exit_gate_unmet: Vec<String>,
 }
 
+/// How one `foreach` item ended, kept beside its output in [`WorkflowCheckpoint::foreach_partial`]
+/// so a resumed fan-out still knows which of its finished items failed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForeachItemRecord {
+    pub status: StageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_gate_unmet: Vec<String>,
+    #[serde(default)]
+    pub llm_calls: u32,
+    #[serde(default)]
+    pub tool_calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback: Vec<StageFeedback>,
+}
+
+impl ForeachItemRecord {
+    /// What a checkpoint written before items carried a status means: the item completed.
+    pub fn completed() -> Self {
+        Self {
+            status: StageStatus::Completed,
+            error: None,
+            exit_gate_unmet: Vec::new(),
+            llm_calls: 0,
+            tool_calls: 0,
+            transcript_path: None,
+            feedback: Vec::new(),
+        }
+    }
+
+    pub(crate) fn of(record: &StageRecord) -> Self {
+        Self {
+            status: record.status,
+            error: record.error.clone(),
+            exit_gate_unmet: record.exit_gate_unmet.clone(),
+            llm_calls: record.llm_calls,
+            tool_calls: record.tool_calls,
+            transcript_path: record.transcript_path.clone(),
+            feedback: record.feedback.clone(),
+        }
+    }
+}
+
 /// Persisted checkpoint for a single workflow run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowCheckpoint {
@@ -99,6 +145,10 @@ pub struct WorkflowCheckpoint {
     /// recovery mid-fan-out without re-running completed items.
     #[serde(default)]
     pub foreach_partial: BTreeMap<String, BTreeMap<usize, Value>>,
+    /// How each item in `foreach_partial` ended, keyed the same way. An item with an output and
+    /// no entry here was checkpointed before this field existed and counts as completed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreach_items: BTreeMap<String, BTreeMap<usize, ForeachItemRecord>>,
     pub total_llm_calls: u32,
     pub total_tool_calls: u32,
     pub updated_at: String,
@@ -115,6 +165,7 @@ impl WorkflowCheckpoint {
             outputs: BTreeMap::new(),
             stages: Vec::new(),
             foreach_partial: BTreeMap::new(),
+            foreach_items: BTreeMap::new(),
             total_llm_calls: 0,
             total_tool_calls: 0,
             updated_at: rfc3339_now(),
@@ -127,6 +178,7 @@ impl WorkflowCheckpoint {
         self.outputs
             .insert(record.stage_id.clone(), record.output.clone());
         self.foreach_partial.remove(&record.stage_id);
+        self.foreach_items.remove(&record.stage_id);
         self.stages.push(record);
         self.next_stage = next_stage;
         self.updated_at = rfc3339_now();
@@ -138,6 +190,32 @@ impl WorkflowCheckpoint {
             .or_default()
             .insert(index, value);
         self.updated_at = rfc3339_now();
+    }
+
+    /// Checkpoint one finished `foreach` item: its output and how it ended.
+    pub fn record_foreach_outcome(&mut self, stage_id: &str, index: usize, item: &StageRecord) {
+        self.foreach_items
+            .entry(stage_id.to_string())
+            .or_default()
+            .insert(index, ForeachItemRecord::of(item));
+        self.record_foreach_item(stage_id, index, item.output.clone());
+    }
+
+    /// The checkpointed items of a `foreach` stage, in index order: output and how each ended.
+    pub fn foreach_done(&self, stage_id: &str) -> BTreeMap<usize, (Value, ForeachItemRecord)> {
+        let records = self.foreach_items.get(stage_id);
+        self.foreach_partial
+            .get(stage_id)
+            .into_iter()
+            .flatten()
+            .map(|(idx, output)| {
+                let record = records
+                    .and_then(|r| r.get(idx))
+                    .cloned()
+                    .unwrap_or_else(ForeachItemRecord::completed);
+                (*idx, (output.clone(), record))
+            })
+            .collect()
     }
 }
 

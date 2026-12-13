@@ -393,7 +393,13 @@ fn interpolate_value(
             if s == "{{trigger}}" {
                 return trigger_payload.cloned().unwrap_or(Value::Null);
             }
-            if let Some(inner) = s.strip_prefix("{{").and_then(|v| v.strip_suffix("}}")) {
+            // Only a lone placeholder: `"{{a.x}} {{b.y}}"` also starts with `{{` and ends with
+            // `}}`, and must not be read as one key `a.x}} {{b.y`.
+            if let Some(inner) = s
+                .strip_prefix("{{")
+                .and_then(|v| v.strip_suffix("}}"))
+                .filter(|inner| !inner.contains("{{") && !inner.contains("}}"))
+            {
                 let key = inner.trim();
                 if let Some(resolved) =
                     resolve_placeholder(key, prior_outputs, workflow_inputs, trigger_payload)
@@ -482,7 +488,7 @@ fn resolve_placeholder(
 
 /// Render the placeholders inside a larger string in one left-to-right pass. Each `{{...}}` of the
 /// template is resolved against the template text only; what it expands to is appended to the
-/// output and never re-scanned.
+/// output and never re-scanned. A `{{` with another `{{` before its `}}` is literal text.
 fn interpolate_inline_placeholders(
     input: &str,
     prior_outputs: &BTreeMap<String, Value>,
@@ -492,13 +498,17 @@ fn interpolate_inline_placeholders(
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(open) = rest.find("{{") {
+    while let Some(first_open) = rest.find("{{") {
+        let Some(close) = rest[first_open + 2..].find("}}") else {
+            break;
+        };
+        let close = first_open + 2 + close;
+        // The placeholder is the innermost one: the last `{{` before the closing `}}`. Braces
+        // ahead of it are literal text, so `{{{item}}}` is `{`, the item, `}`.
+        let open = first_open + rest[first_open..close].rfind("{{").unwrap_or(0);
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 2..];
-        let Some(close) = after_open.find("}}") else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
+        let close = close - open - 2;
         let raw_key = &after_open[..close];
         // `{{item}}` is matched exactly, as before; other keys are trimmed.
         let resolved = if raw_key == "item" {
@@ -582,6 +592,55 @@ mod tests {
         );
         // Unknown placeholders and an unclosed one are left as written.
         assert_eq!(render("x {{nope.field}} {{item"), "x {{nope.field}} {{item");
+    }
+
+    #[test]
+    fn a_literal_brace_pair_before_a_placeholder_does_not_swallow_it() {
+        let item = json!("ITEM");
+        let render = |template: &str| {
+            interpolate_value(
+                &json!(template),
+                &BTreeMap::new(),
+                &inputs(),
+                None,
+                Some(&item),
+            )
+        };
+        // The innermost `{{...}}` is the placeholder; the braces around it are literal.
+        assert_eq!(render("{{{item}}}"), "{ITEM}");
+        assert_eq!(render("a {{ {{item}} }} b"), "a {{ ITEM }} b");
+        assert_eq!(render("{{x {{input.token}}"), "{{x SECRET");
+        assert_eq!(render("{{{{input.token}}}}"), "{{SECRET}}");
+        // Still one pass: an expansion that itself holds a placeholder is not expanded.
+        let echo = json!("{{input.token}}");
+        let out = interpolate_value(
+            &json!("{{{item}}}"),
+            &BTreeMap::new(),
+            &inputs(),
+            None,
+            Some(&echo),
+        );
+        assert_eq!(out, "{{{input.token}}}");
+    }
+
+    #[test]
+    fn two_placeholders_are_not_read_as_one_whole_string_key() {
+        // An upstream output crafted so the text between the outer braces resolves as a path.
+        let prior = BTreeMap::from([
+            (
+                "a".to_string(),
+                json!({ "x": "AX", "x}} {{b": { "y": "CRAFTED" } }),
+            ),
+            ("b".to_string(), json!({ "y": "BY" })),
+        ]);
+        let out = interpolate_value(
+            &json!("{{a.x}} {{b.y}}"),
+            &prior,
+            &BTreeMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(out, "AX BY");
     }
 
     #[test]

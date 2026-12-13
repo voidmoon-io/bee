@@ -390,3 +390,88 @@ async fn exit_gate_reminds_on_prose_and_finish_completed_until_required_tool_suc
     );
     assert_eq!(t_both.exit_gate_unmet, vec!["bash".to_string()]);
 }
+
+#[tokio::test]
+async fn prose_with_finish_required_asks_for_finish_without_spending_an_exit_gate_reminder() {
+    use bee::tools::finish::{Finish, FinishOutcome};
+    use bee::transcript::NoteKind;
+
+    // `required_tools = ["finish"]`: a prose turn must get the plain finish reminder. `finish`
+    // is not "still missing" (the call that ends the run satisfies it), so the exit gate has
+    // nothing to list and none of its reminders is used up.
+    let mut scn = scenario(10);
+    scn.finish = true;
+    scn.tools = vec!["bash".into(), "finish".into()];
+    scn.required_tools = vec!["finish".into()];
+    let model = MockModel::scripted(vec![
+        Turn::text("I think I am done."),
+        Turn::calls(vec![ToolCall {
+            id: "f1".into(),
+            name: "finish".into(),
+            arguments: serde_json::json!({ "outcome": "completed", "summary": "done" }),
+            signature: None,
+        }]),
+    ]);
+    let mut registry = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb = Sandbox::host(vec![]);
+    let t = run_loop(
+        &model,
+        &scn,
+        &mut registry,
+        &mut sb,
+        &LoopOptions::default(),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            t.status,
+            EpisodeStatus::Finished {
+                outcome: FinishOutcome::Completed,
+                ..
+            }
+        ),
+        "{:?}",
+        t.status
+    );
+    assert_eq!(t.turns.len(), 2);
+    let notes = &t.turns[1].notes;
+    assert!(
+        notes.iter().any(|n| n.kind == NoteKind::FinishRequired),
+        "the model must still be told to call finish: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.kind == NoteKind::ExitGate),
+        "finish must not be listed as a missing required tool: {notes:?}"
+    );
+    assert!(t.exit_gate_unmet.is_empty());
+
+    // With another tool also required, the prose turn names only that tool.
+    let mut scn_both = scenario(10);
+    scn_both.finish = true;
+    scn_both.tools = vec!["bash".into(), "finish".into()];
+    scn_both.required_tools = vec!["finish".into(), "bash".into()];
+    let model_both = MockModel::scripted(vec![
+        Turn::text("I think I am done."),
+        Turn::text("Still done."),
+    ]);
+    let mut registry = registry_for(&["bash".to_string()], None).with(Box::new(Finish));
+    let mut sb = Sandbox::host(vec![]);
+    let t = run_loop(
+        &model_both,
+        &scn_both,
+        &mut registry,
+        &mut sb,
+        &LoopOptions::default(),
+    )
+    .await;
+    assert_eq!(t.status, EpisodeStatus::EndedWithoutFinish);
+    let gate: Vec<&str> = t.turns[1]
+        .notes
+        .iter()
+        .filter(|n| n.kind == NoteKind::ExitGate)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(gate.len(), 1, "{:?}", t.turns[1].notes);
+    assert!(gate[0].contains("required tool(s): bash."), "{}", gate[0]);
+}

@@ -116,7 +116,9 @@ pub struct WorkflowSpec {
     #[serde(default)]
     pub inputs: BTreeMap<String, InputSpec>,
     /// Optional workflow-level working directory (MOON-379). Relative paths resolve against
-    /// `workflow_dir`. Defaults to caller cwd at runtime when unset.
+    /// `workflow_dir`. Defaults to caller cwd at runtime when unset. Replaced by `--workdir`.
+    /// When the run has a ceiling policy and no `--workdir`, it must resolve inside the workflow
+    /// directory, or the run is refused at validation.
     #[serde(default)]
     pub workdir: Option<PathBuf>,
     /// Optional workflow-level MCP configuration TOML (resolved relative to `workflow_dir`, MOON-380).
@@ -241,7 +243,9 @@ pub struct StageSpec {
     /// invoking all `required_tools` (MOON-378). Rejected on `kind = "deterministic"`.
     #[serde(default)]
     pub exit_prompt: Option<String>,
-    /// Optional stage-level working directory (MOON-379).
+    /// Optional stage-level working directory (MOON-379). When the run has `--workdir` or a
+    /// ceiling policy, it must resolve (symlinks and `..` included) inside the operator's root:
+    /// `--workdir`, else the workflow directory. Otherwise the run is refused at validation.
     #[serde(default)]
     pub workdir: Option<PathBuf>,
     /// Optional provider profile alias resolved from effective configuration's `[providers]` table

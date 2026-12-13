@@ -3,7 +3,7 @@
 //! - the **harness** side: [`sidecar::Interceptor`] spawns the worker (the embedder supplies the
 //!   command, so bee runs it as `bee proxy-worker` inside a kernel scope), records every exchange in
 //!   the [`store`], and the typed [`ops`] — send, replay, fuzz, sitemap, bounded reads — answer from
-//!   it with [`query`], [`slice`], [`diff`], [`fuzz`], [`har`] and [`passive`];
+//!   it with [`query`], [`mod@slice`], [`diff`], [`fuzz`], [`har`] and [`passive`];
 //! - the **worker** side: [`worker::run`] serves the proxy on an inherited listener (fd 3) and talks
 //!   [`control`] frames on stdio.
 //!

@@ -486,7 +486,7 @@ struct ProviderFile {
 pub const KNOWN_PROVIDER_KEY_VARS: &[&str] = &["ANTHROPIC_AUTH_TOKEN", "AZURE_OPENAI_KEY"];
 
 /// Whether `name` sits in the provider-key namespace — see the check in
-/// [`ProviderConfig::validate`]. Deliberately a shape rule rather than a fixed list: new providers
+/// `ProviderConfig::validate`. Deliberately a shape rule rather than a fixed list: new providers
 /// arrive constantly, and a list that goes stale would be worked around by loosening the check.
 pub fn is_provider_key_var(name: &str) -> bool {
     let name = name.trim();
@@ -518,7 +518,7 @@ impl ProviderConfig {
         Ok(file.provider)
     }
 
-    /// [`Self::validate`], exposed for the construction-time check in
+    /// `Self::validate`, exposed for the construction-time check in
     /// [`crate::provider::model_from_config`] — the batch runner's only validation gate.
     pub fn validate_for_use(&self) -> Result<(), ConfigError> {
         self.validate()

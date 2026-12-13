@@ -47,7 +47,7 @@ pub const DEFAULT_KEY_VARS: &[&str] = &[
 ///
 /// `LC_*` is allowed by prefix alongside these. An MCP stdio server that needs more sets it
 /// explicitly through its `env` config, which is applied after this clear (see
-/// [`crate::mcp::transport`]).
+/// `crate::mcp::transport`).
 pub const INHERITED_ENV_VARS: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TMPDIR", "TERM", "TZ", "LANG",
 ];
@@ -77,7 +77,7 @@ pub enum CallOrigin {
     Harness(String),
 }
 
-/// Extra environment variables for one tool child, applied **after** [`restrict_env`] (research R6).
+/// Extra environment variables for one tool child, applied **after** `restrict_env` (research R6).
 ///
 /// Construction refuses any key that could re-expose a credential or subvert the loader: the
 /// provider key vars in [`DEFAULT_KEY_VARS`] and every `LD_*`. The sandbox re-checks against its own,
@@ -1083,7 +1083,7 @@ impl Sandbox {
         }
     }
 
-    /// Whether this sandbox can host a sidecar scope (019 P4). Only an [`EnforcedSandbox`] can: a host
+    /// Whether this sandbox can host a sidecar scope (019 P4). Only an `EnforcedSandbox` can: a host
     /// sandbox has no kernel scope to give it, Landlock/Seatbelt lack eBPF sidecar scopes, and a
     /// batch slot's policy belongs to its parent.
     pub fn sidecar_supported(&self) -> Result<(), SidecarUnsupported> {

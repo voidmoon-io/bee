@@ -404,7 +404,7 @@ impl Policy {
 
     /// Compile the confined kernel scope for `bee siem-worker` (MOON-359 / MOON-361): network
     /// egress **only** to the resolved configured backend `HostPort`s, zero filesystem writes, and
-    /// reduced filesystem reads (same read-deny rules as [`proxy_scope_fs`]).
+    /// reduced filesystem reads (same read-deny rules as `proxy_scope_fs`).
     ///
     /// `Ok(None)` when `[policy.siem]` is absent. Fails closed if `[policy.siem]` is active but no
     /// backend endpoints are provided.
@@ -642,7 +642,7 @@ impl CompiledSiem {
 /// worker enforces in user space.
 #[derive(Debug, Clone)]
 pub struct CompiledHttp {
-    /// Network = resolved `targets ∪ egress`; filesystem per [`proxy_scope_fs`]; exec = the worker.
+    /// Network = resolved `targets ∪ egress`; filesystem per `proxy_scope_fs`; exec = the worker.
     pub proxy_scope: CompiledPolicy,
     pub http_scope: HttpScope,
 }

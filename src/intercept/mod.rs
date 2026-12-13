@@ -4,7 +4,7 @@
 //! reasoning: one consumer, one package):
 //!
 //! - the **harness** side — [`sidecar`] spawns and talks to the worker, [`creds`] attributes
-//!   traffic to tool calls, [`store`] is the exchange index, and [`query`], [`slice`], [`diff`],
+//!   traffic to tool calls, [`store`] is the exchange index, and [`query`], [`mod@slice`], [`diff`],
 //!   [`fuzz`], [`passive`] and [`har`] answer from it; [`ops`] are the typed operations the `http_*`
 //!   tools adapt;
 //! - the **worker** side — [`worker`] runs as `bee proxy-worker` inside its own kernel scope, the

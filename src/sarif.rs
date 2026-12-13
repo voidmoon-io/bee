@@ -11,7 +11,7 @@
 //!
 //! One thing bee does need from that catalogue: Opengrep reports a rule's severity on the *rule*
 //! (`defaultConfiguration.level`), not on the result, so a normaliser that skipped the array
-//! entirely could never populate `advisory_level` at all. [`retain_rule_levels`] streams the array
+//! entirely could never populate `advisory_level` at all. `retain_rule_levels` streams the array
 //! and retains **only** `id → level` — two short strings per rule, bounded by
 //! [`MAX_RULE_LEVELS`] — while the descriptions, help text, and tags that are the 99.96% are parsed
 //! and dropped without ever being allocated.
@@ -29,7 +29,7 @@
 //!
 //! `message.text` and `region.snippet.text` are verbatim attacker-controlled source. They enter the
 //! ledger as **data**, are escaped by [`crate::safe_text`] at every front-end (FR-015), and a
-//! scanner's `level` is recorded as advisory only — it never becomes a [`Severity`], because
+//! scanner's `level` is recorded as advisory only — it never becomes a [`crate::findings::Severity`], because
 //! severity comes from the computed path alone (FR-005).
 
 use std::collections::BTreeMap;

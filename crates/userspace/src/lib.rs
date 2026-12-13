@@ -2,13 +2,13 @@
 //!
 //! ## Build modes
 //!
-//! * **default (stable toolchain)** — host-verifiable logic only: support detection ([`detect`]),
+//! * **default (stable toolchain)** — host-verifiable logic only: support detection ([`mod@detect`]),
 //!   cgroup id/lifecycle ([`cgroup`]), the hardened launcher ([`spawn`]). [`Engine::init`] runs the
 //!   fail-closed support gate but returns [`EngineError::EnforceFeatureDisabled`], since no BPF
 //!   object is embedded.
 //! * **`--features enforce` (nightly bpf toolchain + BPF-LSM kernel)** — additionally compiles and
-//!   embeds the eBPF programs, attaches the LSM hooks ([`loader`]), populates per-scope maps, and
-//!   streams audit events ([`events`]).
+//!   embeds the eBPF programs, attaches the LSM hooks (`loader`), populates per-scope maps, and
+//!   streams audit events (`events`).
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;

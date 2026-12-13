@@ -18,7 +18,7 @@
 //! ## Storage
 //!
 //! The same shape as the finding ledger ([`crate::findings`]): an append-only `ledger.jsonl`, folded
-//! into `view.json`, under one descriptor-held writer lock ([`Storage`]). Dead lessons stay in the
+//! into `view.json`, under one descriptor-held writer lock (`Storage`). Dead lessons stay in the
 //! log and in the view; they are never injected. The ledger sits beside the finding ledger:
 //! `<findings_dir>/lessons` when `[security] findings_dir` is set, else `.bee/lessons`.
 //!

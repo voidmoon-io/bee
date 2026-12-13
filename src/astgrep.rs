@@ -374,7 +374,7 @@ pub struct Symbol {
     pub start_line: usize,
     /// 1-indexed inclusive end line.
     pub end_line: usize,
-    /// Trimmed, single-line declaration header, bounded to [`MAX_SIGNATURE_CHARS`].
+    /// Trimmed, single-line declaration header, bounded to `MAX_SIGNATURE_CHARS`.
     pub signature: String,
     /// Additional lookup keys (e.g. target type name for `impl Trait for Type`).
     pub match_keys: Vec<String>,

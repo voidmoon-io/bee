@@ -1,6 +1,6 @@
 //! The interactive exchange loop (US5): a human chats with a sandboxed coding agent in real time.
 //!
-//! The front-end is the full-screen TUI ([`crate::tui`]); the inline line-editor REPL that used to
+//! The front-end is the full-screen TUI (`crate::tui`); the inline line-editor REPL that used to
 //! live here was removed (MOON-336). What remains is shared by the TUI, the durable driver and ACP:
 //! the exchange loop, the session configuration, meta-commands, and the call presentation model.
 //!
@@ -303,7 +303,7 @@ impl Default for ReplConfig {
     }
 }
 
-/// How a session renders to the user. The TUI's [`SessionSink`](crate::tui::events::SessionSink)
+/// How a session renders to the user. The TUI's `crate::tui::events::SessionSink`
 /// turns it into events; a `Vec<String>` collector makes the agent-turn loop testable without a
 /// terminal.
 pub trait ReplOutput: Send + Sync {

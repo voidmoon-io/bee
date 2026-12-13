@@ -53,7 +53,7 @@ pub const MAX_MCP_SCHEMA_BYTES: usize = 32 * 1024;
 ///
 /// The annotation is the server's own claim and nothing verifies it, so it is trusted for exactly
 /// one thing: *scheduling*. A tool that claims read-only may run concurrently with the other
-/// parallel-safe calls of the same turn ([`crate::call::can_parallelize_name`], remote transports
+/// parallel-safe calls of the same turn (`crate::call::can_parallelize_name`, remote transports
 /// only). That is acceptable from an untrusted server because every such call was already issued
 /// by the model in that turn and passes the same `BeforeToolCall` hooks, codemode-only refusal and
 /// tool filter as a serial call.
@@ -70,7 +70,7 @@ pub const MAX_MCP_SCHEMA_BYTES: usize = 32 * 1024;
 ///
 /// The claim is deliberately **not** trusted where being wrong would cost more than that: the
 /// durable contract stays `NeverReplay`, and a lost reply from a `tools/call` is still an unknown
-/// outcome ([`ReplyLoss::Unknown`]) whatever the hint says.
+/// outcome (`ReplyLoss::Unknown`) whatever the hint says.
 pub fn is_read_only_annotation(annotations: Option<&ToolAnnotations>) -> bool {
     annotations.is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true))
 }

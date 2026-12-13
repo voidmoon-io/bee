@@ -946,7 +946,7 @@ impl RenderSpec {
         }
     }
 
-    /// A plain-text (no-ANSI) rendering of this spec — the fallback used by any [`ReplOutput`] that
+    /// A plain-text (no-ANSI) rendering of this spec — the fallback used by any [`crate::repl::ReplOutput`] that
     /// does not override `render_widget` (FR-024 / US6 AS-5). Always non-blank.
     pub fn to_ascii(&self) -> String {
         match self {

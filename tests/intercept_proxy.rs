@@ -185,23 +185,7 @@ fn names_resolver(names: &[(&str, &str)]) -> HarnessResolver {
 }
 
 fn basic(call: &str, token: &str) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let s = format!("{call}:{token}");
-    let b = s.as_bytes();
-    let mut out = String::new();
-    for c in b.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= c.len() {
-                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    bee::provider::media::base64_encode(format!("{call}:{token}").as_bytes())
 }
 
 /// One request through the proxy; the full response.

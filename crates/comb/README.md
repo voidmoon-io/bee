@@ -25,6 +25,14 @@ inspect = ["app.example.com"]                         # TLS-decrypted (needs the
 ```
 
 The pacing limits (`rps`, `concurrency`, `max_requests_per_run`, store cap) are the same keys bee reads.
+So are the two upstream timeouts for forwarded traffic: `connect_timeout_s` (default 15, at most
+300) and `response_timeout_s` (default 60, at most 3600) — how long a request may go with neither
+upload progress nor response headers. Raise the latter for long-poll endpoints; a streaming response
+body is never cut off, and a `504` from it is recorded as a request that was already sent. A request
+body must also average at least 16 KiB/s, into the proxy and on to the upstream: it has one
+`response_timeout_s` plus its size at that rate in all, so a slow peer cannot stretch an upload over
+hours one piece at a time. Like every other limit, the timeouts attenuate downward: a subagent's
+policy may shorten them and never lengthen them.
 
 ## `comb serve`
 

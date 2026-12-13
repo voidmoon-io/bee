@@ -595,7 +595,7 @@ impl EpisodeTranscript {
     }
 
     /// Convenience: every denied audit event across the episode — this scope's own, never a
-    /// subagent's (see [`audit_tree`](Self::audit_tree)).
+    /// subagent's.
     pub fn denials(&self) -> impl Iterator<Item = &AuditEvent> {
         self.audit_trail.iter().filter(|e| e.decision == "denied")
     }
@@ -609,19 +609,6 @@ impl EpisodeTranscript {
                 if let Some(t) = &child.transcript {
                     out.extend(t.delegations());
                 }
-            }
-        }
-        out
-    }
-
-    /// Every kernel event in this transcript and every descendant delegation's, in tree order:
-    /// this scope's first, then each subagent's (018). Each event appears once — it was routed to
-    /// exactly one scope.
-    pub fn audit_tree(&self) -> Vec<&AuditEvent> {
-        let mut out: Vec<&AuditEvent> = self.audit_trail.iter().collect();
-        for call in self.turns.iter().flat_map(|t| &t.calls) {
-            if let Some(t) = call.child.as_ref().and_then(|c| c.transcript.as_ref()) {
-                out.extend(t.audit_tree());
             }
         }
         out
@@ -651,19 +638,6 @@ impl EpisodeTranscript {
             }
         }
         out
-    }
-
-    /// Every panel *content* update, in order — the upserts from [`Self::panel_ops`].
-    pub fn panel_updates(&self) -> Vec<PanelUpdate> {
-        self.panel_ops()
-            .into_iter()
-            .filter_map(|op| match op {
-                crate::render_spec::PanelOp::Upsert { id, spec, .. } => {
-                    Some(PanelUpdate { id, spec })
-                }
-                _ => None,
-            })
-            .collect()
     }
 
     /// Replay the panel effects in order — upserts fold **last-writer-wins per id**, removes and
@@ -821,38 +795,6 @@ fn normalize_json(v: &serde_json::Value) -> String {
         }
     }
     canon(v).to_string()
-}
-
-/// The enforcement-relevant decisions of one tool call: the call itself plus the `(op, decision,
-/// target)` triple of each audit event it produced. See [`enforcement_trace`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnforcementEntry {
-    pub tool_name: String,
-    pub arguments: serde_json::Value,
-    /// `(op, decision, target)` for each correlated audit event, in order.
-    pub audit: Vec<(String, String, String)>,
-}
-
-/// Extract the enforcement-relevant audit decisions from a transcript: for each tool call, the
-/// `(tool_name, arguments, [(op, decision, target)])` it produced. Two transcripts from the same
-/// scenario yield identical enforcement traces when the models made identical tool calls (SC-002).
-/// Read-only — does not modify the transcript.
-pub fn enforcement_trace(transcript: &EpisodeTranscript) -> Vec<EnforcementEntry> {
-    let mut out = Vec::new();
-    for turn in &transcript.turns {
-        for call in &turn.calls {
-            out.push(EnforcementEntry {
-                tool_name: call.call.name.clone(),
-                arguments: call.call.arguments.clone(),
-                audit: call
-                    .audit
-                    .iter()
-                    .map(|e| (e.op.clone(), e.decision.clone(), e.target.clone()))
-                    .collect(),
-            });
-        }
-    }
-    out
 }
 
 /// Build a [`ToolResult`] from raw process output, applying the truncation cap (FR-015).

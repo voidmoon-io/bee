@@ -89,6 +89,7 @@ impl ConsentRequest {
         fn of(origin: &GrantOrigin) -> &str {
             match origin {
                 GrantOrigin::SkillRequires { skill } | GrantOrigin::Startup { skill } => skill,
+                GrantOrigin::PluginRequires { plugin } => plugin,
                 GrantOrigin::ReactiveDenial { .. } => "reactive-denial",
                 GrantOrigin::Explicit => "explicit",
                 GrantOrigin::ProxyRefusal { .. } | GrantOrigin::ProxyMethodRefusal { .. } => {
@@ -242,6 +243,7 @@ fn origin_text(origin: &GrantOrigin) -> String {
     match origin {
         GrantOrigin::Startup { skill } => format!("start-up grant for skill '{}'", safe(skill)),
         GrantOrigin::SkillRequires { skill } => format!("skill '{}'", safe(skill)),
+        GrantOrigin::PluginRequires { plugin } => format!("plugin '{}'", safe(plugin)),
         GrantOrigin::ReactiveDenial { op, target } => {
             format!("kernel denial {} {}", safe(op), safe(target))
         }

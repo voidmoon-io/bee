@@ -1153,12 +1153,6 @@ impl Sandbox {
         }
     }
 
-    /// The sidecar's cgroup id, when one is attached.
-    #[cfg(feature = "enforce")]
-    pub fn sidecar_cgroup_id(&self) -> Option<u64> {
-        self.sidecar_scope().map(|s| s.handle().cgroup_id)
-    }
-
     /// The proxy scope, when one is attached — what the worker's resolver admits into (026 R9).
     #[cfg(feature = "enforce")]
     pub fn sidecar_scope(&self) -> Option<&SidecarScope> {

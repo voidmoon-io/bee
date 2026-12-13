@@ -82,14 +82,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The decision this kind's check must give, at admission and on every recheck.
-    pub fn expected(self) -> Decision {
-        match self {
-            Kind::Tried => Decision::NotReproduced,
-            _ => Decision::Reproduced,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Fact => "fact",
@@ -327,15 +319,6 @@ impl Ledger {
             );
         }
         Ok(view)
-    }
-
-    pub fn events(&self) -> Result<(Vec<LessonEvent>, usize), LessonError> {
-        let storage = self.storage()?;
-        let mut events = Vec::new();
-        let skipped = storage
-            .visit_records(MAX_EVENT_BYTES, |e| events.push(e))
-            .map_err(|e| self.io_error(e))?;
-        Ok((events, skipped))
     }
 
     /// Fold the log into the current state. Pure and total: unreadable events, and events naming a

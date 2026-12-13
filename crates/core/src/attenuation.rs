@@ -416,6 +416,14 @@ impl Policy {
             ),
             ("max_body_bytes", c.max_body_bytes > p.max_body_bytes),
             ("store_cap_bytes", c.store_cap_bytes > p.store_cap_bytes),
+            (
+                "connect_timeout_s",
+                c.connect_timeout_s > p.connect_timeout_s,
+            ),
+            (
+                "response_timeout_s",
+                c.response_timeout_s > p.response_timeout_s,
+            ),
         ] {
             // A parent without `[policy.http]` has no limits to exceed, but it also has no targets,
             // so a child that reaches here with a target was already refused above.

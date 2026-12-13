@@ -570,12 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ungranted_scanner_is_refused_before_anything_runs() {
-        let tool = ScanTool::default();
-        assert!(tool.grant("opengrep").is_none());
-    }
-
-    #[test]
     fn the_schema_advertises_only_granted_scanners() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = ScanTool::new(

@@ -179,7 +179,6 @@ pub struct FailoverModel {
     telemetry: Option<TelemetryRecorder>,
     scorer: Option<Arc<dyn RefusalScorer>>,
     last_route: Mutex<String>,
-    last_risk: Mutex<Option<RiskEstimate>>,
     last_advisory: Mutex<Option<String>>,
 }
 
@@ -207,7 +206,6 @@ impl FailoverModel {
             telemetry: None,
             scorer: None,
             last_route: Mutex::new(primary_alias),
-            last_risk: Mutex::new(None),
             last_advisory: Mutex::new(None),
         }
     }
@@ -252,25 +250,12 @@ impl FailoverModel {
             .clone()
     }
 
-    /// Latest pre-flight [`RiskEstimate`] computed for a turn, if any.
-    pub fn last_risk_estimate(&self) -> Option<RiskEstimate> {
-        self.last_risk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     /// Latest human-readable routing/risk advisory notice (clears on read).
     pub fn take_last_advisory(&self) -> Option<String> {
         self.last_advisory
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-    }
-
-    /// Total transient retries/failover attempts consumed across the episode so far.
-    pub fn episode_retries(&self) -> u32 {
-        self.episode_retries.load(Ordering::SeqCst)
     }
 
     /// Total refusals observed across this session so far.
@@ -377,10 +362,7 @@ impl FailoverModel {
         let timeout = Duration::from_millis(self.routing.scorer_timeout_ms);
         let handle = tokio::task::spawn_blocking(move || scorer.score(&feats_owned));
         match tokio::time::timeout(timeout, handle).await {
-            Ok(Ok(Ok(est))) => {
-                *self.last_risk.lock().unwrap_or_else(|e| e.into_inner()) = Some(est.clone());
-                Some(est)
-            }
+            Ok(Ok(Ok(est))) => Some(est),
             _ => None, // Strictly fail-open on timeout, panic, or scorer error.
         }
     }

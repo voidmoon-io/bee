@@ -14,6 +14,11 @@
 //! - `bee plugin promote <name> [--id ID] [--replace]` makes one an active user plugin.
 //! - `bee plugin reject <name> [--id ID]` drops one revision, or every revision of the name.
 //! - `bee plugin remove <name>` sets an active user plugin aside under `.removed/`.
+//!
+//! Tier 2 subprocess plugins (MOON-375) in a repository's `.bee/plugins/` load only once approved:
+//!
+//! - `bee plugin approve <dir> [--revoke]` shows what the plugin runs and asks for, and records
+//!   approval of that exact content (any change to its files needs approving again).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,7 +26,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
-use bee::plugins::{self, candidates, Origin, Plugin};
+use bee::plugins::{self, candidates, subprocess, Origin, Plugin, Runtime};
 use bee::safe_text::safe_line;
 
 use crate::app::session::{EX_SOFTWARE, EX_USAGE};
@@ -79,6 +84,14 @@ pub enum PluginAction {
     },
     /// Set an active user plugin aside under `.removed/` (move it back to restore it).
     Remove { name: String },
+    /// Allow a repository's subprocess plugin to load, pinned to its current content.
+    Approve {
+        /// The plugin's directory under `.bee/plugins/`.
+        dir: PathBuf,
+        /// Withdraw the approval instead.
+        #[arg(long)]
+        revoke: bool,
+    },
 }
 
 fn effect(p: &Plugin) -> &'static str {
@@ -93,10 +106,92 @@ fn effect(p: &Plugin) -> &'static str {
 }
 
 fn row(p: &Plugin) -> Value {
-    json!({
+    let mut r = json!({
         "name": p.name, "origin": p.origin.label(), "dir": p.dir, "effect": effect(p),
         "uses": p.uses, "description": p.description,
-    })
+        "runtime": if p.is_script() { plugins::RUNTIME } else { subprocess::RUNTIME },
+    });
+    if let Runtime::Subprocess(s) = &p.runtime {
+        r["command"] = json!(s.command);
+    }
+    r
+}
+
+/// What a plugin calls: its `uses`, or a subprocess plugin's command.
+fn calls(p: &Plugin) -> String {
+    match &p.runtime {
+        Runtime::Subprocess(s) => format!("runs: {}", safe_line(&s.command.join(" "))),
+        Runtime::Script if p.uses.is_empty() => "uses: (none)".to_string(),
+        Runtime::Script => format!("uses: {}", p.uses.join(", ")),
+    }
+}
+
+fn approve(dir: &std::path::Path, revoke: bool) -> ExitCode {
+    // Revoking needs no plugin: the repository may have broken or deleted it.
+    if revoke {
+        return match subprocess::set_approval(dir, None) {
+            Ok(path) => {
+                println!(
+                    "revoked approval of {} in {}",
+                    dir.display(),
+                    path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail("approve", &e),
+        };
+    }
+    // A symlink would approve its target while showing this name; discovery refuses it anyway.
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return fail(
+            "approve",
+            &format!(
+                "{} is a symlink; approve the real directory",
+                safe_line(&dir.display().to_string())
+            ),
+        );
+    }
+    let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    // Loaded as the operator's own would be, so an unapproved project plugin can be inspected.
+    let plugin = match plugins::load(dir, Origin::User) {
+        Ok(p) => p,
+        Err(e) => return fail("approve", &format!("{}: {e}", dir.display())),
+    };
+    let Runtime::Subprocess(spec) = &plugin.runtime else {
+        return fail(
+            "approve",
+            "only subprocess plugins need approving; script plugins add no capability",
+        );
+    };
+    println!("`{}` ({})", safe_line(&plugin.name), effect(&plugin));
+    println!("  {}", calls(&plugin));
+    let r = &spec.requires;
+    for (path, access) in &r.filesystem {
+        println!("  asks for filesystem {access:?}: {}", safe_line(path));
+    }
+    for e in &r.exec {
+        println!("  asks to exec: {}", safe_line(e));
+    }
+    for n in &r.net {
+        println!("  asks for network: {}", safe_line(n));
+    }
+    println!(
+        "  approval covers every file in {} (fingerprint {}), not files outside it the command \
+         reaches",
+        safe_line(&shown.display().to_string()),
+        spec.fingerprint
+    );
+    match subprocess::set_approval(dir, Some(&spec.fingerprint)) {
+        Ok(path) => {
+            println!(
+                "approved `{}` in {}",
+                safe_line(&plugin.name),
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail("approve", &e),
+    }
 }
 
 pub fn main(args: PluginArgs) -> ExitCode {
@@ -130,6 +225,7 @@ pub fn main(args: PluginArgs) -> ExitCode {
                 },
             )
         }
+        PluginAction::Approve { dir, revoke } => approve(&dir, revoke),
         PluginAction::Remove { name } => with_root(|root| match candidates::remove(root, &name) {
             Ok(to) => {
                 println!("removed `{name}`; it is now at {}", to.display());
@@ -164,15 +260,11 @@ fn list(as_json: bool) -> ExitCode {
         }
         for p in &plugins {
             println!(
-                "{}  [{}, {}]  uses: {}\n    {}\n    {}",
+                "{}  [{}, {}]  {}\n    {}\n    {}",
                 p.name,
                 p.origin.label(),
                 effect(p),
-                if p.uses.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    p.uses.join(", ")
-                },
+                calls(p),
                 // Project plugin text comes from the repository.
                 safe_line(&p.description),
                 safe_line(&p.dir.display().to_string())
@@ -206,16 +298,7 @@ fn validate(dir: PathBuf) -> ExitCode {
     };
     match plugins::load(&dir, origin) {
         Ok(p) => {
-            println!(
-                "ok: `{}` ({}), uses: {}",
-                p.name,
-                effect(&p),
-                if p.uses.is_empty() {
-                    "(none)".into()
-                } else {
-                    p.uses.join(", ")
-                }
-            );
+            println!("ok: `{}` ({}), {}", p.name, effect(&p), calls(&p));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -362,7 +445,13 @@ fn candidates(root: &std::path::Path, as_json: bool) -> ExitCode {
             Some(a) => {
                 println!("    replaces the active plugin at {}:", a.dir.display());
                 // The manifest too: parameters, uses or the timeout can change alone.
-                let manifest = |p: &Plugin| plugins::manifest_toml(p).unwrap_or_default();
+                // What is on disk, whatever kind of plugin it is.
+                let manifest = |p: &Plugin| {
+                    std::fs::read_to_string(p.dir.join(plugins::MANIFEST)).unwrap_or_default()
+                };
+                if !a.is_script() {
+                    println!("    the active plugin is a subprocess plugin: {}", calls(a));
+                }
                 let diff = format!(
                     "{}{}",
                     bee::harness_state::unified_diff(

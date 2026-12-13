@@ -53,22 +53,6 @@ impl ProxyCredentials {
         let me = self.clone();
         sandbox.set_env_provider(Box::new(move |call| me.overlay(call)));
     }
-
-    /// Issue a credential for a long-lived MCP stdio server, attributed `mcp:<server>`.
-    pub async fn issue_mcp(&self, server: &str) -> Option<(CallContext, EnvOverlay)> {
-        let call = CallContext {
-            call_id: format!("mcp:{server}"),
-            turn: 0,
-            origin: CallOrigin::Mcp(server.to_string()),
-        };
-        self.interceptor.issue(wire_ctx(&call)).await.ok()?;
-        let overlay = self.overlay(&call);
-        Some((call, overlay))
-    }
-
-    pub async fn revoke_mcp(&self, server: &str) {
-        self.interceptor.revoke(&format!("mcp:{server}")).await;
-    }
 }
 
 impl CallHooks for ProxyCredentials {

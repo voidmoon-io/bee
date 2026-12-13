@@ -1785,11 +1785,6 @@ impl StreamMarkdown {
         out
     }
 
-    /// Whether any open block text is currently buffered.
-    pub fn has_open(&self) -> bool {
-        !self.lines.is_empty() || !self.partial.is_empty()
-    }
-
     /// Flush whatever remains in the open buffer at `AssistantEnd`.
     pub fn finish(&mut self) -> Option<FlushedBlock> {
         let raw = matches!(self.state, StreamState::Fence { .. });

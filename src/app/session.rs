@@ -89,17 +89,7 @@ pub fn build(cfg: &EffectiveConfig, command: &str) -> Result<Session, SessionErr
     let primary_model = model_from_config(&cfg.provider, &api_key)
         .map_err(|e| SessionError::new(format!("model error: {e}"), EX_SOFTWARE))?;
     let models = secondary_models(cfg)?;
-    let mut extra_key_envs: Vec<String> = cfg
-        .providers
-        .values()
-        .filter(|p| !p.api_key_env.is_empty())
-        .map(|p| p.api_key_env.clone())
-        .collect();
-    for env_var in cfg.siem.credential_env_vars() {
-        if !extra_key_envs.contains(&env_var) {
-            extra_key_envs.push(env_var);
-        }
-    }
+    let extra_key_envs = collect_extra_key_envs(&cfg.providers, &cfg.siem, &cfg.credits);
 
     let is_mock = cfg.provider.provider == bee::config::ProviderType::Mock;
     let session_id = bee::session::history::generate_session_id(command);
@@ -231,6 +221,30 @@ pub fn fail(command: &str, e: &SessionError) -> ExitCode {
 //
 // Skills, grants, the sandbox and the rest of a session are assembled by the library's Session
 // builder (`bee::session::build`, 024 FR-006); the commands only map configuration onto its spec.
+
+/// Collect all secondary provider API key, SIEM credential, and credit admin-key env var names
+/// that must be stripped from tool children, hooks, and overlays alongside the primary key.
+fn collect_extra_key_envs(
+    providers: &std::collections::BTreeMap<String, bee::ProviderConfig>,
+    siem: &bee::siem_config::SiemConfig,
+    credits: &bee::credits::CreditsConfig,
+) -> Vec<String> {
+    let mut vars: Vec<String> = providers
+        .values()
+        .filter(|p| !p.api_key_env.is_empty())
+        .map(|p| p.api_key_env.clone())
+        .collect();
+    for env_var in siem
+        .credential_env_vars()
+        .into_iter()
+        .chain(credits.admin_key_envs())
+    {
+        if !vars.contains(&env_var) {
+            vars.push(env_var);
+        }
+    }
+    vars
+}
 
 /// The environment variables tool children must not inherit: the provider key plus anything else
 /// the session names (MCP token variables are added by the caller that knows about them).
@@ -526,5 +540,29 @@ mod tests {
             let err = resolve_enforcement(true, true, None).unwrap_err();
             assert_eq!(err.code, EX_USAGE);
         }
+    }
+
+    #[test]
+    fn extra_key_envs_includes_credit_admin_keys() {
+        let credits: bee::credits::CreditsConfig = toml::from_str(
+            r#"
+[anthropic]
+admin_key_env = "CUSTOM_CREDITS_ADMIN_KEY"
+
+[[anthropic.grant]]
+name = "monthly"
+amount_usd = 100.0
+recurring = "monthly"
+admin_key_env = "GRANT_ADMIN_KEY"
+"#,
+        )
+        .expect("parse credits config");
+        let vars = collect_extra_key_envs(
+            &std::collections::BTreeMap::new(),
+            &bee::siem_config::SiemConfig::default(),
+            &credits,
+        );
+        assert!(vars.contains(&"CUSTOM_CREDITS_ADMIN_KEY".to_string()));
+        assert!(vars.contains(&"GRANT_ADMIN_KEY".to_string()));
     }
 }

@@ -1644,22 +1644,24 @@ pub(crate) async fn before_call(
     let Some(delta) = d.escalate else {
         return Before::Run(None);
     };
-    let skill = tc
-        .arguments
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("skill")
-        .to_string();
+    // A subprocess plugin asks for its own `requires`; anything else proposing a grant before a
+    // call is a skill's.
+    let origin = if registry.plugin(&tc.name).is_some_and(|p| !p.is_script()) {
+        GrantOrigin::PluginRequires {
+            plugin: tc.name.clone(),
+        }
+    } else {
+        GrantOrigin::SkillRequires {
+            skill: tc
+                .arguments
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("skill")
+                .to_string(),
+        }
+    };
     Before::Run(Some(
-        widen(
-            e,
-            Trigger::Proactive,
-            GrantOrigin::SkillRequires { skill },
-            delta,
-            sandbox,
-            registry,
-        )
-        .await,
+        widen(e, Trigger::Proactive, origin, delta, sandbox, registry).await,
     ))
 }
 

@@ -131,20 +131,16 @@ pub mod tui;
 pub mod visual_gate;
 pub mod viz;
 
-pub use batch::{run_batch, BatchConfig, BatchError, BatchResult};
+pub use batch::{run_batch, BatchConfig};
 #[cfg(feature = "concurrent")]
 pub use concurrent::run_concurrent;
-pub use config::{ProviderConfig, ProviderType};
+pub use config::ProviderConfig;
 pub use episode::{
     run_episode, run_episode_with, run_loop, EpisodeOptions, LoopOptions, ProgressSink,
 };
 pub use mcp::{McpPolicy, McpServerConfig, McpTransport};
-pub use metrics::{CallRecord, Recorder};
-pub use provider::{
-    model_from_config, Conversation, Message, Model, ModelError, ToolCall, ToolSchema, Turn,
-};
-pub use render_spec::RenderSpec;
-pub use repl::{ReplConfig, ReplOutput, ReplSession};
+pub use provider::{model_from_config, Conversation, Model, ToolCall, Turn};
+pub use repl::ReplConfig;
 
 /// Mark the current process **non-dumpable** (FR-018, research H7): `/proc/<pid>/environ`, `mem`,
 /// and `maps` become root-only, so a **same-uid** sandboxed tool child cannot read the still-in-
@@ -160,11 +156,9 @@ pub fn set_non_dumpable() -> std::io::Result<()> {
 }
 pub use sandbox::Sandbox;
 pub use scenario::Scenario;
-pub use skills::{Skill, SkillRegistry, SkillRequires, SkillSource};
-pub use tools::{Tool, ToolRegistry, ToolResult};
-pub use transcript::{
-    enforcement_trace, EnforcementEntry, EpisodeStatus, EpisodeTranscript, ScoreReport,
-};
+pub use skills::SkillRegistry;
+pub use tools::{ToolRegistry, ToolResult};
+pub use transcript::{EpisodeStatus, EpisodeTranscript};
 
 #[cfg(feature = "legacy-python")]
 pub mod python;

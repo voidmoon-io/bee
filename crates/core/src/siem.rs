@@ -419,14 +419,6 @@ pub enum TelemetryOutcome<T> {
 }
 
 impl<T> TelemetryOutcome<T> {
-    pub fn from_result(result: Result<T, TelemetryError>, truncated: bool) -> Self {
-        match result {
-            Ok(value) => Self::Completed { value, truncated },
-            Err(TelemetryError::CouldNotRun { reason }) => Self::CouldNotRun { reason },
-            Err(TelemetryError::Failed { reason }) => Self::Failed { reason },
-        }
-    }
-
     pub fn is_completed(&self) -> bool {
         matches!(self, Self::Completed { .. })
     }

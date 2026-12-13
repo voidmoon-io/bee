@@ -77,17 +77,13 @@ pub fn restore() {
     ratatui::restore();
 }
 
-/// Suspend the process the way `Ctrl-Z` does on a normal terminal (008-grid-tui, US3 T035).
+/// Suspend the process the way `Ctrl-Z` does on a normal terminal (008-grid-tui, US3 T035),
+/// preserving the operator's current mouse-capture toggle.
 ///
 /// Raw mode swallows the real SIGTSTP, so the front-end recreates it: leave the alt-screen and
 /// restore cooked mode **first** (so the user lands in a usable shell), re-raise `SIGTSTP` to
 /// actually stop, and — once `fg` delivers `SIGCONT` and `raise` returns — re-enter the alt-screen.
 /// The caller must force a full redraw afterwards, since the screen was handed back to the shell.
-pub fn suspend_and_resume() -> Tui {
-    suspend_and_resume_with_mouse(true)
-}
-
-/// Suspend and resume while preserving the operator's current mouse-capture toggle.
 pub fn suspend_and_resume_with_mouse(mouse_capture: bool) -> Tui {
     restore();
     // SAFETY: `raise` only signals the calling process; SIGTSTP stops us until SIGCONT resumes.

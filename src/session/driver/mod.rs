@@ -119,13 +119,6 @@ pub struct ConversationSize {
     pub limit: u64,
 }
 
-impl ConversationSize {
-    /// Whether the session has stopped taking submissions.
-    pub fn is_full(&self) -> bool {
-        self.bytes >= self.limit
-    }
-}
-
 /// Why a full session refuses a submission, and what to do instead.
 fn conversation_full_reason(bytes: u64, limit: u64) -> String {
     format!(

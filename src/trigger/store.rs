@@ -56,6 +56,11 @@ pub struct TriggerState {
     /// Prevents cron triggers from double-firing within the same UTC minute unless `--force` is set.
     #[serde(default)]
     pub last_schedule_minute: Option<i64>,
+    /// Consecutive wake attempts that started but did not finish successfully. Non-zero means the
+    /// probe condition is still pending a retry: it drives retry backoff and keeps `cursor_state`
+    /// from advancing while a retry is suppressed. Reset by a successful wake or a no-wake probe.
+    #[serde(default)]
+    pub consecutive_wake_failures: u32,
 }
 
 fn empty_object() -> Value {
@@ -73,6 +78,7 @@ impl Default for TriggerState {
             dedup_seen: BTreeMap::new(),
             wake_timestamps: Vec::new(),
             last_schedule_minute: None,
+            consecutive_wake_failures: 0,
         }
     }
 }

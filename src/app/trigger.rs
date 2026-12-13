@@ -26,16 +26,20 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 
 use bee::session::{EntryPoint, SessionSpec};
+use bee::trigger::runner::try_lock_tick_at;
+use bee::trigger::scheduler::{load_and_validate_triggers_with_reports, wait_for_abort};
+use bee::trigger::validate::load_probe_mcp_policy;
 use bee::trigger::{
-    execute_workflow_wake, load_and_validate_triggers, tick, validate_trigger_file, TickOptions,
-    TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor, TriggerScheduler, TriggerSpec,
-    TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig, WebhookServer,
+    busy_report, check_probe_policy_read_only, execute_workflow_wake, record_tick_error,
+    schedule_skip_report, tick_locked, validate_trigger_file, wake_backoff_secs, ShutdownSignals,
+    TickOptions, TickOutcome, TickReport, TriggerEngineEvent, TriggerExecutor, TriggerScheduler,
+    TriggerSpec, TriggerStore, ValidateOptions, WakeOutcome, WebhookConfig, WebhookServer,
 };
 use bee::workflow::{
     LiveAgentExecutor, StageKind, ValidateOptions as WorkflowValidateOptions, WorkflowRunOptions,
     WorkflowSpec, WorkflowStore,
 };
-use bee::{run_episode_with, EpisodeOptions, McpPolicy};
+use bee::{run_episode_with, EpisodeOptions};
 
 use crate::app::config::{self, Flags};
 use crate::app::session::{self, EX_DATAERR, EX_IOERR, EX_SOFTWARE, EX_USAGE};
@@ -320,6 +324,9 @@ pub fn cmd_validate(
                     "trigger '{}' ({}) is valid{wf_note}{atten}",
                     report.name, report.mode
                 );
+                for w in &report.warnings {
+                    eprintln!("{CMD}: warning: {w}");
+                }
             }
             ExitCode::SUCCESS
         }
@@ -399,6 +406,13 @@ fn cmd_status(
             "consecutive_failures: {} (alert threshold: {})",
             state.consecutive_failures, spec.trigger.failure_alert_after
         );
+        if state.consecutive_wake_failures > 0 {
+            println!(
+                "consecutive_wake_failures: {} (retry backoff: {}s after last_wake_unix)",
+                state.consecutive_wake_failures,
+                wake_backoff_secs(state.consecutive_wake_failures)
+            );
+        }
         println!("cursor_state: {}", state.cursor_state);
         if !history.is_empty() {
             println!("recent history ({}):", history.len());
@@ -555,7 +569,42 @@ impl TriggerExecutor for CliTriggerExecutor {
     ) -> Result<TickReport, String> {
         execute_cli_trigger_tick(spec, store, opts, &self.cfg).await
     }
+
+    /// Stop the tick when `abort` fires, then shut its probe session down in order; dropping
+    /// the tick future from outside would leave that to `Drop`, which cannot await.
+    async fn execute_tick_abortable(
+        &self,
+        spec: &TriggerSpec,
+        store: &TriggerStore,
+        opts: &TickOptions,
+        abort: watch::Receiver<bool>,
+    ) -> Option<Result<TickReport, String>> {
+        run_cli_trigger_tick(spec, store, opts, &self.cfg, Some(abort))
+            .await
+            .transpose()
+    }
 }
+
+/// Drive `fut` to completion, or drop it (`None`) when `abort` fires first. `fut` is polled
+/// first: one that has finished wins over an abort arriving at the same moment, because a
+/// finished tick's outcome is already on disk.
+async fn until_abort<F: std::future::Future>(
+    fut: F,
+    abort: Option<&mut watch::Receiver<bool>>,
+) -> Option<F::Output> {
+    let Some(abort) = abort else {
+        return Some(fut.await);
+    };
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        out = &mut fut => Some(out),
+        _ = wait_for_abort(abort) => None,
+    }
+}
+
+/// How long an aborted tick waits for its probe session to shut down before giving up on it.
+const PROBE_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn execute_cli_trigger_tick(
     spec: &TriggerSpec,
@@ -563,30 +612,55 @@ async fn execute_cli_trigger_tick(
     tick_opts: &TickOptions,
     cfg: &CliExecConfig,
 ) -> Result<TickReport, String> {
+    run_cli_trigger_tick(spec, store, tick_opts, cfg, None)
+        .await?
+        .ok_or_else(|| "tick aborted".to_string())
+}
+
+/// Run one tick. `Ok(None)` means `abort` fired before the tick produced an outcome; a tick that
+/// produced one returns it even if `abort` fired afterwards, while its probe session shut down.
+async fn run_cli_trigger_tick(
+    spec: &TriggerSpec,
+    store: &TriggerStore,
+    tick_opts: &TickOptions,
+    cfg: &CliExecConfig,
+    mut abort: Option<watch::Receiver<bool>>,
+) -> Result<Option<TickReport>, String> {
+    // Take the per-trigger lock before anything expensive. An overlapping tick (system cron
+    // firing every minute into a ten-minute wake) gives up here instead of building a probe
+    // session and queueing behind the wake with a timestamp that goes stale while it waits.
+    let Some(lock) = try_lock_tick_at(store, tick_opts.now)? else {
+        return busy_report(spec, store, tick_opts).map(Some);
+    };
+    // Under the lock, and still before the probe sandbox or any MCP server exists.
+    if let Some(skipped) = schedule_skip_report(spec, store, &lock, tick_opts)? {
+        return Ok(Some(skipped));
+    }
+
     // Load probe policy (attenuated against ceiling if provided) unless running in host mode.
     let probe_policy = if cfg.is_host {
         None
     } else {
         let p = bee_core::Policy::from_path(&spec.probe_policy_path())
             .map_err(|e| format!("probe policy error: {e}"))?;
-        if let Some(ceiling_path) = &cfg.ceiling_policy {
+        let effective = if let Some(ceiling_path) = &cfg.ceiling_policy {
             let ceiling = bee_core::Policy::from_path(ceiling_path)
                 .map_err(|e| format!("ceiling policy error: {e}"))?;
-            let derived = ceiling
+            ceiling
                 .derive(p)
-                .map_err(|e| format!("probe policy exceeds ceiling: {e}"))?;
-            Some(derived)
+                .map_err(|e| format!("probe policy exceeds ceiling: {e}"))?
         } else {
-            Some(p)
-        }
+            p
+        };
+        // Validation checked this at startup; the files may have changed under a long `watch`.
+        check_probe_policy_read_only(&effective)
+            .map_err(|errs| format!("probe policy {}", errs.join("; ")))?;
+        Some(effective)
     };
 
-    let probe_mcp = match spec.probe_mcp_config_path() {
-        Some(path) => {
-            McpPolicy::from_path(&path).map_err(|e| format!("probe mcp_config error: {e}"))?
-        }
-        None => McpPolicy::default(),
-    };
+    // The MCP config can change under a long `watch` as well: every probe MCP server must still
+    // name its `allowed_tools`.
+    let probe_mcp = load_probe_mcp_policy(spec)?;
 
     // Build the read-only probe session WITHOUT touching provider keys or constructing any Model.
     let mut strip_env = bee::sandbox::key_vars(None);
@@ -640,9 +714,10 @@ async fn execute_cli_trigger_tick(
     let extra_strip_env = cfg.extra_strip_env.clone();
     let workflow_store_dir = store.dir().join("workflow-runs");
 
-    let report = tick(
+    let tick_fut = tick_locked(
         spec,
         store,
+        &lock,
         &probe_session.registry,
         &mut probe_session.sandbox,
         tick_opts,
@@ -848,11 +923,33 @@ async fn execute_cli_trigger_tick(
                 workflow_status: None,
             })
         },
-    )
-    .await;
+    );
+    // `None`: the abort signal cut the tick short before it produced an outcome.
+    let outcome = until_abort(tick_fut, abort.as_mut()).await;
 
-    let _ = probe_session.shutdown().await;
-    report
+    // The tick future is gone (finished or dropped); the probe session is still ours to close,
+    // with the tick lock held until it is. An abort that arrives during this shutdown no longer
+    // changes the outcome; it only bounds how long a stuck shutdown is waited for.
+    match abort.as_mut() {
+        None => {
+            let _ = probe_session.shutdown().await;
+        }
+        Some(rx) => {
+            let give_up = async {
+                wait_for_abort(rx).await;
+                tokio::time::sleep(PROBE_SHUTDOWN_GRACE).await;
+            };
+            tokio::select! {
+                _ = probe_session.shutdown() => {}
+                _ = give_up => eprintln!(
+                    "{CMD}: probe session of trigger '{}' did not shut down within {}s of the abort",
+                    spec.trigger.name,
+                    PROBE_SHUTDOWN_GRACE.as_secs()
+                ),
+            }
+        }
+    }
+    outcome.transpose()
 }
 
 async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
@@ -880,13 +977,19 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
     let val_opts = ValidateOptions {
         skip_policy_compile: is_host,
     };
-    let managed = match load_and_validate_triggers(
+    let managed = match load_and_validate_triggers_with_reports(
         &args.paths,
         args.ceiling_policy.as_deref(),
         &val_opts,
         args.state_dir.as_deref(),
     ) {
-        Ok(m) => m,
+        Ok((managed, reports)) => {
+            // Shown once, at startup: what the probes are allowed that an operator should know.
+            for report in &reports {
+                print_validation_warnings(report);
+            }
+            managed
+        }
         Err(errors) => {
             for e in errors {
                 eprintln!("{CMD}: {e}");
@@ -929,7 +1032,7 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
                 if let Ok(line) = serde_json::to_string(&ev) {
                     println!("{line}");
                 }
-            } else if !quiet {
+            } else if !quiet || is_failure_event(&ev) {
                 print_engine_event(&ev);
             }
         }
@@ -957,6 +1060,7 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
 
     let (incoming_tx, mut incoming_rx) = mpsc::channel(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (abort_tx, abort_rx) = watch::channel(false);
 
     // Optional decoupled webhook ingress listener.
     let webhook_server = match (args.webhook_listen, resolved_webhook) {
@@ -996,7 +1100,9 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
                 r,
                 Err(_)
                     | Ok(TickReport {
-                        outcome: TickOutcome::ProbeFailed { .. } | TickOutcome::WakeFailed { .. },
+                        outcome: TickOutcome::ProbeFailed { .. }
+                            | TickOutcome::WakeFailed { .. }
+                            | TickOutcome::LockStuck { .. },
                         ..
                     })
             )
@@ -1008,24 +1114,53 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
         };
     }
 
+    // Install the signal handlers before anything is started. From here on SIGINT and SIGTERM
+    // are queued for the task below instead of killing the process, including one that arrives
+    // before that task is first polled or between its two waits.
+    let mut stop_signals = StopSignals::register();
+    if !args.quiet {
+        eprintln!(
+            "{CMD}: watching {} trigger(s); SIGINT or SIGTERM stops, a second one aborts the tick in flight",
+            scheduler.triggers().len()
+        );
+    }
+
     let webhook_task = webhook_server.map(|server| {
         let rx = shutdown_rx.clone();
         tokio::spawn(async move { server.serve(rx).await })
     });
 
-    let ctrl_c_tx = shutdown_tx.clone();
-    let ctrl_c_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctrl_c_tx.send(true);
+    // SIGINT and SIGTERM are handled alike. The first asks for a graceful stop: ingress closes,
+    // nothing new starts, and a wake in flight is allowed to finish. The second cancels that wake.
+    let signal_shutdown_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        if !stop_signals.recv().await {
+            return;
+        }
+        eprintln!(
+            "{CMD}: shutdown requested; finishing the tick in flight, if any (signal again to abort it)"
+        );
+        let _ = signal_shutdown_tx.send(true);
+        if stop_signals.recv().await {
+            eprintln!("{CMD}: aborting the tick in flight");
+            let _ = abort_tx.send(true);
         }
     });
 
-    let run_res = scheduler.run(incoming_rx, shutdown_rx).await;
+    let run_res = scheduler
+        .run(
+            &mut incoming_rx,
+            ShutdownSignals::new(shutdown_rx, abort_rx),
+        )
+        .await;
     let _ = shutdown_tx.send(true);
-    ctrl_c_task.abort();
+    signal_task.abort();
     if let Some(task) = webhook_task {
         let _ = task.await;
     }
+    // `run` closed the channel before draining it, so nothing was accepted after that. This
+    // second pass only catches a send that raced the close itself.
+    scheduler.dead_letter_queued_events(&mut incoming_rx, "shutdown");
     drop(scheduler);
     let _ = printer.await;
 
@@ -1036,6 +1171,73 @@ async fn cmd_watch(args: WatchCmdArgs) -> ExitCode {
             ExitCode::from(EX_SOFTWARE)
         }
     }
+}
+
+/// The stop signals `watch` listens for: SIGINT (Ctrl-C) and, on Unix, SIGTERM.
+///
+/// On Unix the listeners are created once, by [`StopSignals::register`], and reused for every
+/// wait. Creating them is what replaces the default "terminate the process" disposition, and a
+/// signal delivered between two waits stays queued on the listener instead of being lost.
+struct StopSignals {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl StopSignals {
+    /// Must be called inside the runtime, before the work the signals are meant to stop starts.
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                interrupt: signal(SignalKind::interrupt()).ok(),
+                terminate: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for the next stop signal. `false` when no signal handler could be set.
+    async fn recv(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            match (self.interrupt.as_mut(), self.terminate.as_mut()) {
+                (Some(int), Some(term)) => tokio::select! {
+                    got = int.recv() => got.is_some(),
+                    got = term.recv() => got.is_some(),
+                },
+                (Some(only), None) | (None, Some(only)) => only.recv().await.is_some(),
+                (None, None) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.is_ok()
+        }
+    }
+}
+
+fn print_validation_warnings(report: &bee::trigger::ValidationReport) {
+    for w in &report.warnings {
+        eprintln!("{CMD}: warning: trigger '{}': {w}", report.name);
+    }
+}
+
+/// Engine events that report a failure or a lost-and-preserved event: shown even with `--quiet`.
+fn is_failure_event(ev: &TriggerEngineEvent) -> bool {
+    matches!(
+        ev,
+        TriggerEngineEvent::TickError { .. }
+            | TriggerEngineEvent::TickRecordWarning { .. }
+            | TriggerEngineEvent::TickAborted { .. }
+            | TriggerEngineEvent::EventDeadLettered { .. }
+            | TriggerEngineEvent::FailureAlert { .. }
+    )
 }
 
 fn print_engine_event(ev: &TriggerEngineEvent) {
@@ -1077,10 +1279,45 @@ fn print_engine_event(ev: &TriggerEngineEvent) {
         }
         TriggerEngineEvent::TickCompleted { report } => {
             println!(
-                "trigger '{}': completed outcome={:?} llm_called={}",
+                "trigger '{}': completed outcome={} llm_called={}",
                 report.trigger,
-                report.outcome.kind(),
+                report.outcome.label(),
                 report.llm_called
+            );
+        }
+        TriggerEngineEvent::TickError {
+            trigger,
+            event_name,
+            error,
+            consecutive_failures,
+            dead_lettered,
+            ..
+        } => {
+            eprintln!(
+                "trigger '{trigger}': tick error (event={}, consecutive={consecutive_failures}, dead_lettered={dead_lettered}): {error}",
+                event_name.as_deref().unwrap_or("-")
+            );
+        }
+        TriggerEngineEvent::TickRecordWarning {
+            trigger,
+            event_name,
+            warning,
+            ..
+        } => {
+            eprintln!(
+                "trigger '{trigger}': warning: tick finished but its record is incomplete (event={}): {warning}",
+                event_name.as_deref().unwrap_or("-")
+            );
+        }
+        TriggerEngineEvent::TickAborted {
+            trigger,
+            event_name,
+            dead_lettered,
+            ..
+        } => {
+            eprintln!(
+                "trigger '{trigger}': tick aborted on shutdown (event={}, dead_lettered={dead_lettered})",
+                event_name.as_deref().unwrap_or("-")
             );
         }
         TriggerEngineEvent::FailureAlert {
@@ -1126,13 +1363,15 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
     let val_opts = ValidateOptions {
         skip_policy_compile: is_host,
     };
-    if let Err(errors) =
-        validate_trigger_file(&args.trigger, args.ceiling_policy.as_deref(), &val_opts)
-    {
-        for e in errors {
-            eprintln!("{CMD}: {e}");
+    match validate_trigger_file(&args.trigger, args.ceiling_policy.as_deref(), &val_opts) {
+        // To stderr, so `--json` output on stdout stays one report.
+        Ok(validation) => print_validation_warnings(&validation),
+        Err(errors) => {
+            for e in errors {
+                eprintln!("{CMD}: {e}");
+            }
+            return ExitCode::from(EX_USAGE);
         }
-        return ExitCode::from(EX_USAGE);
     }
 
     let event = match load_event(args.event_file.as_deref(), args.event_json.as_deref()) {
@@ -1193,6 +1432,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                     consecutive_failures: state.consecutive_failures,
                     failure_alert: state.consecutive_failures >= spec.trigger.failure_alert_after,
                     dead_lettered: false,
+                    record_warnings: vec![],
                 };
                 if args.json {
                     println!(
@@ -1221,6 +1461,7 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
         event,
         force: args.force,
         dry_run: args.dry_run,
+        scheduled_for: None,
     };
     let exec_cfg = CliExecConfig {
         enforcement,
@@ -1236,6 +1477,43 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
 
     match report {
         Ok(report) => {
+            // The outcome below was committed; these are the records of it that were not.
+            for w in &report.record_warnings {
+                eprintln!(
+                    "{CMD}: warning: trigger '{}': tick finished but its record is incomplete: {w}",
+                    report.trigger
+                );
+            }
+            if let TickOutcome::LockStuck {
+                held_secs,
+                holder_pid,
+                threshold_secs,
+            } = &report.outcome
+            {
+                eprintln!(
+                    "{CMD}: trigger '{}': [FAILURE ALERT] another tick (pid {}) has held the tick lock for {held_secs}s (threshold {threshold_secs}s); no tick of this trigger can run until it is gone{}",
+                    report.trigger,
+                    holder_pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
+                    if report.dead_lettered {
+                        "; event dead-lettered"
+                    } else {
+                        ""
+                    }
+                );
+            } else if report.failure_alert
+                && !matches!(
+                    report.outcome,
+                    TickOutcome::ProbeFailed { .. } | TickOutcome::WakeFailed { .. }
+                )
+            {
+                // The two failed outcomes print their own alert below.
+                eprintln!(
+                    "{CMD}: trigger '{}': [FAILURE ALERT] consecutive={} (outcome {})",
+                    report.trigger,
+                    report.consecutive_failures,
+                    report.outcome.label()
+                );
+            }
             if args.json {
                 println!(
                     "{}",
@@ -1247,6 +1525,34 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                         println!(
                             "trigger '{}': skipped (schedule '{}' did not match)",
                             report.trigger, schedule
+                        );
+                    }
+                    TickOutcome::SkippedBusy {} => {
+                        println!(
+                            "trigger '{}': skipped (another tick of this trigger is in progress){}",
+                            report.trigger,
+                            if report.dead_lettered {
+                                "; event dead-lettered"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    // Reported on stderr above.
+                    TickOutcome::LockStuck { .. } => {}
+                    TickOutcome::WakeBlocked {
+                        reason,
+                        wake_outcome,
+                        ..
+                    } => {
+                        println!(
+                            "trigger '{}': woken -> workflow blocked, waiting for an operator ({}){}",
+                            report.trigger,
+                            wake_outcome.detail.as_deref().unwrap_or(""),
+                            reason
+                                .as_deref()
+                                .map(|r| format!(" — {r}"))
+                                .unwrap_or_default()
                         );
                     }
                     TickOutcome::CheckedNoWake { reason } => {
@@ -1336,9 +1642,12 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
                     }
                 }
             }
+            // An ordinary overlap (`skipped_busy`) exits 0; a lock stuck for hours does not.
             if matches!(
                 report.outcome,
-                TickOutcome::ProbeFailed { .. } | TickOutcome::WakeFailed { .. }
+                TickOutcome::ProbeFailed { .. }
+                    | TickOutcome::WakeFailed { .. }
+                    | TickOutcome::LockStuck { .. }
             ) {
                 ExitCode::from(EX_DATAERR)
             } else {
@@ -1346,7 +1655,12 @@ async fn cmd_tick(args: TickCmdArgs) -> ExitCode {
             }
         }
         Err(e) => {
+            // No report means nothing was recorded: keep the event and count the failure here.
+            let record = record_tick_error(&spec, &store, &tick_opts, &e);
             eprintln!("{CMD}: {e}");
+            if record.dead_lettered {
+                eprintln!("{CMD}: event preserved in the dead-letter queue (`bee trigger dlq`)");
+            }
             ExitCode::from(EX_SOFTWARE)
         }
     }

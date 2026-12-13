@@ -631,3 +631,73 @@ async fn a_python_script_calls_a_typescript_plugin() {
         last.result.content
     );
 }
+
+/// Turn the plugin in `dir` into a subprocess plugin with the same name, schema and effect.
+fn make_subprocess(dir: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(dir.join("main.ts"));
+    let manifest = MANIFEST.replace(
+        "uses = [\"read_file\"]",
+        "runtime = \"subprocess\"\ncommand = [\"./run\"]\neffect_class = \"read\"",
+    );
+    std::fs::write(dir.join("tool.toml"), manifest).unwrap();
+    let run = dir.join("run");
+    std::fs::write(&run, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_completed_subprocess_child_replaced_by_a_script_is_refused_on_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(root.path(), TWICE);
+    make_subprocess(&dir, r#"echo '{"content":"from subprocess"}'"#);
+    // Crash once the nested subprocess call has completed, before codemode resumes.
+    let crash = Arc::new(Crash {
+        point: "root",
+        fired: AtomicBool::new(false),
+    });
+    let source = "return (await call_tool('read_twice', {})).text;";
+    let session = open(root.path(), Some(crash)).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
+    let first = session
+        .run(
+            "request",
+            Some("go"),
+            "system",
+            limits(),
+            &codemode_model(source),
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await;
+    assert!(first.is_err());
+    drop(session);
+    // Back to a script plugin of the same name and schema.
+    std::fs::remove_file(dir.join("run")).unwrap();
+    std::fs::write(dir.join("tool.toml"), MANIFEST).unwrap();
+    std::fs::write(dir.join("main.ts"), TWICE).unwrap();
+    let resumed = open(root.path(), None).await;
+    let mut reg = registry(&resumed, &dir, Origin::User, count.clone(), Arc::default());
+    let result = resumed
+        .run(
+            "request",
+            None,
+            "system",
+            limits(),
+            &codemode_model(source),
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(DriverError::Incompatible)),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}

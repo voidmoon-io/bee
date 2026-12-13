@@ -360,13 +360,21 @@ impl Driver {
         registry: &ToolRegistry,
     ) -> Result<(), DriverError> {
         let (scope, input) = script_scope(registry, &outer)?;
-        let deadline_ms = self
+        let root_spec = &self
             .state
             .committed()
             .operation(root)
             .ok_or(core::Error::NotFound)?
-            .spec
-            .deadline_ms;
+            .spec;
+        // Only an operation admitted as a script may carry one: a call admitted for a leaf (a
+        // subprocess plugin since replaced by a script) must not become a script root.
+        if root_spec.kind != WorkKind::Tool
+            || root_spec.name != outer.name
+            || root_spec.recovery != RecoveryPolicy::Reconcile
+        {
+            return Err(DriverError::Incompatible);
+        }
+        let deadline_ms = root_spec.deadline_ms;
         // A plugin is always TypeScript, even under a Python script; its arguments are its own.
         let explicit_lang = outer.arguments.get("language").and_then(Value::as_str);
         let language = if scope.plugin.is_some() {
@@ -600,18 +608,17 @@ impl Driver {
                         .operation(child)
                         .ok_or(core::Error::InvalidSnapshot)?;
                     // A nested script result is driver-produced data without a receipt.
-                    let script_child = op.spec.name == "codemode"
-                        || registry.is_script_tool(&op.spec.name)
+                    // What ran (committed history) must still be what this registry would run: a
+                    // script child is delivered without a receipt, a leaf only through one.
+                    let was_script = op.spec.name == "codemode"
                         || self
                             .state
                             .committed()
                             .scripts()
                             .contains_key(&format!("code-{}", child.0));
-                    if script_child
-                        && op.spec.name != "codemode"
-                        && !registry.is_script_tool(&op.spec.name)
-                    {
-                        // A nested script whose plugin is gone or no longer a script.
+                    let script_child =
+                        op.spec.name == "codemode" || registry.is_script_tool(&op.spec.name);
+                    if was_script != script_child {
                         return Err(DriverError::Incompatible);
                     }
                     let result: ToolResult = if script_child {

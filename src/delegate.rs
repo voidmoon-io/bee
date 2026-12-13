@@ -639,6 +639,7 @@ async fn run_inner(
         proxies.as_deref(),
         false,
         worktree.as_ref().map(|wt| wt.wt_path.as_path()),
+        None,
     ) {
         Ok(v) => v,
         Err(detail) => {
@@ -1308,9 +1309,49 @@ fn derive_harness_policy_with_account(
     Ok((derived, account_path))
 }
 
+/// Validate an external ACP harness's requested `tools:` and `optional-tools:` against the
+/// delegating parent's [`ToolRegistry`] before any scope is created (018 FR-012 / MOON-383).
+///
+/// Returns `(selected_tools, dropped_optional_tools)`. Refuses with [`RefusalReason::ToolNotHeld`]
+/// if any required tool is missing from `parent_registry` or belongs to an external MCP server.
+fn validate_harness_tools(
+    agent: &crate::skills::Agent,
+    parent_registry: &ToolRegistry,
+    depth: u32,
+    max_depth: u32,
+) -> Result<(Vec<String>, Vec<String>), RefusalReason> {
+    let child_may_delegate = depth < max_depth;
+    let mut selected: Vec<String> = Vec::new();
+    for tool in &agent.tools {
+        if tool == "task" && !child_may_delegate {
+            continue;
+        }
+        if !parent_registry.contains(tool) || parent_registry.mcp_server(tool).is_some() {
+            return Err(RefusalReason::ToolNotHeld { tool: tool.clone() });
+        }
+        if !selected.contains(tool) {
+            selected.push(tool.clone());
+        }
+    }
+    let mut dropped: Vec<String> = Vec::new();
+    for tool in &agent.optional_tools {
+        if selected.contains(tool) || (tool == "task" && !child_may_delegate) {
+            continue;
+        }
+        let held = parent_registry.contains(tool) && parent_registry.mcp_server(tool).is_none();
+        if held {
+            selected.push(tool.clone());
+        } else {
+            dropped.push(tool.clone());
+        }
+    }
+    Ok((selected, dropped))
+}
+
 /// Delegate to an external harness (026 US3/US4, contracts/harness-runtime.md): derive its policy,
 /// give it a kernel scope and a proxy scope of its own, run it as an ACP client, and report its
-/// final turn. Refused before anything exists when the session has no kernel scope.
+/// final turn. Refused before anything exists when requested tools are not held by the parent
+/// session or when the session has no kernel scope.
 async fn harness(
     d: &Delegator<'_>,
     req: &DelegationRequest,
@@ -1320,9 +1361,23 @@ async fn harness(
     depth: u32,
 ) -> Delegated {
     let refuse = |reason: RefusalReason| refused(&req.agent, depth, reason);
+    // MOON-383 / 018 FR-012: prove `agent.tools ⊆ parent.registry` BEFORE creating any scope,
+    // worktree, proxy, or bridge listener.
+    let (selected_tools, dropped_optional) =
+        match validate_harness_tools(agent, parent.registry, depth, d.config.max_depth) {
+            Ok(v) => v,
+            Err(reason) => return refuse(reason),
+        };
     #[cfg(not(all(feature = "acp", feature = "intercept", feature = "enforce")))]
     {
-        let _ = (d, parent, agent, parent_policy);
+        let _ = (
+            d,
+            parent,
+            agent,
+            parent_policy,
+            selected_tools,
+            dropped_optional,
+        );
         refuse(RefusalReason::Unavailable {
             detail: format!(
                 "the harness '{}' needs a bee built with --features acp,intercept,enforce",
@@ -1360,6 +1415,27 @@ async fn harness(
             Ok(v) => v,
             Err(reason) => return refuse(reason),
         };
+        if !dropped_optional.is_empty() {
+            cfg.emit(&format!(
+                "[{}] optional tools not held by this session: {}",
+                req.agent,
+                dropped_optional.join(", ")
+            ));
+        }
+        let colliding: Vec<&str> = selected_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|t| crate::acp::mcp_bridge::COLLIDING_HARNESS_TOOLS.contains(t))
+            .collect();
+        if !colliding.is_empty() {
+            cfg.emit(&format!(
+                "[{}] warning: exposing native-overlapping tools ({}) over the ACP MCP bridge may \
+                 collide with the external harness's own built-in shell/file tools; prefer domain \
+                 tools (findings, http_*, siem_*, astgrep, scanners)",
+                req.agent,
+                colliding.join(", ")
+            ));
+        }
         let raw_instructions = match agent.body() {
             Ok(b) => b,
             Err(e) => {
@@ -1372,10 +1448,14 @@ async fn harness(
                 )
             }
         };
-        let instructions = account_note(
-            raw_instructions,
-            agent.account.as_deref(),
-            account_path.as_deref(),
+        let dropped_refs: Vec<&str> = dropped_optional.iter().map(String::as_str).collect();
+        let instructions = optional_tools_note(
+            account_note(
+                raw_instructions,
+                agent.account.as_deref(),
+                account_path.as_deref(),
+            ),
+            &dropped_refs,
         );
         let worktree = match agent.isolation {
             AgentIsolation::Inherit => None,
@@ -1388,6 +1468,22 @@ async fn harness(
             Some(wt) => worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path),
             None => derived,
         };
+        // Bind the per-delegation MCP bridge listener BEFORE `child_sandbox` so its ephemeral
+        // loopback port is admitted in the child scope's initial compiled network policy.
+        let bound_bridge = if selected_tools.is_empty() {
+            None
+        } else {
+            match crate::acp::mcp_bridge::BoundMcpBridge::bind().await {
+                Ok(b) => Some(b),
+                Err(detail) => {
+                    if let Some(wt) = worktree {
+                        wt.remove();
+                    }
+                    return failed(&req.agent, depth, String::new(), false, detail);
+                }
+            }
+        };
+        let bridge_port = bound_bridge.as_ref().map(|b| b.port());
         let deps = parent.registry.deps();
         let parent_session = deps
             .interceptor
@@ -1432,6 +1528,7 @@ async fn harness(
             Some(&proxies),
             true,
             worktree.as_ref().map(|wt| wt.wt_path.as_path()),
+            bridge_port,
         ) {
             Ok(v) => v,
             Err(detail) => {
@@ -1441,6 +1538,9 @@ async fn harness(
                 return failed(&req.agent, depth, String::new(), false, detail);
             }
         };
+        if let Some(port) = bridge_port {
+            sandbox.add_loopback_port(port);
+        }
         cfg.emit(&format!(
             "delegate '{}' → scope {scope_id} (harness {}, enforced, depth {depth})",
             req.agent,
@@ -1505,22 +1605,88 @@ async fn harness(
             Arc::new(move |line: &str| p(&format!("{prefix}{line}")))
                 as Arc<dyn Fn(&str) + Send + Sync>
         });
-        let mut run = crate::acp::harness::run(
-            &mut sandbox,
-            crate::acp::harness::HarnessSpec {
-                agent: &req.agent,
-                command,
-                args,
-                env: child_env,
-                instructions: (!instructions.trim().is_empty()).then_some(instructions.as_str()),
-                model: agent.model.as_deref(),
-                mode: mode.as_deref(),
-                prompt: &req.prompt,
+        let spec = crate::acp::harness::HarnessSpec {
+            agent: &req.agent,
+            command,
+            args,
+            env: child_env,
+            instructions: (!instructions.trim().is_empty()).then_some(instructions.as_str()),
+            model: agent.model.as_deref(),
+            mode: mode.as_deref(),
+            prompt: &req.prompt,
+            deadline,
+            progress: progress.clone(),
+        };
+        let mut run = if let Some(bound) = bound_bridge {
+            let port = bound.port();
+            // Let the harness's own Streamable-HTTP MCP client bypass `comb`'s `HTTP_PROXY`
+            // strictly for this bridge port while leaving all other egress proxy-bound.
+            let harness_call_id = format!("harness:{}", req.agent);
+            let no_proxy_target = format!("127.0.0.1:{port}");
+            sandbox.add_env_provider(Box::new(move |call| {
+                if call.call_id == harness_call_id {
+                    crate::sandbox::EnvOverlay::new(vec![
+                        ("NO_PROXY".into(), no_proxy_target.clone()),
+                        ("no_proxy".into(), no_proxy_target.clone()),
+                    ])
+                    .unwrap_or_default()
+                } else {
+                    crate::sandbox::EnvOverlay::default()
+                }
+            }));
+            let parent_spend = parent.registry.deps().spend.clone();
+            let own_cap = lower_cap(cfg.max_spend_usd, agent.max_spend_usd);
+            let spend = match (parent_spend, own_cap) {
+                (Some(parent_cap), Some(cap)) => {
+                    Some(crate::spend::SpendCap::child_of(&parent_cap, cap))
+                }
+                (Some(parent_cap), None) => Some(parent_cap),
+                (None, Some(cap)) => Some(crate::spend::SpendCap::new(cap)),
+                (None, None) => None,
+            };
+            let mut child_deps = (**parent.registry.deps())
+                .clone()
+                .with_policy(&child_policy)
+                .with_interceptor(http.interceptor.clone());
+            child_deps.spend = spend;
+            child_deps.jobs = Arc::default();
+            let mut child_registry = ToolRegistry::with_deps(Arc::new(child_deps));
+            for tool in &selected_tools {
+                if child_registry.register(tool).is_err() || !child_registry.contains(tool) {
+                    http.shutdown().await;
+                    let _ = sandbox.teardown();
+                    drop(http);
+                    if let Some(wt) = worktree {
+                        wt.remove();
+                    }
+                    return refuse(RefusalReason::ToolNotHeld { tool: tool.clone() });
+                }
+            }
+            let bridge = bound.start(
+                sandbox,
+                child_registry,
+                req.agent.clone(),
                 deadline,
                 progress,
-            },
-        )
-        .await;
+            );
+            let bee_exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+            match crate::acp::harness::run_with_bridge(bridge, spec, bee_exe.as_deref()).await {
+                Ok((returned_sandbox, run)) => {
+                    sandbox = returned_sandbox;
+                    run
+                }
+                Err(detail) => {
+                    http.shutdown().await;
+                    drop(http);
+                    if let Some(wt) = worktree {
+                        wt.remove();
+                    }
+                    return failed(&req.agent, depth, scope_id, true, detail);
+                }
+            }
+        } else {
+            crate::acp::harness::run(&mut sandbox, spec).await
+        };
         run.record.account = agent.account.clone();
         http.shutdown().await;
         let mut audit = std::mem::take(&mut run.audit);
@@ -1655,6 +1821,7 @@ type ChildPrepared = Option<std::convert::Infallible>;
     not(any(feature = "enforce", target_os = "linux", target_os = "macos")),
     allow(unused_variables)
 )]
+#[allow(clippy::too_many_arguments)]
 fn child_sandbox(
     parent: &Sandbox,
     agent: &str,
@@ -1662,6 +1829,7 @@ fn child_sandbox(
     proxies: ChildProxyRef<'_>,
     harness: bool,
     workdir_override: Option<&Path>,
+    extra_loopback_port: Option<u16>,
 ) -> Result<(Sandbox, String, bool, ChildPrepared), String> {
     let child_cwd: Option<PathBuf> = workdir_override
         .map(Path::to_path_buf)
@@ -1716,6 +1884,9 @@ fn child_sandbox(
             #[cfg(feature = "intercept")]
             if let Some(p) = &prepared {
                 compiled = p.tool_policy(compiled);
+            }
+            if let Some(port) = extra_loopback_port {
+                compiled = bee_core::compiler::with_extra_loopback(compiled, port);
             }
             let mode = match compiled.mode {
                 bee_core::Mode::Enforce => ScopeMode::Enforce,
@@ -1776,6 +1947,9 @@ fn child_sandbox(
             if let Some(p) = &prepared {
                 compiled = p.tool_policy(compiled);
             }
+            if let Some(port) = extra_loopback_port {
+                compiled = bee_core::compiler::with_extra_loopback(compiled, port);
+            }
             let compiled = crate::tools::exec::tool_scope(compiled)?;
             let mut plan = bee_userspace::LandlockPlan::prepare_host(&compiled)
                 .map_err(|e| format!("subagent landlock plan: {e}"))?;
@@ -1811,6 +1985,9 @@ fn child_sandbox(
             #[cfg(feature = "intercept")]
             if let Some(p) = &prepared {
                 compiled = p.tool_policy(compiled);
+            }
+            if let Some(port) = extra_loopback_port {
+                compiled = bee_core::compiler::with_extra_loopback(compiled, port);
             }
             let compiled = crate::tools::exec::tool_scope(compiled)?;
             let harness_exe = parent_sb
@@ -2436,12 +2613,12 @@ mod tests {
             ..Default::default()
         });
         let host = Sandbox::host(Vec::new());
-        let err = match child_sandbox(&host, "a", &p, None, false, None) {
+        let err = match child_sandbox(&host, "a", &p, None, false, None, None) {
             Err(e) => e,
             Ok(_) => panic!("an intercepting child got a scope"),
         };
         assert!(err.contains("without --features intercept"), "{err}");
-        assert!(child_sandbox(&host, "a", &policy(&[]), None, false, None).is_ok());
+        assert!(child_sandbox(&host, "a", &policy(&[]), None, false, None, None).is_ok());
     }
 
     // A workflow stage's policy root is the workflow directory while its tools run somewhere
@@ -2482,7 +2659,8 @@ mod tests {
         );
 
         // The child keeps the parent's tool cwd, and hands the same root to its own children.
-        let (child, ..) = child_sandbox(&parent, "a", &policy(&[]), None, false, None).unwrap();
+        let (child, ..) =
+            child_sandbox(&parent, "a", &policy(&[]), None, false, None, None).unwrap();
         assert_eq!(child.cwd(), Some(home.path()));
         assert_eq!(child.policy_root(), Some(wf.path()));
 
@@ -3594,9 +3772,16 @@ mod tests {
 
         // Attenuated child policy: read-only inside :project_root.
         let child_policy = policy(&[(":project_root", Access::Read)]);
-        let (child_sb, scope_id, enforced, _) =
-            child_sandbox(&parent_sb, "explore", &child_policy, None, false, None)
-                .expect("Landlock parent must derive a Landlock child");
+        let (child_sb, scope_id, enforced, _) = child_sandbox(
+            &parent_sb,
+            "explore",
+            &child_policy,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("Landlock parent must derive a Landlock child");
 
         assert!(enforced, "Landlock child must report enforced = true");
         assert!(
@@ -3696,5 +3881,43 @@ mod tests {
         let err = derive_harness_policy_with_account(&parent, agent, &empty_accounts, &[])
             .expect_err("unconfigured account must be refused");
         assert!(matches!(err, RefusalReason::Unavailable { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn harness_tool_validation_refuses_unheld_tools_and_attenuates_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills/claude");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: claude\nkind: agent\ndescription: acp harness\n\
+             tools: [read_file]\noptional-tools: [search, bash]\n\
+             runtime:\n  acp:\n    command: /opt/claude-agent-acp\n\
+             requires:\n  net: [\"api.anthropic.com:443\"]\n---\nbody\n",
+        )
+        .unwrap();
+        let reg = crate::skills::SkillRegistry::discover(&[dir.path().join("skills")]);
+        assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
+        let agent = reg.agent("claude").unwrap();
+
+        // Parent does NOT hold `read_file`: refused before any scope exists.
+        let empty_parent = ToolRegistry::new();
+        let err = validate_harness_tools(agent, &empty_parent, 1, 2)
+            .expect_err("missing required tool must be refused");
+        assert_eq!(
+            err,
+            RefusalReason::ToolNotHeld {
+                tool: "read_file".into()
+            }
+        );
+
+        // Parent holds `read_file` and `search`, not `bash`: `bash` is dropped from optional.
+        let mut parent = ToolRegistry::new();
+        parent.register("read_file").unwrap();
+        parent.register("search").unwrap();
+        let (selected, dropped) =
+            validate_harness_tools(agent, &parent, 1, 2).expect("held tools accepted");
+        assert_eq!(selected, vec!["read_file", "search"]);
+        assert_eq!(dropped, vec!["bash"]);
     }
 }

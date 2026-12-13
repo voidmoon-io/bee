@@ -1137,28 +1137,16 @@ fn load_as_agent(
         }
     }
     let tools = match (fm.tools, harness) {
-        // A harness's tools are its own: the model chooses it by name and description alone.
-        (Some(t), true) if !t.is_empty() => {
-            return Err(
-                "a harness agent (runtime.acp) takes no `tools`: its tools are its own".into(),
-            )
-        }
-        (_, true) => Vec::new(),
-        (Some(t), false) => t,
+        // An external harness may omit `tools` (exposing no bee tools), or list bee tools to
+        // expose over its per-delegation scoped MCP bridge (MOON-383).
+        (Some(t), _) => t,
+        (None, true) => Vec::new(),
         (None, false) => return Err("an agent needs `tools` (it may be empty: `tools: []`)".into()),
     };
     for t in &tools {
         reject_controls("tools entry", t)?;
     }
-    let optional_tools =
-        match (fm.optional_tools, harness) {
-            (Some(t), true) if !t.is_empty() => return Err(
-                "a harness agent (runtime.acp) takes no `optional-tools`: its tools are its own"
-                    .into(),
-            ),
-            (Some(t), false) => t,
-            _ => Vec::new(),
-        };
+    let optional_tools = fm.optional_tools.unwrap_or_default();
     for t in &optional_tools {
         reject_controls("optional-tools entry", t)?;
     }
@@ -1468,7 +1456,8 @@ mod tests {
             &dir,
             "claude",
             "---\nname: claude\nkind: agent\ndescription: Claude Code\naccount: alice\n\
-             model: anthropic/claude-sonnet-4-6\nruntime:\n  acp:\n    \
+             model: anthropic/claude-sonnet-4-6\ntools: [finding_record]\n\
+             optional-tools: [astgrep_search]\nruntime:\n  acp:\n    \
              command: /opt/claude-agent-acp\n    args: [\"--x\"]\n    mode: plan\n    env:\n      \
              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: \"1\"\nrequires:\n  net: \
              [\"api.anthropic.com:443\"]\n---\nunused\n",
@@ -1476,7 +1465,8 @@ mod tests {
         let reg = SkillRegistry::discover(std::slice::from_ref(&dir));
         assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
         let a = reg.agent("claude").unwrap();
-        assert!(a.tools.is_empty());
+        assert_eq!(a.tools, vec!["finding_record"]);
+        assert_eq!(a.optional_tools, vec!["astgrep_search"]);
         assert_eq!(a.account.as_deref(), Some("alice"));
         assert_eq!(a.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
         let AgentRuntime::Acp {
@@ -1503,8 +1493,8 @@ mod tests {
                 "absolute",
             ),
             (
-                "tools: [bash]\nruntime:\n  acp:\n    command: /opt/h",
-                "takes no `tools`",
+                "tools: [\"bad\\x1btool\"]\nruntime:\n  acp:\n    command: /opt/h",
+                "terminal control characters",
             ),
             (
                 "runtime:\n  acp:\n    command: /opt/h\n    env:\n      ANTHROPIC_API_KEY: sk",

@@ -430,6 +430,9 @@ pub struct EnforcedSandbox {
     /// the tool scope — a grant's reload included — re-applies it as the scope's only network rule;
     /// without it the plan refuses to install (`ProxyLoopbackMissing`).
     proxy_port: Option<u16>,
+    /// Additional loopback ports admitted alongside `proxy_port` (e.g., per-delegation MCP tool
+    /// bridge in MOON-383). Re-applied on every scope reload.
+    extra_loopback_ports: Vec<u16>,
     /// The session CA bundle the tool scope must be able to read (019 US4), re-granted on reload.
     ca_bundle: Option<std::path::PathBuf>,
     /// Set when a reload failed and could not be rolled back: the scope's rules are then a mixture
@@ -544,6 +547,7 @@ pub struct LandlockSandbox {
     workdir: std::path::PathBuf,
     env: ChildEnv,
     proxy_port: Option<u16>,
+    extra_loopback_ports: Vec<u16>,
     ca_bundle: Option<std::path::PathBuf>,
 }
 
@@ -558,6 +562,9 @@ impl LandlockSandbox {
             .map_err(|e| format!("reload compile: {e}"))?;
         if let Some(port) = self.proxy_port {
             compiled = bee_core::compiler::with_proxy_loopback(compiled, port);
+        }
+        for &port in &self.extra_loopback_ports {
+            compiled = bee_core::compiler::with_extra_loopback(compiled, port);
         }
         if let Some(b) = &self.ca_bundle {
             compiled.fs.push(bee_core::FsPrimitive::read_grant(b));
@@ -769,6 +776,9 @@ impl EnforcedSandbox {
         if let Some(port) = self.proxy_port {
             compiled = bee_core::compiler::with_proxy_loopback(compiled, port);
         }
+        for &port in &self.extra_loopback_ports {
+            compiled = bee_core::compiler::with_extra_loopback(compiled, port);
+        }
         if let Some(b) = &self.ca_bundle {
             compiled.fs.push(bee_core::FsPrimitive::read_grant(b));
         }
@@ -878,6 +888,7 @@ impl Sandbox {
             workdir,
             env: ChildEnv::new(strip_env),
             proxy_port: None,
+            extra_loopback_ports: Vec::new(),
             ca_bundle: None,
         }))
     }
@@ -1052,6 +1063,7 @@ impl Sandbox {
             sidecar: None,
             mcp_scopes: std::sync::Mutex::new(Vec::new()),
             proxy_port: None,
+            extra_loopback_ports: Vec::new(),
             ca_bundle: None,
             poisoned: None,
         }))
@@ -1115,6 +1127,7 @@ impl Sandbox {
                 sidecar: None,
                 mcp_scopes: std::sync::Mutex::new(Vec::new()),
                 proxy_port: e.proxy_port,
+                extra_loopback_ports: e.extra_loopback_ports.clone(),
                 ca_bundle: e.ca_bundle.clone(),
                 poisoned: None,
             }));
@@ -1198,6 +1211,23 @@ impl Sandbox {
             Sandbox::Landlock(l) => {
                 l.proxy_port = Some(port);
                 l.ca_bundle = ca_bundle;
+            }
+            _ => {}
+        }
+    }
+
+    /// Record an additional loopback port (such as a per-delegation authenticated MCP tool bridge,
+    /// MOON-383) to preserve across scope reloads. No-op on sandboxes without kernel network rules.
+    #[allow(unused_variables)]
+    pub fn add_loopback_port(&mut self, port: u16) {
+        match self {
+            #[cfg(feature = "enforce")]
+            Sandbox::Enforced(e) if !e.extra_loopback_ports.contains(&port) => {
+                e.extra_loopback_ports.push(port);
+            }
+            #[cfg(target_os = "linux")]
+            Sandbox::Landlock(l) if !l.extra_loopback_ports.contains(&port) => {
+                l.extra_loopback_ports.push(port);
             }
             _ => {}
         }
@@ -1609,6 +1639,7 @@ impl Sandbox {
                 workdir: l.workdir.clone(),
                 env,
                 proxy_port: l.proxy_port,
+                extra_loopback_ports: l.extra_loopback_ports.clone(),
                 ca_bundle: l.ca_bundle.clone(),
             })),
             #[cfg(target_os = "macos")]
@@ -1679,6 +1710,7 @@ impl Sandbox {
                 workdir: l.workdir.clone(),
                 env: ChildEnv::new(self.child_env().strip_env.to_vec()),
                 proxy_port: l.proxy_port,
+                extra_loopback_ports: l.extra_loopback_ports.clone(),
                 ca_bundle: l.ca_bundle.clone(),
             })),
             #[cfg(target_os = "macos")]

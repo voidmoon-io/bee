@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities, Implementation,
-    InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    InitializeRequest, McpServer, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionModeState, SessionNotification,
@@ -275,14 +275,13 @@ async fn tail(mut r: tokio::process::ChildStderr, into: Arc<Mutex<VecDeque<u8>>>
     }
 }
 
-/// Run one harness to its end. The sandbox must be the harness's own child scope; the caller tears
-/// it down afterwards (and with it anything the harness left behind).
-pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
-    let call = CallContext {
-        call_id: format!("harness:{}", spec.agent),
-        turn: 0,
-        origin: CallOrigin::Harness(spec.agent.to_string()),
-    };
+/// Pre-built ACP `McpServer` descriptors for a live per-delegation MCP tool bridge (MOON-383).
+struct McpBridgeEndpoints {
+    http: McpServer,
+    stdio: Option<McpServer>,
+}
+
+fn init_seen(spec: &HarnessSpec<'_>) -> Shared {
     let seen: Shared = Arc::default();
     {
         let mut s = lock(&seen);
@@ -291,13 +290,15 @@ pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
         s.record.env_keys = spec.env.iter().map(|(k, _)| k.clone()).collect();
         s.record.protocol_version = super::PROTOCOL_VERSION;
     }
-    // Its proxy credential, before it can start (a side call, like an MCP server's).
-    sandbox.begin_side_call(&call).await;
-    let stderr_tail: Arc<Mutex<VecDeque<u8>>> = Arc::default();
-    let end = drive(sandbox, &spec, &call, &seen, &stderr_tail).await;
-    let proxy_events = sandbox.end_side_call(&call).await;
-    let audit = sandbox.drain_audit(None);
-    let mut record = std::mem::take(&mut lock(&seen).record);
+    seen
+}
+
+fn finalize_record(
+    seen: &Shared,
+    stderr_tail: &Arc<Mutex<VecDeque<u8>>>,
+    end: &HarnessEnd,
+) -> HarnessRecord {
+    let mut record = std::mem::take(&mut lock(seen).record);
     record.stderr_tail = String::from_utf8_lossy(
         &stderr_tail
             .lock()
@@ -307,7 +308,7 @@ pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
             .collect::<Vec<u8>>(),
     )
     .into_owned();
-    record.stop_reason = match &end {
+    record.stop_reason = match end {
         HarnessEnd::Stopped(r) => r.clone(),
         HarnessEnd::Deadline => "deadline".into(),
         HarnessEnd::Failed(_) => {
@@ -318,6 +319,43 @@ pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
             }
         }
     };
+    record
+}
+
+fn prepare_spawn(
+    sandbox: &Sandbox,
+    spec: &HarnessSpec<'_>,
+    call: &CallContext,
+) -> Result<(std::process::Command, PathBuf), String> {
+    let program = spec.command.to_string_lossy().into_owned();
+    let cmd = sandbox
+        .tool_command_as_with_extra_env(call, &program, spec.args, &spec.env)
+        .map_err(|e| format!("could not start {program}: {e}"))?;
+    let cwd: PathBuf = sandbox
+        .cwd()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    Ok((cmd, cwd))
+}
+
+/// Run one harness to its end. The sandbox must be the harness's own child scope; the caller tears
+/// it down afterwards (and with it anything the harness left behind).
+pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
+    let call = CallContext {
+        call_id: format!("harness:{}", spec.agent),
+        turn: 0,
+        origin: CallOrigin::Harness(spec.agent.to_string()),
+    };
+    let seen = init_seen(&spec);
+    // Its proxy credential, before it can start (a side call, like an MCP server's).
+    sandbox.begin_side_call(&call).await;
+    let stderr_tail: Arc<Mutex<VecDeque<u8>>> = Arc::default();
+    let prepared = prepare_spawn(sandbox, &spec, &call);
+    let end = drive_prepared(prepared, &spec, None, &seen, &stderr_tail).await;
+    let proxy_events = sandbox.end_side_call(&call).await;
+    let audit = sandbox.drain_audit(None);
+    let record = finalize_record(&seen, &stderr_tail, &end);
     HarnessRun {
         record,
         end,
@@ -326,23 +364,68 @@ pub async fn run(sandbox: &mut Sandbox, spec: HarnessSpec<'_>) -> HarnessRun {
     }
 }
 
-async fn drive(
-    sandbox: &Sandbox,
+/// Run one harness to its end with a live per-delegation scoped MCP tool bridge (MOON-383).
+///
+/// Advertises the bridge in `session/new` (`McpServer::Http` when the harness reports
+/// `mcp_capabilities.http`, falling back to `McpServer::Stdio` running `bee mcp-bridge`
+/// otherwise), tears down the bridge deterministically before returning, and merges the bridge's
+/// tool calls, kernel audit events, and proxy events into the returned [`HarnessRun`].
+pub async fn run_with_bridge(
+    bridge: super::mcp_bridge::McpBridgeHandle,
+    spec: HarnessSpec<'_>,
+    bee_exe: Option<&std::path::Path>,
+) -> Result<(Sandbox, HarnessRun), String> {
+    let call = CallContext {
+        call_id: format!("harness:{}", spec.agent),
+        turn: 0,
+        origin: CallOrigin::Harness(spec.agent.to_string()),
+    };
+    let seen = init_seen(&spec);
+    let exposed_tools = bridge.exposed_tools().to_vec();
+    let endpoints = McpBridgeEndpoints {
+        http: bridge.http_server(),
+        stdio: bee_exe.map(|exe| bridge.stdio_server(exe)),
+    };
+    bridge.begin_side_call(&call).await;
+    let prepared = bridge
+        .with_sandbox(|sb| prepare_spawn(sb, &spec, &call))
+        .await;
+    let stderr_tail: Arc<Mutex<VecDeque<u8>>> = Arc::default();
+    let end = drive_prepared(prepared, &spec, Some(endpoints), &seen, &stderr_tail).await;
+
+    // Tear down the bridge deterministically BEFORE final audit/proxy drain and scope teardown.
+    let (mut sandbox, summary) = bridge.shutdown().await?;
+    let mut proxy_events = summary.proxy_events;
+    proxy_events.extend(sandbox.end_side_call(&call).await);
+    let mut audit = summary.audit;
+    audit.extend(sandbox.drain_audit(None));
+    let mut record = finalize_record(&seen, &stderr_tail, &end);
+    record.exposed_tools = exposed_tools;
+    record.bridge_calls = summary.calls;
+
+    Ok((
+        sandbox,
+        HarnessRun {
+            record,
+            end,
+            audit,
+            proxy_events,
+        },
+    ))
+}
+
+async fn drive_prepared(
+    prepared: Result<(std::process::Command, PathBuf), String>,
     spec: &HarnessSpec<'_>,
-    call: &CallContext,
+    mcp_bridge: Option<McpBridgeEndpoints>,
     seen: &Shared,
     stderr_tail: &Arc<Mutex<VecDeque<u8>>>,
 ) -> HarnessEnd {
     let program = spec.command.to_string_lossy().into_owned();
-    let cmd = match sandbox.tool_command_as_with_extra_env(call, &program, spec.args, &spec.env) {
-        Ok(c) => c,
-        Err(e) => return HarnessEnd::Failed(format!("could not start {program}: {e}")),
+    let (cmd, cwd) = match prepared {
+        Ok(v) => v,
+        Err(why) => return HarnessEnd::Failed(why),
     };
-    let cwd: PathBuf = sandbox
-        .cwd()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("/"));
     let mut cmd = tokio::process::Command::from(cmd);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -406,6 +489,7 @@ async fn drive(
                     prompt,
                     requested_model,
                     requested_mode,
+                    mcp_bridge,
                     deadline,
                     seen_body,
                 )
@@ -441,12 +525,14 @@ async fn drive(
 
 /// The client side of one delegation: handshake, optional model/mode selection, one prompt, and
 /// the deadline.
+#[allow(clippy::too_many_arguments)]
 async fn converse(
     cx: ConnectionTo<Agent>,
     cwd: PathBuf,
     prompt: String,
     requested_model: Option<String>,
     requested_mode: Option<String>,
+    mcp_bridge: Option<McpBridgeEndpoints>,
     deadline: tokio::time::Instant,
     seen: Shared,
 ) -> HarnessEnd {
@@ -472,11 +558,16 @@ async fn converse(
     if let Some(info) = &init.agent_info {
         lock(&seen).record.agent_info = Some(format!("{} {}", info.name, info.version));
     }
-    let created = match cx
-        .send_request(NewSessionRequest::new(cwd))
-        .block_task()
-        .await
-    {
+    let mut new_session = NewSessionRequest::new(cwd);
+    if let Some(ep) = mcp_bridge {
+        let server = if init.agent_capabilities.mcp_capabilities.http {
+            ep.http
+        } else {
+            ep.stdio.unwrap_or(ep.http)
+        };
+        new_session = new_session.mcp_servers(vec![server]);
+    }
+    let created = match cx.send_request(new_session).block_task().await {
         Ok(r) => r,
         Err(e) => return HarnessEnd::Failed(format!("session/new: {e}")),
     };

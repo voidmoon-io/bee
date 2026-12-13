@@ -196,6 +196,12 @@ pub struct HarnessRecord {
     /// True when a non-empty `SKILL.md` instruction body (or account note) was delivered on turn 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub instructions_delivered: bool,
+    /// Scoped `bee` tools exposed to this harness over the per-delegation MCP bridge (MOON-383).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_tools: Vec<String>,
+    /// Invocations the harness made against `bee`'s scoped MCP tool bridge (MOON-383).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridge_calls: Vec<HarnessBridgeCall>,
     /// One per prompt bee sent (one in this feature).
     #[serde(default)]
     pub turns: Vec<HarnessTurn>,
@@ -209,6 +215,22 @@ pub struct HarnessRecord {
     /// The last 4 KiB of its stderr.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stderr_tail: String,
+}
+
+/// A tool call the external harness invoked through `bee`'s scoped MCP bridge (MOON-383).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HarnessBridgeCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub kernel_denials: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
 }
 
 /// What one prompt produced.

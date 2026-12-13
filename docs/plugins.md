@@ -101,9 +101,14 @@ Plugins are not loaded in these cases:
 - `bee run --batch` (sequential or concurrent), so batch runs stay reproducible.
 - When `BEE_PLUGINS=off` (or `0` or `false`) is set.
 
-A durable session (`--durable`) refuses a script plugin call with a message instead of running
-it, because a script plugin's inner calls are not journaled yet. Subprocess plugins run in durable
-sessions (see below).
+In a durable session (`--durable`), a script plugin runs like a `codemode` script: each inner
+call is journaled and receipted, and a crash resumes without repeating calls that completed. If
+the plugin's script changed before a resume, the session refuses to continue rather than run a
+different script. The same holds if its `uses` or `output_schema` changed, or it became a
+subprocess plugin. A durable session treats the plugin's `timeout_secs` as a deadline, as it does
+every tool timeout: if it passes, the request stops as timed out. A non-durable session would
+instead return an error to the model. Subprocess plugins also run in durable sessions (see
+below).
 
 ## Commands
 

@@ -676,6 +676,19 @@ impl Tool for PluginTool {
     fn plugin(&self) -> Option<Arc<Plugin>> {
         Some(Arc::clone(&self.plugin))
     }
+    /// A script plugin is a reconciled script in a durable session, not a leaf: its own contract,
+    /// so a plugin that switches between script and subprocess changes the durable fingerprint and
+    /// a saved session refuses to resume across the switch.
+    fn durable_contract(&self) -> crate::tools::ToolContract {
+        if self.plugin.is_script() {
+            crate::tools::ToolContract {
+                version: 2,
+                recovery: crate::session::durable::RecoveryPolicy::Reconcile,
+            }
+        } else {
+            self.effect_class().default_contract()
+        }
+    }
     /// A subprocess plugin runs here, as any other tool. A script plugin runs through the codemode
     /// machinery (the registry and `crate::call` route its name there), so reaching `call` means
     /// the caller bypassed both, and it refuses.

@@ -201,14 +201,16 @@ impl ToolRegistry {
             let (evidence, call, attempt) = prepared?;
             // A subprocess plugin is one leaf call and is journaled like any other tool.
             let observed = if self.plugin(&call.name).is_some_and(|p| p.is_script()) {
-                // A plugin's inner calls would bypass the durable driver's per-call journal and
-                // hooks, so durable sessions refuse plugins rather than run them unjournaled.
+                // The durable driver runs a script plugin through its journaled script cursor
+                // (session::driver::codemode). Reaching here as a leaf would run its inner calls
+                // unjournaled, so this stays a refusal.
                 super::ToolFailure::unavailable(
-                    format!("plugin `{}` cannot run in a durable session yet", call.name),
-                    Some(
-                        "Run it in a non-durable session (`bee run`, `bee repl`, `bee acp`)."
-                            .into(),
+                    format!(
+                        "script plugin `{}` reached the durable leaf path; the durable driver \
+                         runs it as a script",
+                        call.name
                     ),
+                    None,
                 )
                 .into_tool_result()
             } else {

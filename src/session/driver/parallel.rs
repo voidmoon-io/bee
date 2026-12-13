@@ -175,6 +175,7 @@ impl Driver {
             // Nested scripts, journaled tools, and MCP tools always run sequentially:
             // stdio MCP servers share one server tgid/cgroup and cannot overlap per-call slots.
             if call.name == "codemode"
+                || registry.is_script_tool(&call.name)
                 || registry.supports_journal(call)
                 || registry.mcp_server(&call.name).is_some()
             {

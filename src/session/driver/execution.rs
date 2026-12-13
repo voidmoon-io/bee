@@ -31,7 +31,7 @@ impl Driver {
         } else {
             None
         };
-        let runtime = fingerprint(&(
+        let base = (
             system,
             model.id(),
             codemode::schemas(registry),
@@ -41,7 +41,20 @@ impl Driver {
             ),
             enforced,
             policy,
-        ))?;
+        );
+        // Whether each plugin is a script or a subprocess decides how its calls are journaled, and
+        // the schemas alone cannot tell them apart. Added only when plugins are registered, so a
+        // session without plugins keeps the fingerprint it was saved with.
+        let plugins: Vec<(String, bool)> = registry
+            .registered_names()
+            .into_iter()
+            .filter_map(|n| registry.plugin(&n).map(|p| (n, p.is_script())))
+            .collect();
+        let runtime = if plugins.is_empty() {
+            fingerprint(&base)?
+        } else {
+            fingerprint(&(base, plugins))?
+        };
         if let Some(report) = self.begin(request, text, system, limits, runtime).await? {
             self.replay_report(&report, registry, output)?;
             return Ok((report, self.journal().conversation.conversation().clone()));
@@ -195,7 +208,11 @@ impl Driver {
                 if call.not_run {
                     continue;
                 }
-                if call.parent_call_id.is_none() && call.call.name != "codemode" {
+                if call.parent_call_id.is_none()
+                    && call.call.name != "codemode"
+                    && !registry.is_script_tool(&call.call.name)
+                    && !parents.contains(&call.call.id)
+                {
                     output.tool_call(&call.call.name, &call.call.arguments);
                     presentation::tool(output, &call.result, &call.audit);
                     continue;
@@ -628,8 +645,14 @@ impl Driver {
                         .get(next)
                         .ok_or(core::Error::InvalidSnapshot)?
                         .clone();
-                    // A codemode call runs as a script; its leaves come back here one at a time.
-                    let call = if call.name == "codemode" {
+                    // A codemode or script-plugin call runs as a script; its leaves come back
+                    // here one at a time.
+                    // A resumed script stack always goes back through the script path, which
+                    // checks every frame against this registry.
+                    let call = if !self.active().scripts.is_empty()
+                        || call.name == "codemode"
+                        || registry.is_script_tool(&call.name)
+                    {
                         // Boxed: the script and overlap futures would otherwise inflate this
                         // already large state machine past a test thread's stack.
                         match Box::pin(self.script_next(call, registry, sandbox, output)).await? {

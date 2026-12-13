@@ -6,9 +6,38 @@ use super::core::composition::{
 use super::*;
 use crate::provider::{ToolCall, ToolSchema};
 use crate::script::{self, Request, Response, ScriptLanguage};
+use crate::tools::codemode::Scope;
 use crate::tools::runtime::format_codemode_result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// What a root script call runs: `codemode` with its own arguments, or a script plugin's source
+/// with the call's arguments as inputs. The returned value is what the script's fingerprint
+/// covers, so a plugin edited before a resume is incompatible rather than silently different.
+fn script_scope(registry: &ToolRegistry, outer: &ToolCall) -> Result<(Scope, Value), DriverError> {
+    if outer.name == "codemode" {
+        return Ok((Scope::codemode(), outer.arguments.clone()));
+    }
+    let plugin = registry
+        .plugin(&outer.name)
+        .filter(|p| p.is_script())
+        .ok_or(DriverError::Incompatible)?;
+    // Everything that decides what the script does and may call: its source, its `uses` scope and
+    // the schema its result must meet.
+    let input = json!({
+        "plugin": outer.name,
+        "source": plugin.source,
+        "uses": plugin.uses,
+        "output_schema": plugin.output_schema,
+        "arguments": outer.arguments,
+    });
+    Ok((
+        Scope {
+            plugin: Some(plugin),
+        },
+        input,
+    ))
+}
 
 const MAX_RUNS: u32 = 64;
 const MAX_CALLS: u32 = 32;
@@ -70,6 +99,10 @@ pub(super) struct Cursor {
     /// Highest untrusted provenance observed from any inner tool call or nested script (MOON-345).
     #[serde(default)]
     taint: crate::provider::Provenance,
+    /// The least-trusted provenance the result starts from: `Child` for a project or agent-written
+    /// plugin, `Harness` for `codemode`.
+    #[serde(default)]
+    floor: crate::provider::Provenance,
 }
 
 enum Advance {
@@ -163,8 +196,12 @@ impl Cursor {
             let script = snapshot.scripts().get(&cursor.id).ok_or_else(invalid)?;
             if cursor.root.0 >= next
                 || cursor.id != format!("code-{}", cursor.root.0)
-                || root.spec.name != "codemode"
-                || cursor.outer.name != "codemode"
+                || root.spec.name != cursor.outer.name
+                || root.spec.kind != WorkKind::Tool
+                || root.spec.recovery != RecoveryPolicy::Reconcile
+                // A script plugin is always TypeScript.
+                || (cursor.outer.name != "codemode"
+                    && cursor.spec.runtime != crate::script::psychoscript::RUNTIME_ID)
                 || root.spec.input["call"] != serde_json::to_value(&cursor.outer)?
                 || cursor.spec != script.spec
                 || cursor.spec.deadline_ms > active.deadline_ms
@@ -207,6 +244,10 @@ impl Cursor {
                     }
                 }
                 Some(owner) => {
+                    // Only codemode nests scripts; a plugin can never call another script.
+                    if owner.outer.name != "codemode" {
+                        return Err(invalid());
+                    }
                     let expected = ScriptParent {
                         script: owner.id.clone(),
                         child: cursor.root,
@@ -316,16 +357,29 @@ impl Driver {
         outer: ToolCall,
         parent: Option<ScriptParent>,
         compatibility: &str,
+        registry: &ToolRegistry,
     ) -> Result<(), DriverError> {
-        let deadline_ms = self
+        let (scope, input) = script_scope(registry, &outer)?;
+        let root_spec = &self
             .state
             .committed()
             .operation(root)
             .ok_or(core::Error::NotFound)?
-            .spec
-            .deadline_ms;
+            .spec;
+        // Only an operation admitted as a script may carry one: a call admitted for a leaf (a
+        // subprocess plugin since replaced by a script) must not become a script root.
+        if root_spec.kind != WorkKind::Tool
+            || root_spec.name != outer.name
+            || root_spec.recovery != RecoveryPolicy::Reconcile
+        {
+            return Err(DriverError::Incompatible);
+        }
+        let deadline_ms = root_spec.deadline_ms;
+        // A plugin is always TypeScript, even under a Python script; its arguments are its own.
         let explicit_lang = outer.arguments.get("language").and_then(Value::as_str);
-        let language = if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        let language = if scope.plugin.is_some() {
+            ScriptLanguage::TypeScript
+        } else if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
             ScriptLanguage::parse(explicit_lang).unwrap_or(ScriptLanguage::TypeScript)
         } else if parent.is_some() {
             self.active()
@@ -337,13 +391,14 @@ impl Driver {
             ScriptLanguage::TypeScript
         };
         let spec = ScriptSpec {
-            source_input_sha256: fingerprint(&outer.arguments)?,
+            source_input_sha256: fingerprint(&input)?,
             runtime: language.runtime_id().into(),
             compatibility: compatibility.into(),
             deadline_ms,
             max_calls: MAX_CALLS,
         };
         let id = format!("code-{}", root.0);
+        let started = id.clone();
         self.active_mut().scripts.push(Cursor {
             root,
             id: id.clone(),
@@ -356,13 +411,15 @@ impl Driver {
             pending: vec![],
             delivered: 0,
             taint: crate::provider::Provenance::Harness,
+            floor: scope.floor(),
         });
         if let Err(error) = self
             .script_event(ScriptEvent::Start { id, spec, parent })
             .await
         {
-            if matches!(error, DriverError::Expired) {
-                // Start was never proposed; only the admitted operation exists.
+            if !self.state.committed().scripts().contains_key(&started) {
+                // Start was never committed (expired, or refused at a limit); only the admitted
+                // operation exists.
                 self.active_mut().scripts.pop();
             }
             return Err(error);
@@ -379,15 +436,45 @@ impl Driver {
         output: &dyn ReplOutput,
     ) -> Result<Option<ToolCall>, DriverError> {
         let compatibility = self.script_compatibility(registry)?;
+        // Every resumed frame must still be codemode or a script plugin in this registry.
+        for cursor in &self.active().scripts {
+            script_scope(registry, &cursor.outer)?;
+        }
         if self.active().scripts.is_empty() {
+            // An operation already admitted for this call must have been admitted as a script,
+            // checked before recovery touches it.
+            if let Some(op) = self
+                .active()
+                .step
+                .operation()
+                .and_then(|id| self.state.committed().operation(id))
+            {
+                if op.spec.kind != WorkKind::Tool
+                    || op.spec.name != outer.name
+                    || op.spec.recovery != RecoveryPolicy::Reconcile
+                {
+                    return Err(DriverError::Incompatible);
+                }
+            }
+            // A plugin's own timeout shortens the call's.
+            let timeout_ms = registry
+                .plugin(&outer.name)
+                .and_then(|p| p.timeout_secs)
+                .map_or(self.active().limits.tool_timeout_ms, |t| {
+                    self.active()
+                        .limits
+                        .tool_timeout_ms
+                        .min(t.saturating_mul(1000))
+                });
             let deadline = self
                 .time()
-                .saturating_add(self.active().limits.tool_timeout_ms)
+                .saturating_add(timeout_ms)
                 .min(self.active().deadline_ms);
             let mut op = registry.durable_spec(&outer, &self.compatibility, deadline)?;
             op.recovery = RecoveryPolicy::Reconcile;
             let root = self.operation(op, false, sandbox).await?;
-            self.script_open(root, outer, None, &compatibility).await?;
+            self.script_open(root, outer, None, &compatibility, registry)
+                .await?;
         }
         loop {
             match self
@@ -420,9 +507,10 @@ impl Driver {
         let Some(language) = ScriptLanguage::from_runtime_id(&cursor.spec.runtime) else {
             return Err(DriverError::Incompatible);
         };
+        let (scope, input) = script_scope(registry, &cursor.outer)?;
         if cursor.spec.runtime != language.runtime_id()
             || cursor.spec.compatibility != compatibility
-            || cursor.spec.source_input_sha256 != fingerprint(&cursor.outer.arguments)?
+            || cursor.spec.source_input_sha256 != fingerprint(&input)?
         {
             return Err(DriverError::Incompatible);
         }
@@ -446,13 +534,14 @@ impl Driver {
             let child = cursor
                 .current_child(self.state.committed())
                 .ok_or(core::Error::InvalidSnapshot)?;
-            if call.name == "codemode" {
+            // A nested `codemode` or script plugin runs as its own script under this one.
+            if call.name == "codemode" || registry.is_script_tool(&call.name) {
                 let parent = ScriptParent {
                     script: cursor.id.clone(),
                     child,
                 };
                 self.script_step(None);
-                self.script_open(child, call, Some(parent), compatibility)
+                self.script_open(child, call, Some(parent), compatibility, registry)
                     .await?;
                 return Ok(Advance::Again);
             }
@@ -478,6 +567,24 @@ impl Driver {
                 let result = serde_json::from_value(value.clone())?;
                 return self.script_deliver(result, output).await;
             }
+            ScriptResume::Start if scope.plugin.is_some() => {
+                // The plugin's own script, its arguments checked against its schema.
+                match crate::tools::codemode::script_start_for(
+                    scope.plugin.clone(),
+                    &cursor.outer.name,
+                    &cursor.outer.arguments,
+                ) {
+                    Err(failure) => {
+                        return self.script_finish(failure.into_tool_result(), output).await
+                    }
+                    Ok((parsed, _)) => Request::Start {
+                        source: parsed.source,
+                        inputs: parsed.inputs,
+                        visual: false,
+                        tools: scope.tools(registry),
+                    },
+                }
+            }
             ScriptResume::Start => {
                 let args = &cursor.outer.arguments;
                 let source = args.get("source").and_then(|v| v.as_str());
@@ -495,12 +602,11 @@ impl Driver {
                         .script_finish(ToolResult::error(format!("codemode: {msg}")), output)
                         .await;
                 }
-                let tool_names = catalog(registry).into_iter().map(|s| s.name).collect();
                 Request::Start {
                     source: source.into(),
                     inputs,
                     visual: false,
-                    tools: tool_names,
+                    tools: scope.tools(registry),
                 }
             }
             ScriptResume::Continue {
@@ -517,7 +623,20 @@ impl Driver {
                         .operation(child)
                         .ok_or(core::Error::InvalidSnapshot)?;
                     // A nested script result is driver-produced data without a receipt.
-                    let result: ToolResult = if op.spec.name == "codemode" {
+                    // What ran (committed history) must still be what this registry would run: a
+                    // script child is delivered without a receipt, a leaf only through one.
+                    let was_script = op.spec.name == "codemode"
+                        || self
+                            .state
+                            .committed()
+                            .scripts()
+                            .contains_key(&format!("code-{}", child.0));
+                    let script_child =
+                        op.spec.name == "codemode" || registry.is_script_tool(&op.spec.name);
+                    if was_script != script_child {
+                        return Err(DriverError::Incompatible);
+                    }
+                    let result: ToolResult = if script_child {
                         serde_json::from_value(completion.output.clone())?
                     } else {
                         let entry = self
@@ -538,7 +657,7 @@ impl Driver {
                     results.pop().ok_or(core::Error::InvalidSnapshot)?
                 };
                 let snapshot = self.storage.load_checkpoint(reference).await?;
-                let tools = catalog(registry).into_iter().map(|s| s.name).collect();
+                let tools = scope.tools(registry);
                 Request::Resume {
                     snapshot,
                     result,
@@ -564,7 +683,10 @@ impl Driver {
         if runs >= MAX_RUNS {
             return self
                 .script_finish(
-                    ToolResult::error("codemode interpreter invocation budget exhausted"),
+                    ToolResult::error(format!(
+                        "{} interpreter invocation budget exhausted",
+                        scope.label()
+                    )),
                     output,
                 )
                 .await;
@@ -609,6 +731,10 @@ impl Driver {
                 self.script_admit(calls, true, snapshot, registry, output)
                     .await
             }
+            Ok(Response::Complete { value }) if scope.plugin.is_some() => {
+                let result = crate::tools::codemode::completed_result(language, &scope, value);
+                self.script_finish(result, output).await
+            }
             Ok(Response::Complete { value }) => {
                 // The result is data, never an envelope that can forge a receipt or terminal signal.
                 let mut payload = json!({
@@ -632,8 +758,8 @@ impl Driver {
                 self.script_finish(result, output).await
             }
             Ok(Response::Error { message }) | Err(message) => {
-                self.script_finish(ToolResult::error(format!("codemode: {message}")), output)
-                    .await
+                let message = format!("{}: {message}", scope.label());
+                self.script_finish(ToolResult::error(message), output).await
             }
         }
     }
@@ -654,19 +780,20 @@ impl Driver {
         let local = script.calls();
         let total = committed.tree_calls(&cursor.id)?;
         let nestable = self.active().scripts.len() < MAX_DEPTH;
-        if total + proposed.len() > cursor.spec.max_calls as usize
-            || proposed.iter().any(|(name, _)| {
-                !(name == "codemode" && nestable || registry.is_codemode_callable(name))
-            })
+        let (scope, _) = script_scope(registry, &cursor.outer)?;
+        if let Some((name, _)) = proposed
+            .iter()
+            .find(|(name, _)| !scope.allows(registry, name))
         {
-            return self
-                .script_finish(
-                    ToolResult::error(
-                        "codemode requested an unavailable tool or exceeded its call or nesting limit",
-                    ),
-                    output,
-                )
-                .await;
+            let refusal = scope.not_allowed(name).into_tool_result();
+            return self.script_finish(refusal, output).await;
+        }
+        let nests = |name: &str| name == "codemode" || registry.is_script_tool(name);
+        if total + proposed.len() > cursor.spec.max_calls as usize
+            || (!nestable && proposed.iter().any(|(name, _)| nests(name)))
+        {
+            let message = format!("{} exceeded its call or nesting limit", scope.label());
+            return self.script_finish(ToolResult::error(message), output).await;
         }
         let mut calls = Vec::with_capacity(proposed.len());
         let mut children = Vec::with_capacity(proposed.len());
@@ -677,9 +804,17 @@ impl Driver {
                 arguments,
                 signature: None,
             };
-            let mut spec =
-                registry.durable_spec(&call, &self.compatibility, cursor.spec.deadline_ms)?;
-            if call.name == "codemode" {
+            // A nested plugin's own timeout shortens its deadline, as at the root.
+            let deadline = registry
+                .plugin(&call.name)
+                .and_then(|p| p.timeout_secs)
+                .map_or(cursor.spec.deadline_ms, |t| {
+                    self.time()
+                        .saturating_add(t.saturating_mul(1000))
+                        .min(cursor.spec.deadline_ms)
+                });
+            let mut spec = registry.durable_spec(&call, &self.compatibility, deadline)?;
+            if call.name == "codemode" || registry.is_script_tool(&call.name) {
                 // The nested owner reconciles its own pure worker like the root does.
                 spec.recovery = RecoveryPolicy::Reconcile;
             }
@@ -714,15 +849,27 @@ impl Driver {
     ) -> Result<Advance, DriverError> {
         let cursor = self.cursor();
         let mut result = result;
-        let mut body = if result.is_error {
-            json!({"status":"error", "error": result.content})
+        if cursor.outer.name != "codemode" {
+            // A plugin reports its value as a tool would, without codemode's status envelope.
+            if serde_json::to_vec(&result)?.len() > core::MAX_PAYLOAD_BYTES {
+                result = ToolResult::error(format!(
+                    "plugin `{}` returned a result over the 64 KiB durable payload limit",
+                    cursor.outer.name
+                ));
+            }
         } else {
-            serde_json::from_str(&result.content)?
-        };
-        body["worker_invocations"] = json!(cursor.total_runs());
-        body["worker_time_charge_ms"] = json!(cursor.worker_time_charge_ms);
-        result.content = serde_json::to_string(&body)?;
-        if serde_json::to_vec(&result)?.len() > core::MAX_PAYLOAD_BYTES {
+            let mut body = if result.is_error {
+                json!({"status":"error", "error": result.content})
+            } else {
+                serde_json::from_str(&result.content)?
+            };
+            body["worker_invocations"] = json!(cursor.total_runs());
+            body["worker_time_charge_ms"] = json!(cursor.worker_time_charge_ms);
+            result.content = serde_json::to_string(&body)?;
+        }
+        if cursor.outer.name == "codemode"
+            && serde_json::to_vec(&result)?.len() > core::MAX_PAYLOAD_BYTES
+        {
             result = ToolResult::error(serde_json::to_string(
                 &json!({"status":"error","error":"codemode result exceeds 64 KiB durable payload limit", "worker_invocations": cursor.total_runs(), "worker_time_charge_ms":cursor.worker_time_charge_ms}),
             )?);
@@ -730,6 +877,7 @@ impl Driver {
         // Preserve taint from any inner child/remote tool calls so untrusted data returned
         // through a script is still framed in `<untrusted-data>` envelopes (MOON-345).
         merge_provenance(&mut result.provenance, &cursor.taint);
+        merge_provenance(&mut result.provenance, &cursor.floor);
         let id = cursor.id.clone();
         let generation = self.state.committed().scripts()[&id].suspensions.len() as u32;
         self.script_event(ScriptEvent::Finish {
@@ -796,7 +944,7 @@ impl Driver {
             self.journal_mut().conversation.push(Message::ToolResult {
                 provenance: result.provenance.clone(),
                 call_id: cursor.outer.id.clone(),
-                name: "codemode".into(),
+                name: cursor.outer.name.clone(),
                 content: result.content.clone(),
                 is_error: result.is_error,
                 attachments: result.attachments.clone(),

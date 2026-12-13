@@ -31,6 +31,24 @@ const STDERR_SETTLE_WAIT: Duration = Duration::from_millis(50);
 /// a count a server could return thousands of tiny blocks, each becoming a provider content part.
 pub const MAX_MCP_ATTACHMENTS: usize = 16;
 
+/// Maximum model-facing tool name length accepted across OpenAI, Anthropic, and Gemini.
+pub const MAX_MCP_TOOL_NAME_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length for a model-facing MCP tool description.
+pub const MAX_MCP_DESCRIPTION_BYTES: usize = 2048;
+
+/// Maximum UTF-8 byte length for a single property description or title inside an MCP input schema.
+pub const MAX_MCP_SCHEMA_PROP_DESC_BYTES: usize = 512;
+
+/// Maximum JSON Schema nesting depth retained from an untrusted MCP server.
+pub const MAX_MCP_SCHEMA_DEPTH: usize = 16;
+
+/// Maximum JSON Schema object/array nodes visited while normalizing one MCP tool schema.
+pub const MAX_MCP_SCHEMA_NODES: usize = 1024;
+
+/// Maximum serialized byte size of one normalized MCP tool input schema.
+pub const MAX_MCP_SCHEMA_BYTES: usize = 32 * 1024;
+
 /// Whether MCP `ToolAnnotations` declare a read-only, non-destructive tool.
 ///
 /// The annotation is the server's own claim and nothing verifies it, so it is trusted for exactly
@@ -228,17 +246,393 @@ async fn timed_out_result(
     )
 }
 
-/// Build the model-facing [`ToolSchema`] for an MCP tool, namespacing its name to
-/// `mcp__{server}__{tool}` (FR-036) and passing the server's JSON-Schema through verbatim.
+/// Deterministic 64-bit FNV-1a hash folded to 32 bits for collision-resistant sanitized name
+/// suffixes without extra crypto dependencies.
+fn fnv1a_32_folded(parts: &[&[u8]]) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in *part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    ((hash ^ (hash >> 32)) & 0xffff_ffff) as u32
+}
+
+/// True when `name` is universally accepted as a function/tool name across OpenAI, Anthropic, and
+/// Gemini (`^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$`).
+pub fn is_valid_provider_tool_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_MCP_TOOL_NAME_LEN
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn sanitize_name_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build a provider-safe namespaced tool name `mcp__{server}__{bare_tool}`.
+///
+/// Valid names already within [`MAX_MCP_TOOL_NAME_LEN`] pass through verbatim (`mcp__{server}__{bare_tool}`).
+/// Names with provider-disallowed characters (`.`, `/`, `:`, spaces, non-ASCII), empty bare names,
+/// or lengths exceeding 64 bytes are sanitized, bounded to 64 bytes, and suffixed with a
+/// deterministic 8-hex-char hash of `(server, bare_tool)` so distinct server tools do not collide.
+pub fn sanitize_mcp_tool_name(server: &str, bare_tool: &str) -> String {
+    let fast_ok = !server.is_empty()
+        && !bare_tool.is_empty()
+        && server
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && bare_tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && 5 + server.len() + 2 + bare_tool.len() <= MAX_MCP_TOOL_NAME_LEN;
+    if fast_ok {
+        return format!("mcp__{server}__{bare_tool}");
+    }
+
+    let safe_server = sanitize_name_segment(server, "srv");
+    let safe_tool = sanitize_name_segment(bare_tool, "tool");
+    let hash = fnv1a_32_folded(&[server.as_bytes(), &[0u8], bare_tool.as_bytes()]);
+    let suffix = format!("_{hash:08x}");
+    let srv_slug = &safe_server[..safe_server.len().min(32)];
+    let prefix = format!("mcp__{srv_slug}__");
+    let avail = MAX_MCP_TOOL_NAME_LEN.saturating_sub(prefix.len() + suffix.len());
+    let tool_slug = safe_tool[..safe_tool.len().min(avail)].trim_end_matches('_');
+    format!("{prefix}{tool_slug}{suffix}")
+}
+
+/// Ensure `base` is unique within `used`, appending `_2`, `_3`, ... while staying within
+/// [`MAX_MCP_TOOL_NAME_LEN`].
+pub(crate) fn disambiguate_mcp_tool_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    for n in 2usize.. {
+        let suffix = format!("_{n}");
+        let max_prefix = MAX_MCP_TOOL_NAME_LEN.saturating_sub(suffix.len());
+        let prefix = &base[..base.len().min(max_prefix)];
+        let candidate = format!("{prefix}{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded integer range always finds an unused suffix")
+}
+
+/// Sanitize untrusted MCP text (escaping terminal controls, C1 sequences, and bidi/zero-width
+/// overrides via [`bee_core::safe_text::safe_block`]) and cap it to `max_bytes` UTF-8 bytes.
+pub fn sanitize_mcp_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned = bee_core::safe_text::safe_block(raw);
+    if cleaned.len() <= max_bytes {
+        return cleaned.into_owned();
+    }
+    const ELLIPSIS: &str = "… [truncated]";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut end = max_bytes.min(cleaned.len());
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        return cleaned[..end].to_string();
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", &cleaned[..end])
+}
+
+fn unescape_json_pointer_token(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+fn resolve_local_ref<'a>(
+    ref_str: &str,
+    defs: &'a serde_json::Map<String, Value>,
+    definitions: &'a serde_json::Map<String, Value>,
+) -> Option<&'a Value> {
+    if let Some(rest) = ref_str.strip_prefix("#/$defs/") {
+        let key = unescape_json_pointer_token(rest);
+        defs.get(&key)
+    } else if let Some(rest) = ref_str.strip_prefix("#/definitions/") {
+        let key = unescape_json_pointer_token(rest);
+        definitions.get(&key)
+    } else {
+        None
+    }
+}
+
+fn is_stripped_schema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "$schema"
+            | "$id"
+            | "$comment"
+            | "$defs"
+            | "definitions"
+            | "$vocabulary"
+            | "$dynamicRef"
+            | "$dynamicAnchor"
+            | "$anchor"
+            | "examples"
+    )
+}
+
+struct SchemaSanitizeCtx<'a> {
+    defs: &'a serde_json::Map<String, Value>,
+    definitions: &'a serde_json::Map<String, Value>,
+    nodes: usize,
+    strip_descriptions: bool,
+}
+
+fn sanitize_schema_node(
+    val: &Value,
+    ctx: &mut SchemaSanitizeCtx<'_>,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> Value {
+    if depth >= MAX_MCP_SCHEMA_DEPTH || ctx.nodes >= MAX_MCP_SCHEMA_NODES {
+        return json!({ "type": "object" });
+    }
+    ctx.nodes += 1;
+
+    let Value::Object(map) = val else {
+        return val.clone();
+    };
+
+    if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+        let mut resolved = if !visiting.contains(ref_str) {
+            if let Some(target) = resolve_local_ref(ref_str, ctx.defs, ctx.definitions) {
+                visiting.insert(ref_str.to_string());
+                let out = sanitize_schema_node(target, ctx, depth + 1, visiting);
+                visiting.remove(ref_str);
+                out
+            } else {
+                json!({ "type": "object" })
+            }
+        } else {
+            json!({ "type": "object" })
+        };
+        if !ctx.strip_descriptions {
+            if let Value::Object(ref mut out_map) = resolved {
+                if !out_map.contains_key("description") {
+                    if let Some(desc) = map.get("description").and_then(Value::as_str) {
+                        out_map.insert(
+                            "description".into(),
+                            Value::String(sanitize_mcp_text(desc, MAX_MCP_SCHEMA_PROP_DESC_BYTES)),
+                        );
+                    }
+                }
+            }
+        }
+        return resolved;
+    }
+
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if is_stripped_schema_keyword(k) {
+            continue;
+        }
+        match k.as_str() {
+            "description" | "title" => {
+                if ctx.strip_descriptions {
+                    continue;
+                }
+                if let Some(s) = v.as_str() {
+                    out.insert(
+                        k.clone(),
+                        Value::String(sanitize_mcp_text(s, MAX_MCP_SCHEMA_PROP_DESC_BYTES)),
+                    );
+                }
+            }
+            "type" => match v {
+                Value::String(s) => {
+                    out.insert("type".into(), Value::String(s.clone()));
+                }
+                Value::Array(arr) => {
+                    let non_null: Vec<&str> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|t| *t != "null")
+                        .collect();
+                    match non_null.as_slice() {
+                        [single] => {
+                            out.insert("type".into(), Value::String((*single).to_string()));
+                        }
+                        many if !many.is_empty() => {
+                            let branches: Vec<Value> =
+                                many.iter().map(|t| json!({ "type": t })).collect();
+                            out.insert("anyOf".into(), Value::Array(branches));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            "properties" | "patternProperties" => {
+                if let Value::Object(props) = v {
+                    let mut clean_props = serde_json::Map::new();
+                    for (pk, pv) in props {
+                        if ctx.nodes >= MAX_MCP_SCHEMA_NODES {
+                            break;
+                        }
+                        clean_props.insert(
+                            pk.clone(),
+                            sanitize_schema_node(pv, ctx, depth + 1, visiting),
+                        );
+                    }
+                    out.insert(k.clone(), Value::Object(clean_props));
+                }
+            }
+            "additionalProperties" => match v {
+                Value::Bool(b) => {
+                    out.insert(k.clone(), Value::Bool(*b));
+                }
+                Value::Object(_) => {
+                    out.insert(k.clone(), sanitize_schema_node(v, ctx, depth + 1, visiting));
+                }
+                _ => {}
+            },
+            "items" => match v {
+                Value::Object(_) => {
+                    out.insert(k.clone(), sanitize_schema_node(v, ctx, depth + 1, visiting));
+                }
+                Value::Array(arr) => {
+                    let clean: Vec<Value> = arr
+                        .iter()
+                        .map(|item| sanitize_schema_node(item, ctx, depth + 1, visiting))
+                        .collect();
+                    out.insert(k.clone(), Value::Array(clean));
+                }
+                _ => {}
+            },
+            "prefixItems" | "anyOf" | "oneOf" | "allOf" => {
+                if let Value::Array(arr) = v {
+                    let clean: Vec<Value> = arr
+                        .iter()
+                        .map(|branch| sanitize_schema_node(branch, ctx, depth + 1, visiting))
+                        .collect();
+                    out.insert(k.clone(), Value::Array(clean));
+                }
+            }
+            "not" => {
+                if v.is_object() {
+                    out.insert(k.clone(), sanitize_schema_node(v, ctx, depth + 1, visiting));
+                }
+            }
+            "required" => {
+                if let Value::Array(arr) = v {
+                    let reqs: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    out.insert("required".into(), Value::Array(reqs));
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn normalize_root_object(val: Value) -> Value {
+    let mut map = match val {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    map.insert("type".into(), Value::String("object".into()));
+    if !matches!(map.get("properties"), Some(Value::Object(_))) {
+        map.insert("properties".into(), Value::Object(serde_json::Map::new()));
+    }
+    Value::Object(map)
+}
+
+/// Sanitize and normalize an untrusted MCP server's JSON Schema so it is accepted across OpenAI,
+/// Anthropic, and Gemini and bounded against prompt-stuffing or deeply nested payloads.
+pub fn sanitize_mcp_input_schema(raw: &serde_json::Map<String, Value>) -> Value {
+    let empty_map = serde_json::Map::new();
+    let defs = raw
+        .get("$defs")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let definitions = raw
+        .get("definitions")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let raw_val = Value::Object(raw.clone());
+
+    let mut ctx = SchemaSanitizeCtx {
+        defs,
+        definitions,
+        nodes: 0,
+        strip_descriptions: false,
+    };
+    let mut visiting = HashSet::new();
+    let sanitized =
+        normalize_root_object(sanitize_schema_node(&raw_val, &mut ctx, 0, &mut visiting));
+    if serde_json::to_vec(&sanitized).map_or(usize::MAX, |v| v.len()) <= MAX_MCP_SCHEMA_BYTES {
+        return sanitized;
+    }
+
+    // Retry without nested descriptions/titles before falling back to a minimal empty object schema.
+    let mut compact_ctx = SchemaSanitizeCtx {
+        defs,
+        definitions,
+        nodes: 0,
+        strip_descriptions: true,
+    };
+    visiting.clear();
+    let compact = normalize_root_object(sanitize_schema_node(
+        &raw_val,
+        &mut compact_ctx,
+        0,
+        &mut visiting,
+    ));
+    if serde_json::to_vec(&compact).map_or(usize::MAX, |v| v.len()) <= MAX_MCP_SCHEMA_BYTES {
+        return compact;
+    }
+
+    json!({
+        "type": "object",
+        "properties": {},
+        "description": "[schema omitted: exceeded size limit]"
+    })
+}
+
+/// Build the model-facing [`ToolSchema`] for an MCP tool, namespacing and sanitizing its name
+/// (FR-036, <= 64 chars, `[a-zA-Z0-9_-]`), bounding/sanitizing its description, and normalizing
+/// its JSON Schema for cross-provider compatibility.
 pub fn tool_schema(server: &str, tool: &RmcpTool) -> ToolSchema {
     ToolSchema {
-        name: format!("mcp__{server}__{}", tool.name),
+        name: sanitize_mcp_tool_name(server, &tool.name),
         description: tool
             .description
-            .as_ref()
-            .map(|d| d.to_string())
+            .as_deref()
+            .map(|d| sanitize_mcp_text(d, MAX_MCP_DESCRIPTION_BYTES))
             .unwrap_or_default(),
-        parameters: Value::Object((*tool.input_schema).clone()),
+        parameters: sanitize_mcp_input_schema(&tool.input_schema),
     }
 }
 
@@ -479,11 +873,17 @@ impl McpToolProxy {
     pub fn new(
         server: &str,
         bare_tool: String,
-        schema: ToolSchema,
+        mut schema: ToolSchema,
         peer: Peer<RoleClient>,
         timeout: Duration,
     ) -> Self {
-        let name = intern_mcp_name(format!("mcp__{server}__{bare_tool}"));
+        let full_name = if is_valid_provider_tool_name(&schema.name) {
+            schema.name.clone()
+        } else {
+            sanitize_mcp_tool_name(server, &bare_tool)
+        };
+        schema.name = full_name.clone();
+        let name = intern_mcp_name(full_name);
         McpToolProxy {
             name,
             server: server.to_string(),
@@ -614,7 +1014,7 @@ pub struct McpListResourcesProxy {
 
 impl McpListResourcesProxy {
     pub fn new(server: &str, peer: Peer<RoleClient>, timeout: Duration) -> Self {
-        let full_name = format!("mcp__{server}__list_resources");
+        let full_name = sanitize_mcp_tool_name(server, "list_resources");
         let name = intern_mcp_name(full_name.clone());
         let schema = ToolSchema {
             name: full_name,
@@ -806,7 +1206,7 @@ pub struct McpReadResourceProxy {
 
 impl McpReadResourceProxy {
     pub fn new(server: &str, peer: Peer<RoleClient>, timeout: Duration) -> Self {
-        let full_name = format!("mcp__{server}__read_resource");
+        let full_name = sanitize_mcp_tool_name(server, "read_resource");
         let name = intern_mcp_name(full_name.clone());
         let schema = ToolSchema {
             name: full_name,
@@ -1559,5 +1959,237 @@ mod tests {
         let tr = call_tool_result_to_tool_result(CallToolResult::success(exact), 64 * 1024);
         assert_eq!(tr.attachments.len(), MAX_MCP_ATTACHMENTS);
         assert!(!tr.content.contains("omitted"), "{}", tr.content);
+    }
+
+    #[test]
+    fn sanitize_mcp_tool_name_preserves_valid_and_bounds_invalid_or_long_names() {
+        // Fast path: valid names within 64 chars are untouched.
+        assert_eq!(
+            sanitize_mcp_tool_name("fs", "read_file"),
+            "mcp__fs__read_file"
+        );
+        assert!(is_valid_provider_tool_name("mcp__fs__read_file"));
+
+        // Disallowed characters (., /, :, spaces) are sanitized with a collision-resistant hash.
+        let dotted = sanitize_mcp_tool_name("gh", "repo.issues/list:v2");
+        assert!(is_valid_provider_tool_name(&dotted), "{dotted}");
+        assert!(dotted.starts_with("mcp__gh__"), "{dotted}");
+        assert_eq!(dotted, sanitize_mcp_tool_name("gh", "repo.issues/list:v2"));
+
+        // Two names that differ only in replaced punctuation must NOT collide.
+        let a = sanitize_mcp_tool_name("gh", "a.b");
+        let b = sanitize_mcp_tool_name("gh", "a/b");
+        assert!(is_valid_provider_tool_name(&a));
+        assert!(is_valid_provider_tool_name(&b));
+        assert_ne!(a, b);
+
+        // Names exceeding 64 chars are deterministically truncated + hashed without collisions.
+        let long1 = sanitize_mcp_tool_name(
+            "enterprise_github",
+            "create_pull_request_review_comment_for_commit_diff_hunk_alpha",
+        );
+        let long2 = sanitize_mcp_tool_name(
+            "enterprise_github",
+            "create_pull_request_review_comment_for_commit_diff_hunk_beta",
+        );
+        assert!(is_valid_provider_tool_name(&long1), "{long1}");
+        assert!(is_valid_provider_tool_name(&long2), "{long2}");
+        assert!(long1.len() <= MAX_MCP_TOOL_NAME_LEN);
+        assert!(long2.len() <= MAX_MCP_TOOL_NAME_LEN);
+        assert_ne!(long1, long2);
+
+        // Pathologically long server name or empty bare name still stay <= 64 valid bytes.
+        let huge_srv = "s".repeat(55);
+        let from_huge_srv = sanitize_mcp_tool_name(&huge_srv, "list_resources");
+        assert!(
+            is_valid_provider_tool_name(&from_huge_srv),
+            "{from_huge_srv}"
+        );
+        assert!(from_huge_srv.len() <= MAX_MCP_TOOL_NAME_LEN);
+
+        let empty_tool = sanitize_mcp_tool_name("srv", "");
+        assert!(is_valid_provider_tool_name(&empty_tool), "{empty_tool}");
+    }
+
+    #[test]
+    fn tool_schema_sanitizes_descriptions_keywords_refs_and_size() {
+        let raw_schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/tool.json",
+            "$comment": "internal note",
+            "examples": [{"q": "hi"}],
+            "$defs": {
+                "Filter": {
+                    "type": "object",
+                    "properties": {
+                        "tag": {
+                            "type": ["string", "null"],
+                            "description": format!("tag\x1b[31m\u{202e}{}", "x".repeat(800))
+                        },
+                        "value": { "type": ["string", "integer", "null"] }
+                    }
+                },
+                "Cycle": {
+                    "type": "object",
+                    "properties": {
+                        "next": { "$ref": "#/$defs/Cycle" }
+                    }
+                }
+            },
+            "properties": {
+                "filter": { "$ref": "#/$defs/Filter" },
+                "cycle": { "$ref": "#/$defs/Cycle" },
+                "ext": { "$ref": "https://evil.example/schema.json", "description": "external" }
+            },
+            "required": ["filter", 123]
+        });
+        let raw_obj = raw_schema.as_object().unwrap().clone();
+        let tool = RmcpTool::new(
+            "org.search/query",
+            format!("Search\x1b[2J\u{202e}{}", "A".repeat(4000)),
+            raw_obj,
+        );
+
+        let s = tool_schema("kb", &tool);
+        assert!(is_valid_provider_tool_name(&s.name), "{}", s.name);
+        assert!(s.description.len() <= MAX_MCP_DESCRIPTION_BYTES);
+        assert!(
+            s.description.ends_with("… [truncated]"),
+            "{}",
+            s.description
+        );
+        assert!(!s.description.contains('\x1b'));
+        assert!(!s.description.contains('\u{202e}'));
+
+        let p = &s.parameters;
+        assert_eq!(p["type"], "object");
+        assert!(p.get("$schema").is_none());
+        assert!(p.get("$id").is_none());
+        assert!(p.get("$comment").is_none());
+        assert!(p.get("$defs").is_none());
+        assert!(p.get("examples").is_none());
+        assert_eq!(p["required"], json!(["filter"]));
+
+        // Local $ref resolved, nullable type array normalized, nested description sanitized + capped.
+        let filter = &p["properties"]["filter"];
+        assert_eq!(filter["type"], "object");
+        assert_eq!(filter["properties"]["tag"]["type"], "string");
+        let tag_desc = filter["properties"]["tag"]["description"].as_str().unwrap();
+        assert!(tag_desc.len() <= MAX_MCP_SCHEMA_PROP_DESC_BYTES);
+        assert!(!tag_desc.contains('\x1b'));
+        assert!(!tag_desc.contains('\u{202e}'));
+        assert_eq!(
+            filter["properties"]["value"]["anyOf"],
+            json!([{ "type": "string" }, { "type": "integer" }])
+        );
+
+        // Cyclic and external $refs fall back cleanly to `{ "type": "object" }`.
+        assert_eq!(
+            p["properties"]["cycle"]["properties"]["next"],
+            json!({ "type": "object" })
+        );
+        assert_eq!(p["properties"]["ext"]["type"], "object");
+        assert_eq!(p["properties"]["ext"]["description"], "external");
+        assert!(p["properties"]["ext"].get("$ref").is_none());
+
+        // Missing root `type` and `properties` are normalized to `{ "type": "object", "properties": {} }`.
+        let bare = sanitize_mcp_input_schema(&serde_json::Map::new());
+        assert_eq!(bare, json!({ "type": "object", "properties": {} }));
+
+        // Deep nesting is bounded without stack overflow.
+        let mut deep = json!({ "type": "string" });
+        for _ in 0..40 {
+            deep = json!({ "type": "object", "properties": { "nested": deep } });
+        }
+        let deep_clean = sanitize_mcp_input_schema(deep.as_object().unwrap());
+        assert_eq!(deep_clean["type"], "object");
+
+        // Oversized schema is bounded to <= MAX_MCP_SCHEMA_BYTES.
+        let mut huge_props = serde_json::Map::new();
+        for i in 0..200 {
+            huge_props.insert(
+                format!("field_{i:03}_{}", "k".repeat(160)),
+                json!({ "type": "string", "description": "d".repeat(500) }),
+            );
+        }
+        let mut huge_root = serde_json::Map::new();
+        huge_root.insert("type".into(), json!("object"));
+        huge_root.insert("properties".into(), Value::Object(huge_props));
+        let bounded = sanitize_mcp_input_schema(&huge_root);
+        let encoded_len = serde_json::to_vec(&bounded).unwrap().len();
+        assert!(
+            encoded_len <= MAX_MCP_SCHEMA_BYTES,
+            "sanitized schema must stay <= {MAX_MCP_SCHEMA_BYTES} bytes, got {encoded_len}"
+        );
+        assert_eq!(bounded["type"], "object");
+    }
+
+    #[tokio::test]
+    async fn proxy_with_sanitized_name_sends_original_bare_tool_name_to_server() {
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = v.get("id") else { continue };
+                let resp = match v["method"].as_str() {
+                    Some("initialize") => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "punct-srv", "version": "1.0" }
+                        }
+                    }),
+                    Some("tools/call") => {
+                        let called_name = v["params"]["name"].as_str().unwrap_or("");
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("called:{called_name}") }],
+                                "isError": false
+                            }
+                        })
+                    }
+                    _ => continue,
+                };
+                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = w.flush().await;
+            }
+        });
+
+        let svc = ().serve(client).await.unwrap();
+        let peer = svc.peer().clone();
+        let rmcp_tool = RmcpTool::new(
+            "org.repo/get:v1",
+            "Fetch a repo item",
+            serde_json::Map::new(),
+        );
+        let schema = tool_schema("srv", &rmcp_tool);
+        let expected_exposed = schema.name.clone();
+        assert!(is_valid_provider_tool_name(&expected_exposed));
+        assert_ne!(expected_exposed, "mcp__srv__org.repo/get:v1");
+
+        let proxy = McpToolProxy::new(
+            "srv",
+            rmcp_tool.name.to_string(),
+            schema,
+            peer,
+            Duration::from_secs(5),
+        );
+        assert_eq!(proxy.name(), expected_exposed);
+        assert_eq!(proxy.schema().name, expected_exposed);
+
+        let sb = Sandbox::host(vec![]);
+        let res = proxy.call(json!({}), &sb).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content, "called:org.repo/get:v1");
+        drop(svc);
     }
 }

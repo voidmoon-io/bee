@@ -25,7 +25,7 @@
 //! - a server that exits keeps its `tgid` entry, so a process that later reuses the pid is filed
 //!   under the server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +47,8 @@ use crate::tools::ToolRegistry;
 use super::config::{McpServerConfig, McpTransport};
 use super::policy::McpPolicy;
 use super::proxy::{
-    is_read_only_annotation, tool_schema, McpListResourcesProxy, McpReadResourceProxy, McpToolProxy,
+    disambiguate_mcp_tool_name, is_read_only_annotation, tool_schema, McpListResourcesProxy,
+    McpReadResourceProxy, McpToolProxy,
 };
 use super::transport::{build_remote_http_client, spawn_stdio_with_stderr, StderrTail};
 
@@ -69,15 +70,21 @@ struct DiscoveredTool {
 /// `tools/list_changed`) and the bridge (which reads it to (re-)register proxies).
 type SharedTools = Arc<Mutex<Vec<DiscoveredTool>>>;
 
-/// Apply `allowed_tools`/`denied_tools` (FR-039) and namespace the surviving schemas (FR-036).
+/// Apply `allowed_tools`/`denied_tools` (FR-039), namespace/sanitize surviving schemas (FR-036),
+/// and disambiguate any colliding sanitized names within this server.
 fn filter_tools(cfg: &McpServerConfig, tools: &[RmcpTool]) -> Vec<DiscoveredTool> {
+    let mut used_names = HashSet::new();
     tools
         .iter()
         .filter(|t| cfg.tool_allowed(&t.name))
-        .map(|t| DiscoveredTool {
-            bare_name: t.name.to_string(),
-            schema: tool_schema(&cfg.name, t),
-            read_only: is_read_only_annotation(t.annotations.as_ref()),
+        .map(|t| {
+            let mut schema = tool_schema(&cfg.name, t);
+            schema.name = disambiguate_mcp_tool_name(&schema.name, &mut used_names);
+            DiscoveredTool {
+                bare_name: t.name.to_string(),
+                schema,
+                read_only: is_read_only_annotation(t.annotations.as_ref()),
+            }
         })
         .collect()
 }
@@ -1081,5 +1088,34 @@ mod tests {
             other => panic!("expected Failed status, got {other:?}"),
         }
         bridge.teardown();
+    }
+
+    #[test]
+    fn filter_tools_disambiguates_duplicate_names_within_provider_length_cap() {
+        let cfg = McpServerConfig {
+            name: "srv".into(),
+            transport: McpTransport::Stdio,
+            command: Some("true".into()),
+            args: vec![],
+            env: Default::default(),
+            url: None,
+            token_env: None,
+            auth: None,
+            oauth: None,
+            allowed_tools: None,
+            denied_tools: None,
+            codemode: false,
+        };
+        let t1 = RmcpTool::new("dup", "first", serde_json::Map::new());
+        let t2 = RmcpTool::new("dup", "second", serde_json::Map::new());
+        let out = filter_tools(&cfg, &[t1, t2]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].schema.name, "mcp__srv__dup");
+        assert_eq!(out[1].schema.name, "mcp__srv__dup_2");
+        assert_eq!(out[0].bare_name, "dup");
+        assert_eq!(out[1].bare_name, "dup");
+        assert!(crate::mcp::proxy::is_valid_provider_tool_name(
+            &out[1].schema.name
+        ));
     }
 }

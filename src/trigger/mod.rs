@@ -24,8 +24,8 @@ pub use runner::{
     WAKE_BACKOFF_BASE_SECS, WAKE_BACKOFF_MAX_SECS,
 };
 pub use scheduler::{
-    load_and_validate_triggers, IncomingWebhookEvent, ManagedTrigger, ShutdownSignals,
-    TriggerEngineEvent, TriggerExecutor, TriggerScheduler,
+    IncomingWebhookEvent, ManagedTrigger, ShutdownSignals, TriggerEngineEvent, TriggerExecutor,
+    TriggerScheduler,
 };
 pub use spec::{ProbeSpec, TriggerMeta, TriggerSpec, WakeSpec, PROBE_ALLOWED_TOOLS};
 pub use store::{

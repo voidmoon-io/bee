@@ -281,8 +281,6 @@ fn ca_bundle_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub use comb::client::write_ca_bundle;
-
 /// The system resolver, with `hosts` answered first. Only a test names hosts (024 T048).
 pub(crate) struct WithHosts<'a> {
     pub system: bee_userspace::SystemResolver,

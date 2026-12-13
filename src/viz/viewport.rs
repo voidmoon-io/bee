@@ -24,10 +24,9 @@ pub struct Viewport {
     /// Columns available to an **inline** render — the chat pane in full-screen, the terminal width
     /// in the inline REPL.
     pub inline_cols: u16,
-    /// Interior width/height of a **panel**, already net of its border. `0` when no panel column
-    /// exists (inline REPL, or a layout too narrow for one).
+    /// Interior width of a **panel**, already net of its border. `0` when no panel column exists
+    /// (inline REPL, or a layout too narrow for one).
     pub panel_cols: u16,
-    pub panel_rows: u16,
     /// How many *additional* panels the column can seat before it overflows.
     pub panel_slots_free: u16,
     /// Ids of the panels currently live — re-rendering one of these needs no free slot.
@@ -47,7 +46,6 @@ impl Viewport {
             rows: 0,
             inline_cols: 0,
             panel_cols: 0,
-            panel_rows: 0,
             panel_slots_free: 0,
             live_panels: Vec::new(),
             full_screen: false,

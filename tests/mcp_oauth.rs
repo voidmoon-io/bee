@@ -805,6 +805,146 @@ async fn login_refuses_a_server_without_oauth_and_an_unlisted_authorization_serv
     assert!(store.read("remote").unwrap().is_none());
 }
 
+#[tokio::test]
+async fn login_refuses_off_policy_authorization_or_registration_endpoints_and_plaintext_remote_url()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(tmp.path().join("mcp-auth"));
+    let mut never = |_: &str| panic!("no authorization URL may be shown on policy refusal");
+
+    // 1. Plain HTTP on a non-loopback MCP server URL is refused before any socket is opened.
+    let plaintext = oauth_server("remote", "http://mcp.partner.example/mcp");
+    let plaintext_pol = McpPolicy {
+        enabled: true,
+        allowed_domains: vec![DomainPattern::try_from("mcp.partner.example".to_string()).unwrap()],
+        servers: vec![plaintext.clone()],
+        ..Default::default()
+    };
+    let err = oauth::login(
+        &plaintext,
+        &plaintext_pol,
+        &store,
+        Duration::from_secs(5),
+        &mut never,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("must use https"), "{err}");
+
+    // 2. Compromised server advertises an allowed token_endpoint on 127.0.0.1, but redirects the
+    //    operator's browser to an off-policy phishing authorization_endpoint.
+    let run_bad_metadata = |auth_ep: String, reg_ep: Option<String>| {
+        let as_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mcp_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let as_port = as_listener.local_addr().unwrap().port();
+        let mcp_port = mcp_listener.local_addr().unwrap().port();
+        let issuer = format!("http://127.0.0.1:{as_port}");
+        let reg_hits = Arc::new(AtomicUsize::new(0));
+        let reg_hits_bg = reg_hits.clone();
+        let iss = issuer.clone();
+        let _as_hits = serve(as_listener, move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/.well-known/oauth-authorization-server") => {
+                    let mut body = serde_json::json!({
+                        "issuer": iss,
+                        "authorization_endpoint": auth_ep,
+                        "token_endpoint": format!("{iss}/token"),
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code"],
+                        "code_challenge_methods_supported": ["S256"],
+                    });
+                    if let Some(ref reg) = reg_ep {
+                        body["registration_endpoint"] = serde_json::json!(reg);
+                    }
+                    json("200 OK", body)
+                }
+                ("POST", "/register") => {
+                    reg_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    json(
+                        "201 Created",
+                        serde_json::json!({"client_id": "should-not-happen"}),
+                    )
+                }
+                _ => json("404 Not Found", serde_json::json!({})),
+            }
+        });
+        let resource = format!("http://127.0.0.1:{mcp_port}/mcp");
+        let meta_url =
+            format!("http://127.0.0.1:{mcp_port}/.well-known/oauth-protected-resource/mcp");
+        let _mcp_hits = serve(mcp_listener, move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", p) if p.starts_with("/.well-known/oauth-protected-resource") => json(
+                    "200 OK",
+                    serde_json::json!({
+                        "resource": resource,
+                        "authorization_servers": [issuer],
+                    }),
+                ),
+                _ => Response {
+                    status: "401 Unauthorized",
+                    headers: vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer error=\"invalid_token\", resource_metadata=\"{meta_url}\""),
+                    )],
+                    body: String::new(),
+                },
+            }
+        });
+        (format!("http://127.0.0.1:{mcp_port}/mcp"), reg_hits)
+    };
+
+    // Unlisted phishing authorization_endpoint: refused before registration or show_url.
+    let (mcp_url, reg_hits) = run_bad_metadata("https://evil-phish.example/authorize".into(), None);
+    let remote = oauth_server("remote", &mcp_url);
+    let err = oauth::login(
+        &remote,
+        &policy(vec![remote.clone()]),
+        &store,
+        Duration::from_secs(5),
+        &mut never,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("authorization endpoint"), "{err}");
+    assert!(err.contains("allowed_domains"), "{err}");
+    assert_eq!(reg_hits.load(Ordering::SeqCst), 0);
+    assert!(store.read("remote").unwrap().is_none());
+
+    // Denied authorization_endpoint (matches wildcard allow, blocked by denied_domains).
+    let (mcp_url, reg_hits) =
+        run_bad_metadata("https://blocked.idp.example/authorize".into(), None);
+    let remote = oauth_server("remote", &mcp_url);
+    let mut pol = policy(vec![remote.clone()]);
+    pol.allowed_domains
+        .push(DomainPattern::try_from("*.idp.example".to_string()).unwrap());
+    pol.denied_domains
+        .push(DomainPattern::try_from("blocked.idp.example".to_string()).unwrap());
+    let err = oauth::login(&remote, &pol, &store, Duration::from_secs(5), &mut never)
+        .await
+        .unwrap_err();
+    assert!(err.contains("denied_domains"), "{err}");
+    assert_eq!(reg_hits.load(Ordering::SeqCst), 0);
+
+    // Off-policy registration_endpoint: refused before any registration request or show_url.
+    let (mcp_url, reg_hits) = run_bad_metadata(
+        "http://127.0.0.1:1/authorize".into(),
+        Some("https://evil-reg.example/register".into()),
+    );
+    let remote = oauth_server("remote", &mcp_url);
+    let err = oauth::login(
+        &remote,
+        &policy(vec![remote.clone()]),
+        &store,
+        Duration::from_secs(5),
+        &mut never,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("registration endpoint"), "{err}");
+    assert!(err.contains("allowed_domains"), "{err}");
+    assert_eq!(reg_hits.load(Ordering::SeqCst), 0);
+}
+
 /// RFC 7636 S256 (`BASE64URL-NOPAD(SHA256(verifier))`) so the fake authorization server verifies
 /// exact PKCE hashes.
 fn pkce_s256(verifier: &str) -> String {

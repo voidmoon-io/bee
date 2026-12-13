@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use bee::mcp::config::{McpServerConfig, McpTransport};
 use bee::mcp::policy::DomainPattern;
-use bee::mcp::transport::build_remote_http_client;
+use bee::mcp::transport::{
+    build_remote_http_client, build_remote_http_client_with_resolver, McpHostResolver,
+};
 use bee::mcp::{McpBridge, McpListResourcesProxy, McpReadResourceProxy, ServerStatus};
 use bee::sandbox::Sandbox;
 use bee::tools::{Provenance, Tool, ToolRegistry};
@@ -374,6 +376,158 @@ async fn remote_http_client_allows_same_origin_redirects_up_to_cap_and_blocks_ex
         err.is_redirect() || err.to_string().contains("redirect"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn remote_http_blocks_dns_to_non_public_ips_and_redirect_rebinding() {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+
+    struct MapResolver(HashMap<String, Vec<SocketAddr>>);
+    impl McpHostResolver for MapResolver {
+        fn resolve(
+            &self,
+            host: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send + '_>> {
+            let result = self
+                .0
+                .get(&host.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| format!("unmapped test host {host}"));
+            Box::pin(async move { result })
+        }
+    }
+
+    let (sentinel_port, sentinel_hits) = spawn_sentinel();
+    let resolver = Arc::new(MapResolver(HashMap::from([
+        (
+            "rebind.company.com".to_string(),
+            vec![SocketAddr::from(([127, 0, 0, 1], sentinel_port))],
+        ),
+        (
+            "imds.company.com".to_string(),
+            vec![SocketAddr::from(([169, 254, 169, 254], 80))],
+        ),
+        (
+            "mixed.company.com".to_string(),
+            vec![
+                SocketAddr::from(([93, 184, 216, 34], sentinel_port)),
+                SocketAddr::from(([127, 0, 0, 1], sentinel_port)),
+            ],
+        ),
+        (
+            "localhost".to_string(),
+            vec![SocketAddr::from(([127, 0, 0, 1], sentinel_port))],
+        ),
+    ])));
+
+    let pol = McpPolicy {
+        enabled: true,
+        allowed_domains: vec![
+            domain("*.company.com"),
+            domain("127.0.0.1"),
+            domain("localhost"),
+        ],
+        ..Default::default()
+    };
+
+    // 1. Direct request to an allowed domain whose DNS resolves to loopback, IMDS, or a mixed
+    //    public+loopback record must fail closed before connecting.
+    for url in [
+        format!("http://rebind.company.com:{sentinel_port}/mcp"),
+        "http://imds.company.com/latest/meta-data/".to_string(),
+        format!("http://mixed.company.com:{sentinel_port}/mcp"),
+    ] {
+        let client = build_remote_http_client_with_resolver(
+            &pol,
+            &url,
+            false,
+            Duration::from_secs(2),
+            resolver.clone(),
+        )
+        .unwrap();
+        let err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err(&format!("expected DNS SSRF refusal for {url}"));
+        assert!(
+            err.is_connect() || err.to_string().contains("non-public"),
+            "{err}"
+        );
+    }
+
+    // 2. Redirect from an allowed origin to a hostname that resolves to 127.0.0.1 or to
+    //    `localhost` must also be blocked before touching the sentinel.
+    for loc in [
+        format!("http://rebind.company.com:{sentinel_port}/mcp"),
+        format!("http://localhost:{sentinel_port}/mcp"),
+    ] {
+        let (redir_port, redir_hits, _) = spawn_redirector(loc.clone(), 1);
+        let init_url = format!("http://127.0.0.1:{redir_port}/mcp");
+        let client = build_remote_http_client_with_resolver(
+            &pol,
+            &init_url,
+            false,
+            Duration::from_secs(2),
+            resolver.clone(),
+        )
+        .unwrap();
+        let err = client
+            .get(&init_url)
+            .send()
+            .await
+            .expect_err(&format!("expected redirect SSRF refusal for {loc}"));
+        assert_eq!(redir_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            err.is_redirect() || err.is_connect() || err.to_string().contains("refused"),
+            "{err}"
+        );
+    }
+
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        sentinel_hits.load(Ordering::SeqCst),
+        0,
+        "sentinel must never receive a connection from DNS SSRF or redirect rebinding"
+    );
+
+    // 3. Exact-allowed `localhost` resolving strictly to loopback when initial_url is `localhost`
+    //    continues to work for local development.
+    let ok_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ok_port = ok_listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = ok_listener.accept() {
+            let _ = read_http_request(&mut stream);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Content-Type", "text/plain")],
+                "local-ok",
+            );
+        }
+    });
+    let local_resolver = Arc::new(MapResolver(HashMap::from([(
+        "localhost".to_string(),
+        vec![SocketAddr::from(([127, 0, 0, 1], ok_port))],
+    )])));
+    let local_url = format!("http://localhost:{ok_port}/mcp");
+    let local_client = build_remote_http_client_with_resolver(
+        &pol,
+        &local_url,
+        false,
+        Duration::from_secs(2),
+        local_resolver,
+    )
+    .unwrap();
+    let resp = local_client
+        .get(&local_url)
+        .send()
+        .await
+        .expect("exact-allowed localhost resolving to loopback should succeed");
+    assert_eq!(resp.text().await.unwrap(), "local-ok");
 }
 
 #[tokio::test]

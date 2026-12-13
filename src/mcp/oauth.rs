@@ -45,6 +45,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::config::McpServerConfig;
 use super::policy::{parsed_url_host, same_origin, McpPolicy};
+use super::transport::{McpHostResolver, PolicyDnsResolver, SystemMcpResolver};
 
 /// Credential file format version.
 const RECORD_VERSION: u32 = 1;
@@ -102,10 +103,14 @@ fn origin_of(url: &Url) -> String {
 /// covers the redirect; a local authorization server is a test or development setup).
 fn is_loopback(url: &Url) -> bool {
     match parsed_url_host(url) {
-        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
-        Some(host) => host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
+        Some(host) => {
+            let norm = bee_core::pattern::normalize_host(host);
+            if norm == "localhost" {
+                return true;
+            }
+            norm.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
         None => false,
     }
 }
@@ -577,12 +582,16 @@ impl CredentialStore for ServerCredentialStore {
 // ---------------------------------------------------------------------------------------------
 
 /// Every HTTP request rmcp's OAuth state machine makes goes through here: the `[mcp]` domain gate
-/// applies to each one, redirects are re-validated per hop and never cross origins (the request may
-/// carry a code, a refresh token, or a client secret), no ambient proxy is used, and — in a session
-/// — nothing but the recorded authorization-server origin is reachable.
+/// applies to each one, non-loopback OAuth requests require HTTPS, DNS resolution rejects
+/// non-public IPs via [`PolicyDnsResolver`], redirects are re-validated per hop and never cross
+/// origins (the request may carry a code, a refresh token, or a client secret), no ambient proxy is
+/// used, and — in a session or after login discovery — nothing but the recorded authorization-server
+/// origin is reachable.
 pub struct PolicyOAuthHttp {
     policy: McpPolicy,
-    only_origin: Option<Url>,
+    only_origin: Mutex<Option<Url>>,
+    origin_anchor: Option<Url>,
+    dns: PolicyDnsResolver,
     follow: reqwest::Client,
     stop: reqwest::Client,
     refused: Mutex<Vec<String>>,
@@ -590,9 +599,32 @@ pub struct PolicyOAuthHttp {
 
 impl PolicyOAuthHttp {
     pub fn new(policy: &McpPolicy, only_origin: Option<Url>) -> Result<Self, String> {
+        Self::with_resolver(policy, only_origin, None, Arc::new(SystemMcpResolver))
+    }
+
+    /// Construct [`PolicyOAuthHttp`] with an optional `origin_anchor` (the configured MCP server
+    /// URL, preventing non-public IP / `localhost` pivots during discovery) and an injectable
+    /// [`McpHostResolver`] for deterministic DNS SSRF tests.
+    pub fn with_resolver(
+        policy: &McpPolicy,
+        only_origin: Option<Url>,
+        origin_anchor: Option<Url>,
+        resolver: Arc<dyn McpHostResolver>,
+    ) -> Result<Self, String> {
+        let initial_host = only_origin
+            .as_ref()
+            .or(origin_anchor.as_ref())
+            .and_then(parsed_url_host)
+            .map(str::to_string);
+        let only_host = only_origin
+            .as_ref()
+            .and_then(parsed_url_host)
+            .map(str::to_string);
+        let dns = PolicyDnsResolver::new(policy.clone(), initial_host, only_host, resolver);
         let redirect_policy = policy.clone();
         let follow = reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::new(dns.clone()))
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -614,6 +646,7 @@ impl PolicyOAuthHttp {
             .map_err(|e| format!("failed to build the OAuth HTTP client: {e}"))?;
         let stop = reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::new(dns.clone()))
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -621,15 +654,30 @@ impl PolicyOAuthHttp {
             .map_err(|e| format!("failed to build the OAuth HTTP client: {e}"))?;
         Ok(PolicyOAuthHttp {
             policy: policy.clone(),
-            only_origin,
+            only_origin: Mutex::new(only_origin),
+            origin_anchor,
+            dns,
             follow,
             stop,
             refused: Mutex::new(Vec::new()),
         })
     }
 
+    /// Pin all subsequent OAuth requests and DNS resolutions through this client to `origin`.
+    pub(crate) fn pin_origin(&self, origin: Url) {
+        if let Some(host) = parsed_url_host(&origin) {
+            self.dns.pin_only_host(host);
+        }
+        *self.only_origin.lock().unwrap_or_else(|e| e.into_inner()) = Some(origin);
+    }
+
     fn check(&self, url: &Url) -> Result<(), String> {
-        if let Some(only) = &self.only_origin {
+        if let Some(only) = self
+            .only_origin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             if !same_origin(only, url) {
                 return Err(format!(
                     "OAuth request to {} refused — a session may contact only the authorization \
@@ -639,12 +687,70 @@ impl PolicyOAuthHttp {
                 ));
             }
         }
-        self.policy.validate_remote_url(url.as_str()).map(|_| ())
+        endpoint("OAuth request", url.as_str())?;
+        self.policy.validate_remote_url(url.as_str())?;
+        if let Some(anchor) = &self.origin_anchor {
+            self.policy
+                .validate_non_public_pivot(anchor, url, "OAuth request")?;
+        }
+        Ok(())
     }
 
     /// Hosts the domain gate refused during this client's lifetime (for a clearer login error).
     fn refused_hosts(&self) -> Vec<String> {
         self.refused.lock().expect("refused lock").clone()
+    }
+
+    async fn execute_request(
+        &self,
+        request: http::Request<Vec<u8>>,
+        redirect_policy: OAuthHttpRedirectPolicy,
+        timeout: Option<Duration>,
+    ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
+        let url = Url::parse(&request.uri().to_string())
+            .map_err(|e| OAuthHttpClientError::new(format!("invalid OAuth URL: {e}")))?;
+        if let Err(reason) = self.check(&url) {
+            if let Some(host) = parsed_url_host(&url) {
+                if self.policy.allow_host(host).is_err() {
+                    let mut refused = self.refused.lock().expect("refused lock");
+                    if !refused.iter().any(|h| h == host) {
+                        refused.push(host.to_string());
+                    }
+                }
+            }
+            return Err(OAuthHttpClientError::new(reason));
+        }
+        let client = match redirect_policy {
+            OAuthHttpRedirectPolicy::Stop => &self.stop,
+            _ => &self.follow,
+        };
+        let mut request = reqwest::Request::try_from(request)
+            .map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
+        *request.timeout_mut() = Some(timeout.unwrap_or(REQUEST_TIMEOUT).min(REQUEST_TIMEOUT));
+        let response = client
+            .execute(request)
+            .await
+            .map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
+        let mut builder = http::Response::builder()
+            .status(response.status())
+            .version(response.version());
+        for (name, value) in response.headers() {
+            builder = builder.header(name, value);
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
+            if chunk.len() > RESPONSE_LIMIT - body.len() {
+                return Err(OAuthHttpClientError::new(format!(
+                    "OAuth response exceeds {RESPONSE_LIMIT} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        builder
+            .body(body)
+            .map_err(|e| OAuthHttpClientError::new(e.to_string()))
     }
 }
 
@@ -657,48 +763,8 @@ impl OAuthHttpClient for PolicyOAuthHttp {
                 timeout,
                 ..
             } = request;
-            let url = Url::parse(&request.uri().to_string())
-                .map_err(|e| OAuthHttpClientError::new(format!("invalid OAuth URL: {e}")))?;
-            if let Err(reason) = self.check(&url) {
-                if let Some(host) = parsed_url_host(&url) {
-                    let mut refused = self.refused.lock().expect("refused lock");
-                    if !refused.iter().any(|h| h == host) {
-                        refused.push(host.to_string());
-                    }
-                }
-                return Err(OAuthHttpClientError::new(reason));
-            }
-            let client = match redirect_policy {
-                OAuthHttpRedirectPolicy::Stop => &self.stop,
-                _ => &self.follow,
-            };
-            let mut request = reqwest::Request::try_from(request)
-                .map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
-            *request.timeout_mut() = Some(timeout.unwrap_or(REQUEST_TIMEOUT).min(REQUEST_TIMEOUT));
-            let response = client
-                .execute(request)
+            self.execute_request(request, redirect_policy, timeout)
                 .await
-                .map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
-            let mut builder = http::Response::builder()
-                .status(response.status())
-                .version(response.version());
-            for (name, value) in response.headers() {
-                builder = builder.header(name, value);
-            }
-            let mut body = Vec::new();
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| OAuthHttpClientError::new(e.to_string()))?;
-                if chunk.len() > RESPONSE_LIMIT - body.len() {
-                    return Err(OAuthHttpClientError::new(format!(
-                        "OAuth response exceeds {RESPONSE_LIMIT} bytes"
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            builder
-                .body(body)
-                .map_err(|e| OAuthHttpClientError::new(e.to_string()))
         })
     }
 }
@@ -736,6 +802,37 @@ fn endpoint(kind: &str, value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Validate a discovered or generated OAuth endpoint URL against HTTPS/credential rules,
+/// `[mcp]` allow/deny domain policy, and non-public IP / `localhost` pivot restrictions.
+fn validate_oauth_endpoint(
+    policy: &McpPolicy,
+    mcp_url: &Url,
+    kind: &str,
+    raw: &str,
+) -> Result<Url, String> {
+    let parsed = endpoint(kind, raw)?;
+    let host =
+        parsed_url_host(&parsed).ok_or_else(|| format!("invalid {kind} {raw:?}: missing host"))?;
+    policy
+        .validate_remote_url(parsed.as_str())
+        .map_err(|reason| {
+            if reason.contains("denylist") {
+                format!(
+                    "the {kind} {} is refused by [mcp] denied_domains ({reason})",
+                    origin_of(&parsed)
+                )
+            } else {
+                format!(
+                "the {kind} {} is not in [mcp] allowed_domains; add {host} so bee can sign in and \
+                 refresh tokens",
+                origin_of(&parsed)
+            )
+            }
+        })?;
+    policy.validate_non_public_pivot(mcp_url, &parsed, kind)?;
+    Ok(parsed)
+}
+
 /// Sign in to `cfg` interactively. Operator-only: reached from `bee mcp login`, never from a
 /// session. `show_url` presents the authorization URL (open a browser, print it, or — in tests —
 /// drive the flow); the redirect is then awaited on a single-use loopback listener for up to
@@ -754,6 +851,7 @@ pub async fn login(
         ));
     }
     let url = canonical_url(cfg.url.as_deref().unwrap_or(""))?;
+    endpoint("MCP server URL", url.as_str())?;
     policy.validate_remote_url(url.as_str())?;
 
     // Bind first, so the redirect URI registered and sent is the one that will answer.
@@ -766,7 +864,12 @@ pub async fn login(
         .port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-    let http = Arc::new(PolicyOAuthHttp::new(policy, None)?);
+    let http = Arc::new(PolicyOAuthHttp::with_resolver(
+        policy,
+        None,
+        Some(url.clone()),
+        Arc::new(SystemMcpResolver),
+    )?);
     let mut manager = AuthorizationManager::new_with_oauth_http_client(url.as_str(), http.clone())
         .await
         .map_err(auth_failure)?;
@@ -791,19 +894,17 @@ pub async fn login(
             refused.join(", ")
         ));
     }
-    let token_endpoint = endpoint("token endpoint", &metadata.token_endpoint)?;
-    endpoint("authorization endpoint", &metadata.authorization_endpoint)?;
+    let token_endpoint =
+        validate_oauth_endpoint(policy, &url, "token endpoint", &metadata.token_endpoint)?;
+    validate_oauth_endpoint(
+        policy,
+        &url,
+        "authorization endpoint",
+        &metadata.authorization_endpoint,
+    )?;
     if let Some(reg) = &metadata.registration_endpoint {
-        endpoint("registration endpoint", reg)?;
+        validate_oauth_endpoint(policy, &url, "registration endpoint", reg)?;
     }
-    let token_host = parsed_url_host(&token_endpoint).unwrap_or_default();
-    policy.allow_host(token_host).map_err(|_| {
-        format!(
-            "the authorization server {} is not in [mcp] allowed_domains; add {token_host} so \
-             bee can sign in and refresh tokens",
-            origin_of(&token_endpoint)
-        )
-    })?;
     let authorization_server = origin_of(&token_endpoint);
     manager.set_metadata(metadata.clone());
 
@@ -853,6 +954,7 @@ pub async fn login(
         .get_authorization_url(&scope_refs)
         .await
         .map_err(auth_failure)?;
+    validate_oauth_endpoint(policy, &url, "authorization URL", &auth_url)?;
     let expected_state = Url::parse(&auth_url)
         .ok()
         .and_then(|u| {
@@ -871,6 +973,9 @@ pub async fn login(
     .await
     .map_err(|_| format!("no sign-in completed within {}s", wait.as_secs()))??;
 
+    // Lock the HTTP client and DNS resolver to the pinned authorization-server origin before
+    // exchanging the authorization code, PKCE verifier, and client secret.
+    http.pin_origin(token_endpoint);
     manager
         .exchange_code_for_token_with_issuer(
             &callback.code,
@@ -1054,6 +1159,8 @@ pub async fn session_client(
     };
     let store = AuthStore::new(auth_dir);
     let url = canonical_url(cfg.url.as_deref().unwrap_or(""))?;
+    endpoint("MCP server URL", url.as_str())?;
+    policy.validate_remote_url(url.as_str())?;
     let record = match store.lookup(&cfg.name, &url) {
         Ok(Lookup::Present(r)) if r.credentials.is_some() => r,
         Ok(Lookup::Present(_)) | Ok(Lookup::Missing) => {
@@ -1085,8 +1192,16 @@ pub async fn session_client(
             record.authorization_server
         )
     })?;
+    policy
+        .validate_non_public_pivot(&url, &token_endpoint, "stored token endpoint")
+        .map_err(|e| format!("{e} — {hint}"))?;
 
-    let oauth_http = Arc::new(PolicyOAuthHttp::new(policy, Some(as_origin))?);
+    let oauth_http = Arc::new(PolicyOAuthHttp::with_resolver(
+        policy,
+        Some(as_origin),
+        Some(url.clone()),
+        Arc::new(SystemMcpResolver),
+    )?);
     let mut manager = AuthorizationManager::new_with_oauth_http_client(url.as_str(), oauth_http)
         .await
         .map_err(auth_failure)?;
@@ -1460,6 +1575,8 @@ mod tests {
             allowed_domains: vec![
                 super::super::policy::DomainPattern::try_from("auth.example".to_string()).unwrap(),
                 super::super::policy::DomainPattern::try_from("evil.example".to_string()).unwrap(),
+                super::super::policy::DomainPattern::try_from("127.0.0.1".to_string()).unwrap(),
+                super::super::policy::DomainPattern::try_from("localhost".to_string()).unwrap(),
             ],
             ..Default::default()
         };
@@ -1475,11 +1592,115 @@ mod tests {
         assert!(http
             .check(&Url::parse("https://auth.example:8443/token").unwrap())
             .is_err());
-        // The domain gate applies even without an origin restriction.
-        let login = PolicyOAuthHttp::new(&policy, None).unwrap();
+        // Plain HTTP on a non-loopback OAuth endpoint is refused even if allowed_domains lists it.
+        let login = PolicyOAuthHttp::with_resolver(
+            &policy,
+            None,
+            Some(Url::parse("https://auth.example/mcp").unwrap()),
+            Arc::new(SystemMcpResolver),
+        )
+        .unwrap();
         assert!(login
+            .check(&Url::parse("http://auth.example/token").unwrap())
+            .unwrap_err()
+            .contains("must use https"));
+        // Pivoting from a public MCP server to loopback/non-public IP is refused even when
+        // 127.0.0.1 and localhost are in allowed_domains.
+        assert!(login
+            .check(&Url::parse("http://127.0.0.1:8080/token").unwrap())
+            .unwrap_err()
+            .contains("non-public IP"));
+        assert!(login
+            .check(&Url::parse("http://localhost:8080/token").unwrap())
+            .unwrap_err()
+            .contains("loopback host"));
+        // Pinning the origin locks down all subsequent requests.
+        login.pin_origin(Url::parse("https://auth.example/token").unwrap());
+        assert!(login
+            .check(&Url::parse("https://evil.example/token").unwrap())
+            .is_err());
+        assert!(login
+            .check(&Url::parse("https://auth.example/token").unwrap())
+            .is_ok());
+        // The domain gate applies even without an origin restriction.
+        let unpinned = PolicyOAuthHttp::new(&policy, None).unwrap();
+        assert!(unpinned
             .check(&Url::parse("https://not-allowed.example/x").unwrap())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn oauth_http_blocks_dns_to_loopback_and_metadata_ips() {
+        use std::net::{SocketAddr, TcpListener};
+        use std::sync::atomic::AtomicUsize;
+
+        struct StaticResolver(Vec<SocketAddr>);
+        impl McpHostResolver for StaticResolver {
+            fn resolve(
+                &self,
+                _host: &str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>, String>> + Send + '_>,
+            > {
+                let addrs = self.0.clone();
+                Box::pin(async move { Ok(addrs) })
+            }
+        }
+
+        let sentinel = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = sentinel.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let _ = sentinel.set_nonblocking(true);
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if sentinel.accept().is_ok() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let policy = McpPolicy {
+            enabled: true,
+            allowed_domains: vec![super::super::policy::DomainPattern::try_from(
+                "*.partner.example".to_string(),
+            )
+            .unwrap()],
+            ..Default::default()
+        };
+        let http = PolicyOAuthHttp::with_resolver(
+            &policy,
+            None,
+            Some(Url::parse("https://mcp.partner.example/mcp").unwrap()),
+            Arc::new(StaticResolver(vec![SocketAddr::from((
+                [127, 0, 0, 1],
+                port,
+            ))])),
+        )
+        .unwrap();
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!(
+                "https://rebind.partner.example:{port}/.well-known/oauth-authorization-server"
+            ))
+            .body(Vec::new())
+            .unwrap();
+        let err = http
+            .execute_request(
+                req,
+                OAuthHttpRedirectPolicy::Follow,
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap_err();
+        let _ = handle.join();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "OAuth HTTP client must never connect to a DNS-resolved loopback IP ({err})"
+        );
     }
 
     #[test]

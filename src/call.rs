@@ -1094,7 +1094,9 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
                         },
                     )
                     .await;
-                    outcome.result = done.result;
+                    // The report replaces the call's dispatched result, and with it that result's
+                    // receipt: record the report itself, so it survives elision (#201).
+                    outcome.result = registry.receipt_report(tc, done.result).await;
                     outcome.delegation = Some(Box::new(done.record));
                 }
                 None => {

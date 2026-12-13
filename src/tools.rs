@@ -1281,7 +1281,27 @@ impl ToolRegistry {
             .ok();
         let result = self.dispatch_streaming(call, sandbox, sink).await;
         #[cfg(feature = "findings")]
-        let result = if let Some(store) = self
+        let result = self.record_receipt(call, result, started_at).await;
+        if let Some(key) = idempotency_key.as_deref() {
+            if !result.is_error {
+                self.idempotency.record(&call.name, key, &result);
+            }
+        }
+        result
+    }
+
+    /// Record `result` of `call` as an evidence receipt and put its banner on it, when this session
+    /// keeps evidence; otherwise `result` unchanged. A delegation's report replaces the `task`
+    /// call's result after dispatch, so the call lifecycle records it again here (#201): the model
+    /// can then re-read an elided report with `receipt_get`.
+    #[cfg(feature = "findings")]
+    pub(crate) async fn record_receipt(
+        &self,
+        call: &ToolCall,
+        result: ToolResult,
+        started_at: Option<String>,
+    ) -> ToolResult {
+        if let Some(store) = self
             .deps
             .evidence
             .as_ref()
@@ -1326,8 +1346,8 @@ impl ToolRegistry {
                     let mut result = result;
                     result.content = format!(
                         "[bee] no evidence receipt was recorded for this result ({error}); it \
-                         cannot be cited as evidence. The call itself ran: do not retry it on this \
-                         account.\n{}",
+                     cannot be cited as evidence. The call itself ran: do not retry it on this \
+                     account.\n{}",
                         result.content
                     );
                     result
@@ -1336,8 +1356,8 @@ impl ToolRegistry {
                     let mut result = result;
                     result.content = format!(
                         "[bee] no evidence receipt was recorded for this result ({error}); it \
-                         cannot be cited as evidence. The call itself ran: do not retry it on this \
-                         account.\n{}",
+                     cannot be cited as evidence. The call itself ran: do not retry it on this \
+                     account.\n{}",
                         result.content
                     );
                     result
@@ -1345,13 +1365,21 @@ impl ToolRegistry {
             }
         } else {
             result
-        };
-        if let Some(key) = idempotency_key.as_deref() {
-            if !result.is_error {
-                self.idempotency.record(&call.name, key, &result);
-            }
         }
-        result
+    }
+
+    /// [`record_receipt`](Self::record_receipt) for a delegation's report, which has no start
+    /// time of its own here; a no-op in a build without evidence.
+    pub(crate) async fn receipt_report(&self, call: &ToolCall, result: ToolResult) -> ToolResult {
+        #[cfg(feature = "findings")]
+        {
+            self.record_receipt(call, result, None).await
+        }
+        #[cfg(not(feature = "findings"))]
+        {
+            let _ = call;
+            result
+        }
     }
 
     #[cfg_attr(not(feature = "findings"), allow(dead_code))]

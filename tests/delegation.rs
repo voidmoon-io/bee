@@ -90,6 +90,8 @@ struct Setup {
     _root: tempfile::TempDir,
     agents: Arc<SkillRegistry>,
     work: PathBuf,
+    /// Where the parent records evidence receipts, when the case keeps them.
+    evidence: Option<PathBuf>,
 }
 
 fn setup(front: &str) -> Setup {
@@ -105,6 +107,7 @@ fn setup(front: &str) -> Setup {
         _root: root,
         agents,
         work,
+        evidence: None,
     }
 }
 
@@ -143,6 +146,10 @@ async fn run_with(
     }));
     registry.register("task").unwrap();
     registry.register("read_file").unwrap();
+    #[cfg(feature = "findings")]
+    if let Some(dir) = &s.evidence {
+        registry.enable_evidence(bee::evidence::EvidenceStore::new(dir.clone(), "parent"));
+    }
     let mut sb = Sandbox::host(Vec::new());
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
@@ -247,6 +254,49 @@ async fn a_delegation_returns_the_childs_report_and_keeps_its_calls_to_itself() 
         "{:?}",
         r.lines
     );
+}
+
+// #201: in a session that keeps evidence, the parent's report is itself receipted, so once the
+// context elides it the model can re-read it, and the elision stub keeps how the child ended.
+#[cfg(feature = "findings")]
+#[tokio::test]
+async fn a_delegation_report_is_receipted_and_its_stub_keeps_the_headline() {
+    let mut s = setup("tools: [read_file]\nturn-limit: 4\n");
+    let evidence = s._root.path().join("evidence");
+    s.evidence = Some(evidence.clone());
+    let bugs = s.work.join("bugs.txt");
+    let r = run(
+        &s,
+        vec![
+            turn(vec![task("p1", "reader")]),
+            turn(vec![call("c1", "read_file", json!({"path": bugs}))]),
+            turn(vec![finish("c2", "There are 3 bugs.")]),
+            text("The subagent found 3 bugs."),
+        ],
+        open_policy(),
+        delegation(&s),
+    )
+    .await;
+    let rec = &r.t.turns[0].calls[0];
+    let id = rec
+        .result
+        .receipt_id
+        .as_deref()
+        .expect("the report carries a receipt");
+    let store = bee::evidence::EvidenceStore::new(evidence, "reviewer");
+    let saved = store.get(id).unwrap().result.content;
+    assert!(saved.contains("subagent 'reader' — completed"), "{saved}");
+    assert!(saved.contains("There are 3 bugs."), "{saved}");
+
+    // The stub built for the report as the model sees it (banner first) once it is elided.
+    let stub =
+        bee::context::compact::CallNote::from_message("task", &rec.result.content, false, &[])
+            .stub();
+    assert!(
+        stub.contains("; report began: subagent 'reader' — completed (2 turns)"),
+        "{stub}"
+    );
+    assert!(stub.contains(id), "{stub}");
 }
 
 // The record round-trips, and a session that never delegates serializes no delegation field.
@@ -621,6 +671,7 @@ async fn one_sibling_refused_does_not_stop_the_others() {
     let s = Setup {
         agents: Arc::new(SkillRegistry::discover(&[skills])),
         work: root.path().to_path_buf(),
+        evidence: None,
         _root: root,
     };
     let r = run(

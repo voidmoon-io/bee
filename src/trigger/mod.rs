@@ -16,12 +16,15 @@ pub mod validate;
 pub mod webhook;
 
 pub use cron::CronSchedule;
-pub use probe::{run_probe, ProbeError, ProbeResult, ProbeRunConfig, ProbeToolCall, ProbeVerdict};
+pub use probe::{
+    run_probe, run_probe_with_hooks, ProbeError, ProbeResult, ProbeRunConfig, ProbeToolCall,
+    ProbeVerdict,
+};
 pub use runner::{
     build_wake_envelope, busy_report, check_schedule_due, execute_workflow_wake, record_tick_error,
-    schedule_skip_report, tick, tick_locked, try_lock_tick, wake_backoff_secs, TickErrorRecord,
-    TickLock, TickOptions, TickOutcome, TickReport, WakeContext, WakeOutcome,
-    WAKE_BACKOFF_BASE_SECS, WAKE_BACKOFF_MAX_SECS,
+    schedule_skip_report, tick, tick_locked, tick_locked_with_hooks, try_lock_tick,
+    wake_backoff_secs, TickErrorRecord, TickLock, TickOptions, TickOutcome, TickReport,
+    WakeContext, WakeOutcome, WAKE_BACKOFF_BASE_SECS, WAKE_BACKOFF_MAX_SECS,
 };
 pub use scheduler::{
     IncomingWebhookEvent, ManagedTrigger, ShutdownSignals, TriggerEngineEvent, TriggerExecutor,
@@ -33,8 +36,8 @@ pub use store::{
     TriggerStore, DEFAULT_DLQ_MAX_BYTES, DEFAULT_DLQ_ROTATED_FILES,
 };
 pub use validate::{
-    check_probe_policy_read_only, validate_trigger, validate_trigger_file, ValidateOptions,
-    ValidationReport,
+    check_probe_policy_read_only, load_probe_mcp_policy_confined, resolve_probe_dirs,
+    validate_trigger, validate_trigger_file, ProbeDirs, ValidateOptions, ValidationReport,
 };
 pub use webhook::{
     encode_hex_32, hmac_sha256, ResolvedWebhookConfig, WebhookAuthConfig, WebhookConfig,

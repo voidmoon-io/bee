@@ -728,26 +728,53 @@ pub fn resolve_mcp_config(cwd: &Path, flags: &Flags) -> Result<Option<PathBuf>, 
     Ok(Merged::build(&layers, flags).mcp_config.map(|(p, _)| p))
 }
 
-/// Resolve operator-only `[siem]` configuration across discovered configuration files without
-/// requiring `[provider]` (for deterministic workflow stages requesting `SIEM_TOOLS`, MOON-380).
-pub fn resolve_siem(
-    cwd: &Path,
-    flags: &Flags,
-) -> Result<bee::siem_config::SiemConfig, ResolveError> {
-    let layers = file::discover(cwd, flags.config.as_deref())?;
-    let m = Merged::build(&layers, flags);
-    m.siem.validate().map_err(ResolveError::Siem)?;
-    Ok(m.siem)
+/// Operator-owned execution bounds resolved from discovered configuration files and flags without
+/// requiring `[provider]` (for deterministic-only workflows, `bee workflow run`, and zero-LLM
+/// `bee trigger tick`/`watch`).
+///
+/// Project configuration carrying `[policy] ceiling`, `[sandbox]`, `[siem]`, or `[[hooks.commands]]`
+/// is still refused by [`file::discover`], so an untrusted repository can never weaken operator
+/// bounds.
+#[derive(Debug, Clone, Default)]
+pub struct OperatorBounds {
+    pub ceiling: Option<Policy>,
+    pub ceiling_path: Option<PathBuf>,
+    pub sandbox: Option<bee_userspace::SandboxBackend>,
+    pub hooks: bee::hooks::HooksConfig,
+    pub siem: bee::siem_config::SiemConfig,
 }
 
-/// Resolve `[hooks]` across discovered configuration files without requiring `[provider]`
-/// (for deterministic-only workflows and triggers that still enforce `[[hooks.deny]]` and
-/// operator-only `[[hooks.commands]]`).
-pub fn resolve_hooks(cwd: &Path, flags: &Flags) -> Result<bee::hooks::HooksConfig, ResolveError> {
+/// Resolve operator-owned bounds (`[policy] ceiling`, `[sandbox] backend`, `[hooks]`, `[siem]`)
+/// across discovered configuration files and CLI flags without requiring `[provider]`.
+pub fn resolve_operator_bounds(cwd: &Path, flags: &Flags) -> Result<OperatorBounds, ResolveError> {
     let layers = file::discover(cwd, flags.config.as_deref())?;
-    let m = Merged::build(&layers, flags);
+    resolve_operator_bounds_from_layers(&layers, flags)
+}
+
+/// Pure core of [`resolve_operator_bounds`] over already-discovered layers.
+pub fn resolve_operator_bounds_from_layers(
+    layers: &[Layer],
+    flags: &Flags,
+) -> Result<OperatorBounds, ResolveError> {
+    let m = Merged::build(layers, flags);
+    let ceiling = load_policy(m.ceiling.as_ref())?;
+    let ceiling_path = m.ceiling.map(|(p, _)| p);
+    let sandbox = match &m.sandbox {
+        Some(raw) => Some(
+            raw.parse::<bee_userspace::SandboxBackend>()
+                .map_err(ResolveError::Sandbox)?,
+        ),
+        None => None,
+    };
     m.hooks.validate().map_err(ResolveError::Hooks)?;
-    Ok(m.hooks)
+    m.siem.validate().map_err(ResolveError::Siem)?;
+    Ok(OperatorBounds {
+        ceiling,
+        ceiling_path,
+        sandbox,
+        hooks: m.hooks,
+        siem: m.siem,
+    })
 }
 
 /// Pure core of [`resolve_credits`] over already-discovered layers.

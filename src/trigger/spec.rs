@@ -211,6 +211,16 @@ impl TriggerSpec {
         Self::from_toml(&content, base_dir)
     }
 
+    /// Directory anchoring this trigger spec (resolved against the caller's cwd when relative).
+    pub fn trigger_root(&self) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match &self.base_dir {
+            Some(base) if base.is_absolute() => base.clone(),
+            Some(base) => cwd.join(base),
+            None => cwd,
+        }
+    }
+
     /// Resolve a path relative to this trigger file's directory (absolute paths pass through).
     pub fn resolve_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
@@ -243,6 +253,12 @@ impl TriggerSpec {
 
     /// Load the probe's script source (inline or from `script_path`).
     pub fn load_probe_source(&self) -> Result<String, String> {
+        self.load_probe_source_confined(false)
+    }
+
+    /// Load the probe's script source, confining `script_path` inside [`Self::trigger_root`]
+    /// when `confined` is true (i.e. when a ceiling policy bounds the trigger).
+    pub fn load_probe_source_confined(&self, confined: bool) -> Result<String, String> {
         match (&self.probe.script, &self.probe.script_path) {
             (Some(_), Some(_)) => {
                 Err("probe must set either `script` or `script_path`, not both".into())
@@ -250,7 +266,17 @@ impl TriggerSpec {
             (None, None) => Err("probe requires either `script` or `script_path`".into()),
             (Some(inline), None) => Ok(inline.clone()),
             (None, Some(rel)) => {
-                let path = self.resolve_path(rel);
+                let path = if confined {
+                    let root = self.trigger_root();
+                    crate::workflow::validate::resolve_contained_path(
+                        &root,
+                        self.base_dir.as_deref().unwrap_or(&root),
+                        rel,
+                        "probe.script_path",
+                    )?
+                } else {
+                    self.resolve_path(rel)
+                };
                 std::fs::read_to_string(&path)
                     .map_err(|e| format!("cannot read probe script '{}': {e}", path.display()))
             }
@@ -306,22 +332,67 @@ impl TriggerSpec {
         if self.wake.workflow.is_some() {
             return Err("cannot build single wake scenario when `wake.workflow` is set".into());
         }
+        let confined = ceiling_policy_path.is_some();
+        let root = self.trigger_root();
+        let base = self.base_dir.as_deref().unwrap_or(&root);
         if let Some(scenario_rel) = &self.wake.scenario {
-            let scenario_path = self.resolve_path(scenario_rel);
+            let scenario_path = if confined {
+                crate::workflow::validate::resolve_contained_path(
+                    &root,
+                    base,
+                    scenario_rel,
+                    "wake.scenario",
+                )?
+            } else {
+                self.resolve_path(scenario_rel)
+            };
             let mut scenario = Scenario::from_path(&scenario_path)
                 .map_err(|e| format!("wake scenario '{}' error: {e}", scenario_path.display()))?;
+            if confined {
+                if scenario.mcp.enabled || !scenario.mcp.servers.is_empty() {
+                    return Err(format!(
+                        "wake.scenario '{}' configures [mcp], which is not permitted under a \
+                         ceiling policy: MCP servers run in the harness with host network and \
+                         credential access",
+                        scenario_path.display()
+                    ));
+                }
+                for skill_root in &scenario.skills {
+                    crate::workflow::validate::resolve_contained_skill_root(
+                        &root,
+                        &root,
+                        skill_root,
+                        "wake.scenario skills",
+                    )?;
+                }
+                crate::workflow::validate::resolve_contained_path(
+                    &root,
+                    &root,
+                    &scenario.policy_path,
+                    "wake.scenario policy",
+                )?;
+            }
             scenario.task = format!("{}\n\n{}", scenario.task, framed_wake_envelope);
             if ceiling_policy_path.is_some() {
                 scenario.ceiling_policy_path = ceiling_policy_path;
             }
             return Ok(scenario);
         }
-        let policy_path = self
+        let policy_rel = self
             .wake
             .policy
             .as_deref()
-            .map(|p| self.resolve_path(p))
             .ok_or_else(|| "wake requires `policy` when `scenario` is not set".to_string())?;
+        let policy_path = if confined {
+            crate::workflow::validate::resolve_contained_path(
+                &root,
+                base,
+                policy_rel,
+                "wake.policy",
+            )?
+        } else {
+            self.resolve_path(policy_rel)
+        };
         let base_task = self
             .wake
             .task
@@ -331,6 +402,13 @@ impl TriggerSpec {
                 "wake requires non-empty `task` when `scenario` is not set".to_string()
             })?;
         let mcp = match &self.wake.mcp_config {
+            Some(_) if confined => {
+                return Err(
+                    "wake.mcp_config is not permitted under a ceiling policy: MCP servers run \
+                     in the harness with host network and credential access"
+                        .into(),
+                );
+            }
             Some(p) => crate::mcp::McpPolicy::from_path(&self.resolve_path(p))
                 .map_err(|e| format!("wake mcp_config error: {e}"))?,
             None => crate::mcp::McpPolicy::default(),

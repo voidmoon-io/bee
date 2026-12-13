@@ -43,6 +43,7 @@ use super::store::{
     WorkflowStore,
 };
 use super::validate::{
+    path_denied_by_compiled_policy, resolve_contained_path, resolve_contained_skill_root,
     resolve_rel, resolve_stage_dirs, validate_workflow_rooted, StageDirs, ValidateOptions,
 };
 
@@ -762,6 +763,14 @@ pub async fn run_workflow(
                     detail,
                 },
             )?;
+        if opts.enforcement != crate::session::Enforcement::Host && effective_policy.is_none() {
+            return Err(WorkflowRunError::Stage {
+                stage: stage_id.clone(),
+                detail: "stage has no effective policy under enforcement; declare `policy` on \
+                         every stage, pass --policy/--ceiling-policy, or pass --host"
+                    .into(),
+            });
+        }
 
         let current_run_id = checkpoint.run_id.clone();
         let record = if let Some(foreach_ref) = &stage.foreach {
@@ -915,6 +924,7 @@ async fn run_single_stage(
                     reg.as_ref(),
                     &mut sandbox,
                     &stage_hooks,
+                    opts.parent_policy.is_some(),
                     deadline,
                 )
                 .await
@@ -949,6 +959,7 @@ async fn run_single_stage(
                     &built.registry,
                     &mut built.sandbox,
                     stage_hooks,
+                    opts.parent_policy.is_some(),
                     deadline,
                 )
                 .await;
@@ -1003,12 +1014,11 @@ async fn run_single_stage(
                     })?;
 
             let system_prompt =
-                build_agent_system_prompt(stage, &opts.workflow_dir).map_err(|detail| {
-                    WorkflowRunError::Stage {
+                build_agent_system_prompt(stage, &opts.workflow_dir, opts.parent_policy.is_some())
+                    .map_err(|detail| WorkflowRunError::Stage {
                         stage: stage_id.to_string(),
                         detail,
-                    }
-                })?;
+                    })?;
             let trigger_envelope = opts
                 .trigger_context
                 .as_ref()
@@ -1026,10 +1036,9 @@ async fn run_single_stage(
                 .unwrap_or(spec.max_turns)
                 .min(shared_budget.turns_left().max(1));
             let stage_spend_cap = match (shared_spend, stage.max_spend_usd) {
-                (Some(shared), Some(stage_max)) => {
-                    let remaining = (shared.cap_usd() - shared.spent_usd()).max(0.0);
-                    Some(SpendCap::new(stage_max.min(remaining)))
-                }
+                // Chain to the workflow-wide SpendCap so stage charges propagate to the workflow
+                // total and both sequential and parallel `foreach` stages obey both limits.
+                (Some(shared), Some(stage_max)) => Some(SpendCap::child_of(shared, stage_max)),
                 (Some(shared), None) => Some(shared.clone()),
                 (None, Some(stage_max)) => Some(SpendCap::new(stage_max)),
                 (None, None) => None,
@@ -1045,12 +1054,30 @@ async fn run_single_stage(
 
             let transcript_path =
                 resolve_stage_transcript_path(run_id, stage_id, foreach_index, opts);
-            let mcp_config = stage
-                .mcp_config
-                .as_ref()
-                .or(spec.mcp_config.as_ref())
-                .map(|p| resolve_rel(&opts.workflow_dir, p));
-            let skill_roots = resolve_stage_skill_roots(spec, stage, &opts.workflow_dir);
+            let mcp_config = match stage.mcp_config.as_ref().or(spec.mcp_config.as_ref()) {
+                Some(_) if opts.parent_policy.is_some() => {
+                    return Err(WorkflowRunError::Stage {
+                        stage: stage_id.to_string(),
+                        detail: "mcp_config is not permitted under a parent/ceiling policy: \
+                                 MCP servers run in the harness with host network and credential access"
+                            .into(),
+                    });
+                }
+                Some(p) => Some(resolve_rel(&opts.workflow_dir, p)),
+                None => None,
+            };
+            let skill_roots = resolve_stage_skill_roots(
+                spec,
+                stage,
+                &opts.workflow_dir,
+                opts.parent_policy
+                    .as_ref()
+                    .map(|p| (policy_root.as_path(), p)),
+            )
+            .map_err(|detail| WorkflowRunError::Stage {
+                stage: stage_id.to_string(),
+                detail,
+            })?;
             let project_guidance = stage
                 .project_guidance
                 .or(spec.project_guidance)
@@ -1338,15 +1365,36 @@ fn resolve_stage_skill_roots(
     spec: &WorkflowSpec,
     stage: &StageSpec,
     workflow_dir: &Path,
-) -> Vec<PathBuf> {
+    confined: Option<(&Path, &Policy)>,
+) -> Result<Vec<PathBuf>, String> {
+    let compiled_parent = confined.and_then(|(root, parent)| {
+        bee_userspace::SystemResolver::with_root(root)
+            .ok()
+            .and_then(|r| parent.compile(&r).ok())
+    });
     let mut roots = Vec::new();
     for r in stage.skill_roots.iter().chain(spec.skill_roots.iter()) {
-        let resolved = resolve_rel(workflow_dir, r);
+        let resolved = match confined {
+            Some((root, _)) => {
+                let path = resolve_contained_skill_root(root, workflow_dir, r, "skill_roots")?;
+                if let Some(compiled) = &compiled_parent {
+                    if path_denied_by_compiled_policy(compiled, &path) {
+                        return Err(format!(
+                            "skill_roots '{}' resolves to '{}', which is denied by the parent/ceiling policy",
+                            r.display(),
+                            path.display()
+                        ));
+                    }
+                }
+                path
+            }
+            None => resolve_rel(workflow_dir, r),
+        };
         if !roots.contains(&resolved) {
             roots.push(resolved);
         }
     }
-    roots
+    Ok(roots)
 }
 
 fn resolve_stage_transcript_path(
@@ -1377,7 +1425,11 @@ fn derive_stage_policy(
     let Some(policy_rel) = &stage.policy else {
         return Ok(parent.cloned());
     };
-    let path = resolve_rel(workflow_dir, policy_rel);
+    let path = if parent.is_some() {
+        resolve_contained_path(workflow_dir, workflow_dir, policy_rel, "policy")?
+    } else {
+        resolve_rel(workflow_dir, policy_rel)
+    };
     let child =
         Policy::from_path(&path).map_err(|e| format!("policy '{}': {e}", path.display()))?;
     match parent {
@@ -1389,10 +1441,18 @@ fn derive_stage_policy(
     }
 }
 
-fn build_agent_system_prompt(stage: &StageSpec, workflow_dir: &Path) -> Result<String, String> {
+fn build_agent_system_prompt(
+    stage: &StageSpec,
+    workflow_dir: &Path,
+    confined: bool,
+) -> Result<String, String> {
     let mut parts = Vec::new();
     if let Some(agent_rel) = &stage.agent {
-        let path = resolve_rel(workflow_dir, agent_rel);
+        let path = if confined {
+            resolve_contained_path(workflow_dir, workflow_dir, agent_rel, "agent definition")?
+        } else {
+            resolve_rel(workflow_dir, agent_rel)
+        };
         let body = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read agent '{}': {e}", path.display()))?;
         parts.push(body);
@@ -1420,6 +1480,13 @@ async fn build_deterministic_session(
         }
     }
     let mcp = match stage.mcp_config.as_ref().or(workflow.mcp_config.as_ref()) {
+        Some(_) if opts.parent_policy.is_some() => {
+            return Err(
+                "mcp_config is not permitted under a parent/ceiling policy: \
+                 MCP servers run in the harness with host network and credential access"
+                    .into(),
+            );
+        }
         Some(rel) => {
             let path = resolve_rel(&opts.workflow_dir, rel);
             crate::mcp::McpPolicy::from_path(&path)
@@ -1437,7 +1504,12 @@ async fn build_deterministic_session(
             strip_env.push(env_name);
         }
     }
-    let skill_roots = resolve_stage_skill_roots(workflow, stage, &opts.workflow_dir);
+    let skill_roots = resolve_stage_skill_roots(
+        workflow,
+        stage,
+        &opts.workflow_dir,
+        opts.parent_policy.as_ref().map(|p| (policy_root, p)),
+    )?;
     let operator = crate::operator::Operator::autonomous(Arc::new(crate::operator::NullOutput));
     let spec = SessionSpec {
         entry: EntryPoint::Headless,

@@ -273,7 +273,8 @@ async fn run(args: RunArgs) -> ExitCode {
     if let Some(workflow) = args.workflow {
         return crate::app::workflow::run_workflow_cmd(crate::app::workflow::WorkflowRunArgs {
             workflow,
-            policy: args.policy.or(args.ceiling_policy),
+            policy: args.policy,
+            ceiling_policy: args.ceiling_policy,
             provider: args.provider,
             config: args.config,
             checkpoint_dir: args.checkpoint_dir,

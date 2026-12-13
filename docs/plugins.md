@@ -104,7 +104,10 @@ Plugins are not loaded in these cases:
 In a durable session (`--durable`), a script plugin runs like a `codemode` script: each inner
 call is journaled and receipted, and a crash resumes without repeating calls that completed. If
 the plugin's script changed before a resume, the session refuses to continue rather than run a
-different script. Subprocess plugins also run in durable sessions (see
+different script. The same holds if its `uses` or `output_schema` changed, or it became a
+subprocess plugin. A durable session treats the plugin's `timeout_secs` as a deadline, as it does
+every tool timeout: if it passes, the request stops as timed out. A non-durable session would
+instead return an error to the model. Subprocess plugins also run in durable sessions (see
 below).
 
 ## Commands

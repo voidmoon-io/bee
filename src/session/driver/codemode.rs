@@ -22,9 +22,13 @@ fn script_scope(registry: &ToolRegistry, outer: &ToolCall) -> Result<(Scope, Val
         .plugin(&outer.name)
         .filter(|p| p.is_script())
         .ok_or(DriverError::Incompatible)?;
+    // Everything that decides what the script does and may call: its source, its `uses` scope and
+    // the schema its result must meet.
     let input = json!({
         "plugin": outer.name,
         "source": plugin.source,
+        "uses": plugin.uses,
+        "output_schema": plugin.output_schema,
         "arguments": outer.arguments,
     });
     Ok((
@@ -193,6 +197,11 @@ impl Cursor {
             if cursor.root.0 >= next
                 || cursor.id != format!("code-{}", cursor.root.0)
                 || root.spec.name != cursor.outer.name
+                || root.spec.kind != WorkKind::Tool
+                || root.spec.recovery != RecoveryPolicy::Reconcile
+                // A script plugin is always TypeScript.
+                || (cursor.outer.name != "codemode"
+                    && cursor.spec.runtime != crate::script::psychoscript::RUNTIME_ID)
                 || root.spec.input["call"] != serde_json::to_value(&cursor.outer)?
                 || cursor.spec != script.spec
                 || cursor.spec.deadline_ms > active.deadline_ms
@@ -235,6 +244,10 @@ impl Cursor {
                     }
                 }
                 Some(owner) => {
+                    // Only codemode nests scripts; a plugin can never call another script.
+                    if owner.outer.name != "codemode" {
+                        return Err(invalid());
+                    }
                     let expected = ScriptParent {
                         script: owner.id.clone(),
                         child: cursor.root,
@@ -354,13 +367,11 @@ impl Driver {
             .ok_or(core::Error::NotFound)?
             .spec
             .deadline_ms;
-        // A plugin is always TypeScript; its arguments are its own, not codemode's.
-        let explicit_lang = if scope.plugin.is_some() {
-            None
-        } else {
-            outer.arguments.get("language").and_then(Value::as_str)
-        };
-        let language = if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        // A plugin is always TypeScript, even under a Python script; its arguments are its own.
+        let explicit_lang = outer.arguments.get("language").and_then(Value::as_str);
+        let language = if scope.plugin.is_some() {
+            ScriptLanguage::TypeScript
+        } else if explicit_lang.map(str::trim).is_some_and(|s| !s.is_empty()) {
             ScriptLanguage::parse(explicit_lang).unwrap_or(ScriptLanguage::TypeScript)
         } else if parent.is_some() {
             self.active()
@@ -379,6 +390,7 @@ impl Driver {
             max_calls: MAX_CALLS,
         };
         let id = format!("code-{}", root.0);
+        let started = id.clone();
         self.active_mut().scripts.push(Cursor {
             root,
             id: id.clone(),
@@ -397,8 +409,9 @@ impl Driver {
             .script_event(ScriptEvent::Start { id, spec, parent })
             .await
         {
-            if matches!(error, DriverError::Expired) {
-                // Start was never proposed; only the admitted operation exists.
+            if !self.state.committed().scripts().contains_key(&started) {
+                // Start was never committed (expired, or refused at a limit); only the admitted
+                // operation exists.
                 self.active_mut().scripts.pop();
             }
             return Err(error);
@@ -415,6 +428,10 @@ impl Driver {
         output: &dyn ReplOutput,
     ) -> Result<Option<ToolCall>, DriverError> {
         let compatibility = self.script_compatibility(registry)?;
+        // Every resumed frame must still be codemode or a script plugin in this registry.
+        for cursor in &self.active().scripts {
+            script_scope(registry, &cursor.outer)?;
+        }
         if self.active().scripts.is_empty() {
             // A plugin's own timeout shortens the call's.
             let timeout_ms = registry
@@ -583,19 +600,32 @@ impl Driver {
                         .operation(child)
                         .ok_or(core::Error::InvalidSnapshot)?;
                     // A nested script result is driver-produced data without a receipt.
-                    let result: ToolResult =
-                        if op.spec.name == "codemode" || registry.is_script_tool(&op.spec.name) {
-                            serde_json::from_value(completion.output.clone())?
-                        } else {
-                            let entry = self
-                                .state
-                                .committed()
-                                .entries()
-                                .iter()
-                                .find(|entry| entry.attempt.operation == child)
-                                .ok_or(core::Error::InvalidSnapshot)?;
-                            registry.deliver_durable(&self.state, entry)?
-                        };
+                    let script_child = op.spec.name == "codemode"
+                        || registry.is_script_tool(&op.spec.name)
+                        || self
+                            .state
+                            .committed()
+                            .scripts()
+                            .contains_key(&format!("code-{}", child.0));
+                    if script_child
+                        && op.spec.name != "codemode"
+                        && !registry.is_script_tool(&op.spec.name)
+                    {
+                        // A nested script whose plugin is gone or no longer a script.
+                        return Err(DriverError::Incompatible);
+                    }
+                    let result: ToolResult = if script_child {
+                        serde_json::from_value(completion.output.clone())?
+                    } else {
+                        let entry = self
+                            .state
+                            .committed()
+                            .entries()
+                            .iter()
+                            .find(|entry| entry.attempt.operation == child)
+                            .ok_or(core::Error::InvalidSnapshot)?;
+                        registry.deliver_durable(&self.state, entry)?
+                    };
                     resumed_provenances.push(result.provenance.clone());
                     results.push(format_codemode_result(&result));
                 }
@@ -631,7 +661,10 @@ impl Driver {
         if runs >= MAX_RUNS {
             return self
                 .script_finish(
-                    ToolResult::error("codemode interpreter invocation budget exhausted"),
+                    ToolResult::error(format!(
+                        "{} interpreter invocation budget exhausted",
+                        scope.label()
+                    )),
                     output,
                 )
                 .await;
@@ -726,21 +759,19 @@ impl Driver {
         let total = committed.tree_calls(&cursor.id)?;
         let nestable = self.active().scripts.len() < MAX_DEPTH;
         let (scope, _) = script_scope(registry, &cursor.outer)?;
-        let permitted = |name: &str| match scope.plugin {
-            None => name == "codemode" && nestable || registry.is_codemode_callable(name),
-            Some(_) => scope.allows(registry, name) && (name != "codemode" || nestable),
-        };
-        if total + proposed.len() > cursor.spec.max_calls as usize
-            || proposed.iter().any(|(name, _)| !permitted(name))
+        if let Some((name, _)) = proposed
+            .iter()
+            .find(|(name, _)| !scope.allows(registry, name))
         {
-            return self
-                .script_finish(
-                    ToolResult::error(
-                        "codemode requested an unavailable tool or exceeded its call or nesting limit",
-                    ),
-                    output,
-                )
-                .await;
+            let refusal = scope.not_allowed(name).into_tool_result();
+            return self.script_finish(refusal, output).await;
+        }
+        let nests = |name: &str| name == "codemode" || registry.is_script_tool(name);
+        if total + proposed.len() > cursor.spec.max_calls as usize
+            || (!nestable && proposed.iter().any(|(name, _)| nests(name)))
+        {
+            let message = format!("{} exceeded its call or nesting limit", scope.label());
+            return self.script_finish(ToolResult::error(message), output).await;
         }
         let mut calls = Vec::with_capacity(proposed.len());
         let mut children = Vec::with_capacity(proposed.len());
@@ -751,8 +782,16 @@ impl Driver {
                 arguments,
                 signature: None,
             };
-            let mut spec =
-                registry.durable_spec(&call, &self.compatibility, cursor.spec.deadline_ms)?;
+            // A nested plugin's own timeout shortens its deadline, as at the root.
+            let deadline = registry
+                .plugin(&call.name)
+                .and_then(|p| p.timeout_secs)
+                .map_or(cursor.spec.deadline_ms, |t| {
+                    self.time()
+                        .saturating_add(t.saturating_mul(1000))
+                        .min(cursor.spec.deadline_ms)
+                });
+            let mut spec = registry.durable_spec(&call, &self.compatibility, deadline)?;
             if call.name == "codemode" || registry.is_script_tool(&call.name) {
                 // The nested owner reconciles its own pure worker like the root does.
                 spec.recovery = RecoveryPolicy::Reconcile;

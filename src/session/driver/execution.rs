@@ -198,6 +198,7 @@ impl Driver {
                 if call.parent_call_id.is_none()
                     && call.call.name != "codemode"
                     && !registry.is_script_tool(&call.call.name)
+                    && !parents.contains(&call.call.id)
                 {
                     output.tool_call(&call.call.name, &call.call.arguments);
                     presentation::tool(output, &call.result, &call.audit);
@@ -633,7 +634,12 @@ impl Driver {
                         .clone();
                     // A codemode or script-plugin call runs as a script; its leaves come back
                     // here one at a time.
-                    let call = if call.name == "codemode" || registry.is_script_tool(&call.name) {
+                    // A resumed script stack always goes back through the script path, which
+                    // checks every frame against this registry.
+                    let call = if !self.active().scripts.is_empty()
+                        || call.name == "codemode"
+                        || registry.is_script_tool(&call.name)
+                    {
                         // Boxed: the script and overlap futures would otherwise inflate this
                         // already large state machine past a test thread's stack.
                         match Box::pin(self.script_next(call, registry, sandbox, output)).await? {

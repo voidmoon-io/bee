@@ -205,11 +205,12 @@ impl ToolRegistry {
                 // (session::driver::codemode). Reaching here as a leaf would run its inner calls
                 // unjournaled, so this stays a refusal.
                 super::ToolFailure::unavailable(
-                    format!("plugin `{}` cannot run in a durable session yet", call.name),
-                    Some(
-                        "Run it in a non-durable session (`bee run`, `bee repl`, `bee acp`)."
-                            .into(),
+                    format!(
+                        "script plugin `{}` reached the durable leaf path; the durable driver \
+                         runs it as a script",
+                        call.name
                     ),
+                    None,
                 )
                 .into_tool_result()
             } else {

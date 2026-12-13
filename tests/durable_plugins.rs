@@ -321,7 +321,7 @@ async fn a_plugin_edited_before_a_resume_is_refused() {
 async fn a_plugin_keeps_to_its_uses_and_its_parameters() {
     let root = tempfile::tempdir().unwrap();
     // `search` is registered and codemode-callable, but not in the plugin's `uses`.
-    let dir = plugin_dir(root.path(), "return await tools.search({});");
+    let dir = plugin_dir(root.path(), "return await call_tool('search', {});");
     let session = open(root.path(), None).await;
     let other = Arc::new(AtomicUsize::new(0));
     let mut reg = registry(&session, &dir, Origin::User, Arc::default(), other.clone());
@@ -330,6 +330,13 @@ async fn a_plugin_keeps_to_its_uses_and_its_parameters() {
         .unwrap();
     let last = report.turns[0].calls.last().unwrap();
     assert!(last.result.is_error, "{}", last.result.content);
+    assert!(
+        last.result
+            .content
+            .contains("plugin `read_twice` may not call 'search'"),
+        "{}",
+        last.result.content
+    );
     assert_eq!(other.load(Ordering::SeqCst), 0);
 
     // Arguments are checked against the plugin's schema before its script starts.
@@ -381,6 +388,10 @@ async fn a_project_plugin_result_is_never_more_trusted_than_child() {
 
 /// Calls `codemode` once with `source`, then finishes.
 fn codemode_model(source: &'static str) -> MockModel {
+    codemode_model_with(json!({ "source": source }))
+}
+
+fn codemode_model_with(arguments: Value) -> MockModel {
     MockModel::from_fn(move |conversation| {
         if conversation
             .messages
@@ -392,7 +403,7 @@ fn codemode_model(source: &'static str) -> MockModel {
             Turn::calls(vec![ToolCall {
                 id: "outer".into(),
                 name: "codemode".into(),
-                arguments: json!({ "source": source }),
+                arguments: arguments.clone(),
                 signature: None,
             }])
         }
@@ -470,4 +481,153 @@ async fn codemode_calls_a_plugin_as_a_nested_script_and_resumes_after_a_crash() 
             "{point}"
         );
     }
+}
+
+/// Crash at the first suspension, change the plugin on disk with `change`, and resume.
+async fn resume_after(change: impl FnOnce(&Path)) -> (Result<(), DriverError>, usize) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(root.path(), TWICE);
+    let crash = Arc::new(Crash {
+        point: "suspend",
+        fired: AtomicBool::new(false),
+    });
+    let session = open(root.path(), Some(crash)).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
+    assert!(run(&session, Some("go"), json!({}), &mut reg)
+        .await
+        .is_err());
+    drop(session);
+    change(&dir);
+    let resumed = open(root.path(), None).await;
+    let mut reg = registry(&resumed, &dir, Origin::User, count.clone(), Arc::default());
+    let result = run(&resumed, None, json!({}), &mut reg).await.map(|_| ());
+    (result, count.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_plugin_whose_uses_changed_before_a_resume_is_refused() {
+    let (result, reads) = resume_after(|dir| {
+        let manifest = MANIFEST.replace(
+            "uses = [\"read_file\"]",
+            "uses = [\"read_file\", \"search\"]",
+        );
+        std::fs::write(dir.join("tool.toml"), manifest).unwrap();
+    })
+    .await;
+    assert!(
+        matches!(result, Err(DriverError::Incompatible)),
+        "{result:?}"
+    );
+    assert_eq!(reads, 0);
+}
+
+#[tokio::test]
+async fn a_plugin_replaced_by_a_subprocess_plugin_before_a_resume_is_refused() {
+    let marker = tempfile::tempdir().unwrap();
+    let ran = marker.path().join("ran");
+    let ran_path = ran.clone();
+    let (result, reads) = resume_after(move |dir| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::remove_file(dir.join("main.ts")).unwrap();
+        let manifest = MANIFEST.replace(
+            "uses = [\"read_file\"]",
+            "runtime = \"subprocess\"\ncommand = [\"./run\"]\neffect_class = \"read\"",
+        );
+        std::fs::write(dir.join("tool.toml"), manifest).unwrap();
+        let run = dir.join("run");
+        std::fs::write(
+            &run,
+            format!(
+                "#!/bin/sh\ntouch {}\necho '{{\"content\":\"x\"}}'\n",
+                ran_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    })
+    .await;
+    assert!(
+        matches!(result, Err(DriverError::Incompatible)),
+        "{result:?}"
+    );
+    assert_eq!(reads, 0);
+    assert!(!ran.exists(), "the replacement subprocess ran");
+}
+
+#[tokio::test]
+async fn a_plugin_past_the_nesting_limit_is_a_tool_error() {
+    // Four codemode levels; the deepest may not open a fifth script, plugin or not.
+    let mut source = "return (await tools.read_twice({})).data;".to_string();
+    for _ in 0..3 {
+        source = format!(
+            "const r = await call_tool('codemode', {{ source: {} }}); return r.data ?? r.text;",
+            json!(source)
+        );
+    }
+    let source: &'static str = Box::leak(source.into_boxed_str());
+    let root = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(root.path(), TWICE);
+    let session = open(root.path(), None).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
+    let (report, _) = session
+        .run(
+            "request",
+            Some("go"),
+            "system",
+            limits(),
+            &codemode_model(source),
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    let calls = &report.turns[0].calls;
+    let deepest = calls.iter().find(|c| c.call.id == "outer/1/1/1").unwrap();
+    assert!(deepest.result.is_error, "{}", deepest.result.content);
+    assert!(
+        deepest.result.content.contains("nesting limit"),
+        "{}",
+        deepest.result.content
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "legacy-python")]
+#[tokio::test]
+async fn a_python_script_calls_a_typescript_plugin() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = plugin_dir(root.path(), TWICE);
+    let session = open(root.path(), None).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut reg = registry(&session, &dir, Origin::User, count.clone(), Arc::default());
+    let model = codemode_model_with(json!({
+        "language": "python",
+        "source": "r = call_tool('read_twice', {'tag': 'p'})\nr['data']",
+    }));
+    let (report, _) = session
+        .run(
+            "request",
+            Some("go"),
+            "system",
+            limits(),
+            &model,
+            &mut reg,
+            &mut Sandbox::host(vec![]),
+            &Output,
+            None,
+        )
+        .await
+        .unwrap();
+    let last = report.turns[0].calls.last().unwrap();
+    let body: Value = serde_json::from_str(&last.result.content).unwrap();
+    assert_eq!(
+        body["value"],
+        json!({"tag": "p", "reads": ["1", "2"]}),
+        "{}",
+        last.result.content
+    );
 }

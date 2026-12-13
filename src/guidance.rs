@@ -25,7 +25,6 @@ use crate::provider::framing::{frame_repo_guidance, fresh_nonce};
 use crate::sandbox::Sandbox;
 use crate::tools::exec::{bee_executable, run_child};
 use crate::tools::ToolResult;
-use crate::transcript::char_floor;
 
 /// Maximum UTF-8 byte length kept for each guidance document (`32 KiB`).
 pub const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
@@ -71,7 +70,7 @@ pub fn resolve_operator_guidance_path_from(
 
 /// Truncate `text` to at most [`MAX_GUIDANCE_BYTES`] on a valid UTF-8 character boundary.
 pub fn cap_guidance(text: &str) -> &str {
-    let end = char_floor(text, MAX_GUIDANCE_BYTES);
+    let end = text.floor_char_boundary(MAX_GUIDANCE_BYTES);
     &text[..end]
 }
 

@@ -2293,10 +2293,7 @@ Tail paragraph.";
             let bytes = doc.as_bytes();
             let mut pos = 0;
             while pos < bytes.len() {
-                let mut end = (pos + chunk_size).min(bytes.len());
-                while end < bytes.len() && !doc.is_char_boundary(end) {
-                    end += 1;
-                }
+                let end = doc.ceil_char_boundary(pos.saturating_add(chunk_size));
                 for b in sm.push(&doc[pos..end]) {
                     blocks.push(b.text);
                 }

@@ -488,7 +488,7 @@ pub fn diff(original: &Side, new: &Side, probe: Option<&Side>) -> Value {
                         .map(|h| {
                             let s = h.to_string();
                             if s.len() > 2048 {
-                                format!("{}… [hunk cut]", &s[..s.floor_char_boundary_compat(2048)])
+                                format!("{}… [hunk cut]", &s[..s.floor_char_boundary(2048)])
                             } else {
                                 s
                             }
@@ -515,23 +515,6 @@ pub fn diff(original: &Side, new: &Side, probe: Option<&Side>) -> Value {
         "body": body,
         "volatile_suppressed": { "count": volatile.len(), "paths": volatile },
     })
-}
-
-/// `str::floor_char_boundary` is unstable; this is the stable spelling.
-trait FloorBoundary {
-    fn floor_char_boundary_compat(&self, i: usize) -> usize;
-}
-
-impl FloorBoundary for str {
-    fn floor_char_boundary_compat(&self, mut i: usize) -> usize {
-        if i >= self.len() {
-            return self.len();
-        }
-        while !self.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    }
 }
 
 #[cfg(test)]

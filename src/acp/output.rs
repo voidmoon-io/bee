@@ -61,10 +61,7 @@ struct CallState {
 impl CallState {
     fn push_tail(&mut self, mut line: String) {
         if line.len() > MAX_LIVE_TAIL_BYTES {
-            let mut end = MAX_LIVE_TAIL_BYTES;
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = line.floor_char_boundary(MAX_LIVE_TAIL_BYTES);
             line.truncate(end);
         }
         self.live_tail_bytes = self.live_tail_bytes.saturating_add(line.len());

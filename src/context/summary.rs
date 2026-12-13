@@ -109,7 +109,7 @@ pub fn render_request(
                         None => "ok",
                     };
                     let tool = calls.get(call_id.as_str()).map_or(name.as_str(), |c| c.0);
-                    let cut = crate::transcript::char_floor(content, RESULT_BYTES);
+                    let cut = content.floor_char_boundary(RESULT_BYTES);
                     out.push_str(&format!(
                         "  result ({outcome}): {}\n",
                         frame_untrusted(&format!("tool:{tool}"), &content[..cut], &fresh_nonce())

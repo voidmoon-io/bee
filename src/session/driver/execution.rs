@@ -1113,10 +1113,7 @@ const STREAM_FLUSH: Duration = Duration::from_millis(250);
 fn text_chunks(mut text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
     while !text.is_empty() {
-        let mut end = text.len().min(STREAM_CHUNK_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(STREAM_CHUNK_BYTES);
         let (chunk, rest) = text.split_at(end);
         chunks.push(chunk);
         text = rest;

@@ -25,6 +25,7 @@ struct Inner {
     max_unpriced_tokens: u64,
     spent_usd: Mutex<f64>,
     unpriced_tokens: AtomicU64,
+    parent: Option<SpendCap>,
 }
 
 /// One delegation's spend, shared by every model call made inside it.
@@ -42,6 +43,23 @@ impl SpendCap {
             max_unpriced_tokens,
             spent_usd: Mutex::new(0.0),
             unpriced_tokens: AtomicU64::new(0),
+            parent: None,
+        }))
+    }
+
+    /// Create a nested subagent spend cap chained to `parent`.
+    ///
+    /// Every model call recorded on the child is also charged to `parent` (and recursively to its
+    /// ancestors), and [`SpendCap::exhausted`] stops the child if either its own cap or any
+    /// ancestor cap is reached. Recursive delegation can therefore never multiply spend beyond an
+    /// ancestor's cap.
+    pub fn child_of(parent: &SpendCap, cap_usd: f64) -> Self {
+        SpendCap(Arc::new(Inner {
+            cap_usd: cap_usd.max(0.0),
+            max_unpriced_tokens: parent.0.max_unpriced_tokens,
+            spent_usd: Mutex::new(0.0),
+            unpriced_tokens: AtomicU64::new(0),
+            parent: Some(parent.clone()),
         }))
     }
 
@@ -58,8 +76,9 @@ impl SpendCap {
     }
 
     /// Charge one model call. Returns its cost, `None` when the model is unpriced.
+    /// Charges propagate to every ancestor cap so nested subagents share their parent's ceiling.
     pub fn record(&self, model_id: &str, usage: &Usage) -> Option<f64> {
-        match crate::metrics::pricing::cost(model_id, usage) {
+        let recorded = match crate::metrics::pricing::cost(model_id, usage) {
             Some(cost) => {
                 *self.0.spent_usd.lock().expect("spend lock") += cost;
                 Some(cost)
@@ -73,7 +92,11 @@ impl SpendCap {
                 self.0.unpriced_tokens.fetch_add(tokens, Ordering::SeqCst);
                 None
             }
+        };
+        if let Some(parent) = &self.0.parent {
+            parent.record(model_id, usage);
         }
+        recorded
     }
 
     /// Why no further call may start, or `None` while there is room.
@@ -92,6 +115,11 @@ impl SpendCap {
                  known price, so its spend cannot be measured)",
                 self.0.max_unpriced_tokens
             ));
+        }
+        if let Some(parent) = &self.0.parent {
+            if let Some(why) = parent.exhausted() {
+                return Some(format!("parent {why}"));
+            }
         }
         None
     }
@@ -146,5 +174,45 @@ mod tests {
     #[test]
     fn a_zero_cap_allows_nothing() {
         assert!(SpendCap::new(0.0).exhausted().is_some());
+    }
+
+    #[test]
+    fn child_cap_charges_and_respects_ancestor_caps() {
+        let model = "anthropic/claude-sonnet-5-5";
+        let one = crate::metrics::pricing::cost(model, &usage(1_000_000, 0)).expect("priced");
+        let root = SpendCap::new(one * 1.5);
+        let child = SpendCap::child_of(&root, one * 5.0);
+        let grandchild = SpendCap::child_of(&child, one * 5.0);
+
+        // Grandchild call charges grandchild, child, and root.
+        grandchild.record(model, &usage(1_000_000, 0));
+        assert!((root.spent_usd() - one).abs() < 1e-9);
+        assert!((child.spent_usd() - one).abs() < 1e-9);
+        assert!((grandchild.spent_usd() - one).abs() < 1e-9);
+        assert!(grandchild.exhausted().is_none());
+
+        // Second call exhausts root even though child & grandchild have plenty of room.
+        grandchild.record(model, &usage(1_000_000, 0));
+        assert!(root.exhausted().is_some());
+        let child_why = child
+            .exhausted()
+            .expect("child must observe exhausted root");
+        assert!(child_why.contains("parent"), "{child_why}");
+        let grand_why = grandchild
+            .exhausted()
+            .expect("grandchild must observe exhausted ancestor");
+        assert!(grand_why.contains("parent"), "{grand_why}");
+    }
+
+    #[test]
+    fn child_tighter_cap_stops_before_parent_is_exhausted() {
+        let model = "anthropic/claude-sonnet-5-5";
+        let one = crate::metrics::pricing::cost(model, &usage(1_000_000, 0)).expect("priced");
+        let parent = SpendCap::new(one * 10.0);
+        let child = SpendCap::child_of(&parent, one * 0.5);
+        child.record(model, &usage(1_000_000, 0));
+        assert!(child.exhausted().is_some());
+        assert!(parent.exhausted().is_none());
+        assert!((parent.spent_usd() - one).abs() < 1e-9);
     }
 }

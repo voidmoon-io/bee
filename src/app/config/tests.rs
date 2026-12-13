@@ -1056,3 +1056,19 @@ fn project_configuration_setting_breaker_is_refused() {
     let err = load(&proj, Origin::Project).unwrap_err();
     assert!(err.to_string().contains("[breaker]"), "{err}");
 }
+
+#[test]
+fn negative_or_non_finite_delegation_max_spend_usd_is_refused() {
+    let f = Fixture::new();
+    for raw in ["-1.0", "nan", "inf", "-inf"] {
+        let proj = f.write(
+            ".bee/config.toml",
+            &format!("[delegation]\nmax_spend_usd = {raw}\n"),
+        );
+        let err = load(&proj, Origin::Project).unwrap_err();
+        assert!(
+            err.to_string().contains("max_spend_usd"),
+            "raw={raw}: {err}"
+        );
+    }
+}

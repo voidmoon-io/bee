@@ -121,6 +121,11 @@ pub enum UnavailableReason {
         ready_at: String,
         detail: String,
     },
+    /// Honeytoken runtime is unavailable (no active `[policy.honeytoken]` in this session).
+    HoneytokenUnavailable { detail: String },
+    /// A honeytoken operation exceeded `[policy.honeytoken]` (disallowed kind, path, URL, domain,
+    /// or `max_active` cap) and was refused before touching disk or store.
+    HoneytokenOutOfScope { limit: String, detail: String },
 }
 
 impl std::fmt::Display for UnavailableReason {
@@ -220,6 +225,12 @@ impl std::fmt::Display for UnavailableReason {
                 "too early to query source `{source}` (ingestion window closes at {ready_at}): \
                  {detail}"
             ),
+            UnavailableReason::HoneytokenUnavailable { detail } => {
+                write!(f, "honeytoken runtime unavailable: {detail}")
+            }
+            UnavailableReason::HoneytokenOutOfScope { limit, detail } => {
+                write!(f, "refused by [policy.honeytoken] ({limit}): {detail}")
+            }
             UnavailableReason::LanguageRequiresBuild { lang, supported } => {
                 write!(
                     f,
@@ -258,6 +269,8 @@ impl UnavailableReason {
             UnavailableReason::SiemUnavailable { .. } => "siem_unavailable",
             UnavailableReason::SiemOutOfScope { .. } => "siem_out_of_scope",
             UnavailableReason::SiemTooEarly { .. } => "siem_too_early",
+            UnavailableReason::HoneytokenUnavailable { .. } => "honeytoken_unavailable",
+            UnavailableReason::HoneytokenOutOfScope { .. } => "honeytoken_out_of_scope",
         }
     }
 

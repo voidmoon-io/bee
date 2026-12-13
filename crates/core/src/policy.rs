@@ -423,6 +423,8 @@ pub const DEFAULT_SIEM_MAX_WINDOW_SECS: u64 = 3_600;
 pub const DEFAULT_SIEM_MAX_ROWS: u32 = 500;
 /// Default `[policy.siem].scan_bytes` budget per session (512 MiB) when omitted on a root policy.
 pub const DEFAULT_SIEM_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+/// Default `[policy.honeytoken].max_active` cap when omitted on a root policy.
+pub const DEFAULT_HONEYTOKEN_MAX_ACTIVE: u32 = 32;
 
 /// `[policy.siem]` — attenuated telemetry query capability (MOON-359).
 ///
@@ -516,6 +518,211 @@ fn validate_siem_names(field: &str, names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `[policy.honeytoken]` — attenuated deception / honeytoken deployment capability (Purple).
+///
+/// Positive capability (same model as `[policy.siem]`): a session without `[policy.honeytoken]`
+/// cannot deploy or retire honeytokens. Unknown keys fail closed at parse time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoneytokenPolicy {
+    /// Directory or file path prefixes where file-backed decoys may be planted (supports
+    /// `:project_root/...` tokens). Empty forbids planting files on disk.
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    /// Allowed honeytoken artifact kinds. Empty permits all kinds supported by the configured
+    /// capabilities (`allowed_paths`, `callback_base_url`, `canary_domain`).
+    #[serde(default)]
+    pub allowed_kinds: Vec<crate::honeytoken::HoneytokenKind>,
+    /// Base HTTP(S) callback URL for HTTP canaries (e.g. `"https://canary.example.test"` or
+    /// `"http://127.0.0.1:8787"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_base_url: Option<String>,
+    /// Base DNS zone for DNS canaries (e.g. `"canary.example.test"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_domain: Option<String>,
+    /// Maximum concurrently live (`active` + `triggered`) honeytokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active: Option<u32>,
+    /// Whether this scope permits running the embedded HTTP callback listener.
+    #[serde(default)]
+    pub allow_http_listener: bool,
+}
+
+impl HoneytokenPolicy {
+    /// Effective live honeytoken cap (configured value or [`DEFAULT_HONEYTOKEN_MAX_ACTIVE`]).
+    pub fn effective_max_active(&self) -> u32 {
+        self.max_active.unwrap_or(DEFAULT_HONEYTOKEN_MAX_ACTIVE)
+    }
+
+    /// True if `kind` is permitted by `allowed_kinds` (empty = all kinds permitted).
+    pub fn kind_allowed(&self, kind: crate::honeytoken::HoneytokenKind) -> bool {
+        self.allowed_kinds.is_empty() || self.allowed_kinds.contains(&kind)
+    }
+
+    /// True if `candidate` lies under at least one entry in `allowed_paths` (normalizing
+    /// `:project_root` when `project_root` is provided, and rejecting `..` traversal segments).
+    pub fn path_allowed(&self, candidate: &str, project_root: Option<&str>) -> bool {
+        let Some(norm_candidate) = normalize_policy_path(candidate, project_root) else {
+            return false;
+        };
+        self.allowed_paths.iter().any(|allowed| {
+            let Some(norm_allowed) = normalize_policy_path(allowed, project_root) else {
+                return false;
+            };
+            norm_candidate == norm_allowed
+                || norm_candidate
+                    .strip_prefix(&norm_allowed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Structural validation of `[policy.honeytoken]`. Fails closed on empty capabilities,
+    /// zero limits, traversal paths, malformed callback URLs, or invalid canary domains.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.allowed_paths.is_empty()
+            && self.callback_base_url.is_none()
+            && self.canary_domain.is_none()
+        {
+            return Err(
+                "[policy.honeytoken] must declare at least one of allowed_paths, \
+                 callback_base_url, or canary_domain"
+                    .into(),
+            );
+        }
+        if self.max_active == Some(0) {
+            return Err("max_active must be greater than zero".into());
+        }
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for p in &self.allowed_paths {
+            if p.is_empty()
+                || p.trim() != p
+                || p.contains('\0')
+                || p.contains('\n')
+                || p.contains('\r')
+                || p.contains('*')
+            {
+                return Err(format!(
+                    "allowed_paths entry '{p}' must be a concrete non-empty path prefix without wildcards or control chars"
+                ));
+            }
+            if p.split('/').any(|seg| seg == "..") {
+                return Err(format!(
+                    "allowed_paths entry '{p}' must not contain '..' path traversal segments"
+                ));
+            }
+            if !seen_paths.insert(p.as_str()) {
+                return Err(format!("duplicate entry '{p}' in allowed_paths"));
+            }
+        }
+        let mut seen_kinds = std::collections::BTreeSet::new();
+        for kind in &self.allowed_kinds {
+            if !seen_kinds.insert(*kind) {
+                return Err(format!("duplicate entry '{kind}' in allowed_kinds"));
+            }
+        }
+        if let Some(url) = &self.callback_base_url {
+            validate_callback_base_url(url)?;
+        }
+        if let Some(domain) = &self.canary_domain {
+            validate_canary_domain(domain)?;
+        }
+        Ok(())
+    }
+}
+
+/// Normalize a concrete path string for prefix containment checks. Rejects empty strings, NUL,
+/// and `..` traversal components.
+fn normalize_policy_path(raw: &str, project_root: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let expanded = if let Some(root) = project_root.filter(|r| !r.is_empty()) {
+        if trimmed == ":project_root" {
+            root.to_string()
+        } else if let Some(rest) = trimmed.strip_prefix(":project_root/") {
+            format!("{}/{}", root.trim_end_matches('/'), rest)
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let is_abs = expanded.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in expanded.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return is_abs.then(|| "/".to_string());
+    }
+    let joined = parts.join("/");
+    if is_abs {
+        Some(format!("/{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn validate_callback_base_url(url: &str) -> Result<(), String> {
+    let t = url.trim();
+    if t != url || t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "callback_base_url '{url}' must not contain whitespace or control characters"
+        ));
+    }
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .ok_or_else(|| format!("callback_base_url '{url}' must start with http:// or https://"))?;
+    if rest.contains('#') || rest.contains('?') {
+        return Err(format!(
+            "callback_base_url '{url}' must not include query string or fragment"
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "callback_base_url '{url}' must specify a host without embedded credentials"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_canary_domain(domain: &str) -> Result<(), String> {
+    let t = domain.trim();
+    if t != domain
+        || t.is_empty()
+        || t.len() > 190
+        || t.starts_with('.')
+        || t.ends_with('.')
+        || !t.contains('.')
+    {
+        return Err(format!(
+            "canary_domain '{domain}' must be a valid DNS zone like 'canary.example.test' (<= 190 chars)"
+        ));
+    }
+    for label in t.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!(
+                "canary_domain '{domain}' contains invalid DNS label '{label}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn deserialize_memory_max<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -598,6 +805,10 @@ pub struct Policy {
     /// telemetry backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siem: Option<SiemPolicy>,
+    /// Deception / honeytoken deployment capability (Purple). Absent ⇒ the session cannot deploy
+    /// or retire honeytokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub honeytoken: Option<HoneytokenPolicy>,
     /// Cgroup v2 resource limits (`pids.max`, `memory.max`, `cpu.max`).
     #[serde(default)]
     pub limits: ResourceLimits,
@@ -853,6 +1064,10 @@ impl Policy {
         if let Some(siem) = &self.siem {
             siem.validate()
                 .map_err(|e| PolicyError::Invalid(format!("policy.siem: {e}")))?;
+        }
+        if let Some(ht) = &self.honeytoken {
+            ht.validate()
+                .map_err(|e| PolicyError::Invalid(format!("policy.honeytoken: {e}")))?;
         }
         Ok(())
     }

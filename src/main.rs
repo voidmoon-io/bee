@@ -90,6 +90,10 @@ enum Cmd {
     #[cfg(feature = "intercept")]
     #[command(subcommand_required = true)]
     Http(app::http::HttpArgs),
+    /// Deploy, monitor, export detection rules for, and retire purple-team honeytokens.
+    #[cfg(feature = "purple")]
+    #[command(subcommand_required = true)]
+    Honey(app::honey::HoneyArgs),
     /// Sign in to, sign out of, and list remote MCP servers (OAuth 2.1). Sign-in is always the
     /// operator's action: a session only uses credentials stored here.
     #[cfg(feature = "mcp")]
@@ -281,6 +285,8 @@ fn main() -> ExitCode {
         Cmd::Harness(args) => app::harness::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),
+        #[cfg(feature = "purple")]
+        Cmd::Honey(args) => app::honey::main(args),
         #[cfg(feature = "mcp")]
         Cmd::Mcp(args) => app::mcp::main(args),
         Cmd::Auth(args) => app::auth::main(args),

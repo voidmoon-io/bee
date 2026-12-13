@@ -156,6 +156,17 @@ async fn run_structured_file_worker(
     run_structured_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
 }
 
+/// Shared crate-internal seam for tools (such as honeytoken deployment/retirement) that must write
+/// or remove files strictly through the sandboxed `bee file-worker` child process.
+#[cfg(feature = "purple")]
+pub(crate) async fn run_file_worker_structured(
+    tool: &str,
+    req: &FileRequest,
+    sandbox: &Sandbox,
+) -> ToolResult {
+    run_structured_file_worker(tool, req, sandbox).await.0
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {

@@ -298,6 +298,7 @@ impl Agent {
             exfiltration: Default::default(),
             http: None,
             siem: None,
+            honeytoken: None,
             limits: Default::default(),
         };
         if let Some(r) = &self.requires {

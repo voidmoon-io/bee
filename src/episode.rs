@@ -257,9 +257,9 @@ pub async fn run_loop(
                 "durable sessions do not support the task tool yet".into(),
             );
         }
-        return crate::session::driver::run_episode(
+        return Box::pin(crate::session::driver::run_episode(
             model, scenario, registry, sandbox, opts, binding,
-        )
+        ))
         .await;
     }
     let started_at = OffsetDateTime::now_utc();

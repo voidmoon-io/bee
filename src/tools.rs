@@ -67,6 +67,8 @@ pub mod cvss;
 pub mod finding;
 #[cfg(feature = "gitlog")]
 pub mod gitlog;
+#[cfg(feature = "purple")]
+pub mod honeytoken;
 #[cfg(feature = "intercept")]
 pub mod http;
 #[cfg(feature = "findings")]
@@ -181,6 +183,11 @@ const EVIDENCE_TOOLS: &[&str] = &[
     "siem_list",
     "siem_coverage_matrix",
     "siem_alerts",
+    "honey_deploy",
+    "honey_list",
+    "honey_check",
+    "honey_export_rule",
+    "honey_retire",
 ];
 
 /// The native security-analysis tools (016-native-tools). **Not** in `DEFAULT_TOOLS`: a scenario or
@@ -244,6 +251,17 @@ pub const SIEM_TOOLS: &[&str] = &[
     "siem_alerts",
 ];
 
+/// Purple-team honeytoken deployment and alerting tools. Opt-in like `SIEM_TOOLS`; answer only
+/// in a session with `[policy.honeytoken]`, and refuse with `honeytoken_unavailable` otherwise.
+/// Compiled out (no `purple` feature) they register as `NotCompiledIn` stubs.
+pub const HONEY_TOOLS: &[&str] = &[
+    "honey_deploy",
+    "honey_list",
+    "honey_check",
+    "honey_export_rule",
+    "honey_retire",
+];
+
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
 /// (scenario validation rejects the rest before a run).
 ///
@@ -274,6 +292,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || SCANNER_TOOLS.contains(&name)
         || HTTP_TOOLS.contains(&name)
         || SIEM_TOOLS.contains(&name)
+        || HONEY_TOOLS.contains(&name)
         || GITHUB_READ_TOOLS.contains(&name)
         || GITHUB_EDIT_TOOLS.contains(&name)
         || GITHUB_ENSURE_TOOLS.contains(&name)
@@ -299,7 +318,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
-        n if SIEM_TOOLS.contains(&n) => Some("purple"),
+        n if SIEM_TOOLS.contains(&n) || HONEY_TOOLS.contains(&n) => Some("purple"),
         "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
         _ => None,
@@ -707,6 +726,10 @@ pub struct ToolDeps {
     /// refuse with `siem_unavailable`.
     #[cfg(feature = "purple")]
     pub siem: Option<crate::siem::runtime::SiemRuntime>,
+    /// The session's honeytoken runtime (Purple). `None` means `honey_*` tools refuse with
+    /// `honeytoken_unavailable`.
+    #[cfg(feature = "purple")]
+    pub honeytoken: Option<crate::honeytoken::HoneytokenRuntime>,
 }
 
 impl ToolDeps {
@@ -807,6 +830,13 @@ impl ToolDeps {
         self.siem = Some(siem);
         self
     }
+
+    /// These dependencies with the session's honeytoken runtime (Purple).
+    #[cfg(feature = "purple")]
+    pub fn with_honeytoken(mut self, honeytoken: crate::honeytoken::HoneytokenRuntime) -> ToolDeps {
+        self.honeytoken = Some(honeytoken);
+        self
+    }
 }
 
 /// A name [`ToolRegistry::register`] does not know.
@@ -837,6 +867,8 @@ pub struct DepsSummary {
     pub interceptor: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub siem: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub honeytoken: Option<bool>,
 }
 
 /// One tool the model can call, as [`ToolRegistry::surface`] reports it.
@@ -1613,6 +1645,11 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
                 None => return Err(UnknownTool(name.to_string())),
             }
         }
+        #[cfg(feature = "purple")]
+        n if HONEY_TOOLS.contains(&n) => match honeytoken::tool(n, deps.honeytoken.clone()) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
 
         other => match sec_tool_family(other) {
             // Known 016 name whose feature is off in this build (the `#[cfg]` arms above did not
@@ -1655,6 +1692,10 @@ fn deps_summary(name: &str, deps: &ToolDeps) -> DepsSummary {
         #[cfg(feature = "purple")]
         n if SIEM_TOOLS.contains(&n) => {
             s.siem = Some(deps.siem.is_some());
+        }
+        #[cfg(feature = "purple")]
+        n if HONEY_TOOLS.contains(&n) => {
+            s.honeytoken = Some(deps.honeytoken.is_some());
         }
         _ => {}
     }

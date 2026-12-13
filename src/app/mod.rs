@@ -18,6 +18,8 @@ pub mod feedback;
 #[cfg(feature = "findings")]
 pub mod findings;
 pub mod harness;
+#[cfg(feature = "purple")]
+pub mod honey;
 #[cfg(feature = "intercept")]
 pub mod http;
 pub mod init;

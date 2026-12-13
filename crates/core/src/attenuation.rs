@@ -122,6 +122,7 @@ impl Policy {
         self.check_network(&request)?;
         self.check_http(&request)?;
         self.check_siem(&request)?;
+        self.check_honeytoken(&request)?;
         self.check_limits(&request)?;
         // Exfiltration: monotonic via `inherit_restrictions` (a child inherits the parent's
         // enabled flag and every sensitive path; it may only add paths or enable detection).
@@ -328,6 +329,19 @@ impl Policy {
             }
             if siem.scan_bytes.is_none() {
                 siem.scan_bytes = Some(parent.effective_scan_bytes());
+            }
+        }
+
+        // Deception / honeytokens (`[policy.honeytoken]`): positive capability. Omitting the block
+        // in a child narrows to no honeytoken access. When both parent and child declare it,
+        // omitted caps/kind allowlists inherit the parent's effective restrictions so silence can
+        // never widen back to defaults.
+        if let (Some(parent), Some(ht)) = (&self.honeytoken, child.honeytoken.as_mut()) {
+            if ht.max_active.is_none() {
+                ht.max_active = Some(parent.effective_max_active());
+            }
+            if ht.allowed_kinds.is_empty() && !parent.allowed_kinds.is_empty() {
+                ht.allowed_kinds = parent.allowed_kinds.clone();
             }
         }
 
@@ -560,6 +574,105 @@ impl Policy {
                     format!(
                         "child scan_bytes ({b}) exceeds parent's ({})",
                         parent.effective_scan_bytes()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `[policy.honeytoken]` subset rules.
+    ///
+    /// Positive capability: omitting `[policy.honeytoken]` in a child narrows to no honeytoken
+    /// capability. When a child declares `[policy.honeytoken]`, the parent must also declare it
+    /// and every requested path, kind, callback URL, canary domain, listener permission, and
+    /// active-token ceiling must be a subset of the parent's.
+    fn check_honeytoken(&self, request: &Policy) -> Result<(), AttenuationError> {
+        let Some(child) = &request.honeytoken else {
+            return Ok(());
+        };
+        let Some(parent) = &self.honeytoken else {
+            return Err(AttenuationError::new(
+                "honeytoken",
+                "parent holds no [policy.honeytoken] capability",
+            ));
+        };
+        if let Err(reason) = child.validate() {
+            return Err(AttenuationError::new("honeytoken", reason));
+        }
+        if child.allow_http_listener && !parent.allow_http_listener {
+            return Err(AttenuationError::new(
+                "honeytoken.allow_http_listener",
+                "child requests allow_http_listener = true, which parent does not grant",
+            ));
+        }
+        for path in &child.allowed_paths {
+            if !parent.path_allowed(path, None) {
+                return Err(AttenuationError::new(
+                    format!("honeytoken.allowed_paths:{path}"),
+                    "path is not covered by parent's [policy.honeytoken].allowed_paths",
+                ));
+            }
+        }
+        for &kind in &child.allowed_kinds {
+            if !parent.kind_allowed(kind) {
+                return Err(AttenuationError::new(
+                    format!("honeytoken.allowed_kinds:{kind}"),
+                    "kind not permitted by parent's [policy.honeytoken].allowed_kinds",
+                ));
+            }
+        }
+        if let Some(child_url) = &child.callback_base_url {
+            let Some(parent_url) = &parent.callback_base_url else {
+                return Err(AttenuationError::new(
+                    "honeytoken.callback_base_url",
+                    "parent declares no [policy.honeytoken].callback_base_url",
+                ));
+            };
+            let p_norm = parent_url.trim_end_matches('/');
+            let c_norm = child_url.trim_end_matches('/');
+            let covered = c_norm == p_norm
+                || c_norm
+                    .strip_prefix(p_norm)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !covered {
+                return Err(AttenuationError::new(
+                    "honeytoken.callback_base_url",
+                    format!(
+                        "child callback_base_url '{child_url}' is not under parent '{parent_url}'"
+                    ),
+                ));
+            }
+        }
+        if let Some(child_domain) = &child.canary_domain {
+            let Some(parent_domain) = &parent.canary_domain else {
+                return Err(AttenuationError::new(
+                    "honeytoken.canary_domain",
+                    "parent declares no [policy.honeytoken].canary_domain",
+                ));
+            };
+            let p_norm = parent_domain.to_ascii_lowercase();
+            let c_norm = child_domain.to_ascii_lowercase();
+            let covered = c_norm == p_norm
+                || c_norm
+                    .strip_suffix(&p_norm)
+                    .is_some_and(|prefix| prefix.ends_with('.'));
+            if !covered {
+                return Err(AttenuationError::new(
+                    "honeytoken.canary_domain",
+                    format!(
+                        "child canary_domain '{child_domain}' is not equal to or a subdomain of parent '{parent_domain}'"
+                    ),
+                ));
+            }
+        }
+        if let Some(max) = child.max_active {
+            if max > parent.effective_max_active() {
+                return Err(AttenuationError::new(
+                    "honeytoken.max_active",
+                    format!(
+                        "child max_active ({max}) exceeds parent's ({})",
+                        parent.effective_max_active()
                     ),
                 ));
             }

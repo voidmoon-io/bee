@@ -44,6 +44,7 @@ pub enum FileRequest {
     Read(ReadRequest),
     Edit(EditRequest),
     Write(WriteRequest),
+    Remove(RemoveRequest),
     List(ListRequest),
     EnsureLine(EnsureLineRequest),
     Glob(GlobRequest),
@@ -130,6 +131,20 @@ pub struct WriteRequest {
     pub path: String,
     #[serde(default)]
     pub content: String,
+    /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_output: bool,
+}
+
+/// A `remove_file` request (used by honeytoken retirement so removal stays inside the sandbox).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoveRequest {
+    pub path: String,
+    /// Optional expected lowercase SHA-256 hex digest. When set, the worker hashes the file before
+    /// unlinking and refuses with exit 1 (`remove_file: tampered: ...`) on mismatch so callers can
+    /// record forensic tamper events without destroying evidence unless forced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
     /// When true, exit 0 writes [`WorkerOutput`] JSON to stdout instead of plain text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_output: bool,
@@ -407,6 +422,7 @@ pub fn run(input: &mut impl Read, out: &mut impl Write, err: &mut impl Write) ->
         Ok(FileRequest::Read(req)) => run_read(&req, out, err),
         Ok(FileRequest::Edit(req)) => run_edit(&req, out, err),
         Ok(FileRequest::Write(req)) => run_write(&req, out, err),
+        Ok(FileRequest::Remove(req)) => run_remove(&req, out, err),
         Ok(FileRequest::List(req)) => run_list(&req, out, err),
         Ok(FileRequest::EnsureLine(req)) => run_ensure_line(&req, out, err),
         Ok(FileRequest::Glob(req)) => run_glob(&req, out, err),
@@ -1304,6 +1320,76 @@ fn run_write(req: &WriteRequest, out: &mut impl Write, err: &mut impl Write) -> 
         .unwrap_or(true);
     let content = format!("wrote {} bytes to {}{note}\n", req.content.len(), req.path);
     emit_worker_output(true, content, diff, Some(changed), None, out);
+    0
+}
+
+/// Maximum file size hashed during integrity-checked `remove_file` (16 MiB).
+const MAX_REMOVE_HASH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Remove a regular file (never directories or symlinks) inside the sandbox, optionally verifying
+/// its SHA-256 digest before unlinking.
+fn run_remove(req: &RemoveRequest, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let meta = match std::fs::symlink_metadata(&req.path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let msg = format!("missing {}: file already absent\n", req.path);
+            emit_worker_output(req.structured_output, msg, None, Some(false), None, out);
+            return 0;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "remove_file: {}: {e}", req.path);
+            return 2;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let _ = writeln!(err, "remove_file: {}: refusing to remove symlink", req.path);
+        return 1;
+    }
+    if !meta.file_type().is_file() {
+        let _ = writeln!(
+            err,
+            "remove_file: {}: refusing to remove non-regular file",
+            req.path
+        );
+        return 1;
+    }
+    if let Some(expected) = req.expected_sha256.as_deref().filter(|s| !s.is_empty()) {
+        if meta.len() > MAX_REMOVE_HASH_BYTES {
+            let _ = writeln!(
+                err,
+                "remove_file: tampered: file size {} exceeds integrity check cap ({MAX_REMOVE_HASH_BYTES})",
+                meta.len()
+            );
+            return 1;
+        }
+        let bytes = match std::fs::read(&req.path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(err, "remove_file: reading {}: {e}", req.path);
+                return 2;
+            }
+        };
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&bytes);
+        let mut actual = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(actual, "{b:02x}");
+        }
+        if actual != expected.to_ascii_lowercase() {
+            let _ = writeln!(
+                err,
+                "remove_file: tampered: expected sha256={expected}, found sha256={actual}"
+            );
+            return 1;
+        }
+    }
+    if let Err(e) = std::fs::remove_file(&req.path) {
+        let _ = writeln!(err, "remove_file: {}: {e}", req.path);
+        return 2;
+    }
+    let msg = format!("removed {}\n", req.path);
+    emit_worker_output(req.structured_output, msg, None, Some(true), None, out);
     0
 }
 

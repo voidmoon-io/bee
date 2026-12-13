@@ -307,6 +307,20 @@ pub fn validate_workflow_rooted(
                     ));
                 }
             }
+            if pol.honeytoken.is_none() {
+                let honey_requested = stage
+                    .tools
+                    .iter()
+                    .chain(stage.tool.iter())
+                    .chain(stage.required_tools.iter())
+                    .find(|t| crate::tools::HONEY_TOOLS.contains(&t.as_str()));
+                if let Some(tool) = honey_requested {
+                    errors.push(format!(
+                        "stage '{id}' requests honeytoken tool '{tool}', but its effective policy '{}' does not declare [policy.honeytoken]",
+                        pol.name
+                    ));
+                }
+            }
         }
     }
 
@@ -514,7 +528,9 @@ fn check_tool_available(stage: &str, tool: &str) -> Result<(), String> {
                 "stage '{stage}' requests '{tool}', but this binary was built without `--features findings`"
             ));
         }
-        t if crate::tools::SIEM_TOOLS.contains(&t) && !cfg!(feature = "purple") => {
+        t if (crate::tools::SIEM_TOOLS.contains(&t) || crate::tools::HONEY_TOOLS.contains(&t))
+            && !cfg!(feature = "purple") =>
+        {
             return Err(format!(
                 "stage '{stage}' requests '{tool}', but this binary was built without `--features purple`"
             ));

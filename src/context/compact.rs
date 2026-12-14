@@ -51,6 +51,12 @@ pub struct CallNote {
     pub outcome: NoteOutcome,
     pub original_bytes: usize,
     pub denials: Vec<String>,
+    /// The harness-issued evidence receipt for the result, when one was recorded: the stub names it
+    /// so the model can re-read an elided result with `receipt_get` instead of citing it blind.
+    pub receipt: Option<String>,
+    /// For a `task` call, the report's first line (`subagent 'x' — CUT SHORT: …`): how the
+    /// subagent ended must outlive its report, or an elided cut-short reads as a bare error (#201).
+    pub headline: Option<String>,
 }
 
 impl CallNote {
@@ -95,6 +101,13 @@ impl CallNote {
                 .max(result.content.len())
                 .saturating_add(att_bytes),
             denials: cap_denials(denials),
+            receipt: result
+                .receipt_id
+                .clone()
+                .or_else(|| receipt_in(&result.content)),
+            headline: (call.name == "task")
+                .then(|| headline(&result.content))
+                .flatten(),
         }
     }
 
@@ -106,11 +119,13 @@ impl CallNote {
             outcome: NoteOutcome::NotRun,
             original_bytes: 0,
             denials: Vec::new(),
+            receipt: None,
+            headline: None,
         }
     }
 
     /// A note from the message alone, for a result pushed without one.
-    fn from_message(
+    pub fn from_message(
         name: &str,
         content: &str,
         is_error: bool,
@@ -127,6 +142,8 @@ impl CallNote {
             },
             original_bytes: content.len().saturating_add(att_bytes),
             denials: Vec::new(),
+            receipt: receipt_in(content),
+            headline: (name == "task").then(|| headline(content)).flatten(),
         }
     }
 
@@ -142,14 +159,54 @@ impl CallNote {
         } else {
             format!("; denied: {}", self.denials.join("; "))
         };
+        let headline = match &self.headline {
+            Some(h) => format!("; report began: {h}"),
+            None => String::new(),
+        };
+        let receipt = match &self.receipt {
+            Some(id) => format!("; receipt {id} (re-read with receipt_get before citing it)"),
+            None => String::new(),
+        };
         format!(
-            "[bee: result elided to save context] {}({}) → {}, {} bytes{denials}",
+            "[bee: result elided to save context] {}({}) → {}, {} bytes{denials}{headline}{receipt}",
             self.tool,
             self.args_short,
             self.outcome.word(),
             self.original_bytes
         )
     }
+}
+
+/// The most bytes of a report's first line a stub keeps.
+const MAX_HEADLINE: usize = 240;
+
+/// The first non-empty line of `content` after any receipt banner, made one safe line and capped.
+fn headline(content: &str) -> Option<String> {
+    let body = match receipt_in(content) {
+        Some(_) => content.split_once('\n').map_or("", |(_, rest)| rest),
+        None => content,
+    };
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cut = clean.floor_char_boundary(MAX_HEADLINE);
+    Some(if cut < clean.len() {
+        format!("{}…", &clean[..cut])
+    } else {
+        clean
+    })
+}
+
+/// The receipt id in a result's leading `[Bee receipt: <id>; …]` banner, if it has one. Only a
+/// `sha256:` id of hex digits is taken, so text that merely looks like a banner names nothing odd.
+fn receipt_in(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("[Bee receipt: ")?;
+    let id = &rest[..rest.find([';', ']'])?];
+    let hex = id.strip_prefix("sha256:")?;
+    (!hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| id.to_string())
 }
 
 /// `filesystem:/etc/shadow (open)` from a kernel audit event's `op` and `target`.
@@ -526,6 +583,81 @@ mod tests {
         for (stub, word) in words {
             assert!(stub.contains(&format!(" → {word}, ")), "{stub}");
         }
+    }
+
+    /// #202: a stub for a receipted result names the receipt, so a model that later cites it as
+    /// evidence is told the content is out of view and how to re-read it.
+    #[test]
+    fn stubs_name_the_receipt_of_an_elided_result() {
+        let id = format!("sha256:{}", "ab".repeat(32));
+        let c = call("gh_read", json!({"ref": "o/r#1"}));
+        let mut r = ToolResult::ok(format!(
+            "[Bee receipt: {id}; records tool output, not verification]\nbody"
+        ));
+        r.receipt_id = Some(id.clone());
+        let stub = CallNote::from_outcome(&c, &outcome(r)).stub();
+        assert!(
+            stub.ends_with(&format!(
+                "; receipt {id} (re-read with receipt_get before citing it)"
+            )),
+            "{stub}"
+        );
+
+        // A result pushed without a note: the receipt is read back from its banner.
+        let banner = format!("[Bee receipt: {id}; marker: m; records tool output]\nx");
+        assert_eq!(receipt_in(&banner), Some(id.clone()));
+        let from_msg = CallNote::from_message("gh_read", &banner, false, &[]);
+        assert!(from_msg.stub().contains(&id), "{}", from_msg.stub());
+
+        // Lookalikes name nothing.
+        for fake in [
+            "[Bee receipt: sha256:zz; x]",
+            "[Bee receipt: md5:abcd; x]",
+            "[Bee receipt: sha256:; x]",
+            "no banner",
+            " [Bee receipt: sha256:ab; x]",
+        ] {
+            assert_eq!(receipt_in(fake), None, "{fake}");
+        }
+        // No receipt, no suffix: the contract's byte-for-byte stub is unchanged.
+        let plain = CallNote::from_outcome(&c, &outcome(ToolResult::ok("y"))).stub();
+        assert!(!plain.contains("receipt"), "{plain}");
+    }
+
+    /// #201: an elided `task` report keeps how the subagent ended, never just "error".
+    #[test]
+    fn task_stubs_keep_the_report_headline() {
+        let id = format!("sha256:{}", "cd".repeat(32));
+        let c = call("task", json!({"agent": "explore", "prompt": "survey"}));
+        let mut r = ToolResult::error(format!(
+            "[Bee receipt: {id}; records tool output, not verification]\n\
+             subagent 'explore' — CUT SHORT: its turn limit was reached after 12 turns. The task \
+             was NOT completed.\n\n(partial tool trail …)"
+        ));
+        r.receipt_id = Some(id.clone());
+        let stub = CallNote::from_outcome(&c, &outcome(r)).stub();
+        assert!(
+            stub.contains("→ error, ")
+                && stub.contains(
+                    "; report began: subagent 'explore' — CUT SHORT: its turn limit was reached"
+                )
+                && stub.ends_with(&format!(
+                    "; receipt {id} (re-read with receipt_get before citing it)"
+                )),
+            "{stub}"
+        );
+        // Long or hostile first lines are one capped line.
+        let long = format!("subagent 'x' — {}\u{1b}[2J", "é".repeat(400));
+        let h = headline(&long).unwrap();
+        assert!(
+            h.len() <= MAX_HEADLINE + '…'.len_utf8() && h.ends_with('…'),
+            "{h}"
+        );
+        assert!(!h.contains('\u{1b}'));
+        // Other tools carry no headline.
+        let other = call("bash", json!({"command": "x"}));
+        let n = CallNote::from_outcome(&other, &outcome(ToolResult::error("boom")));
+        assert_eq!(n.headline, None);
     }
 
     #[test]

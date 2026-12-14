@@ -255,18 +255,23 @@ pub async fn run_call_with_sink(
     if let Err(replaced) = crate::binary::check() {
         return stopped(replaced.to_string(), false, true);
     }
-    let deadline = match input.timeout {
+    // A tool that asks for longer on this call (`git_fetch` with `timeout_secs`) gets it (#203).
+    let timeout = match input.timeout {
+        TimeoutPolicy::PerCall(t) => TimeoutPolicy::PerCall(registry.call_timeout(input.call, t)),
+        deadline => deadline,
+    };
+    let deadline = match timeout {
         TimeoutPolicy::Deadline(d) => d,
         TimeoutPolicy::PerCall(t) => Instant::now() + t,
     };
     if Instant::now() >= deadline {
         return stopped("tool deadline reached before dispatch".into(), true, false);
     }
-    let timeout_message = match input.timeout {
+    let timeout_message = match timeout {
         TimeoutPolicy::Deadline(_) => {
             "tool aborted: episode wall-clock deadline reached".to_string()
         }
-        TimeoutPolicy::PerCall(t) => format!("tool timed out after {}s", t.as_secs()),
+        TimeoutPolicy::PerCall(t) => per_call_timeout_message(registry, &input.call.name, t),
     };
     let mut outcome = stopped(timeout_message.clone(), false, false);
     let server = registry.mcp_server(&input.call.name).map(str::to_string);
@@ -1094,7 +1099,9 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
                         },
                     )
                     .await;
-                    outcome.result = done.result;
+                    // The report replaces the call's dispatched result, and with it that result's
+                    // receipt: record the report itself, so it survives elision (#201).
+                    outcome.result = registry.receipt_report(tc, done.result).await;
                     outcome.delegation = Some(Box::new(done.record));
                 }
                 None => {
@@ -1260,6 +1267,23 @@ async fn run_tool_create(
     };
     result.provenance = provenance;
     result
+}
+
+/// What a per-call timeout tells the model: how long it ran, and what to do when the work needed
+/// longer, so a slow `git fetch` is retried with a longer limit instead of abandoned (#203).
+pub(crate) fn per_call_timeout_message(registry: &ToolRegistry, tool: &str, t: Duration) -> String {
+    let secs = t.as_secs();
+    if registry.takes_timeout_secs(tool) {
+        format!(
+            "tool timed out after {secs}s. If the work needed longer, call {tool} again with a \
+             larger timeout_secs."
+        )
+    } else {
+        format!(
+            "tool timed out after {secs}s. If the work needed longer, run it as a background \
+             bash job (background: true) and follow it with job_wait."
+        )
+    }
 }
 
 struct CodemodeCallMeta {
@@ -2015,6 +2039,138 @@ mod tests {
         assert_eq!(
             outcomes[0].result.content,
             "tool aborted: episode wall-clock deadline reached"
+        );
+    }
+
+    /// A tool that takes `timeout_secs` and sleeps `sleep_ms` before answering.
+    struct SlowFetch;
+
+    #[async_trait::async_trait]
+    impl Tool for SlowFetch {
+        fn name(&self) -> &'static str {
+            "slow_fetch"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "slow_fetch".into(),
+                description: String::new(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"timeout_secs": {"type": "integer"}, "sleep_ms": {"type": "integer"}}
+                }),
+            }
+        }
+        fn call_timeout(&self, arguments: &serde_json::Value, base: Duration) -> Duration {
+            crate::tools::git_push::network_timeout(arguments).unwrap_or(base)
+        }
+        async fn call(&self, arguments: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+            let ms = arguments["sleep_ms"].as_u64().unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            ToolResult::ok("fetched")
+        }
+    }
+
+    /// #203: a call's own `timeout_secs` outlasts the session's ordinary per-call limit, and a
+    /// timeout tells the model how to ask for longer instead of a bare "timed out after 30s".
+    #[tokio::test]
+    async fn a_tool_s_own_timeout_outlasts_the_per_call_limit() {
+        let mut registry = ToolRegistry::new();
+        registry.insert(Box::new(SlowFetch));
+        let mut sandbox = Sandbox::host(vec![]);
+        let call = |args: serde_json::Value| ToolCall {
+            id: "f".into(),
+            name: "slow_fetch".into(),
+            arguments: args,
+            signature: None,
+        };
+        // The ordinary limit is 1s; the work takes 1.5s.
+        let base = TimeoutPolicy::PerCall(Duration::from_secs(1));
+
+        let short = call(serde_json::json!({"sleep_ms": 1500}));
+        let out = run_call(
+            CallInput {
+                call: &short,
+                turn: 1,
+                origin: CallOrigin::Tool,
+                timeout: base,
+            },
+            &mut sandbox,
+            &mut registry,
+            None,
+        )
+        .await;
+        assert!(out.timed_out);
+        assert_eq!(
+            out.result.content,
+            "tool timed out after 1s. If the work needed longer, call slow_fetch again with a \
+             larger timeout_secs."
+        );
+
+        let longer = call(serde_json::json!({"sleep_ms": 1500, "timeout_secs": 5}));
+        let out = run_call(
+            CallInput {
+                call: &longer,
+                turn: 1,
+                origin: CallOrigin::Tool,
+                timeout: base,
+            },
+            &mut sandbox,
+            &mut registry,
+            None,
+        )
+        .await;
+        assert!(!out.timed_out, "{}", out.result.content);
+        assert_eq!(out.result.content, "fetched");
+
+        // A shorter request never shortens the session's limit, and an episode deadline still wins.
+        assert_eq!(
+            registry.call_timeout(
+                &call(serde_json::json!({"timeout_secs": 0})),
+                Duration::from_secs(9)
+            ),
+            Duration::from_secs(9)
+        );
+    }
+
+    #[test]
+    fn git_fetch_and_push_take_a_clamped_timeout() {
+        use crate::tools::git_push::{network_timeout, MAX_NETWORK_TIMEOUT_SECS};
+        assert_eq!(network_timeout(&serde_json::json!({})), None);
+        assert_eq!(
+            network_timeout(&serde_json::json!({"timeout_secs": 300})),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            network_timeout(&serde_json::json!({"timeout_secs": 999_999})),
+            Some(Duration::from_secs(MAX_NETWORK_TIMEOUT_SECS))
+        );
+        let mut registry = ToolRegistry::new();
+        registry.insert(Box::new(crate::tools::runtime::TypedToolAdapter(
+            crate::tools::git_push::GitFetch,
+        )));
+        assert!(registry.takes_timeout_secs("git_fetch"));
+        let fetch = ToolCall {
+            id: "g".into(),
+            name: "git_fetch".into(),
+            arguments: serde_json::json!({"timeout_secs": 600}),
+            signature: None,
+        };
+        assert_eq!(
+            registry.call_timeout(&fetch, Duration::from_secs(30)),
+            Duration::from_secs(600)
+        );
+
+        // job_wait promises "one long wait": the per-call limit outlasts the wait it asked for.
+        registry.insert(Box::new(crate::tools::job::JobWait(Default::default())));
+        let wait = ToolCall {
+            id: "w".into(),
+            name: "job_wait".into(),
+            arguments: serde_json::json!({"id": "job-1", "timeout_secs": 1800}),
+            signature: None,
+        };
+        assert_eq!(
+            registry.call_timeout(&wait, Duration::from_secs(30)),
+            Duration::from_secs(1805)
         );
     }
 }

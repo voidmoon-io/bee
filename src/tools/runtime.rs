@@ -326,6 +326,11 @@ pub trait TypedTool: Send + Sync {
         self.effect_class().default_contract()
     }
 
+    /// See [`crate::tools::Tool::call_timeout`]; `None` keeps the session's ordinary limit.
+    fn call_timeout(&self, _arguments: &Value) -> Option<std::time::Duration> {
+        None
+    }
+
     async fn execute(
         &self,
         input: Self::Input,
@@ -357,6 +362,10 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
 
     fn durable_contract(&self) -> ToolContract {
         self.0.durable_contract()
+    }
+
+    fn call_timeout(&self, arguments: &Value, base: std::time::Duration) -> std::time::Duration {
+        self.0.call_timeout(arguments).map_or(base, |t| t.max(base))
     }
 
     fn idempotency_key(&self, arguments: &Value) -> Option<String> {

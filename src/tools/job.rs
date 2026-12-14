@@ -594,6 +594,17 @@ impl Tool for JobWait {
         crate::tools::EffectClass::SessionControl
     }
 
+    /// The wait it was asked for, plus slack, so the session's ordinary per-call limit (often 30s)
+    /// cannot cut short the "one long wait" the schema promises (#203).
+    fn call_timeout(&self, arguments: &serde_json::Value, base: Duration) -> Duration {
+        let wait = arguments
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(MAX_WAIT_SECS);
+        base.max(Duration::from_secs(wait.saturating_add(5)))
+    }
+
     fn schema(&self) -> ToolSchema {
         id_schema(
             "job_wait",

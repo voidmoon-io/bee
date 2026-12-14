@@ -685,13 +685,14 @@ impl Driver {
                     let operation = self.active().step.operation();
                     let parent_call_id =
                         self.active().scripts.last().map(|s| s.parent().to_string());
+                    let base =
+                        std::time::Duration::from_millis(self.active().limits.tool_timeout_ms);
                     let tool_timeout_ms = if call.name == "bash" {
                         // bash keeps its output on its own timeout; outlast it (see bash.rs).
-                        let base =
-                            std::time::Duration::from_millis(self.active().limits.tool_timeout_ms);
                         crate::tools::bash::outer_timeout(&call.arguments, base).as_millis() as u64
                     } else {
-                        self.active().limits.tool_timeout_ms
+                        // A tool may ask for longer on this call (`git_fetch`, #203).
+                        registry.call_timeout(&call, base).as_millis() as u64
                     };
                     let deadline = self
                         .time()

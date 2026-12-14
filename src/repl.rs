@@ -1523,7 +1523,9 @@ pub async fn run_exchange_with_attachments(
                     )
                     .await;
                     for (k, done) in slots.into_iter().zip(done) {
-                        seg[k].1.result = done.result;
+                        // Receipted like a direct delegation's report (#201).
+                        let tc = &calls[seg[k].0];
+                        seg[k].1.result = registry.receipt_report(tc, done.result).await;
                         seg[k].1.delegation = Some(Box::new(done.record));
                     }
                 }

@@ -37,11 +37,30 @@ pub struct PushArgs {
     pub set_upstream: bool,
     #[serde(default)]
     pub force_with_lease: bool,
+    /// The call's time limit in seconds (#203); see [`network_timeout`].
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 fn yes() -> bool {
     true
 }
+
+/// The longest a `git_fetch`/`git_push` call may ask for: a large first fetch of a big repository
+/// takes minutes, and the call ends when the network does anyway.
+pub const MAX_NETWORK_TIMEOUT_SECS: u64 = 1800;
+
+/// The time limit a `git_fetch`/`git_push` call asked for with `timeout_secs`, clamped to
+/// `1..=MAX_NETWORK_TIMEOUT_SECS`; `None` keeps the session's ordinary tool limit (#203).
+pub fn network_timeout(arguments: &Value) -> Option<std::time::Duration> {
+    arguments
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|s| std::time::Duration::from_secs(s.clamp(1, MAX_NETWORK_TIMEOUT_SECS)))
+}
+
+const TIMEOUT_SCHEMA_DESCRIPTION: &str = "Time limit in seconds (max 1800). Default: the \
+    session's ordinary tool limit, often 30s, too short for a first fetch of a large repository.";
 
 /// `owner/repo` of a github.com remote URL (https, `git@github.com:`, or `ssh://`).
 pub fn github_slug(url: &str) -> Option<(String, String)> {
@@ -176,6 +195,9 @@ impl TypedTool for GitPush {
     fn name(&self) -> &'static str {
         "git_push"
     }
+    fn call_timeout(&self, arguments: &Value) -> Option<std::time::Duration> {
+        network_timeout(arguments)
+    }
     fn effect_class(&self) -> EffectClass {
         EffectClass::ExternalEffect
     }
@@ -196,7 +218,8 @@ impl TypedTool for GitPush {
                     "remote": {"type": "string", "description": "Remote name. Default: origin."},
                     "dir": {"type": "string", "description": "Repository directory. Default: the working directory."},
                     "set_upstream": {"type": "boolean", "description": "Track the pushed branch. Default true."},
-                    "force_with_lease": {"type": "boolean", "description": "Overwrite the remote branch only if it is where we last saw it. Default false."}
+                    "force_with_lease": {"type": "boolean", "description": "Overwrite the remote branch only if it is where we last saw it. Default false."},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_NETWORK_TIMEOUT_SECS, "description": TIMEOUT_SCHEMA_DESCRIPTION}
                 },
                 "additionalProperties": false
             }),
@@ -371,6 +394,9 @@ pub struct FetchArgs {
     pub remote: Option<String>,
     #[serde(default)]
     pub dir: Option<String>,
+    /// The call's time limit in seconds (#203); see [`network_timeout`].
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// `refname sha` for every ref under `prefix`.
@@ -406,6 +432,9 @@ impl TypedTool for GitFetch {
     fn name(&self) -> &'static str {
         "git_fetch"
     }
+    fn call_timeout(&self, arguments: &Value) -> Option<std::time::Duration> {
+        network_timeout(arguments)
+    }
     fn effect_class(&self) -> EffectClass {
         EffectClass::ConvergentWrite
     }
@@ -419,7 +448,8 @@ impl TypedTool for GitFetch {
                 "properties": {
                     "branch": {"type": "string", "description": "Remote branch to fetch. Default: every branch."},
                     "remote": {"type": "string", "description": "Remote name. Default: origin."},
-                    "dir": {"type": "string", "description": "Repository directory. Default: the working directory."}
+                    "dir": {"type": "string", "description": "Repository directory. Default: the working directory."},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_NETWORK_TIMEOUT_SECS, "description": TIMEOUT_SCHEMA_DESCRIPTION}
                 },
                 "additionalProperties": false
             }),

@@ -193,7 +193,7 @@ declare const data: {\n\
   query(filter: string, value: unknown, options?: { all?: boolean }): unknown;\n\
   to(format: \"json\" | \"json_pretty\" | \"jsonl\" | \"yaml\" | \"toml\" | \"csv\" | \"tsv\" | \"dotenv\" | \"kv\" | \"md\" | \"table\" | \"lines\", value: unknown): string;\n\
   describe(value: unknown): string;\n\
-  pipeline(input: string, spec: { from?: string; extract?: string; query?: string; to?: string; infer_types?: boolean; has_header?: boolean; skip_lines?: number; regex?: boolean }): { value: unknown; rendered?: string | null; shape: string };\n\
+  pipeline(input: string, spec: { from?: string; extract?: string; query?: string; to?: string; infer_types?: boolean; has_header?: boolean; skip_lines?: number; skip_empty?: boolean; path_hint?: string; regex?: boolean; unanchored?: boolean }): { value: unknown; rendered?: string | null; shape: string };\n\
 };\n",
     );
     out.push_str("declare const tools: {\n");
@@ -295,8 +295,10 @@ fn render_ts_object_type(schema: &Value) -> String {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut fields = Vec::with_capacity(props.len());
-    for (name, prop) in props {
+    let mut sorted_props: Vec<(&String, &Value)> = props.iter().collect();
+    sorted_props.sort_by_key(|(a, _)| *a);
+    let mut fields = Vec::with_capacity(sorted_props.len());
+    for (name, prop) in sorted_props {
         let opt = if required.contains(name.as_str()) {
             ""
         } else {
@@ -364,6 +366,167 @@ fn render_ts_value_type(schema: &Value) -> String {
         Some("object") => render_ts_object_type(schema),
         _ => "unknown".to_string(),
     }
+}
+
+/// Parse and strictly validate the options map for `data.query(filter, value, options)`.
+pub(crate) fn parse_query_all_option(map: &serde_json::Map<String, Value>) -> Result<bool, String> {
+    let mut want_all = false;
+    for (key, value) in map {
+        match key.as_str() {
+            "all" => match value {
+                Value::Null => {}
+                Value::Bool(b) => want_all = *b,
+                _ => return Err("data.query option 'all' must be a boolean".into()),
+            },
+            other => {
+                return Err(format!(
+                    "data.query unknown option '{other}' (expected 'all')"
+                ));
+            }
+        }
+    }
+    Ok(want_all)
+}
+
+/// Parse and strictly validate a `data.pipeline` spec map shared across script runtimes.
+pub(crate) fn parse_pipeline_spec(
+    map: &serde_json::Map<String, Value>,
+) -> Result<bee_data::PipelineSpec, String> {
+    let format_err = |prefix: &str, err: bee_data::DataError| {
+        let hint = err.hint();
+        format!("{prefix}: {err} (hint: {hint})")
+    };
+    let mut from: Option<bee_data::LiftFormat> = None;
+    let mut has_from = false;
+    let mut extract: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut to: Option<bee_data::RenderFormat> = None;
+    let mut lift_options = bee_data::LiftOptions::default();
+    let mut extract_options = bee_data::ExtractOptions::default();
+    let mut regex_flag: Option<bool> = None;
+    let mut mode_flag: Option<bee_data::ExtractMode> = None;
+
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "from" | "parse" => {
+                if has_from {
+                    return Err("data.pipeline cannot specify both 'from' and 'parse'".into());
+                }
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| format!("data.pipeline option '{key}' must be a string"))?;
+                from = Some(
+                    bee_data::LiftFormat::parse(raw)
+                        .map_err(|e| format_err("data.pipeline.from", e))?,
+                );
+                has_from = true;
+            }
+            "extract" => {
+                let raw = value
+                    .as_str()
+                    .ok_or("data.pipeline option 'extract' must be a string")?;
+                extract = Some(raw.to_string());
+            }
+            "query" => {
+                let raw = value
+                    .as_str()
+                    .ok_or("data.pipeline option 'query' must be a string")?;
+                query = Some(raw.to_string());
+            }
+            "to" => {
+                let raw = value
+                    .as_str()
+                    .ok_or("data.pipeline option 'to' must be a string")?;
+                to = Some(
+                    bee_data::RenderFormat::parse(raw)
+                        .map_err(|e| format_err("data.pipeline.to", e))?,
+                );
+            }
+            "infer_types" => {
+                let b = value
+                    .as_bool()
+                    .ok_or("data.pipeline option 'infer_types' must be a boolean")?;
+                lift_options.infer_types = b;
+                extract_options.infer_types = b;
+            }
+            "has_header" => {
+                lift_options.has_header = value
+                    .as_bool()
+                    .ok_or("data.pipeline option 'has_header' must be a boolean")?;
+            }
+            "skip_lines" => {
+                let n = value
+                    .as_u64()
+                    .ok_or("data.pipeline option 'skip_lines' must be a non-negative integer")?;
+                lift_options.skip_lines = usize::try_from(n)
+                    .map_err(|_| "data.pipeline option 'skip_lines' exceeds platform range")?;
+            }
+            "skip_empty" => {
+                lift_options.skip_empty = value
+                    .as_bool()
+                    .ok_or("data.pipeline option 'skip_empty' must be a boolean")?;
+            }
+            "path_hint" => {
+                let raw = value
+                    .as_str()
+                    .ok_or("data.pipeline option 'path_hint' must be a string")?;
+                lift_options.path_hint = Some(raw.to_string());
+            }
+            "regex" => {
+                regex_flag = Some(
+                    value
+                        .as_bool()
+                        .ok_or("data.pipeline option 'regex' must be a boolean")?,
+                );
+            }
+            "mode" => {
+                let raw = value
+                    .as_str()
+                    .ok_or("data.pipeline option 'mode' must be 'template' or 'regex'")?;
+                mode_flag = Some(match raw {
+                    "template" => bee_data::ExtractMode::Template,
+                    "regex" => bee_data::ExtractMode::Regex,
+                    _ => {
+                        return Err(
+                            "data.pipeline option 'mode' must be 'template' or 'regex'".into()
+                        )
+                    }
+                });
+            }
+            "unanchored" => {
+                extract_options.unanchored = value
+                    .as_bool()
+                    .ok_or("data.pipeline option 'unanchored' must be a boolean")?;
+            }
+            other => {
+                return Err(format!(
+                    "data.pipeline unknown option '{other}' (expected from/parse, extract, query, to, infer_types, has_header, skip_lines, skip_empty, path_hint, regex, mode, or unanchored)"
+                ));
+            }
+        }
+    }
+
+    match (regex_flag, mode_flag) {
+        (Some(true), Some(bee_data::ExtractMode::Template))
+        | (Some(false), Some(bee_data::ExtractMode::Regex)) => {
+            return Err("data.pipeline options 'regex' and 'mode' conflict".into());
+        }
+        (_, Some(mode)) => extract_options.mode = mode,
+        (Some(true), None) => extract_options.mode = bee_data::ExtractMode::Regex,
+        _ => {}
+    }
+
+    Ok(bee_data::PipelineSpec {
+        from,
+        lift_options,
+        extract,
+        extract_options,
+        query,
+        to,
+    })
 }
 
 #[cfg(test)]
@@ -469,5 +632,68 @@ mod tests {
             dts.contains("siem_query(args: Record<string, never>): Promise<ToolResult<{ outcome: string; observation_id: string;"),
             "siem_query must have typed return:\n{dts}"
         );
+    }
+
+    #[test]
+    fn ts_catalog_sorts_object_properties_deterministically() {
+        let mut props = serde_json::Map::new();
+        props.insert("z_last".into(), json!({ "type": "boolean" }));
+        props.insert("a_first".into(), json!({ "type": "string" }));
+        props.insert("m_mid".into(), json!({ "type": "integer" }));
+        let schema = crate::provider::ToolSchema {
+            name: "sample".into(),
+            description: "Sample tool".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": ["a_first", "z_last"]
+            }),
+        };
+        let dts = render_ts_catalog(&[schema]);
+        assert!(
+            dts.contains("sample(args: { a_first: string; m_mid?: number; z_last: boolean }):"),
+            "properties must be sorted alphabetically regardless of Map implementation:\n{dts}"
+        );
+    }
+
+    #[test]
+    fn pipeline_spec_and_query_option_validation_is_strict() {
+        let ok_map = json!({
+            "from": "csv",
+            "skip_empty": true,
+            "path_hint": "data.csv",
+            "extract": "{host} {code:int}",
+            "unanchored": true,
+            "infer_types": false,
+            "regex": false,
+            "to": "md"
+        });
+        let spec = parse_pipeline_spec(ok_map.as_object().unwrap()).expect("valid spec");
+        assert!(spec.lift_options.skip_empty);
+        assert_eq!(spec.lift_options.path_hint.as_deref(), Some("data.csv"));
+        assert!(!spec.lift_options.infer_types);
+        assert!(!spec.extract_options.infer_types);
+        assert!(spec.extract_options.unanchored);
+
+        assert!(parse_pipeline_spec(json!({ "from": 123 }).as_object().unwrap()).is_err());
+        assert!(parse_pipeline_spec(json!({ "skip_lines": -1 }).as_object().unwrap()).is_err());
+        assert!(parse_pipeline_spec(json!({ "typo_opt": true }).as_object().unwrap()).is_err());
+        assert!(parse_pipeline_spec(
+            json!({ "from": "csv", "parse": "json" })
+                .as_object()
+                .unwrap()
+        )
+        .is_err());
+        assert!(parse_pipeline_spec(
+            json!({ "regex": true, "mode": "template" })
+                .as_object()
+                .unwrap()
+        )
+        .is_err());
+
+        assert!(!parse_query_all_option(json!({}).as_object().unwrap()).unwrap());
+        assert!(parse_query_all_option(json!({ "all": true }).as_object().unwrap()).unwrap());
+        assert!(parse_query_all_option(json!({ "all": "yes" }).as_object().unwrap()).is_err());
+        assert!(parse_query_all_option(json!({ "extra": true }).as_object().unwrap()).is_err());
     }
 }

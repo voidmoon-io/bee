@@ -81,7 +81,7 @@ fn secret_rules() -> &'static [SecretRule] {
             ),
             (
                 "auth_or_cookie_header",
-                r"(?im)^[ \t]*(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*\S.{8,}",
+                r"(?im)^[ \t]*(?:(?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*\S.{8,}",
             ),
         ];
         specs

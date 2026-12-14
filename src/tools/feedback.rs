@@ -361,8 +361,14 @@ customer data, or file paths. It does not end the run.".into(),
         {
             return ToolResult::invalid_args("feedback", "tool must be at most 128 characters");
         }
-        let probe = format!("{} {}", tool.as_deref().unwrap_or(""), args.message);
-        if !crate::telemetry::scrub::detect_secrets(&probe).is_empty() {
+        // Check `message` and `tool` independently so prepending `tool` never shifts line 1 of
+        // `message` off column 0 and defeats line-anchored header detectors (`Cookie:`,
+        // `Authorization:`, `X-Api-Key:`, etc.).
+        let has_secret = !crate::telemetry::scrub::detect_secrets(&args.message).is_empty()
+            || tool
+                .as_deref()
+                .is_some_and(|t| !crate::telemetry::scrub::detect_secrets(t).is_empty());
+        if has_secret {
             return ToolResult::invalid_args(
                 "feedback",
                 "the message looks like it contains a secret; rewrite it without the credential and resend",
@@ -452,6 +458,24 @@ mod tests {
             )
             .await;
         assert!(leaky.is_error);
+        // Line-anchored auth/cookie headers on line 1 must still be rejected even when `tool` is
+        // provided (previously concatenating `"{tool} {message}"` defeated `^[ \t]*`).
+        for header in [
+            "Cookie: session=super_secret_cookie_value_123456",
+            "Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk",
+            "X-Api-Key: secret-api-key-value-1234567890",
+        ] {
+            let header_leaky = Feedback
+                .call(
+                    json!({"category":"bug","tool":"http_send","message":header}),
+                    &sandbox,
+                )
+                .await;
+            assert!(
+                header_leaky.is_error,
+                "expected secret rejection when tool is set for header: {header}"
+            );
+        }
         let saved = load(&inbox).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].tool.as_deref(), Some("gh_search"));

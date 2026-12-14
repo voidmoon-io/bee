@@ -49,7 +49,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
     "codemode",
     "ask_user",
     "task",
-    "refusal_classifier_init",
     "feedback",
     // Adds no capability: a created tool composes only tools the session already holds.
     "tool_create",

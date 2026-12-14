@@ -288,6 +288,57 @@ mod sqlite_impl {
     use rusqlite::{params, Connection, OpenFlags};
 
     const SCHEMA_VERSION: i64 = 1;
+
+    /// Refuse symlinks (and non-regular files) on the SQLite database path and its WAL/SHM/journal
+    /// sidecars, as well as a symlinked immediate parent directory.
+    fn reject_symlink_and_sidecars(path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlinked telemetry directory {}",
+                            parent.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "telemetry parent path is not a directory: {}",
+                            parent.display()
+                        ));
+                    }
+                }
+            }
+        }
+        let check_leaf = |p: &Path| -> Result<(), String> {
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("refusing symlinked telemetry file {}", p.display()));
+                    }
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "refusing non-regular telemetry file {}",
+                            p.display()
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "cannot inspect telemetry path {}: {e}",
+                    p.display()
+                )),
+            }
+        };
+        check_leaf(path)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            check_leaf(Path::new(&os))?;
+        }
+        Ok(())
+    }
     const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS turn_outcomes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -336,11 +387,24 @@ CREATE INDEX IF NOT EXISTS idx_turn_outcomes_session ON turn_outcomes(session_ha
 
     impl SqliteTelemetryStore {
         pub fn open(path: &Path) -> Result<Self, String> {
+            reject_symlink_and_sidecars(path)?;
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!("cannot create telemetry dir {}: {e}", parent.display())
-                })?;
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("cannot create telemetry dir {}: {e}", parent.display())
+                    })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
             }
+            // Re-check immediately before opening SQLite.
+            reject_symlink_and_sidecars(path)?;
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -384,6 +448,46 @@ CREATE INDEX IF NOT EXISTS idx_turn_outcomes_session ON turn_outcomes(session_ha
                 conn: Mutex::new(conn),
                 path: path.to_path_buf(),
             })
+        }
+
+        /// Open an existing telemetry SQLite database strictly read-only without creating files or
+        /// directories. Returns `Ok(None)` when the database file does not exist yet.
+        pub fn open_readonly(path: &Path) -> Result<Option<Self>, String> {
+            reject_symlink_and_sidecars(path)?;
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot inspect telemetry db {}: {e}",
+                        path.display()
+                    ))
+                }
+            }
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("cannot open telemetry db {} read-only: {e}", path.display()))?;
+            let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+            conn.busy_timeout(std::time::Duration::from_millis(2000))
+                .map_err(|e| format!("sqlite busy_timeout: {e}"))?;
+            conn.execute_batch(
+                "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
+            )
+            .map_err(|e| format!("sqlite pragma: {e}"))?;
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(|e| format!("sqlite user_version: {e}"))?;
+            if version != SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported refusal telemetry schema version {version} (expected {SCHEMA_VERSION})"
+                ));
+            }
+            Ok(Some(Self {
+                conn: Mutex::new(conn),
+                path: path.to_path_buf(),
+            }))
         }
 
         pub fn path(&self) -> &Path {
@@ -648,5 +752,43 @@ mod tests {
 
         assert_eq!(store.purge().unwrap(), 2);
         assert_eq!(store.stats().unwrap().total_turns, 0);
+    }
+
+    #[test]
+    fn open_readonly_returns_none_without_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("sub/refusals.sqlite");
+        assert!(SqliteTelemetryStore::open_readonly(&missing)
+            .unwrap()
+            .is_none());
+        assert!(!missing.exists());
+        assert!(!missing.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_open_readonly_refuse_symlinked_db_parent_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.sqlite");
+        std::fs::write(&target, b"").unwrap();
+
+        let db_link = dir.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&target, &db_link).unwrap();
+        assert!(SqliteTelemetryStore::open(&db_link).is_err());
+        assert!(SqliteTelemetryStore::open_readonly(&db_link).is_err());
+
+        let db_with_wal_link = dir.path().join("wal_test.sqlite");
+        let wal_link = dir.path().join("wal_test.sqlite-wal");
+        std::os::unix::fs::symlink(&target, &wal_link).unwrap();
+        assert!(SqliteTelemetryStore::open(&db_with_wal_link).is_err());
+        assert!(SqliteTelemetryStore::open_readonly(&db_with_wal_link).is_err());
+
+        let real_dir = dir.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let parent_link = dir.path().join("parent_link");
+        std::os::unix::fs::symlink(&real_dir, &parent_link).unwrap();
+        let nested = parent_link.join("refusals.sqlite");
+        assert!(SqliteTelemetryStore::open(&nested).is_err());
+        assert!(SqliteTelemetryStore::open_readonly(&nested).is_err());
     }
 }

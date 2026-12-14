@@ -187,6 +187,10 @@ fn defaults_apply_when_nothing_configures_a_field() {
     assert_eq!(cfg.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
     assert_eq!(cfg.tools, default_tools_for(None));
     assert!(cfg.tools.contains(&"plan".to_string()));
+    assert!(
+        !cfg.tools.contains(&"refusal_classifier_init".to_string()),
+        "refusal_classifier_init must remain opt-in, not in DEFAULT_TOOLS"
+    );
     #[cfg(feature = "source")]
     assert!(cfg.tools.contains(&"hunt_checkpoint".to_string()));
     #[cfg(feature = "findings")]

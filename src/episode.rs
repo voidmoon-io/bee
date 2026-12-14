@@ -281,10 +281,6 @@ pub async fn run_loop(
     );
 
     let mut convo = Conversation::new(&scenario.system_prompt, &scenario.task);
-    // What a `task` call is fulfilled with (018): the session's agents, and this model.
-    let delegator = opts.delegation.as_ref().map(|config| {
-        crate::delegate::Delegator::new(config, model).with_escalation(opts.escalation.as_ref())
-    });
 
     // The context budget (025): never send a request over it, and cap each result the model sees.
     let mut ctx = match crate::context::ContextManager::for_session(
@@ -319,6 +315,16 @@ pub async fn run_loop(
         Ok(cfg) => crate::breaker::CircuitBreaker::new(cfg, scenario.task.clone()),
         Err(e) => return infra_error(scenario, model, format!("invalid [breaker]: {e}")),
     };
+    // What a `task` call is fulfilled with (018): the session's agents, this model, and the
+    // parent's escalation/hooks, circuit breaker, and spend caps so delegated loops never outspend
+    // or bypass parent governance.
+    let delegator = opts.delegation.as_ref().map(|config| {
+        crate::delegate::Delegator::new(config, model)
+            .with_escalation(opts.escalation.as_ref())
+            .with_breaker(Some(&opts.breaker))
+            .with_spend(opts.spend.clone())
+            .with_spend(breaker.spend_cap())
+    });
     // bee's notes for the next model call (025 FR-028), queued by stuck detection and the finish
     // reminder and recorded on the turn they precede.
     let mut pending: Vec<HarnessNote> = opts.notes.clone();

@@ -1032,13 +1032,31 @@ pub async fn run_exchange_with_attachments(
         Err(e) => terminate!(format!("invalid [breaker]: {e}")),
     };
     // `agent_turn_budget == 0` disables the flat call cap so healthy work runs past 25 calls,
-    // governed by the progress circuit breaker and dollar backstop (MOON-334).
+    // governed by the progress circuit breaker and dollar backstop (MOON-334). When finite, the
+    // exchange and all subagents it delegates draw from one shared atomic turn pool.
+    let exchange_budget = (config.agent_turn_budget > 0).then(|| {
+        crate::delegate::Budget::new(
+            config.agent_turn_budget,
+            Instant::now() + Duration::from_secs(86_400),
+        )
+    });
+    let exchange_delegation = config.delegation.as_ref().map(|cfg| {
+        if let Some(budget) = exchange_budget.as_ref() {
+            if cfg.budget.is_none() {
+                return cfg.clone().with_budget(budget.clone());
+            }
+        }
+        cfg.clone()
+    });
     let max_steps = if config.agent_turn_budget == 0 {
         u32::MAX
     } else {
         config.agent_turn_budget
     };
     for _step in 0..max_steps {
+        if exchange_budget.as_ref().is_some_and(|b| !b.take_turn()) {
+            break;
+        }
         if let Some(backstop) = breaker.check_backstop() {
             let reason = backstop.describe();
             let summary = format!(
@@ -1366,8 +1384,11 @@ pub async fn run_exchange_with_attachments(
 
         let mut recorded: Vec<RecordedCall> = Vec::new();
         let parent_escalation = config.escalation.as_ref().map(|e| &e.config);
-        let delegator = config.delegation.as_ref().map(|cfg| {
-            crate::delegate::Delegator::new(cfg, model).with_escalation(parent_escalation)
+        let delegator = exchange_delegation.as_ref().map(|cfg| {
+            crate::delegate::Delegator::new(cfg, model)
+                .with_escalation(parent_escalation)
+                .with_breaker(Some(&config.breaker))
+                .with_spend(breaker.spend_cap())
         });
         let calls = &turn.tool_calls;
         let mut next = 0;
@@ -1739,7 +1760,7 @@ pub async fn run_exchange_with_attachments(
                     &schemas,
                     pm.clone(),
                     Instant::now() + SUMMARY_TIMEOUT,
-                    None,
+                    breaker.spend_cap(),
                     recorder.cloned(),
                 );
             }

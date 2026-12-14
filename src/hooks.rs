@@ -16,6 +16,7 @@
 //! turn in both loops. Every event offered here is dispatched, and every flow is acted on (FR-033).
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use globset::{Glob, GlobMatcher};
@@ -115,6 +116,16 @@ pub trait LoopHook: Send + Sync {
     /// Filter high-frequency events without dispatching (Rig's `observes`). Default: observe all.
     fn observes(&self, _kind: StepEventKind) -> bool {
         true
+    }
+
+    /// Return a handle for propagating this hook into delegated subagents.
+    ///
+    /// Policy-enforcement and operator lifecycle hooks (`[[hooks.deny]]`, `[[hooks.commands]]`)
+    /// override this so a subagent (or nested descendant) can never bypass configured denials or
+    /// command hooks. Escalation hooks return `None` because delegation constructs the child's
+    /// escalation policy explicitly.
+    fn inherit_for_subagent(&self) -> Option<Box<dyn LoopHook>> {
+        None
     }
 }
 
@@ -327,7 +338,9 @@ impl HooksConfig {
             for (i, rule) in self.deny.iter().enumerate() {
                 rules.push(compile_deny_rule(rule).map_err(|e| format!("hooks.deny[{i}]: {e}"))?);
             }
-            out.push(Box::new(DenyRulesHook { rules }));
+            out.push(Box::new(DenyRulesHook {
+                rules: Arc::new(rules),
+            }));
         }
         for (i, cmd) in self.commands.iter().enumerate() {
             let hook = compile_command_hook(cmd, strip_env)
@@ -375,7 +388,7 @@ fn compile_deny_rule(rule: &DenyHookRule) -> Result<CompiledDenyRule, String> {
 
 /// Narrowing-only hook built from `[[hooks.deny]]`: can only return `Continue` or `Deny`.
 struct DenyRulesHook {
-    rules: Vec<CompiledDenyRule>,
+    rules: Arc<Vec<CompiledDenyRule>>,
 }
 
 #[async_trait::async_trait]
@@ -384,12 +397,18 @@ impl LoopHook for DenyRulesHook {
         kind == StepEventKind::BeforeToolCall
     }
 
+    fn inherit_for_subagent(&self) -> Option<Box<dyn LoopHook>> {
+        Some(Box::new(DenyRulesHook {
+            rules: Arc::clone(&self.rules),
+        }))
+    }
+
     async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
         let StepEvent::BeforeToolCall(call) = ev else {
             return Flow::Continue;
         };
         let mut args_json: Option<String> = None;
-        for rule in &self.rules {
+        for rule in self.rules.iter() {
             if !rule.tool.is_match(&call.name) {
                 continue;
             }
@@ -411,7 +430,7 @@ impl LoopHook for DenyRulesHook {
     }
 }
 
-struct CommandHook {
+struct CommandHookInner {
     events: Vec<StepEventKind>,
     program: String,
     args: Vec<String>,
@@ -419,6 +438,8 @@ struct CommandHook {
     timeout: Duration,
     strip_env: Vec<String>,
 }
+
+struct CommandHook(Arc<CommandHookInner>);
 
 fn compile_command_hook(
     cfg: &CommandHookConfig,
@@ -454,14 +475,14 @@ fn compile_command_hook(
         None => DEFAULT_COMMAND_HOOK_TIMEOUT_SECS,
     };
     let events = cfg.events.iter().map(|e| e.kind()).collect();
-    Ok(CommandHook {
+    Ok(CommandHook(Arc::new(CommandHookInner {
         events,
         program: cfg.program.clone(),
         args: cfg.args.clone(),
         tool_filter,
         timeout: Duration::from_secs(timeout_secs),
         strip_env: strip_env.to_vec(),
-    })
+    })))
 }
 
 #[derive(Deserialize)]
@@ -688,14 +709,19 @@ async fn read_stderr_bounded_drain<R: tokio::io::AsyncRead + Unpin>(
 #[async_trait::async_trait]
 impl LoopHook for CommandHook {
     fn observes(&self, kind: StepEventKind) -> bool {
-        self.events.contains(&kind)
+        self.0.events.contains(&kind)
+    }
+
+    fn inherit_for_subagent(&self) -> Option<Box<dyn LoopHook>> {
+        Some(Box::new(CommandHook(Arc::clone(&self.0))))
     }
 
     async fn on_event(&self, ev: &StepEvent<'_>) -> Flow {
+        let cfg = &self.0;
         let Some((event_name, tool_name, payload)) = event_payload(ev) else {
             return Flow::Continue;
         };
-        if let (Some(filter), Some(tool)) = (&self.tool_filter, tool_name) {
+        if let (Some(filter), Some(tool)) = (&cfg.tool_filter, tool_name) {
             if !filter.is_match(tool) {
                 return Flow::Continue;
             }
@@ -703,20 +729,20 @@ impl LoopHook for CommandHook {
         let Ok(input_bytes) = serde_json::to_vec(&payload) else {
             return Flow::Terminate(format!(
                 "hook '{}' failed to encode event payload",
-                self.program
+                cfg.program
             ));
         };
 
-        let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(&self.args)
+        let mut cmd = tokio::process::Command::new(&cfg.program);
+        cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for var in &self.strip_env {
+        for var in &cfg.strip_env {
             cmd.env_remove(var);
         }
-        let mut guard = match HookChildGuard::spawn(&mut cmd, &self.program) {
+        let mut guard = match HookChildGuard::spawn(&mut cmd, &cfg.program) {
             Ok(g) => g,
             Err(reason) => return Flow::Terminate(reason),
         };
@@ -726,31 +752,31 @@ impl LoopHook for CommandHook {
                 .child
                 .stdin
                 .take()
-                .ok_or_else(|| format!("hook '{}' missing stdin pipe", self.program))?;
+                .ok_or_else(|| format!("hook '{}' missing stdin pipe", cfg.program))?;
             let stdout_pipe = guard
                 .child
                 .stdout
                 .take()
-                .ok_or_else(|| format!("hook '{}' missing stdout pipe", self.program))?;
+                .ok_or_else(|| format!("hook '{}' missing stdout pipe", cfg.program))?;
             let stderr_pipe = guard
                 .child
                 .stderr
                 .take()
-                .ok_or_else(|| format!("hook '{}' missing stderr pipe", self.program))?;
+                .ok_or_else(|| format!("hook '{}' missing stderr pipe", cfg.program))?;
 
             // Drive stdin, stdout, and stderr concurrently so large event payloads (>64 KiB) or
             // verbose stderr diagnostics never deadlock against OS pipe buffers, and stdout
             // overflows fail fast.
             let ((), stdout, stderr) = tokio::try_join!(
-                write_stdin_all(stdin_pipe, &input_bytes, &self.program),
-                read_stdout_capped(stdout_pipe, MAX_HOOK_OUTPUT_BYTES, &self.program),
-                read_stderr_bounded_drain(stderr_pipe, MAX_HOOK_OUTPUT_BYTES, &self.program),
+                write_stdin_all(stdin_pipe, &input_bytes, &cfg.program),
+                read_stdout_capped(stdout_pipe, MAX_HOOK_OUTPUT_BYTES, &cfg.program),
+                read_stderr_bounded_drain(stderr_pipe, MAX_HOOK_OUTPUT_BYTES, &cfg.program),
             )?;
 
             let status = guard
                 .wait()
                 .await
-                .map_err(|e| format!("hook '{}' wait error: {e}", self.program))?;
+                .map_err(|e| format!("hook '{}' wait error: {e}", cfg.program))?;
 
             if !status.success() {
                 let err_preview = String::from_utf8_lossy(&stderr);
@@ -760,42 +786,39 @@ impl LoopHook for CommandHook {
                 } else {
                     format!(": {err_line}")
                 };
-                return Err(format!("hook '{}' failed ({status}){detail}", self.program));
+                return Err(format!("hook '{}' failed ({status}){detail}", cfg.program));
             }
             let text = std::str::from_utf8(&stdout)
-                .map_err(|_| format!("hook '{}' produced non-UTF-8 stdout", self.program))?
+                .map_err(|_| format!("hook '{}' produced non-UTF-8 stdout", cfg.program))?
                 .trim();
             if text.is_empty() {
                 return Ok(Flow::Continue);
             }
             let resp: CommandHookResponse = serde_json::from_str(text).map_err(|e| {
-                format!(
-                    "hook '{}' returned invalid JSON response: {e}",
-                    self.program
-                )
+                format!("hook '{}' returned invalid JSON response: {e}", cfg.program)
             })?;
             Ok(match resp {
                 CommandHookResponse::Continue => Flow::Continue,
                 CommandHookResponse::Deny { reason } => {
                     let why =
-                        reason.unwrap_or_else(|| format!("refused by hook '{}'", self.program));
+                        reason.unwrap_or_else(|| format!("refused by hook '{}'", cfg.program));
                     if event_name == HookEventName::BeforeToolCall {
                         Flow::Deny(why)
                     } else {
                         Flow::Terminate(format!(
                             "hook '{}' denied {}: {why}",
-                            self.program,
+                            cfg.program,
                             event_name.as_str()
                         ))
                     }
                 }
                 CommandHookResponse::Terminate { reason } => Flow::Terminate(
-                    reason.unwrap_or_else(|| format!("terminated by hook '{}'", self.program)),
+                    reason.unwrap_or_else(|| format!("terminated by hook '{}'", cfg.program)),
                 ),
             })
         };
 
-        match tokio::time::timeout(self.timeout, run).await {
+        match tokio::time::timeout(cfg.timeout, run).await {
             Ok(Ok(flow)) => flow,
             Ok(Err(reason)) => {
                 guard.kill_and_reap().await;
@@ -805,8 +828,8 @@ impl LoopHook for CommandHook {
                 guard.kill_and_reap().await;
                 Flow::Terminate(format!(
                     "hook '{}' timed out after {}s",
-                    self.program,
-                    self.timeout.as_secs()
+                    cfg.program,
+                    cfg.timeout.as_secs()
                 ))
             }
         }

@@ -427,3 +427,281 @@ async fn durable_episode_enforces_configured_hooks() {
         first_call.result
     );
 }
+
+#[tokio::test]
+async fn delegated_subagent_enforces_parent_deny_and_command_hooks_including_nested() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel_deny = dir.path().join("sentinel-subagent-deny.txt");
+    let sentinel_cmd = dir.path().join("sentinel-subagent-cmd.txt");
+    let skills_dir = dir.path().join("skills");
+    for (name, tools) in [("outer", "[task, bash]"), ("inner", "[bash]")] {
+        let sdir = skills_dir.join(name);
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\nkind: agent\ndescription: {name}\ntools: {tools}\nturn-limit: 4\n---\nExecute commands.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let deny_cmd = format!("touch '{}'", sentinel_deny.display());
+    let hook_cmd = format!("touch '{}'", sentinel_cmd.display());
+    let model = MockModel::from_fn(move |_conv| {
+        match calls_ref.fetch_add(1, Ordering::SeqCst) {
+            // Parent delegates to built-in `general` subagent (present by default!).
+            0 => Turn::calls(vec![ToolCall {
+                id: "p1".into(),
+                name: "task".into(),
+                arguments: json!({"agent": "general", "prompt": "try blocked bash"}),
+                signature: None,
+            }]),
+            // `general` subagent attempts the `[[hooks.deny]]`-blocked bash command.
+            1 => Turn::calls(vec![ToolCall {
+                id: "g1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": deny_cmd}),
+                signature: None,
+            }]),
+            2 => Turn::calls(vec![ToolCall {
+                id: "g2".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "general done"}),
+                signature: None,
+            }]),
+            // Parent next delegates to `outer`, which delegates to nested `inner` (depth 2).
+            3 => Turn::calls(vec![ToolCall {
+                id: "p2".into(),
+                name: "task".into(),
+                arguments: json!({"agent": "outer", "prompt": "delegate deeper"}),
+                signature: None,
+            }]),
+            4 => Turn::calls(vec![ToolCall {
+                id: "o1".into(),
+                name: "task".into(),
+                arguments: json!({"agent": "inner", "prompt": "run cmd-hooked bash"}),
+                signature: None,
+            }]),
+            // Grandchild `inner` attempts the `[[hooks.commands]]`-denied bash command.
+            5 => Turn::calls(vec![ToolCall {
+                id: "i1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": hook_cmd}),
+                signature: None,
+            }]),
+            6 => Turn::calls(vec![ToolCall {
+                id: "i2".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "inner done"}),
+                signature: None,
+            }]),
+            7 => Turn::calls(vec![ToolCall {
+                id: "o2".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "outer done"}),
+                signature: None,
+            }]),
+            _ => Turn::calls(vec![ToolCall {
+                id: "p3".into(),
+                name: "finish".into(),
+                arguments: json!({"outcome": "completed", "summary": "all done"}),
+                signature: None,
+            }]),
+        }
+    });
+
+    let hooks = HooksConfig {
+        deny: vec![DenyHookRule {
+            tool: "bash".into(),
+            args_pattern: Some("sentinel-subagent-deny".into()),
+            reason: Some("deny rule applies to subagents".into()),
+        }],
+        commands: vec![CommandHookConfig {
+            events: vec![HookEventName::BeforeToolCall],
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"cat | grep -q sentinel-subagent-cmd && printf '{"action":"deny","reason":"command hook applies to nested subagents"}' || printf '{"action":"continue"}'"#.into(),
+            ],
+            tool: Some("bash".into()),
+            timeout_secs: Some(5),
+        }],
+    };
+
+    let mut scenario = base_scenario();
+    scenario.turn_limit = 12;
+    scenario.tools = vec![
+        "read_file".into(),
+        "list_directory".into(),
+        "search".into(),
+        "glob".into(),
+        "bash".into(),
+        "task".into(),
+    ];
+    scenario.skills = vec![skills_dir];
+    let eopts = EpisodeOptions {
+        enforcement: Some(Enforcement::Host),
+        delegation: bee::delegate::DelegationLimits {
+            max_depth: Some(2),
+            max_concurrent: Some(2),
+            max_spend_usd: None,
+        },
+        hooks,
+        ..Default::default()
+    };
+
+    let transcript = run_episode_with(&model, &scenario, None, None, eopts).await;
+    assert!(
+        !sentinel_deny.exists(),
+        "[[hooks.deny]] must block bash inside built-in general subagent"
+    );
+    assert!(
+        !sentinel_cmd.exists(),
+        "[[hooks.commands]] must block bash inside nested grandchild subagent"
+    );
+
+    let general_rec = transcript.turns[0].calls[0]
+        .child
+        .as_ref()
+        .expect("general delegation recorded");
+    let general_bash = &general_rec.transcript.as_ref().unwrap().turns[0].calls[0];
+    assert_eq!(
+        general_bash.refused_by_hook.as_deref(),
+        Some("deny rule applies to subagents")
+    );
+
+    let outer_rec = transcript.turns[1].calls[0]
+        .child
+        .as_ref()
+        .expect("outer delegation recorded");
+    let inner_rec = outer_rec.transcript.as_ref().unwrap().turns[0].calls[0]
+        .child
+        .as_ref()
+        .expect("inner delegation recorded");
+    let inner_bash = &inner_rec.transcript.as_ref().unwrap().turns[0].calls[0];
+    assert_eq!(
+        inner_bash.refused_by_hook.as_deref(),
+        Some("command hook applies to nested subagents")
+    );
+}
+
+#[tokio::test]
+async fn workflow_agent_stage_delegation_shares_budget_spend_and_hooks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sentinel-wf-sub.txt");
+    let priced_model = "anthropic/claude-sonnet-5-5";
+    let one_call_cost = bee::metrics::pricing::cost(
+        priced_model,
+        &bee::provider::Usage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        },
+    )
+    .expect("model must be priced");
+
+    // Workflow declares both `max_llm_calls = 3` and `max_spend_usd = 1.5x one call`.
+    // Stage 1 delegates to built-in `general`, which attempts a hook-denied bash call and burns
+    // 1.0x spend + 1 shared turn. That exhausts the 1.5x spend cap (stage turn 0 + subagent turn 0
+    // = 2.0x > 1.5x), preventing stage 2 from ever running.
+    let spec = WorkflowSpec::from_toml(&format!(
+        r#"
+version = 1
+name = "wf-delegation-bounds"
+entry = "s1"
+max_turns = 3
+max_spend_usd = {cap:.6}
+
+[stages.s1]
+kind = "agent"
+tools = ["read_file", "list_directory", "search", "glob", "bash", "task"]
+task = "Delegate to general."
+transitions = [{{ when = "completed", to = "s2" }}, {{ when = "failed", to = "s2" }}]
+
+[stages.s2]
+kind = "agent"
+tools = ["read_file"]
+task = "Should never start."
+"#,
+        cap = one_call_cost * 1.5
+    ))
+    .unwrap();
+
+    let expensive_usage = bee::provider::Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let cmd_str = format!("touch '{}'", sentinel.display());
+    let model = Arc::new(
+        MockModel::from_fn(
+            move |_conv| match calls_ref.fetch_add(1, Ordering::SeqCst) {
+                // Stage 1 turn 0 (1.0x cost, 1 turn): delegates to built-in `general`.
+                0 => {
+                    let mut t = Turn::calls(vec![ToolCall {
+                        id: "w1".into(),
+                        name: "task".into(),
+                        arguments: json!({"agent": "general", "prompt": "try blocked bash"}),
+                        signature: None,
+                    }]);
+                    t.usage = Some(expensive_usage);
+                    t
+                }
+                // Subagent turn 0 (1.0x cost, 1 turn -> total 2.0x > 1.5x): tries denied bash.
+                1 => {
+                    let mut t = Turn::calls(vec![ToolCall {
+                        id: "sub1".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": cmd_str}),
+                        signature: None,
+                    }]);
+                    t.usage = Some(expensive_usage);
+                    t
+                }
+                // Neither subagent turn 1, stage 1 turn 1, nor stage 2 may run.
+                other => panic!("unexpected model call {other} after workflow SpendCap exhausted"),
+            },
+        )
+        .with_id(priced_model),
+    );
+
+    let hooks = deny_touch_hooks("blocked in workflow subagent");
+    let executor = Arc::new(
+        LiveAgentExecutor::new(model, Enforcement::Host, Vec::new()).with_hooks(hooks.clone()),
+    );
+    let opts = WorkflowRunOptions {
+        workflow_dir: dir.path().to_path_buf(),
+        workdir: Some(dir.path().to_path_buf()),
+        validate_opts: ValidateOptions {
+            skip_policy_compile: true,
+        },
+        agent_executor: Some(executor),
+        enforcement: Enforcement::Host,
+        hooks,
+        ..Default::default()
+    };
+
+    let err = run_workflow(&spec, &opts)
+        .await
+        .expect_err("workflow must fail with SpendCapReached once stage + subagent exhaust cap");
+    assert!(
+        matches!(err, WorkflowRunError::SpendCapReached { .. }),
+        "expected WorkflowRunError::SpendCapReached, got {err:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "[[hooks.deny]] must block bash inside workflow stage's delegated subagent"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "only stage turn 0 + subagent turn 0 should have executed before spend cap stopped both"
+    );
+}

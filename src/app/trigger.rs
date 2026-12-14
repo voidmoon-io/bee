@@ -819,6 +819,15 @@ async fn run_cli_trigger_tick(
                         } else {
                             Default::default()
                         };
+                        let judge = resolved_cfg
+                            .breaker
+                            .judge_provider
+                            .as_deref()
+                            .and_then(|alias| built.models.profiles.get(alias))
+                            .map(|m| {
+                                Arc::new(bee::breaker::ModelJudge::new(m.clone()))
+                                    as Arc<dyn bee::breaker::Judge>
+                            });
                         let hooks_cfg = resolved_cfg.hooks.clone();
                         let exec: Arc<dyn bee::workflow::AgentStageExecutor> =
                             Arc::new(LiveAgentExecutor {
@@ -831,6 +840,15 @@ async fn run_cli_trigger_tick(
                                 context: context_inputs,
                                 stuck: resolved_cfg.stuck,
                                 hooks: hooks_cfg.clone(),
+                                delegation: resolved_cfg.delegation,
+                                accounts: resolved_cfg.accounts.clone(),
+                                harness_env: resolved_cfg
+                                    .acp
+                                    .harness_env_passthrough
+                                    .clone()
+                                    .unwrap_or_default(),
+                                breaker: resolved_cfg.breaker.clone(),
+                                judge,
                                 siem_scope_advisory: false,
                                 http_scope_advisory: false,
                             });

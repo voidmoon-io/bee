@@ -38,7 +38,8 @@ mod live {
     use std::time::Duration;
 
     use bee::fetch::{
-        fetch_with_resolver, AllowedTarget, FetchError, FetchRequest, HostResolver, MAX_REDIRECTS,
+        fetch_with_resolver, fetch_with_resolver_and_proxy, AllowedTarget, EnvProxyConfig,
+        FetchError, FetchRequest, HostResolver, MAX_REDIRECTS,
     };
     use bee::provider::framing::{frame_tool_result, fresh_nonce};
     use bee::provider::{Provenance, ToolCall};
@@ -457,5 +458,170 @@ mod live {
         .await
         .expect_err("stalled response must time out");
         assert!(matches!(err, FetchError::TimedOut(1)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_cannot_pivot_into_policy_allowed_non_public_target() {
+        let (secret_addr, secret_hits) = spawn_http_server(|_| {
+            (
+                http_resp("200 OK", "text/plain", "", "admin secret"),
+                Duration::ZERO,
+            )
+        });
+        let secret_port = secret_addr.port();
+
+        let (origin_addr, _) = spawn_http_server(move |path| match path {
+            "/pivot-ip" => (
+                http_resp(
+                    "302 Found",
+                    "text/plain",
+                    &format!("Location: http://127.0.0.1:{secret_port}/admin\r\n"),
+                    "",
+                ),
+                Duration::ZERO,
+            ),
+            "/pivot-host" => (
+                http_resp(
+                    "302 Found",
+                    "text/plain",
+                    &format!("Location: http://localhost:{secret_port}/admin\r\n"),
+                    "",
+                ),
+                Duration::ZERO,
+            ),
+            _ => (
+                http_resp("404 Not Found", "text/plain", "", "nope"),
+                Duration::ZERO,
+            ),
+        });
+
+        let mut map = HashMap::new();
+        map.insert("localhost".to_string(), vec!["127.0.0.1".parse().unwrap()]);
+        let resolver: Arc<dyn HostResolver> = Arc::new(MapResolver(map));
+
+        // Even when BOTH origin and secret endpoints are explicitly listed in `allowed_non_public`,
+        // redirecting across origins (different host or port) must never pivot into a non-public
+        // target.
+        let allow = vec![
+            AllowedTarget::new("127.0.0.1", origin_addr.port()),
+            AllowedTarget::new("127.0.0.1", secret_port),
+            AllowedTarget::new("localhost", secret_port),
+        ];
+
+        for path in ["/pivot-ip", "/pivot-host"] {
+            let err = fetch_with_resolver(
+                &FetchRequest {
+                    url: format!("http://{origin_addr}{path}"),
+                    allowed_non_public: allow.clone(),
+                    max_bytes: None,
+                    timeout_secs: Some(5),
+                    max_raw_bytes: None,
+                },
+                resolver.clone(),
+                false,
+            )
+            .await
+            .expect_err(&format!("cross-origin pivot via {path} must be refused"));
+            assert!(matches!(err, FetchError::Refused(_)), "{path}: {err:?}");
+        }
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "secret target must never be contacted via cross-origin redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn env_proxy_mismatch_and_no_proxy_still_enforce_dns_ssrf_and_html_dos_safety() {
+        let (addr, hits) = spawn_http_server(|path| match path {
+            "/unclosed-html" => (
+                http_resp(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "",
+                    "<html><body><p>ok</p><svg></éé></svg><a title=\"unclosed>tail < end",
+                ),
+                Duration::ZERO,
+            ),
+            _ => (
+                http_resp("200 OK", "text/plain", "", "internal secret"),
+                Duration::ZERO,
+            ),
+        });
+
+        let mut map = HashMap::new();
+        map.insert(
+            "rebind.evil.test".to_string(),
+            vec!["127.0.0.1".parse().unwrap()],
+        );
+        let resolver: Arc<dyn HostResolver> = Arc::new(MapResolver(map));
+
+        // 1. Only HTTP_PROXY is set while fetching HTTPS -> scheme mismatch -> must still validate
+        // DNS locally and refuse loopback before any connect.
+        let http_only_proxy = EnvProxyConfig {
+            http_proxy: true,
+            https_proxy: false,
+            all_proxy: false,
+            no_proxy: Vec::new(),
+        };
+        let err = fetch_with_resolver_and_proxy(
+            &FetchRequest {
+                url: format!("https://rebind.evil.test:{}/secret", addr.port()),
+                allowed_non_public: Vec::new(),
+                max_bytes: None,
+                timeout_secs: Some(5),
+                max_raw_bytes: None,
+            },
+            resolver.clone(),
+            &http_only_proxy,
+        )
+        .await
+        .expect_err("scheme-mismatched proxy must not skip DNS SSRF check");
+        assert!(matches!(err, FetchError::Refused(_)), "{err:?}");
+
+        // 2. Proxies are set, but NO_PROXY excludes the target host -> direct connect -> must
+        // still validate DNS locally and refuse loopback.
+        for no_proxy in [vec!["rebind.evil.test".into()], vec!["*".into()]] {
+            let bypassed_proxy = EnvProxyConfig {
+                http_proxy: true,
+                https_proxy: true,
+                all_proxy: true,
+                no_proxy,
+            };
+            let err = fetch_with_resolver_and_proxy(
+                &FetchRequest {
+                    url: format!("http://rebind.evil.test:{}/secret", addr.port()),
+                    allowed_non_public: Vec::new(),
+                    max_bytes: None,
+                    timeout_secs: Some(5),
+                    max_raw_bytes: None,
+                },
+                resolver.clone(),
+                &bypassed_proxy,
+            )
+            .await
+            .expect_err("NO_PROXY-excluded host must not skip DNS SSRF check");
+            assert!(matches!(err, FetchError::Refused(_)), "{err:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 3. Malformed HTML with unclosed '<', unclosed attribute quote, and multi-byte UTF-8
+        // closing tag completes cleanly without spinning or panicking.
+        let allow = vec![AllowedTarget::new("127.0.0.1", addr.port())];
+        let resp = fetch_with_resolver(
+            &FetchRequest {
+                url: format!("http://{addr}/unclosed-html"),
+                allowed_non_public: allow,
+                max_bytes: None,
+                timeout_secs: Some(5),
+                max_raw_bytes: None,
+            },
+            resolver,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(resp.content.contains("ok"), "{}", resp.content);
+        assert!(resp.content.contains("tail < end"), "{}", resp.content);
     }
 }

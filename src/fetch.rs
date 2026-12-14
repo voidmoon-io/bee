@@ -26,7 +26,9 @@ use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::mcp::policy::{canonical_ip, is_non_public_ip, parsed_url_host};
+use crate::mcp::policy::{
+    canonical_ip, classify_ip, is_localhost_name, is_non_public_ip, parsed_url_host, IpClass,
+};
 
 /// Maximum redirect hops followed for one fetch.
 pub const MAX_REDIRECTS: usize = crate::mcp::policy::MAX_REMOTE_REDIRECTS;
@@ -64,16 +66,30 @@ impl AllowedTarget {
             return false;
         }
         let norm_req = bee_core::pattern::normalize_host(request_host);
+        let ip = canonical_ip(resolved_ip);
         if let Ok(allowed_ip) = self.host.parse::<IpAddr>() {
             // Policy named an IP literal: the request must target that same IP (no domain-to-IP
             // aliasing) AND resolve to it.
             let req_matches = norm_req
                 .parse::<IpAddr>()
                 .is_ok_and(|req_ip| canonical_ip(req_ip) == canonical_ip(allowed_ip));
-            req_matches && canonical_ip(resolved_ip) == canonical_ip(allowed_ip)
+            req_matches && ip == canonical_ip(allowed_ip)
         } else {
-            // Policy named a hostname: the request must be for that exact hostname on that port.
-            norm_req == self.host
+            // Policy named a hostname: the request must be for that exact hostname on that port,
+            // and the resolved address must stay within a permitted non-public trust class:
+            // - Link-local (including cloud IMDS `169.254.169.254`, `fe80::/10`) and
+            //   special/transition space (`0.0.0.0/8`, NAT64 `64:ff9b::/96`, 6to4, Teredo,
+            //   IPv4-compatible, site-local, multicast, reserved) are never allowed via hostname.
+            // - Loopback (`127.0.0.0/8`, `::1`) is allowed only for `localhost` / `*.localhost`.
+            // - Private (RFC1918, CGNAT, ULA) is allowed only for non-localhost named hosts.
+            if norm_req != self.host {
+                return false;
+            }
+            match classify_ip(ip) {
+                IpClass::Loopback => is_localhost_name(&self.host),
+                IpClass::Private => !is_localhost_name(&self.host),
+                IpClass::Public | IpClass::LinkLocal | IpClass::Special => false,
+            }
         }
     }
 }
@@ -172,11 +188,6 @@ impl HostResolver for SystemHostResolver {
     }
 }
 
-fn is_localhost_name(host: &str) -> bool {
-    let norm = bee_core::pattern::normalize_host(host);
-    norm == "localhost" || norm.ends_with(".localhost")
-}
-
 /// Parse and validate a fetch URL before any DNS lookup or socket connection:
 /// `http`/`https` only, no embedded credentials, non-empty host and valid port.
 pub fn validate_url_syntax(raw: &str) -> Result<(Url, String, u16), FetchError> {
@@ -213,17 +224,28 @@ fn validate_resolved_addrs(
             "no addresses resolved for '{host}'"
         )));
     }
+    let mut saw_public = false;
+    let mut saw_non_public = false;
     for addr in addrs {
         let ip = canonical_ip(addr.ip());
-        if is_non_public_ip(ip)
-            && !allowed_non_public
+        if is_non_public_ip(ip) {
+            saw_non_public = true;
+            if !allowed_non_public
                 .iter()
                 .any(|entry| entry.matches(host, port, ip))
-        {
-            return Err(FetchError::Refused(format!(
-                "host '{host}:{port}' resolved to non-public address {ip} (not allowed by policy)"
-            )));
+            {
+                return Err(FetchError::Refused(format!(
+                    "host '{host}:{port}' resolved to non-public address {ip} (not allowed by policy)"
+                )));
+            }
+        } else {
+            saw_public = true;
         }
+    }
+    if saw_public && saw_non_public {
+        return Err(FetchError::Refused(format!(
+            "host '{host}:{port}' resolved to a mix of public and non-public addresses (possible DNS rebinding)"
+        )));
     }
     Ok(())
 }
@@ -269,17 +291,204 @@ pub async fn resolve_and_validate(
     Ok(resolved)
 }
 
-fn env_proxy_present() -> bool {
-    [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+/// Snapshot of environment proxy configuration used to decide, per hop, whether `reqwest` will
+/// actually route a URL through an HTTP(S) proxy or connect directly.
+///
+/// Only when a scheme-appropriate proxy is configured **and** `NO_PROXY` does not exclude the
+/// target host may the worker skip local DNS resolution and delegate resolution to the proxy scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvProxyConfig {
+    pub http_proxy: bool,
+    pub https_proxy: bool,
+    pub all_proxy: bool,
+    pub no_proxy: Vec<String>,
+}
+
+fn is_valid_proxy_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("://") {
+        Url::parse(trimmed)
+            .ok()
+            .is_some_and(|u| u.host_str().is_some())
+    } else {
+        Url::parse(&format!("http://{trimmed}"))
+            .ok()
+            .is_some_and(|u| u.host_str().is_some())
+    }
+}
+
+fn env_proxy_var_active(keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| is_valid_proxy_value(&v))
+    })
+}
+
+fn parse_no_proxy_entries(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn cidr_matches(cidr: &str, host: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(host_ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+        return false;
+    };
+    match (net_ip, host_ip) {
+        (IpAddr::V4(net), _) => {
+            let IpAddr::V4(target) = canonical_ip(host_ip) else {
+                return false;
+            };
+            if prefix > 32 {
+                return false;
+            }
+            prefix == 0 || {
+                let mask = u32::MAX << (32 - prefix);
+                (u32::from(net) & mask) == (u32::from(target) & mask)
+            }
+        }
+        (IpAddr::V6(net), IpAddr::V6(target)) => {
+            if prefix > 128 {
+                return false;
+            }
+            prefix == 0 || {
+                let mask = u128::MAX << (128 - prefix);
+                (u128::from(net) & mask) == (u128::from(target) & mask)
+            }
+        }
+        (IpAddr::V6(_), IpAddr::V4(_)) => false,
+    }
+}
+
+fn no_proxy_entry_matches(entry: &str, host: &str, port: u16) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "*" {
+        return true;
+    }
+    if entry.contains('/') {
+        return cidr_matches(entry, host);
+    }
+
+    let (host_part, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+        let Some((ip_part, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if let Some(p_str) = tail.strip_prefix(':') {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return false;
+            };
+            (ip_part, Some(p))
+        } else if tail.is_empty() {
+            (ip_part, None)
+        } else {
+            return false;
+        }
+    } else if entry.matches(':').count() == 1 {
+        let Some((h, p_str)) = entry.split_once(':') else {
+            return false;
+        };
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(p))
+    } else {
+        (entry, None)
+    };
+
+    if entry_port.is_some_and(|p| p != port) {
+        return false;
+    }
+
+    if let (Ok(a), Ok(b)) = (host_part.parse::<IpAddr>(), host.parse::<IpAddr>()) {
+        return canonical_ip(a) == canonical_ip(b);
+    }
+
+    let norm_entry = bee_core::pattern::normalize_host(host_part.trim_start_matches('.'));
+    if norm_entry.is_empty() {
+        return false;
+    }
+    let norm_host = bee_core::pattern::normalize_host(host);
+    norm_host == norm_entry
+        || (norm_host.len() > norm_entry.len()
+            && norm_host.ends_with(&norm_entry)
+            && norm_host.as_bytes()[norm_host.len() - norm_entry.len() - 1] == b'.')
+}
+
+impl EnvProxyConfig {
+    /// No environment proxy configured (always connect directly with local DNS pinning).
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Read proxy variables and `NO_PROXY`/`no_proxy` rules from the current process environment.
+    pub fn from_env() -> Self {
+        let mut no_proxy = Vec::new();
+        for key in ["NO_PROXY", "no_proxy"] {
+            if let Ok(raw) = std::env::var(key) {
+                no_proxy.extend(parse_no_proxy_entries(&raw));
+            }
+        }
+        Self {
+            http_proxy: env_proxy_var_active(&["http_proxy", "HTTP_PROXY"]),
+            https_proxy: env_proxy_var_active(&["https_proxy", "HTTPS_PROXY"]),
+            all_proxy: env_proxy_var_active(&["all_proxy", "ALL_PROXY"]),
+            no_proxy,
+        }
+    }
+
+    /// Whether an environment proxy actually applies to `url` (matching its scheme and not
+    /// excluded by `NO_PROXY`).
+    pub fn applies_to(&self, url: &Url) -> bool {
+        let scheme_has_proxy = match url.scheme() {
+            "http" => self.http_proxy || self.all_proxy,
+            "https" => self.https_proxy || self.all_proxy,
+            _ => false,
+        };
+        if !scheme_has_proxy {
+            return false;
+        }
+        let Some(host) = parsed_url_host(url) else {
+            return false;
+        };
+        let Some(port) = url.port_or_known_default() else {
+            return false;
+        };
+        !self
+            .no_proxy
+            .iter()
+            .any(|entry| no_proxy_entry_matches(entry, host, port))
+    }
+}
+
+fn same_target_origin(host_a: &str, port_a: u16, host_b: &str, port_b: u16) -> bool {
+    if port_a != port_b {
+        return false;
+    }
+    let norm_a = bee_core::pattern::normalize_host(host_a);
+    let norm_b = bee_core::pattern::normalize_host(host_b);
+    if let (Ok(ip_a), Ok(ip_b)) = (norm_a.parse::<IpAddr>(), norm_b.parse::<IpAddr>()) {
+        canonical_ip(ip_a) == canonical_ip(ip_b)
+    } else {
+        norm_a == norm_b
+    }
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {
@@ -329,12 +538,8 @@ fn remaining_budget(deadline: Instant, total_secs: u64) -> Result<Duration, Fetc
 
 /// Perform a scoped, GET-only HTTP(S) fetch using the system DNS resolver.
 pub async fn fetch(req: &FetchRequest) -> Result<FetchResponse, FetchError> {
-    fetch_with_resolver(
-        req,
-        std::sync::Arc::new(SystemHostResolver),
-        env_proxy_present(),
-    )
-    .await
+    let proxy_cfg = EnvProxyConfig::from_env();
+    fetch_with_resolver_and_proxy(req, std::sync::Arc::new(SystemHostResolver), &proxy_cfg).await
 }
 
 /// Perform a scoped, GET-only HTTP(S) fetch using an explicit [`HostResolver`].
@@ -343,13 +548,28 @@ pub async fn fetch(req: &FetchRequest) -> Result<FetchResponse, FetchError> {
 /// `resolver`, validates every returned IP against `is_non_public_ip` + `req.allowed_non_public`,
 /// and connects exclusively to those validated socket addresses via `resolve_to_addrs`.
 ///
-/// When `use_env_proxy` is `true` (only when bee's own `[policy.http]` proxy scope injected
-/// `HTTP_PROXY`/`HTTPS_PROXY`), the proxy scope performs resolution and admission; the worker still
-/// validates schemes, credentials, redirects, localhost names, and IP literals.
+/// When `use_env_proxy` is `true`, each hop checks [`EnvProxyConfig::from_env`] to determine
+/// whether a proxy actually applies to that hop's scheme and host (respecting `NO_PROXY`). Any
+/// hop that would connect directly still runs full DNS validation and address pinning.
 pub async fn fetch_with_resolver(
     req: &FetchRequest,
     resolver: std::sync::Arc<dyn HostResolver>,
     use_env_proxy: bool,
+) -> Result<FetchResponse, FetchError> {
+    let proxy_cfg = if use_env_proxy {
+        EnvProxyConfig::from_env()
+    } else {
+        EnvProxyConfig::none()
+    };
+    fetch_with_resolver_and_proxy(req, resolver, &proxy_cfg).await
+}
+
+/// Perform a scoped, GET-only HTTP(S) fetch using an explicit [`HostResolver`] and
+/// [`EnvProxyConfig`].
+pub async fn fetch_with_resolver_and_proxy(
+    req: &FetchRequest,
+    resolver: std::sync::Arc<dyn HostResolver>,
+    proxy_cfg: &EnvProxyConfig,
 ) -> Result<FetchResponse, FetchError> {
     let timeout_secs = req
         .timeout_secs
@@ -366,13 +586,24 @@ pub async fn fetch_with_resolver(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
     let (mut current_url, mut current_host, mut current_port) = validate_url_syntax(&req.url)?;
+    let initial_host = current_host.clone();
+    let initial_port = current_port;
+    let mut left_initial_origin = false;
     let mut visited: Vec<Url> = Vec::new();
     let mut was_https = current_url.scheme() == "https";
 
     for hop in 0..=MAX_REDIRECTS {
         let remaining = remaining_budget(deadline, timeout_secs)?;
+        // Never let a redirect from an untrusted or different origin (or a bounce through another
+        // origin) pivot into a policy-allowed non-public target.
+        let effective_allowed_non_public: &[AllowedTarget] = if left_initial_origin {
+            &[]
+        } else {
+            &req.allowed_non_public
+        };
+        let hop_uses_proxy = proxy_cfg.applies_to(&current_url);
 
-        let client = if use_env_proxy {
+        let client = if hop_uses_proxy {
             // Even when routing through bee's proxy scope, enforce IP-literal and localhost
             // checks locally before sending the request.
             if let Ok(ip) = current_host.parse::<IpAddr>() {
@@ -380,12 +611,11 @@ pub async fn fetch_with_resolver(
                     &current_host,
                     current_port,
                     &[SocketAddr::new(ip, current_port)],
-                    &req.allowed_non_public,
+                    effective_allowed_non_public,
                 )?;
             } else if is_localhost_name(&current_host) {
                 let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                if !req
-                    .allowed_non_public
+                if !effective_allowed_non_public
                     .iter()
                     .any(|e| e.matches(&current_host, current_port, loopback))
                 {
@@ -405,7 +635,7 @@ pub async fn fetch_with_resolver(
             let validated_addrs = resolve_and_validate(
                 &current_host,
                 current_port,
-                &req.allowed_non_public,
+                effective_allowed_non_public,
                 resolver.clone(),
                 remaining,
             )
@@ -439,6 +669,9 @@ pub async fn fetch_with_resolver(
                 })?;
                 let (next_url, next_host, next_port) =
                     resolve_redirect_hop(&current_url, loc, hop, was_https, &visited)?;
+                if !same_target_origin(&initial_host, initial_port, &next_host, next_port) {
+                    left_initial_origin = true;
+                }
                 visited.push(current_url);
                 if next_url.scheme() == "https" {
                     was_https = true;
@@ -678,8 +911,14 @@ pub fn html_to_text(html: &str) -> String {
             }
         }
 
-        // Plain text slice up to the next '<'.
-        let next_lt = html[i..].find('<').map(|p| i + p).unwrap_or(len);
+        // Plain text slice up to the next '<'. When we fell through from an unclosed '<' at `i`
+        // (e.g., `a < b` or an unclosed attribute quote), search after `i` so every iteration
+        // makes strict forward progress (`bytes[i] == b'<'` guarantees `i + 1` is a char boundary).
+        let search_start = if bytes[i] == b'<' { i + 1 } else { i };
+        let next_lt = html[search_start..]
+            .find('<')
+            .map(|p| search_start + p)
+            .unwrap_or(len);
         let chunk = decode_entities(&html[i..next_lt]);
         if in_pre {
             out.push_str(&chunk);
@@ -712,7 +951,11 @@ fn find_closing_tag(s: &str, tag: &str) -> Option<usize> {
         let pos = offset + rel;
         let rest = &s[pos + 2..];
         let trimmed = rest.trim_start();
-        if trimmed.len() >= tag.len() && trimmed[..tag.len()].eq_ignore_ascii_case(tag) {
+        if trimmed
+            .as_bytes()
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
+        {
             let after = &trimmed[tag.len()..];
             if after.is_empty()
                 || after.starts_with('>')
@@ -1156,5 +1399,174 @@ egress = ["docs.internal:8443"]
             resolve_redirect_hop(&https_origin, "/c", MAX_REDIRECTS, true, &[]),
             Err(FetchError::Refused(msg)) if msg.contains("redirect limit")
         ));
+    }
+
+    #[test]
+    fn html_to_text_terminates_on_unclosed_tags_quotes_and_multibyte_closing_tags() {
+        // Previously looped forever at 100% CPU when '<' had no matching '>'.
+        assert_eq!(html_to_text("<html><p>a < b"), "a < b");
+        assert_eq!(html_to_text("<<<<<"), "<<<<<");
+        let unclosed_quote = html_to_text(r#"<a title="unclosed>text<p>hello</p>"#);
+        assert!(unclosed_quote.contains("hello"), "{unclosed_quote}");
+
+        // Previously panicked on UTF-8 char boundary inside `find_closing_tag`.
+        assert_eq!(html_to_text("<svg></éé></svg><p>ok</p>"), "ok");
+        assert_eq!(
+            html_to_text("<script></日本語></script><p>after</p>"),
+            "after"
+        );
+        assert_eq!(html_to_text("<svg></éé>"), "");
+    }
+
+    #[tokio::test]
+    async fn policy_named_hostname_blocks_imds_loopback_special_and_mixed_rebinding() {
+        let resolver = StaticResolver::shared(&[
+            ("imds.example", &["169.254.169.254"]),
+            ("ll6.example", &["fe80::1"]),
+            ("loopback.example", &["127.0.0.1"]),
+            ("loopback6.example", &["::1"]),
+            ("mapped-loopback.example", &["::ffff:127.0.0.1"]),
+            ("nat64-imds.example", &["64:ff9b::169.254.169.254"]),
+            ("nat64-local.example", &["64:ff9b:1::10.0.0.1"]),
+            ("v4compat.example", &["::127.0.0.1"]),
+            ("sixtofour.example", &["2002:a00:1::1"]),
+            ("teredo.example", &["2001::1"]),
+            ("sitelocal.example", &["fec0::1"]),
+            ("unspec.example", &["0.0.0.0"]),
+            ("mixed.example", &["93.184.216.34", "10.0.0.5"]),
+            ("internal.corp", &["10.0.0.5", "fd00::1"]),
+            ("localhost", &["127.0.0.1", "::1"]),
+            ("evil-localhost.localhost", &["10.0.0.5"]),
+        ]);
+
+        let policy_allow = vec![
+            AllowedTarget::new("imds.example", 80),
+            AllowedTarget::new("ll6.example", 80),
+            AllowedTarget::new("loopback.example", 80),
+            AllowedTarget::new("loopback6.example", 80),
+            AllowedTarget::new("mapped-loopback.example", 80),
+            AllowedTarget::new("nat64-imds.example", 80),
+            AllowedTarget::new("nat64-local.example", 80),
+            AllowedTarget::new("v4compat.example", 80),
+            AllowedTarget::new("sixtofour.example", 80),
+            AllowedTarget::new("teredo.example", 80),
+            AllowedTarget::new("sitelocal.example", 80),
+            AllowedTarget::new("unspec.example", 80),
+            AllowedTarget::new("mixed.example", 443),
+            AllowedTarget::new("internal.corp", 443),
+            AllowedTarget::new("localhost", 8080),
+            AllowedTarget::new("evil-localhost.localhost", 8080),
+        ];
+
+        for (host, port) in [
+            ("imds.example", 80),
+            ("ll6.example", 80),
+            ("loopback.example", 80),
+            ("loopback6.example", 80),
+            ("mapped-loopback.example", 80),
+            ("nat64-imds.example", 80),
+            ("nat64-local.example", 80),
+            ("v4compat.example", 80),
+            ("sixtofour.example", 80),
+            ("teredo.example", 80),
+            ("sitelocal.example", 80),
+            ("unspec.example", 80),
+            ("mixed.example", 443),
+            ("evil-localhost.localhost", 8080),
+        ] {
+            let res = resolve_and_validate(
+                host,
+                port,
+                &policy_allow,
+                resolver.clone(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(FetchError::Refused(_))),
+                "expected refusal for policy-named host {host}:{port}, got {res:?}"
+            );
+        }
+
+        // Legitimate private-only named host and localhost-only loopback remain allowed.
+        assert!(resolve_and_validate(
+            "internal.corp",
+            443,
+            &policy_allow,
+            resolver.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok());
+        assert!(resolve_and_validate(
+            "localhost",
+            8080,
+            &policy_allow,
+            resolver,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok());
+    }
+
+    #[test]
+    fn env_proxy_config_checks_scheme_and_no_proxy_rules() {
+        let u = |s: &str| Url::parse(s).unwrap();
+
+        let http_only = EnvProxyConfig {
+            http_proxy: true,
+            https_proxy: false,
+            all_proxy: false,
+            no_proxy: Vec::new(),
+        };
+        assert!(http_only.applies_to(&u("http://example.com/")));
+        assert!(!http_only.applies_to(&u("https://example.com/")));
+
+        let https_only = EnvProxyConfig {
+            http_proxy: false,
+            https_proxy: true,
+            all_proxy: false,
+            no_proxy: Vec::new(),
+        };
+        assert!(!https_only.applies_to(&u("http://example.com/")));
+        assert!(https_only.applies_to(&u("https://example.com/")));
+
+        let wildcard_bypass = EnvProxyConfig {
+            http_proxy: true,
+            https_proxy: true,
+            all_proxy: true,
+            no_proxy: vec!["*".into()],
+        };
+        assert!(!wildcard_bypass.applies_to(&u("http://example.com/")));
+        assert!(!wildcard_bypass.applies_to(&u("https://example.com/")));
+
+        let selective = EnvProxyConfig {
+            http_proxy: true,
+            https_proxy: true,
+            all_proxy: false,
+            no_proxy: vec![
+                "rebind.evil.test".into(),
+                ".corp.internal".into(),
+                "127.0.0.0/8".into(),
+                "example.com:8443".into(),
+                "[::1]:8080".into(),
+            ],
+        };
+        assert!(!selective.applies_to(&u("https://rebind.evil.test/")));
+        assert!(!selective.applies_to(&u("https://sub.rebind.evil.test/")));
+        assert!(!selective.applies_to(&u("https://corp.internal/")));
+        assert!(!selective.applies_to(&u("https://api.corp.internal/")));
+        assert!(selective.applies_to(&u("https://notcorp.internal/")));
+        assert!(!selective.applies_to(&u("http://127.0.0.1:9000/")));
+        assert!(!selective.applies_to(&u("https://example.com:8443/")));
+        assert!(selective.applies_to(&u("https://example.com/")));
+        assert!(!selective.applies_to(&u("http://[::1]:8080/")));
+        assert!(selective.applies_to(&u("http://[::1]:9090/")));
+
+        assert!(is_valid_proxy_value("http://127.0.0.1:8080"));
+        assert!(is_valid_proxy_value("http://call:tok@127.0.0.1:8080"));
+        assert!(!is_valid_proxy_value(""));
+        assert!(!is_valid_proxy_value("   "));
+        assert!(!is_valid_proxy_value("://bad"));
     }
 }

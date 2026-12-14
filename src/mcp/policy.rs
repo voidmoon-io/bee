@@ -2,7 +2,7 @@
 //! list. Pure declarative data (Constitution IV, always compiled). Domain *matching* and resolution
 //! land in the remote slice (US9/T025); this module carries the types and their parsing.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -101,45 +101,95 @@ fn denied_pattern_matches(
     false
 }
 
-fn is_non_public_v4(v4: Ipv4Addr) -> bool {
+/// Coarse address class used for SSRF prevention and DNS-rebinding boundaries across `web_fetch`,
+/// remote MCP transport, and proxy scope dynamic admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IpClass {
+    Public,
+    Private,
+    Loopback,
+    LinkLocal,
+    Special,
+}
+
+fn classify_v4(v4: Ipv4Addr) -> IpClass {
     let octets = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        // "This network" (0.0.0.0/8), which Linux routes to loopback
-        || octets[0] == 0
+    if v4.is_loopback() {
+        IpClass::Loopback
+    } else if v4.is_link_local() {
+        IpClass::LinkLocal
+    } else if v4.is_private()
         // Shared address space / CGNAT (100.64.0.0/10)
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+    {
+        IpClass::Private
+    } else if v4.is_unspecified()
+        // "This network" (0.0.0.0/8), which Linux routes to loopback
+        || octets[0] == 0
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
         // Benchmarking (198.18.0.0/15) & IETF protocol assignments (192.0.0.0/24)
         || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         // Reserved (240.0.0.0/4)
         || (octets[0] & 0xf0) == 240
+    {
+        IpClass::Special
+    } else {
+        IpClass::Public
+    }
 }
 
-/// Whether `ip` lies in loopback, RFC1918 private, link-local (including cloud metadata
-/// `169.254.169.254`), CGNAT (`100.64.0.0/10`), ULA, unspecified, multicast, documentation, or
-/// reserved space.
-pub fn is_non_public_ip(ip: IpAddr) -> bool {
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => is_non_public_v4(v4),
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // Unique local (fc00::/7)
-                || (segs[0] & 0xfe00) == 0xfc00
-                // Link-local unicast (fe80::/10)
-                || (segs[0] & 0xffc0) == 0xfe80
-                // Documentation (2001:db8::/32)
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-        }
+fn classify_v6(v6: Ipv6Addr) -> IpClass {
+    // Unwrap IPv4-mapped IPv6 (`::ffff:0:0/96`) so `::ffff:169.254.169.254`, `::ffff:127.0.0.1`,
+    // and `::ffff:10.0.0.1` are classified identically to their IPv4 equivalents.
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return classify_v4(v4);
     }
+    let segs = v6.segments();
+    if v6.is_loopback() {
+        IpClass::Loopback
+    } else if (segs[0] & 0xffc0) == 0xfe80 {
+        // Link-local unicast (fe80::/10)
+        IpClass::LinkLocal
+    } else if (segs[0] & 0xfe00) == 0xfc00 {
+        // Unique local (fc00::/7)
+        IpClass::Private
+    } else if v6.is_unspecified()
+        || v6.is_multicast()
+        // Only IANA Global Unicast (2000::/3) is public; this blocks NAT64 (64:ff9b::/96,
+        // 64:ff9b:1::/48), IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96), discard (100::/64),
+        // deprecated site-local (fec0::/10), and unallocated space.
+        || (segs[0] & 0xe000) != 0x2000
+        // Documentation (2001:db8::/32)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        // IETF protocol assignments (2001::/23 — includes Teredo 2001::/32 & benchmarking)
+        || (segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0)
+        // 6to4 transition (2002::/16)
+        || segs[0] == 0x2002
+    {
+        IpClass::Special
+    } else {
+        IpClass::Public
+    }
+}
+
+/// Classify `ip` into its coarse routing / trust class (unwrapping IPv4-mapped IPv6).
+pub fn classify_ip(ip: IpAddr) -> IpClass {
+    match ip {
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => classify_v6(v6),
+    }
+}
+
+/// Whether `ip` lies outside public unicast space — including loopback, RFC1918 private,
+/// link-local (cloud metadata `169.254.169.254`, `fe80::/10`), CGNAT (`100.64.0.0/10`), ULA,
+/// unspecified, multicast, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`),
+/// IPv4-compatible (`::/96`), SIIT (`::ffff:0:0:0/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`),
+/// deprecated site-local (`fec0::/10`), and reserved/unallocated space.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    classify_ip(ip) != IpClass::Public
 }
 
 /// The `[mcp]` table. Every field defaults (fail-closed): an absent/partial `[mcp]` is disabled with
@@ -869,6 +919,21 @@ mod tests {
             "fe80::1",
             "::ffff:169.254.169.254",
             "::ffff:127.0.0.1",
+            // IPv6 transition, NAT64, IPv4-compatible, SIIT, 6to4, Teredo, site-local, discard,
+            // documentation, and non-2000::/3 unallocated space.
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "2002:a00:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "100::1",
+            "fec0::1",
+            "4000::1",
         ] {
             assert!(
                 pol.validate_resolved_addrs(
@@ -918,5 +983,50 @@ mod tests {
         assert!(pol
             .validate_resolved_addrs("sub.localhost", Some("sub.localhost"), &[sa("127.0.0.1")])
             .is_err());
+    }
+
+    #[test]
+    fn classify_ip_distinguishes_public_and_ipv6_transition_ranges() {
+        let parse_ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for public in [
+            "93.184.216.34",
+            "1.1.1.1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:470::1",
+        ] {
+            assert_eq!(classify_ip(parse_ip(public)), IpClass::Public, "{public}");
+            assert!(!is_non_public_ip(parse_ip(public)), "{public}");
+        }
+        assert_eq!(classify_ip(parse_ip("127.0.0.1")), IpClass::Loopback);
+        assert_eq!(classify_ip(parse_ip("::1")), IpClass::Loopback);
+        assert_eq!(classify_ip(parse_ip("::ffff:127.0.0.1")), IpClass::Loopback);
+        assert_eq!(classify_ip(parse_ip("10.0.0.1")), IpClass::Private);
+        assert_eq!(classify_ip(parse_ip("100.64.1.1")), IpClass::Private);
+        assert_eq!(classify_ip(parse_ip("fd00::1")), IpClass::Private);
+        assert_eq!(classify_ip(parse_ip("169.254.169.254")), IpClass::LinkLocal);
+        assert_eq!(classify_ip(parse_ip("fe80::1")), IpClass::LinkLocal);
+        for special in [
+            "0.0.0.0",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "::127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "2002:a00:1::1",
+            "2001::1",
+            "2001:2::1",
+            "100::1",
+            "fec0::1",
+            "2001:db8::1",
+            "4000::1",
+        ] {
+            assert_eq!(
+                classify_ip(parse_ip(special)),
+                IpClass::Special,
+                "{special}"
+            );
+            assert!(is_non_public_ip(parse_ip(special)), "{special}");
+        }
     }
 }

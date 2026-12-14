@@ -405,8 +405,9 @@ async fn run(args: RunArgs) -> ExitCode {
         judge,
         hooks: cfg.hooks.clone(),
     };
-    // The policies the tools will run under: the scenario's, and the ceiling a grant may widen it
-    // to. `--host` / `--sandbox host` runs them unscoped whatever the scenario says.
+    // The policies the tools will run under: the scenario's attenuated effective policy, and the
+    // ceiling a grant may widen it to. `--host` / `--sandbox host` runs them unscoped whatever the
+    // scenario says.
     #[cfg(feature = "durable-sessions")]
     let durable_policies = if enforcement == bee::session::Enforcement::Host
         || !scenario_has_policy
@@ -414,16 +415,32 @@ async fn run(args: RunArgs) -> ExitCode {
     {
         vec![]
     } else {
-        let paths = std::iter::once(&scenario.policy_path).chain(&scenario.ceiling_policy_path);
-        match paths
-            .map(|p| bee_core::Policy::from_path(p))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(policies) => policies,
+        let base = match bee_core::Policy::from_path(&scenario.policy_path) {
+            Ok(p) => p,
             Err(error) => {
                 eprintln!("{CMD}: {error}");
                 return ExitCode::from(EX_USAGE);
             }
+        };
+        match &scenario.ceiling_policy_path {
+            Some(cp) => {
+                let ceiling = match bee_core::Policy::from_path(cp) {
+                    Ok(c) => c,
+                    Err(error) => {
+                        eprintln!("{CMD}: ceiling policy {}: {error}", cp.display());
+                        return ExitCode::from(EX_USAGE);
+                    }
+                };
+                let effective = match ceiling.derive(base) {
+                    Ok(p) => p,
+                    Err(error) => {
+                        eprintln!("{CMD}: policy exceeds capability ceiling: {error}");
+                        return ExitCode::from(EX_USAGE);
+                    }
+                };
+                vec![effective, ceiling]
+            }
+            None => vec![base],
         }
     };
     #[cfg(feature = "durable-sessions")]
@@ -525,16 +542,32 @@ async fn run(args: RunArgs) -> ExitCode {
 }
 
 /// The `[policy.http]` gate for a single episode (019 T043/T044). The episode path re-checks; this
-/// copy exists so the refusal is a usage error before anything is contacted.
+/// copy exists so the refusal is a usage error before anything is contacted. When a ceiling policy
+/// is present, the requested policy is attenuated against it first so ceiling-inherited
+/// `[policy.http]` scope is never missed.
 fn check_http_scope(
     scenario: &Scenario,
     enforcement: bee::session::Enforcement,
     advisory_ack: bool,
 ) -> Result<(), String> {
-    let policy = match bee_core::Policy::from_path(&scenario.policy_path) {
+    if scenario.policy_path.as_os_str().is_empty() || scenario.policy_path == Path::new("/dev/null")
+    {
+        return Ok(());
+    }
+    let requested = match bee_core::Policy::from_path(&scenario.policy_path) {
         Ok(p) => p,
         // An unreadable policy is reported where it always was: when the episode loads it.
         Err(_) => return Ok(()),
+    };
+    let policy = match &scenario.ceiling_policy_path {
+        Some(cp) => {
+            let ceiling = bee_core::Policy::from_path(cp)
+                .map_err(|e| format!("ceiling policy {}: {e}", cp.display()))?;
+            ceiling
+                .derive(requested)
+                .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?
+        }
+        None => requested,
     };
     if !policy.http.as_ref().is_some_and(|h| h.is_active()) {
         return Ok(());

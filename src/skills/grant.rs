@@ -83,6 +83,12 @@ pub async fn resolve_grants(
     let mut refused: Vec<(String, String)> = Vec::new();
 
     for skill in skills {
+        // User-only skills (`disable-model-invocation: true`) can never be invoked by the model
+        // and no human can run `/skill` in an autonomous session, so never pre-grant their
+        // `requires` ambiently in autonomous runs.
+        if !skill.model_invocable && operator.kind() == OperatorKind::Autonomous {
+            continue;
+        }
         let Some(req) = &skill.requires else {
             continue; // instructions-only
         };
@@ -445,5 +451,29 @@ mod tests {
         let out = resolve_grants(&[&s], &base, &base, &allow()).await;
         assert!(out.granted.is_empty());
         assert!(out.refused[0].1.contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn autonomous_startup_grants_skip_model_hidden_user_only_skills() {
+        let mut hidden = skill(
+            "deploy",
+            Some(requires(&["bash"], &[("/tmp/deploy", "write")])),
+        );
+        hidden.model_invocable = false;
+        let base = policy("base", &[]);
+        let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
+
+        // Autonomous mode: no human can run `/deploy`, so never ambiently pre-grant its requires.
+        let auto_op =
+            Operator::with_consent(OperatorKind::Autonomous, Arc::new(AllowWithinCeiling));
+        let auto_out = resolve_grants(&[&hidden], &base, &ceiling, &auto_op).await;
+        assert!(auto_out.granted.is_empty());
+        assert!(auto_out.tools.is_empty());
+        assert!(!auto_out.policy.filesystem.contains_key("/tmp/deploy"));
+
+        // Interactive mode: operator can invoke `/deploy` and explicitly consent.
+        let int_out = resolve_grants(&[&hidden], &base, &ceiling, &allow()).await;
+        assert_eq!(int_out.granted, vec!["deploy".to_string()]);
+        assert_eq!(int_out.tools, vec!["bash".to_string()]);
     }
 }

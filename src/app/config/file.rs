@@ -496,17 +496,181 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Maximum size of a configuration file read by [`load`]. Keeps malformed or hostile devices
+/// (such as `/dev/zero`) from exhausting memory during startup.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Read a configuration file safely: non-blocking open (so a repository FIFO cannot hang startup),
+/// regular-file check, bounded read, and for untrusted project configuration no symlink following
+/// on the config file or a `.bee` parent directory escaping the project root.
+fn read_config_file(path: &Path, origin: Origin) -> Result<Option<String>, LoadError> {
+    use std::io::Read as _;
+
+    if !origin.is_trusted() {
+        let config_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let project_root = project_root_for_config_dir(config_dir);
+        if config_dir != project_root {
+            if let Ok(meta) = std::fs::symlink_metadata(config_dir) {
+                if meta.file_type().is_symlink() {
+                    let canon_root =
+                        std::fs::canonicalize(project_root).map_err(|source| LoadError::Read {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                    let canon_dir =
+                        std::fs::canonicalize(config_dir).map_err(|_| LoadError::Read {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing project configuration inside unverifiable symlinked directory",
+                            ),
+                        })?;
+                    if !canon_dir.starts_with(&canon_root) {
+                        return Err(LoadError::Read {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing project configuration inside symlinked directory escaping the project root",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !origin.is_trusted() {
+            flags |= libc::O_NOFOLLOW;
+        }
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if !origin.is_trusted() && e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(LoadError::Read {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing symlinked project configuration",
+                    ),
+                });
+            }
+            Err(source) => {
+                return Err(LoadError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        if !origin.is_trusted() {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(LoadError::Read {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refusing symlinked project configuration",
+                        ),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(LoadError::Read {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(LoadError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+
+    let meta = file.metadata().map_err(|source| LoadError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LoadError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "configuration path is not a regular file",
+            ),
+        });
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(LoadError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_BYTES} bytes"),
+            ),
+        });
+    }
+
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_CONFIG_BYTES) as usize);
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|source| LoadError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(LoadError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_BYTES} bytes"),
+            ),
+        });
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| LoadError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        })
+}
+
+fn project_root_for_config_dir(config_dir: &Path) -> &Path {
+    if config_dir.file_name() == Some(std::ffi::OsStr::new(".bee")) {
+        match config_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    } else {
+        config_dir
+    }
+}
+
 /// Read and validate one configuration file. `Ok(None)` when the file is simply not there.
 pub fn load(path: &Path, origin: Origin) -> Result<Option<Layer>, LoadError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(LoadError::Read {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
+    let Some(text) = read_config_file(path, origin)? else {
+        return Ok(None);
     };
     let config: FileConfig = toml::from_str(&text).map_err(|source| LoadError::Parse {
         path: path.to_path_buf(),
@@ -633,14 +797,7 @@ fn validate_project_path(config_path: &Path, field: &str, raw: &Path) -> Result<
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let project_root = if config_dir.file_name() == Some(std::ffi::OsStr::new(".bee")) {
-        match config_dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        }
-    } else {
-        config_dir
-    };
+    let project_root = project_root_for_config_dir(config_dir);
 
     let norm_root = lexical_normalize(project_root)
         .ok_or_else(|| format!("{field} ({}) escapes the project root", raw.display()))?;
@@ -653,31 +810,109 @@ fn validate_project_path(config_path: &Path, field: &str, raw: &Path) -> Result<
         ));
     }
 
-    if let Ok(canon_root) = std::fs::canonicalize(project_root) {
-        let rel = norm_target
-            .strip_prefix(&norm_root)
-            .unwrap_or(Path::new(""));
-        let mut cursor = project_root.to_path_buf();
-        for comp in rel.components() {
-            cursor.push(comp);
-            match std::fs::symlink_metadata(&cursor) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    let canon = std::fs::canonicalize(&cursor).map_err(|_| {
-                        format!(
-                            "{field} ({}) traverses a symlink that cannot be verified inside the project root",
-                            raw.display()
-                        )
-                    })?;
-                    if !canon.starts_with(&canon_root) {
+    // Walk raw components BEFORE lexical collapse so `symlink/..` cannot bypass symlink checks by
+    // cancelling out lexically before the OS traverses the symlink.
+    let canon_root = match std::fs::canonicalize(project_root) {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "{field} ({}) could not verify project root: {e}",
+                raw.display()
+            ));
+        }
+    };
+
+    let (mut cursor, mut missing_depth): (PathBuf, usize) = if config_dir == project_root {
+        (canon_root.clone(), 0)
+    } else {
+        match std::fs::symlink_metadata(config_dir) {
+            Ok(meta) => {
+                let canon_dir = std::fs::canonicalize(config_dir).map_err(|_| {
+                    format!(
+                        "{field} ({}) traverses a symlink that cannot be verified inside the project root",
+                        raw.display()
+                    )
+                })?;
+                if !canon_dir.starts_with(&canon_root) {
+                    let via = if meta.file_type().is_symlink() {
+                        " via symlink"
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "{field} ({}) escapes the project root{via}",
+                        raw.display()
+                    ));
+                }
+                (canon_dir, 0)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = config_dir
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new(".bee"));
+                (canon_root.join(name), 1)
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{field} ({}) could not be verified inside the project root: {e}",
+                    raw.display()
+                ));
+            }
+        }
+    };
+
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cursor.pop() || !cursor.starts_with(&canon_root) {
+                    return Err(format!(
+                        "{field} ({}) escapes the project root",
+                        raw.display()
+                    ));
+                }
+                missing_depth = missing_depth.saturating_sub(1);
+            }
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                if missing_depth > 0 {
+                    missing_depth += 1;
+                    continue;
+                }
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let canon = std::fs::canonicalize(&cursor).map_err(|_| {
+                            format!(
+                                "{field} ({}) traverses a symlink that cannot be verified inside the project root",
+                                raw.display()
+                            )
+                        })?;
+                        if !canon.starts_with(&canon_root) {
+                            return Err(format!(
+                                "{field} ({}) escapes the project root via symlink",
+                                raw.display()
+                            ));
+                        }
+                        cursor = canon;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_depth = 1;
+                    }
+                    Err(e) => {
                         return Err(format!(
-                            "{field} ({}) escapes the project root via symlink",
+                            "{field} ({}) could not be verified inside the project root: {e}",
                             raw.display()
                         ));
                     }
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) => break,
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "{field} ({}) must be a relative path inside the project root",
+                    raw.display()
+                ));
             }
         }
     }
@@ -990,5 +1225,91 @@ selector = '{app="tetragon"}'
         let dir = tempfile::tempdir().unwrap();
         let err = discover(dir.path(), Some(&dir.path().join("nope.toml"))).unwrap_err();
         assert!(err.to_string().contains("nope.toml"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_configuration_refuses_symlink_dotdot_escape_and_untrusted_file_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        let outside_sub = outside.join("sub");
+        std::fs::create_dir_all(repo.join(".bee")).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::write(outside.join("secret.toml"), "[policy]\nname = \"wide\"\n").unwrap();
+
+        // 1. `.bee/link -> /outside/sub` with `path = "link/../secret.toml"`: lexical collapse
+        //    would turn this into `.bee/secret.toml` and miss `link`, while the OS follows `link`
+        //    outside the project root first.
+        std::os::unix::fs::symlink(&outside_sub, repo.join(".bee").join("link")).unwrap();
+        let cfg = write(
+            &repo,
+            ".bee/config.toml",
+            "[policy]\npath = \"link/../secret.toml\"\n",
+        );
+        let err = load(&cfg, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Invalid { .. }) && err.to_string().contains("symlink"),
+            "expected symlink refusal for link/../secret.toml, got: {err}"
+        );
+
+        // 2. `.bee/root_link -> <repo>` (symlink pointing INSIDE repo) followed by `../outside`:
+        //    the symlink itself is inside the repo, but popping from its real target escapes!
+        std::os::unix::fs::symlink(&repo, repo.join(".bee").join("root_link")).unwrap();
+        let cfg = write(
+            &repo,
+            ".bee/config.toml",
+            "[policy]\npath = \"root_link/../outside/secret.toml\"\n",
+        );
+        let err = load(&cfg, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Invalid { .. }) && err.to_string().contains("escapes"),
+            "expected escape refusal for root_link/../outside, got: {err}"
+        );
+
+        // 3. `nonexistent/../link` still inspects `link` after popping the nonexistent segment.
+        let cfg = write(
+            &repo,
+            ".bee/config.toml",
+            "[lessons]\nrepository = \"nonexistent/../link\"\n",
+        );
+        let err = load(&cfg, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Invalid { .. }) && err.to_string().contains("symlink"),
+            "expected symlink refusal for nonexistent/../link, got: {err}"
+        );
+
+        // 4. Symlinked `.bee/config.toml` is refused for untrusted Project origin, but still
+        //    permitted for trusted User origin (dotfiles managers like Stow / Home Manager).
+        let target_cfg = outside.join("real.toml");
+        std::fs::write(&target_cfg, "[theme]\nname = \"bee\"\n").unwrap();
+        let sym_cfg = repo.join(".bee").join("sym-config.toml");
+        std::os::unix::fs::symlink(&target_cfg, &sym_cfg).unwrap();
+        let err = load(&sym_cfg, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Read { .. }) && err.to_string().contains("symlink"),
+            "expected symlink refusal for project config file, got: {err}"
+        );
+        assert!(load(&sym_cfg, Origin::User).unwrap().is_some());
+
+        // 5. FIFO at `.bee/config.toml` fails immediately (O_NONBLOCK) without hanging.
+        let fifo = repo.join(".bee").join("fifo.toml");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string in a test tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = load(&fifo, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Read { .. }) && err.to_string().contains("regular file"),
+            "expected non-regular-file refusal for FIFO, got: {err}"
+        );
+
+        // 6. Oversized config (> MAX_CONFIG_BYTES) is refused cleanly.
+        let big = repo.join(".bee").join("big.toml");
+        std::fs::write(&big, vec![b'#'; (MAX_CONFIG_BYTES as usize) + 64]).unwrap();
+        let err = load(&big, Origin::Project).unwrap_err();
+        assert!(
+            matches!(err, LoadError::Read { .. }) && err.to_string().contains("exceeds"),
+            "expected size-cap refusal for oversized config, got: {err}"
+        );
     }
 }

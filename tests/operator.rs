@@ -213,6 +213,7 @@ async fn a_front_end_that_is_gone_refuses() {
 #[tokio::test]
 async fn a_start_up_grant_carries_the_whole_request() {
     let root = std::env::temp_dir().join(format!("bee-operator-{}", std::process::id()));
+    let workdir = tempfile::tempdir().unwrap();
     let dir = root.join("writer");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -233,7 +234,7 @@ async fn a_start_up_grant_carries_the_whole_request() {
         skill_roots: vec![root.clone()],
         mcp: Default::default(),
         security: Default::default(),
-        workdir: std::env::temp_dir(),
+        workdir: workdir.path().to_path_buf(),
         system_prompt: "test".into(),
         project_guidance: false,
         strip_env: Vec::new(),

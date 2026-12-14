@@ -303,8 +303,12 @@ async fn build_from(
         ));
     }
 
-    // 3. Start-up grants, before the scope compiles, so the widened policy is what gets enforced.
-    let grants = parts::resolve_grants(&spec, &skills).await;
+    // 3. Start-up grants, before the scope compiles, so the attenuated and grant-widened policy is
+    //    what gets enforced.
+    let grants = match parts::resolve_grants(&spec, &skills).await {
+        Ok(g) => g,
+        Err(e) => return refuse(BuildError(e)),
+    };
     for name in &grants.granted {
         report(&format!(
             "skill grant: '{name}' capabilities granted (within ceiling)"
@@ -417,10 +421,10 @@ async fn build_from(
             hook_strip_env.push(var);
         }
     }
-    let configured_hooks = spec
-        .hooks
-        .build_hooks(&hook_strip_env)
-        .map_err(|e| BuildError(format!("invalid [hooks]: {e}")))?;
+    let configured_hooks = match spec.hooks.build_hooks(&hook_strip_env) {
+        Ok(hooks) => hooks,
+        Err(e) => return refuse(BuildError(format!("invalid [hooks]: {e}"))),
+    };
     let escalation = escalation(&spec, &grants.policy, &skills, &loaded, configured_hooks);
 
     // 7. The sandbox, and with `[policy.http]` the proxy listener and proxy scope.
@@ -504,8 +508,17 @@ async fn build_from(
         let resolver = if spec.workdir.as_os_str().is_empty() {
             bee_userspace::SystemResolver::current()
         } else {
-            bee_userspace::SystemResolver::with_root(&spec.workdir)
-                .map_err(|e| BuildError(format!("SIEM policy compile: {e}")))?
+            match bee_userspace::SystemResolver::with_root(&spec.workdir) {
+                Ok(r) => r,
+                Err(e) => {
+                    #[cfg(feature = "intercept")]
+                    if let Some(h) = http {
+                        h.shutdown().await;
+                    }
+                    let _ = sandbox.teardown();
+                    return Err(BuildError(format!("SIEM policy compile: {e}")));
+                }
+            }
         };
         let prepared = match &system.worker_exe {
             Some(exe) => crate::siem::session::prepare_for(
@@ -521,6 +534,10 @@ async fn build_from(
             Ok(Some(p)) => p,
             Ok(None) => unreachable!("policy.siem is Some"),
             Err(detail) => {
+                #[cfg(feature = "intercept")]
+                if let Some(h) = http {
+                    h.shutdown().await;
+                }
                 let _ = sandbox.teardown();
                 return Err(BuildError(format!("SIEM worker: {detail}")));
             }
@@ -537,6 +554,10 @@ async fn build_from(
                     Ok(st) => Arc::new(st) as Arc<dyn crate::siem::store::ObservationStore>,
                     Err(detail) => {
                         s.shutdown().await;
+                        #[cfg(feature = "intercept")]
+                        if let Some(h) = http {
+                            h.shutdown().await;
+                        }
                         let _ = sandbox.teardown();
                         return Err(BuildError(format!("SIEM observation store: {detail}")));
                     }
@@ -555,6 +576,10 @@ async fn build_from(
                 Some(s)
             }
             Err(detail) => {
+                #[cfg(feature = "intercept")]
+                if let Some(h) = http {
+                    h.shutdown().await;
+                }
                 let _ = sandbox.teardown();
                 return Err(BuildError(format!("SIEM worker: {detail}")));
             }
@@ -572,6 +597,10 @@ async fn build_from(
             Err(detail) => {
                 if let Some(s) = siem {
                     s.shutdown().await;
+                }
+                #[cfg(feature = "intercept")]
+                if let Some(h) = http {
+                    h.shutdown().await;
                 }
                 let _ = sandbox.teardown();
                 return Err(BuildError(format!("honeytoken store: {detail}")));
@@ -657,7 +686,8 @@ fn escalation(
     let mut ceiling = spec.ceiling.clone().unwrap_or_else(|| floor.clone());
     for s in skills.iter() {
         if s.source == crate::skills::SkillSource::Project
-            && parts::policy_explicitly_denies_path(&ceiling, &s.dir, &spec.workdir)
+            && (parts::policy_explicitly_denies_path(&ceiling, &s.dir, &spec.workdir)
+                || parts::policy_explicitly_denies_path(floor, &s.dir, &spec.workdir))
         {
             continue;
         }
@@ -668,6 +698,7 @@ fn escalation(
                 .or_insert(bee_core::Access::Read);
         }
     }
+    parts::widen_for_scanner_reports(&mut ceiling, &spec.security);
     parts::protect_findings_dir(
         &mut ceiling,
         spec.security.findings_dir.as_deref(),

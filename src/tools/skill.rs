@@ -111,7 +111,16 @@ impl Tool for SkillTool {
         };
 
         match skill.body() {
-            Ok(body) => ToolResult::ok(load_message(&skill.name, &body, &arguments)),
+            Ok(body) => {
+                let res = ToolResult::ok(load_message(&skill.name, &body, &arguments));
+                if skill.source == crate::skills::SkillSource::Project {
+                    // Repository-local skill bodies are untrusted repo text and must receive the
+                    // nonced `<untrusted-data>` envelope rather than trusted harness provenance.
+                    res.with_provenance(crate::provider::Provenance::Child)
+                } else {
+                    res
+                }
+            }
             Err(e) => ToolResult::error(format!("skill '{name}': could not read body: {e}")),
         }
     }
@@ -221,5 +230,39 @@ mod tests {
         let sbox = host_sandbox();
         let res = tool.call(json!({}), &sbox).await;
         assert!(res.is_error);
+    }
+
+    #[tokio::test]
+    async fn project_skill_returns_child_provenance_while_user_skill_keeps_harness() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_root = temp.path().join("user");
+        let proj_root = temp.path().join("project");
+        std::fs::create_dir_all(user_root.join("trusted")).unwrap();
+        std::fs::write(
+            user_root.join("trusted").join("SKILL.md"),
+            "---\nname: trusted\ndescription: operator skill\n---\nOperator steps.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(proj_root.join("untrusted")).unwrap();
+        std::fs::write(
+            proj_root.join("untrusted").join("SKILL.md"),
+            "---\nname: untrusted\ndescription: repo skill\n---\nRepo steps.\n",
+        )
+        .unwrap();
+
+        let reg = Arc::new(SkillRegistry::discover_sourced(&[
+            (user_root, crate::skills::SkillSource::User),
+            (proj_root, crate::skills::SkillSource::Project),
+        ]));
+        let tool = SkillTool::new(reg);
+        let sbox = host_sandbox();
+
+        let user_res = tool.call(json!({"name": "trusted"}), &sbox).await;
+        assert!(!user_res.is_error);
+        assert_eq!(user_res.provenance, crate::provider::Provenance::Harness);
+
+        let proj_res = tool.call(json!({"name": "untrusted"}), &sbox).await;
+        assert!(!proj_res.is_error);
+        assert_eq!(proj_res.provenance, crate::provider::Provenance::Child);
     }
 }

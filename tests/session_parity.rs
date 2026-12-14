@@ -9,10 +9,8 @@
 //! The REPL's and `bee run --task`'s mapping from configuration to a spec lives in the binary and
 //! joins this comparison when it moves onto the builder (024 PR 5a-2).
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::sync::Arc;
 

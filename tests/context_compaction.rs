@@ -6,10 +6,8 @@
 //! the summary call (recognised by its system prompt, and offered no tools), and checks the
 //! conversation invariants on every agent request.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};

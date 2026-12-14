@@ -6,10 +6,7 @@
 //! half of every guarantee — tool children reach only the proxy, the proxy reaches only the targets —
 //! is the VM tier (`http-*` cases in `test/vm/remote-matrix.sh`).
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::vuln_target;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

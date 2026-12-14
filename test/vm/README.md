@@ -47,7 +47,7 @@ The additional hardening regressions in `tests/hardening.rs` need a BPF-LSM kern
 the test executable on the host, copy the executable printed by Cargo into the VM, and run it there:
 
 ```bash
-cargo test --features concurrent,mcp,sec,astgrep-rust --test hardening --no-run --locked
+cargo test --features concurrent,mcp,sec,astgrep-rust --test core --no-run --locked
 # In the VM, after copying that executable to /home/ubuntu/bee-hardening-test:
 sudo /home/ubuntu/bee-hardening-test kernel:: --ignored --test-threads=1 --nocapture
 ```

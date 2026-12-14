@@ -4,8 +4,6 @@
 //! usage errors before anything is contacted, the advisory acknowledgement is recorded in the
 //! transcript header, and a tool child's environment carries its per-call proxy credential.
 
-#![cfg(feature = "intercept")]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

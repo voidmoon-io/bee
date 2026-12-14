@@ -3,10 +3,8 @@
 //! The loop offers `finish` when the surface has it; `bee run` and the batch put it there for a
 //! standard scenario (`episode::offers_finish`). Inputs are scripted (024 research R1).
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;

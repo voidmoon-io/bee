@@ -4,12 +4,8 @@
 //! in-scope host is a tunnel the proxy never reads. The CA key never leaves worker memory: not in a
 //! frame, the store, the transcript, or the bundle (SC-008).
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::net::SocketAddr;
 #[cfg(not(feature = "enforce"))]

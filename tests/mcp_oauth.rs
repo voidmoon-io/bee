@@ -7,8 +7,6 @@
 //! server. Secrecy: no issued token appears in anything bee shows (statuses, summaries, tool
 //! results) or in a stdio server child's environment.
 
-#![cfg(feature = "mcp")]
-
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};

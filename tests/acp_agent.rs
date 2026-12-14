@@ -4,11 +4,8 @@
 //! a test factory: a host session around a scripted model, with the scripted-audit host sandbox where
 //! a test needs a kernel denial (`test-support`). Kernel enforcement itself is proven by the VM cases
 //! `acp-*`; what is proven here is the protocol and the consent path.
-#![cfg(feature = "acp")]
-
 #[cfg(feature = "test-support")]
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

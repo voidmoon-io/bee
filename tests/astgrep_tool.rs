@@ -8,8 +8,6 @@
 //! Requires `--features astgrep-rust`; without it the whole file self-skips, because a build that
 //! compiled no grammar has nothing to assert about grammars.
 
-#![cfg(feature = "astgrep-rust")]
-
 use std::process::Command;
 
 fn bee() -> Command {

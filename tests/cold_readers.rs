@@ -6,8 +6,7 @@
 //! These run the real shipped definitions on a host sandbox. The kernel half of the account deny is
 //! the policy itself: `delegate.rs` tests that the child's policy and widening ceiling deny it.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

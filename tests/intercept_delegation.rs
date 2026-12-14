@@ -6,14 +6,9 @@
 //! kernel half — the child's proxy scope, its tool scope reaching only its own proxy port, a
 //! sibling's credential refused — is the VM case `subagent-intercept-attributed`.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::fixtures;
+use crate::harness;
+use crate::vuln_target;
 
 use std::path::Path;
 

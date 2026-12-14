@@ -6,10 +6,7 @@
 //! refuses a harness without a kernel scope (T033, here); the contained run — its own scope and
 //! proxy, the report the delegating model reads — is the VM case `harness-contained`.
 
-#![cfg(all(feature = "acp", feature = "test-support"))]
-
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::path::Path;
 use std::sync::Arc;

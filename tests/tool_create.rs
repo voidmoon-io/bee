@@ -299,8 +299,8 @@ async fn a_candidate_is_written_for_the_operator_and_not_registered() {
     let file = t.path().join("a.txt");
     std::fs::write(&file, "alpha\n").unwrap();
     let config = t.path().join("config");
-    // The only test in this binary that reads the plugin directory.
-    std::env::set_var("XDG_CONFIG_HOME", &config);
+    let mut _env = crate::env_lock::EnvGuard::lock().await;
+    _env.set("XDG_CONFIG_HOME", &config);
     let mut reg = registry(&["read_file", "tool_create"]);
 
     let out = run(

@@ -6,8 +6,6 @@
 //!
 //! Run with `cargo test --test lessons_ledger --features repro`.
 
-#![cfg(feature = "repro")]
-
 use std::path::Path;
 use std::process::Command;
 

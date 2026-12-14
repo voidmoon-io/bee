@@ -1,7 +1,5 @@
 //! 019-http-intercept T029 — the `.bee/http/` store (contracts/store.md).
 
-#![cfg(feature = "intercept")]
-
 use bee::intercept::control::{
     now_rfc3339, ExchangeRecord, Origin, OriginKind, Outcome, ProxyEvent, ProxyEventKind, SendPath,
     Timing, TlsInfo, TunnelRecord,

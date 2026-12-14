@@ -5,8 +5,6 @@
 //! the summary content with no network — a refused remote server still renders name/transport/status
 //! and the allow/deny lists (US10 AS-2).
 
-#![cfg(feature = "mcp")]
-
 use bee::mcp::config::{McpServerConfig, McpTransport};
 use bee::mcp::policy::DomainPattern;
 use bee::mcp::McpBridge;

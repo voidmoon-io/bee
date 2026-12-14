@@ -2,8 +2,6 @@
 //!
 //! Ensures terminal background detection stays bounded on unresponsive or trickling terminals.
 
-#![cfg(feature = "tui")]
-
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 

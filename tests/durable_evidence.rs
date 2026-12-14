@@ -1,5 +1,3 @@
-#![cfg(all(feature = "durable-store", feature = "findings"))]
-
 use bee::evidence::EvidenceStore;
 use bee::provider::{ToolCall, ToolSchema};
 use bee::session::durable::store::Store;
@@ -370,7 +368,12 @@ fn pause_for_kill() {
 }
 fn paused_child(root: &Path, mode: &str) -> ChildGuard {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "crash_child", "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            "durable_evidence::crash_child",
+            "--nocapture",
+        ])
         .env("BEE_EVIDENCE_CRASH_PATH", root)
         .env("BEE_EVIDENCE_CRASH_MODE", mode)
         .stdout(Stdio::piped())

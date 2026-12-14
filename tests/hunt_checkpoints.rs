@@ -1,5 +1,3 @@
-#![cfg(feature = "source")]
-
 use bee::evidence::EvidenceStore;
 use bee::provider::ToolCall;
 use bee::tools::{registry_for, ToolResult};

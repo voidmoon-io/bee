@@ -2,8 +2,7 @@
 //! each tool result the model sees; the record keeps the tool's own output
 //! (specs/025-long-run-resilience/quickstart.md, Phase B).
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -1,11 +1,7 @@
 //! 019-http-intercept US6 (T075) — fuzz and see only what stands out (SC-006).
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::time::Instant;
 

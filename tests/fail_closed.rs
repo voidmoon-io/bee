@@ -37,8 +37,11 @@ fn policy(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn bee(args: &[&str]) -> Output {
+    let empty = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(args)
+        .env("XDG_CONFIG_HOME", empty.path())
+        .env("HOME", empty.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -15,8 +15,6 @@
 //! a walkthrough against a provisioned bundle, not a unit test — what is proven here is bee's half:
 //! the argv it authors, the order it runs, and every path on which it refuses.
 
-#![cfg(feature = "scanners")]
-
 use std::path::{Path, PathBuf};
 
 use bee::scanners::{self, ScannerGrant};

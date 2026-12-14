@@ -1,12 +1,8 @@
 //! impact-pivot issue 02 — `http_impact` checks an impact signal against a control exchange and
 //! returns no target bytes.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use harness::{scope, Session};
 use serde_json::json;

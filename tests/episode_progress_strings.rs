@@ -13,10 +13,8 @@
 //! Gated on `test-support`: a `DENIED` result needs a kernel denial, and on host only the scripted
 //! audit source can produce one.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

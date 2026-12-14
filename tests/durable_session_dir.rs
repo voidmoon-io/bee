@@ -1,4 +1,3 @@
-#![cfg(feature = "durable-sessions")]
 //! A session directory sandboxed tools can write is refused: what is on disk there is the record.
 
 use bee::session::driver::tool_writable_path;

@@ -295,10 +295,8 @@ return {{ refused: res.is_error, content: res.content }};
 async fn session_build_strips_siem_secret_env_vars_from_command_hooks() {
     let dir = tempfile::tempdir().unwrap();
     let secret_var = "BEE_TEST_HOOK_SIEM_SECRET_991";
-    // SAFETY: unique env var name used only by this test.
-    unsafe {
-        std::env::set_var(secret_var, "super-secret-value");
-    }
+    let mut env = crate::env_lock::EnvGuard::lock().await;
+    env.set(secret_var, "super-secret-value");
 
     let siem: bee::siem_config::SiemConfig = toml::from_str(&format!(
         r#"
@@ -365,10 +363,7 @@ bearer_env = "{secret_var}"
     };
     let d = bee::hooks::dispatch(&esc.hooks, &bee::hooks::StepEvent::BeforeToolCall(&call)).await;
     session.shutdown().await.unwrap();
-    // SAFETY: clean up unique test env var.
-    unsafe {
-        std::env::remove_var(secret_var);
-    }
+    drop(env);
 
     assert_eq!(d.deny, None, "SIEM secret leaked into command hook: {d:?}");
     assert_eq!(d.terminate, None, "hook failed unexpectedly: {d:?}");

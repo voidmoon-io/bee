@@ -614,8 +614,9 @@ async fn moon_378_live_agent_exit_gate_transcript_and_feedback_persistence() {
     let cp_store = WorkflowStore::open(dir.path().join("checkpoints")).unwrap();
     // Isolate feedback inbox & disable GitHub filing for this offline test.
     let fb_inbox = dir.path().join("fb-inbox.jsonl");
-    std::env::set_var("BEE_FEEDBACK_INBOX", &fb_inbox);
-    std::env::set_var("BEE_FEEDBACK_REPO", "off");
+    let mut _env = crate::env_lock::EnvGuard::lock().await;
+    _env.set("BEE_FEEDBACK_INBOX", &fb_inbox);
+    _env.set("BEE_FEEDBACK_REPO", "off");
 
     let wf_toml = r#"
 version = 1
@@ -1432,7 +1433,8 @@ task = "Review."
 
 #[tokio::test]
 async fn an_unmet_exit_gate_fails_the_stage_and_is_recorded_for_routing() {
-    std::env::set_var("BEE_FEEDBACK_REPO", "off");
+    let mut _env = crate::env_lock::EnvGuard::lock().await;
+    _env.set("BEE_FEEDBACK_REPO", "off");
     let wf = r#"
 version = 1
 name = "unmet-gate-wf"

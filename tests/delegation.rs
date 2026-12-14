@@ -5,8 +5,7 @@
 //! These run on a host sandbox — no kernel scope — so every delegation here is the *unenforced* kind
 //! and must say so. Kernel denial inside a child is proven by the VM case `subagent-net-denied`.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

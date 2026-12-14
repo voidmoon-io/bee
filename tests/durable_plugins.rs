@@ -1,8 +1,6 @@
 //! Tier 1 script plugins in durable sessions: a plugin call runs through the durable driver's
 //! journaled script cursor like `codemode`, so its inner calls are receipted, a crash at any commit
 //! point resumes without repeating them, and a plugin edited before a resume is refused.
-#![cfg(feature = "durable-sessions")]
-
 use bee::plugins::{self, Origin, PluginTool};
 use bee::provider::{mock_model::MockModel, Message, Provenance, ToolCall, ToolSchema, Turn};
 use bee::repl::ReplOutput;

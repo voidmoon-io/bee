@@ -658,7 +658,10 @@ fn render_tool_help(tool_name: &str, schema: Option<&ToolSchema>) -> String {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        for (k, p) in props {
+        let mut keys: Vec<&String> = props.keys().collect();
+        keys.sort();
+        for k in keys {
+            let p = &props[k];
             let ty = schema_primary_type(p).unwrap_or("value");
             let tag = if req.contains(k.as_str()) {
                 " (required)"
@@ -876,5 +879,13 @@ impl VbashDriver {
             return Err("bashkit-worker is no longer active".into());
         };
         write_json_line(&mut worker.stdin, &HostFrame::Reply { result }).await
+    }
+
+    /// Asynchronously kill, reap, and tear down the worker subprocess on timeout, error, or early
+    /// termination so `ChildOwner::drop` never blocks the Tokio runtime. Idempotent.
+    pub async fn abort(&mut self) {
+        if let Some(w) = self.worker.take() {
+            let _ = w.finish().await;
+        }
     }
 }

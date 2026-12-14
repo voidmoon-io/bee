@@ -1633,6 +1633,9 @@ async fn run_vbash_in_call<'e>(
     loop {
         let remaining = left(effective_deadline);
         if remaining.is_zero() {
+            driver.abort().await;
+            sandbox.settle().await;
+            outcome.audit.extend(sandbox.drain_audit(None));
             if Instant::now() >= deadline {
                 outcome.timed_out = true;
                 return finish_codemode_result(ToolResult::error(timeout_message), taint);
@@ -1650,6 +1653,7 @@ async fn run_vbash_in_call<'e>(
         let step = match driver.next_step(remaining).await {
             Ok(s) => s,
             Err(msg) => {
+                driver.abort().await;
                 sandbox.settle().await;
                 outcome.audit.extend(sandbox.drain_audit(None));
                 if Instant::now() >= deadline {
@@ -1671,11 +1675,23 @@ async fn run_vbash_in_call<'e>(
             }
             VbashStep::Call { name, arguments } => {
                 let inner_res = if name == "vbash" || name == "codemode" {
-                    ToolFailure::not_granted(
-                        format!("tool '{name}' is not available inside vbash"),
-                        Some("Inspect the available tool commands in the vbash schema.".into()),
-                    )
-                    .into_tool_result()
+                    if budget.calls >= crate::tools::codemode::MAX_CALLS {
+                        ToolFailure::precondition(
+                            format!(
+                                "vbash inner tool-call budget exhausted (max {})",
+                                crate::tools::codemode::MAX_CALLS
+                            ),
+                            "Batch fewer tool calls or process data inside `/scratch` with `jq` / `from` / `to`.",
+                        )
+                        .into_tool_result()
+                    } else {
+                        budget.calls += 1;
+                        ToolFailure::not_granted(
+                            format!("tool '{name}' is not available inside vbash"),
+                            Some("Inspect the available tool commands in the vbash schema.".into()),
+                        )
+                        .into_tool_result()
+                    }
                 } else {
                     dispatch_codemode_inner_call(
                         outer,
@@ -1695,9 +1711,11 @@ async fn run_vbash_in_call<'e>(
                     .await
                 };
                 if outcome.terminated.is_some() {
+                    driver.abort().await;
                     return finish_codemode_result(inner_res, taint);
                 }
                 if let Err(msg) = driver.send_reply(format_codemode_result(&inner_res)).await {
+                    driver.abort().await;
                     return finish_codemode_result(
                         ToolFailure::execution_failed(format!("vbash: {msg}"), true)
                             .into_tool_result(),
@@ -1707,16 +1725,36 @@ async fn run_vbash_in_call<'e>(
             }
             VbashStep::Batch { calls } => {
                 if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
-                    let err_res = ToolFailure::invalid_args(
-                        "bee_batch",
-                        format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
-                    )
-                    .into_tool_result();
-                    let _ = driver
+                    let err_res = if budget.calls >= crate::tools::codemode::MAX_CALLS {
+                        ToolFailure::precondition(
+                            format!(
+                                "vbash inner tool-call budget exhausted (max {})",
+                                crate::tools::codemode::MAX_CALLS
+                            ),
+                            "Batch fewer tool calls or process data inside `/scratch` with `jq` / `from` / `to`.",
+                        )
+                        .into_tool_result()
+                    } else {
+                        budget.calls += 1;
+                        ToolFailure::invalid_args(
+                            "bee_batch",
+                            format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
+                        )
+                        .into_tool_result()
+                    };
+                    if let Err(msg) = driver
                         .send_reply(serde_json::Value::Array(vec![format_codemode_result(
                             &err_res,
                         )]))
-                        .await;
+                        .await
+                    {
+                        driver.abort().await;
+                        return finish_codemode_result(
+                            ToolFailure::execution_failed(format!("vbash: {msg}"), true)
+                                .into_tool_result(),
+                            taint,
+                        );
+                    }
                     continue;
                 }
                 let mut results = Vec::with_capacity(calls.len());
@@ -1779,14 +1817,28 @@ async fn run_vbash_in_call<'e>(
                             let inner_res =
                                 merge_codemode_inner_outcome(outcome, inner_outcome, &mut taint);
                             if outcome.terminated.is_some() {
+                                driver.abort().await;
                                 return finish_codemode_result(inner_res, taint);
                             }
                             results.push(format_codemode_result(&inner_res));
                         }
-                        for _ in ran..par_run {
-                            results.push(format_codemode_result(&ToolResult::error(
-                                "batch call skipped after earlier batch stop",
-                            )));
+                        if ran < par_run {
+                            if outcome.timed_out && Instant::now() >= deadline {
+                                driver.abort().await;
+                                return finish_codemode_result(
+                                    ToolResult::error(timeout_message),
+                                    taint,
+                                );
+                            }
+                            let fallback_msg = if outcome.timed_out {
+                                timeout_message
+                            } else {
+                                "batch call skipped after earlier batch stop"
+                            };
+                            for _ in ran..par_run {
+                                results
+                                    .push(format_codemode_result(&ToolResult::error(fallback_msg)));
+                            }
                         }
                         i += par_run;
                         continue;
@@ -1794,11 +1846,26 @@ async fn run_vbash_in_call<'e>(
 
                     let proposed = &calls[i];
                     let inner_res = if proposed.name == "vbash" || proposed.name == "codemode" {
-                        ToolFailure::not_granted(
-                            format!("tool '{}' is not available inside vbash", proposed.name),
-                            Some("Inspect the available tool commands in the vbash schema.".into()),
-                        )
-                        .into_tool_result()
+                        if budget.calls >= crate::tools::codemode::MAX_CALLS {
+                            ToolFailure::precondition(
+                                format!(
+                                    "vbash inner tool-call budget exhausted (max {})",
+                                    crate::tools::codemode::MAX_CALLS
+                                ),
+                                "Batch fewer tool calls or process data inside `/scratch` with `jq` / `from` / `to`.",
+                            )
+                            .into_tool_result()
+                        } else {
+                            budget.calls += 1;
+                            ToolFailure::not_granted(
+                                format!("tool '{}' is not available inside vbash", proposed.name),
+                                Some(
+                                    "Inspect the available tool commands in the vbash schema."
+                                        .into(),
+                                ),
+                            )
+                            .into_tool_result()
+                        }
                     } else {
                         dispatch_codemode_inner_call(
                             outer,
@@ -1818,12 +1885,14 @@ async fn run_vbash_in_call<'e>(
                         .await
                     };
                     if outcome.terminated.is_some() {
+                        driver.abort().await;
                         return finish_codemode_result(inner_res, taint);
                     }
                     results.push(format_codemode_result(&inner_res));
                     i += 1;
                 }
                 if let Err(msg) = driver.send_reply(serde_json::Value::Array(results)).await {
+                    driver.abort().await;
                     return finish_codemode_result(
                         ToolFailure::execution_failed(format!("vbash: {msg}"), true)
                             .into_tool_result(),

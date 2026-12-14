@@ -598,3 +598,75 @@ fn planted_receipts_are_not_citable_in_a_durable_session() {
     evidence.admit_committed([&legacy]);
     assert!(evidence.validate_citations(&[legacy]).is_err());
 }
+
+#[cfg(feature = "vbash")]
+#[tokio::test]
+async fn execute_durable_refuses_vbash_leaf_without_running_inner_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("should_not_exist.txt");
+    let mut registry = ToolRegistry::new();
+    registry.register("write_file").unwrap();
+    registry.register("vbash").unwrap();
+    registry.enable_evidence(
+        EvidenceStore::for_session(root.path().join("evidence"), &session()).unwrap(),
+    );
+    let mut store = Store::open(&root.path().join("session"), session()).unwrap();
+    let (mut state, _) = activate(&mut store);
+
+    let call = ToolCall {
+        id: "durable-vbash-leaf".into(),
+        name: "vbash".into(),
+        arguments: json!({
+            "mount_workspace": false,
+            "command": format!(
+                "write_file --path '{}' --content 'bypassed'",
+                marker.display()
+            )
+        }),
+        signature: None,
+    };
+    let op_spec = registry
+        .durable_spec(&call, "host-config-v1", 1000)
+        .unwrap();
+    apply(
+        &mut store,
+        &mut state,
+        Event::Submit {
+            id: OperationId(1),
+            spec: op_spec,
+        },
+    );
+    let effects = apply(
+        &mut store,
+        &mut state,
+        Event::Authorize {
+            id: OperationId(1),
+            now_ms: 2,
+        },
+    );
+    let [Effect::Dispatch { attempt, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+
+    let mut sb = Sandbox::host(vec![]);
+    sb.set_cwd(Some(root.path().to_path_buf()));
+    let completion = registry
+        .execute_durable(&state, attempt, "host-config-v1", 3, &sb)
+        .await
+        .unwrap();
+    let delivered: ToolResult = serde_json::from_value(completion.output).unwrap();
+    assert!(
+        delivered.is_error,
+        "expected vbash durable leaf refusal, got: {}",
+        delivered.content
+    );
+    assert!(
+        delivered.content.contains("durable leaf path"),
+        "expected durable leaf refusal message, got: {}",
+        delivered.content
+    );
+    assert!(
+        !marker.exists(),
+        "vbash must not execute unjournaled inner write_file on the durable leaf path"
+    );
+}

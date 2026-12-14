@@ -213,6 +213,23 @@ impl ToolRegistry {
                     None,
                 )
                 .into_tool_result()
+            } else if call.name == "codemode" {
+                super::ToolFailure::unavailable(
+                    "codemode reached the durable leaf path; the durable driver runs it as a \
+                     script",
+                    None,
+                )
+                .into_tool_result()
+            } else if self.is_vbash_tool(&call.name) {
+                // `vbash` streams inner tool calls over an interactive worker RPC loop and has no
+                // journaled durable cursor yet; running it as a durable leaf would execute inner
+                // tool calls unjournaled and bypass durable BeforeToolCall/AfterToolResult hooks.
+                super::ToolFailure::unavailable(
+                    "vbash is unavailable on the durable leaf path because its inner tool calls \
+                     would run unjournaled and bypass durable hooks",
+                    Some("Use `codemode` or direct tool calls in durable sessions.".into()),
+                )
+                .into_tool_result()
             } else {
                 self.execute_unrecorded(&call, sandbox).await
             };

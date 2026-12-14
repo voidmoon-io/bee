@@ -51,6 +51,16 @@ impl Tool for VbashTool {
         EffectClass::SessionControl
     }
 
+    fn call_timeout(&self, arguments: &Value, base: Duration) -> Duration {
+        let requested = arguments
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, MAX_TIMEOUT_SECS);
+        // Outlast the script's own deadline plus worker/IPC teardown slack.
+        Duration::from_secs(requested.saturating_add(5)).max(base)
+    }
+
     async fn call(&self, _arguments: Value, _sandbox: &Sandbox) -> ToolResult {
         ToolFailure::unavailable(
             "vbash must be invoked through ToolRegistry or the call lifecycle",
@@ -104,7 +114,7 @@ Use `bee_batch` (stdin JSONL `{{\"name\",\"arguments\"}}` or JSON array) to run 
                 },
                 "mount_workspace": {
                     "type": "boolean",
-                    "description": "Override whether the host workspace is mounted read-only at `/workspace`."
+                    "description": "Set to false to disable the read-only `/workspace` mount (cannot enable when session evidence receipts are active)."
                 },
                 "parse": {
                     "type": "string",
@@ -181,8 +191,11 @@ fn render_cli_flags(params: &Value) -> String {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut parts = Vec::with_capacity(props.len());
-    for (k, p) in props {
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let mut parts = Vec::with_capacity(keys.len());
+    for k in keys {
+        let p = &props[k];
         let ty = p
             .get("type")
             .and_then(|v| {
@@ -234,7 +247,7 @@ pub struct ParsedVbashArgs {
 
 pub fn parse_args(
     raw: &Value,
-    default_mount_workspace: bool,
+    allow_mount_workspace: bool,
 ) -> Result<ParsedVbashArgs, ToolFailure> {
     let args: RawVbashArgs = serde_json::from_value(raw.clone())
         .map_err(|e| ToolFailure::invalid_args("vbash", e.to_string()))?;
@@ -252,6 +265,20 @@ pub fn parse_args(
             ));
         }
     }
+    let mount_workspace = match args.mount_workspace {
+        Some(true) if !allow_mount_workspace => {
+            return Err(ToolFailure::not_granted(
+                "vbash: cannot mount `/workspace` while session evidence receipts are active",
+                Some(
+                    "Read workspace files via receipted `read_file` or `source_read` builtins, \
+                     or omit `mount_workspace` to run in `/scratch`."
+                        .into(),
+                ),
+            ));
+        }
+        Some(v) => v,
+        None => allow_mount_workspace,
+    };
     let secs = args
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -299,7 +326,7 @@ pub fn parse_args(
     };
 
     let mut request = VbashRequest::new(args.command);
-    request.mount_workspace = args.mount_workspace.unwrap_or(default_mount_workspace);
+    request.mount_workspace = mount_workspace;
     request.cwd = args.cwd;
     request.timeout_ms = Some(secs * 1000);
 
@@ -453,6 +480,7 @@ pub(crate) fn execute_in_memory<'a>(
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                driver.abort().await;
                 let mut out = ToolFailure::execution_failed(
                     format!("vbash timed out after {}s", parsed.timeout.as_secs()),
                     true,
@@ -464,6 +492,7 @@ pub(crate) fn execute_in_memory<'a>(
             let step = match driver.next_step(remaining).await {
                 Ok(s) => s,
                 Err(msg) => {
+                    driver.abort().await;
                     let mut out = ToolFailure::execution_failed(format!("vbash: {msg}"), true)
                         .into_tool_result();
                     out.provenance = taint;
@@ -487,6 +516,7 @@ pub(crate) fn execute_in_memory<'a>(
                     )
                     .await;
                     if let Err(msg) = driver.send_reply(format_codemode_result(&res)).await {
+                        driver.abort().await;
                         let mut out = ToolFailure::execution_failed(format!("vbash: {msg}"), true)
                             .into_tool_result();
                         out.provenance = taint;
@@ -495,14 +525,31 @@ pub(crate) fn execute_in_memory<'a>(
                 }
                 VbashStep::Batch { calls } => {
                     if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
-                        let err_res = ToolFailure::invalid_args(
-                            "bee_batch",
-                            format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
-                        )
-                        .into_tool_result();
-                        let _ = driver
+                        let err_res = if budget.calls >= MAX_CALLS {
+                            ToolFailure::precondition(
+                                format!("vbash inner tool-call budget exhausted (max {MAX_CALLS})"),
+                                "Batch fewer tool calls or process data inside `/scratch` with `jq` / `from` / `to`.",
+                            )
+                            .into_tool_result()
+                        } else {
+                            budget.calls += 1;
+                            ToolFailure::invalid_args(
+                                "bee_batch",
+                                format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
+                            )
+                            .into_tool_result()
+                        };
+                        if let Err(msg) = driver
                             .send_reply(Value::Array(vec![format_codemode_result(&err_res)]))
-                            .await;
+                            .await
+                        {
+                            driver.abort().await;
+                            let mut out =
+                                ToolFailure::execution_failed(format!("vbash: {msg}"), true)
+                                    .into_tool_result();
+                            out.provenance = taint;
+                            return out;
+                        }
                         continue;
                     }
                     let results = dispatch_vbash_guest_batch(
@@ -515,6 +562,7 @@ pub(crate) fn execute_in_memory<'a>(
                     )
                     .await;
                     if let Err(msg) = driver.send_reply(Value::Array(results)).await {
+                        driver.abort().await;
                         let mut out = ToolFailure::execution_failed(format!("vbash: {msg}"), true)
                             .into_tool_result();
                         out.provenance = taint;

@@ -995,11 +995,21 @@ struct Spawned<'a> {
 /// outlives the [`Sandbox`] that spawned it while allowing `&mut Sandbox` policy reloads on inner
 /// tool calls.
 #[cfg(feature = "vbash")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "vbash")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(feature = "vbash")]
 pub(crate) struct PipedWorker {
     owner: ChildOwner<'static>,
     pub stdin: ChildStdin,
     pub stdout: tokio::io::BufReader<ChildStdout>,
-    _stderr_drain: tokio::task::JoinHandle<()>,
+    _stderr_drain: AbortOnDrop,
 }
 
 #[cfg(feature = "vbash")]
@@ -1036,13 +1046,15 @@ impl PipedWorker {
             owner,
             stdin: stdin.expect("stdin requested in SpawnOptions"),
             stdout: tokio::io::BufReader::new(stdout),
-            _stderr_drain: stderr_drain,
+            _stderr_drain: AbortOnDrop(stderr_drain),
         })
     }
 
     pub async fn finish(mut self) -> io::Result<()> {
         drop(self.stdin);
-        self.owner.cleanup_async().await
+        let res = self.owner.cleanup_async().await;
+        drop(self._stderr_drain);
+        res
     }
 }
 

@@ -191,3 +191,109 @@ async fn enforces_loop_limits_pure_scratch_mode_and_denies_ambient_network() {
     let net_resp = vbash::execute(net_req, &sb).await.expect("curl denied");
     assert_ne!(net_resp.exit_code, 0);
 }
+
+#[tokio::test]
+async fn workspace_mount_closes_symlink_dir_existence_oracle_root_lstat_and_fifo_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "outside-secret").unwrap();
+    std::fs::write(dir.path().join("inside.txt"), "inside-ok").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            outside.path().join("sub"),
+        )
+        .unwrap();
+        let fifo_path = dir.path().join("hang.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    let mut sb = Sandbox::host(vec![]);
+    sb.set_cwd(Some(dir.path().to_path_buf()));
+
+    // 1. `/workspace` itself can be stat'd and lstat'd without parent-escape false positives.
+    let root_stat = vbash::execute(
+        VbashRequest::new("[ -d /workspace ] && [ -e /workspace/inside.txt ] && echo ok"),
+        &sb,
+    )
+    .await
+    .expect("root stat");
+    assert_eq!(root_stat.exit_code, 0, "stderr: {}", root_stat.stderr);
+    assert_eq!(root_stat.stdout.trim(), "ok");
+
+    #[cfg(unix)]
+    {
+        // 2. Existence check through an escaping directory symlink MUST NOT act as a host oracle.
+        let oracle = vbash::execute(
+            VbashRequest::new(
+                "if [ -e /workspace/escape_dir/secret.txt ]; then echo LEAKED; else echo hidden; fi",
+            ),
+            &sb,
+        )
+        .await
+        .expect("oracle check");
+        assert_eq!(oracle.exit_code, 0, "stderr: {}", oracle.stderr);
+        assert_eq!(
+            oracle.stdout.trim(),
+            "hidden",
+            "escaping directory symlink must not leak host file existence"
+        );
+
+        // 3. `readlink` through an escaping directory symlink is rejected.
+        let readlink = vbash::execute(VbashRequest::new("readlink /workspace/escape_dir/sub"), &sb)
+            .await
+            .expect("readlink check");
+        assert_ne!(readlink.exit_code, 0);
+        assert!(!readlink.stdout.contains("secret.txt"));
+
+        // 4. Reading a FIFO inside `/workspace` fails immediately instead of blocking until timeout.
+        let mut fifo_req = VbashRequest::new("cat /workspace/hang.fifo");
+        fifo_req.timeout_ms = Some(3_000);
+        let fifo_resp = vbash::execute(fifo_req, &sb).await.expect("fifo check");
+        assert_ne!(fifo_resp.exit_code, 0);
+        assert_eq!(
+            fifo_resp.error, None,
+            "FIFO read should fail cleanly, not hang"
+        );
+        assert!(
+            fifo_resp.stderr.contains("non-regular") || fifo_resp.stderr.contains("denied"),
+            "unexpected FIFO stderr: {}",
+            fifo_resp.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_switching_from_workspace_to_pure_scratch_resets_dangling_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut sb = Sandbox::host(vec![]);
+    sb.set_cwd(Some(dir.path().to_path_buf()));
+
+    let turn1 = vbash::execute(
+        VbashRequest::new("cd /workspace/sub && echo persisted > /scratch/note.txt && pwd"),
+        &sb,
+    )
+    .await
+    .expect("turn 1");
+    assert_eq!(turn1.exit_code, 0, "stderr: {}", turn1.stderr);
+    assert_eq!(turn1.stdout.trim(), "/workspace/sub");
+    let snap = turn1.snapshot.expect("snapshot");
+
+    // Turn 2 disables `/workspace` mount while keeping the snapshot; cwd must fall back to `/scratch`.
+    let mut req2 = VbashRequest::new("pwd && cat note.txt");
+    req2.mount_workspace = false;
+    req2.snapshot = Some(snap);
+    let turn2 = vbash::execute(req2, &sb).await.expect("turn 2");
+    assert_eq!(turn2.exit_code, 0, "stderr: {}", turn2.stderr);
+    assert_eq!(turn2.stdout, "/scratch\npersisted\n");
+}

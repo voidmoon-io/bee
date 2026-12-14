@@ -359,3 +359,191 @@ jq -cn --arg a "$A" --arg b "$B" '{note: $a, mcp: $b}'
         outcome.result.provenance
     );
 }
+
+#[cfg(feature = "findings")]
+#[tokio::test]
+async fn vbash_refuses_mount_workspace_override_when_evidence_receipts_active() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "receipt-gated-secret\n").unwrap();
+
+    let mut sb = Sandbox::host(vec![]);
+    sb.set_cwd(Some(dir.path().to_path_buf()));
+
+    let mut registry = registry_for(
+        &["read_file".into(), "finding_record".into(), "vbash".into()],
+        None,
+    );
+    registry.enable_evidence(bee::evidence::EvidenceStore::new(
+        dir.path().join(".bee/evidence"),
+        "vbash-receipt-test",
+    ));
+    assert!(registry.records_evidence_receipts());
+
+    // Model-supplied `mount_workspace: true` must be refused when evidence receipts are active.
+    let bypass_attempt = ToolCall {
+        id: "vb-receipt-bypass".into(),
+        name: "vbash".into(),
+        arguments: json!({
+            "command": "cat /workspace/secret.txt",
+            "mount_workspace": true
+        }),
+        signature: None,
+    };
+    let denied = registry.execute(&bypass_attempt, &sb).await;
+    assert!(
+        denied.is_error,
+        "expected mount_workspace refusal: {}",
+        denied.content
+    );
+    assert!(
+        denied.content.contains("evidence receipts"),
+        "expected actionable evidence receipt refusal, got: {}",
+        denied.content
+    );
+    assert!(!denied.content.contains("receipt-gated-secret"));
+
+    // Omitting `mount_workspace` runs in `/scratch` without mounting `/workspace`, and reads go
+    // through receipted `read_file`.
+    let allowed = ToolCall {
+        id: "vb-receipt-ok".into(),
+        name: "vbash".into(),
+        arguments: json!({
+            "command": "pwd && [ ! -d /workspace ] && read_file -r secret.txt"
+        }),
+        signature: None,
+    };
+    let ok = registry.execute(&allowed, &sb).await;
+    assert!(
+        !ok.is_error,
+        "expected scratch + receipted read to succeed: {}",
+        ok.content
+    );
+    assert!(ok.content.contains("[Bee receipt: "), "{}", ok.content);
+    assert!(ok.content.contains("\n/scratch\n"), "{}", ok.content);
+    assert!(
+        ok.content.contains("receipt-gated-secret"),
+        "{}",
+        ok.content
+    );
+}
+
+#[tokio::test]
+async fn vbash_call_timeout_and_refused_call_budget_metering() {
+    let mut registry = registry_for(&["read_file".into(), "vbash".into()], None);
+
+    // 1. `VbashTool::call_timeout` outlasts the default 30s per-call limit when `timeout_secs` > 25.
+    let long_call = ToolCall {
+        id: "vb-timeout-1".into(),
+        name: "vbash".into(),
+        arguments: json!({ "command": "echo hi", "timeout_secs": 45 }),
+        signature: None,
+    };
+    assert_eq!(
+        registry.call_timeout(&long_call, Duration::from_secs(30)),
+        Duration::from_secs(50)
+    );
+    let clamped_call = ToolCall {
+        id: "vb-timeout-2".into(),
+        name: "vbash".into(),
+        arguments: json!({ "command": "echo hi", "timeout_secs": 999 }),
+        signature: None,
+    };
+    assert_eq!(
+        registry.call_timeout(&clamped_call, Duration::from_secs(30)),
+        Duration::from_secs(65)
+    );
+    let short_call = ToolCall {
+        id: "vb-timeout-3".into(),
+        name: "vbash".into(),
+        arguments: json!({ "command": "echo hi", "timeout_secs": 5 }),
+        signature: None,
+    };
+    assert_eq!(
+        registry.call_timeout(&short_call, Duration::from_secs(30)),
+        Duration::from_secs(30)
+    );
+
+    // 2. Repeated refused `bee_call codemode` / `bee_call vbash` inside `run_call` are metered
+    // against `MAX_CALLS` (32) rather than spinning unmetered.
+    let mut sb = Sandbox::host(vec![]);
+    let spin_call = ToolCall {
+        id: "vb-meter".into(),
+        name: "vbash".into(),
+        arguments: json!({
+            "mount_workspace": false,
+            "command": r#"
+for i in $(seq 1 35); do
+  out=$(bee_call codemode --source 'return 1' 2>&1 || true)
+  if echo "$out" | grep -q 'budget exhausted'; then
+    echo "hit_budget_at=$i"
+    exit 0
+  fi
+done
+echo "never_metered"
+exit 1
+"#
+        }),
+        signature: None,
+    };
+    let outcome = run_call(
+        CallInput {
+            call: &spin_call,
+            turn: 1,
+            origin: CallOrigin::Tool,
+            timeout: TimeoutPolicy::PerCall(Duration::from_secs(20)),
+        },
+        &mut sb,
+        &mut registry,
+        None,
+    )
+    .await;
+    assert!(
+        !outcome.result.is_error,
+        "expected refused calls to hit MAX_CALLS budget: {}",
+        outcome.result.content
+    );
+    assert_eq!(outcome.result.content.trim(), "hit_budget_at=33");
+}
+
+#[test]
+fn vbash_schema_renders_sorted_cli_flags_deterministically() {
+    struct MultiPropTool;
+    #[async_trait::async_trait]
+    impl Tool for MultiPropTool {
+        fn name(&self) -> &'static str {
+            "multi_prop"
+        }
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::PureRead
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: "multi_prop".into(),
+                description: "Test deterministic flag ordering.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "zebra": { "type": "string" },
+                        "alpha": { "type": "integer" },
+                        "middle": { "type": "boolean" }
+                    },
+                    "required": ["zebra"]
+                }),
+            }
+        }
+        async fn call(&self, _: serde_json::Value, _: &Sandbox) -> ToolResult {
+            ToolResult::ok("ok")
+        }
+    }
+
+    let mut registry = ToolRegistry::new().with(Box::new(MultiPropTool));
+    registry.register("vbash").unwrap();
+    let schema = registry.schema_for("vbash").expect("vbash schema");
+    assert!(
+        schema
+            .description
+            .contains("multi_prop [--alpha <integer>] [--middle] --zebra <string>"),
+        "expected alphabetically sorted flags, got:\n{}",
+        schema.description
+    );
+}

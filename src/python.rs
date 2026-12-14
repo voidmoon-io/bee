@@ -27,6 +27,7 @@ const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MEMORY: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 32;
+const MAX_JSON_NODES: usize = 100_000;
 const MAX_DATA_OPS_PER_TURN: usize = 256;
 const MAX_LOOKUPS_PER_TURN: usize = 256;
 
@@ -42,6 +43,7 @@ const TOOL_FN_PREFIX: &str = "__bee_tool:";
 const DATA_FN_PREFIX: &str = "__bee_data_";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckpointMeta {
     /// Ordered `call_id`s corresponding to the `Response::Call` (len 1) or `Response::Batch`
     /// (len N) awaiting results on `Request::Resume`. Empty when suspended at a synchronous
@@ -161,9 +163,18 @@ pub fn from_json(value: Value) -> MontyObject {
     }
 }
 
-fn to_json(value: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
+fn to_json(value: ObjectRef<'_>) -> Result<Value, String> {
+    let mut nodes = 0usize;
+    to_json_bounded(value, 0, &mut nodes)
+}
+
+fn to_json_bounded(value: ObjectRef<'_>, depth: usize, nodes: &mut usize) -> Result<Value, String> {
     if depth > MAX_VALUE_DEPTH {
         return Err(format!("Python result nesting exceeds {MAX_VALUE_DEPTH}"));
+    }
+    *nodes += 1;
+    if *nodes > MAX_JSON_NODES {
+        return Err(format!("Python value exceeds {MAX_JSON_NODES} JSON nodes"));
     }
     if value.type_name() == "NoneType" {
         return Ok(Value::Null);
@@ -195,7 +206,7 @@ fn to_json(value: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
             .map(|(k, v)| {
                 Ok((
                     k.as_str().ok_or("result keys must be strings")?.to_string(),
-                    to_json(v, depth + 1)?,
+                    to_json_bounded(v, depth + 1, nodes)?,
                 ))
             })
             .collect::<Result<Map<_, _>, String>>()
@@ -206,7 +217,7 @@ fn to_json(value: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
             .items()
             .ok_or("invalid sequence")?
             .into_iter()
-            .map(|v| to_json(v, depth + 1))
+            .map(|v| to_json_bounded(v, depth + 1, nodes))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array);
     }
@@ -283,7 +294,7 @@ fn parse_tool_call_args(args: &CallArgs) -> Result<Value, String> {
     }
     let mut obj = match args.arg(0) {
         None => Map::new(),
-        Some(v) => match to_json(v, 0)? {
+        Some(v) => match to_json(v)? {
             Value::Null => Map::new(),
             Value::Object(map) => map,
             _ => return Err("tools.<name>(...) positional argument must be a dict".into()),
@@ -294,7 +305,7 @@ fn parse_tool_call_args(args: &CallArgs) -> Result<Value, String> {
             .as_str()
             .ok_or("tools.<name>(...) keyword argument names must be strings")?
             .to_string();
-        let val = to_json(v, 0)?;
+        let val = to_json(v)?;
         obj.insert(key, val);
     }
     Ok(Value::Object(obj))
@@ -307,7 +318,7 @@ fn collect_options_map<'a>(
 ) -> Result<Map<String, Value>, String> {
     let mut map = match positional_opt {
         None => Map::new(),
-        Some(v) => match to_json(v, 0)? {
+        Some(v) => match to_json(v)? {
             Value::Null => Map::new(),
             Value::Object(m) => m,
             _ => return Err(format!("{fn_label} options must be a dict")),
@@ -318,7 +329,7 @@ fn collect_options_map<'a>(
             .as_str()
             .ok_or_else(|| format!("{fn_label} keyword names must be strings"))?
             .to_string();
-        map.insert(key, to_json(v, 0)?);
+        map.insert(key, to_json(v)?);
     }
     Ok(map)
 }
@@ -407,10 +418,10 @@ fn run_data_builtin(method: &str, args: &CallArgs) -> Result<MontyObject, MontyE
             let val = args
                 .arg(1)
                 .ok_or_else(|| type_err("data.query missing value".into()))
-                .and_then(|v| to_json(v, 0).map_err(type_err))?;
+                .and_then(|v| to_json(v).map_err(type_err))?;
             let opt_map =
                 collect_options_map(args.arg(2), args.kwargs(), "data.query").map_err(type_err)?;
-            let want_all = opt_map.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let want_all = crate::script::parse_query_all_option(&opt_map).map_err(value_err)?;
             let out = if want_all {
                 Value::Array(
                     bee_data::query_all(expr, &val, &limits)
@@ -435,7 +446,7 @@ fn run_data_builtin(method: &str, args: &CallArgs) -> Result<MontyObject, MontyE
             let val = args
                 .arg(1)
                 .ok_or_else(|| type_err("data.to missing value".into()))
-                .and_then(|v| to_json(v, 0).map_err(type_err))?;
+                .and_then(|v| to_json(v).map_err(type_err))?;
             let fmt = bee_data::RenderFormat::parse(fmt_raw)
                 .map_err(|e| value_err(format_data_err("data.to", e)))?;
             let rendered = bee_data::render(fmt, &val, &limits)
@@ -449,7 +460,7 @@ fn run_data_builtin(method: &str, args: &CallArgs) -> Result<MontyObject, MontyE
             let val = args
                 .arg(0)
                 .ok_or_else(|| type_err("data.describe missing value".into()))
-                .and_then(|v| to_json(v, 0).map_err(type_err))?;
+                .and_then(|v| to_json(v).map_err(type_err))?;
             Ok(MontyObject::string(bee_data::describe_shape(&val)))
         }
         "pipeline" => {
@@ -466,7 +477,7 @@ fn run_data_builtin(method: &str, args: &CallArgs) -> Result<MontyObject, MontyE
                 .ok_or_else(|| type_err("data.pipeline input must be a string".into()))?;
             let spec_map = collect_options_map(args.arg(1), args.kwargs(), "data.pipeline")
                 .map_err(type_err)?;
-            let spec = parse_pipeline_spec(&spec_map).map_err(value_err)?;
+            let spec = crate::script::parse_pipeline_spec(&spec_map).map_err(value_err)?;
             let out = bee_data::run_pipeline(input, &spec, &limits)
                 .map_err(|e| value_err(format_data_err("data.pipeline", e)))?;
             Ok(from_json(json!({
@@ -482,67 +493,27 @@ fn run_data_builtin(method: &str, args: &CallArgs) -> Result<MontyObject, MontyE
     }
 }
 
-fn parse_pipeline_spec(map: &Map<String, Value>) -> Result<bee_data::PipelineSpec, String> {
-    let from_raw = map
-        .get("from")
-        .or_else(|| map.get("parse"))
-        .and_then(Value::as_str);
-    let from = match from_raw {
-        Some(raw) => Some(
-            bee_data::LiftFormat::parse(raw)
-                .map_err(|e| format_data_err("data.pipeline.from", e))?,
-        ),
-        None => None,
-    };
-    let extract = map
-        .get("extract")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let query = map
-        .get("query")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let to = match map.get("to").and_then(Value::as_str) {
-        Some(raw) => Some(
-            bee_data::RenderFormat::parse(raw)
-                .map_err(|e| format_data_err("data.pipeline.to", e))?,
-        ),
-        None => None,
-    };
-    let mut lift_options = bee_data::LiftOptions::default();
-    if let Some(v) = map.get("infer_types").and_then(Value::as_bool) {
-        lift_options.infer_types = v;
+fn verify_restored_tracker(
+    tracker: &ResourceTracker,
+    ceiling: &ResourceLimits,
+) -> Result<(), String> {
+    if tracker.execution_clock() != monty_types::ExecutionClock::Wall {
+        return Err("Python checkpoint has incompatible execution clock".into());
     }
-    if let Some(v) = map.get("has_header").and_then(Value::as_bool) {
-        lift_options.has_header = v;
+    if let Some(max_mem) = ceiling.max_memory {
+        if !tracker.max_memory().is_some_and(|m| m <= max_mem) {
+            return Err("Python checkpoint memory limit exceeds policy ceiling".into());
+        }
     }
-    if let Some(v) = map.get("skip_lines").and_then(Value::as_u64) {
-        lift_options.skip_lines = usize::try_from(v).unwrap_or(usize::MAX);
+    if let Some(max_dur) = ceiling.max_feed_duration {
+        if !tracker.max_feed_duration().is_some_and(|d| d <= max_dur) {
+            return Err("Python checkpoint duration limit exceeds policy ceiling".into());
+        }
     }
-    if let Some(v) = map.get("skip_empty").and_then(Value::as_bool) {
-        lift_options.skip_empty = v;
+    if tracker.max_suspensions() > ceiling.max_suspensions {
+        return Err("Python checkpoint suspension limit exceeds policy ceiling".into());
     }
-    if let Some(v) = map.get("path_hint").and_then(Value::as_str) {
-        lift_options.path_hint = Some(v.to_string());
-    }
-    let mut extract_options = bee_data::ExtractOptions::default();
-    if map.get("regex").and_then(Value::as_bool).unwrap_or(false) {
-        extract_options.mode = bee_data::ExtractMode::Regex;
-    }
-    if let Some(v) = map.get("unanchored").and_then(Value::as_bool) {
-        extract_options.unanchored = v;
-    }
-    if let Some(v) = map.get("infer_types").and_then(Value::as_bool) {
-        extract_options.infer_types = v;
-    }
-    Ok(bee_data::PipelineSpec {
-        from,
-        lift_options,
-        extract,
-        extract_options,
-        query,
-        to,
-    })
+    Ok(())
 }
 
 fn encode_checkpoint(
@@ -603,6 +574,30 @@ fn decode_checkpoint(snapshot: &[u8]) -> Result<(CheckpointMeta, RunProgress), S
     }
     let meta: CheckpointMeta = serde_json::from_slice(&snapshot[header_len..meta_end])
         .map_err(|e| format!("invalid Python checkpoint metadata: {e}"))?;
+    if meta.awaiting_call_ids.len() > MAX_BATCH_CALLS
+        || meta.deferred_calls.len() > MAX_BATCH_CALLS
+        || meta
+            .awaiting_call_ids
+            .len()
+            .saturating_add(meta.deferred_calls.len())
+            > MAX_BATCH_CALLS
+    {
+        return Err("Python checkpoint metadata exceeds batch call limit".into());
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    for &id in &meta.awaiting_call_ids {
+        if !seen_ids.insert(id) {
+            return Err("Python checkpoint metadata has duplicate awaiting call ID".into());
+        }
+    }
+    for (id, call) in &meta.deferred_calls {
+        if !seen_ids.insert(*id) {
+            return Err("Python checkpoint metadata has overlapping deferred call ID".into());
+        }
+        if !is_valid_tool_name(&call.name) || !call.arguments.is_object() {
+            return Err("Python checkpoint metadata has invalid deferred call".into());
+        }
+    }
     let dump = Dump::load(&snapshot[meta_end..])
         .map_err(|e| format!("cannot deserialize Python checkpoint: {e}"))?;
     match dump.state {
@@ -676,11 +671,35 @@ fn evaluate(request: Request) -> Result<Response, String> {
             let (meta, suspended) = decode_checkpoint(&snapshot)?;
             let resumed = match suspended {
                 RunProgress::FunctionCall(mut call) => {
+                    if !meta.awaiting_call_ids.is_empty() || !meta.deferred_calls.is_empty() {
+                        return Err(
+                            "synchronous Python checkpoint cannot carry async future metadata"
+                                .into(),
+                        );
+                    }
+                    if call.object_id.is_some()
+                        || !matches!(call.function_name.as_str(), "call_tool" | "call_tools")
+                    {
+                        return Err("unexpected suspended Python host call in checkpoint".into());
+                    }
                     call.tracker_mut().tighten_limits(&limits());
                     call.resume(from_json(result), PrintWriter::Disabled)
                         .map_err(|e| e.to_string())?
                 }
                 RunProgress::ResolveFutures(waiting) => {
+                    verify_restored_tracker(waiting.tracker(), &limits())?;
+                    let pending_ids = waiting.pending_call_ids();
+                    if meta.awaiting_call_ids.len() != pending_ids.len()
+                        || meta
+                            .awaiting_call_ids
+                            .iter()
+                            .any(|id| !pending_ids.contains(id))
+                    {
+                        return Err(
+                            "Python checkpoint awaiting call IDs do not match suspended futures"
+                                .into(),
+                        );
+                    }
                     let results = match meta.awaiting_call_ids.as_slice() {
                         [] => return Err("checkpoint missing awaiting future call IDs".into()),
                         [single] => vec![(*single, ExtFunctionResult::Return(from_json(result)))],
@@ -728,7 +747,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
                             .into(),
                     });
                 }
-                let value = to_json(value.as_ref(), 0)?;
+                let value = to_json(value.as_ref())?;
                 if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_OUTPUT_BYTES {
                     return Err("Python result exceeds 1 MiB".into());
                 }
@@ -891,7 +910,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
                 if call.args.args().len() != 1 || call.args.kwargs().len() != 0 {
                     return Err("call_tools requires one list of calls".into());
                 }
-                let value = to_json(call.args.arg(0).ok_or("missing calls")?, 0)?;
+                let value = to_json(call.args.arg(0).ok_or("missing calls")?)?;
                 let calls: Vec<ProposedCall> = serde_json::from_value(value)
                     .map_err(|_| "each call requires only name and arguments".to_string())?;
                 if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
@@ -902,7 +921,7 @@ fn evaluate(request: Request) -> Result<Response, String> {
                 }
                 if calls
                     .iter()
-                    .any(|c| c.name.is_empty() || c.name.len() > 256 || !c.arguments.is_object())
+                    .any(|c| !is_valid_tool_name(&c.name) || !c.arguments.is_object())
                 {
                     return Err("each call requires a bounded name and dict arguments".into());
                 }
@@ -930,7 +949,10 @@ fn evaluate(request: Request) -> Result<Response, String> {
                     .and_then(|v| v.as_str())
                     .ok_or("tool name must be a string")?
                     .to_string();
-                let arguments = to_json(call.args.arg(1).ok_or("missing arguments")?, 0)?;
+                if !is_valid_tool_name(&name) {
+                    return Err("call_tool requires a valid bounded tool name".into());
+                }
+                let arguments = to_json(call.args.arg(1).ok_or("missing arguments")?)?;
                 if !arguments.is_object() {
                     return Err("tool arguments must be a dict".into());
                 }
@@ -1241,5 +1263,100 @@ r2 = await f2
             tools: vec!["read_file".into()],
         });
         assert!(denied.is_err(), "{denied:?}");
+    }
+
+    #[test]
+    fn to_json_blocks_shared_reference_dag_blowup() {
+        let blowup = evaluate(Request::Start {
+            source: "x = [1, 1]\nfor _ in range(25):\n    x = [x, x]\nx".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        });
+        let err = blowup.expect_err("exponential DAG blowup must fail cleanly");
+        assert!(err.contains("JSON nodes"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn call_tool_and_data_options_enforce_strict_validation() {
+        for bad_name in ["", "__internal", &"a".repeat(300)] {
+            let res = evaluate(Request::Start {
+                source: format!("call_tool({bad_name:?}, {{}})"),
+                inputs: json!({}),
+                visual: false,
+                tools: vec![],
+            });
+            assert!(res.is_err(), "bad tool name `{bad_name}` must fail");
+        }
+
+        let bad_query = evaluate(Request::Start {
+            source: "data.query('.', {'a': 1}, {'all': 'yes'})".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        });
+        assert!(bad_query.is_err(), "non-bool data.query all must fail");
+
+        let bad_pipeline = evaluate(Request::Start {
+            source: "data.pipeline('a,b\\n1,2\\n', {'from': 'csv', 'unknown_key': True})".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        });
+        assert!(bad_pipeline.is_err(), "unknown data.pipeline key must fail");
+    }
+
+    #[test]
+    fn checkpoint_resume_validates_metadata_and_tracker_ceiling() {
+        let Response::Call { snapshot, .. } = evaluate(Request::Start {
+            source: "await tools.read_file(path='a.rs')".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("start") else {
+            panic!("expected Call");
+        };
+
+        // Tamper metadata with mismatched awaiting_call_ids.
+        let header_len = CHECKPOINT_MAGIC.len() + 4;
+        let orig_meta_len = u32::from_le_bytes(
+            snapshot[CHECKPOINT_MAGIC.len()..header_len]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let dump_bytes = &snapshot[header_len + orig_meta_len..];
+        let bad_meta = serde_json::to_vec(&json!({
+            "awaiting_call_ids": [9999]
+        }))
+        .unwrap();
+        let mut tampered = Vec::new();
+        tampered.extend_from_slice(CHECKPOINT_MAGIC);
+        tampered.extend_from_slice(&(bad_meta.len() as u32).to_le_bytes());
+        tampered.extend_from_slice(&bad_meta);
+        tampered.extend_from_slice(dump_bytes);
+
+        let err = evaluate(Request::Resume {
+            snapshot: tampered,
+            result: json!({"ok": true}),
+            tools: vec!["read_file".into()],
+        })
+        .expect_err("mismatched awaiting_call_ids must fail");
+        assert!(
+            err.contains("do not match suspended futures"),
+            "unexpected error: {err}"
+        );
+
+        // Verify verify_restored_tracker rejects unbounded / looser limits.
+        let unbounded = ResourceTracker::new(ResourceLimits::default());
+        assert!(verify_restored_tracker(&unbounded, &limits()).is_err());
+        let looser_mem = ResourceTracker::new(ResourceLimits {
+            max_memory: Some(MEMORY * 2),
+            max_feed_duration: Some(Duration::from_secs(1)),
+            ..ResourceLimits::default()
+        });
+        assert!(verify_restored_tracker(&looser_mem, &limits()).is_err());
+        let valid = ResourceTracker::new(limits());
+        assert!(verify_restored_tracker(&valid, &limits()).is_ok());
     }
 }

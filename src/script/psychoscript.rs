@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,17 @@ const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 64;
 const WORKER_EXEC_TIMEOUT_MS: u64 = 1_000;
+const MAX_DATA_OPS_PER_TURN: usize = 256;
+
+/// Framed PsychoScript checkpoint prefix:
+/// `[TS_CHECKPOINT_MAGIC (7B)][mode: u8][expected_count: u8][raw psychoscript bytes]`.
+///
+/// Unframed legacy checkpoints (without `TS_CHECKPOINT_MAGIC`) remain decodable for
+/// backwards-compatible durable session recovery.
+const TS_CHECKPOINT_MAGIC: &[u8; 7] = b"BEETS1\0";
+const TS_MODE_SINGLE: u8 = 0;
+const TS_MODE_IMPLICIT_BATCH: u8 = 1;
+const TS_MODE_EXPLICIT_BATCH: u8 = 2;
 
 fn runtime_limits() -> Limits {
     Limits {
@@ -114,7 +125,83 @@ struct PendingCalls {
     started_keys: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeMode {
+    /// Single `Response::Call`: deliver the resumed JSON value verbatim, even if it is an array.
+    Single,
+    /// Implicit multi-call `Promise.all` (`Response::Batch`): require an array of exact length.
+    ImplicitBatch(usize),
+    /// Explicit `call_tools([...])` (`Response::Batch`): require an array of exact length.
+    ExplicitBatch(usize),
+    /// Pre-framing checkpoint without `TS_CHECKPOINT_MAGIC`.
+    Legacy,
+}
+
+fn encode_ts_checkpoint(mode: ResumeMode, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let (tag, count) = match mode {
+        ResumeMode::Single => (TS_MODE_SINGLE, 1u8),
+        ResumeMode::ImplicitBatch(n) => (
+            TS_MODE_IMPLICIT_BATCH,
+            u8::try_from(n).map_err(|_| "batch size exceeds checkpoint limit".to_string())?,
+        ),
+        ResumeMode::ExplicitBatch(n) => (
+            TS_MODE_EXPLICIT_BATCH,
+            u8::try_from(n).map_err(|_| "batch size exceeds checkpoint limit".to_string())?,
+        ),
+        ResumeMode::Legacy => return Err("cannot encode legacy checkpoint mode".into()),
+    };
+    let header_len = TS_CHECKPOINT_MAGIC.len() + 2;
+    let total = header_len.saturating_add(raw.len());
+    if total > MAX_CHECKPOINT {
+        return Err("TypeScript checkpoint exceeds byte limit".into());
+    }
+    let mut framed = Vec::with_capacity(total);
+    framed.extend_from_slice(TS_CHECKPOINT_MAGIC);
+    framed.push(tag);
+    framed.push(count);
+    framed.extend_from_slice(raw);
+    Ok(framed)
+}
+
+fn decode_ts_checkpoint(snapshot: &[u8]) -> Result<(ResumeMode, &[u8]), String> {
+    if snapshot.len() > MAX_CHECKPOINT {
+        return Err("TypeScript checkpoint exceeds byte limit".into());
+    }
+    if !snapshot.starts_with(TS_CHECKPOINT_MAGIC) {
+        return Ok((ResumeMode::Legacy, snapshot));
+    }
+    let header_len = TS_CHECKPOINT_MAGIC.len() + 2;
+    if snapshot.len() < header_len {
+        return Err("truncated TypeScript checkpoint header".into());
+    }
+    let tag = snapshot[TS_CHECKPOINT_MAGIC.len()];
+    let count = usize::from(snapshot[TS_CHECKPOINT_MAGIC.len() + 1]);
+    let mode = match tag {
+        TS_MODE_SINGLE => {
+            if count != 1 {
+                return Err("invalid single-call TypeScript checkpoint count".into());
+            }
+            ResumeMode::Single
+        }
+        TS_MODE_IMPLICIT_BATCH => {
+            if !(2..=MAX_BATCH_CALLS).contains(&count) {
+                return Err("invalid batch TypeScript checkpoint count".into());
+            }
+            ResumeMode::ImplicitBatch(count)
+        }
+        TS_MODE_EXPLICIT_BATCH => {
+            if !(1..=MAX_BATCH_CALLS).contains(&count) {
+                return Err("invalid call_tools TypeScript checkpoint count".into());
+            }
+            ResumeMode::ExplicitBatch(count)
+        }
+        _ => return Err("unknown TypeScript checkpoint mode".into()),
+    };
+    Ok((mode, &snapshot[header_len..]))
+}
+
 struct ResumeState {
+    mode: ResumeMode,
     /// Result payload delivered by `Request::Resume`.
     raw: Value,
     /// Whether the payload has been consumed by a single-call or explicit-batch waiter.
@@ -124,36 +211,94 @@ struct ResumeState {
 }
 
 impl ResumeState {
-    fn new(result: Value) -> Self {
+    fn new(result: Value, mode: ResumeMode) -> Result<Self, String> {
         let mut slots = HashMap::new();
-        if let Value::Array(items) = &result {
-            for (idx, item) in items.iter().enumerate() {
-                slots.insert(idx, item.clone());
+        match mode {
+            ResumeMode::Single => {}
+            ResumeMode::ImplicitBatch(expected) | ResumeMode::ExplicitBatch(expected) => {
+                let Value::Array(items) = &result else {
+                    return Err("batch resume requires a JSON array of results".into());
+                };
+                if items.len() != expected {
+                    return Err(format!(
+                        "batch resume expected {expected} results, got {}",
+                        items.len()
+                    ));
+                }
+                if matches!(mode, ResumeMode::ImplicitBatch(_)) {
+                    for (idx, item) in items.iter().enumerate() {
+                        slots.insert(idx, item.clone());
+                    }
+                }
+            }
+            ResumeMode::Legacy => {
+                if let Value::Array(items) = &result {
+                    for (idx, item) in items.iter().enumerate() {
+                        slots.insert(idx, item.clone());
+                    }
+                }
             }
         }
-        Self {
+        Ok(Self {
+            mode,
             raw: result,
             consumed: false,
             slots,
-        }
+        })
     }
 
     fn take(&mut self, slot: usize, explicit_batch: bool) -> Result<Value, String> {
-        if explicit_batch {
-            if self.consumed {
-                return Err("duplicate resume delivery for call_tools".into());
+        match self.mode {
+            ResumeMode::Single => {
+                if explicit_batch || slot != 0 {
+                    return Err(format!(
+                        "single-call resume mismatch (slot={slot}, explicit_batch={explicit_batch})"
+                    ));
+                }
+                if self.consumed {
+                    return Err("duplicate resume delivery for single tool call".into());
+                }
+                self.consumed = true;
+                Ok(self.raw.clone())
             }
-            self.consumed = true;
-            return Ok(self.raw.clone());
+            ResumeMode::ImplicitBatch(_) => {
+                if explicit_batch {
+                    return Err("batch resume mismatch for call_tools".into());
+                }
+                self.slots
+                    .remove(&slot)
+                    .ok_or_else(|| format!("missing resumed tool result for slot {slot}"))
+            }
+            ResumeMode::ExplicitBatch(_) => {
+                if !explicit_batch {
+                    return Err(format!(
+                        "explicit call_tools resume mismatch for slot {slot}"
+                    ));
+                }
+                if self.consumed {
+                    return Err("duplicate resume delivery for call_tools".into());
+                }
+                self.consumed = true;
+                Ok(self.raw.clone())
+            }
+            ResumeMode::Legacy => {
+                if explicit_batch {
+                    if self.consumed {
+                        return Err("duplicate resume delivery for call_tools".into());
+                    }
+                    self.consumed = true;
+                    return Ok(self.raw.clone());
+                }
+                if let Some(item) = self.slots.remove(&slot) {
+                    return Ok(item);
+                }
+                if slot == 0 && !self.consumed {
+                    self.consumed = true;
+                    return Ok(self.raw.clone());
+                }
+                Err(format!("missing resumed tool result for slot {slot}"))
+            }
         }
-        if let Some(item) = self.slots.remove(&slot) {
-            return Ok(item);
-        }
-        if slot == 0 && !self.consumed {
-            self.consumed = true;
-            return Ok(self.raw.clone());
-        }
-        Err(format!("missing resumed tool result for slot {slot}"))
     }
 }
 
@@ -167,11 +312,11 @@ struct WorkerBridge {
 }
 
 impl WorkerBridge {
-    fn new(resume_result: Option<Value>) -> Arc<Self> {
+    fn new(resume_state: Option<ResumeState>) -> Arc<Self> {
         let (suspend_err_tx, _) = tokio::sync::watch::channel(None);
         Arc::new(Self {
             pending: Mutex::new(PendingCalls::default()),
-            resume: Mutex::new(resume_result.map(ResumeState::new)),
+            resume: Mutex::new(resume_state),
             suspender: Mutex::new(None),
             suspend_armed: AtomicBool::new(false),
             suspend_error: Mutex::new(None),
@@ -473,8 +618,39 @@ fn parse_extract_options(val: Option<&HostValue>) -> Result<bee_data::ExtractOpt
         .map_err(|e| HostValue::from(HostError::new(format!("data.extract invalid options: {e}"))))
 }
 
+fn charge_data_op(counter: &AtomicUsize) -> Result<(), HostValue> {
+    let used = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if used > MAX_DATA_OPS_PER_TURN {
+        return Err(HostValue::from(HostError::new(format!(
+            "TypeScript script exceeded {MAX_DATA_OPS_PER_TURN} synchronous data.* calls in one turn"
+        ))));
+    }
+    Ok(())
+}
+
+fn parse_query_options(val: Option<&HostValue>) -> Result<bool, HostValue> {
+    let Some(v) = val else {
+        return Ok(false);
+    };
+    let raw = v.to_json().ok_or_else(|| {
+        HostValue::from(HostError::new(
+            "data.query options must be a JSON-compatible object",
+        ))
+    })?;
+    if raw.is_null() {
+        return Ok(false);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(HostValue::from(HostError::new(
+            "data.query options must be an object",
+        )));
+    };
+    super::parse_query_all_option(obj).map_err(|msg| HostValue::from(HostError::new(msg)))
+}
+
 fn build_data_namespace() -> Namespace {
     const METHODS: &[&str] = &["describe", "extract", "from", "pipeline", "query", "to"];
+    let data_ops = Arc::new(AtomicUsize::new(0));
     Namespace::new(
         |path: &[HostString]| {
             if path.is_empty() {
@@ -483,39 +659,44 @@ fn build_data_namespace() -> Namespace {
                 Ok(Vec::new())
             }
         },
-        |path: &[HostString]| {
+        move |path: &[HostString]| {
             if path.len() != 1 {
                 return Resolved::Missing(Failure::missing(
                     "data.<method>(...) expects a single method name",
                 ));
             }
             let method = path[0].to_string_lossy();
+            let ops = Arc::clone(&data_ops);
             match method.as_ref() {
-                "from" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
-                    if args.len() < 2 || args.len() > 3 {
-                        return Err(HostValue::from(HostError::new(
-                            "data.from(format, input, options?) requires format and input strings",
-                        )));
-                    }
-                    let Some(fmt_raw) = args[0].as_str() else {
-                        return Err(HostValue::from(HostError::new(
-                            "data.from format must be a string",
-                        )));
-                    };
-                    let Some(input) = args[1].as_str() else {
-                        return Err(HostValue::from(HostError::new(
-                            "data.from input must be a string",
-                        )));
-                    };
-                    let fmt = bee_data::LiftFormat::parse(fmt_raw)
-                        .map_err(|e| host_data_err("data.from", e))?;
-                    let opts = parse_lift_options(args.get(2))?;
-                    let val = bee_data::lift(fmt, input, &opts, &script_data_limits())
-                        .map_err(|e| host_data_err("data.from", e))?;
-                    Ok(HostValue::from_json(&val))
-                })),
+                "from" | "parse" | "lift" => {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
+                        if args.len() < 2 || args.len() > 3 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.from(format, input, options?) requires format and input strings",
+                            )));
+                        }
+                        let Some(fmt_raw) = args[0].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.from format must be a string",
+                            )));
+                        };
+                        let Some(input) = args[1].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.from input must be a string",
+                            )));
+                        };
+                        let fmt = bee_data::LiftFormat::parse(fmt_raw)
+                            .map_err(|e| host_data_err("data.from", e))?;
+                        let opts = parse_lift_options(args.get(2))?;
+                        let val = bee_data::lift(fmt, input, &opts, &script_data_limits())
+                            .map_err(|e| host_data_err("data.from", e))?;
+                        Ok(HostValue::from_json(&val))
+                    }))
+                }
                 "extract" => {
-                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
                         if args.len() < 2 || args.len() > 3 {
                             return Err(HostValue::from(HostError::new(
                                 "data.extract(pattern, input, options?) requires pattern and input strings",
@@ -537,63 +718,66 @@ fn build_data_namespace() -> Namespace {
                         Ok(HostValue::from_json(&val))
                     }))
                 }
-                "query" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
-                    if args.len() < 2 || args.len() > 3 {
-                        return Err(HostValue::from(HostError::new(
-                            "data.query(filter, value, options?) requires filter string and value",
-                        )));
-                    }
-                    let Some(expr) = args[0].as_str() else {
-                        return Err(HostValue::from(HostError::new(
-                            "data.query filter must be a string",
-                        )));
-                    };
-                    let val = args[1].to_json().ok_or_else(|| {
-                        HostValue::from(HostError::new(
-                            "data.query value must be JSON-compatible",
-                        ))
-                    })?;
-                    let want_all = args
-                        .get(2)
-                        .and_then(HostValue::to_json)
-                        .and_then(|o| o.get("all").and_then(Value::as_bool))
-                        .unwrap_or(false);
-                    let limits = script_data_limits();
-                    let out = if want_all {
-                        Value::Array(
-                            bee_data::query_all(expr, &val, &limits)
-                                .map_err(|e| host_data_err("data.query", e))?,
-                        )
-                    } else {
-                        bee_data::query(expr, &val, &limits)
-                            .map_err(|e| host_data_err("data.query", e))?
-                    };
-                    Ok(HostValue::from_json(&out))
-                })),
-                "to" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
-                    if args.len() != 2 {
-                        return Err(HostValue::from(HostError::new(
-                            "data.to(format, value) requires format string and value",
-                        )));
-                    }
-                    let Some(fmt_raw) = args[0].as_str() else {
-                        return Err(HostValue::from(HostError::new(
-                            "data.to format must be a string",
-                        )));
-                    };
-                    let val = args[1].to_json().ok_or_else(|| {
-                        HostValue::from(HostError::new(
-                            "data.to value must be JSON-compatible",
-                        ))
-                    })?;
-                    let fmt = bee_data::RenderFormat::parse(fmt_raw)
-                        .map_err(|e| host_data_err("data.to", e))?;
-                    let rendered = bee_data::render(fmt, &val, &script_data_limits())
-                        .map_err(|e| host_data_err("data.to", e))?;
-                    Ok(HostValue::from(rendered))
-                })),
+                "query" => {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
+                        if args.len() < 2 || args.len() > 3 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.query(filter, value, options?) requires filter string and value",
+                            )));
+                        }
+                        let Some(expr) = args[0].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.query filter must be a string",
+                            )));
+                        };
+                        let val = args[1].to_json().ok_or_else(|| {
+                            HostValue::from(HostError::new(
+                                "data.query value must be JSON-compatible",
+                            ))
+                        })?;
+                        let want_all = parse_query_options(args.get(2))?;
+                        let limits = script_data_limits();
+                        let out = if want_all {
+                            Value::Array(
+                                bee_data::query_all(expr, &val, &limits)
+                                    .map_err(|e| host_data_err("data.query", e))?,
+                            )
+                        } else {
+                            bee_data::query(expr, &val, &limits)
+                                .map_err(|e| host_data_err("data.query", e))?
+                        };
+                        Ok(HostValue::from_json(&out))
+                    }))
+                }
+                "to" => {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
+                        if args.len() != 2 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.to(format, value) requires format string and value",
+                            )));
+                        }
+                        let Some(fmt_raw) = args[0].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.to format must be a string",
+                            )));
+                        };
+                        let val = args[1].to_json().ok_or_else(|| {
+                            HostValue::from(HostError::new(
+                                "data.to value must be JSON-compatible",
+                            ))
+                        })?;
+                        let fmt = bee_data::RenderFormat::parse(fmt_raw)
+                            .map_err(|e| host_data_err("data.to", e))?;
+                        let rendered = bee_data::render(fmt, &val, &script_data_limits())
+                            .map_err(|e| host_data_err("data.to", e))?;
+                        Ok(HostValue::from(rendered))
+                    }))
+                }
                 "describe" => {
-                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
                         if args.len() != 1 {
                             return Err(HostValue::from(HostError::new(
                                 "data.describe(value) requires one value",
@@ -608,7 +792,8 @@ fn build_data_namespace() -> Namespace {
                     }))
                 }
                 "pipeline" => {
-                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    Resolved::Function(HostFunction::new(move |args: Vec<HostValue>, _call| {
+                        charge_data_op(&ops)?;
                         if args.len() != 2 {
                             return Err(HostValue::from(HostError::new(
                                 "data.pipeline(input, spec) requires input string and spec object",
@@ -624,7 +809,13 @@ fn build_data_namespace() -> Namespace {
                                 "data.pipeline spec must be a JSON-compatible object",
                             ))
                         })?;
-                        let spec = parse_js_pipeline_spec(&raw_spec)?;
+                        let Some(spec_obj) = raw_spec.as_object() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.pipeline spec must be an object",
+                            )));
+                        };
+                        let spec = super::parse_pipeline_spec(spec_obj)
+                            .map_err(|msg| HostValue::from(HostError::new(msg)))?;
                         let out = bee_data::run_pipeline(input, &spec, &script_data_limits())
                             .map_err(|e| host_data_err("data.pipeline", e))?;
                         Ok(HostValue::from_json(&json!({
@@ -642,54 +833,7 @@ fn build_data_namespace() -> Namespace {
     )
 }
 
-fn parse_js_pipeline_spec(raw: &Value) -> Result<bee_data::PipelineSpec, HostValue> {
-    let Some(obj) = raw.as_object() else {
-        return Err(HostValue::from(HostError::new(
-            "data.pipeline spec must be an object",
-        )));
-    };
-    let from = obj
-        .get("from")
-        .and_then(Value::as_str)
-        .map(bee_data::LiftFormat::parse)
-        .transpose()
-        .map_err(|e| host_data_err("data.pipeline", e))?;
-    let to = obj
-        .get("to")
-        .and_then(Value::as_str)
-        .map(bee_data::RenderFormat::parse)
-        .transpose()
-        .map_err(|e| host_data_err("data.pipeline", e))?;
-    let extract = obj
-        .get("extract")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let query = obj.get("query").and_then(Value::as_str).map(str::to_string);
-    let mut lift_options = bee_data::LiftOptions::default();
-    if let Some(b) = obj.get("infer_types").and_then(Value::as_bool) {
-        lift_options.infer_types = b;
-    }
-    if let Some(b) = obj.get("has_header").and_then(Value::as_bool) {
-        lift_options.has_header = b;
-    }
-    if let Some(n) = obj.get("skip_lines").and_then(Value::as_u64) {
-        lift_options.skip_lines = usize::try_from(n).unwrap_or(0);
-    }
-    let mut extract_options = bee_data::ExtractOptions::default();
-    if obj.get("regex").and_then(Value::as_bool) == Some(true) {
-        extract_options.mode = bee_data::ExtractMode::Regex;
-    }
-    Ok(bee_data::PipelineSpec {
-        from,
-        lift_options,
-        extract,
-        extract_options,
-        query,
-        to,
-    })
-}
-
-fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime {
+fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>, visual: bool) -> Runtime {
     let tool_names = Arc::new(tool_names);
     Runtime::make()
         .clock(DisabledClock::new(
@@ -699,6 +843,28 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
         .limits(runtime_limits())
         .offload(false)
         .globals(move |_run| {
+            let data_ns = build_data_namespace();
+            if visual {
+                let deny_fn = || {
+                    HostFunction::new(|_args: Vec<HostValue>, _call| {
+                        Err(HostValue::from(HostError::new(
+                            "visual scripts cannot call tools",
+                        )))
+                    })
+                };
+                let denied_tools = Namespace::new(
+                    |_path: &[HostString]| Ok(Vec::new()),
+                    |_path: &[HostString]| {
+                        Resolved::Missing(Failure::missing("visual scripts cannot call tools"))
+                    },
+                );
+                return [
+                    ("call_tool", HostValue::from(deny_fn())),
+                    ("call_tools", HostValue::from(deny_fn())),
+                    ("tools", HostValue::from(denied_tools)),
+                    ("data", HostValue::from(data_ns)),
+                ];
+            }
             let call_tool = make_durable_tool_fn(Arc::clone(&bridge), None);
             let call_tools = make_durable_batch_fn(Arc::clone(&bridge));
             let ns_bridge = Arc::clone(&bridge);
@@ -739,7 +905,6 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
                     Resolved::Durable(make_durable_tool_fn(Arc::clone(&ns_bridge), Some(name)))
                 },
             );
-            let data_ns = build_data_namespace();
             [
                 ("call_tool", HostValue::from(call_tool)),
                 ("call_tools", HostValue::from(call_tools)),
@@ -759,7 +924,7 @@ pub fn evaluate(request: Request) -> Result<Response, String> {
 }
 
 async fn evaluate_async(request: Request) -> Result<Response, String> {
-    let (bridge, program) = match request {
+    let (bridge, program, is_visual) = match request {
         Request::Start {
             source,
             inputs,
@@ -791,27 +956,26 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
                 source
             };
             let bridge = WorkerBridge::new(None);
-            let runtime = build_runtime(Arc::clone(&bridge), tools);
+            let runtime = build_runtime(Arc::clone(&bridge), tools, visual);
             let options = ProgramOptions::new()
                 .typescript(true)
                 .bindings([("inputs", Data::from(inputs))]);
             let program = runtime.program(&source, &options);
-            (bridge, program)
+            (bridge, program, visual)
         }
         Request::Resume {
             snapshot,
             result,
             tools,
         } => {
-            if snapshot.len() > MAX_CHECKPOINT {
-                return Err("TypeScript checkpoint exceeds byte limit".into());
-            }
-            let bridge = WorkerBridge::new(Some(result));
-            let runtime = build_runtime(Arc::clone(&bridge), tools);
+            let (mode, raw_snapshot) = decode_ts_checkpoint(&snapshot)?;
+            let resume_state = ResumeState::new(result, mode)?;
+            let bridge = WorkerBridge::new(Some(resume_state));
+            let runtime = build_runtime(Arc::clone(&bridge), tools, false);
             let program = runtime
-                .resume_bytes(&snapshot)
+                .resume_bytes(raw_snapshot)
                 .map_err(|e| format!("failed to restore TypeScript checkpoint: {e}"))?;
-            (bridge, program)
+            (bridge, program, false)
         }
     };
 
@@ -861,12 +1025,12 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
             }
         }
         RunOutcome::Suspended(suspended) => {
-            let snapshot = psychoscript::to_bytes(&suspended.state);
-            if snapshot.len() > MAX_CHECKPOINT {
+            if is_visual {
                 return Ok(Response::Error {
-                    message: "TypeScript checkpoint exceeds byte limit".into(),
+                    message: "visual scripts cannot call tools".into(),
                 });
             }
+            let raw_snapshot = psychoscript::to_bytes(&suspended.state);
             let mut pending = bridge.pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.calls.is_empty() {
                 return Ok(Response::Error {
@@ -874,6 +1038,10 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
                 });
             }
             if !pending.explicit_batch && pending.calls.len() == 1 {
+                let snapshot = match encode_ts_checkpoint(ResumeMode::Single, &raw_snapshot) {
+                    Ok(s) => s,
+                    Err(message) => return Ok(Response::Error { message }),
+                };
                 let call = pending.calls.remove(0);
                 Ok(Response::Call {
                     name: call.name,
@@ -881,6 +1049,15 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
                     snapshot,
                 })
             } else {
+                let mode = if pending.explicit_batch {
+                    ResumeMode::ExplicitBatch(pending.calls.len())
+                } else {
+                    ResumeMode::ImplicitBatch(pending.calls.len())
+                };
+                let snapshot = match encode_ts_checkpoint(mode, &raw_snapshot) {
+                    Ok(s) => s,
+                    Err(message) => return Ok(Response::Error { message }),
+                };
                 let calls = std::mem::take(&mut pending.calls);
                 Ok(Response::Batch { calls, snapshot })
             }
@@ -1234,5 +1411,138 @@ mod tests {
             }
             other => panic!("expected Complete, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn visual_mode_allows_data_but_blocks_tools_and_call_tool() {
+        let ok = evaluate(Request::Start {
+            source: r#"
+                const rows = data.parse("csv", "k,v\na,1\nb,2\n") as unknown[];
+                render(text(String(rows.length)));
+            "#
+            .into(),
+            inputs: json!({}),
+            visual: true,
+            tools: vec![],
+        })
+        .expect("visual data");
+        assert!(matches!(ok, Response::Complete { .. }), "{ok:?}");
+
+        for forbidden in [
+            "await tools.bash({ command: 'id' });",
+            "await call_tool('bash', { command: 'id' });",
+            "await call_tools([{ name: 'bash', arguments: { command: 'id' } }]);",
+        ] {
+            let denied = evaluate(Request::Start {
+                source: forbidden.into(),
+                inputs: json!({}),
+                visual: true,
+                tools: vec!["bash".into()],
+            })
+            .expect("visual denied evaluates to Response::Error");
+            assert!(
+                matches!(denied, Response::Error { ref message } if message.contains("visual scripts cannot call tools")),
+                "expected visual denial for `{forbidden}`, got {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_call_resume_preserves_array_result_and_batch_rejects_mismatch() {
+        let step1 = evaluate(Request::Start {
+            source: "return await tools.read_file({ path: 'list.json' });".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("single start");
+        let Response::Call { snapshot, .. } = step1 else {
+            panic!("expected Call, got {step1:?}");
+        };
+        let step2 = evaluate(Request::Resume {
+            snapshot,
+            result: json!([10, 20, 30]),
+            tools: vec!["read_file".into()],
+        })
+        .expect("single resume with array");
+        assert!(
+            matches!(step2, Response::Complete { ref value } if value == &json!([10, 20, 30])),
+            "single call resumed with JSON array must preserve entire array, got {step2:?}"
+        );
+
+        let batch1 = evaluate(Request::Start {
+            source: "return await Promise.all([tools.read_file({ path: 'a' }), tools.read_file({ path: 'b' })]);".into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("batch start");
+        let Response::Batch { snapshot, .. } = batch1 else {
+            panic!("expected Batch, got {batch1:?}");
+        };
+        let wrong_type = evaluate(Request::Resume {
+            snapshot: snapshot.clone(),
+            result: json!({ "ok": true }),
+            tools: vec!["read_file".into()],
+        });
+        assert!(wrong_type.is_err(), "non-array batch resume must fail");
+        let wrong_len = evaluate(Request::Resume {
+            snapshot,
+            result: json!([{ "ok": true }]),
+            tools: vec!["read_file".into()],
+        });
+        assert!(wrong_len.is_err(), "wrong-length batch resume must fail");
+    }
+
+    #[test]
+    fn data_ops_per_turn_cap_and_pipeline_validation_enforced() {
+        let runaway = evaluate(Request::Start {
+            source: format!(
+                "let s = ''; for (let i = 0; i < {}; i++) {{ s = data.describe(i); }} return s;",
+                MAX_DATA_OPS_PER_TURN + 5
+            ),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        })
+        .expect("runaway data loop evaluates");
+        assert!(
+            matches!(runaway, Response::Error { ref message } if message.contains("synchronous data.* calls")),
+            "expected data op cap error, got {runaway:?}"
+        );
+
+        let bad_pipeline = evaluate(Request::Start {
+            source: "return data.pipeline('a,b\\n1,2\\n', { from: 'csv', unknown_opt: true });"
+                .into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        })
+        .expect("bad pipeline evaluates");
+        assert!(
+            matches!(bad_pipeline, Response::Error { ref message } if message.contains("unknown option")),
+            "expected strict pipeline option rejection, got {bad_pipeline:?}"
+        );
+
+        let good_pipeline = evaluate(Request::Start {
+            source: r#"
+                return data.pipeline("a,b\n\n1,2\n", {
+                    parse: "csv",
+                    skip_empty: true,
+                    path_hint: "items.csv",
+                    infer_types: true,
+                    to: "md"
+                });
+            "#
+            .into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec![],
+        })
+        .expect("good pipeline evaluates");
+        assert!(
+            matches!(good_pipeline, Response::Complete { ref value } if value["value"] == json!([{ "a": 1, "b": 2 }])),
+            "expected complete pipeline with full options, got {good_pipeline:?}"
+        );
     }
 }

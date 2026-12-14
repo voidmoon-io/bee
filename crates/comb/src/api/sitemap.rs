@@ -1,6 +1,6 @@
 //! `http_sitemap` (019 T074, contracts/http-tools.md#http_sitemap): a bounded tree of what has been
 //! seen — hosts, path segments, methods, statuses, counts, and parameter names from query strings
-//! and form/JSON request bodies. Built from the store by [`ops::sitemap`]; never sends anything.
+//! and form/JSON request bodies. Built from the store by [`ops::sitemap()`]; never sends anything.
 
 use serde_json::{json, Value};
 

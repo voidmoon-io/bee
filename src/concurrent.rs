@@ -1,4 +1,4 @@
-//! Concurrent episode runner (US4, `concurrent` feature). One [`Supervisor`] owns the attached eBPF
+//! Concurrent episode runner (US4, `concurrent` feature). One [`crate::supervisor::Supervisor`] owns the attached eBPF
 //! programs and the single `AUDIT_RB` ring for the whole batch (018); each episode's scope is created
 //! on it **sequentially** on this task, then each episode's loop runs in its own [`tokio::spawn`]
 //! task with a [`Sandbox::Enforced`] holding that scope's handle. A drain files every event under the

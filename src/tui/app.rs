@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::chat::{ChatMessage, Role};
-use super::effects::{Chrome, Effects};
+use super::effects::{CardOutcome, ChatCue, Chrome, Effects, UiCue};
 use super::input::InputState;
 use super::message::Message;
 use super::overlay::Overlay;
@@ -239,6 +239,10 @@ pub struct App {
     /// [`App::outbox`] is: the reducer stays pure, and a cue can only be *played* by the renderer,
     /// which is the only thing that knows where the header and footer landed.
     pub chrome_cues: Vec<Chrome>,
+    /// Row- and rect-scoped chat-flow cues drained by `render_chat` once screen coordinates exist.
+    pub chat_cues: Vec<ChatCue>,
+    /// One-shot harness UI chrome cues (modal open, focus switch, turn settle) drained by `view`.
+    pub ui_cues: Vec<UiCue>,
     /// Whether the panel column is currently on screen, so its arrival animates once rather than on
     /// every frame it happens to be visible (009 US5).
     pub column_shown: bool,
@@ -354,6 +358,8 @@ impl App {
             // `tui::run`, which is what actually *starts* — so rendering a constructed `App` (as
             // every 008 test does) shows settled chrome rather than the first frame of a fade.
             chrome_cues: Vec::new(),
+            chat_cues: Vec::new(),
+            ui_cues: Vec::new(),
             column_shown: false,
             model_id: String::new(),
             session_started: Instant::now(),
@@ -475,7 +481,32 @@ impl App {
         {
             if !self.expanded_calls.remove(&num) {
                 self.expanded_calls.insert(num);
+                self.chat_cues.push(ChatCue::CardExpand(num));
             }
+        }
+    }
+
+    fn open_help(&mut self) {
+        if !self.help_open {
+            self.help_open = true;
+            self.ui_cues.push(UiCue::ModalOpen);
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette = Some(super::palette::PaletteState::open());
+        self.ui_cues.push(UiCue::ModalOpen);
+    }
+
+    fn set_focus(&mut self, next: Focus) {
+        if self.focus == next {
+            return;
+        }
+        self.focus = next;
+        match next {
+            Focus::Input => self.ui_cues.push(UiCue::FocusInput),
+            Focus::Panels => self.ui_cues.push(UiCue::FocusDock),
+            Focus::Chat => {}
         }
     }
 
@@ -536,6 +567,8 @@ impl App {
                 Ok(canonical) => {
                     self.snapshot_ui_prefs();
                     self.copy_notice = Some((format!("theme: {canonical}"), Instant::now()));
+                    self.ui_cues.push(UiCue::TurnSettle);
+                    self.ui_cues.push(UiCue::FocusInput);
                 }
                 Err(msg) => self.system_line(msg),
             },
@@ -658,6 +691,11 @@ impl App {
                 self.visual.animations = !self.visual.animations;
                 if !self.visual.animations {
                     self.effects = Effects::new();
+                    self.chrome_cues.clear();
+                    self.chat_cues.clear();
+                    self.ui_cues.clear();
+                } else {
+                    self.ui_cues.push(UiCue::TurnSettle);
                 }
                 let state = if self.visual.animations { "on" } else { "off" };
                 self.copy_notice = Some((format!("motion: {state}"), Instant::now()));
@@ -667,7 +705,7 @@ impl App {
                     self.record_yank(text);
                 }
             }
-            PaletteAction::OpenHelp => self.help_open = true,
+            PaletteAction::OpenHelp => self.open_help(),
             PaletteAction::Quit => self.should_quit = true,
         }
     }
@@ -781,12 +819,14 @@ impl App {
             ExchangeOutcome::Responded => Mood::Finished,
         };
         self.set_mascot_mood(mood);
+        self.ui_cues.push(UiCue::TurnSettle);
     }
 
     /// Put a consent question on screen.
     pub fn ask_consent(&mut self, lines: Vec<String>) {
         self.consent = Some(ConsentModal { lines });
         self.consent_answer = None;
+        self.ui_cues.push(UiCue::ModalOpen);
     }
 
     /// Take the operator's answer, if they gave one since the last call.
@@ -803,6 +843,7 @@ impl App {
     pub fn ask_question(&mut self, modal: super::question::QuestionModal) {
         self.question = Some(modal);
         self.question_answer = None;
+        self.ui_cues.push(UiCue::ModalOpen);
     }
 
     /// Take the operator's answer to [`App::question`].
@@ -901,6 +942,9 @@ impl App {
             panel.fx.prev = None;
             panel.pending = None;
         }
+        self.effects.cancel_all_chrome();
+        self.chat_cues.clear();
+        self.ui_cues.clear();
     }
 
     /// Take the pending outgoing user message, if any (the loop sends it to the model).
@@ -993,8 +1037,12 @@ impl App {
             self.selection = None;
             self.click_tracker = None;
             if hit.panel_idx < self.panels.len() {
+                let changed = self.focus != Focus::Panels || self.panel_sel != hit.panel_idx;
                 self.panel_sel = hit.panel_idx;
                 self.focus = Focus::Panels;
+                if changed {
+                    self.ui_cues.push(UiCue::FocusDock);
+                }
                 let elem = self
                     .panels
                     .get_at(hit.panel_idx)
@@ -1119,7 +1167,7 @@ impl App {
     }
 
     fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
+        let next = match self.focus {
             Focus::Input => Focus::Chat,
             // Panels join the cycle only while they are actually on screen — Tab never lands focus
             // on a region the operator cannot see.
@@ -1127,6 +1175,7 @@ impl App {
             Focus::Chat => Focus::Input,
             Focus::Panels => Focus::Input,
         };
+        self.set_focus(next);
     }
 
     fn push_line(&mut self, role: Role, s: impl Into<String>) {
@@ -1321,7 +1370,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             // Ctrl+K opens the Command Palette outside input (or when input is empty, preserving
             // Emacs kill-to-line-end when the operator is editing a line).
             KeyCode::Char('k') if app.focus != Focus::Input || app.input.text().is_empty() => {
-                app.palette = Some(super::palette::PaletteState::open());
+                app.open_palette();
                 return;
             }
             _ => {}
@@ -1349,18 +1398,27 @@ fn handle_panels_key(app: &mut App, key: KeyEvent) {
     app.panel_sel = app.panel_sel.min(len.saturating_sub(1));
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('?') => app.help_open = true,
-        KeyCode::Char(':') => app.palette = Some(super::palette::PaletteState::open()),
+        KeyCode::Char('?') => app.open_help(),
+        KeyCode::Char(':') => app.open_palette(),
         KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
-            app.panel_sel = app.panel_sel.saturating_sub(1)
+            let next = app.panel_sel.saturating_sub(1);
+            if next != app.panel_sel {
+                app.panel_sel = next;
+                app.ui_cues.push(UiCue::FocusDock);
+            }
         }
         KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
-            app.panel_sel = (app.panel_sel + 1).min(len.saturating_sub(1))
+            let next = (app.panel_sel + 1).min(len.saturating_sub(1));
+            if next != app.panel_sel {
+                app.panel_sel = next;
+                app.ui_cues.push(UiCue::FocusDock);
+            }
         }
         KeyCode::Char(c @ '1'..='9') => {
             let target = (c as usize) - ('1' as usize);
-            if target < len {
+            if target < len && target != app.panel_sel {
                 app.panel_sel = target;
+                app.ui_cues.push(UiCue::FocusDock);
             }
         }
         KeyCode::Char('z') => {
@@ -1398,11 +1456,11 @@ fn handle_panels_key(app: &mut App, key: KeyEvent) {
                 app.panel_sel = app.panel_sel.min(app.panels.len() - 1);
             }
         }
-        KeyCode::Char('i') => app.focus = Focus::Input,
+        KeyCode::Char('i') => app.set_focus(Focus::Input),
         // Esc (or `p` where the overlay is what put panels on screen) leaves the region entirely.
         KeyCode::Char('p') | KeyCode::Esc => {
             app.panels_visible = false;
-            app.focus = Focus::Input;
+            app.set_focus(Focus::Input);
         }
         _ => {}
     }
@@ -1464,8 +1522,8 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
     app.pending_g = false;
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('?') => app.help_open = true,
-        KeyCode::Char(':') => app.palette = Some(super::palette::PaletteState::open()),
+        KeyCode::Char('?') => app.open_help(),
+        KeyCode::Char(':') => app.open_palette(),
         KeyCode::Char('e') => app.toggle_latest_call_expanded(),
         // Toggle the panel overlay (single-pane layouts, US3 T036). Bound in chat focus so `p` stays
         // an ordinary character while typing — the contract's "any" context, minus the input line.
@@ -1473,8 +1531,11 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         // drive, so j/k/Space/x act immediately without requiring a Tab first.
         KeyCode::Char('p') => {
             app.panels_visible = !app.panels_visible;
+            if app.overlay_open() {
+                app.ui_cues.push(UiCue::SheetOpen);
+            }
             if app.panels_reachable() && app.panels_visible {
-                app.focus = Focus::Panels;
+                app.set_focus(Focus::Panels);
             }
         }
         // Yank the active chat selection if one exists, otherwise the newest prose message (OSC 52).
@@ -1499,7 +1560,7 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         // Esc closes the overlay first, then cancels an in-flight turn if one is running.
         KeyCode::Esc if app.panels_visible => app.panels_visible = false,
         KeyCode::Esc if app.exchange_running => app.cancel_requested = true,
-        KeyCode::Char('i') | KeyCode::Enter => app.focus = Focus::Input,
+        KeyCode::Char('i') | KeyCode::Enter => app.set_focus(Focus::Input),
         KeyCode::Char('g') => {
             if was_g_pending {
                 app.scroll_to_top();
@@ -1704,11 +1765,15 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             };
             let card_lines = render_call_card(number, &event, None, app.verbosity());
             if !card_lines.is_empty() {
+                let first_in_turn = !app.chat.iter().any(|m| m.turn == Some(turn));
                 let mut row = ChatMessage::call_card(card_lines);
                 row.call_number = Some(number);
                 row.turn = Some(turn);
                 row.tool_name = Some(event.call.name);
                 app.chat.push(row);
+                if first_in_turn {
+                    app.chat_cues.push(ChatCue::TurnOpen(turn));
+                }
                 app.autoscroll();
             }
         }
@@ -1802,6 +1867,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 }
             }
             if !body_cards.is_empty() {
+                let first_in_turn = !app.chat.iter().any(|m| m.turn == Some(turn));
                 let mut row = ChatMessage::call_card(body_cards);
                 row.call_number = Some(number);
                 row.turn = Some(turn);
@@ -1816,7 +1882,21 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                     app.chat[index] = row;
                 } else {
                     app.chat.push(row);
+                    if first_in_turn {
+                        app.chat_cues.push(ChatCue::TurnOpen(turn));
+                    }
                 }
+                let outcome = if denied {
+                    CardOutcome::Denied
+                } else if is_error {
+                    CardOutcome::Error
+                } else {
+                    CardOutcome::Ok
+                };
+                app.chat_cues.push(ChatCue::CardLand {
+                    call_number: number,
+                    outcome,
+                });
             }
             // A kernel denial stands out whatever the result's own mark says: a call can exit 0
             // having been refused something. The target is a string the model chose.
@@ -1918,7 +1998,16 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             app.set_mascot_mood(Mood::Concerned);
             app.push_line(Role::Alert, format!("error: {}", safe_block(&s)));
         }
-        SessionEvent::Info(s) | SessionEvent::Footer(s) | SessionEvent::Steering(s) => {
+        SessionEvent::Info(s) => {
+            let clean = safe_block(&s).into_owned();
+            let is_divider = clean.starts_with("context: ");
+            let idx = app.chat.len();
+            app.push_line(Role::System, clean);
+            if is_divider {
+                app.chat_cues.push(ChatCue::ContextDivider(idx));
+            }
+        }
+        SessionEvent::Footer(s) | SessionEvent::Steering(s) => {
             app.push_line(Role::System, safe_block(&s).into_owned())
         }
         SessionEvent::Proxy(ev) => {
@@ -1961,6 +2050,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::Cleared => {
             app.chat.clear();
             app.pending_tool_calls.clear();
+            app.effects.cancel_chat();
+            app.chat_cues.clear();
             app.status_indicator = None;
             app.plan = None;
             app.status_state = None;

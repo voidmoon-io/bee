@@ -17,9 +17,12 @@
 use std::time::Duration;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Offset, Position, Rect};
+use ratatui::layout::{Margin, Offset, Position, Rect};
 use ratatui::style::Color;
-use tachyonfx::{blit_buffer_region, fx, Effect, EffectManager, Motion, SimpleRng};
+use tachyonfx::pattern::{RadialPattern, SweepPattern};
+use tachyonfx::{
+    blit_buffer_region, fx, CellFilter, Effect, EffectManager, Interpolation, Motion, SimpleRng,
+};
 
 use crate::config::{VisualConfig, VisualLevel};
 use crate::render_spec::{EffectDirection, EffectSpec};
@@ -86,6 +89,12 @@ impl ResolveCtx {
             origin: Origin::Chrome,
             ..Self::agent(visual, area)
         }
+    }
+
+    #[cfg(test)]
+    fn with_area(mut self, area: Rect) -> Self {
+        self.area = area;
+        self
     }
 }
 
@@ -312,6 +321,77 @@ pub const CHROME_FOOTER_MS: u32 = 300;
 pub const CHROME_PULSE_MS: u32 = 500;
 /// The mascot materializing at startup.
 pub const CHROME_MASCOT_MS: u32 = 600;
+/// Row-scoped sheen when a successful tool call lands.
+pub const CARD_LAND_OK_MS: u32 = 300;
+/// Row-scoped sheen when a failed or denied tool call lands.
+pub const CARD_LAND_ERR_MS: u32 = 380;
+/// Accent sweep across a newly opened turn card box header.
+pub const TURN_OPEN_MS: u32 = 280;
+/// Coalesce duration for expanded call card details (`e`).
+pub const CARD_EXPAND_MS: u32 = 200;
+/// Radial shimmer across a newly arrived context compaction divider.
+pub const DIVIDER_REVEAL_MS: u32 = 360;
+/// Modal interior coalesce (`Ctrl+K` palette, `?` help, consent, question).
+pub const MODAL_ENTER_MS: u32 = 180;
+/// Modal rounded border sweep on open.
+pub const MODAL_BORDER_MS: u32 = 260;
+/// Single-pane bottom-sheet dock (`p`) slide-in duration.
+pub const SHEET_ENTER_MS: u32 = 220;
+/// Focus change border / tab-strip sheen.
+pub const FOCUS_SHEEN_MS: u32 = 240;
+/// Status rail accent sheen when an exchange settles.
+pub const TURN_SETTLE_MS: u32 = 340;
+
+/// Reserved key prefixes for harness-owned keyed effects. Leading NUL bytes cannot appear in
+/// agent-supplied panel names, so no agent panel can cancel or replace them (FR-028).
+const CHAT_KEY_PREFIX: &str = "\0chat:";
+const UI_KEY_PREFIX: &str = "\0ui:";
+
+/// Outcome class of a landed tool call, controlling its row-scoped sheen color and cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardOutcome {
+    Ok,
+    Error,
+    Denied,
+}
+
+/// One-shot chat-flow motion cues queued by the reducer and resolved in `render_chat` once the
+/// layout has assigned exact screen rects. Cancelled automatically if the chat viewport scrolls
+/// or resizes so row effects never smear across moving content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatCue {
+    /// First tool card opened in `turn`: sweep accent sheen across `╭─ turn N ─╮`.
+    TurnOpen(u32),
+    /// Call `#call_number` finished: row-scoped directional sheen strictly inside the card row
+    /// (never flashes the whole chat pane — MOON-331).
+    CardLand {
+        call_number: usize,
+        outcome: CardOutcome,
+    },
+    /// Operator expanded call `#call_number` with `e`: coalesce the revealed detail rows inside
+    /// the steady box walls.
+    CardExpand(usize),
+    /// A context compaction divider at `chat[msg_idx]` appeared: radial info shimmer.
+    ContextDivider(usize),
+    /// The startup bee mascot arrived: radial quadrant-block bloom strictly over the sprite rect.
+    Mascot,
+}
+
+/// One-shot harness UI chrome cues queued by the reducer and resolved in `view` against the
+/// frame's laid-out rects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiCue {
+    /// Focus moved to the input box: glide a border-only highlight around its rounded frame.
+    FocusInput,
+    /// Focus moved to the dock or active dock tab changed: sweep across the dock tab strip.
+    FocusDock,
+    /// An exchange finished: quiet accent sheen across the status rail.
+    TurnSettle,
+    /// A centered modal (`Ctrl+K` palette, `?` help, consent, question) opened.
+    ModalOpen,
+    /// The single-pane dock bottom sheet (`p`) opened.
+    SheetOpen,
+}
 
 /// Which piece of bee's own UI a chrome effect belongs to (FR-026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +504,290 @@ pub fn column_appear(effects: &mut Effects, area: Rect, visual: VisualConfig) ->
     )
 }
 
+/// Suppression gate for harness-owned patterned chrome effects. Mirrors [`suppressed`] for
+/// `Origin::Chrome`: disabled by `animations = false` or zero area, immune to `visual_level`, and
+/// color-only effects skip under `NO_COLOR` while glyph effects still play.
+fn chrome_suppressed(is_color: bool, ctx: &ResolveCtx) -> bool {
+    if !ctx.visual.animations {
+        return true;
+    }
+    if ctx.area.width == 0 || ctx.area.height == 0 {
+        return true;
+    }
+    is_color && !ctx.color
+}
+
+/// Surface tone used as the slide fill for harness panels/sheets — avoids bright role flashes on
+/// truecolor dark themes while staying clean on 16-color terminals.
+fn chrome_fill_bg() -> Color {
+    super::theme_bridge::surface_bg().unwrap_or(Color::Reset)
+}
+
+/// Row-scoped directional sheen when a tool call finishes (never flashes the whole chat pane).
+pub fn card_land(
+    effects: &mut Effects,
+    call_number: usize,
+    outcome: CardOutcome,
+    area: Rect,
+    visual: VisualConfig,
+) -> bool {
+    card_land_with_ctx(
+        effects,
+        call_number,
+        outcome,
+        &ResolveCtx::chrome(visual, area),
+    )
+}
+
+fn card_land_with_ctx(
+    effects: &mut Effects,
+    call_number: usize,
+    outcome: CardOutcome,
+    ctx: &ResolveCtx,
+) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let (role, ms, span) = match outcome {
+        CardOutcome::Ok => (Role::Success, CARD_LAND_OK_MS, 10),
+        CardOutcome::Error | CardOutcome::Denied => (Role::Error, CARD_LAND_ERR_MS, 12),
+    };
+    let fx = fx::fade_from_fg(role_color(role), (ms, Interpolation::QuadOut))
+        .with_pattern(SweepPattern::left_to_right(span))
+        .with_area(ctx.area);
+    effects.add_chat_keyed(format!("card:{call_number}"), fx);
+    true
+}
+
+/// Left-to-right accent sweep across a newly opened turn card box header (`╭─ turn N ─╮`).
+pub fn turn_box_open(effects: &mut Effects, turn: u32, area: Rect, visual: VisualConfig) -> bool {
+    turn_box_open_with_ctx(effects, turn, &ResolveCtx::chrome(visual, area))
+}
+
+fn turn_box_open_with_ctx(effects: &mut Effects, turn: u32, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let fx = fx::fade_from_fg(
+        role_color(Role::Accent),
+        (TURN_OPEN_MS, Interpolation::QuadOut),
+    )
+    .with_pattern(SweepPattern::left_to_right(10))
+    .with_area(ctx.area);
+    effects.add_chat_keyed(format!("turn:{turn}"), fx);
+    true
+}
+
+/// Top-to-bottom coalesce for expanded call-card detail rows (`e`), clipped inside the box walls.
+pub fn card_expand(
+    effects: &mut Effects,
+    call_number: usize,
+    area: Rect,
+    visual: VisualConfig,
+) -> bool {
+    card_expand_with_ctx(effects, call_number, &ResolveCtx::chrome(visual, area))
+}
+
+fn card_expand_with_ctx(effects: &mut Effects, call_number: usize, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(false, ctx) {
+        return false;
+    }
+    let fx = fx::coalesce((CARD_EXPAND_MS, Interpolation::QuadOut))
+        .with_pattern(SweepPattern::up_to_down(4))
+        .with_area(ctx.area);
+    effects.add_chat_keyed(format!("expand:{call_number}"), fx);
+    true
+}
+
+/// Radial `Info` shimmer expanding from the center of a newly arrived context compaction divider.
+pub fn divider_reveal(
+    effects: &mut Effects,
+    msg_idx: usize,
+    area: Rect,
+    visual: VisualConfig,
+) -> bool {
+    divider_reveal_with_ctx(effects, msg_idx, &ResolveCtx::chrome(visual, area))
+}
+
+fn divider_reveal_with_ctx(effects: &mut Effects, msg_idx: usize, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let fx = fx::fade_from_fg(
+        role_color(Role::Info),
+        (DIVIDER_REVEAL_MS, Interpolation::CubicOut),
+    )
+    .with_pattern(RadialPattern::center())
+    .with_area(ctx.area);
+    effects.add_chat_keyed(format!("divider:{msg_idx}"), fx);
+    true
+}
+
+/// Radial quadrant-block bloom strictly over the bee mascot's sprite rect at startup.
+pub fn mascot_reveal(effects: &mut Effects, area: Rect, visual: VisualConfig) -> bool {
+    mascot_reveal_with_ctx(effects, &ResolveCtx::chrome(visual, area))
+}
+
+fn mascot_reveal_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(false, ctx) {
+        return false;
+    }
+    let fx = fx::evolve_into(
+        fx::EvolveSymbolSet::Quadrants,
+        (CHROME_MASCOT_MS, Interpolation::QuadOut),
+    )
+    .with_pattern(RadialPattern::center())
+    .with_area(ctx.area);
+    effects.add_chat_keyed("mascot", fx);
+    true
+}
+
+/// Entrance transition for a centered modal (`Ctrl+K` palette, `?` help, consent, question):
+/// the interior coalesces cleanly while (when color is enabled) an accent sheen glides across
+/// the rounded border.
+pub fn modal_enter(effects: &mut Effects, popup: Rect, visual: VisualConfig) -> bool {
+    modal_enter_with_ctx(effects, &ResolveCtx::chrome(visual, popup))
+}
+
+fn modal_enter_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(false, ctx) {
+        return false;
+    }
+    let interior = fx::coalesce((MODAL_ENTER_MS, Interpolation::QuadOut))
+        .with_filter(CellFilter::Inner(Margin::new(1, 1)))
+        .with_area(ctx.area);
+    let fx = if ctx.color {
+        let border = fx::fade_from_fg(
+            role_color(Role::Accent),
+            (MODAL_BORDER_MS, Interpolation::QuadOut),
+        )
+        .with_filter(CellFilter::Outer(Margin::new(1, 1)))
+        .with_pattern(SweepPattern::left_to_right(10))
+        .with_area(ctx.area);
+        fx::parallel(&[border, interior]).with_area(ctx.area)
+    } else {
+        interior
+    };
+    effects.add_ui_keyed("modal", fx);
+    true
+}
+
+/// Entrance transition for the single-pane dock bottom sheet (`p`): slides up from the bottom on
+/// color terminals, or coalesces cleanly under `NO_COLOR`.
+pub fn sheet_enter(effects: &mut Effects, sheet: Rect, visual: VisualConfig) -> bool {
+    sheet_enter_with_ctx(effects, &ResolveCtx::chrome(visual, sheet))
+}
+
+fn sheet_enter_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(false, ctx) {
+        return false;
+    }
+    let fx = if ctx.color {
+        fx::slide_in(
+            Motion::DownToUp,
+            6,
+            8,
+            chrome_fill_bg(),
+            (SHEET_ENTER_MS, Interpolation::QuadOut),
+        )
+        .with_area(ctx.area)
+    } else {
+        fx::coalesce((MODAL_ENTER_MS, Interpolation::QuadOut)).with_area(ctx.area)
+    };
+    effects.add_ui_keyed("sheet", fx);
+    true
+}
+
+/// Border-only sheen gliding around the rounded input box when focus moves to it.
+pub fn focus_border_sheen(effects: &mut Effects, area: Rect, visual: VisualConfig) -> bool {
+    focus_border_sheen_with_ctx(effects, &ResolveCtx::chrome(visual, area))
+}
+
+fn focus_border_sheen_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let fx = fx::fade_from_fg(
+        role_color(Role::Info),
+        (FOCUS_SHEEN_MS, Interpolation::QuadOut),
+    )
+    .with_filter(CellFilter::Outer(Margin::new(1, 1)))
+    .with_pattern(SweepPattern::left_to_right(12))
+    .with_area(ctx.area);
+    effects.add_ui_keyed("focus", fx);
+    true
+}
+
+/// Left-to-right highlight sweep across a 1-row dock tab strip when focus/tab changes.
+pub fn focus_strip_sheen(effects: &mut Effects, area: Rect, visual: VisualConfig) -> bool {
+    focus_strip_sheen_with_ctx(effects, &ResolveCtx::chrome(visual, area))
+}
+
+fn focus_strip_sheen_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let fx = fx::fade_from_fg(
+        role_color(Role::Accent),
+        (FOCUS_SHEEN_MS, Interpolation::QuadOut),
+    )
+    .with_pattern(SweepPattern::left_to_right(10))
+    .with_area(ctx.area);
+    effects.add_ui_keyed("focus", fx);
+    true
+}
+
+/// Quiet accent sweep across the 1-row status rail when an exchange settles.
+pub fn turn_settle(effects: &mut Effects, area: Rect, visual: VisualConfig) -> bool {
+    turn_settle_with_ctx(effects, &ResolveCtx::chrome(visual, area))
+}
+
+fn turn_settle_with_ctx(effects: &mut Effects, ctx: &ResolveCtx) -> bool {
+    if chrome_suppressed(true, ctx) {
+        return false;
+    }
+    let fx = fx::fade_from_fg(
+        role_color(Role::Accent),
+        (TURN_SETTLE_MS, Interpolation::QuadOut),
+    )
+    .with_pattern(SweepPattern::left_to_right(14))
+    .with_area(ctx.area);
+    effects.add_ui_keyed("turn_settle", fx);
+    true
+}
+
+/// Synchronous, zero-idle-cost backdrop dimming behind an open modal.
+///
+/// Uses a single-tick tachyonfx HSL foreground shift on RGB cells outside `popup`: truecolor
+/// themes gain crisp modal depth, `Color::Reset` cells on 16-color / transparent terminals never
+/// turn black, `NO_COLOR` stays untouched, and nothing stays running in `EffectManager` at idle.
+pub fn dim_backdrop(buf: &mut Buffer, screen: Rect, popup: Rect) {
+    dim_backdrop_with_color(buf, screen, popup, palette::is_color_enabled());
+}
+
+fn dim_backdrop_with_color(buf: &mut Buffer, screen: Rect, popup: Rect, color: bool) {
+    if !color || screen.width == 0 || screen.height == 0 {
+        return;
+    }
+    let mut fg_dim = fx::hsl_shift_fg([0.0, -18.0, -20.0], 1)
+        .with_filter(CellFilter::AllOf(vec![
+            CellFilter::Area(popup).negated(),
+            CellFilter::eval_cell(|cell| matches!(cell.fg, Color::Rgb(_, _, _))),
+        ]))
+        .with_area(screen);
+    fg_dim.process(tachyonfx::Duration::from_millis(1), buf, screen);
+
+    // Also soften RGB background fills (badges, status pills, Gantt bars) so they recess
+    // harmoniously behind the modal without ever turning `Color::Reset` cells opaque black.
+    let mut bg_dim = fx::hsl_shift(None, Some([0.0, -22.0, -10.0]), 1)
+        .with_filter(CellFilter::AllOf(vec![
+            CellFilter::Area(popup).negated(),
+            CellFilter::eval_cell(|cell| matches!(cell.bg, Color::Rgb(_, _, _))),
+        ]))
+        .with_area(screen);
+    bg_dim.process(tachyonfx::Duration::from_millis(1), buf, screen);
+}
+
 fn motion(d: EffectDirection) -> Motion {
     match d {
         EffectDirection::Left => Motion::LeftToRight,
@@ -454,6 +818,8 @@ fn named_color(name: &str) -> Color {
 #[derive(Default)]
 pub struct Effects {
     manager: EffectManager<String>,
+    chat_keys: Vec<String>,
+    ui_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for Effects {
@@ -473,6 +839,42 @@ impl Effects {
     pub fn add_keyed(&mut self, key: impl Into<String>, effect: Effect) {
         let fx = self.manager.unique(key.into(), effect);
         self.manager.add_effect(fx);
+    }
+
+    /// Register a chat-flow keyed effect under the reserved `\0chat:` namespace so no agent panel
+    /// can cancel it (FR-028), while `cancel_chat` can drop all row-bound chat effects on scroll.
+    pub fn add_chat_keyed(&mut self, key: impl AsRef<str>, effect: Effect) {
+        let full = format!("{CHAT_KEY_PREFIX}{}", key.as_ref());
+        if !self.chat_keys.iter().any(|k| k == &full) {
+            self.chat_keys.push(full.clone());
+        }
+        let fx = self.manager.unique(full, effect);
+        self.manager.add_effect(fx);
+    }
+
+    /// Register a UI-chrome keyed effect under the reserved `\0ui:` namespace.
+    pub fn add_ui_keyed(&mut self, key: impl AsRef<str>, effect: Effect) {
+        let full = format!("{UI_KEY_PREFIX}{}", key.as_ref());
+        if !self.ui_keys.iter().any(|k| k == &full) {
+            self.ui_keys.push(full.clone());
+        }
+        let fx = self.manager.unique(full, effect);
+        self.manager.add_effect(fx);
+    }
+
+    /// Cancel every in-flight chat-flow effect (called on scroll/autoscroll shift or `/clear`).
+    pub fn cancel_chat(&mut self) {
+        for key in self.chat_keys.drain(..) {
+            self.manager.cancel_unique_effect(key);
+        }
+    }
+
+    /// Cancel every keyed chat-flow and UI-chrome effect (called on terminal resize).
+    pub fn cancel_all_chrome(&mut self) {
+        self.cancel_chat();
+        for key in self.ui_keys.drain(..) {
+            self.manager.cancel_unique_effect(key);
+        }
     }
 
     /// Register an unkeyed effect — used for harness chrome, which the agent cannot address and
@@ -498,6 +900,10 @@ impl Effects {
         // tachyonfx carries its own compact `Duration`; convert at the boundary so callers
         // keep speaking std.
         self.manager.process_effects(dt.into(), buf, area);
+        if !self.manager.is_running() {
+            self.chat_keys.clear();
+            self.ui_keys.clear();
+        }
     }
 }
 
@@ -1321,5 +1727,211 @@ mod tests {
         assert_eq!(motion(EffectDirection::Right), Motion::RightToLeft);
         assert_eq!(motion(EffectDirection::Top), Motion::UpToDown);
         assert_eq!(motion(EffectDirection::Bottom), Motion::DownToUp);
+    }
+
+    #[test]
+    fn card_land_sweeps_color_and_settles_while_honoring_motion_and_no_color() {
+        let row = Rect::new(0, 0, 24, 1);
+        let draw_row = |buf: &mut Buffer| {
+            for x in 0..24 {
+                buf[(x, 0)]
+                    .set_symbol("x")
+                    .set_fg(Color::Rgb(180, 180, 200))
+                    .set_bg(Color::Reset);
+            }
+        };
+
+        let mut e = Effects::new();
+        assert!(card_land_with_ctx(
+            &mut e,
+            1,
+            CardOutcome::Ok,
+            &ctx(on(), true, Origin::Chrome).with_area(row)
+        ));
+        let shots = Timeline::frames(row).run(
+            &mut e,
+            &[
+                Duration::ZERO,
+                Duration::from_millis(CARD_LAND_OK_MS as u64 / 2),
+                Duration::from_millis(CARD_LAND_OK_MS as u64 + 64),
+            ],
+            draw_row,
+        );
+        let mut base = Buffer::empty(row);
+        draw_row(&mut base);
+        assert_ne!(
+            colors(&shots[0]),
+            colors(&base),
+            "at t=0 the sweep tints the row"
+        );
+        assert_eq!(
+            symbols(&shots[0]),
+            symbols(&base),
+            "card_land never scrambles glyphs"
+        );
+        assert_eq!(
+            colors(&shots[2]),
+            colors(&base),
+            "after duration it settles back to exact base colors"
+        );
+        assert!(!e.is_running());
+
+        // Color-only: NO_COLOR suppresses it cleanly; animations=false suppresses it cleanly.
+        let mut e_nc = Effects::new();
+        assert!(!card_land_with_ctx(
+            &mut e_nc,
+            2,
+            CardOutcome::Error,
+            &ctx(on(), false, Origin::Chrome).with_area(row)
+        ));
+        assert!(!e_nc.is_running());
+
+        let mut e_off = Effects::new();
+        assert!(!card_land_with_ctx(
+            &mut e_off,
+            3,
+            CardOutcome::Denied,
+            &ctx(motionless(), true, Origin::Chrome).with_area(row)
+        ));
+        assert!(!e_off.is_running());
+    }
+
+    #[test]
+    fn glyph_chrome_effects_still_animate_under_no_color_without_injecting_color() {
+        let r = Rect::new(0, 0, 16, 6);
+        let draw_plain = |buf: &mut Buffer| {
+            for y in 0..r.height {
+                for x in 0..r.width {
+                    buf[(x, y)].set_symbol("A");
+                }
+            }
+        };
+        let mut base = Buffer::empty(r);
+        draw_plain(&mut base);
+
+        // Mascot reveal, card_expand, modal_enter, and sheet_enter all work under NO_COLOR
+        // without injecting any ANSI color or modifier.
+        type RegFn = fn(&mut Effects, &ResolveCtx) -> bool;
+        fn expand_one(e: &mut Effects, c: &ResolveCtx) -> bool {
+            card_expand_with_ctx(e, 1, c)
+        }
+        let cases: [(&str, RegFn, u32); 4] = [
+            ("mascot", mascot_reveal_with_ctx, CHROME_MASCOT_MS),
+            ("expand", expand_one, CARD_EXPAND_MS),
+            ("modal", modal_enter_with_ctx, MODAL_ENTER_MS),
+            ("sheet", sheet_enter_with_ctx, SHEET_ENTER_MS),
+        ];
+
+        for (name, register, ms) in cases {
+            let mut e = Effects::new();
+            let c = ctx(on(), false, Origin::Chrome).with_area(r);
+            assert!(register(&mut e, &c), "{name} should play under NO_COLOR");
+            let shots = Timeline::frames(r).run(
+                &mut e,
+                &[
+                    Duration::from_millis((ms / 3).max(16) as u64),
+                    Duration::from_millis(ms as u64 + 64),
+                ],
+                draw_plain,
+            );
+            assert_ne!(
+                symbols(&shots[0]),
+                symbols(&base),
+                "{name} must mutate glyphs mid-transition under NO_COLOR"
+            );
+            for shot in &shots {
+                assert_eq!(
+                    colors(shot),
+                    colors(&base),
+                    "{name} must not inject colors under NO_COLOR"
+                );
+            }
+            assert_eq!(symbols(&shots[1]), symbols(&base), "{name} settles cleanly");
+            assert!(!e.is_running(), "{name} finishes without looping");
+        }
+    }
+
+    #[test]
+    fn cancel_chat_drops_chat_effects_without_cancelling_ui_or_panel_effects() {
+        let mut e = Effects::new();
+        let c = ctx(on(), true, Origin::Chrome);
+        assert!(card_land_with_ctx(&mut e, 7, CardOutcome::Ok, &c));
+        assert!(turn_box_open_with_ctx(&mut e, 1, &c));
+        assert!(divider_reveal_with_ctx(&mut e, 2, &c));
+        assert!(focus_border_sheen_with_ctx(&mut e, &c));
+        assert!(apply(
+            &mut e,
+            Some("trace"),
+            &panel_enter_spec(),
+            &ctx(on(), true, Origin::Agent)
+        ));
+
+        // No agent panel cancel can touch chat/ui chrome.
+        e.cancel("card:7");
+        e.cancel("turn:1");
+        e.cancel("focus");
+
+        // Cancelling chat keeps UI and panel effects alive.
+        e.cancel_chat();
+        let mut buf = Buffer::empty(area());
+        e.process(Duration::from_millis(16), &mut buf, area());
+        assert!(e.is_running(), "UI and panel effects survive cancel_chat");
+
+        // Cancelling all chrome + the panel drops everything.
+        e.cancel_all_chrome();
+        e.cancel("trace");
+        e.process(Duration::from_millis(16), &mut buf, area());
+        assert!(!e.is_running());
+    }
+
+    #[test]
+    fn dim_backdrop_dims_only_rgb_cells_outside_popup_and_respects_no_color() {
+        let screen = Rect::new(0, 0, 10, 4);
+        let popup = Rect::new(3, 1, 4, 2);
+        let mut buf = Buffer::empty(screen);
+        let bright = Color::Rgb(200, 200, 220);
+        for y in 0..screen.height {
+            for x in 0..screen.width {
+                buf[(x, y)].set_symbol("x").set_fg(bright);
+            }
+        }
+        // One background cell uses Color::Reset — must never become opaque black.
+        buf[(0, 0)].set_fg(Color::Reset).set_bg(Color::Reset);
+        // One backdrop badge cell has an RGB background — should dim harmoniously.
+        let badge_bg = Color::Rgb(249, 226, 175);
+        buf[(2, 0)].set_bg(badge_bg);
+
+        // NO_COLOR leaves everything untouched.
+        let mut nc_buf = buf.clone();
+        dim_backdrop_with_color(&mut nc_buf, screen, popup, false);
+        assert_eq!(colors(&nc_buf), colors(&buf));
+
+        // Color enabled: RGB outside popup dims, inside popup untouched, Reset untouched.
+        dim_backdrop_with_color(&mut buf, screen, popup, true);
+        assert_eq!(buf[(0, 0)].fg, Color::Reset, "Reset fg stays Reset");
+        assert_eq!(buf[(0, 0)].bg, Color::Reset, "Reset bg stays Reset");
+        assert_eq!(
+            buf[(4, 1)].fg,
+            bright,
+            "cell inside popup stays full brightness"
+        );
+        match buf[(1, 0)].fg {
+            Color::Rgb(r, g, b) => {
+                assert!(
+                    r < 200 && g < 200 && b < 220,
+                    "backdrop RGB fg should dim: got ({r}, {g}, {b})"
+                );
+            }
+            other => panic!("expected dimmed RGB fg, got {other:?}"),
+        }
+        match buf[(2, 0)].bg {
+            Color::Rgb(r, g, b) => {
+                assert!(
+                    r < 249 && g < 226 && b < 175,
+                    "backdrop RGB bg should dim: got ({r}, {g}, {b})"
+                );
+            }
+            other => panic!("expected dimmed RGB bg, got {other:?}"),
+        }
     }
 }

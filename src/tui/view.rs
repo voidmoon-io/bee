@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use super::app::{App, Focus, LayoutMode, TurnState};
 use super::chat::{Body, Role};
-use super::effects::{self, Chrome};
+use super::effects::{self, ChatCue, Chrome, UiCue};
 use super::panels::{self, PanelArea};
 use super::selection::{
     extract_row_slice, highlight_selection_in_buffer, render_line_to_buffer, ChatSelection,
@@ -63,12 +63,14 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     render_status_rail(app, frame, telemetry);
     // In TwoPane with live panels, split a right-hand panel column off the chat area (FR-012); with
     // no panels (US1) chat keeps the full width, so the US1 layout is untouched.
+    let mut dock_strip: Option<Rect> = None;
     if app.layout_mode == LayoutMode::TwoPane && !app.panels.is_empty() {
         let panel_w = panel_column_width(chat.width, app.visual.level);
         let [chat_area, panel_area] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(panel_w)]).areas(chat);
         render_chat(app, frame, chat_area);
         render_panels(app, frame, panel_area);
+        dock_strip = Some(Rect::new(panel_area.x, panel_area.y, panel_area.width, 1));
         // The column's first appearance is a *layout* change — the chat pane giving up width — so it
         // gets its own arrival, distinct from the entrance of the panel inside it (FR-026).
         if !app.column_shown {
@@ -94,25 +96,84 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
 
     // Single-pane layouts have no side dock, so `p` opens a bottom sheet anchored directly above
     // the input box (never covering the input line, header, or footer).
-    if app.overlay_open() {
-        render_panel_overlay(app, frame, chat);
+    let sheet_rect = if app.overlay_open() {
+        render_panel_overlay(app, frame, chat)
+    } else {
+        None
+    };
+    if dock_strip.is_none() {
+        if let Some(sheet) = sheet_rect {
+            let inner_y = sheet.y.saturating_add(1);
+            if inner_y < sheet.bottom() && sheet.width > 2 {
+                dock_strip = Some(Rect::new(sheet.x + 1, inner_y, sheet.width - 2, 1));
+            }
+        }
     }
+
+    let mut modal_rect: Option<Rect> = None;
     if app.help_open {
-        render_help(frame, area);
+        modal_rect = Some(render_help(frame, area));
     }
     if let Some(pal) = &app.palette {
-        super::palette::render(frame, area, pal);
+        modal_rect = Some(super::palette::render(frame, area, pal));
     }
     if let Some(modal) = &app.question {
-        super::question::render(frame, area, modal);
+        if let Some(r) = super::question::render(frame, area, modal) {
+            modal_rect = Some(r);
+        }
     }
     if let Some(modal) = &app.consent {
-        render_consent(frame, area, modal);
+        modal_rect = Some(render_consent(frame, area, modal));
     }
+    if let Some(popup) = modal_rect {
+        effects::dim_backdrop(frame.buffer_mut(), area, popup);
+    }
+
+    play_ui_cues(app, telemetry, input, dock_strip, modal_rect, sheet_rect);
 
     // Effects transform cells that are already drawn (FR-001), so this is the last thing the frame
     // does: every widget above has painted, and ratatui flushes as soon as we return.
     app.effects.process(app.dt, frame.buffer_mut(), area);
+}
+
+/// Drain one-shot harness UI cues against the exact regions this frame laid out.
+fn play_ui_cues(
+    app: &mut App,
+    telemetry: Rect,
+    input: Rect,
+    dock_strip: Option<Rect>,
+    modal_rect: Option<Rect>,
+    sheet_rect: Option<Rect>,
+) {
+    if app.ui_cues.is_empty() {
+        return;
+    }
+    let visual = app.visual;
+    for cue in std::mem::take(&mut app.ui_cues) {
+        match cue {
+            UiCue::FocusInput => {
+                effects::focus_border_sheen(&mut app.effects, input, visual);
+            }
+            UiCue::FocusDock => {
+                if let Some(strip) = dock_strip {
+                    effects::focus_strip_sheen(&mut app.effects, strip, visual);
+                }
+            }
+            UiCue::TurnSettle => {
+                effects::turn_settle(&mut app.effects, telemetry, visual);
+            }
+            UiCue::ModalOpen => {
+                if let Some(popup) = modal_rect {
+                    effects::modal_enter(&mut app.effects, popup, visual);
+                }
+            }
+            UiCue::SheetOpen => {
+                if let Some(sheet) = sheet_rect {
+                    effects::sheet_enter(&mut app.effects, sheet, visual);
+                }
+            }
+        }
+    }
 }
 
 /// Play the chrome cues the model queued, against the regions this frame laid out (US5, FR-026).
@@ -181,9 +242,9 @@ fn render_takeover(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
 /// The single-pane dock bottom sheet (Cockpit v2): anchored cleanly at the bottom of `chat` right
 /// above the input line so the operator can inspect panels *and* keep typing on an 80×24 terminal.
 /// Toggled with `p`, closed with `p`/`Esc`.
-fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) -> Option<Rect> {
     if area.width < 12 || area.height < 4 {
-        return;
+        return None;
     }
     let w = area.width;
     let active = app.panel_sel.min(app.panels.len().saturating_sub(1));
@@ -224,6 +285,7 @@ fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     if inner.width > 0 && inner.height > 0 {
         render_panels(app, frame, inner);
     }
+    Some(sheet)
 }
 
 /// The working indicator's frames: a three-cell comb filling with honey and draining again — bee's
@@ -734,10 +796,21 @@ fn input_height(app: &App, cols: u16, rows: u16) -> u16 {
 /// The tallest an inline widget may grow in the chat flow, so one big chart can't swallow the pane.
 const MAX_INLINE_WIDGET_ROWS: u16 = 24;
 
+/// Semantic tag attached to a single laid-out chat row so `render_chat` can aim row-scoped
+/// tachyonfx cues at exact screen rects without re-parsing rendered text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowTag {
+    TurnHeader(u32),
+    CardHead { call_number: usize, boxed: bool },
+    CardDetail { call_number: usize, boxed: bool },
+    ContextDivider(usize),
+}
+
 /// One laid-out row-unit of the chat flow. Text is pre-wrapped to the pane width, so every `Line` is
 /// exactly one row and the scroll arithmetic is exact (no hidden re-wrap by `Paragraph`).
 enum Item<'a> {
     Line(Line<'static>),
+    Tagged(Line<'static>, RowTag),
     /// A row already rendered and cached on the message (010) — borrowed, not re-parsed.
     Cached(&'a Line<'static>),
     /// An inline widget, the number of rows it occupies, and its optional effect.
@@ -748,7 +821,7 @@ enum Item<'a> {
 impl Item<'_> {
     fn height(&self) -> u16 {
         match self {
-            Item::Line(_) | Item::Cached(_) => 1,
+            Item::Line(_) | Item::Tagged(_, _) | Item::Cached(_) => 1,
             Item::Widget(_, h, _) => *h,
             Item::Mascot => crate::viz::bee::idle_frame(std::time::Duration::ZERO)
                 .0
@@ -808,6 +881,17 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let top = max_offset.saturating_sub(scroll_up);
     let bottom = top.saturating_add(height);
 
+    let box_w = card_box_width(width).min(usize::from(area.width)) as u16;
+    let mut turn_header_rects: std::collections::HashMap<u32, Rect> =
+        std::collections::HashMap::new();
+    let mut card_head_rects: std::collections::HashMap<usize, Rect> =
+        std::collections::HashMap::new();
+    let mut card_detail_rects: std::collections::HashMap<usize, Rect> =
+        std::collections::HashMap::new();
+    let mut divider_rects: std::collections::HashMap<usize, Rect> =
+        std::collections::HashMap::new();
+    let mut mascot_rect: Option<Rect> = None;
+
     let mut y = 0usize; // absolute row index within the whole flow
     let mut pending_effects: Vec<(EffectSpec, Rect)> = Vec::new();
     for item in &items {
@@ -829,6 +913,46 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         );
                     }
                 }
+                Item::Tagged(l, tag) => {
+                    if avail > 0 {
+                        frame.render_widget(
+                            Paragraph::new(l.clone()),
+                            Rect::new(area.x, draw_y, area.width, 1),
+                        );
+                        match *tag {
+                            RowTag::TurnHeader(turn) => {
+                                turn_header_rects
+                                    .entry(turn)
+                                    .or_insert_with(|| Rect::new(area.x, draw_y, box_w, 1));
+                            }
+                            RowTag::CardHead { call_number, boxed } => {
+                                let rect = if boxed && box_w > 2 {
+                                    Rect::new(area.x + 1, draw_y, box_w - 2, 1)
+                                } else {
+                                    Rect::new(area.x, draw_y, area.width, 1)
+                                };
+                                card_head_rects.insert(call_number, rect);
+                            }
+                            RowTag::CardDetail { call_number, boxed } => {
+                                let row_rect = if boxed && box_w > 4 {
+                                    Rect::new(area.x + 2, draw_y, box_w - 4, 1)
+                                } else {
+                                    Rect::new(area.x, draw_y, area.width, 1)
+                                };
+                                card_detail_rects
+                                    .entry(call_number)
+                                    .and_modify(|r| {
+                                        let new_bottom = row_rect.bottom().max(r.bottom());
+                                        r.height = new_bottom.saturating_sub(r.y);
+                                    })
+                                    .or_insert(row_rect);
+                            }
+                            RowTag::ContextDivider(msg_idx) => {
+                                divider_rects.insert(msg_idx, Rect::new(area.x, draw_y, box_w, 1));
+                            }
+                        }
+                    }
+                }
                 Item::Cached(l) => {
                     if avail > 0 {
                         frame.render_widget(
@@ -843,6 +967,10 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         crate::viz::bee::frame(app.mascot_mood, mascot_elapsed, animate_mascot)
                             .0
                             .clone();
+                    let sprite_w = pose.width.min(area.width);
+                    if avail > 0 && sprite_w > 0 {
+                        mascot_rect = Some(Rect::new(area.x, draw_y, sprite_w, avail));
+                    }
                     blit_widget(
                         frame,
                         &RenderSpec::Sprite { spec: pose },
@@ -879,6 +1007,14 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         highlight_selection_in_buffer(frame.buffer_mut(), area, top, selection);
     }
 
+    // Cancel any in-flight row-scoped chat effects if the viewport shifted (scroll or autoscroll
+    // pushing older rows up) so a highlight never smears onto a different message.
+    if app.chat_viewport.area.width > 0
+        && (top != app.chat_viewport.top || area != app.chat_viewport.area)
+    {
+        app.effects.cancel_chat();
+    }
+
     // Record the rendered chat geometry so mouse clicks/drags map to exact chat-flow rows.
     app.chat_viewport = ChatViewport {
         area,
@@ -888,6 +1024,43 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     app.mascot_visible = mascot_visible;
     if mascot_visible {
         app.mascot_elapsed = mascot_elapsed;
+    }
+
+    // Drain one-shot chat-flow cues against the exact rects drawn above.
+    if !app.chat_cues.is_empty() {
+        let visual = app.visual;
+        for cue in std::mem::take(&mut app.chat_cues) {
+            match cue {
+                ChatCue::TurnOpen(turn) => {
+                    if let Some(&rect) = turn_header_rects.get(&turn) {
+                        effects::turn_box_open(&mut app.effects, turn, rect, visual);
+                    }
+                }
+                ChatCue::CardLand {
+                    call_number,
+                    outcome,
+                } => {
+                    if let Some(&rect) = card_head_rects.get(&call_number) {
+                        effects::card_land(&mut app.effects, call_number, outcome, rect, visual);
+                    }
+                }
+                ChatCue::CardExpand(call_number) => {
+                    if let Some(&rect) = card_detail_rects.get(&call_number) {
+                        effects::card_expand(&mut app.effects, call_number, rect, visual);
+                    }
+                }
+                ChatCue::ContextDivider(msg_idx) => {
+                    if let Some(&rect) = divider_rects.get(&msg_idx) {
+                        effects::divider_reveal(&mut app.effects, msg_idx, rect, visual);
+                    }
+                }
+                ChatCue::Mascot => {
+                    if let Some(rect) = mascot_rect {
+                        effects::mascot_reveal(&mut app.effects, rect, visual);
+                    }
+                }
+            }
+        }
     }
 
     // One-shot effect drain: take() each widget's EffectSpec so it fires exactly once,
@@ -1273,9 +1446,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
             if active_turn != Some(turn) {
                 let summary = turns.get(&turn).copied().unwrap_or_default();
                 let continued = !opened_turns.insert(turn);
-                out.push(Item::Line(turn_header_line(
-                    turn, summary, continued, width,
-                )));
+                out.push(Item::Tagged(
+                    turn_header_line(turn, summary, continued, width),
+                    RowTag::TurnHeader(turn),
+                ));
                 active_turn = Some(turn);
             }
         } else {
@@ -1305,7 +1479,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 let head = format!("{} ", glyph::CHECK);
                 let label = clip_cols(&format!("{tool} ×{run_len}"), inner.saturating_sub(2));
                 let tail_w = inner.saturating_sub(2 + cols(&label));
-                out.push(Item::Line(boxed_row(
+                let collapsed_line = boxed_row(
                     vec![
                         Span::styled(head, role_style_bold(ThemeRole::Success)),
                         Span::styled(label, role_style_bold(ThemeRole::Text)),
@@ -1315,7 +1489,18 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         ),
                     ],
                     width,
-                )));
+                );
+                if last_num > 0 {
+                    out.push(Item::Tagged(
+                        collapsed_line,
+                        RowTag::CardHead {
+                            call_number: last_num,
+                            boxed: true,
+                        },
+                    ));
+                } else {
+                    out.push(Item::Line(collapsed_line));
+                }
                 let next_turn = app.chat.get(end).and_then(|m| m.turn);
                 if end == msg_count || next_turn != msg.turn {
                     out.push(Item::Line(turn_footer_line(width)));
@@ -1404,23 +1589,47 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 let skip = usize::from(head.is_some());
                 if let Some(head) = &head {
                     let spans = card_head_spans(head, body_w);
-                    out.push(Item::Line(if in_turn_group {
+                    let line = if in_turn_group {
                         boxed_row(spans, width)
                     } else {
                         Line::from(spans)
-                    }));
+                    };
+                    if let Some(call_number) = msg.call_number {
+                        out.push(Item::Tagged(
+                            line,
+                            RowTag::CardHead {
+                                call_number,
+                                boxed: in_turn_group,
+                            },
+                        ));
+                    } else {
+                        out.push(Item::Line(line));
+                    }
                 }
-                for card_line in msg.card_lines.iter().skip(skip) {
+                for (line_idx, card_line) in msg.card_lines.iter().skip(skip).enumerate() {
                     let style = card_line_style(card_line.kind);
-                    for wl in textwrap::wrap(&card_line.text, body_w) {
-                        if in_turn_group {
-                            out.push(Item::Line(boxed_row(
-                                vec![Span::styled(wl.into_owned(), style)],
-                                width,
-                            )));
+                    for (wrap_idx, wl) in textwrap::wrap(&card_line.text, body_w)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let line = if in_turn_group {
+                            boxed_row(vec![Span::styled(wl.into_owned(), style)], width)
                         } else {
-                            out.push(Item::Line(Line::styled(wl.into_owned(), style)));
+                            Line::styled(wl.into_owned(), style)
+                        };
+                        if skip == 0 && line_idx == 0 && wrap_idx == 0 {
+                            if let Some(call_number) = msg.call_number {
+                                out.push(Item::Tagged(
+                                    line,
+                                    RowTag::CardHead {
+                                        call_number,
+                                        boxed: in_turn_group,
+                                    },
+                                ));
+                                continue;
+                            }
                         }
+                        out.push(Item::Line(line));
                     }
                 }
                 if let Some(num) = msg.call_number {
@@ -1429,17 +1638,21 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         let detail_w = body_w.saturating_sub(2).max(1);
                         for dl in expanded {
                             for wl in textwrap::wrap(&dl, detail_w) {
-                                if in_turn_group {
-                                    out.push(Item::Line(boxed_row(
+                                let line = if in_turn_group {
+                                    boxed_row(
                                         vec![Span::styled(format!("  {wl}"), dim_style())],
                                         width,
-                                    )));
+                                    )
                                 } else {
-                                    out.push(Item::Line(Line::styled(
-                                        format!("  {wl}"),
-                                        dim_style(),
-                                    )));
-                                }
+                                    Line::styled(format!("  {wl}"), dim_style())
+                                };
+                                out.push(Item::Tagged(
+                                    line,
+                                    RowTag::CardDetail {
+                                        call_number: num,
+                                        boxed: in_turn_group,
+                                    },
+                                ));
                             }
                         }
                     }
@@ -1448,7 +1661,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
             Body::Text(t)
                 if msg.role == Role::System && !in_turn_group && t.starts_with("context: ") =>
             {
-                out.push(Item::Line(context_divider_line(t, width)));
+                out.push(Item::Tagged(
+                    context_divider_line(t, width),
+                    RowTag::ContextDivider(idx),
+                ));
             }
             Body::Text(t) => {
                 let style = line_style(msg.role);
@@ -1516,7 +1732,7 @@ pub(crate) fn chat_row_buffer(app: &App, abs_row: usize) -> Option<Buffer> {
         let end = y.saturating_add(h);
         if abs_row >= y && abs_row < end {
             return match item {
-                Item::Line(l) => Some(render_line_to_buffer(l, width)),
+                Item::Line(l) | Item::Tagged(l, _) => Some(render_line_to_buffer(l, width)),
                 Item::Cached(l) => Some(render_line_to_buffer(l, width)),
                 Item::Widget(spec, wh, _) => {
                     let full = Rect::new(0, 0, width, (*wh).max(1));
@@ -1563,7 +1779,7 @@ pub(crate) fn extract_selection_text(app: &App, selection: ChatSelection) -> Str
         let first_r = y.max(start.row);
         let last_r = (item_end - 1).min(end.row);
         match item {
-            Item::Line(l) => {
+            Item::Line(l) | Item::Tagged(l, _) => {
                 let buf = render_line_to_buffer(l, width);
                 let col_start = if first_r == start.row { start.col } else { 0 };
                 let col_end = if first_r == end.row {
@@ -2058,7 +2274,7 @@ fn too_small(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(msg, center(area, 32, 1));
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect) {
+fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     let key_col = 13usize;
     let keys = [
         ("Enter", "send message (Shift+Enter: newline)"),
@@ -2116,11 +2332,16 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         ),
         popup,
     );
+    popup
 }
 
 /// A consent question (024 T059): the request, one capability per line, and the two answers. Drawn
 /// last so nothing covers it; the lines were made safe by `ConsentRequest::render_lines`.
-fn render_consent(frame: &mut Frame<'_>, area: Rect, modal: &crate::tui::app::ConsentModal) {
+fn render_consent(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &crate::tui::app::ConsentModal,
+) -> Rect {
     let mut lines: Vec<Line<'_>> = modal
         .lines
         .iter()
@@ -2149,6 +2370,7 @@ fn render_consent(frame: &mut Frame<'_>, area: Rect, modal: &crate::tui::app::Co
         ),
         popup,
     );
+    popup
 }
 
 /// A `w×h` rectangle centered in `area` (clamped to it).
@@ -3757,5 +3979,125 @@ mod tests {
 
         update(&mut app, Message::Resize(90, 20));
         assert!(app.selection.is_none(), "resize clears stale selection");
+    }
+
+    #[test]
+    fn tool_call_landing_animates_only_its_row_and_scroll_cancels_stale_chat_fx() {
+        let _no_color = crate::viz::palette::lock_no_color();
+        std::env::remove_var("NO_COLOR");
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+
+        let mut app = App::new(80, 24);
+        update(&mut app, Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "bash",
+            serde_json::json!({ "command": "echo hi" }),
+            ToolResult::ok("hi"),
+        );
+        // Frame 0 registers TurnOpen + CardLand without scrambling the box or text.
+        let buf = draw_buffer(&mut app, 80, 24);
+        assert!(app.effects.is_running(), "card_land / turn_open started");
+        assert!(symbols(&buf).contains("╭─ turn 1"));
+        assert!(symbols(&buf).contains("$ echo hi"));
+
+        // Push enough lines to overflow the pane, then scroll up: viewport shift cancels chat fx.
+        for i in 0..30 {
+            app.chat
+                .push(ChatMessage::text(Role::System, format!("filler {i}")));
+        }
+        let _ = draw_buffer(&mut app, 80, 24);
+        // After viewport shift, the old card's chat effect was cancelled; advance one tick to flush.
+        app.dt = std::time::Duration::from_millis(16);
+        let _ = draw_buffer(&mut app, 80, 24);
+        assert!(
+            !app.effects.is_running(),
+            "viewport shift must cancel stale chat-row effects so nothing smears"
+        );
+    }
+
+    #[test]
+    fn modal_open_focus_switch_and_expand_animate_and_settle_to_idle() {
+        let _no_color = crate::viz::palette::lock_no_color();
+        std::env::remove_var("NO_COLOR");
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(80, 24);
+        update(&mut app, Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "j1" }),
+            ToolResult::ok("line one"),
+        );
+        // Render and drain initial turn/card effects to idle.
+        for _ in 0..35 {
+            let _ = draw_buffer(&mut app, 80, 24);
+            app.dt = std::time::Duration::from_millis(16);
+        }
+        assert!(!app.effects.is_running(), "initial effects settle to idle");
+
+        // Tab to Chat, press `e` to expand -> CardExpand runs and settles.
+        update(&mut app, Message::key(KeyCode::Tab));
+        update(&mut app, Message::char('e'));
+        app.dt = std::time::Duration::ZERO;
+        let _ = draw_buffer(&mut app, 80, 24);
+        assert!(app.effects.is_running(), "e expand triggers card_expand");
+        for _ in 0..20 {
+            app.dt = std::time::Duration::from_millis(16);
+            let _ = draw_buffer(&mut app, 80, 24);
+        }
+        assert!(!app.effects.is_running(), "card_expand settles to idle");
+
+        // Open Command Palette via Ctrl+K -> ModalOpen runs and settles.
+        update(
+            &mut app,
+            Message::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+        );
+        app.dt = std::time::Duration::ZERO;
+        let _ = draw_buffer(&mut app, 80, 24);
+        assert!(app.effects.is_running(), "Ctrl+K triggers modal_enter");
+        for _ in 0..25 {
+            app.dt = std::time::Duration::from_millis(16);
+            let _ = draw_buffer(&mut app, 80, 24);
+        }
+        assert!(
+            !app.effects.is_running(),
+            "modal_enter settles to idle while backdrop dim stays zero-cost"
+        );
+    }
+
+    #[test]
+    fn animations_off_suppresses_every_new_tachyonfx_cue() {
+        use crate::tui::app::update;
+        use crate::tui::message::Message;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(80, 24).with_visual(crate::config::VisualConfig {
+            animations: false,
+            ..crate::config::VisualConfig::default()
+        });
+        update(&mut app, Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "bash",
+            serde_json::json!({ "command": "echo quiet" }),
+            ToolResult::ok("quiet"),
+        );
+        update(&mut app, Message::key(KeyCode::Tab));
+        update(&mut app, Message::char('e'));
+        update(&mut app, Message::key(KeyCode::Tab));
+        update(
+            &mut app,
+            Message::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+        );
+        let _ = draw_buffer(&mut app, 80, 24);
+        assert!(
+            !app.effects.is_running(),
+            "animations=false must keep is_running() permanently false"
+        );
     }
 }

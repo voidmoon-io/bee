@@ -453,9 +453,11 @@ pub fn open_session(
     let mut ledger = SessionLedger::new();
     ledger.seed(&conversation.messages);
 
-    // The host mascot has its own visible-only idle animation in the chat flow.
+    // The host mascot has its own visible-only idle animation in the chat flow, plus a radial
+    // quadrant-block reveal strictly over its sprite rect on arrival.
     if config.mascot {
         app.chat.push(ChatMessage::mascot());
+        app.chat_cues.push(effects::ChatCue::Mascot);
     }
     app.chat.push(ChatMessage::text(
         Role::System,

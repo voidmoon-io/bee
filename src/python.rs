@@ -11,11 +11,7 @@ use monty_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::{
-    io::{Read, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::time::Duration;
 
 pub use crate::script::{
     ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_SOURCE,
@@ -23,9 +19,9 @@ pub use crate::script::{
 
 pub use crate::script::PYTHON_RUNTIME_ID as RUNTIME_ID;
 
-const MAX_FRAME: usize = 24 * 1024 * 1024;
+use crate::script::{MAX_FRAME, MAX_OUTPUT_BYTES};
+
 const MEMORY: usize = 64 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 32;
 const MAX_JSON_NODES: usize = 100_000;
 const MAX_DATA_OPS_PER_TURN: usize = 256;
@@ -55,10 +51,6 @@ struct CheckpointMeta {
     /// dispatch them.
     #[serde(default)]
     deferred_calls: Vec<(u32, ProposedCall)>,
-}
-
-pub fn executable() -> Result<PathBuf, String> {
-    crate::tools::exec::bee_executable()
 }
 
 fn script_input_names() -> Vec<String> {
@@ -93,32 +85,18 @@ pub fn compile_check(source: &str) -> Result<(), String> {
 }
 
 pub async fn execute(request: Request, sandbox: &crate::Sandbox) -> Result<Response, String> {
-    let input = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    if input.len() > MAX_FRAME {
-        return Err("Python request exceeds byte limit".into());
-    }
-    let exe = executable()?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        crate::tools::exec::run_worker(
-            sandbox,
-            exe.to_str().ok_or("worker path is not UTF-8")?,
-            &[
-                "python-worker".into(),
-                "--parent".into(),
-                std::process::id().to_string(),
-            ],
-            input,
-            MAX_FRAME,
-        ),
+    crate::script::execute_json_worker(
+        sandbox,
+        &request,
+        &crate::script::JsonWorkerSpec {
+            subcommand: "python-worker",
+            label: "Python",
+            max_frame: MAX_FRAME,
+            timeout: Duration::from_secs(3),
+            request_too_large: "Python request exceeds byte limit",
+        },
     )
     .await
-    .map_err(|_| "Python worker deadline exceeded".to_string())?;
-    if result.is_error || result.truncated {
-        return Err(result.content);
-    }
-    serde_json::from_str(&result.content)
-        .map_err(|e| format!("invalid Python worker response: {e}"))
 }
 
 fn limits() -> ResourceLimits {
@@ -131,17 +109,7 @@ fn limits() -> ResourceLimits {
 }
 
 fn python_data_limits() -> bee_data::DataLimits {
-    bee_data::DataLimits {
-        max_input_bytes: MAX_OUTPUT_BYTES,
-        max_rows: 10_000,
-        max_depth: MAX_VALUE_DEPTH,
-        max_nodes: 100_000,
-        max_query_bytes: 16 * 1024,
-        max_jq_steps: 150_000,
-        max_jq_live_contexts: 64,
-        max_output_items: 10_000,
-        max_output_bytes: MAX_OUTPUT_BYTES,
-    }
+    crate::script::script_data_limits(MAX_VALUE_DEPTH)
 }
 
 pub fn from_json(value: Value) -> MontyObject {
@@ -980,43 +948,22 @@ fn evaluate(request: Request) -> Result<Response, String> {
 
 pub fn worker_main(parent: u32) -> std::process::ExitCode {
     // Arm before reading or compiling untrusted input, then close the fork/exec parent-death race.
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` only configures the calling thread's parent-death signal.
-        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-        // SAFETY: `getppid` is a side-effect-free syscall returning the current parent PID.
-        let ppid = unsafe { libc::getppid() };
-        if rc != 0 || ppid as u32 != parent {
-            return std::process::ExitCode::FAILURE;
-        }
+    if bee_userspace::hardening::arm_parent_death_signal(parent).is_err() {
+        return std::process::ExitCode::FAILURE;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = parent;
 
     let response = (|| {
         monty_alloc::set_hard_limit(monty_types::memory_limit_with_headroom(Some(MEMORY), false))
             .map_err(str::to_string)?;
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .take((MAX_FRAME + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_FRAME {
-            return Err("Python request exceeds byte limit".into());
-        }
-        evaluate(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?)
+        let req = crate::script::read_bounded_json(
+            std::io::stdin(),
+            MAX_FRAME,
+            "Python request exceeds byte limit",
+        )?;
+        evaluate(req)
     })()
     .unwrap_or_else(|message| Response::Error { message });
-    match serde_json::to_vec(&response) {
-        Ok(bytes) if bytes.len() <= MAX_FRAME => {
-            if std::io::stdout().write_all(&bytes).is_ok() {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            }
-        }
-        _ => std::process::ExitCode::FAILURE,
-    }
+    crate::script::write_bounded_json(std::io::stdout(), &response, MAX_FRAME)
 }
 
 #[cfg(test)]

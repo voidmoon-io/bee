@@ -1111,18 +1111,8 @@ fn spawn_child<'a>(
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
-            let pre_exec_fn = move || {
-                // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and ensures the child dies with its supervisor.
-                if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: `getppid` is async-signal-safe and catches a parent exit before `prctl` completed.
-                if unsafe { libc::getppid() } as u32 != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            };
-            // SAFETY: `pre_exec_fn` only runs async-signal-safe syscalls (`prctl`/`getppid`) after fork.
+            let pre_exec_fn = move || bee_userspace::hardening::arm_parent_death_signal(parent);
+            // SAFETY: `arm_parent_death_signal` only runs async-signal-safe syscalls (`prctl`/`getppid`) after fork.
             unsafe {
                 command.pre_exec(pre_exec_fn);
             }

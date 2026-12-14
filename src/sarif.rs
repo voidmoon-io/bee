@@ -54,6 +54,12 @@ pub const WHOLE_PROGRAM: &str = "(whole program)";
 /// Exceeding it costs only advisory levels for the overflow — never a finding, and never the scan.
 pub const MAX_RULE_LEVELS: usize = 4096;
 
+/// Upper bound on a SARIF report read by `bee sarif-worker`.
+///
+/// Bounds worker memory on hostile or runaway reports while leaving ample headroom over real
+/// Opengrep/CodeQL SARIF outputs (measured ~2 MiB for an Opengrep full-catalogue report).
+pub const MAX_SARIF_BYTES: u64 = 64 * 1024 * 1024;
+
 // ── The subset bee reads (data-model.md §Scanner Report) ─────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -387,9 +393,41 @@ pub struct SarifArgs {
 /// should never bite; if it ever did, a cut array fails to parse *entirely* and the scan reads as
 /// empty, whereas a cut stream of lines costs only the last record. The failure mode this feature
 /// exists to prevent deserves two independent defences.
+fn read_bounded_report(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("report {} is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SARIF_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_SARIF_BYTES {
+        return Err(format!(
+            "report {} exceeds the {} byte limit",
+            path.display(),
+            MAX_SARIF_BYTES
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("report {} is not valid UTF-8: {e}", path.display()))
+}
+
 pub fn run_worker(args: &SarifArgs) -> Result<(), String> {
-    let raw = std::fs::read_to_string(&args.report)
-        .map_err(|e| format!("cannot read {}: {e}", args.report.display()))?;
+    let raw = read_bounded_report(&args.report)?;
     let outcome = normalise(&raw, &args.source, args.limit)?;
 
     // The header line carries what the findings cannot: whether the scan ran at all, and whether the
@@ -545,5 +583,24 @@ mod tests {
             "locations":[{"physicalLocation":{"artifactLocation":{"uri":"./src/a.py"}}}]}]}]}"#;
         let out = normalise(report, "opengrep", 10).unwrap();
         assert_eq!(out.findings[0].path, "src/a.py");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_refuses_symlinked_report_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real.sarif");
+        std::fs::write(
+            &target,
+            r#"{"runs":[{"invocations":[{"executionSuccessful":true}],"results":[]}]}"#,
+        )
+        .unwrap();
+        let link = tmp.path().join("link.sarif");
+        symlink(&target, &link).unwrap();
+
+        let err = read_bounded_report(&link).expect_err("symlink report must be refused");
+        assert!(err.contains("cannot read"), "{err}");
     }
 }

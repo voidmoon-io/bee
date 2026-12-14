@@ -140,19 +140,35 @@ impl ScannerAdapter for CodeQl {
                 .bundle_version
                 .clone()
                 .unwrap_or_else(|| UNPINNED.to_string());
-            if !bundle.exists() {
-                return Err(UnavailableReason::BundleMismatch {
-                    expected,
-                    found: None,
-                });
-            }
-            if !grant.path.starts_with(bundle) {
+            let canon_bundle = match std::fs::canonicalize(bundle) {
+                Ok(p) if p.is_dir() => p,
+                _ => {
+                    return Err(UnavailableReason::BundleMismatch {
+                        expected,
+                        found: None,
+                    });
+                }
+            };
+            let canon_path = match std::fs::canonicalize(&grant.path) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(UnavailableReason::BundleMismatch {
+                        expected,
+                        found: Some(format!(
+                            "cannot canonicalise granted binary {}",
+                            grant.path.display()
+                        )),
+                    });
+                }
+            };
+            if !canon_path.starts_with(&canon_bundle) {
                 return Err(UnavailableReason::BundleMismatch {
                     expected,
                     found: Some(format!(
-                        "the granted binary {} is not inside the configured bundle {}",
+                        "the granted binary {} (resolved to {}) is not inside the configured bundle {}",
                         grant.path.display(),
-                        bundle.display()
+                        canon_path.display(),
+                        canon_bundle.display()
                     )),
                 });
             }

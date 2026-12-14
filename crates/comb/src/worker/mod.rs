@@ -572,12 +572,18 @@ async fn send_one(
             refused(&mut rec, r);
             None
         }
-        Ok(()) => match scope.resolve_checked(&raw.host, raw.port, worker).await {
-            Err(r) => {
-                refused(&mut rec, r);
+        Ok(()) => match raw::validate_single_request(&bytes) {
+            Err(reason) => {
+                rec.outcome = Outcome::Failed { reason };
                 None
             }
-            Ok(a) => Some(a),
+            Ok(()) => match scope.resolve_checked(&raw.host, raw.port, worker).await {
+                Err(r) => {
+                    refused(&mut rec, r);
+                    None
+                }
+                Ok(a) => Some(a),
+            },
         },
     };
     let mut resp_head = Vec::new();
@@ -618,6 +624,9 @@ async fn send_one(
             Err(e) => rec.outcome = Outcome::Failed { reason: e },
         }
     }
+    let cap = worker.max_body() as usize;
+    let req_body_rec = req_body[..req_body.len().min(cap)].to_vec();
+    rec.req_truncated = req_body.len() > cap;
     let end = match &rec.outcome {
         Outcome::Refused { .. } => SendEnd::Refused,
         Outcome::Failed { .. } => SendEnd::Failed,
@@ -625,7 +634,7 @@ async fn send_one(
     };
     worker.emit(
         FromWorker::Exchange(rec),
-        vec![req_head.to_vec(), req_body.to_vec(), resp_head, resp_body],
+        vec![req_head.to_vec(), req_body_rec, resp_head, resp_body],
     );
     end
 }

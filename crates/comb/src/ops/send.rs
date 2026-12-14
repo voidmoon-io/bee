@@ -187,9 +187,9 @@ fn build(r: StructuredRequest) -> Result<(RawTarget, Vec<u8>), String> {
         {
             return Err(format!("invalid header name {k:?}"));
         }
-        if v.bytes().any(|b| b == b'\r' || b == b'\n') {
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
             return Err(format!(
-                "header {k} contains a line break; use `raw` to send that"
+                "header {k} contains a line break or NUL; use `raw` to send that"
             ));
         }
     }
@@ -212,6 +212,12 @@ fn build(r: StructuredRequest) -> Result<(RawTarget, Vec<u8>), String> {
 
 /// `http(s)://host[:port][/path?query]` → target, origin-form, and the authority for `Host`.
 fn split_url(url: &str) -> Result<(RawTarget, String, String), String> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("url may not contain whitespace or control characters".into());
+    }
     let (scheme, rest) = url
         .split_once("://")
         .ok_or("url needs a scheme (http:// or https://)")?;
@@ -301,10 +307,12 @@ fn resolve_location(loc: &str, from: &RawTarget) -> Result<String, String> {
     } else if loc.starts_with("//") {
         Ok(format!("{}:{loc}", from.scheme))
     } else if loc.starts_with('/') {
-        Ok(format!(
-            "{}://{}:{}{loc}",
-            from.scheme, from.host, from.port
-        ))
+        let host = if from.host.contains(':') && !from.host.starts_with('[') {
+            format!("[{}]", from.host)
+        } else {
+            from.host.clone()
+        };
+        Ok(format!("{}://{host}:{}{loc}", from.scheme, from.port))
     } else {
         Err(format!("relative Location `{loc}` is not followed"))
     }
@@ -430,6 +438,15 @@ mod tests {
     fn header_injection_is_refused_in_structured_form() {
         assert!(build_request(req("GET", "http://a.test/", &[("X", "a\r\nY: b")], "")).is_err());
         assert!(build_request(req("GET", "ftp://a.test/", &[], "")).is_err());
+        // URL whitespace / CRLF injection (pipelining / request-line smuggling) must be rejected.
+        assert!(build_request(req(
+            "GET",
+            "http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\nDELETE / HTTP/1.1",
+            &[],
+            ""
+        ))
+        .is_err());
+        assert!(build_request(req("GET", "http://a.test/a b", &[], "")).is_err());
     }
 
     #[test]
@@ -448,6 +465,16 @@ mod tests {
         assert_eq!(r("//b.test/x").unwrap(), "https://b.test/x");
         assert!(r("next/page").is_err());
         assert!(r("page?u=http://x").is_err());
+
+        let from_v6 = RawTarget {
+            scheme: "http".into(),
+            host: "::1".into(),
+            port: 8080,
+        };
+        assert_eq!(
+            resolve_location("/login", &from_v6).unwrap(),
+            "http://[::1]:8080/login"
+        );
     }
 
     #[test]

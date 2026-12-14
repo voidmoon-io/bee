@@ -226,15 +226,19 @@ impl ParseError {
 
     /// The error with the query's offending line and a caret under the span.
     pub fn render(&self, query: &str) -> String {
-        let start = self.span.start.min(query.len());
+        let mut start = self.span.start.min(query.len());
+        while start > 0 && !query.is_char_boundary(start) {
+            start -= 1;
+        }
         let line_start = query[..start].rfind('\n').map_or(0, |i| i + 1);
         let line_end = query[start..].find('\n').map_or(query.len(), |i| start + i);
         let line = &query[line_start..line_end];
         let col = query[line_start..start].chars().count();
-        let width = query[start..self.span.end.clamp(start, line_end)]
-            .chars()
-            .count()
-            .max(1);
+        let mut end = self.span.end.clamp(start, line_end);
+        while end < line_end && !query.is_char_boundary(end) {
+            end += 1;
+        }
+        let width = query[start..end].chars().count().max(1);
         format!(
             "{}\n  {line}\n  {}{}",
             self.message,
@@ -251,3 +255,17 @@ impl std::fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn parse_error_render_clamps_mid_utf8_spans_without_panicking() {
+        let mut q = "a".repeat(MAX_QUERY_LEN - 1);
+        q.push_str("éé");
+        let err = parse(&q).unwrap_err();
+        let rendered = err.render(&q);
+        assert!(rendered.contains("longer than"), "{rendered}");
+    }
+}

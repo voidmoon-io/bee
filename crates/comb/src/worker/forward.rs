@@ -294,7 +294,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> I
 async fn relay(
     worker: Arc<Worker>,
     caller: Caller,
-    upstream: Upstream,
+    mut upstream: Upstream,
     host: String,
     port: u16,
     host_header: String,
@@ -419,23 +419,27 @@ async fn relay(
         head: &req_head,
         body: &body,
     });
+    let cap = worker.max_body() as usize;
     let mut to_apply: Option<(Vec<String>, Vec<Edit>)> = None;
+    let mut was_held = false;
     match verdict {
         Verdict::Pass => {}
         Verdict::Modify { rule_ids, edits } => to_apply = Some((rule_ids, edits)),
         Verdict::Drop { rule_id } => {
+            rec.req_truncated = body.len() > cap;
             return dropped(
                 &worker,
                 &ctx,
                 rec,
                 req_head,
-                body.to_vec(),
+                body[..body.len().min(cap)].to_vec(),
                 &rule_id,
                 t0,
                 "drop",
-            )
+            );
         }
         Verdict::Hold { rule_id, timeout } => {
+            was_held = true;
             let (hold_id, rx) = worker.rules.hold();
             let deadline = crate::control::format_ts(
                 time::OffsetDateTime::now_utc() + time::Duration::seconds(timeout.as_secs() as i64),
@@ -501,25 +505,32 @@ async fn relay(
                     };
                     worker.refuse(&r, Some(&ctx.call_id));
                     rec.outcome = Outcome::Refused { kind: r.kind };
+                    rec.req_truncated = body.len() > cap;
                     rec.timing.total_ms = Some(t0.elapsed().as_millis() as u64);
                     worker.emit(
                         FromWorker::Exchange(rec),
-                        vec![req_head, body.to_vec(), Vec::new(), Vec::new()],
+                        vec![
+                            req_head,
+                            body[..body.len().min(cap)].to_vec(),
+                            Vec::new(),
+                            Vec::new(),
+                        ],
                     );
                     return bad_credential_response(&r);
                 }
                 Some(HoldEnd::Decided(HoldDecision::Forward)) => {}
                 Some(HoldEnd::Decided(HoldDecision::Drop)) => {
+                    rec.req_truncated = body.len() > cap;
                     return dropped(
                         &worker,
                         &ctx,
                         rec,
                         req_head,
-                        body.to_vec(),
+                        body[..body.len().min(cap)].to_vec(),
                         &rule_id,
                         t0,
                         "drop_held",
-                    )
+                    );
                 }
                 Some(HoldEnd::Decided(HoldDecision::ForwardEdited(e))) => {
                     to_apply = Some((Vec::new(), e))
@@ -556,11 +567,14 @@ async fn relay(
         // sending `DELETE` itself.
         let scope = worker.scope();
         if let Err(r) = scope
-            .check_host_header(
-                &super::raw::request_authorities(&whole),
-                &rec.host,
-                rec.port,
-            )
+            .check_testable(&rec.host, rec.port)
+            .and_then(|_| {
+                scope.check_host_header(
+                    &super::raw::request_authorities(&whole),
+                    &rec.host,
+                    rec.port,
+                )
+            })
             .and_then(|_| {
                 let (method, _) = super::raw::request_line(&whole);
                 scope.check_method(method.as_deref(), &rec.host, rec.port)
@@ -575,7 +589,18 @@ async fn relay(
                 &format!("bee proxy: an intercept rule produced an invalid request: {e}\n"),
             );
         }
-        original = Some((std::mem::replace(&mut req_head, h), body.to_vec()));
+        rec.method = Some(parts.method.to_string());
+        rec.target = Some(
+            parts
+                .uri
+                .path_and_query()
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_else(|| "/".into()),
+        );
+        original = Some((
+            std::mem::replace(&mut req_head, h),
+            body[..body.len().min(cap)].to_vec(),
+        ));
         body = Bytes::from(b);
         rec.req_bytes = body.len() as u64;
         rec.has_original = true;
@@ -591,7 +616,63 @@ async fn relay(
         rec.origin.rule_ids.extend(rule_ids);
     }
 
-    let cap = worker.max_body() as usize;
+    // A held request may outlive a scope narrowing or lease expiry: re-verify scope, method,
+    // Host/target authorities, and DNS resolution against the current scope before connecting.
+    if was_held {
+        let scope = worker.scope();
+        let recheck = scope
+            .check_testable(&rec.host, rec.port)
+            .and_then(|_| {
+                scope.check_host_header(
+                    &super::raw::request_authorities(&req_head),
+                    &rec.host,
+                    rec.port,
+                )
+            })
+            .and_then(|_| scope.check_method(rec.method.as_deref(), &rec.host, rec.port));
+        let fresh_addr = match recheck {
+            Ok(()) => {
+                scope
+                    .resolve_checked(&rec.host, rec.port, worker.as_ref())
+                    .await
+            }
+            Err(r) => Err(r),
+        };
+        match fresh_addr {
+            Ok(addr) => match &mut upstream {
+                Upstream::Plain(a) => *a = addr,
+                Upstream::Tls {
+                    addr: a,
+                    sni,
+                    insecure,
+                } => {
+                    *a = addr;
+                    *insecure = scope.is_insecure_upstream(&rec.host);
+                    rec.tls = TlsInfo::Inspected {
+                        sni: sni.clone(),
+                        upstream_verified: !*insecure,
+                    };
+                }
+            },
+            Err(r) => {
+                worker.refuse(&r, Some(&ctx.call_id));
+                rec.outcome = Outcome::Refused { kind: r.kind };
+                rec.req_truncated = body.len() > cap;
+                rec.timing.total_ms = Some(t0.elapsed().as_millis() as u64);
+                worker.emit(
+                    FromWorker::Exchange(rec),
+                    vec![
+                        req_head,
+                        body[..body.len().min(cap)].to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                    ],
+                );
+                return refusal_response(&r);
+            }
+        }
+    }
+
     let req_body_rec = body[..body.len().min(cap)].to_vec();
     rec.req_truncated = body.len() > cap;
 

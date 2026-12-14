@@ -92,7 +92,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 # NOT `rust-version.workspace = true` (which is 1.85, kept for the embeddable core crates).
-# psychoscript 0.8 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, Monty 1.4's 1.96, and
+# psychoscript 0.8 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, Monty 1.7's 1.98, and
 # ast-grep's 1.88. Cargo cannot express a per-feature floor, so embedders of
 # bee-core/bee-common/bee-userspace keep 1.85 while operators building this binary need 1.99.1.
 rust-version = "1.99.1"
@@ -121,7 +121,7 @@ decisions = []
 # trigger and workflow scripts, and for resuming `monty-*` durable checkpoints. Default-off: without
 # it the binary has no Monty dependency and keeps the system allocator; a Python script is refused
 # with a message naming this feature.
-legacy-python = ["dep:monty", "dep:monty-types", "dep:monty-alloc", "dep:postcard"]
+legacy-python = ["dep:monty", "dep:monty-types", "dep:monty-alloc"]
 # Scoped read-only HTTP fetch tool (`bee fetch-worker`).
 fetch = []
 # Operator-enabled external CLI second-opinion tool (`consult`).
@@ -302,10 +302,9 @@ bstr = "1"
 # terminal backend (research D2/D3).
 psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
 bashkit = { version = "0.24.0", default-features = false, features = ["jq"], optional = true }
-monty = { version = "=1.4.0", optional = true }
-monty-types = { version = "=1.4.0", optional = true }
-monty-alloc = { version = "=1.4.0", features = ["exit-code"], optional = true }
-postcard = { version = "1", features = ["alloc"], optional = true }
+monty = { version = "=1.7.0", optional = true }
+monty-types = { version = "=1.7.0", optional = true }
+monty-alloc = { version = "=1.7.0", features = ["exit-code"], optional = true }
 ratatui = { version = "0.30", default-features = false }
 
 # Full-screen TUI backend (008-grid-tui). All optional + gated by the `tui` feature above so the

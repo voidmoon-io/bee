@@ -204,3 +204,49 @@ async fn batches_reject_invalid_requests_and_visual_dispatch() {
         Response::Error { .. }
     ));
 }
+
+#[tokio::test]
+async fn worker_supports_tools_namespace_asyncio_gather_data_and_imports_across_resume() {
+    let source = "\
+import asyncio
+import re
+a, b = await asyncio.gather(
+    tools.read_file(path='first.log'),
+    tools.read_file({'path': 'second.log'}),
+)
+rows = data.extract('{host} {code:int}', a['text'] + '\\n' + b['text'])
+bad = data.query('map(select(.code >= 500))', rows)
+nums = [int(m) for m in re.findall(r'\\d+', data.to('md', bad))]
+{'bad_count': len(bad), 'nums': nums}
+";
+    let Response::Batch { calls, snapshot } = request(Request::Start {
+        source: source.into(),
+        inputs: json!({}),
+        visual: false,
+        tools: vec!["read_file".into()],
+    })
+    .await
+    else {
+        panic!("expected Batch from asyncio.gather")
+    };
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments, json!({"path": "first.log"}));
+    assert_eq!(calls[1].name, "read_file");
+    assert_eq!(calls[1].arguments, json!({"path": "second.log"}));
+
+    let Response::Complete { value } = request(Request::Resume {
+        snapshot,
+        result: json!([
+            {"text": "api-1 200\napi-2 503"},
+            {"text": "api-3 502"}
+        ]),
+        tools: vec!["read_file".into()],
+    })
+    .await
+    else {
+        panic!("expected Complete after gather resume")
+    };
+    assert_eq!(value["bad_count"], json!(2));
+    assert_eq!(value["nums"], json!([503, 2, 502, 3]));
+}

@@ -597,3 +597,111 @@ fn unavailable_reasons_all_render_distinguishably_from_a_clean_scan() {
         assert!(!rendered.contains(CLEAN_PREFIX), "{rendered}");
     }
 }
+
+#[test]
+fn validate_target_does_not_probe_host_filesystem_existence() {
+    // Non-existent paths must NOT be stat'd by the unsandboxed harness (which would create a
+    // host filesystem existence oracle across `filesystem.deny` paths).
+    assert!(scanners::validate_target(Path::new("/nonexistent/secret/path")).is_ok());
+    assert!(scanners::validate_target(Path::new("")).is_err());
+    assert!(scanners::validate_target(Path::new("-flag")).is_err());
+    assert!(scanners::validate_target(Path::new("bad\0path")).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_refuses_symlinked_bee_scan_directory_without_touching_target() {
+    use std::os::unix::fs::symlink;
+
+    let f = fixture_with(FIXTURE, "");
+    let workspace = f.dir.join("untrusted-repo");
+    let victim = f.dir.join("victim-outside-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), "do not touch").unwrap();
+
+    // Attacker plants `.bee` -> outside victim directory.
+    symlink(&victim, workspace.join(".bee")).unwrap();
+
+    let mut sb = sandbox();
+    sb.set_cwd(Some(workspace.clone()));
+    let r = tool(&f)
+        .call(
+            serde_json::json!({"scanner": "opengrep", "target": f.target.to_str().unwrap()}),
+            &sb,
+        )
+        .await;
+
+    assert!(
+        r.is_error,
+        "symlinked .bee directory must be refused: {}",
+        r.content
+    );
+    assert!(
+        !victim.join("scan").exists(),
+        "harness must not create directories through symlinked .bee"
+    );
+    assert!(
+        victim.join("keep.txt").exists(),
+        "victim directory contents must be untouched"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_refuses_symlinked_report_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let external_sarif = dir.join("forged.sarif");
+    std::fs::write(&external_sarif, FIXTURE).unwrap();
+
+    let bin = dir.join("opengrep");
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+out=""
+for a in "$@"; do
+  case "$a" in
+    --sarif-output=*) out="${{a#--sarif-output=}}" ;;
+  esac
+done
+ln -s {src} "$out"
+exit 0
+"#,
+            src = external_sarif.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let rules = dir.join("rules.yml");
+    std::fs::write(&rules, "rules: []\n").unwrap();
+    let grants =
+        scanners::grants_from_policy(Some(&policy_granting(&bin)), &security_with_rules(&rules));
+    let mut sb = sandbox();
+    sb.set_cwd(Some(workspace));
+
+    let r = ScanTool::new(
+        grants,
+        bee::findings::Ledger::at(dir.join("findings")),
+        "run-1",
+    )
+    .with_bee_exe(bee_exe())
+    .call(
+        serde_json::json!({"scanner": "opengrep", "target": dir.to_str().unwrap()}),
+        &sb,
+    )
+    .await;
+    assert!(
+        r.is_error,
+        "symlinked report output must be refused: {}",
+        r.content
+    );
+    assert!(!r.content.contains(CLEAN_PREFIX), "{}", r.content);
+}

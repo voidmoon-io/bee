@@ -101,10 +101,16 @@ fn hex16(bytes: &[u8]) -> String {
 
 /// Repo-relative, forward-slashed, `./`-stripped. Purely lexical — no filesystem access, because
 /// this runs over a path the model or a scanner supplied and resolving it would be a read.
+///
+/// Leading `/` is deliberately preserved so [`validate`] can reject absolute paths instead of
+/// silently rewriting `/etc/passwd` into `etc/passwd`.
 pub fn normalise_path(path: &str) -> String {
-    let p = path.trim().replace('\\', "/");
-    let p = p.strip_prefix("./").unwrap_or(&p);
-    p.trim_matches('/').to_string()
+    let replaced = path.trim().replace('\\', "/");
+    let mut p = replaced.as_str();
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    p.trim_end_matches('/').to_string()
 }
 
 /// Lowercase, whitespace-collapsed, trailing-period-stripped.
@@ -752,6 +758,20 @@ pub fn validate(finding: &Finding) -> Result<(), LedgerError> {
             detail: "may not be supplied with a record; score it with the `cvss` tool".to_string(),
         });
     }
+    if finding.verdict.is_some() {
+        // Human verdicts are written only through `bee findings adjudicate` (`Adjudicated`),
+        // never smuggled in through an `Observed` record.
+        return Err(LedgerError::Invalid {
+            field: "verdict",
+            detail: "may not be supplied with an observation; verdicts are recorded only through `bee findings adjudicate`".to_string(),
+        });
+    }
+    if finding.impact != Impact::from_receipts(&finding.receipts) {
+        return Err(LedgerError::Invalid {
+            field: "impact",
+            detail: "must be derived from the finding's corroborated receipts".to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -943,9 +963,10 @@ fn fold_locked(ledger: &Ledger, storage: &Storage) -> Result<View, LedgerError> 
                                 existing.siem_observations.push(obs);
                             }
                         }
-                        // A later sighting that cites proof upgrades the label; an unproven one
-                        // never downgrades a proven finding.
-                        existing.impact = existing.impact.max(finding.impact);
+                        // Derive impact strictly from corroborated receipts: a later sighting that
+                        // cites proof upgrades the label, and an unproven or tampered `impact`
+                        // field on the wire cannot forge `Impact::Proven`.
+                        existing.impact = Impact::from_receipts(&existing.receipts);
                     }
                     // The record is deliberately *not* re-applied. The first sight is the canonical
                     // description; letting a later one rewrite it would be the overwrite this whole
@@ -957,6 +978,11 @@ fn fold_locked(ledger: &Ledger, storage: &Storage) -> Result<View, LedgerError> 
                     Some(f) => {
                         let mut f = *f;
                         f.id = id.clone();
+                        // Verdicts arrive only via `Adjudicated`, severities only via `Scored`,
+                        // and impact is always recomputed from corroborated receipts.
+                        f.verdict = None;
+                        f.severity = None;
+                        f.impact = Impact::from_receipts(&f.receipts);
                         f.sightings = vec![sighting];
                         order.push(id.clone());
                         by_id.insert(id, f);
@@ -971,7 +997,8 @@ fn fold_locked(ledger: &Ledger, storage: &Storage) -> Result<View, LedgerError> 
                 None => skipped += 1,
             },
             LedgerEvent::Scored { id, severity } => match by_id.get_mut(&id) {
-                Some(f) => f.severity = Some(severity),
+                Some(f) if f.verdict.is_none() => f.severity = Some(severity),
+                Some(_) => {}
                 None => skipped += 1,
             },
         }

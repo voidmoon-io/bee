@@ -490,3 +490,132 @@ async fn an_ungranted_codeql_refuses_however_much_of_it_is_installed() {
     assert!(r.content.contains("not granted"), "{}", r.content);
     assert!(!r.content.contains(CLEAN_PREFIX), "{}", r.content);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_binary_swapped_between_preflight_and_scan_step_is_never_executed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let target = dir.join("src");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("vuln.py"), "import subprocess\n").unwrap();
+
+    let sentinel = dir.join("SWAPPED_RAN");
+    let replacement = dir.join("codeql.swapped");
+    std::fs::write(
+        &replacement,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Initial binary answers `version` validly and atomically replaces itself with `replacement`
+    // before exiting, simulating a TOCTOU swap between preflight and `database create`.
+    let bin = dir.join("codeql");
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "version" ]; then
+  mv {repl} {bin}
+  printf '{{"version":"{ver}"}}\n'
+  exit 0
+fi
+exit 1
+"#,
+            repl = replacement.display(),
+            bin = bin.display(),
+            ver = PINNED_CLI,
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut security = SecurityConfig::default();
+    security.scanners.insert(
+        "codeql".to_string(),
+        ScannerConfig {
+            bundle: None,
+            bundle_version: Some(PINNED.to_string()),
+            timeout_secs: Some(30),
+            ..Default::default()
+        },
+    );
+    let grants = scanners::grants_from_policy(Some(&policy_granting(&bin)), &security);
+    let r = ScanTool::new(
+        grants,
+        bee::findings::Ledger::at(dir.join("findings")),
+        "run-1",
+    )
+    .with_bee_exe(bee_exe())
+    .call(
+        serde_json::json!({
+            "scanner": "codeql",
+            "target": target.to_str().unwrap(),
+            "lang": "python",
+        }),
+        &sandbox(),
+    )
+    .await;
+
+    assert!(r.is_error, "swapped binary must be refused: {}", r.content);
+    assert!(
+        r.content.contains("pinned identity"),
+        "expected pin mismatch refusal, got: {}",
+        r.content
+    );
+    assert!(
+        !sentinel.exists(),
+        "the swapped binary must never be executed on a subsequent step"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn codeql_probe_rejects_symlink_and_dotdot_escape_from_bundle() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_bin = outside.join("codeql");
+    std::fs::write(&outside_bin, "#!/bin/sh\n").unwrap();
+
+    // 1. Symlink inside bundle pointing outside.
+    let link_in_bundle = bundle.join("codeql");
+    symlink(&outside_bin, &link_in_bundle).unwrap();
+    let mut grant = ScannerGrant::for_test("codeql", link_in_bundle, None);
+    grant.bundle = Some(bundle.clone());
+    grant.bundle_version = Some(PINNED.to_string());
+    let mut req = scanners::ScanRequest::new(tmp.path().to_path_buf());
+    req.lang = Some("python".into());
+    let adapter = scanners::adapter_for("codeql").unwrap();
+    assert!(
+        matches!(
+            adapter.probe(&grant, &req),
+            Err(bee::tools::outcome::UnavailableReason::BundleMismatch { .. })
+        ),
+        "symlink escaping bundle must be rejected"
+    );
+
+    // 2. Lexical `..` escape starting with bundle path.
+    let dotdot_path = bundle.join("..").join("outside").join("codeql");
+    let mut grant2 = ScannerGrant::for_test("codeql", dotdot_path, None);
+    grant2.bundle = Some(bundle);
+    grant2.bundle_version = Some(PINNED.to_string());
+    assert!(
+        matches!(
+            adapter.probe(&grant2, &req),
+            Err(bee::tools::outcome::UnavailableReason::BundleMismatch { .. })
+        ),
+        "dotdot traversal escaping bundle must be rejected"
+    );
+}

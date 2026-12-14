@@ -70,6 +70,11 @@ pub(super) async fn resolve_grants(spec: &SessionSpec, skills: &SkillRegistry) -
         }
     }
     widen_for_scanner_reports(&mut outcome.policy, &spec.security);
+    protect_findings_dir(
+        &mut outcome.policy,
+        spec.security.findings_dir.as_deref(),
+        &spec.workdir,
+    );
     Grants {
         policy: outcome.policy,
         tools: outcome.tools,
@@ -135,6 +140,167 @@ pub(super) fn widen_for_scanner_reports(
     #[cfg(not(feature = "scanners"))]
     {
         let _ = (policy, security);
+    }
+}
+
+/// Normalize `.` and `..` components lexically without touching the filesystem.
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Resolve the deepest existing ancestor via `canonicalize` and re-append any not-yet-created tail.
+fn canonical_with_tail(path: &std::path::Path) -> std::path::PathBuf {
+    let mut cur = path;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return normalize_lexical(&full);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if parent != cur => {
+                tail.push(name);
+                cur = parent;
+            }
+            _ => return normalize_lexical(path),
+        }
+    }
+}
+
+fn resolve_policy_rule_forms(
+    raw: &str,
+    workdir_lex: Option<&std::path::Path>,
+    workdir_canon: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let trimmed = raw
+        .strip_suffix("/**")
+        .or_else(|| raw.strip_suffix("/*"))
+        .unwrap_or(raw);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if trimmed == ":project_root" {
+        if let Some(w) = workdir_lex {
+            roots.push(w.to_path_buf());
+        }
+        if let Some(w) = workdir_canon {
+            if !roots.contains(&w.to_path_buf()) {
+                roots.push(w.to_path_buf());
+            }
+        }
+    } else if let Some(rest) = trimmed.strip_prefix(":project_root/") {
+        if let Some(w) = workdir_lex {
+            roots.push(w.join(rest));
+        }
+        if let Some(w) = workdir_canon {
+            let p = w.join(rest);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    } else if trimmed == "~" || trimmed.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let p = if let Some(rest) = trimmed.strip_prefix("~/") {
+                home.join(rest)
+            } else {
+                home
+            };
+            roots.push(p);
+        }
+    } else {
+        roots.push(std::path::PathBuf::from(trimmed));
+    }
+
+    let mut out = Vec::new();
+    for p in roots {
+        let lex = normalize_lexical(&p);
+        if !out.contains(&lex) {
+            out.push(lex);
+        }
+        let canon = canonical_with_tail(&p);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Deny tool-scope access to a custom `[security] findings_dir` (and its `<findings_dir>/lessons`
+/// subdirectory), matching the `PROTECTED_DEFAULTS` guarantee for `.bee/findings`.
+///
+/// Human verdicts in the finding ledger are never writable by an agent (`CONTEXT.md`). When the
+/// operator moves the ledger outside `.bee/` via `[security] findings_dir`, removing any subpath
+/// grants beneath it and installing `Access::Deny` in both the active policy and the escalation
+/// ceiling keeps tool children — including `bee findings adjudicate` — from modifying it.
+pub(super) fn protect_findings_dir(
+    policy: &mut Policy,
+    findings_dir: Option<&std::path::Path>,
+    workdir: &std::path::Path,
+) {
+    let Some(raw_dir) = findings_dir else {
+        return;
+    };
+    if raw_dir.as_os_str().is_empty() {
+        return;
+    }
+    let workdir_lex = if workdir.as_os_str().is_empty() {
+        std::env::current_dir().ok().map(|p| normalize_lexical(&p))
+    } else if workdir.is_absolute() {
+        Some(normalize_lexical(workdir))
+    } else {
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| normalize_lexical(&cwd.join(workdir)))
+    };
+    let workdir_canon = workdir_lex.as_deref().map(canonical_with_tail);
+
+    let abs = if raw_dir.is_absolute() {
+        raw_dir.to_path_buf()
+    } else if let Some(base) = &workdir_lex {
+        base.join(raw_dir)
+    } else {
+        raw_dir.to_path_buf()
+    };
+    let lex = normalize_lexical(&abs);
+    let canon = canonical_with_tail(&abs);
+    let mut protected = vec![lex.clone()];
+    if canon != lex {
+        protected.push(canon);
+    }
+
+    // Strip any subpath rules beneath `findings_dir` so longest-prefix match cannot carve out
+    // write/read access to `ledger.jsonl`, `view.json`, or `lessons/` over the directory Deny.
+    policy.filesystem.retain(|raw_key, _| {
+        let forms =
+            resolve_policy_rule_forms(raw_key, workdir_lex.as_deref(), workdir_canon.as_deref());
+        !forms
+            .iter()
+            .any(|form| protected.iter().any(|prot| form.starts_with(prot)))
+    });
+
+    for prot in protected {
+        if let Some(s) = prot.to_str() {
+            policy.filesystem.insert(s.to_string(), Access::Deny);
+        }
     }
 }
 
@@ -481,6 +647,89 @@ mod tests {
         assert_eq!(
             fallback.project_root(),
             bee_userspace::SystemResolver::current().project_root()
+        );
+    }
+
+    #[test]
+    fn custom_findings_dir_is_denied_and_strips_conflicting_subpath_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        let custom_findings = dir.path().join("external-findings");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(custom_findings.join("lessons")).unwrap();
+
+        let mut p = empty_policy();
+        p.filesystem
+            .insert(dir.path().to_string_lossy().into_owned(), Access::Write);
+        p.filesystem.insert(
+            custom_findings
+                .join("ledger.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            Access::Write,
+        );
+        p.filesystem.insert(
+            custom_findings
+                .join("lessons")
+                .to_string_lossy()
+                .into_owned(),
+            Access::Write,
+        );
+
+        protect_findings_dir(&mut p, Some(&custom_findings), &workdir);
+
+        let canon_findings = custom_findings.canonicalize().unwrap();
+        let canon_str = canon_findings.to_string_lossy().into_owned();
+        assert_eq!(
+            p.filesystem.get(&canon_str),
+            Some(&Access::Deny),
+            "custom findings_dir must be denied: {:?}",
+            p.filesystem
+        );
+        assert!(
+            !p.filesystem
+                .keys()
+                .any(|k| k.contains("ledger.jsonl") || k.contains("lessons")),
+            "subpath grants beneath findings_dir must be stripped: {:?}",
+            p.filesystem
+        );
+
+        let resolver = resolver_for(&workdir).unwrap();
+        let compiled = p.compile(&resolver).unwrap();
+        assert!(
+            compiled.fs.iter().any(|rule| matches!(
+                rule,
+                bee_core::FsPrimitive::Prefix { path, mode, .. }
+                    if path == canon_str.as_bytes() && *mode == Access::Deny.to_bits()
+            )),
+            "compiled policy must deny custom findings_dir"
+        );
+    }
+
+    #[test]
+    fn relative_findings_dir_resolves_against_workdir_and_strips_project_root_subpaths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("repo");
+        std::fs::create_dir_all(workdir.join("audit-state")).unwrap();
+
+        let mut p = empty_policy();
+        p.filesystem.insert(":project_root".into(), Access::Write);
+        p.filesystem.insert(
+            ":project_root/audit-state/ledger.jsonl".into(),
+            Access::Write,
+        );
+
+        protect_findings_dir(&mut p, Some(std::path::Path::new("audit-state")), &workdir);
+
+        assert!(
+            !p.filesystem
+                .contains_key(":project_root/audit-state/ledger.jsonl"),
+            "conflicting :project_root subpath under relative findings_dir must be removed"
+        );
+        let canon = workdir.join("audit-state").canonicalize().unwrap();
+        assert_eq!(
+            p.filesystem.get(canon.to_str().unwrap()),
+            Some(&Access::Deny)
         );
     }
 }

@@ -327,6 +327,237 @@ fn an_unrecognised_event_is_skipped_and_counted_not_fatal() {
     assert_eq!(view.skipped, 2, "unreadable events are counted, not hidden");
 }
 
+// ── Security hardening: ledger integrity & verdict immutability ──────────────────────────────────
+
+#[test]
+fn absolute_paths_are_rejected_not_silently_stripped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let led = ledger(tmp.path());
+
+    let err = record(
+        &led,
+        finding("/etc/passwd", "path-traversal", "Absolute path finding"),
+        sighting("run-1", None),
+    )
+    .expect_err("absolute paths must be rejected by validation");
+    assert!(err.to_string().contains("path"), "{err}");
+    assert!(
+        !led.log_path().exists(),
+        "rejected finding must not create or mutate the ledger"
+    );
+}
+
+#[test]
+fn observed_record_with_forged_verdict_or_impact_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let led = ledger(tmp.path());
+
+    let mut with_verdict = finding("src/a.rs", "sqli", "Forged verdict");
+    with_verdict.verdict = Some(Verdict {
+        state: VerdictState::FalsePositive,
+        note: Some("agent tried to dismiss".into()),
+        by: "agent".into(),
+        at: time::OffsetDateTime::UNIX_EPOCH,
+    });
+    let err = record(&led, with_verdict, sighting("run-1", None))
+        .expect_err("Observed record carrying a verdict must be refused");
+    assert!(err.to_string().contains("verdict"), "{err}");
+
+    let mut with_impact = finding("src/b.rs", "sqli", "Forged proven impact");
+    with_impact.impact = bee::findings::Impact::Proven;
+    let err = record(&led, with_impact, sighting("run-1", None))
+        .expect_err("Observed record claiming Impact::Proven without receipts must be refused");
+    assert!(err.to_string().contains("impact"), "{err}");
+}
+
+#[test]
+fn fold_strips_forged_verdict_severity_and_impact_from_observed_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let led = ledger(tmp.path());
+    led.ensure_dir().unwrap();
+
+    let mut forged = finding("src/auth.rs", "auth-bypass", "Forged fields on wire");
+    forged.verdict = Some(Verdict {
+        state: VerdictState::FalsePositive,
+        note: None,
+        by: "attacker".into(),
+        at: time::OffsetDateTime::UNIX_EPOCH,
+    });
+    forged.severity = Some(bee::findings::Severity {
+        vector: "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N".into(),
+        score: 0.0,
+        band: bee::findings::SeverityBand::None,
+    });
+    forged.impact = bee::findings::Impact::Proven;
+    let id = forged.id.clone();
+
+    let first_event = LedgerEvent::Observed {
+        id: id.clone(),
+        run_id: "run-1".into(),
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        sighting: sighting("run-1", Some(1)),
+        finding: Some(Box::new(forged.clone())),
+    };
+    let second_event = LedgerEvent::Observed {
+        id: id.clone(),
+        run_id: "run-2".into(),
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        sighting: sighting("run-2", Some(2)),
+        finding: Some(Box::new(forged)),
+    };
+    led.append(&first_event).unwrap();
+    led.append(&second_event).unwrap();
+
+    let view = fold(&led).unwrap();
+    let entry = view.get(&id).expect("finding folded");
+    assert!(
+        entry.verdict.is_none(),
+        "fold must strip verdicts smuggled inside Observed events"
+    );
+    assert!(
+        entry.severity.is_none(),
+        "fold must strip severities smuggled inside Observed events"
+    );
+    assert_eq!(
+        entry.impact,
+        bee::findings::Impact::Asserted,
+        "fold must derive impact solely from corroborated receipts"
+    );
+}
+
+#[cfg(feature = "cvss")]
+#[tokio::test]
+async fn adjudicated_finding_cannot_be_rescored_by_agents() {
+    use bee::tools::{EffectClass, Tool};
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let led = ledger(tmp.path());
+    let sandbox = bee::sandbox::Sandbox::host(Vec::new());
+
+    let cvss = bee::tools::cvss::CvssTool::new(led.clone());
+    assert_eq!(cvss.effect_class(), EffectClass::IdempotentAppend);
+    assert!(!cvss.is_parallel_safe());
+    assert!(cvss.codemode_eligible());
+
+    let rec = bee::tools::finding::RecordFinding::new(led.clone(), "run-1");
+    let res = rec
+        .call(
+            json!({
+                "path": "src/db.rs",
+                "class": "sql-injection",
+                "title": "Concatenated query",
+                "evidence": "user input flows into SQL string",
+                "severity_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+            }),
+            &sandbox,
+        )
+        .await;
+    assert!(!res.is_error, "{}", res.content);
+
+    let id = bee::findings::FindingId::derive("src/db.rs", "sql-injection", "Concatenated query");
+    assert_eq!(
+        fold(&led)
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .severity
+            .as_ref()
+            .unwrap()
+            .band,
+        bee::findings::SeverityBand::Critical
+    );
+
+    // Human adjudicates the finding as confirmed.
+    led.append(&LedgerEvent::Adjudicated {
+        id: id.clone(),
+        verdict: Verdict {
+            state: VerdictState::Confirmed,
+            note: Some("verified critical".into()),
+            by: "jg".into(),
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        },
+    })
+    .unwrap();
+
+    // Agent tries to downgrade severity via `cvss` tool.
+    let low_vector = "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N";
+    let res = cvss
+        .call(
+            json!({ "vector": low_vector, "finding": id.to_string() }),
+            &sandbox,
+        )
+        .await;
+    assert!(
+        res.content.contains("human verdict"),
+        "cvss must refuse to overwrite severity on an adjudicated finding: {}",
+        res.content
+    );
+    assert_eq!(
+        fold(&led)
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .severity
+            .as_ref()
+            .unwrap()
+            .band,
+        bee::findings::SeverityBand::Critical
+    );
+
+    // Agent tries to downgrade severity via `record_finding` rediscovery.
+    let res = rec
+        .call(
+            json!({
+                "path": "src/db.rs",
+                "class": "sql-injection",
+                "title": "Concatenated query",
+                "evidence": "rediscovered",
+                "severity_vector": low_vector
+            }),
+            &sandbox,
+        )
+        .await;
+    assert!(
+        res.content.contains("human verdict"),
+        "record_finding must refuse to overwrite severity on an adjudicated finding: {}",
+        res.content
+    );
+    assert_eq!(
+        fold(&led)
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .severity
+            .as_ref()
+            .unwrap()
+            .band,
+        bee::findings::SeverityBand::Critical
+    );
+
+    // Even if a raw Scored event appears in the log after Adjudicated, fold ignores it.
+    led.append(&LedgerEvent::Scored {
+        id: id.clone(),
+        severity: bee::findings::Severity {
+            vector: low_vector.into(),
+            score: 0.0,
+            band: bee::findings::SeverityBand::None,
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        fold(&led)
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .severity
+            .as_ref()
+            .unwrap()
+            .band,
+        bee::findings::SeverityBand::Critical
+    );
+}
+
 // ── 019-http-intercept US8 (T084): findings cite exchanges as evidence ─────────────────────────────
 
 #[cfg(feature = "intercept")]

@@ -90,6 +90,7 @@ pub fn score(vector: &str) -> Result<Scored, String> {
 }
 
 /// `{ "vector": string, "finding"?: string }` → the computed score and band, optionally attached.
+#[derive(Clone)]
 pub struct CvssTool {
     /// Where a `Scored` event lands when the call names a finding. Present only in a build that has
     /// a ledger to write to.
@@ -122,12 +123,21 @@ impl CvssTool {
 
         // The id has to already exist: folding drops a `Scored` for an id it has never seen, so
         // attaching to a typo'd id would score nothing at all while reporting success. Say so.
+        // Also refuse to overwrite severity once a human has adjudicated the finding.
         match crate::findings::fold(&self.ledger) {
             Err(e) => return format!("\nnot attached: {e}"),
-            Ok(view) if view.get(&id).is_none() => {
-                return format!("\nnot attached: no finding `{finding}` in the ledger")
-            }
-            Ok(_) => {}
+            Ok(view) => match view.get(&id) {
+                None => return format!("\nnot attached: no finding `{finding}` in the ledger"),
+                Some(existing) => {
+                    if let Some(v) = &existing.verdict {
+                        return format!(
+                            "\nnot attached: finding `{finding}` already has a human verdict \
+                             ({} by {}); automated rescoring is refused",
+                            v.state, v.by
+                        );
+                    }
+                }
+            },
         }
 
         match self.ledger.append(&LedgerEvent::Scored {
@@ -155,7 +165,7 @@ impl Tool for CvssTool {
     }
 
     fn effect_class(&self) -> crate::tools::EffectClass {
-        crate::tools::EffectClass::PureRead
+        crate::tools::EffectClass::IdempotentAppend
     }
 
     fn schema(&self) -> ToolSchema {
@@ -193,8 +203,23 @@ impl Tool for CvssTool {
         match score(&args.vector) {
             Ok(scored) => {
                 let mut body = scored.to_string();
-                if let Some(finding) = &args.finding {
-                    body.push_str(&self.attach(finding, &scored));
+                if let Some(finding) = args.finding {
+                    #[cfg(feature = "findings")]
+                    let note = {
+                        let owned = self.clone();
+                        let scored_copy = scored.clone();
+                        match crate::findings::run_ledger_work(move || {
+                            owned.attach(&finding, &scored_copy)
+                        })
+                        .await
+                        {
+                            Ok(msg) => msg,
+                            Err(e) => format!("\nnot attached: {e}"),
+                        }
+                    };
+                    #[cfg(not(feature = "findings"))]
+                    let note = self.attach(&finding, &scored);
+                    body.push_str(&note);
                 }
                 ToolOutcome::completed(body).into_tool_result(|b| b)
             }

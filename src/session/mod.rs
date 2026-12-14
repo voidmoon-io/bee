@@ -668,6 +668,11 @@ fn escalation(
                 .or_insert(bee_core::Access::Read);
         }
     }
+    parts::protect_findings_dir(
+        &mut ceiling,
+        spec.security.findings_dir.as_deref(),
+        &spec.workdir,
+    );
     let widening = spec.ceiling.is_some();
     let allow_project_skill_grants =
         widening && spec.operator.kind() == crate::operator::OperatorKind::Interactive;

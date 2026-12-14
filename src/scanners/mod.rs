@@ -258,23 +258,26 @@ pub fn grants_from_policy(policy: Option<&Policy>, security: &SecurityConfig) ->
 
 /// Validate that `target` is a sane thing to hand a scanner.
 ///
-/// Two refusals, both about the model's one free input. A path that begins with `-` would be read by
-/// the scanner as a flag, which is how a "what to scan" field turns into a "how to run" field; and a
-/// path with no filesystem presence is refused before a process is spawned to discover the same
-/// thing more slowly. Whether the target is *readable* is the kernel's decision, not this function's
-/// — the LSM answers that when the child opens it (Constitution III).
+/// Purely lexical checks on the model's one free input: a path that is empty, contains NUL bytes,
+/// or begins with `-` (which the scanner would read as a flag, turning a "what to scan" field into
+/// a "how to run" field) is refused before argv construction.
+///
+/// Deliberately does **not** `stat` `target` from the unsandboxed harness: probing existence here
+/// would create a host filesystem existence oracle across `filesystem.deny` paths. Whether the
+/// target exists and is readable is decided inside the kernel scope when the scanner child opens it
+/// (Constitution III).
 pub fn validate_target(target: &Path) -> Result<(), String> {
     let s = target.to_string_lossy();
     if s.is_empty() {
         return Err("target is empty".to_string());
     }
+    if s.contains('\0') {
+        return Err("target contains a NUL byte; refusing to build the command".to_string());
+    }
     if s.starts_with('-') {
         return Err(format!(
             "target `{s}` begins with `-` and would be read as a flag; refusing to build the command"
         ));
-    }
-    if !target.exists() {
-        return Err(format!("target `{s}` does not exist"));
     }
     Ok(())
 }

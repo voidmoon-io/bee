@@ -432,6 +432,16 @@ fn summarize(id: &str, receipt: &crate::evidence::Receipt) -> ReceiptSummary {
 fn score_and_attach(ledger: &Ledger, id: &FindingId, vector: &str) -> String {
     use crate::findings::LedgerEvent;
 
+    if let Ok(view) = fold(ledger) {
+        if let Some(v) = view.get(id).and_then(|f| f.verdict.as_ref()) {
+            return format!(
+                "\nseverity not attached: finding already has a human verdict ({} by {}); \
+                 automated rescoring is refused",
+                v.state, v.by
+            );
+        }
+    }
+
     match crate::tools::cvss::score(vector) {
         Ok(scored) => {
             let severity = scored.into_severity();

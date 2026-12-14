@@ -29,7 +29,7 @@ use crate::transcript::DEFAULT_OUTPUT_CAP;
 #[serde(rename_all = "snake_case")]
 pub enum EffectClass {
     /// Side-effect-free read/query (`read_file`, `list_directory`, `glob`, `search`, `ast_grep`,
-    /// `symbols`, `git_log`, `list_findings`, `receipt_get`, `source_read`, `hunt_resume`, `cvss`,
+    /// `symbols`, `git_log`, `list_findings`, `receipt_get`, `source_read`, `hunt_resume`,
     /// `siem_sources`, `siem_query`, `siem_get`, `siem_await`, `siem_rule_test`,
     /// `siem_rule_export`, `siem_coverage`).
     PureRead,
@@ -37,7 +37,7 @@ pub enum EffectClass {
     /// `changed: false` (`write_file`, `edit_file`, `ensure_line`).
     ConvergentWrite,
     /// Append/upsert keyed by stable identity: repeats deduplicate cleanly and report
-    /// `changed: false` (`record_finding`, `hunt_checkpoint`, `lesson_propose`).
+    /// `changed: false` (`record_finding`, `cvss`, `hunt_checkpoint`, `lesson_propose`).
     IdempotentAppend,
     /// Arbitrary external or shell side effects (`bash`, `repro_run`, `scan`, `web_fetch`,
     /// MCP tools). Never replayed on crash unless explicitly journaled.

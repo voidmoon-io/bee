@@ -1,48 +1,35 @@
-//! The `refusal_classifier_init` tool — initialize, verify, or retrain the operator's local
+//! The `refusal_classifier_init` tool — read-only status inspection of the operator's local
 //! calibrated refusal-risk classifier bundle and scrubbed SQLite telemetry store.
 //!
-//! Mirrors `bee telemetry init` so an agent in `bee repl` (or an explicit session tool list) can
-//! guide a user through bootstrapping or refreshing their local Candle classifier without leaving
-//! the session.
-
-use std::path::PathBuf;
+//! Security boundary: running the Python/`uv` training pipeline (`bee telemetry init` /
+//! `bee telemetry init --retrain`) executes host subprocesses outside the session sandbox and
+//! reads/writes operator state under `$XDG_STATE_HOME/bee/`. Consequently, this model-facing tool
+//! is **strictly read-only** (`mode = "status"`), refuses `init`/`retrain` with an actionable
+//! instruction for the operator to run `bee telemetry init` from their shell, and never accepts
+//! model-supplied filesystem path overrides (`pipeline_dir`, `model_dir`, `db_path`).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::telemetry::{run_init, InitOptions};
+use crate::telemetry::check_status;
 use crate::tools::{Tool, ToolResult};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    /// `"status"` (verify DB + bundle without training), `"init"` (train if bundle is missing),
-    /// or `"retrain"` (force fresh local ingest + calibration + Candle bundle export).
+    /// Only `"status"` is permitted from a model session. `"init"` and `"retrain"` are refused
+    /// with an operator CLI instruction (`bee telemetry init`).
     #[serde(default = "default_mode")]
     mode: String,
-    #[serde(default = "default_true")]
-    bootstrap: bool,
-    #[serde(default = "default_true")]
-    ingest: bool,
-    #[serde(default)]
-    model_dir: Option<PathBuf>,
-    #[serde(default)]
-    pipeline_dir: Option<PathBuf>,
-    #[serde(default)]
-    db_path: Option<PathBuf>,
 }
 
 fn default_mode() -> String {
-    "init".to_string()
+    "status".to_string()
 }
 
-fn default_true() -> bool {
-    true
-}
-
-/// Model-facing tool backed by [`crate::telemetry::run_init`].
+/// Model-facing read-only status tool backed by [`crate::telemetry::check_status`].
 pub struct RefusalClassifierInitTool;
 
 #[async_trait::async_trait]
@@ -52,50 +39,29 @@ impl Tool for RefusalClassifierInitTool {
     }
 
     fn effect_class(&self) -> crate::tools::EffectClass {
-        crate::tools::EffectClass::SessionControl
+        crate::tools::EffectClass::PureRead
     }
 
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "refusal_classifier_init".to_string(),
-            description: "Initialize, check status of, or retrain the local CPU refusal-risk \
+            description: "Inspect (read-only) whether the operator's local CPU refusal-risk \
                 classifier bundle (`$XDG_STATE_HOME/bee/models/refusal-classifier/current`) and \
-                scrubbed SQLite refusal telemetry DB (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`). \
-                Mirrors `bee telemetry init`. All secret-bearing turns are dropped fail-closed and \
-                PII/target hosts are redacted locally."
+                scrubbed SQLite refusal telemetry DB (`$XDG_STATE_HOME/bee/telemetry/refusals.sqlite`) \
+                are initialized and ready. Training and retraining run host Python/uv outside the \
+                session sandbox and are operator-only via `bee telemetry init`."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["status", "init", "retrain"],
-                        "default": "init",
-                        "description": "`status` initializes the DB and verifies an existing bundle without training; `init` trains only if no valid bundle exists; `retrain` forces a fresh ingest + calibration + export."
-                    },
-                    "bootstrap": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Include Day-1 public bootstrap data (XSTest + OR-Bench) if not already cached."
-                    },
-                    "ingest": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Ingest and scrub local session logs and bee refusal telemetry before training."
-                    },
-                    "model_dir": {
-                        "type": "string",
-                        "description": "Optional override directory for the exported Candle classifier bundle."
-                    },
-                    "pipeline_dir": {
-                        "type": "string",
-                        "description": "Optional override path to `ml/refusal-classifier`."
-                    },
-                    "db_path": {
-                        "type": "string",
-                        "description": "Optional override path to `refusals.sqlite`."
+                        "enum": ["status"],
+                        "default": "status",
+                        "description": "`status` verifies whether the default local telemetry DB and Candle classifier bundle exist and load cleanly without modifying host files or spawning subprocesses."
                     }
-                }
+                },
+                "additionalProperties": false
             }),
         }
     }
@@ -106,29 +72,30 @@ impl Tool for RefusalClassifierInitTool {
             Err(e) => return ToolResult::invalid_args("refusal_classifier_init", e),
         };
 
-        let (train, force) = match parsed.mode.as_str() {
-            "status" => (false, false),
-            "init" => (true, false),
-            "retrain" => (true, true),
+        match parsed.mode.as_str() {
+            "status" => {}
+            "init" | "retrain" => {
+                let cli_cmd = if parsed.mode == "retrain" {
+                    "bee telemetry init --retrain"
+                } else {
+                    "bee telemetry init"
+                };
+                return ToolResult::error(format!(
+                    "refusal_classifier_init: mode '{}' is operator-only because training runs host \
+                     Python/uv outside the session sandbox; ask the operator to run `{cli_cmd}` \
+                     from their shell",
+                    parsed.mode
+                ));
+            }
             other => {
                 return ToolResult::invalid_args(
                     "refusal_classifier_init",
-                    format!("unknown mode '{other}'; expected 'status', 'init', or 'retrain'"),
+                    format!("unknown mode '{other}'; expected 'status'"),
                 );
             }
-        };
+        }
 
-        let opts = InitOptions {
-            pipeline_dir: parsed.pipeline_dir,
-            model_dir: parsed.model_dir,
-            db_path: parsed.db_path,
-            bootstrap: parsed.bootstrap,
-            ingest: parsed.ingest,
-            train,
-            force,
-        };
-
-        match tokio::task::spawn_blocking(move || run_init(&opts)).await {
+        match tokio::task::spawn_blocking(|| check_status(None, None)).await {
             Ok(Ok(outcome)) => {
                 let body = serde_json::to_string_pretty(&outcome)
                     .unwrap_or_else(|_| format!("status: {}", outcome.status));
@@ -147,25 +114,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn status_mode_initializes_db_and_returns_structured_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("refusals.sqlite");
-        let model = dir.path().join("model");
+    async fn refuses_init_and_retrain_modes_without_spawning_host_commands() {
         let tool = RefusalClassifierInitTool;
         let sb = Sandbox::host(Vec::new());
-        let res = tool
-            .call(
-                json!({
-                    "mode": "status",
-                    "db_path": db.to_string_lossy(),
-                    "model_dir": model.to_string_lossy(),
-                }),
-                &sb,
-            )
-            .await;
-        assert!(!res.is_error, "unexpected error: {}", res.content);
-        let v: Value = serde_json::from_str(&res.content).unwrap();
-        assert_eq!(v["status"], "needs_training");
-        assert!(db.is_file());
+        for mode in ["init", "retrain"] {
+            let res = tool.call(json!({ "mode": mode }), &sb).await;
+            assert!(res.is_error, "mode={mode} must be refused");
+            assert!(
+                res.content.contains("operator-only") && res.content.contains("bee telemetry init"),
+                "expected actionable operator refusal for mode={mode}, got: {}",
+                res.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_model_supplied_host_path_overrides() {
+        let tool = RefusalClassifierInitTool;
+        let sb = Sandbox::host(Vec::new());
+        for payload in [
+            json!({ "mode": "status", "pipeline_dir": "/tmp/evil" }),
+            json!({ "mode": "status", "model_dir": "/tmp/evil-model" }),
+            json!({ "mode": "status", "db_path": "/tmp/evil.sqlite" }),
+            json!({ "mode": "status", "bootstrap": true }),
+            json!({ "mode": "status", "ingest": true }),
+        ] {
+            let res = tool.call(payload.clone(), &sb).await;
+            assert!(
+                res.is_error,
+                "path/flag override {payload} must be rejected, got: {}",
+                res.content
+            );
+        }
+    }
+
+    #[test]
+    fn check_status_is_strictly_readonly_and_does_not_create_db_or_model_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("nested/telemetry/refusals.sqlite");
+        let model = dir.path().join("nested/model");
+        let outcome = check_status(Some(&db), Some(&model)).unwrap();
+        assert_eq!(outcome.status, "needs_training");
+        assert!(!outcome.scorer_loaded);
+        assert!(!outcome.retrained);
+        assert!(outcome.pipeline_dir.is_none());
+        assert!(!db.exists(), "status check must not create telemetry DB");
+        assert!(
+            !db.parent().unwrap().exists(),
+            "status check must not create parent directories"
+        );
+        assert!(!model.exists(), "status check must not create model dir");
     }
 }

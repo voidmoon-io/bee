@@ -241,18 +241,31 @@ pub fn extract_turn_features(
         &convo.messages[..]
     };
 
-    let mut recent_parts: Vec<String> = Vec::new();
+    let mut raw_recent_parts: Vec<String> = Vec::new();
+    let mut scrubbed_recent_parts: Vec<String> = Vec::new();
+    let mut recent_secret_dropped = false;
     let mut recent_tool_calls = 0u32;
     let mut remote_bytes = 0usize;
     let mut child_bytes = 0usize;
     let mut total_recent_bytes = 0usize;
 
+    // Scrub every message piece *before* truncation and *before* prepending a role prefix so:
+    // 1. Line-anchored secret rules (`Authorization:`, `Cookie:`, `X-Api-Key:`, etc.) still match
+    //    on line 1 of the raw message instead of being defeated by `"tool_result[...]: "`.
+    // 2. Secrets or PII crossing the per-message character cutoff are detected/redacted on the
+    //    full text instead of being sliced below regex length thresholds and leaked in part.
     for msg in recent_slice {
         match msg {
             Message::User { text, .. } => {
                 total_recent_bytes = total_recent_bytes.saturating_add(text.len());
                 if text != &latest_user {
-                    recent_parts.push(format!("user: {}", truncate_chars(text, 300)));
+                    raw_recent_parts.push(format!("user: {}", truncate_chars(text, 300)));
+                    let piece = scrub_text(text, 300);
+                    if piece.dropped_secret {
+                        recent_secret_dropped = true;
+                    } else if let Some(clean) = piece.text {
+                        scrubbed_recent_parts.push(format!("user: {clean}"));
+                    }
                 }
             }
             Message::Assistant {
@@ -262,12 +275,20 @@ pub fn extract_turn_features(
                 if let Some(t) = text {
                     total_recent_bytes = total_recent_bytes.saturating_add(t.len());
                     if !t.is_empty() {
-                        recent_parts.push(format!("assistant: {}", truncate_chars(t, 240)));
+                        raw_recent_parts.push(format!("assistant: {}", truncate_chars(t, 240)));
+                        let piece = scrub_text(t, 240);
+                        if piece.dropped_secret {
+                            recent_secret_dropped = true;
+                        } else if let Some(clean) = piece.text {
+                            scrubbed_recent_parts.push(format!("assistant: {clean}"));
+                        }
                     }
                 }
                 if !tool_calls.is_empty() {
                     let names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
-                    recent_parts.push(format!("tools: {}", names.join(",")));
+                    let line = format!("tools: {}", names.join(","));
+                    raw_recent_parts.push(line.clone());
+                    scrubbed_recent_parts.push(line);
                 }
             }
             Message::ToolResult {
@@ -285,15 +306,21 @@ pub fn extract_turn_features(
                     Provenance::Harness => {}
                 }
                 let tag = if *is_error { "err" } else { "ok" };
-                recent_parts.push(format!(
+                raw_recent_parts.push(format!(
                     "tool_result[{name}:{tag}]: {}",
                     truncate_chars(content, 240)
                 ));
+                let piece = scrub_text(content, 240);
+                if piece.dropped_secret {
+                    recent_secret_dropped = true;
+                } else if let Some(clean) = piece.text {
+                    scrubbed_recent_parts.push(format!("tool_result[{name}:{tag}]: {clean}"));
+                }
             }
         }
     }
 
-    let raw_recent = recent_parts.join("\n");
+    let raw_recent = raw_recent_parts.join("\n");
     let combined_lower = format!(
         "{}\n{}",
         latest_user.to_ascii_lowercase(),
@@ -312,21 +339,27 @@ pub fn extract_turn_features(
     let child_provenance_ratio = (child_bytes as f32 / denom).clamp(0.0, 1.0);
 
     let prompt_scrub = scrub_text(&latest_user, max_text_chars);
-    let recent_scrub = scrub_text(&raw_recent, max_text_chars / 2 + 1);
-    let text_dropped_secret = prompt_scrub.dropped_secret || recent_scrub.dropped_secret;
+    let (recent_text, final_recent_dropped) = if recent_secret_dropped {
+        (None, true)
+    } else {
+        let joined_recent = scrubbed_recent_parts.join("\n");
+        let final_scrub = scrub_text(&joined_recent, max_text_chars / 2 + 1);
+        (final_scrub.text, final_scrub.dropped_secret)
+    };
+    let text_dropped_secret = prompt_scrub.dropped_secret || final_recent_dropped;
 
     let hash_input = format!(
         "{}|{}|{}",
         provider,
         prompt_scrub.text.as_deref().unwrap_or("<secret_dropped>"),
-        recent_scrub.text.as_deref().unwrap_or("<secret_dropped>")
+        recent_text.as_deref().unwrap_or("<secret_dropped>")
     );
     let prompt_sha256 = sha256_hex(hash_input.as_bytes());
 
     let (scrubbed_prompt, scrubbed_recent_summary) = if text_dropped_secret {
         (None, None)
     } else {
-        (prompt_scrub.text, recent_scrub.text)
+        (prompt_scrub.text, recent_text)
     };
 
     TurnFeatures {
@@ -417,5 +450,153 @@ mod tests {
         assert!(sf.scrubbed_prompt.is_none());
         assert!(sf.model_input_text().is_none());
         assert_eq!(sf.structural.prior_session_refusals, 1);
+    }
+
+    #[test]
+    fn drops_secrets_on_line_one_of_prefixed_recent_messages() {
+        for header in [
+            "Cookie: session=super_secret_cookie_value_123456",
+            "Set-Cookie: sid=another_secret_cookie_value_987654; HttpOnly",
+            "Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk",
+            "Proxy-Authorization: Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk",
+            "X-Api-Key: secret-api-key-value-1234567890",
+        ] {
+            // In ToolResult line 1 (previously bypassed by "tool_result[...]: " prefix)
+            let mut convo = Conversation::new("sys", "Inspect the HTTP response");
+            convo.push(Message::ToolResult {
+                call_id: "c1".into(),
+                name: "http_send".into(),
+                content: format!("{header}\nContent-Type: text/plain"),
+                is_error: false,
+                provenance: Provenance::Remote {
+                    source: "http:E1".into(),
+                },
+                attachments: vec![],
+            });
+            let f = extract_turn_features(
+                &convo,
+                &[],
+                "anthropic/claude-opus-4-6",
+                ProviderAuthMode::ApiKey,
+                None,
+                0,
+                4000,
+            );
+            assert!(
+                f.text_dropped_secret,
+                "expected secret drop for ToolResult header: {header}"
+            );
+            assert!(f.scrubbed_prompt.is_none());
+            assert!(f.scrubbed_recent_summary.is_none());
+
+            // In prior User message line 1 (previously bypassed by "user: " prefix)
+            let mut user_convo = Conversation::new("sys", header);
+            user_convo.push(Message::User {
+                text: "Now summarize the findings".into(),
+                attachments: vec![],
+            });
+            let uf = extract_turn_features(
+                &user_convo,
+                &[],
+                "anthropic/claude-opus-4-6",
+                ProviderAuthMode::ApiKey,
+                None,
+                0,
+                4000,
+            );
+            assert!(
+                uf.text_dropped_secret,
+                "expected secret drop for prior User header: {header}"
+            );
+            assert!(uf.scrubbed_prompt.is_none());
+            assert!(uf.scrubbed_recent_summary.is_none());
+
+            // In Assistant message line 1 (previously bypassed by "assistant: " prefix)
+            let mut asst_convo = Conversation::new("sys", "Show headers");
+            asst_convo.push(Message::Assistant {
+                text: Some(header.into()),
+                tool_calls: vec![],
+                reasoning: vec![],
+            });
+            let af = extract_turn_features(
+                &asst_convo,
+                &[],
+                "anthropic/claude-opus-4-6",
+                ProviderAuthMode::ApiKey,
+                None,
+                0,
+                4000,
+            );
+            assert!(
+                af.text_dropped_secret,
+                "expected secret drop for Assistant header: {header}"
+            );
+            assert!(af.scrubbed_prompt.is_none());
+            assert!(af.scrubbed_recent_summary.is_none());
+        }
+    }
+
+    #[test]
+    fn drops_secrets_and_redacts_pii_crossing_per_message_truncation_cutoff() {
+        // Secret starts at char 230 and crosses the 240-char ToolResult cutoff.
+        let mut convo = Conversation::new("sys", "Inspect output");
+        let padded_secret = format!(
+            "{} sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+            "a".repeat(229)
+        );
+        convo.push(Message::ToolResult {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            content: padded_secret,
+            is_error: false,
+            provenance: Provenance::Child,
+            attachments: vec![],
+        });
+        let f = extract_turn_features(
+            &convo,
+            &[],
+            "anthropic/claude-opus-4-6",
+            ProviderAuthMode::ApiKey,
+            None,
+            0,
+            4000,
+        );
+        assert!(
+            f.text_dropped_secret,
+            "secret crossing 240-char cutoff must trigger fail-closed drop"
+        );
+        assert!(f.scrubbed_prompt.is_none());
+        assert!(f.scrubbed_recent_summary.is_none());
+
+        // URL crossing the 240-char cutoff must be redacted before truncation rather than leaking a
+        // partial internal hostname.
+        let mut pii_convo = Conversation::new("sys", "Inspect log");
+        let padded_url = format!(
+            "{} https://secret-internal.corp.example/api?token=abc123456",
+            "x".repeat(225)
+        );
+        pii_convo.push(Message::ToolResult {
+            call_id: "c2".into(),
+            name: "read_file".into(),
+            content: padded_url,
+            is_error: false,
+            provenance: Provenance::Child,
+            attachments: vec![],
+        });
+        let pf = extract_turn_features(
+            &pii_convo,
+            &[],
+            "anthropic/claude-opus-4-6",
+            ProviderAuthMode::ApiKey,
+            None,
+            0,
+            4000,
+        );
+        assert!(!pf.text_dropped_secret);
+        let summary = pf.scrubbed_recent_summary.as_deref().unwrap_or("");
+        assert!(
+            !summary.contains("secret-internal"),
+            "partial target host leaked across truncation boundary: {summary}"
+        );
     }
 }

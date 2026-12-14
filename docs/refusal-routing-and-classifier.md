@@ -161,13 +161,12 @@ bee telemetry purge --yes
 
 ### Via Agent Tool (`refusal_classifier_init`)
 
-`refusal_classifier_init` is registered in the default interactive tool surface so an agent in
-`bee repl` can run the same initialization/status/retrain workflow on request:
-
-- `mode = "status"` — initializes `refusals.sqlite` and verifies whether the Candle bundle loads.
-- `mode = "init"` — initializes `refusals.sqlite` and trains/exports the Candle bundle if missing.
-- `mode = "retrain"` — forces a fresh local ingest, session-grouped CV calibration, canary/ECE
-  gating, and atomic swap of `$XDG_STATE_HOME/bee/models/refusal-classifier/current/`.
+`refusal_classifier_init` is an opt-in, strictly read-only status inspection tool (not enabled in
+`DEFAULT_TOOLS`). When explicitly listed in `[session] tools`, an agent can call it with
+`mode = "status"` to check whether the operator's default telemetry DB and Candle classifier bundle
+are initialized without touching host files or spawning subprocesses. Training and retraining
+(`bee telemetry init` / `bee telemetry init --retrain`) run host Python/`uv` outside the session
+sandbox and are strictly operator-only CLI commands.
 
 ### How the Training Pipeline Adapts Over Time (`ml/refusal-classifier/`)
 

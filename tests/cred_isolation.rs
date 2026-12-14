@@ -36,11 +36,12 @@ fn scenario() -> Scenario {
 
 #[tokio::test]
 async fn tool_child_cannot_read_provider_key() {
-    // SAFETY: single-threaded within this test's control. `FAKE_PROVIDER_KEY` is the configured
-    // provider key; `AWS_SECRET_ACCESS_KEY` stands for every ambient credential the old four-name
-    // denylist never knew about and therefore handed straight to the model.
-    std::env::set_var("FAKE_PROVIDER_KEY", "sk-super-secret-value");
-    std::env::set_var("AWS_SECRET_ACCESS_KEY", "ambient-cloud-credential");
+    let mut env = crate::env_lock::EnvGuard::lock().await;
+    // `FAKE_PROVIDER_KEY` is the configured provider key; `AWS_SECRET_ACCESS_KEY` stands for every
+    // ambient credential the old four-name denylist never knew about and therefore handed straight
+    // to the model.
+    env.set("FAKE_PROVIDER_KEY", "sk-super-secret-value");
+    env.set("AWS_SECRET_ACCESS_KEY", "ambient-cloud-credential");
 
     let model = MockModel::scripted(vec![
         Turn::calls(vec![ToolCall {
@@ -94,6 +95,5 @@ async fn tool_child_cannot_read_provider_key() {
         "allowlisted PATH missing from the child: {out}"
     );
 
-    std::env::remove_var("FAKE_PROVIDER_KEY");
-    std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+    drop(env);
 }

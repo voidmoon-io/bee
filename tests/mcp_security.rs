@@ -7,8 +7,6 @@
 //!   framing, `DEFAULT_OUTPUT_CAP` truncation, and `allowed_tools`/`denied_tools` filtering.
 //! - Per-server child scope helper (`Sandbox::mcp_child_sandbox`) and `server_tgids` compatibility.
 
-#![cfg(feature = "mcp")]
-
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};

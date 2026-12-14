@@ -1,5 +1,3 @@
-#![cfg(feature = "findings")]
-
 use bee::evidence::EvidenceStore;
 use bee::findings::{fold, Ledger, LedgerEvent, Verdict, VerdictState};
 use bee::provider::ToolCall;

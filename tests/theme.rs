@@ -7,17 +7,19 @@ use bee::render_spec::{Bar, RenderSpec};
 use bee::viz;
 use bee::viz::export::{buffer_to_ansi, render_spec_to_buffer};
 
-/// Install mocha + color-enabled ambient state for every test in this binary.
-fn setup_mocha() {
-    std::env::remove_var("NO_COLOR");
+/// Install mocha + color-enabled ambient state while holding the env lock.
+fn setup_mocha() -> crate::env_lock::EnvGuard {
+    let mut env = crate::env_lock::EnvGuard::blocking_lock();
+    env.remove("NO_COLOR");
     viz::init_theme(viz::themes::catppuccin_mocha());
+    env
 }
 
 #[test]
 fn chart_accent_color_resolves_through_theme() {
     // SC-033: a bar chart colored "accent" picks up mocha's blue (#89b4fa = 137;180;250) as truecolor
     // through the headless ratatui buffer pipeline.
-    setup_mocha();
+    let _env = setup_mocha();
     let spec = RenderSpec::BarChart {
         title: "load".into(),
         bars: vec![
@@ -45,7 +47,7 @@ fn chart_accent_color_resolves_through_theme() {
 fn extended_palette_color_resolves() {
     // A chart referencing an extended color name (mocha "peach" = #fab387 = 250;179;135) resolves
     // through theme.extended.
-    setup_mocha();
+    let _env = setup_mocha();
     let spec = RenderSpec::BarChart {
         title: "x".into(),
         bars: vec![Bar {

@@ -1,5 +1,3 @@
-#![cfg(feature = "source")]
-
 use std::path::Path;
 use std::process::Command;
 

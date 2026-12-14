@@ -49,7 +49,7 @@ library has one consumer (ADR-0002).
 cargo test
 
 # Live provider smoke (host — network, no enforcement; skipped when absent)
-cargo test --test live_smoke -- --nocapture
+cargo test --test core live_smoke:: -- --nocapture
 
 # One episode via the CLI (mock provider — no key needed). `--host` is required on a build
 # without enforcement: bee refuses to run unenforced unless you say so.

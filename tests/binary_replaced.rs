@@ -7,8 +7,6 @@
 //! session from inside it, and assert that the session stops with one clear restart message
 //! instead — headless and over `bee acp`. The inline REPL and the TUI need a terminal; the exchange
 //! loop they share with `bee acp` is covered in `src/repl.rs`.
-#![cfg(unix)]
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

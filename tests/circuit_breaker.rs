@@ -12,8 +12,7 @@
 //! - A long scripted task with steady progress (32 tool-calling turns) runs well past the old
 //!   25-call cap without pausing under `ReplConfig::default()`.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::sync::{Arc, Mutex};
 

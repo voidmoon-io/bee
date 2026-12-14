@@ -4,10 +4,8 @@
 //! stopped. Inputs are scripted (024 research R1): the `scripted` tool's results and kernel audit
 //! through `Sandbox::host_scripted`, proxy refusals through `FakeCallHooks`.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -80,6 +80,15 @@ fallible_impl_from = "warn"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
+[profile.dev]
+# Keep file:line backtraces in workspace crates while dropping variable/type DWARF;
+# cuts dev/test binary size and link times substantially across worktrees.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# External dependencies do not need debuginfo in normal dev/test builds.
+debug = 0
+
 [profile.release]
 lto = true
 codegen-units = 1
@@ -91,6 +100,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# Integration tests are consolidated into feature-grouped suite binaries below (see tests/suite_*.rs)
+# so Cargo links 1–10 test executables instead of 135+. `suite_core` enforces that every `tests/*.rs`
+# file is registered.
+autotests = false
 # NOT `rust-version.workspace = true` (which is 1.85, kept for the embeddable core crates).
 # psychoscript 0.8 requires Rust 1.99.1, above rig-core 0.47.1's 1.97.1, Monty 1.7's 1.98, and
 # ast-grep's 1.88. Cargo cannot express a per-feature floor, so embedders of
@@ -451,211 +464,72 @@ insta = "1"
 name = "vuln_target"
 required-features = ["intercept"]
 
-# 024 R1: host orchestration tests that drive the scripted audit source.
+# Consolidated integration test binaries, grouped by feature gate so default `cargo test` links
+# a single host binary (`core`) and feature-specific runs link only the matching suite(s).
+# Every `tests/*.rs` file is verified registered by `core::all_integration_test_files_are_registered`.
 [[test]]
-name = "session_parity"
-path = "tests/session_parity.rs"
+name = "core"
+path = "tests/suite_core.rs"
+
+[[test]]
+name = "test_support"
+path = "tests/suite_test_support.rs"
 required-features = ["test-support"]
 
 [[test]]
-name = "hooks_leases"
-path = "tests/hooks_leases.rs"
-required-features = ["test-support"]
+name = "intercept"
+path = "tests/suite_intercept.rs"
+required-features = ["intercept"]
 
 [[test]]
-name = "call_lifecycle"
-path = "tests/call_lifecycle.rs"
-required-features = ["test-support"]
+name = "mcp"
+path = "tests/suite_mcp.rs"
+required-features = ["mcp"]
 
 [[test]]
-name = "operator"
-path = "tests/operator.rs"
-required-features = ["test-support"]
+name = "sec"
+path = "tests/suite_sec.rs"
+required-features = ["findings"]
 
 [[test]]
-name = "call_characterization"
-path = "tests/call_characterization.rs"
-required-features = ["test-support"]
+name = "durable"
+path = "tests/suite_durable.rs"
+required-features = ["durable-store", "findings"]
 
 [[test]]
-name = "episode_progress_strings"
-path = "tests/episode_progress_strings.rs"
-required-features = ["test-support"]
-
-# 025 US2: stuck detection through both loops, on the 024 R1 scripted inputs.
-[[test]]
-name = "stuck_detection"
-path = "tests/stuck_detection.rs"
-required-features = ["test-support"]
-
-# 025 US3: the finish tool through the episode loop.
-[[test]]
-name = "finish_tool"
-path = "tests/finish_tool.rs"
-required-features = ["test-support"]
-
-# 025 FR-039: pre-025 transcripts still read, and unused 025 features write nothing.
-[[test]]
-name = "transcript_compat"
-path = "tests/transcript_compat.rs"
-required-features = ["test-support"]
-
-# 025 US1: compaction through both loops.
-[[test]]
-name = "context_compaction"
-path = "tests/context_compaction.rs"
-required-features = ["test-support"]
-
-# 024 T048: the 019 intercept suites run over a session built by `session::build_with`, whose
-# test-only proxy-worker binary and host names need `test-support`.
+name = "acp"
+path = "tests/suite_acp.rs"
+required-features = ["acp"]
 
 [[test]]
-name = "intercept_tools"
-path = "tests/intercept_tools.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_delegation"
-path = "tests/intercept_delegation.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_replay"
-path = "tests/intercept_replay.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_fuzz"
-path = "tests/intercept_fuzz.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_rules"
-path = "tests/intercept_rules.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_leads"
-path = "tests/intercept_leads.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_impact"
-path = "tests/intercept_impact.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_escalation"
-path = "tests/intercept_escalation.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_har"
-path = "tests/intercept_har.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_tls"
-path = "tests/intercept_tls.rs"
-required-features = ["intercept", "test-support"]
-
-[[test]]
-name = "intercept_ops"
-path = "tests/intercept_ops.rs"
-required-features = ["intercept", "test-support"]
-
-# MOON-358: telemetry backend adapter trait, mock backend, and observation store adapter seam.
-[[test]]
-name = "siem_backend"
-path = "tests/siem_backend.rs"
+name = "purple"
+path = "tests/suite_purple.rs"
 required-features = ["purple"]
 
-# MOON-360 / MOON-361: Loki HTTP adapter, confined bee siem-worker RPC, advisory gate, and cred isolation.
 [[test]]
-name = "siem_loki_and_worker"
-path = "tests/siem_loki_and_worker.rs"
-required-features = ["purple"]
-
-# MOON-362 / MOON-363: SqliteObservationStore, siem_* tools, untrusted framing, codemode, siem_await, and joins.
-[[test]]
-name = "siem_tools"
-path = "tests/siem_tools.rs"
-required-features = ["purple"]
-
-# MOON-364: lab policy/config/scenario offline validation + ignored live voidmoon lab E2E exit gate.
-[[test]]
-name = "siem_lab_e2e"
-path = "tests/siem_lab_e2e.rs"
-required-features = ["purple"]
-
-# Purple M2: canonical field mapping, detection rule replay, Sigma/Loki export, coverage, and finding citations.
-[[test]]
-name = "siem_m2"
-path = "tests/siem_m2.rs"
-required-features = ["findings", "purple"]
-
-# Purple M3/M4: Elastic backend, logfmt, custom/enterprise field profiles, richer IR, Sigma import, live alerts, and ATT&CK matrix.
-[[test]]
-name = "siem_m3_m4"
-path = "tests/siem_m3_m4.rs"
-required-features = ["findings", "purple"]
-
-# Purple honeytokens: SQLite store, sandboxed deploy/retire + tamper detection, HTTP callback listener, SIEM trip correlation, rule export.
-[[test]]
-name = "purple_honeytokens"
-path = "tests/purple_honeytokens.rs"
-required-features = ["purple"]
-
-# Virtual Bash sandbox (`bee bashkit-worker`, NamespaceFs/ReadOnlyWorkspaceFs, snapshots, `from`/`extract`/`to`).
-[[test]]
-name = "vbash_sandbox"
-path = "tests/vbash_sandbox.rs"
+name = "vbash"
+path = "tests/suite_vbash.rs"
 required-features = ["vbash"]
 
-# Bash code mode (`vbash` tool, `HostCall` stdio RPC bridge, `bee_batch`, Call lifecycle, provenance taint, MAX_CALLS).
 [[test]]
-name = "vbash_codemode"
-path = "tests/vbash_codemode.rs"
-required-features = ["vbash"]
+name = "legacy_python"
+path = "tests/suite_legacy_python.rs"
+required-features = ["legacy-python"]
+
+# VM-only kernel recovery / codemode binaries (extracted by path in test/vm/durable.sh and
+# test/vm/codemode.sh; never compiled on host builds because `enforce` is opt-in).
+[[test]]
+name = "durable_kernel"
+path = "tests/durable_kernel.rs"
+required-features = ["durable-sessions", "enforce"]
+
+[[test]]
+name = "codemode_kernel"
+path = "tests/codemode_kernel.rs"
+required-features = ["durable-sessions", "enforce", "legacy-python"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]
 name = "intercept_latency"
 harness = false
 required-features = ["intercept"]
-
-
-[[test]]
-name = "python_worker"
-path = "tests/python_worker.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "effect_examples"
-path = "tests/effect_examples.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "grid"
-path = "tests/grid.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "render_exchange"
-path = "tests/render_exchange.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "render_sandbox"
-path = "tests/render_sandbox.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "visual_python_api"
-path = "tests/visual_python_api.rs"
-required-features = ["legacy-python"]
-
-[[test]]
-name = "visual_python_effects"
-path = "tests/visual_python_effects.rs"
-required-features = ["legacy-python"]

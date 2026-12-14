@@ -4,10 +4,8 @@
 //! Driven through `bee::call::run_call` and `bee::session::build` with no model and no BPF-LSM kernel:
 //! a scripted tool, scripted kernel audit, and the real Operator adapters.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

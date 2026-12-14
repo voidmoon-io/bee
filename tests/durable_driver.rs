@@ -1,4 +1,3 @@
-#![cfg(feature = "durable-sessions")]
 use bee::provider::mock_model::MockModel;
 use bee::provider::{Conversation, Message, Model, ToolCall, ToolSchema, Turn};
 use bee::repl::{ExchangeOutcome, ReplConfig, ReplOutput};
@@ -435,8 +434,8 @@ async fn token_deltas_coalesce_into_bounded_commits() {
     drop(db);
     drop(registry);
     drop(session);
-    let reopened = crate::session(root.path(), None).await;
-    let mut registry = crate::registry(root.path(), &reopened);
+    let reopened = self::session(root.path(), None).await;
+    let mut registry = self::registry(root.path(), &reopened);
     let (replayed, _) = reopened
         .run(
             "tokens",
@@ -634,7 +633,12 @@ impl Drop for Child {
 }
 fn child(root: &Path, mode: &str) -> Child {
     let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "crash_child", "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            "durable_driver::crash_child",
+            "--nocapture",
+        ])
         .env("BEE_DRIVER_CRASH_ROOT", root)
         .env("BEE_DRIVER_CRASH_MODE", mode)
         .stdout(std::process::Stdio::piped())

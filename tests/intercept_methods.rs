@@ -6,12 +6,8 @@
 //! upstream), on every path a request leaves by. Widening is a consented grant bounded by the
 //! ceiling, like a target.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};

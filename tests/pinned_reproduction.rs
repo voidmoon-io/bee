@@ -1,5 +1,3 @@
-#![cfg(feature = "repro")]
-
 use bee::evidence::EvidenceStore;
 use bee::provider::ToolCall;
 use bee::reproduction::{Decision, Report};

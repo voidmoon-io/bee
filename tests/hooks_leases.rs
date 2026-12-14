@@ -6,10 +6,8 @@
 //! mechanism. On a host, narrowing is observed as requested — the lease leaves the active policy and
 //! lease-only tools are withdrawn. That the kernel then denies is the VM tier's claim (FR-042).
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

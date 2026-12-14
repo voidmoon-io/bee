@@ -1,5 +1,3 @@
-#![cfg(feature = "repro")]
-
 use bee::reproduction::{run, Decision, Plan, Report};
 use bee::security::ReproductionProfile;
 use bee::Sandbox;

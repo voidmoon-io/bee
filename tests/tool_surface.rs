@@ -15,10 +15,6 @@ use bee::sandbox::Sandbox;
 use bee::tools::{ToolDeps, ToolRegistry, UnknownTool};
 use bee_core::{Access, Mode, Policy};
 
-#[cfg(all(feature = "intercept", feature = "test-support"))]
-#[path = "support/harness.rs"]
-mod harness;
-
 fn policy(fs: &[(&str, Access)]) -> Policy {
     let mut p = Policy {
         defaults: Default::default(),

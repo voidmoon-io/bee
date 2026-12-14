@@ -1,11 +1,7 @@
 //! 019-http-intercept US9 (T089) — HAR export: valid, and nothing in it that should not leave.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use harness::{scope, Session};
 use serde_json::json;

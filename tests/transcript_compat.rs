@@ -4,10 +4,8 @@
 //! `fixtures/transcript-pre025.json` was written by `bee run` at `5fdaed3`, the last `main` before
 //! 025's first PR, from a scripted host run (one `list_directory` call, then text).
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::sync::Arc;
 

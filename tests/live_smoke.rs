@@ -216,7 +216,11 @@ async fn ollama_openai_compat_smoke() {
 
 #[tokio::test]
 async fn anthropic_smoke() {
-    let key = match std::env::var("ANTHROPIC_API_KEY") {
+    let key = {
+        let _env = crate::env_lock::EnvGuard::lock().await;
+        std::env::var("ANTHROPIC_API_KEY")
+    };
+    let key = match key {
         Ok(k) if !k.is_empty() => k,
         _ => {
             eprintln!("[skip] anthropic_smoke: ANTHROPIC_API_KEY not set");
@@ -244,7 +248,11 @@ async fn anthropic_smoke() {
 
 #[tokio::test]
 async fn anthropic_multiturn_tools_thinking_and_replay() {
-    let key = match std::env::var("ANTHROPIC_API_KEY") {
+    let key = {
+        let _env = crate::env_lock::EnvGuard::lock().await;
+        std::env::var("ANTHROPIC_API_KEY")
+    };
+    let key = match key {
         Ok(k) if !k.is_empty() => k,
         _ => {
             eprintln!("[skip] anthropic_multiturn: ANTHROPIC_API_KEY not set");
@@ -438,7 +446,11 @@ async fn openai_responses_standin_message_replay() {
 
 #[tokio::test]
 async fn anthropic_catalog_refusals() {
-    let key = match std::env::var("ANTHROPIC_API_KEY") {
+    let key = {
+        let _env = crate::env_lock::EnvGuard::lock().await;
+        std::env::var("ANTHROPIC_API_KEY")
+    };
+    let key = match key {
         Ok(k) if !k.is_empty() => k,
         _ => {
             eprintln!("[skip] anthropic_catalog_refusals: ANTHROPIC_API_KEY not set");

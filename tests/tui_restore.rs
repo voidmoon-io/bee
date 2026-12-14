@@ -1,4 +1,3 @@
-#![cfg(feature = "tui")]
 //! T010 — the terminal-restore matrix (008-grid-tui, SC-001; contracts/modes-and-cli.md).
 //!
 //! The contract: on **every** exit path the full-screen front-end returns the terminal to the main

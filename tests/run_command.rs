@@ -70,10 +70,13 @@ fn skip_on_enforcement_build() -> bool {
 }
 
 fn bee_run(args: &[&str]) -> Output {
+    let empty = tempfile::tempdir().unwrap();
     let mut a = vec!["run"];
     a.extend_from_slice(args);
     Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(&a)
+        .env("XDG_CONFIG_HOME", empty.path())
+        .env("HOME", empty.path())
         .output()
         .unwrap()
 }

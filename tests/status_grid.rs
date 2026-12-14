@@ -8,7 +8,8 @@ use bee::viz::{status_grid, Status};
 #[test]
 fn status_grid_colors_then_no_color() {
     // Serial (NO_COLOR is process-global). SC-013: color on.
-    std::env::remove_var("NO_COLOR");
+    let mut env = crate::env_lock::EnvGuard::blocking_lock();
+    env.remove("NO_COLOR");
     let rows = vec![
         (
             "read-denied".to_string(),
@@ -33,9 +34,9 @@ fn status_grid_colors_then_no_color() {
     assert!(colored.contains("3/4 pass") && colored.contains("2/2 pass"));
 
     // AS-3: color off.
-    std::env::set_var("NO_COLOR", "1");
+    env.set("NO_COLOR", "1");
     let plain = status_grid(&rows);
-    std::env::remove_var("NO_COLOR");
+    drop(env);
     assert!(
         !plain.contains('\u{1b}'),
         "no SGR under NO_COLOR: {plain:?}"

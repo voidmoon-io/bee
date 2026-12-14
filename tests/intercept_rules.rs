@@ -1,11 +1,7 @@
 //! 019-http-intercept US7 (T080) — shape other tools' traffic with rules, not clicks.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::net::SocketAddr;
 use std::time::Duration;

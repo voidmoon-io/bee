@@ -4,8 +4,6 @@
 //! domain is rejected before any socket is opened (SC-021). The positive connect (SC-022) needs a
 //! live remote endpoint and is out of scope here.
 
-#![cfg(feature = "mcp")]
-
 use bee::mcp::config::{McpServerConfig, McpTransport};
 use bee::mcp::policy::DomainPattern;
 use bee::mcp::McpBridge;
@@ -101,8 +99,8 @@ async fn empty_allowlist_refuses_all_remote() {
 #[tokio::test]
 async fn token_value_never_leaks_in_status() {
     const SENTINEL: &str = "SENTINEL-TOKEN-do-not-leak-1234";
-    // SAFETY: single-threaded test setup; the value is a non-secret sentinel.
-    unsafe { std::env::set_var("BEE_TEST_MCP_TOKEN", SENTINEL) };
+    let mut env = crate::env_lock::EnvGuard::lock().await;
+    env.set("BEE_TEST_MCP_TOKEN", SENTINEL);
 
     let pol = policy(
         &["mcp.internal.dev"],
@@ -121,6 +119,5 @@ async fn token_value_never_leaks_in_status() {
             "server {name} leaked the token in: {label}"
         );
     }
-    // SAFETY: single-threaded test cleanup for the unique test env var set above.
-    unsafe { std::env::remove_var("BEE_TEST_MCP_TOKEN") };
+    drop(env);
 }

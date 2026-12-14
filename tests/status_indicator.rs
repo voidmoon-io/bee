@@ -1,8 +1,6 @@
 //! Integration tests for MOON-331: semantic status indicator, `status` tool, mascot moods,
 //! milestone rate limiting, motion switch, and bee-derived denial precedence.
 
-#![cfg(feature = "tui")]
-
 use std::time::{Duration, Instant};
 
 use bee::status::{StatusSource, StatusState, StatusUpdate};

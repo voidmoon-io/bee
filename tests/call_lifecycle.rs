@@ -5,10 +5,8 @@
 //! recording consent sink. Every retry path the spec names is here, each checked against the one
 //! `CallOutcome` both loops now record.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scripted.rs"]
-mod scripted;
+use crate::fixtures;
+use crate::scripted;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

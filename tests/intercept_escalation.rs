@@ -5,12 +5,8 @@
 //! declined, timed out, beyond the ceiling, or not acknowledged by the worker, nothing changes. And no
 //! tool the model holds can widen the scope itself.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

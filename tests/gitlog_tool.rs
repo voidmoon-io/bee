@@ -8,8 +8,6 @@
 //! The load-bearing assertion is [`a_path_outside_any_repository_says_so`]: a history that cannot be
 //! read must never render as a history with nothing in it (FR-012, US5 scenario 3).
 
-#![cfg(feature = "gitlog")]
-
 use std::path::Path;
 use std::process::Command;
 

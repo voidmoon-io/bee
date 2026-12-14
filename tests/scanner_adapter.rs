@@ -9,8 +9,6 @@
 //! the pipeline is exercised with a stub binary, which is what makes these cases testable at all
 //! (a real scanner cannot be made to fail its inode pin on demand).
 
-#![cfg(feature = "scanners")]
-
 use std::path::{Path, PathBuf};
 
 use bee::sarif;

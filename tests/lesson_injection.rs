@@ -5,8 +5,6 @@
 //!
 //! Run with `cargo test --test lesson_injection --features repro`.
 
-#![cfg(feature = "repro")]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

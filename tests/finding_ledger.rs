@@ -7,8 +7,6 @@
 //!
 //! Run with `cargo test --test finding_ledger --features findings`.
 
-#![cfg(feature = "findings")]
-
 use bee::findings::{
     fold, record, Finding, FindingSource, Ledger, LedgerEvent, Sighting, Verdict, VerdictState,
 };

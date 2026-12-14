@@ -7,8 +7,6 @@
 //!
 //! The kernel-denial assertion (SC-020) additionally needs `--features enforce,mcp` on a BPF-LSM VM.
 
-#![cfg(feature = "mcp")]
-
 use bee::mcp::config::{McpServerConfig, McpTransport};
 use bee::mcp::McpBridge;
 use bee::sandbox::Sandbox;
@@ -212,11 +210,9 @@ async fn denied_tools_are_hidden() {
 // environment and makes one request through the proxy, then exits. It never completes an MCP
 // handshake — the assertions are about what it was spawned with and how its traffic was recorded.
 #[cfg(all(feature = "intercept", feature = "test-support"))]
-#[path = "support/harness.rs"]
-mod harness;
+use crate::harness;
 #[cfg(all(feature = "intercept", feature = "test-support"))]
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::vuln_target;
 
 #[cfg(all(feature = "intercept", feature = "test-support"))]
 mod http_attribution {

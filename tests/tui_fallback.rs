@@ -1,4 +1,3 @@
-#![cfg(feature = "tui")]
 //! T031 — a terminal that cannot host the TUI is refused, never given a fallback (008-grid-tui, US3;
 //! MOON-336).
 //!

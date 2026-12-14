@@ -62,9 +62,9 @@ async fn the_reply_becomes_the_result_and_no_credential_reaches_the_process() {
          [parameters.properties.word]\ntype = \"string\"\n",
         ECHO,
     );
-    // The process would see this if the environment were not stripped. The variable is checked
-    // only by this test.
-    std::env::set_var("ANTHROPIC_API_KEY", "sk-test-not-a-real-key");
+    // The process would see this if the environment were not stripped.
+    let mut _env = crate::env_lock::EnvGuard::lock().await;
+    _env.set("ANTHROPIC_API_KEY", "sk-test-not-a-real-key");
     let reg = registry(&[], &[&dir]);
     let out = reg
         .execute(
@@ -263,8 +263,8 @@ async fn codemode_calls_it_only_when_its_effect_allows() {
 #[tokio::test]
 async fn a_repository_subprocess_plugin_loads_only_once_approved() {
     let t = tempfile::tempdir().unwrap();
-    // The only test in this binary that reads the plugin directory.
-    std::env::set_var("XDG_CONFIG_HOME", t.path().join("config"));
+    let mut _env = crate::env_lock::EnvGuard::lock().await;
+    _env.set("XDG_CONFIG_HOME", t.path().join("config"));
     let project = t.path().join("project");
     let dir = plugin(
         &plugins::project_dir(&project),

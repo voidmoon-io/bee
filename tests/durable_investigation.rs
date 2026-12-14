@@ -1,4 +1,3 @@
-#![cfg(all(feature = "durable-sessions", feature = "repro"))]
 use bee::findings::{Finding, FindingSource, Ledger, LedgerEvent, Sighting, Verdict, VerdictState};
 use bee::provider::mock_model::MockModel;
 use bee::provider::{Conversation, Message, ToolCall, Turn};
@@ -282,7 +281,12 @@ impl Drop for Child {
 fn kill_at(root: &Path, mode: &str) {
     let mut child = Child(
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "investigation_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "durable_investigation::investigation_child",
+                "--nocapture",
+            ])
             .env("BEE_INVESTIGATION_ROOT", root)
             .env("BEE_INVESTIGATION_MODE", mode)
             .stdout(std::process::Stdio::piped())

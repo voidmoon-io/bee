@@ -1,4 +1,3 @@
-#![cfg(feature = "durable-sessions")]
 use bee::provider::{mock_model::MockModel, Message, ToolCall, ToolSchema, Turn};
 use bee::repl::ReplOutput;
 use bee::session::driver::{Limits, Observer, Session};

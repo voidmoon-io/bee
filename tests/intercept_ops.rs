@@ -1,12 +1,8 @@
 //! 024 US6 (T063) — the Interceptor's operations, called directly with an explicit call context, give
 //! what the `http_*` tools give: no tool, no `Sandbox`.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use std::time::Duration;
 

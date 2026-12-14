@@ -1,12 +1,8 @@
 //! 019-http-intercept US2 (T049–T051) — `http_send`, `http_history`, `http_get` against the in-repo
 //! fixture, through the real worker and harness, with every bound and refusal checked.
 
-#![cfg(feature = "intercept")]
-
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/vuln_target.rs"]
-mod vuln_target;
+use crate::harness;
+use crate::vuln_target;
 
 use bee::tools::Provenance;
 use harness::{scope, Session};

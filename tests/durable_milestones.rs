@@ -1,8 +1,6 @@
 //! Durable milestone plans, budget refill per milestone, verified vs claimed completion,
 //! `finish` gating, crash/--resume persistence, and milestone metrics (MOON-335).
 
-#![cfg(feature = "durable-sessions")]
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 

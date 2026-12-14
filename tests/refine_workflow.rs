@@ -233,6 +233,9 @@ fn bee_refine_mock_end_to_end_produces_report_and_reversible_candidate() {
 
     let output = Command::new(bee_bin)
         .current_dir(&root)
+        .env("HOME", &tmp.path)
+        .env("XDG_CONFIG_HOME", tmp.path.join("config"))
+        .env("XDG_STATE_HOME", tmp.path.join("state"))
         .args([
             "refine",
             "--mock",

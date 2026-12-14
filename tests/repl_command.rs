@@ -40,6 +40,7 @@ fn run_with_stdin(bin: &Path, args: &[&str], input: &str) -> Output {
         .args(args)
         .current_dir(empty.path())
         .env("XDG_CONFIG_HOME", empty.path())
+        .env("XDG_STATE_HOME", empty.path().join("state"))
         .env("HOME", empty.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

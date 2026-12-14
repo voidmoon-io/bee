@@ -361,3 +361,149 @@ async fn an_ended_jobs_full_output_is_kept_as_a_receipt() {
     let second = jobs.read(&id).await;
     assert!(second.content.contains(line), "{}", second.content);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn background_job_starts_in_own_session_with_null_stdin_and_no_controlling_tty() {
+    let jobs = Jobs::new(JobLimits::default());
+    // SAFETY: `getsid(0)` is a read-only query of the test process's session id.
+    let harness_sid = unsafe { libc::getsid(0) };
+    let id = jobs
+        .start(concat!(
+            "stat=$(cat /proc/$$/stat); ",
+            "rest=${stat##*) }; ",
+            "set -- $rest; ",
+            "printf 'pid=%s pgrp=%s sid=%s\\n' \"$$\" \"$3\" \"$4\"; ",
+            "stdin_bytes=$(cat | wc -c); ",
+            "printf 'stdin=%s\\n' \"$stdin_bytes\"; ",
+            "if (exec 3</dev/tty) 2>/dev/null; then echo tty=open; else echo tty=detached; fi"
+        ))
+        .await;
+    let waited = jobs.wait(&id, 30).await;
+    assert_eq!(waited.exit_code, Some(0), "{}", waited.content);
+    let read = jobs.read(&id).await;
+    let lines = body(&read);
+    assert_eq!(lines.len(), 3, "{}", read.content);
+    let mut pid = 0i32;
+    let mut pgrp = 0i32;
+    let mut sid = 0i32;
+    for part in lines[0].split_whitespace() {
+        if let Some(v) = part.strip_prefix("pid=") {
+            pid = v.parse().unwrap();
+        } else if let Some(v) = part.strip_prefix("pgrp=") {
+            pgrp = v.parse().unwrap();
+        } else if let Some(v) = part.strip_prefix("sid=") {
+            sid = v.parse().unwrap();
+        }
+    }
+    assert!(pid > 0, "{}", lines[0]);
+    assert_eq!(pgrp, pid, "background job must lead its own process group");
+    assert_eq!(
+        sid, pid,
+        "background job must lead its own session (setsid)"
+    );
+    assert_ne!(
+        sid, harness_sid,
+        "background job must not share the harness's terminal session"
+    );
+    assert_eq!(lines[1].trim(), "stdin=0", "stdin must be /dev/null");
+    assert_eq!(
+        lines[2].trim(),
+        "tty=detached",
+        "background job must have no controlling terminal"
+    );
+}
+
+#[tokio::test]
+async fn stopped_leader_is_reported_by_job_wait_and_job_read_and_reaped_by_job_kill() {
+    let jobs = Jobs::new(JobLimits::default());
+    let id = jobs.start("echo ready; kill -STOP $$").await;
+    let first = jobs.read_new(&id).await;
+    assert_eq!(body(&first), ["ready"], "{}", first.content);
+
+    // `job_wait` must wake promptly when the leader is stopped rather than waiting the full 30s.
+    let started = Instant::now();
+    let waited = jobs.wait(&id, 30).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "job_wait did not return promptly for a stopped leader: {:?}",
+        started.elapsed()
+    );
+    assert!(!waited.is_error, "{waited:?}");
+    assert!(
+        waited.content.contains("is stopped"),
+        "expected stopped status from job_wait: {}",
+        waited.content
+    );
+    assert!(
+        waited.content.contains("SIGSTOP"),
+        "expected SIGSTOP detail from job_wait: {}",
+        waited.content
+    );
+
+    let read = jobs.read(&id).await;
+    assert!(
+        read.content.contains("is stopped") && read.content.contains("SIGSTOP"),
+        "expected stopped status from job_read: {}",
+        read.content
+    );
+
+    let killed = jobs.kill.call(json!({ "id": id }), &jobs.sb).await;
+    assert!(!killed.is_error, "{killed:?}");
+    assert!(killed.content.contains("was killed"), "{}", killed.content);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stopped_setsid_grandchild_is_reported_and_reaped_by_job_kill() {
+    let jobs = Jobs::new(JobLimits {
+        running: 1,
+        ..JobLimits::default()
+    });
+    // `setsid -w` starts a grandchild in a brand-new session & process group while keeping the
+    // job's stdout/stderr pipes open, and then stops the grandchild in state T (mirroring #205).
+    let id = jobs.start("setsid -w sh -c 'echo $$; kill -STOP $$'").await;
+    let first = jobs.read_new(&id).await;
+    let grandchild_pid: i32 = body(&first)[0].parse().expect("grandchild pid");
+
+    // Wait briefly until the grandchild actually enters kernel state T.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let read = jobs.read(&id).await;
+        if read.content.contains("stopped in state T") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job_read never reported stopped grandchild: {}",
+            read.content
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let waited = jobs.wait(&id, 0).await;
+    assert!(
+        waited.content.contains("stopped in state T"),
+        "job_wait should report stopped grandchild: {}",
+        waited.content
+    );
+
+    // `job_kill` must kill both the leader and the stopped `setsid` grandchild and reap cleanly
+    // instead of timing out with "signalled but has not been reaped after 2s".
+    let killed = jobs.kill.call(json!({ "id": id }), &jobs.sb).await;
+    assert!(!killed.is_error, "{killed:?}");
+    assert!(killed.content.contains("was killed"), "{}", killed.content);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(grandchild_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "stopped setsid grandchild {grandchild_pid} survived job_kill"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Because the job was cleanly reaped, the single running-job slot is immediately available.
+    let next_id = jobs.start("echo slot-free").await;
+    assert_eq!(jobs.wait(&next_id, 30).await.exit_code, Some(0));
+}

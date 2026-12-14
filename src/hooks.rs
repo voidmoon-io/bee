@@ -540,13 +540,15 @@ impl HookChildGuard {
         #[cfg(unix)]
         {
             let pre_exec_fn = || {
-                // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the hook into its own process group.
-                if unsafe { libc::setpgid(0, 0) } != 0 {
+                // SAFETY: `setsid()` is async-signal-safe, detaches any controlling terminal so
+                // hook processes cannot touch `/dev/tty` or be stopped by SIGTTIN/SIGTTOU, and
+                // establishes a dedicated process group led by this child (`pgid == sid == pid`).
+                if unsafe { libc::setsid() } == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             };
-            // SAFETY: `pre_exec_fn` only invokes async-signal-safe `setpgid` and touches no Rust state.
+            // SAFETY: `pre_exec_fn` only invokes async-signal-safe `setsid` and touches no Rust state.
             unsafe {
                 cmd.pre_exec(pre_exec_fn);
             }

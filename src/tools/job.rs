@@ -225,25 +225,54 @@ impl Job {
 
     /// One line saying where the job stands.
     fn describe(&self) -> String {
-        let state = lock(&self.state);
-        let elapsed = state
-            .ended
-            .unwrap_or_else(Instant::now)
-            .duration_since(self.started)
-            .as_secs();
-        match &state.exit {
-            None => format!("job {} is running ({elapsed}s so far)", self.id),
-            Some(Err(e)) => format!("job {} failed after {elapsed}s: {e}", self.id),
-            Some(Ok(status)) => {
-                let how = match (status.code(), status.signal()) {
-                    (Some(code), _) => format!("exited with code {code}"),
-                    (None, Some(sig)) if state.killed => format!("was killed (signal {sig})"),
-                    (None, Some(sig)) => format!("was terminated by signal {sig}"),
-                    (None, None) => "ended".to_string(),
-                };
-                format!("job {} {how} after {elapsed}s", self.id)
-            }
+        let (elapsed, finished) = {
+            let state = lock(&self.state);
+            let elapsed = state
+                .ended
+                .unwrap_or_else(Instant::now)
+                .duration_since(self.started)
+                .as_secs();
+            let finished = match &state.exit {
+                None => None,
+                Some(Err(e)) => Some(format!("job {} failed after {elapsed}s: {e}", self.id)),
+                Some(Ok(status)) => {
+                    let how = match (status.code(), status.signal()) {
+                        (Some(code), _) => format!("exited with code {code}"),
+                        (None, Some(sig)) if state.killed => format!("was killed (signal {sig})"),
+                        (None, Some(sig)) => format!("was terminated by signal {sig}"),
+                        (None, None) => "ended".to_string(),
+                    };
+                    Some(format!("job {} {how} after {elapsed}s", self.id))
+                }
+            };
+            (elapsed, finished)
+        };
+        if let Some(line) = finished {
+            return line;
         }
+        if let Some(stopped) = self.killer.stopped_state() {
+            if stopped.leader_stopped {
+                let detail = match stopped.leader_signal {
+                    Some(sig) => format!("by {}", stop_signal_name(sig)),
+                    None => "state T".to_string(),
+                };
+                return format!(
+                    "job {} is stopped ({detail}, {elapsed}s so far; use job_kill to terminate)",
+                    self.id
+                );
+            }
+            let procs = if stopped.stopped_count == 1 {
+                "1 process in this job is".to_string()
+            } else {
+                format!("{} processes in this job are", stopped.stopped_count)
+            };
+            return format!(
+                "job {} is running ({elapsed}s so far; warning: {procs} stopped in state T — \
+                 the job may be blocked on a signal or terminal; use job_kill to terminate)",
+                self.id
+            );
+        }
+        format!("job {} is running ({elapsed}s so far)", self.id)
     }
 
     fn kill(&self) -> std::io::Result<()> {
@@ -259,6 +288,39 @@ impl Job {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stop_signal_name(sig: i32) -> String {
+    match sig {
+        libc::SIGSTOP => "SIGSTOP".to_string(),
+        libc::SIGTSTP => "SIGTSTP".to_string(),
+        libc::SIGTTIN => "SIGTTIN".to_string(),
+        libc::SIGTTOU => "SIGTTOU".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// Wait until `job` exits or its leader enters a stopped state (`T`/`t`). Event-driven via
+/// `done` + `SIGCHLD` with no polling.
+async fn wait_until_done_or_stopped(job: &Job, done: &mut watch::Receiver<bool>) {
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
+    loop {
+        if *done.borrow() || job.killer.is_leader_stopped() {
+            return;
+        }
+        if let Some(chld) = sigchld.as_mut() {
+            let exited = tokio::select! {
+                _ = done.wait_for(|ended| *ended) => true,
+                _ = chld.recv() => false,
+            };
+            if exited {
+                return;
+            }
+        } else {
+            let _ = done.wait_for(|ended| *ended).await;
+            return;
+        }
+    }
 }
 
 impl JobTable {
@@ -609,9 +671,10 @@ impl Tool for JobWait {
         id_schema(
             "job_wait",
             "Wait for a background job (started by `bash` with `background: true`) to end, for at \
-             most `timeout_secs`. Returns as soon as it ends, with its exit code, or when the time \
-             runs out with the job still running. One call however long it waits: prefer one long \
-             wait to many short ones. Does not return output; use job_read.",
+             most `timeout_secs`. Returns as soon as it ends, with its exit code, when its leader \
+             becomes stopped, or when the time runs out (reporting whether the job is running or \
+             has stopped processes). One call however long it waits: prefer one long wait to many \
+             short ones. Does not return output; use job_read.",
             Some(json!({
                 "type": "integer",
                 "minimum": 0,
@@ -632,7 +695,7 @@ impl Tool for JobWait {
         };
         let limit = Duration::from_secs(args.timeout_secs.min(MAX_WAIT_SECS));
         let mut done = job.done.clone();
-        let _ = tokio::time::timeout(limit, done.wait_for(|ended| *ended)).await;
+        let _ = tokio::time::timeout(limit, wait_until_done_or_stopped(&job, &mut done)).await;
         status_result(&job, "")
     }
 }
@@ -651,8 +714,8 @@ impl Tool for JobRead {
         id_schema(
             "job_read",
             "Read a background job's output produced since your previous job_read of it, and \
-             whether it is still running. Never repeats output. A page is at most one tool \
-             result long; when more is waiting it says how many bytes remain.",
+             whether it is still running or stopped. Never repeats output. A page is at most one \
+             tool result long; when more is waiting it says how many bytes remain.",
             None,
         )
     }

@@ -1015,7 +1015,7 @@ fn breaker_resolves_from_user_config_and_validates_judge_provider() {
         "[provider]\npath = \"primary.toml\"\n\
          [providers.fast]\npath = \"fast.toml\"\n\
          [breaker]\nfailing_streak = 5\ndenial_streak = 2\noscillation_cycles = 3\n\
-         no_novelty_turns = 6\nmax_spend_usd = 12.5\njudge_provider = \"fast\"\nmax_trips = 3\n",
+         no_novelty_turns = 6\nmax_spend_usd = 12.5\nmax_unpriced_tokens = 2000000\njudge_provider = \"fast\"\nmax_trips = 3\n",
     );
     let cfg = resolve_from_layers(&[user], &Flags::default()).unwrap();
     assert_eq!(cfg.breaker.failing_streak, Some(5));
@@ -1023,6 +1023,7 @@ fn breaker_resolves_from_user_config_and_validates_judge_provider() {
     assert_eq!(cfg.breaker.oscillation_cycles, Some(3));
     assert_eq!(cfg.breaker.no_novelty_turns, Some(6));
     assert_eq!(cfg.breaker.max_spend_usd, Some(12.5));
+    assert_eq!(cfg.breaker.max_unpriced_tokens, Some(2_000_000));
     assert_eq!(cfg.breaker.judge_provider.as_deref(), Some("fast"));
     assert_eq!(cfg.breaker.max_trips, Some(3));
     // Default budget is 0 (progress-based breaker governs instead of flat 25-call cap).
@@ -1049,6 +1050,14 @@ fn breaker_unknown_judge_provider_or_invalid_limits_are_refused() {
     );
     let err = resolve_from_layers(&[bad_spend], &Flags::default()).unwrap_err();
     assert!(err.to_string().contains("max_spend_usd"), "{err}");
+
+    let bad_unpriced = f.layer(
+        "bad-unpriced.toml",
+        Origin::User,
+        "[provider]\npath = \"primary.toml\"\n[breaker]\nmax_unpriced_tokens = 0\n",
+    );
+    let err = resolve_from_layers(&[bad_unpriced], &Flags::default()).unwrap_err();
+    assert!(err.to_string().contains("max_unpriced_tokens"), "{err}");
 }
 
 #[test]

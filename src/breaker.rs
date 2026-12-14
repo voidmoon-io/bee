@@ -45,6 +45,10 @@ pub const DEFAULT_OSCILLATION_CYCLES: u32 = 2;
 pub const DEFAULT_NO_NOVELTY_TURNS: u32 = 5;
 /// Default hard dollar backstop per exchange — high enough that normal work never reaches it.
 pub const DEFAULT_MAX_SPEND_USD: f64 = 25.0;
+/// Default unpriced-model token backstop per exchange — high enough for multi-turn coding sessions
+/// on local or newly released models whose prices are not yet in the catalog, while still bounding
+/// runaway loops.
+pub const DEFAULT_MAX_UNPRICED_TOKENS: u64 = 5_000_000;
 /// Default maximum trouble trips per exchange before pausing unconditionally.
 pub const DEFAULT_MAX_TRIPS: u32 = 2;
 /// Maximum one-line call summaries sent to the advisory judge.
@@ -72,6 +76,9 @@ pub struct BreakerConfig {
     /// Hard dollar backstop per exchange (default: $25.00).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_spend_usd: Option<f64>,
+    /// Token backstop per exchange for models with no known price (default: 5,000,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unpriced_tokens: Option<u64>,
     /// Optional `[providers.<alias>]` model alias used for the advisory Check step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_provider: Option<String>,
@@ -89,6 +96,7 @@ impl BreakerConfig {
             oscillation_cycles: over.oscillation_cycles.or(self.oscillation_cycles),
             no_novelty_turns: over.no_novelty_turns.or(self.no_novelty_turns),
             max_spend_usd: over.max_spend_usd.or(self.max_spend_usd),
+            max_unpriced_tokens: over.max_unpriced_tokens.or(self.max_unpriced_tokens),
             judge_provider: over.judge_provider.or(self.judge_provider),
             max_trips: over.max_trips.or(self.max_trips),
         }
@@ -104,6 +112,9 @@ impl BreakerConfig {
                 .unwrap_or(DEFAULT_OSCILLATION_CYCLES),
             no_novelty_turns: self.no_novelty_turns.unwrap_or(DEFAULT_NO_NOVELTY_TURNS),
             max_spend_usd: self.max_spend_usd.unwrap_or(DEFAULT_MAX_SPEND_USD),
+            max_unpriced_tokens: self
+                .max_unpriced_tokens
+                .unwrap_or(DEFAULT_MAX_UNPRICED_TOKENS),
             judge_provider: self.judge_provider.clone(),
             max_trips: self.max_trips.unwrap_or(DEFAULT_MAX_TRIPS),
         };
@@ -122,6 +133,9 @@ impl BreakerConfig {
         if !r.max_spend_usd.is_finite() || r.max_spend_usd <= 0.0 {
             return Err("[breaker] max_spend_usd must be finite and > 0".into());
         }
+        if r.max_unpriced_tokens == 0 {
+            return Err("[breaker] max_unpriced_tokens must be >= 1".into());
+        }
         if r.max_trips == 0 {
             return Err("[breaker] max_trips must be >= 1".into());
         }
@@ -138,6 +152,7 @@ pub struct ResolvedBreaker {
     pub oscillation_cycles: u32,
     pub no_novelty_turns: u32,
     pub max_spend_usd: f64,
+    pub max_unpriced_tokens: u64,
     pub judge_provider: Option<String>,
     pub max_trips: u32,
 }
@@ -172,6 +187,10 @@ pub enum TroubleSignal {
         spent_usd: f64,
         limit_usd: f64,
     },
+    UnpricedTokenBackstop {
+        tokens: u64,
+        limit: u64,
+    },
 }
 
 impl TroubleSignal {
@@ -196,6 +215,10 @@ impl TroubleSignal {
                 spent_usd,
                 limit_usd,
             } => format!("exchange spend backstop reached (${spent_usd:.2} / ${limit_usd:.2})"),
+            Self::UnpricedTokenBackstop { tokens, limit } => format!(
+                "exchange unpriced-model token backstop reached ({tokens} / {limit} tokens; \
+                 model has no known price — raise [breaker] max_unpriced_tokens if intended)"
+            ),
         }
     }
 }
@@ -371,7 +394,7 @@ pub struct CircuitBreaker {
 
 impl CircuitBreaker {
     pub fn new(cfg: ResolvedBreaker, goal: impl Into<String>) -> Self {
-        let spend = SpendCap::new(cfg.max_spend_usd);
+        let spend = SpendCap::with_unpriced_limit(cfg.max_spend_usd, cfg.max_unpriced_tokens);
         Self {
             cfg,
             state: BreakerState::Running,
@@ -404,15 +427,22 @@ impl CircuitBreaker {
         self.spend.record(model_id, usage);
     }
 
-    /// Check whether the hard dollar backstop has been reached.
+    /// Check whether the hard dollar or unpriced-token backstop has been reached.
     pub fn check_backstop(&self) -> Option<TroubleSignal> {
         if !self.cfg.enabled {
             return None;
         }
-        if self.spend.exhausted().is_some() {
+        if self.spend.spent_usd() >= self.spend.cap_usd() {
             return Some(TroubleSignal::DollarBackstop {
                 spent_usd: self.spend.spent_usd(),
                 limit_usd: self.spend.cap_usd(),
+            });
+        }
+        let unpriced = self.spend.unpriced_tokens();
+        if unpriced >= self.cfg.max_unpriced_tokens {
+            return Some(TroubleSignal::UnpricedTokenBackstop {
+                tokens: unpriced,
+                limit: self.cfg.max_unpriced_tokens,
             });
         }
         None
@@ -971,5 +1001,55 @@ mod tests {
             }
             other => panic!("expected Warn with shared cause, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unpriced_model_reports_token_backstop_instead_of_zero_dollar_spend() {
+        let cfg = BreakerConfig {
+            max_spend_usd: Some(25.0),
+            max_unpriced_tokens: Some(1_000),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        let mut breaker = CircuitBreaker::new(cfg, "local run");
+        breaker.record_spend(
+            "openai-compat/local-qwen",
+            &Usage {
+                input_tokens: 600,
+                output_tokens: 500,
+                ..Default::default()
+            },
+        );
+        let signal = breaker
+            .check_backstop()
+            .expect("unpriced token backstop must trip");
+        assert_eq!(
+            signal,
+            TroubleSignal::UnpricedTokenBackstop {
+                tokens: 1_100,
+                limit: 1_000,
+            }
+        );
+        let desc = signal.describe();
+        assert!(desc.contains("unpriced-model token backstop"), "{desc}");
+        assert!(!desc.contains("$0.00"), "{desc}");
+    }
+
+    #[test]
+    fn default_exchange_unpriced_limit_allows_normal_multi_turn_sessions() {
+        let mut breaker = CircuitBreaker::new(ResolvedBreaker::default(), "local coding session");
+        breaker.record_spend(
+            "openai-compat/local-qwen",
+            &Usage {
+                input_tokens: 600_000,
+                output_tokens: 100_000,
+                ..Default::default()
+            },
+        );
+        assert!(
+            breaker.check_backstop().is_none(),
+            "700k unpriced tokens should stay under the 5M exchange default"
+        );
     }
 }

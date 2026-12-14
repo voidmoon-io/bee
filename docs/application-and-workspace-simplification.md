@@ -90,9 +90,7 @@ Verification should include workspace tests, command-parity tests for the migrat
 
 ## Open decisions
 
-All seven are now resolved. See the decision table in
-[`.scratch/application-consolidation/PRD.md`](../.scratch/application-consolidation/PRD.md), which
-also carries the migration sequence above as eight independently-landable issues.
+All seven are now resolved and implemented across the workspace consolidation PRs.
 
 One resolution supersedes what is written elsewhere: user configuration lives at
 `~/.config/bee/config.toml`, not `~/.bee/`, matching the XDG paths the code already ships. ADR-0001

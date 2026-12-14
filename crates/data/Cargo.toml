@@ -1,0 +1,30 @@
+[package]
+name = "bee-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure, bounded structured-data lifting, jq projection, and format rendering for Bee."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+regex = "1"
+csv = "1"
+httparse = "1.10"
+url = "2"
+base64 = "0.23"
+jaq-core = "3.1"
+jaq-std = "3.0"
+jaq-json = { version = "2.0", features = ["serde"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

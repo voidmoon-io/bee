@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use psychoscript::{
     Clock, CompileOptions, Data, DisabledClock, DisabledRandom, DurableCall, DurableFunction,
-    Failure, HostError, HostString, HostValue, Limits, Namespace, ProgramOptions, Resolved,
-    RunOutcome, Runtime, Suspender,
+    Failure, HostError, HostFunction, HostString, HostValue, Limits, Namespace, ProgramOptions,
+    Resolved, RunOutcome, Runtime, Suspender,
 };
 use serde_json::{json, Value};
 
@@ -422,6 +422,273 @@ fn make_durable_batch_fn(bridge: Arc<WorkerBridge>) -> DurableFunction {
     )
 }
 
+fn script_data_limits() -> bee_data::DataLimits {
+    bee_data::DataLimits {
+        max_input_bytes: MAX_OUTPUT_BYTES,
+        max_rows: 10_000,
+        max_depth: MAX_VALUE_DEPTH,
+        max_nodes: 100_000,
+        max_query_bytes: 16 * 1024,
+        max_jq_steps: 150_000,
+        max_jq_live_contexts: 64,
+        max_output_items: 10_000,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+    }
+}
+
+fn host_data_err(prefix: &str, err: bee_data::DataError) -> HostValue {
+    let hint = err.hint();
+    HostValue::from(HostError::new(format!("{prefix}: {err} (hint: {hint})")))
+}
+
+fn parse_lift_options(val: Option<&HostValue>) -> Result<bee_data::LiftOptions, HostValue> {
+    let Some(v) = val else {
+        return Ok(bee_data::LiftOptions::default());
+    };
+    let raw = v.to_json().ok_or_else(|| {
+        HostValue::from(HostError::new(
+            "data.from options must be a JSON-compatible object",
+        ))
+    })?;
+    if raw.is_null() {
+        return Ok(bee_data::LiftOptions::default());
+    }
+    serde_json::from_value(raw)
+        .map_err(|e| HostValue::from(HostError::new(format!("data.from invalid options: {e}"))))
+}
+
+fn parse_extract_options(val: Option<&HostValue>) -> Result<bee_data::ExtractOptions, HostValue> {
+    let Some(v) = val else {
+        return Ok(bee_data::ExtractOptions::default());
+    };
+    let raw = v.to_json().ok_or_else(|| {
+        HostValue::from(HostError::new(
+            "data.extract options must be a JSON-compatible object",
+        ))
+    })?;
+    if raw.is_null() {
+        return Ok(bee_data::ExtractOptions::default());
+    }
+    serde_json::from_value(raw)
+        .map_err(|e| HostValue::from(HostError::new(format!("data.extract invalid options: {e}"))))
+}
+
+fn build_data_namespace() -> Namespace {
+    const METHODS: &[&str] = &["describe", "extract", "from", "pipeline", "query", "to"];
+    Namespace::new(
+        |path: &[HostString]| {
+            if path.is_empty() {
+                Ok(METHODS.iter().copied().map(HostString::from).collect())
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        |path: &[HostString]| {
+            if path.len() != 1 {
+                return Resolved::Missing(Failure::missing(
+                    "data.<method>(...) expects a single method name",
+                ));
+            }
+            let method = path[0].to_string_lossy();
+            match method.as_ref() {
+                "from" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(HostValue::from(HostError::new(
+                            "data.from(format, input, options?) requires format and input strings",
+                        )));
+                    }
+                    let Some(fmt_raw) = args[0].as_str() else {
+                        return Err(HostValue::from(HostError::new(
+                            "data.from format must be a string",
+                        )));
+                    };
+                    let Some(input) = args[1].as_str() else {
+                        return Err(HostValue::from(HostError::new(
+                            "data.from input must be a string",
+                        )));
+                    };
+                    let fmt = bee_data::LiftFormat::parse(fmt_raw)
+                        .map_err(|e| host_data_err("data.from", e))?;
+                    let opts = parse_lift_options(args.get(2))?;
+                    let val = bee_data::lift(fmt, input, &opts, &script_data_limits())
+                        .map_err(|e| host_data_err("data.from", e))?;
+                    Ok(HostValue::from_json(&val))
+                })),
+                "extract" => {
+                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                        if args.len() < 2 || args.len() > 3 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.extract(pattern, input, options?) requires pattern and input strings",
+                            )));
+                        }
+                        let Some(pattern) = args[0].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.extract pattern must be a string",
+                            )));
+                        };
+                        let Some(input) = args[1].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.extract input must be a string",
+                            )));
+                        };
+                        let opts = parse_extract_options(args.get(2))?;
+                        let val = bee_data::extract(pattern, input, &opts, &script_data_limits())
+                            .map_err(|e| host_data_err("data.extract", e))?;
+                        Ok(HostValue::from_json(&val))
+                    }))
+                }
+                "query" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(HostValue::from(HostError::new(
+                            "data.query(filter, value, options?) requires filter string and value",
+                        )));
+                    }
+                    let Some(expr) = args[0].as_str() else {
+                        return Err(HostValue::from(HostError::new(
+                            "data.query filter must be a string",
+                        )));
+                    };
+                    let val = args[1].to_json().ok_or_else(|| {
+                        HostValue::from(HostError::new(
+                            "data.query value must be JSON-compatible",
+                        ))
+                    })?;
+                    let want_all = args
+                        .get(2)
+                        .and_then(HostValue::to_json)
+                        .and_then(|o| o.get("all").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    let limits = script_data_limits();
+                    let out = if want_all {
+                        Value::Array(
+                            bee_data::query_all(expr, &val, &limits)
+                                .map_err(|e| host_data_err("data.query", e))?,
+                        )
+                    } else {
+                        bee_data::query(expr, &val, &limits)
+                            .map_err(|e| host_data_err("data.query", e))?
+                    };
+                    Ok(HostValue::from_json(&out))
+                })),
+                "to" => Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                    if args.len() != 2 {
+                        return Err(HostValue::from(HostError::new(
+                            "data.to(format, value) requires format string and value",
+                        )));
+                    }
+                    let Some(fmt_raw) = args[0].as_str() else {
+                        return Err(HostValue::from(HostError::new(
+                            "data.to format must be a string",
+                        )));
+                    };
+                    let val = args[1].to_json().ok_or_else(|| {
+                        HostValue::from(HostError::new(
+                            "data.to value must be JSON-compatible",
+                        ))
+                    })?;
+                    let fmt = bee_data::RenderFormat::parse(fmt_raw)
+                        .map_err(|e| host_data_err("data.to", e))?;
+                    let rendered = bee_data::render(fmt, &val, &script_data_limits())
+                        .map_err(|e| host_data_err("data.to", e))?;
+                    Ok(HostValue::from(rendered))
+                })),
+                "describe" => {
+                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                        if args.len() != 1 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.describe(value) requires one value",
+                            )));
+                        }
+                        let val = args[0].to_json().ok_or_else(|| {
+                            HostValue::from(HostError::new(
+                                "data.describe value must be JSON-compatible",
+                            ))
+                        })?;
+                        Ok(HostValue::from(bee_data::describe_shape(&val)))
+                    }))
+                }
+                "pipeline" => {
+                    Resolved::Function(HostFunction::new(|args: Vec<HostValue>, _call| {
+                        if args.len() != 2 {
+                            return Err(HostValue::from(HostError::new(
+                                "data.pipeline(input, spec) requires input string and spec object",
+                            )));
+                        }
+                        let Some(input) = args[0].as_str() else {
+                            return Err(HostValue::from(HostError::new(
+                                "data.pipeline input must be a string",
+                            )));
+                        };
+                        let raw_spec = args[1].to_json().ok_or_else(|| {
+                            HostValue::from(HostError::new(
+                                "data.pipeline spec must be a JSON-compatible object",
+                            ))
+                        })?;
+                        let spec = parse_js_pipeline_spec(&raw_spec)?;
+                        let out = bee_data::run_pipeline(input, &spec, &script_data_limits())
+                            .map_err(|e| host_data_err("data.pipeline", e))?;
+                        Ok(HostValue::from_json(&json!({
+                            "value": out.value,
+                            "rendered": out.rendered,
+                            "shape": out.shape,
+                        })))
+                    }))
+                }
+                other => Resolved::Missing(Failure::missing(format!(
+                    "unknown method '{other}' on data namespace (expected from, extract, query, to, describe, or pipeline)"
+                ))),
+            }
+        },
+    )
+}
+
+fn parse_js_pipeline_spec(raw: &Value) -> Result<bee_data::PipelineSpec, HostValue> {
+    let Some(obj) = raw.as_object() else {
+        return Err(HostValue::from(HostError::new(
+            "data.pipeline spec must be an object",
+        )));
+    };
+    let from = obj
+        .get("from")
+        .and_then(Value::as_str)
+        .map(bee_data::LiftFormat::parse)
+        .transpose()
+        .map_err(|e| host_data_err("data.pipeline", e))?;
+    let to = obj
+        .get("to")
+        .and_then(Value::as_str)
+        .map(bee_data::RenderFormat::parse)
+        .transpose()
+        .map_err(|e| host_data_err("data.pipeline", e))?;
+    let extract = obj
+        .get("extract")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let query = obj.get("query").and_then(Value::as_str).map(str::to_string);
+    let mut lift_options = bee_data::LiftOptions::default();
+    if let Some(b) = obj.get("infer_types").and_then(Value::as_bool) {
+        lift_options.infer_types = b;
+    }
+    if let Some(b) = obj.get("has_header").and_then(Value::as_bool) {
+        lift_options.has_header = b;
+    }
+    if let Some(n) = obj.get("skip_lines").and_then(Value::as_u64) {
+        lift_options.skip_lines = usize::try_from(n).unwrap_or(0);
+    }
+    let mut extract_options = bee_data::ExtractOptions::default();
+    if obj.get("regex").and_then(Value::as_bool) == Some(true) {
+        extract_options.mode = bee_data::ExtractMode::Regex;
+    }
+    Ok(bee_data::PipelineSpec {
+        from,
+        lift_options,
+        extract,
+        extract_options,
+        query,
+        to,
+    })
+}
+
 fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime {
     let tool_names = Arc::new(tool_names);
     Runtime::make()
@@ -472,10 +739,12 @@ fn build_runtime(bridge: Arc<WorkerBridge>, tool_names: Vec<String>) -> Runtime 
                     Resolved::Durable(make_durable_tool_fn(Arc::clone(&ns_bridge), Some(name)))
                 },
             );
+            let data_ns = build_data_namespace();
             [
                 ("call_tool", HostValue::from(call_tool)),
                 ("call_tools", HostValue::from(call_tools)),
                 ("tools", HostValue::from(tools_ns)),
+                ("data", HostValue::from(data_ns)),
             ]
         })
 }
@@ -909,5 +1178,61 @@ mod tests {
             matches!(nested, Response::Call { ref name, .. } if name == "codemode"),
             "expected nested codemode call via tools.codemode, got {nested:?}"
         );
+    }
+
+    #[test]
+    fn data_namespace_lifts_queries_renders_and_survives_resume() {
+        let step1 = evaluate(Request::Start {
+            source: r#"
+                const methods = Object.keys(data);
+                const cargo = data.from("toml", "[package]\nname = 'bee'\n[features]\nvbash = ['jq']\n") as Record<string, unknown>;
+                const raw = await tools.read_file({ path: "access.log" });
+                const rows = data.extract("{ip} {method} {path} {status:int}", raw.text);
+                const top = data.query("map(select(.status >= 400))", rows);
+                const md = data.to("md", top);
+                const shape = data.describe(rows);
+                return { methods, pkg: (cargo.package as { name: string }).name, top, md, shape };
+            "#
+            .into(),
+            inputs: json!({}),
+            visual: false,
+            tools: vec!["read_file".into()],
+        })
+        .expect("step 1");
+        let Response::Call { snapshot, .. } = step1 else {
+            panic!("expected Call, got {step1:?}");
+        };
+        let step2 = evaluate(Request::Resume {
+            snapshot,
+            result: json!({
+                "ok": true,
+                "text": "10.0.0.1 GET /ok 200\n10.0.0.2 POST /admin 403\n"
+            }),
+            tools: vec!["read_file".into()],
+        })
+        .expect("step 2");
+        match step2 {
+            Response::Complete { value } => {
+                assert_eq!(value["pkg"], "bee");
+                assert_eq!(
+                    value["methods"],
+                    json!(["describe", "extract", "from", "pipeline", "query", "to"])
+                );
+                assert_eq!(
+                    value["top"],
+                    json!([{ "ip": "10.0.0.2", "method": "POST", "path": "/admin", "status": 403 }])
+                );
+                assert!(
+                    value["md"].as_str().unwrap_or("").contains("| 10.0.0.2 |"),
+                    "unexpected md: {}",
+                    value["md"]
+                );
+                assert_eq!(
+                    value["shape"],
+                    "array[2] of object{ip, method, path, status}"
+                );
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
     }
 }

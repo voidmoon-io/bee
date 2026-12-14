@@ -55,6 +55,8 @@ pub mod source;
 pub mod status;
 pub mod task;
 pub mod tool_create;
+#[cfg(feature = "vbash")]
+pub mod vbash;
 
 // Security analysis tools (016-native-tools). Each is gated by its family's feature so a build that
 // selects none of them compiles none of them; `outcome` above is NOT gated, because the fail-closed
@@ -120,6 +122,10 @@ pub const PLAN_TOOLS: &[&str] = &["plan"];
 
 /// Bounded script execution tool (`codemode`: TypeScript via PsychoScript default, Python deprecated).
 pub const CODEMODE_TOOLS: &[&str] = &["codemode"];
+
+/// Stateful pure-Rust virtual Bash sandbox and Bash code-mode tool (`vbash`, `.scratch/data-and-vbash`).
+/// Opt-in; compiled behind `--features vbash` and registers a `NotCompiledIn` stub otherwise.
+pub const VBASH_TOOLS: &[&str] = &["vbash"];
 
 /// Reversible runtime harness-state tool (`harness_state`, MOON-353). Opt-in; never grants new
 /// capabilities and always proposes candidates that require operator promotion.
@@ -279,6 +285,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || RUN_TOOLS.contains(&name)
         || PLAN_TOOLS.contains(&name)
         || CODEMODE_TOOLS.contains(&name)
+        || VBASH_TOOLS.contains(&name)
         || HARNESS_STATE_TOOLS.contains(&name)
         || PLUGIN_TOOLS.contains(&name)
         || REFUSAL_CLASSIFIER_TOOLS.contains(&name)
@@ -312,6 +319,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "decision_evaluate" => Some("decisions"),
         "web_fetch" => Some("fetch"),
         "consult" => Some("consult"),
+        "vbash" => Some("vbash"),
         "ast_grep" | "symbols" => Some("astgrep"),
         "git_log" => Some("gitlog"),
         "cvss" => Some("cvss"),
@@ -930,6 +938,9 @@ pub struct ToolRegistry {
     mcp_catalog: SharedMcpCatalog,
     /// Bounded in-session idempotency cache for [`EffectClass::IdempotentAppend`] tools.
     idempotency: runtime::IdempotencyCache,
+    /// Per-session virtual Bash (`/scratch` VFS + variables/functions/cwd) snapshot bytes.
+    #[cfg(feature = "vbash")]
+    vbash_snapshot: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl ToolRegistry {
@@ -1116,6 +1127,10 @@ impl ToolRegistry {
         if name == "codemode" && self.tools.contains_key("codemode") {
             return Some(self.codemode_schema());
         }
+        #[cfg(feature = "vbash")]
+        if self.is_vbash_tool(name) {
+            return Some(self.vbash_schema());
+        }
         self.tools.get(name).map(|t| t.schema())
     }
 
@@ -1189,6 +1204,58 @@ impl ToolRegistry {
         self.tools.keys().map(|k| (*k).to_string()).collect()
     }
 
+    /// Whether `name` is the compiled-in `vbash` virtual Bash tool.
+    pub fn is_vbash_tool(&self, name: &str) -> bool {
+        #[cfg(feature = "vbash")]
+        {
+            name == "vbash" && self.tools.contains_key("vbash")
+        }
+        #[cfg(not(feature = "vbash"))]
+        {
+            let _ = name;
+            false
+        }
+    }
+
+    /// True when evidence receipt recording is active on this registry (`enable_evidence` + at
+    /// least one evidence-citing tool registered).
+    pub fn records_evidence_receipts(&self) -> bool {
+        #[cfg(feature = "findings")]
+        {
+            self.deps.evidence.is_some() && EVIDENCE_TOOLS.iter().any(|name| self.contains(name))
+        }
+        #[cfg(not(feature = "findings"))]
+        {
+            false
+        }
+    }
+
+    /// Current serialized `vbash` session snapshot, if any.
+    #[cfg(feature = "vbash")]
+    pub fn vbash_snapshot(&self) -> Option<Vec<u8>> {
+        self.vbash_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update or clear the serialized `vbash` session snapshot.
+    #[cfg(feature = "vbash")]
+    pub fn set_vbash_snapshot(&self, snapshot: Option<Vec<u8>>) {
+        *self
+            .vbash_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
+    /// Dynamic schema for the `vbash` tool reflecting the currently registered tools and MCP servers.
+    #[cfg(feature = "vbash")]
+    pub fn vbash_schema(&self) -> ToolSchema {
+        let catalog = self.codemode_catalog();
+        let mcp_servers = self.mcp_servers();
+        vbash::build_schema(&catalog, &mcp_servers)
+    }
+
     /// Dynamic schema for the `codemode` tool reflecting the currently registered tools and MCP servers.
     pub fn codemode_schema(&self) -> ToolSchema {
         let catalog = self.codemode_catalog();
@@ -1222,6 +1289,10 @@ impl ToolRegistry {
                 if *name == "codemode" {
                     self.codemode_schema()
                 } else {
+                    #[cfg(feature = "vbash")]
+                    if self.is_vbash_tool(name) {
+                        return self.vbash_schema();
+                    }
                     t.schema()
                 }
             })
@@ -1431,6 +1502,10 @@ impl ToolRegistry {
             return codemode::execute_in_memory(self, &call.name, call.arguments.clone(), sandbox)
                 .await;
         }
+        #[cfg(feature = "vbash")]
+        if self.is_vbash_tool(&call.name) {
+            return vbash::execute_in_memory(self, call.arguments.clone(), sandbox).await;
+        }
         match self.tools.get(call.name.as_str()) {
             Some(tool) => {
                 tool.call_streaming(call.arguments.clone(), sandbox, sink)
@@ -1529,6 +1604,8 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
         "codemode" => Box::new(codemode::CodemodeTool),
+        #[cfg(feature = "vbash")]
+        "vbash" => Box::new(vbash::VbashTool),
         "harness_state" => Box::new(harness_state::HarnessStateTool::new(
             deps.harness_state_dir.clone(),
         )),

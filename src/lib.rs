@@ -127,6 +127,9 @@ pub mod turn;
 // Full-screen TUI front-end (008-grid-tui, M3–M4). Only compiled with `--features tui`.
 #[cfg(feature = "tui")]
 pub mod tui;
+// Confined pure-Rust virtual Bash sandbox (`bee bashkit-worker`, `.scratch/data-and-vbash`).
+#[cfg(feature = "vbash")]
+pub mod vbash;
 // The visual permission gate (009). Ungated: the render tool, which is where the gate runs, exists
 // in every build.
 pub mod visual_gate;

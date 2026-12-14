@@ -67,6 +67,13 @@ const FORBIDDEN: &[&str] = &[
     "candle-nn",
     "candle-transformers",
     "tokenizers",
+    // Foundational structured-data engine and virtual Bash runtime (application / worker layers only).
+    "bee-data",
+    "bashkit",
+    "jaq-core",
+    "jaq-std",
+    "jaq-json",
+    "csv",
 ];
 
 fn workspace_root() -> PathBuf {

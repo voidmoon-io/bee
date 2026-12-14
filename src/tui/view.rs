@@ -1206,7 +1206,6 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
     let turns = turn_summaries(app);
     let mut active_turn: Option<u32> = None;
     let mut opened_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let ledger = app.calls.lock().ok();
     let msg_count = app.chat.len();
     let collapse_enabled = app.verbosity() != crate::repl::presentation::Verbosity::Verbose;
     let mut idx = 0usize;
@@ -1339,7 +1338,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         )
                     })
                     .and_then(|n| {
-                        let card = ledger.as_ref()?.get(n)?;
+                        // Locked per card and released at once: `expanded_detail_lines` below
+                        // takes the same lock, and a std `Mutex` is not re-entrant.
+                        let ledger = app.calls.lock().ok()?;
+                        let card = ledger.get(n)?;
                         crate::repl::presentation::card_head(n, &card.event, card.duration)
                     });
                 let skip = usize::from(head.is_some());
@@ -2593,6 +2595,23 @@ mod tests {
             "receipt banner leaked:\n{out}"
         );
         assert!(!out.contains('{'), "raw JSON leaked:\n{out}");
+    }
+
+    #[test]
+    fn expanding_a_call_card_draws_its_detail_without_deadlocking() {
+        // Regression: the layout pass held the call-ledger lock while `expanded_detail_lines`
+        // took it again.
+        let mut app = App::new(80, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "j1" }),
+            ToolResult::ok("line one"),
+        );
+        app.expanded_calls.insert(1);
+        let out = render(&mut app, 80, 24);
+        assert!(out.contains("job_read id=j1"), "{out}");
     }
 
     #[test]

@@ -28,14 +28,14 @@ pub struct PipelineSpec {
     /// Optional input format to lift from (`None` when an extraction pattern is the primary step).
     #[serde(default)]
     pub from: Option<LiftFormat>,
-    /// Optional options passed to [`lift`].
+    /// Optional options passed to [`lift()`].
     #[serde(default)]
     pub lift_options: LiftOptions,
     /// Optional `{field:type}` template or regex extraction pattern applied to raw text (or to a
     /// string after lifting).
     #[serde(default)]
     pub extract: Option<String>,
-    /// Options for [`extract`].
+    /// Options for [`extract()`].
     #[serde(default)]
     pub extract_options: ExtractOptions,
     /// Optional `jaq` (`jq`-compatible) projection expression applied to the lifted value.

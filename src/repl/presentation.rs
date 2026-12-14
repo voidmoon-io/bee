@@ -610,29 +610,161 @@ pub fn render_call_card(
 }
 
 fn format_target(name: &str, arguments: &serde_json::Value) -> String {
+    let t = target_text(name, arguments);
+    if t.is_empty() {
+        t
+    } else {
+        format!(" {t}")
+    }
+}
+
+/// What a call is about, without a leading space: the tool's own summary when it has one, else its
+/// scalar arguments as `key=value` pairs. Raw JSON is never shown: braces and quotes are noise on a
+/// one-line card, and `/show N` still has the exact arguments.
+fn target_text(name: &str, arguments: &serde_json::Value) -> String {
     if name.is_empty() {
         return String::new();
     }
     match crate::repl::summary::target(name, arguments) {
-        Some(t) if !t.is_empty() => format!(" {t}"),
-        _ => {
-            let raw = arguments.to_string();
-            if raw == "{}" || raw == "null" {
-                String::new()
-            } else {
-                format!(" {}", clip_line(&safe_line(&raw), MAX_CARD_ARG_CHARS))
+        Some(t) if !t.is_empty() => t,
+        _ => clip_line(&generic_target(arguments), MAX_CARD_ARG_CHARS),
+    }
+}
+
+/// `id=job-1 limit=20 …` from an argument object: scalars only, each string clipped, nested values
+/// counted rather than printed. Untrusted text goes through [`safe_line`].
+fn generic_target(arguments: &serde_json::Value) -> String {
+    const MAX_VALUE_CHARS: usize = 40;
+    let serde_json::Value::Object(map) = arguments else {
+        return match arguments {
+            serde_json::Value::Null => String::new(),
+            other => safe_line(&other.to_string()).into_owned(),
+        };
+    };
+    let mut parts = Vec::new();
+    let mut nested = 0usize;
+    for (key, value) in map {
+        let shown = match value {
+            serde_json::Value::String(v) => {
+                let v = safe_line(v);
+                let one: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                if one.chars().count() > MAX_VALUE_CHARS {
+                    let kept: String = one.chars().take(MAX_VALUE_CHARS).collect();
+                    format!("{kept}…")
+                } else {
+                    one
+                }
             }
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Null => continue,
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                nested += 1;
+                continue;
+            }
+        };
+        parts.push(format!("{}={shown}", safe_line(key)));
+    }
+    if nested > 0 {
+        parts.push(format!("+{nested} more"));
+    }
+    parts.join(" ")
+}
+
+/// The first meaningful line of a result, for tools with no outcome summary. Bee's receipt banner
+/// (`[Bee receipt: sha256:…]`) is provenance for the model, not news for the operator, so it is
+/// skipped.
+fn fallback_outcome(result: &ToolResult) -> String {
+    let body =
+        crate::tools::runtime::strip_receipt_banner(&result.content, result.receipt_id.as_deref());
+    let first = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("[Bee receipt: "))
+        .unwrap_or(if result.is_error { "failed" } else { "done" });
+    clip_line(&safe_line(first), MAX_CARD_OUTCOME_CHARS)
+}
+
+/// How a call stands, for the styled head line of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadStatus {
+    Running,
+    Ok,
+    Failed,
+    Unresolved,
+}
+
+/// The first line of a call card, split into parts so a front-end can style each one (only the
+/// status mark carries color; the result is muted) and fit the line to its width instead of
+/// wrapping. Every string is already sanitized. [`render_call_card`]'s plain `text` stays the
+/// transcript form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardHead {
+    pub status: HeadStatus,
+    pub number: usize,
+    pub depth: usize,
+    pub name: String,
+    pub target: String,
+    pub outcome: Option<String>,
+    pub duration: Option<Duration>,
+    pub replay: bool,
+}
+
+impl CardHead {
+    /// The status mark: `✓`, `✗`, `⚠`, or `▸` while running.
+    pub fn mark(&self) -> &'static str {
+        match self.status {
+            HeadStatus::Running => glyph::ARROW,
+            HeadStatus::Ok => glyph::CHECK,
+            HeadStatus::Failed => glyph::CROSS,
+            HeadStatus::Unresolved => glyph::WARN,
+        }
+    }
+
+    /// The tool as shown: shell commands read as `$ cargo test`, everything else by name.
+    pub fn label(&self) -> &str {
+        if self.name == "bash" {
+            "$"
+        } else {
+            &self.name
         }
     }
 }
 
-fn fallback_outcome(result: &ToolResult) -> String {
-    let first = result
-        .content
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("(no output)");
-    clip_line(&safe_line(first), MAX_CARD_OUTCOME_CHARS)
+/// The styled head of [`render_call_card`]'s first line, or `None` for a nameless plain call.
+pub fn card_head(number: usize, event: &CallEvent, duration: Option<Duration>) -> Option<CardHead> {
+    let name = safe_line(&event.call.name).into_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let (status, outcome) = match &event.outcome {
+        CallOutcome::Running => (HeadStatus::Running, None),
+        CallOutcome::Unresolved { detail } => {
+            let first = safe_line(detail.lines().next().unwrap_or("unresolved")).into_owned();
+            (HeadStatus::Unresolved, Some(format!("unresolved: {first}")))
+        }
+        CallOutcome::Completed { result, .. } => {
+            let outcome =
+                crate::repl::summary::outcome(&event.call.name, &event.call.arguments, result)
+                    .unwrap_or_else(|| fallback_outcome(result));
+            let status = if result.is_error {
+                HeadStatus::Failed
+            } else {
+                HeadStatus::Ok
+            };
+            (status, Some(outcome))
+        }
+    };
+    Some(CardHead {
+        status,
+        number,
+        depth: event.context.depth,
+        name,
+        target: target_text(&event.call.name, &event.call.arguments),
+        outcome,
+        duration,
+        replay: event.context.replay,
+    })
 }
 
 fn clip_line(s: &str, max: usize) -> String {

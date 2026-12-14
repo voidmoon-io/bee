@@ -374,7 +374,7 @@ fn render_status_rail(app: &App, frame: &mut Frame<'_>, area: Rect) {
     let stats = &app.stats;
     let wide = area.width >= 76;
     let mut segs: Vec<Seg> = vec![Seg {
-        text: format!("turn {}", stats.exchanges),
+        text: format!("turn {}", app.display_turn()),
         role: ThemeRole::Info,
         priority: 100,
         pill: false,
@@ -993,47 +993,196 @@ fn turn_summaries(app: &App) -> std::collections::HashMap<u32, TurnSummary> {
     out
 }
 
-/// One rule-separated header above a group of tool cards: `╭─ turn 3 · 4 calls · 1 failed ─────`.
-/// Derived, never stored, so it stays correct when a running card is replaced by its result.
-fn turn_header_line(turn: u32, summary: TurnSummary, width: u16) -> Line<'static> {
+/// The top edge of a turn's card box: `╭─ turn 3 · 4 calls · 1 failed ─────╮`. Derived, never
+/// stored, so it stays correct when a running card is replaced by its result. A turn that resumes
+/// after something else was drawn mid-turn (a compaction notice, say) reads `turn 3 · continued`
+/// rather than repeating the totals.
+fn turn_header_line(turn: u32, summary: TurnSummary, continued: bool, width: u16) -> Line<'static> {
     let mut spans = vec![
         Span::styled("╭─ ", subtle_border_style()),
         Span::styled(format!("turn {turn}"), role_style_bold(ThemeRole::Accent)),
     ];
-    if summary.calls > 0 {
-        spans.push(Span::styled(
-            format!(
-                " · {} call{}",
-                summary.calls,
-                if summary.calls == 1 { "" } else { "s" }
-            ),
-            dim_style(),
-        ));
-    }
-    if summary.failed > 0 {
-        spans.push(Span::styled(
-            format!(" · {} failed", summary.failed),
-            role_style_bold(ThemeRole::Error),
-        ));
+    if continued {
+        spans.push(Span::styled(" · continued", dim_style()));
+    } else {
+        if summary.calls > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " · {} call{}",
+                    summary.calls,
+                    if summary.calls == 1 { "" } else { "s" }
+                ),
+                dim_style(),
+            ));
+        }
+        if summary.failed > 0 {
+            spans.push(Span::styled(
+                format!(" · {} failed", summary.failed),
+                role_style_bold(ThemeRole::Error),
+            ));
+        }
     }
     spans.push(Span::raw(" "));
     let used = Line::from(spans.clone()).width();
-    let fill = usize::from(width).saturating_sub(used + 1);
-    if fill > 0 {
-        spans.push(Span::styled(
-            glyph::HLINE.repeat(fill),
-            subtle_border_style(),
-        ));
-    }
+    let fill = card_box_width(width).saturating_sub(used + 1);
+    spans.push(Span::styled(
+        glyph::HLINE.repeat(fill),
+        subtle_border_style(),
+    ));
+    spans.push(Span::styled("╮", subtle_border_style()));
     Line::from(spans)
 }
 
-/// Closing rail for a grouped turn card (`╰────────────────────`).
+/// The bottom edge of a turn's card box (`╰──────╯`).
 fn turn_footer_line(width: u16) -> Line<'static> {
-    let fill = usize::from(width).saturating_sub(2);
+    let fill = card_box_width(width).saturating_sub(2);
     Line::from(vec![
         Span::styled("╰", subtle_border_style()),
         Span::styled(glyph::HLINE.repeat(fill), subtle_border_style()),
+        Span::styled("╯", subtle_border_style()),
+    ])
+}
+
+/// Outer width of a turn's card box: the pane minus one column, so the box never touches the
+/// scrollbar.
+fn card_box_width(width: u16) -> usize {
+    usize::from(width).saturating_sub(1).max(8)
+}
+
+/// Width of the content between a card box's `│ ` and ` │`.
+fn card_inner_width(width: u16) -> usize {
+    card_box_width(width).saturating_sub(4).max(4)
+}
+
+/// One row inside a card box: `│ ` + content padded to the inner width + ` │`. The content must
+/// already fit; callers wrap or clip first.
+fn boxed_row(content: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let inner = card_inner_width(width);
+    let used = Line::from(content.clone()).width();
+    let mut spans = Vec::with_capacity(content.len() + 3);
+    spans.push(Span::styled("│ ", subtle_border_style()));
+    spans.extend(content);
+    spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
+    spans.push(Span::styled(" │", subtle_border_style()));
+    Line::from(spans)
+}
+
+/// `s` cut to at most `max` display columns, ending in `…` when anything was dropped.
+fn clip_cols(s: &str, max: usize) -> String {
+    if textwrap::core::display_width(s) <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = textwrap::core::display_width(ch.encode_utf8(&mut [0u8; 4]));
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// A call's head line, fitted to one row: `✓ #12 $ cargo test → exit 0 · 12 passed      4.2s`.
+/// Only the mark carries status color, so a turn of twenty calls is not a wall of green; the name is
+/// bold, the target plain, the result muted, and the duration right-aligned so durations line up.
+/// When the row is too narrow the target and result are cut with `…` (`e` or `/show N` has the
+/// rest) instead of wrapping under the box edge.
+fn card_head_spans(head: &crate::repl::presentation::CardHead, inner: usize) -> Vec<Span<'static>> {
+    use crate::repl::presentation::HeadStatus;
+    let w = textwrap::core::display_width;
+    let (mark_style, name_style, outcome_style) = match head.status {
+        HeadStatus::Ok => (
+            role_style_bold(ThemeRole::Success),
+            role_style_bold(ThemeRole::Text),
+            dim_style(),
+        ),
+        HeadStatus::Running => (
+            role_style_bold(ThemeRole::Info),
+            role_style_bold(ThemeRole::Text),
+            dim_style(),
+        ),
+        HeadStatus::Failed | HeadStatus::Unresolved => (
+            role_style_bold(ThemeRole::Error),
+            role_style_bold(ThemeRole::Error),
+            role_style(ThemeRole::Error),
+        ),
+    };
+    let indent = "  ".repeat(head.depth);
+    let lead = format!("{indent}{} ", head.mark());
+    let number = format!("#{} ", head.number);
+    let label = head.label().to_string();
+    let replay = if head.replay { " [replay]" } else { "" };
+    // Under a tenth of a second rounds to `0.0s`, which says nothing; leave the column blank.
+    let dur = head
+        .duration
+        .filter(|d| d.as_millis() >= 100)
+        .map(|d| format!("  {:.1}s", d.as_secs_f64()))
+        .unwrap_or_default();
+
+    let fixed = w(&lead) + w(&number) + w(&label) + w(replay) + w(&dur);
+    let mut avail = inner.saturating_sub(fixed);
+    // Target and result share what is left. The result keeps at least a third (it says what came
+    // of the call); either side gives the other whatever it does not need.
+    let target = if head.target.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", head.target)
+    };
+    let outcome = head
+        .outcome
+        .as_ref()
+        .map(|o| format!(" → {o}"))
+        .unwrap_or_default();
+    let (tw, ow) = (w(&target), w(&outcome));
+    let (t_max, o_max) = if tw + ow <= avail {
+        (tw, ow)
+    } else {
+        let o_floor = (avail / 3).min(ow);
+        let t_max = tw.min(avail.saturating_sub(o_floor));
+        (t_max, avail.saturating_sub(t_max).min(ow))
+    };
+    let target = clip_cols(&target, t_max);
+    avail = avail.saturating_sub(w(&target));
+    let outcome = clip_cols(&outcome, o_max.min(avail));
+
+    let mut spans = vec![
+        Span::styled(lead, mark_style),
+        Span::styled(number, dim_style()),
+        Span::styled(label, name_style),
+        Span::styled(target, role_style(ThemeRole::Text)),
+        Span::styled(outcome, outcome_style),
+        Span::styled(replay.to_string(), dim_style()),
+    ];
+    if !dur.is_empty() {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let pad = inner.saturating_sub(used + w(&dur));
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(dur, dim_style()));
+    }
+    spans
+}
+
+/// A context notice (`context: summarized turns 3–9 …`) as a quiet full-width divider, so it reads
+/// as a break in the session rather than as a message.
+fn context_divider_line(text: &str, width: u16) -> Line<'static> {
+    let total = card_box_width(width);
+    let label = clip_cols(
+        &format!(" {} ", crate::safe_text::safe_line(text)),
+        total.saturating_sub(4),
+    );
+    let rest = total.saturating_sub(textwrap::core::display_width(&label));
+    let left = 2.min(rest);
+    Line::from(vec![
+        Span::styled(glyph::HLINE.repeat(left), subtle_border_style()),
+        Span::styled(label, dim_style()),
+        Span::styled(glyph::HLINE.repeat(rest - left), subtle_border_style()),
     ])
 }
 
@@ -1056,6 +1205,8 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
     let wrap_w = width.max(8) as usize;
     let turns = turn_summaries(app);
     let mut active_turn: Option<u32> = None;
+    let mut opened_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let ledger = app.calls.lock().ok();
     let msg_count = app.chat.len();
     let collapse_enabled = app.verbosity() != crate::repl::presentation::Verbosity::Verbose;
     let mut idx = 0usize;
@@ -1065,7 +1216,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
         if let Some(turn) = msg.turn {
             if active_turn != Some(turn) {
                 let summary = turns.get(&turn).copied().unwrap_or_default();
-                out.push(Item::Line(turn_header_line(turn, summary, width)));
+                let continued = !opened_turns.insert(turn);
+                out.push(Item::Line(turn_header_line(
+                    turn, summary, continued, width,
+                )));
                 active_turn = Some(turn);
             }
         } else {
@@ -1091,14 +1245,21 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 } else {
                     String::new()
                 };
-                out.push(Item::Line(Line::from(vec![
-                    Span::styled("│ ", subtle_border_style()),
-                    Span::styled(
-                        format!("{} {tool} ×{run_len}", glyph::CHECK),
-                        role_style(ThemeRole::Success),
-                    ),
-                    Span::styled(format!("{range}  (e to expand)"), dim_style()),
-                ])));
+                let inner = card_inner_width(width);
+                let head = format!("{} ", glyph::CHECK);
+                let label = clip_cols(&format!("{tool} ×{run_len}"), inner.saturating_sub(2));
+                let tail_w = inner.saturating_sub(2 + textwrap::core::display_width(&label));
+                out.push(Item::Line(boxed_row(
+                    vec![
+                        Span::styled(head, role_style_bold(ThemeRole::Success)),
+                        Span::styled(label, role_style_bold(ThemeRole::Text)),
+                        Span::styled(
+                            clip_cols(&format!("{range}  (e to expand)"), tail_w),
+                            dim_style(),
+                        ),
+                    ],
+                    width,
+                )));
                 let next_turn = app.chat.get(end).and_then(|m| m.turn);
                 if end == msg_count || next_turn != msg.turn {
                     out.push(Item::Line(turn_footer_line(width)));
@@ -1160,16 +1321,44 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 );
             }
             Body::Text(_) if !msg.card_lines.is_empty() => {
-                let rail_w = if in_turn_group { 2 } else { 0 };
-                let body_w = wrap_w.saturating_sub(rail_w).max(4);
-                for card_line in &msg.card_lines {
+                let body_w = if in_turn_group {
+                    card_inner_width(width)
+                } else {
+                    wrap_w.max(4)
+                };
+                // The first line of a numbered call is drawn from its structured head (styled
+                // parts, fitted to one row); the plain text is the fallback for everything else.
+                let head = msg
+                    .call_number
+                    .filter(|_| {
+                        matches!(
+                            msg.card_lines[0].kind,
+                            crate::repl::presentation::CardLineKind::Running
+                                | crate::repl::presentation::CardLineKind::Success
+                                | crate::repl::presentation::CardLineKind::Error
+                        )
+                    })
+                    .and_then(|n| {
+                        let card = ledger.as_ref()?.get(n)?;
+                        crate::repl::presentation::card_head(n, &card.event, card.duration)
+                    });
+                let skip = usize::from(head.is_some());
+                if let Some(head) = &head {
+                    let spans = card_head_spans(head, body_w);
+                    out.push(Item::Line(if in_turn_group {
+                        boxed_row(spans, width)
+                    } else {
+                        Line::from(spans)
+                    }));
+                }
+                for card_line in msg.card_lines.iter().skip(skip) {
                     let style = card_line_style(card_line.kind);
                     for wl in textwrap::wrap(&card_line.text, body_w) {
                         if in_turn_group {
-                            out.push(Item::Line(Line::from(vec![
-                                Span::styled("│ ", subtle_border_style()),
-                                Span::styled(wl.into_owned(), style),
-                            ])));
+                            out.push(Item::Line(boxed_row(
+                                vec![Span::styled(wl.into_owned(), style)],
+                                width,
+                            )));
                         } else {
                             out.push(Item::Line(Line::styled(wl.into_owned(), style)));
                         }
@@ -1182,10 +1371,10 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         for dl in expanded {
                             for wl in textwrap::wrap(&dl, detail_w) {
                                 if in_turn_group {
-                                    out.push(Item::Line(Line::from(vec![
-                                        Span::styled("│   ", subtle_border_style()),
-                                        Span::styled(wl.into_owned(), dim_style()),
-                                    ])));
+                                    out.push(Item::Line(boxed_row(
+                                        vec![Span::styled(format!("  {wl}"), dim_style())],
+                                        width,
+                                    )));
                                 } else {
                                     out.push(Item::Line(Line::styled(
                                         format!("  {wl}"),
@@ -1197,6 +1386,11 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                     }
                 }
             }
+            Body::Text(t)
+                if msg.role == Role::System && !in_turn_group && t.starts_with("context: ") =>
+            {
+                out.push(Item::Line(context_divider_line(t, width)));
+            }
             Body::Text(t) => {
                 let style = line_style(msg.role);
                 // The operator's own words get a gutter marker instead of a text prefix: `❯` in the
@@ -1204,7 +1398,9 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 // one block. Everything else is unmarked — tool lines already carry ▸/✓/✗ from the
                 // reducer, and marking every row marks nothing.
                 let user = msg.role == Role::User;
-                let body_w = if user || in_turn_group {
+                let body_w = if in_turn_group {
+                    card_inner_width(width)
+                } else if user {
                     wrap_w.saturating_sub(2)
                 } else {
                     wrap_w
@@ -1218,10 +1414,9 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         (true, _, _) => {
                             Line::from(vec![Span::raw("  "), Span::styled(wl.into_owned(), style)])
                         }
-                        (false, true, _) => Line::from(vec![
-                            Span::styled("│ ", subtle_border_style()),
-                            Span::styled(wl.into_owned(), style),
-                        ]),
+                        (false, true, _) => {
+                            boxed_row(vec![Span::styled(wl.into_owned(), style)], width)
+                        }
                         _ => Line::styled(wl.into_owned(), style),
                     };
                     out.push(Item::Line(line));
@@ -1910,6 +2105,8 @@ fn center(area: Rect, w: u16, h: u16) -> Rect {
 mod tests {
     use super::*;
     use crate::render_spec::RenderSpec;
+    use crate::tools::ToolResult;
+    use crate::tui::app::update;
     use crate::tui::chat::{ChatMessage, Role};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -2317,6 +2514,124 @@ mod tests {
             app.panels.get("session"),
             Some(RenderSpec::Telemetry { .. })
         ));
+    }
+
+    fn session_call(app: &mut App, name: &str, args: serde_json::Value, result: ToolResult) {
+        use crate::tui::events::SessionEvent;
+        use crate::tui::message::Message;
+        update(
+            app,
+            Message::Session(Box::new(SessionEvent::ToolCall {
+                name: name.into(),
+                arguments: args,
+            })),
+        );
+        update(
+            app,
+            Message::Session(Box::new(SessionEvent::ToolResult {
+                result: Box::new(result),
+                audit: Vec::new(),
+            })),
+        );
+    }
+
+    #[test]
+    fn a_turn_draws_as_a_closed_box_with_one_row_per_call() {
+        let mut app = App::new(80, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        let long = format!(
+            "cd /work/tree; cargo test -p bee {}",
+            "very_long_filter ".repeat(8)
+        );
+        session_call(
+            &mut app,
+            "bash",
+            serde_json::json!({ "command": long }),
+            ToolResult::ok("ok"),
+        );
+        let mut receipt = ToolResult::ok(
+            "[Bee receipt: sha256:abc; records tool output, not verification]\nkilled job-7",
+        );
+        receipt.receipt_id = Some("sha256:abc".into());
+        session_call(
+            &mut app,
+            "job_kill",
+            serde_json::json!({ "id": "job-7" }),
+            receipt,
+        );
+
+        let out = render(&mut app, 80, 24);
+        let lines: Vec<&str> = out.lines().collect();
+        let top = lines
+            .iter()
+            .position(|l| l.contains("╭─ turn 1"))
+            .expect(&out);
+        let bottom = top
+            + lines[top..]
+                .iter()
+                .position(|l| l.contains("╯"))
+                .expect(&out);
+        // Two calls, two rows: the long command is cut, not wrapped under the edge.
+        assert_eq!(bottom - top - 1, 2, "{out}");
+        let width = |l: &str| l.trim_end().chars().count();
+        for row in &lines[top..=bottom] {
+            assert_eq!(width(row), width(lines[top]), "ragged box edge:\n{out}");
+        }
+        assert!(lines[top].trim_end().ends_with('╮'), "{out}");
+        assert!(
+            lines[top + 1].contains("$ cargo test"),
+            "cd dropped, $ label:\n{out}"
+        );
+        assert!(lines[top + 1].contains('…'), "{out}");
+        assert!(
+            lines[top + 2].contains("job_kill id=job-7"),
+            "key=value target:\n{out}"
+        );
+        assert!(lines[top + 2].contains("killed job-7"), "{out}");
+        assert!(
+            !out.contains("Bee receipt"),
+            "receipt banner leaked:\n{out}"
+        );
+        assert!(!out.contains('{'), "raw JSON leaked:\n{out}");
+    }
+
+    #[test]
+    fn a_turn_interrupted_by_a_context_notice_resumes_as_continued() {
+        let mut app = App::new(80, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "j1" }),
+            ToolResult::ok("a"),
+        );
+        update(
+            &mut app,
+            crate::tui::message::Message::Session(Box::new(
+                crate::tui::events::SessionEvent::Info(
+                    "context: summarized turns 3–4 (10.0k → 2.0k tokens of 20.0k)".into(),
+                ),
+            )),
+        );
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "j2" }),
+            ToolResult::ok("b"),
+        );
+        let out = render(&mut app, 80, 24);
+        assert_eq!(
+            out.matches("calls").count() + out.matches("call ").count(),
+            1,
+            "{out}"
+        );
+        assert!(out.contains("turn 1 · continued"), "{out}");
+        assert!(out.contains("── context: summarized turns 3–4"), "{out}");
+        let rail = out.lines().nth(1).expect("status rail row");
+        assert!(
+            rail.contains("turn 1"),
+            "rail names the running turn: {rail}"
+        );
     }
 
     #[test]

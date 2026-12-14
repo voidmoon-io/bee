@@ -266,7 +266,7 @@ pub struct App {
     pending_tool_calls:
         std::collections::VecDeque<(InvocationId, String, serde_json::Value, Instant)>,
     /// Session-scoped numbered call ledger shared with `/show <n>`.
-    calls: Arc<Mutex<CallLedger>>,
+    pub(crate) calls: Arc<Mutex<CallLedger>>,
     /// Active presentation verbosity shared with `/verbose`.
     verbosity: Arc<AtomicU8>,
     /// A consent question on screen (024 T059). It swallows input until answered.
@@ -431,6 +431,16 @@ impl App {
             .exchanges
             .min(u64::from(u32::MAX - 1))
             .saturating_add(1) as u32
+    }
+
+    /// The turn the status rail names: the running one while an exchange is in flight (the same
+    /// number its tool cards carry), the last finished one when idle.
+    pub(crate) fn display_turn(&self) -> u64 {
+        if self.turn == TurnState::Idle {
+            self.stats.exchanges
+        } else {
+            u64::from(self.current_turn())
+        }
     }
 
     /// Bounded sanitized detail lines for an inline-expanded tool call card (`e` in Chat focus).

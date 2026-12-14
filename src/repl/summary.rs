@@ -50,7 +50,7 @@ pub fn target(name: &str, args: &Value) -> Option<String> {
             t
         }
         "bash" => {
-            let command = s("command")?.trim();
+            let command = strip_leading_cd(s("command")?.trim());
             let first = command.lines().next().unwrap_or("");
             if command.lines().nth(1).is_some() {
                 format!("{first} …")
@@ -106,7 +106,7 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
         .content
         .lines()
         .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty() && *l != "[stderr]")
+        .filter(|l| !l.trim().is_empty() && *l != "[stderr]" && !is_preview_noise(l))
         .collect();
     let picked: Vec<&str> = if name == "bash" {
         let from = meaningful.len().saturating_sub(MAX_PREVIEW_LINES);
@@ -127,6 +127,45 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
         .into_iter()
         .map(|l| clip(&safe_line(l), MAX_TARGET_CHARS * 2))
         .collect()
+}
+
+/// `cd /some/dir && cargo test` → `cargo test`: the agent prefixes most commands with a `cd` into
+/// its working tree, and on a one-line card that prefix crowds out the command itself. Only a single
+/// plain `cd <dir>` followed by `&&` or `;` is dropped; anything else is shown as written.
+fn strip_leading_cd(command: &str) -> &str {
+    let Some(rest) = command.strip_prefix("cd ") else {
+        return command;
+    };
+    let rest = rest.trim_start();
+    let dir_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (dir, after) = rest.split_at(dir_end);
+    let (dir, after) = match dir.strip_suffix(';') {
+        Some(d) => (d, format!(";{after}")),
+        None => (dir, after.to_string()),
+    };
+    if dir.is_empty() || dir.contains(['&', '|', '`', '$', '(']) {
+        return command;
+    }
+    let after = after.trim_start();
+    let tail = after
+        .strip_prefix("&&")
+        .or_else(|| after.strip_prefix(';'))
+        .map(str::trim_start);
+    match tail {
+        Some(t) if !t.is_empty() => {
+            // Re-borrow from `command` so the result keeps its lifetime.
+            &command[command.len() - t.len()..]
+        }
+        _ => command,
+    }
+}
+
+/// Lines that say nothing under a failed call: the `[exit code: N]` trailer (the outcome line
+/// already reads `exit N`) and bare rules such as `---` or `====`.
+fn is_preview_noise(line: &str) -> bool {
+    let t = line.trim();
+    (t.starts_with("[exit code: ") && t.ends_with(']'))
+        || (t.len() >= 3 && t.chars().all(|c| matches!(c, '-' | '=' | '_' | '*' | '~')))
 }
 
 fn read_file_target(path: &str, offset: Option<u64>, limit: Option<u64>) -> String {
@@ -579,6 +618,33 @@ mod tests {
         assert_eq!(target("bash", &json!("not an object")), None);
         assert_eq!(target("http_get", &json!({ "url": "x" })), None);
         assert_eq!(outcome("http_get", &json!({}), &ok("x")), None);
+    }
+
+    #[test]
+    fn failure_preview_skips_exit_trailer_and_rules() {
+        let out = "---\nerror[E0425]: cannot find value `x`\n=====\n[exit code: 101]";
+        assert_eq!(
+            preview("bash", &exited(101, out)),
+            vec!["error[E0425]: cannot find value `x`".to_string()]
+        );
+    }
+
+    #[test]
+    fn bash_target_drops_a_leading_cd() {
+        let t = |c: &str| target("bash", &json!({ "command": c }));
+        assert_eq!(
+            t("cd /home/jg/git/bee-fb; sed -n 1,2p a.rs").as_deref(),
+            Some("sed -n 1,2p a.rs")
+        );
+        assert_eq!(t("cd /tmp && cargo test").as_deref(), Some("cargo test"));
+        assert_eq!(t("cd /tmp ; ls").as_deref(), Some("ls"));
+        // Nothing after the cd, or a cd that is not a plain directory: shown as written.
+        assert_eq!(t("cd /tmp").as_deref(), Some("cd /tmp"));
+        assert_eq!(
+            t("cd $(mktemp -d) && ls").as_deref(),
+            Some("cd $(mktemp -d) && ls")
+        );
+        assert_eq!(t("cargo test").as_deref(), Some("cargo test"));
     }
 
     #[test]

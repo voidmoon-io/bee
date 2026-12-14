@@ -89,7 +89,7 @@ fn metric_label(name: &str) -> &'static str {
 fn metric_value(app: &App, name: &str) -> String {
     let stats = &app.stats;
     match name {
-        "turn" | "exchanges" => stats.exchanges.to_string(),
+        "turn" | "exchanges" => app.display_turn().to_string(),
         "calls" | "model_calls" => stats.model_calls.to_string(),
         "tools" | "tool_calls" => stats.tool_calls.to_string(),
         "denied" | "denials" => stats.denials.to_string(),

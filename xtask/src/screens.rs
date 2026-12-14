@@ -48,6 +48,12 @@ const SCREENS: &[Screen] = &[
         build: session_wide,
     },
     Screen {
+        name: "session_cards",
+        cols: 100,
+        rows: 30,
+        build: session_cards,
+    },
+    Screen {
         name: "session_narrow_overlay",
         cols: 80,
         rows: 24,
@@ -650,6 +656,101 @@ fn panel_focus() -> App {
 }
 
 /// The 80×24 floor: single pane, panels reachable only through the `p` overlay — shown open.
+/// A busy turn driven through the real session events, so cards come from the call ledger the way
+/// they do live: background jobs, a long `cd …;` shell command, a failure, and a compaction notice
+/// landing mid-turn.
+fn session_cards() -> App {
+    use bee::tools::ToolResult;
+    use bee::tui::app::update;
+    use bee::tui::events::SessionEvent;
+    use bee::tui::message::Message;
+    use serde_json::json;
+
+    let mut app = App::new(100, 30).with_model("claude-opus-5-5");
+    let send = |app: &mut App, ev: SessionEvent| update(app, Message::Session(Box::new(ev)));
+    let call = |app: &mut App, name: &str, args: serde_json::Value, result: ToolResult| {
+        send(
+            app,
+            SessionEvent::ToolCall {
+                name: name.into(),
+                arguments: args,
+            },
+        );
+        send(
+            app,
+            SessionEvent::ToolResult {
+                result: Box::new(result),
+                audit: Vec::new(),
+            },
+        );
+    };
+    let receipt = |body: &str| {
+        let mut r = ToolResult::ok(format!(
+            "[Bee receipt: sha256:578a003548a6d9b830; records tool output, not verification]\n{body}"
+        ));
+        r.receipt_id = Some("sha256:578a003548a6d9b830".into());
+        r
+    };
+    update(&mut app, Message::ExchangeStarted);
+    app.chat.push(ChatMessage::text(
+        Role::User,
+        "kill the redundant job and find what triggers each",
+    ));
+    call(
+        &mut app,
+        "job_kill",
+        json!({"id": "job-613405-13"}),
+        receipt("killed job-613405-13"),
+    );
+    call(
+        &mut app,
+        "bash",
+        json!({"command": "grep -nE \"^\\[|sandbox|host|policy\" ~/.config/bee/config.toml | head -15; cd /home/jg/git/bee-fb"}),
+        {
+            let mut r = ToolResult::ok("[exit code: 0]");
+            r.exit_code = Some(0);
+            r
+        },
+    );
+    call(
+        &mut app,
+        "job_read",
+        json!({"id": "job-613405-13", "tail": 40}),
+        receipt("state: killed\nlast: test result: ok"),
+    );
+    call(
+        &mut app,
+        "bash",
+        json!({"command": "cd /home/jg/git/bee-fb; sed -n 215,240p src/script/mod.rs; grep -n \"BTreeMap\\|pub fn\" src/script/mod.rs"}),
+        {
+            let mut r = ToolResult::ok("215: pub fn run(\n[exit code: 0]");
+            r.exit_code = Some(0);
+            r
+        },
+    );
+    call(
+        &mut app,
+        "read_file",
+        json!({"path": "src/script/mod.rs", "offset": 200, "limit": 60}),
+        ToolResult::ok("a\nb\nc"),
+    );
+    send(
+        &mut app,
+        SessionEvent::Info(
+            "context: summarized turns 95–96 (154.7k → 153.2k tokens of 179.6k)".into(),
+        ),
+    );
+    let mut failed = ToolResult::error("---\n0\n[exit code: 1]");
+    failed.exit_code = Some(1);
+    call(
+        &mut app,
+        "bash",
+        json!({"command": "cd /home/jg/git/bee-fb; export CARGO_TARGET_DIR=/home/jg/git/bee/target; timeout 600 cargo test -p bee script::"}),
+        failed,
+    );
+    app
+}
+
 fn session_narrow() -> App {
     let mut app = App::new(80, 24).with_model("claude-opus-4-8");
     app.chat

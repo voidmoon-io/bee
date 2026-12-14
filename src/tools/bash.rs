@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::tools::exec::run_shell_streaming_with_timeout_and_cwd;
+use crate::tools::exec::run_shell_streaming_with_pipeline;
 use crate::tools::job::JobTable;
 use crate::tools::{Tool, ToolOutputSink, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
@@ -32,6 +32,57 @@ struct Args {
     timeout_secs: Option<u64>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    parse: Option<String>,
+    #[serde(default)]
+    extract: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn build_pipeline_spec(args: &Args) -> Result<Option<bee_data::PipelineSpec>, String> {
+    if args.parse.is_none()
+        && args.extract.is_none()
+        && args.query.is_none()
+        && args.format.is_none()
+    {
+        return Ok(None);
+    }
+    if args.background {
+        return Err(
+            "`parse`, `extract`, `query`, and `format` cannot be combined with `background: true`"
+                .into(),
+        );
+    }
+    let limits = bee_data::DataLimits::default();
+    let from = args
+        .parse
+        .as_deref()
+        .map(bee_data::LiftFormat::parse)
+        .transpose()
+        .map_err(|e| format!("{e} ({})", e.hint()))?;
+    let to = args
+        .format
+        .as_deref()
+        .map(bee_data::RenderFormat::parse)
+        .transpose()
+        .map_err(|e| format!("{e} ({})", e.hint()))?;
+    if let Some(pat) = args.extract.as_deref() {
+        bee_data::validate_extract_pattern(pat, &bee_data::ExtractOptions::default(), &limits)
+            .map_err(|e| format!("{e} ({})", e.hint()))?;
+    }
+    if let Some(q) = args.query.as_deref() {
+        bee_data::validate_query(q, &limits).map_err(|e| format!("{e} ({})", e.hint()))?;
+    }
+    Ok(Some(bee_data::PipelineSpec {
+        from,
+        extract: args.extract.clone(),
+        query: args.query.clone(),
+        to,
+        ..bee_data::PipelineSpec::default()
+    }))
 }
 
 /// Resolve an optional `cwd` argument safely relative to `sandbox.cwd()` (or the process cwd when
@@ -179,6 +230,22 @@ impl Tool for Bash {
                     "cwd": {
                         "type": "string",
                         "description": "Optional working directory for the command (relative paths resolve against the session working directory)."
+                    },
+                    "parse": {
+                        "type": "string",
+                        "description": "Optional structured lifter for stdout on exit 0 (`json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `dotenv`, `table`, `logfmt`, `kv`, `headers`, `rg`, `diff`, `http`, `url`, `jwt`, `lines`, `auto`). Populates structured `.data`."
+                    },
+                    "extract": {
+                        "type": "string",
+                        "description": "Optional `{field}` / `{field:int|float|bool|json|rest}` line template extracting typed JSON records from stdout on exit 0."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional jq filter applied to lifted/extracted stdout before returning."
+                    },
+                    "format": {
+                        "type": "string",
+                        "description": "Optional output format for structured stdout (`json`, `json_pretty`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `dotenv`, `kv`, `md`, `table`, `lines`)."
                     }
                 },
                 "required": ["command"],
@@ -205,6 +272,10 @@ impl Tool for Bash {
             Ok(dir) => dir,
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
+        let pipeline = match build_pipeline_spec(&args) {
+            Ok(spec) => spec,
+            Err(e) => return ToolResult::invalid_args("bash", e),
+        };
         let (argv, spawn_cwd) = shell_argv_and_cwd(sandbox, args.command, cwd);
         if args.background {
             return match self
@@ -220,7 +291,7 @@ impl Tool for Bash {
             };
         }
         let timeout = clamped(args.timeout_secs);
-        run_shell_streaming_with_timeout_and_cwd(
+        run_shell_streaming_with_pipeline(
             sandbox,
             "sh",
             &argv,
@@ -228,6 +299,7 @@ impl Tool for Bash {
             sink,
             Some(timeout),
             spawn_cwd,
+            pipeline.as_ref(),
         )
         .await
     }
@@ -320,6 +392,73 @@ mod tests {
             res.content.contains("invalid arguments"),
             "expected invalid arguments error, got: {}",
             res.content
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_lifts_projects_and_formats_stdout_while_preserving_stderr_and_provenance() {
+        let tool = Bash::default();
+        let sb = Sandbox::host(vec![]);
+
+        let res = tool
+            .call(
+                json!({
+                    "command": "printf 'NAME   PORT  TLS\\napi    443   true\\nadmin  8080  false\\n'; printf 'warn: demo\\n' >&2",
+                    "parse": "table",
+                    "query": "map(select(.tls == true))",
+                    "format": "md"
+                }),
+                &sb,
+            )
+            .await;
+
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.provenance, crate::provider::Provenance::Child);
+        assert_eq!(
+            res.data,
+            Some(json!([{ "name": "api", "port": 443, "tls": true }]))
+        );
+        assert!(
+            res.content.contains("| name | port | tls |"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("| api | 443 | true |"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("[stderr]\nwarn: demo"),
+            "{}",
+            res.content
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_rejects_bad_query_before_spawning_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut sb = Sandbox::host(vec![]);
+        sb.set_cwd(Some(dir.path().to_path_buf()));
+
+        let tool = Bash::default();
+        let res = tool
+            .call(
+                json!({
+                    "command": format!("touch {}", marker.display()),
+                    "parse": "json",
+                    "query": ".broken["
+                }),
+                &sb,
+            )
+            .await;
+
+        assert!(res.is_error);
+        assert!(res.content.contains("invalid arguments"), "{}", res.content);
+        assert!(
+            !marker.exists(),
+            "command must not run when `query` fails pre-spawn compile check"
         );
     }
 }

@@ -185,6 +185,17 @@ pub fn render_ts_catalog(tools: &[crate::provider::ToolSchema]) -> String {
 type ToolResult<T = unknown> = { ok: boolean; text: string; content: string; data?: T; is_error: boolean; changed?: boolean; next_cursor?: unknown; exit_code?: number; receipt_id?: string; provenance?: string; failure?: ToolFailure };\n",
     );
     out.push_str("declare const inputs: Record<string, unknown>;\n");
+    out.push_str(
+        "/** Synchronous zero-suspension structured data lifting, jq projection, and format rendering. */\n\
+declare const data: {\n\
+  from(format: \"auto\" | \"json\" | \"jsonl\" | \"yaml\" | \"toml\" | \"csv\" | \"tsv\" | \"dotenv\" | \"table\" | \"logfmt\" | \"kv\" | \"headers\" | \"rg\" | \"diff\" | \"http\" | \"url\" | \"jwt\" | \"lines\", input: string, options?: { path_hint?: string; infer_types?: boolean; has_header?: boolean; skip_lines?: number; skip_empty?: boolean }): unknown;\n\
+  extract(pattern: string, input: string, options?: { mode?: \"template\" | \"regex\"; unanchored?: boolean; infer_types?: boolean }): Record<string, unknown>[];\n\
+  query(filter: string, value: unknown, options?: { all?: boolean }): unknown;\n\
+  to(format: \"json\" | \"json_pretty\" | \"jsonl\" | \"yaml\" | \"toml\" | \"csv\" | \"tsv\" | \"dotenv\" | \"kv\" | \"md\" | \"table\" | \"lines\", value: unknown): string;\n\
+  describe(value: unknown): string;\n\
+  pipeline(input: string, spec: { from?: string; extract?: string; query?: string; to?: string; infer_types?: boolean; has_header?: boolean; skip_lines?: number; regex?: boolean }): { value: unknown; rendered?: string | null; shape: string };\n\
+};\n",
+    );
     out.push_str("declare const tools: {\n");
     for tool in tools {
         let summary = one_line_summary(&tool.description);
@@ -402,6 +413,8 @@ mod tests {
         assert!(dts.contains(
             "read_file(args: { offset?: number; path: string }): Promise<ToolResult<{ path: string; next_offset?: number | null }>>;"
         ));
+        assert!(dts.contains("declare const data: {"));
+        assert!(dts.contains("extract(pattern: string, input: string"));
     }
 
     #[test]

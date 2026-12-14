@@ -224,6 +224,15 @@ enum Cmd {
         #[arg(long)]
         parent: u32,
     },
+    /// Confined pure-Rust virtual Bash sandbox (`bashkit` + `bee-data` builtins, internal).
+    #[cfg(feature = "vbash")]
+    #[command(hide = true)]
+    BashkitWorker {
+        #[arg(long)]
+        parent: u32,
+        #[arg(long, default_value_t = false)]
+        rpc: bool,
+    },
     /// Internal: read a scanner's SARIF report and print normalised findings as JSONL.
     ///
     /// The second child of the scanner pipeline, and the reason there are two: the report is
@@ -273,6 +282,8 @@ fn main() -> ExitCode {
         #[cfg(feature = "legacy-python")]
         Cmd::PythonWorker { parent } => bee::python::worker_main(parent),
         Cmd::PsychoscriptWorker { parent } => bee::script::psychoscript::worker_main(parent),
+        #[cfg(feature = "vbash")]
+        Cmd::BashkitWorker { parent, rpc } => bee::vbash::worker_main(parent, rpc),
         Cmd::Run(args) => app::run::main(*args),
         Cmd::Repl(args) => app::repl::main(*args),
         #[cfg(feature = "acp")]

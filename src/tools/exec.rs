@@ -989,6 +989,63 @@ struct Spawned<'a> {
     stderr: ChildStderr,
 }
 
+/// Interactive bidirectional stdio handle to a short-lived worker subprocess (such as
+/// `bee bashkit-worker`), backed by [`ChildOwner`] so cgroup teardown and process-group kill run
+/// automatically on completion, timeout, or drop. Scoped to a single outer tool call so it never
+/// outlives the [`Sandbox`] that spawned it while allowing `&mut Sandbox` policy reloads on inner
+/// tool calls.
+#[cfg(feature = "vbash")]
+pub(crate) struct PipedWorker {
+    owner: ChildOwner<'static>,
+    pub stdin: ChildStdin,
+    pub stdout: tokio::io::BufReader<ChildStdout>,
+    _stderr_drain: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "vbash")]
+impl PipedWorker {
+    pub fn spawn(
+        sandbox: &Sandbox,
+        program: &str,
+        args: &[String],
+        cwd: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let Spawned {
+            owner,
+            stdin,
+            stdout,
+            mut stderr,
+        } = spawn_child(
+            sandbox,
+            program,
+            args,
+            SpawnOptions {
+                stdin: true,
+                cwd,
+                isolate_home: false,
+                parent_death: true,
+                env: Vec::new(),
+            },
+        )?;
+        // Drain worker stderr in the background so diagnostic writes never block a pipe buffer.
+        let stderr_drain = tokio::spawn(async move {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut stderr, &mut sink).await;
+        });
+        Ok(Self {
+            owner,
+            stdin: stdin.expect("stdin requested in SpawnOptions"),
+            stdout: tokio::io::BufReader::new(stdout),
+            _stderr_drain: stderr_drain,
+        })
+    }
+
+    pub async fn finish(mut self) -> io::Result<()> {
+        drop(self.stdin);
+        self.owner.cleanup_async().await
+    }
+}
+
 /// The one spawn path for short-lived tool children, foreground and background alike: the
 /// sandbox's hardened invocation command (its own cgroup under the tool scope, when enforced), a
 /// dedicated process group, piped output, and an owner that kills and reaps the whole tree.
@@ -1599,6 +1656,24 @@ pub async fn run_shell_streaming_with_timeout_and_cwd(
     timeout: Option<Duration>,
     cwd: Option<PathBuf>,
 ) -> ToolResult {
+    run_shell_streaming_with_pipeline(sandbox, program, args, cap, sink, timeout, cwd, None).await
+}
+
+/// Like [`run_shell_streaming_with_timeout_and_cwd`], optionally running a [`bee_data::PipelineSpec`]
+/// over pure `stdout` (before `[stderr]` is appended) when the command exits 0 without stdout
+/// truncation. Populates [`ToolResult::data`] and, when `extract`, `query`, or `to` is set,
+/// replaces stdout in [`ToolResult::content`] with the projected/rendered output.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_shell_streaming_with_pipeline(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    cap: usize,
+    sink: Option<&ToolOutputSink<'_>>,
+    timeout: Option<Duration>,
+    cwd: Option<PathBuf>,
+    pipeline: Option<&bee_data::PipelineSpec>,
+) -> ToolResult {
     let fired = std::sync::atomic::AtomicBool::new(false);
     let captured = capture_with(
         sandbox,
@@ -1627,7 +1702,55 @@ pub async fn run_shell_streaming_with_timeout_and_cwd(
         Ok(result) => result,
         Err(e) => return ToolResult::error(format!("{program}: {e}")),
     };
+
+    let mut structured_data = None;
     let mut text = out.text();
+
+    if let Some(spec) = pipeline {
+        if !timed_out && status.success() {
+            if out.omitted() > 0 {
+                return crate::tools::runtime::ToolFailure::execution_failed(
+                    format!(
+                        "{program}: cannot parse truncated stdout ({} bytes omitted)",
+                        out.omitted()
+                    ),
+                    true,
+                )
+                .with_hint(
+                    "Narrow the command output before applying `parse`, `extract`, or `query`.",
+                )
+                .into_tool_result()
+                .with_provenance(crate::provider::Provenance::Child);
+            }
+            let limits = bee_data::DataLimits {
+                max_input_bytes: cap.max(64 * 1024),
+                max_output_bytes: cap.max(64 * 1024),
+                ..bee_data::DataLimits::default()
+            };
+            match bee_data::run_pipeline(&text, spec, &limits) {
+                Ok(pipe_out) => {
+                    if let Some(rendered) = pipe_out.rendered {
+                        text = rendered;
+                    } else if spec.query.is_some() || spec.extract.is_some() {
+                        text = serde_json::to_string_pretty(&pipe_out.value)
+                            .unwrap_or_else(|_| text.clone());
+                    }
+                    structured_data = Some(pipe_out.value);
+                }
+                Err(data_err) => {
+                    let hint = data_err.hint();
+                    return crate::tools::runtime::ToolFailure::execution_failed(
+                        format!("{program}: {data_err}"),
+                        true,
+                    )
+                    .with_hint(hint)
+                    .into_tool_result()
+                    .with_provenance(crate::provider::Provenance::Child);
+                }
+            }
+        }
+    }
+
     if err.total > 0 {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -1655,6 +1778,7 @@ pub async fn run_shell_streaming_with_timeout_and_cwd(
         timed_out || !status.success(),
         usize::MAX,
     );
+    result.data = structured_data;
     if omitted > 0 {
         result.truncated = true;
         result.original_len = Some(out.total.saturating_add(err.total));

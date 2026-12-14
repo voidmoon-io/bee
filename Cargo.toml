@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/comb",
     "crates/comb-cli",
+    "crates/data",
     "crates/userspace",
 ]
 # crates/ebpf targets bpfel-unknown-none (nightly + bpf-linker) and is built out-of-band
@@ -30,6 +31,7 @@ rust-version = "1.85"
 # Shared POD map layouts (no_std) live here; both user-space and eBPF depend on it.
 bee-common = { path = "crates/common" }
 bee-core = { path = "crates/core" }
+bee-data = { path = "crates/data" }
 comb = { path = "crates/comb" }
 bee-userspace = { path = "crates/userspace" }
 
@@ -218,6 +220,14 @@ purple = [
     "findings",
     "tokio/io-std",
 ]
+# ── Virtual Bash sandbox & code mode (.scratch/data-and-vbash) ─────────────────────────────────
+# Pure-Rust virtual Bash interpreter (`bee bashkit-worker`) with quota-bounded `/scratch` snapshots,
+# read-only `/workspace` mount inside the kernel scope, and `bee-data` (`from`/`extract`/`to`)
+# builtins. Default-off so a build without `vbash` keeps the exact same dependency graph.
+vbash = [
+    "dep:bashkit",
+    "tokio/io-std",
+]
 
 # Convenience umbrella for a full host-stable operator build (everything except nightly/eBPF
 # `enforce` and test-only features).
@@ -241,6 +251,7 @@ full = [
     "decisions",
     "intercept",
     "purple",
+    "vbash",
     "legacy-python",
 ]
 
@@ -261,6 +272,7 @@ rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled
 getrandom = { version = "0.3", optional = true }
 tempfile = { version = "3", optional = true }
 bee-core = { workspace = true }
+bee-data = { workspace = true }
 bee-userspace = { workspace = true }
 
 rig-core = { workspace = true }
@@ -289,6 +301,7 @@ bstr = "1"
 # `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
 # terminal backend (research D2/D3).
 psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
+bashkit = { version = "0.24.0", default-features = false, features = ["jq"], optional = true }
 monty = { version = "=1.4.0", optional = true }
 monty-types = { version = "=1.4.0", optional = true }
 monty-alloc = { version = "=1.4.0", features = ["exit-code"], optional = true }
@@ -593,6 +606,18 @@ required-features = ["findings", "purple"]
 name = "purple_honeytokens"
 path = "tests/purple_honeytokens.rs"
 required-features = ["purple"]
+
+# Virtual Bash sandbox (`bee bashkit-worker`, NamespaceFs/ReadOnlyWorkspaceFs, snapshots, `from`/`extract`/`to`).
+[[test]]
+name = "vbash_sandbox"
+path = "tests/vbash_sandbox.rs"
+required-features = ["vbash"]
+
+# Bash code mode (`vbash` tool, `HostCall` stdio RPC bridge, `bee_batch`, Call lifecycle, provenance taint, MAX_CALLS).
+[[test]]
+name = "vbash_codemode"
+path = "tests/vbash_codemode.rs"
+required-features = ["vbash"]
 
 # 019 SC-007. Gated in the VM matrix (`http-latency`), compiled-only on host CI.
 [[bench]]

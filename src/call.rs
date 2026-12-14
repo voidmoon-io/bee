@@ -982,6 +982,37 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
             return;
         }
 
+        #[cfg(feature = "vbash")]
+        if registry.is_vbash_tool(&tc.name) {
+            let mut own = crate::tools::codemode::InMemoryBudget::new();
+            let (budget, depth) = match nested {
+                Some(n) => (n.budget, n.depth + 1),
+                None => (&mut own, 1),
+            };
+            let meta = CodemodeCallMeta {
+                call_id: tc.id.clone(),
+                turn: input.turn,
+                origin,
+                timeout: input.timeout,
+            };
+            let res = run_vbash_in_call(
+                &meta,
+                tc.arguments.clone(),
+                sandbox,
+                registry,
+                &mut esc,
+                deadline,
+                timeout_message,
+                outcome,
+                depth,
+                budget,
+            )
+            .await;
+            outcome.result = res;
+            after_tool_result(&mut esc, tc, outcome, sandbox, registry).await;
+            return;
+        }
+
         // 2–3. Open the call — attributing what it spawns, and any retry, to it — run it, collect.
         //    A call to an MCP tool owns the events of that server's own process (FR-027).
         let server = registry.mcp_server(&tc.name).map(str::to_string);
@@ -1565,8 +1596,243 @@ fn is_codemode_batch_parallel_eligible(
     name: &str,
 ) -> bool {
     !registry.is_script_tool(name)
+        && !registry.is_vbash_tool(name)
         && scope.allows(registry, name)
         && can_parallelize_name(registry, name)
+}
+
+#[cfg(feature = "vbash")]
+#[allow(clippy::too_many_arguments)]
+async fn run_vbash_in_call<'e>(
+    outer: &CodemodeCallMeta,
+    arguments: serde_json::Value,
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    esc: &mut Option<Escalation<'e>>,
+    deadline: Instant,
+    timeout_message: &str,
+    outcome: &mut CallOutcome,
+    depth: usize,
+    budget: &mut crate::tools::codemode::InMemoryBudget,
+) -> ToolResult {
+    use crate::script::MAX_BATCH_CALLS;
+    use crate::tools::runtime::{format_codemode_result, ToolFailure};
+    use crate::tools::vbash::{finalize_response, start_driver};
+    use crate::vbash::bridge::VbashStep;
+
+    let (mut driver, parsed, scope, mut taint) =
+        match start_driver(registry, &arguments, &*sandbox).await {
+            Ok(quad) => quad,
+            Err(fail) => return fail.into_tool_result(),
+        };
+    sandbox.settle().await;
+    outcome.audit.extend(sandbox.drain_audit(None));
+
+    let effective_deadline = deadline.min(Instant::now() + parsed.timeout + Duration::from_secs(3));
+
+    loop {
+        let remaining = left(effective_deadline);
+        if remaining.is_zero() {
+            if Instant::now() >= deadline {
+                outcome.timed_out = true;
+                return finish_codemode_result(ToolResult::error(timeout_message), taint);
+            }
+            return finish_codemode_result(
+                ToolFailure::execution_failed(
+                    format!("vbash timed out after {}s", parsed.timeout.as_secs()),
+                    true,
+                )
+                .into_tool_result(),
+                taint,
+            );
+        }
+
+        let step = match driver.next_step(remaining).await {
+            Ok(s) => s,
+            Err(msg) => {
+                sandbox.settle().await;
+                outcome.audit.extend(sandbox.drain_audit(None));
+                if Instant::now() >= deadline {
+                    outcome.timed_out = true;
+                    return finish_codemode_result(ToolResult::error(timeout_message), taint);
+                }
+                return finish_codemode_result(
+                    ToolFailure::execution_failed(format!("vbash: {msg}"), true).into_tool_result(),
+                    taint,
+                );
+            }
+        };
+
+        match step {
+            VbashStep::Complete(resp) => {
+                sandbox.settle().await;
+                outcome.audit.extend(sandbox.drain_audit(None));
+                return finalize_response(registry, resp, parsed.pipeline.as_ref(), taint);
+            }
+            VbashStep::Call { name, arguments } => {
+                let inner_res = if name == "vbash" || name == "codemode" {
+                    ToolFailure::not_granted(
+                        format!("tool '{name}' is not available inside vbash"),
+                        Some("Inspect the available tool commands in the vbash schema.".into()),
+                    )
+                    .into_tool_result()
+                } else {
+                    dispatch_codemode_inner_call(
+                        outer,
+                        &scope,
+                        &name,
+                        arguments,
+                        sandbox,
+                        registry,
+                        esc,
+                        deadline,
+                        timeout_message,
+                        outcome,
+                        depth,
+                        budget,
+                        &mut taint,
+                    )
+                    .await
+                };
+                if outcome.terminated.is_some() {
+                    return finish_codemode_result(inner_res, taint);
+                }
+                if let Err(msg) = driver.send_reply(format_codemode_result(&inner_res)).await {
+                    return finish_codemode_result(
+                        ToolFailure::execution_failed(format!("vbash: {msg}"), true)
+                            .into_tool_result(),
+                        taint,
+                    );
+                }
+            }
+            VbashStep::Batch { calls } => {
+                if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
+                    let err_res = ToolFailure::invalid_args(
+                        "bee_batch",
+                        format!("batch must contain 1..={MAX_BATCH_CALLS} tool calls"),
+                    )
+                    .into_tool_result();
+                    let _ = driver
+                        .send_reply(serde_json::Value::Array(vec![format_codemode_result(
+                            &err_res,
+                        )]))
+                        .await;
+                    continue;
+                }
+                let mut results = Vec::with_capacity(calls.len());
+                let mut i = 0usize;
+                while i < calls.len() {
+                    let remaining_budget =
+                        crate::tools::codemode::MAX_CALLS.saturating_sub(budget.calls) as usize;
+                    let par_run = if remaining_budget >= 2
+                        && calls[i].name != "vbash"
+                        && calls[i].name != "codemode"
+                        && is_codemode_batch_parallel_eligible(registry, &scope, &calls[i].name)
+                    {
+                        calls[i..]
+                            .iter()
+                            .take_while(|p| {
+                                p.name != "vbash"
+                                    && p.name != "codemode"
+                                    && is_codemode_batch_parallel_eligible(
+                                        registry, &scope, &p.name,
+                                    )
+                            })
+                            .count()
+                            .min(MAX_PARALLEL_TOOLS)
+                            .min(remaining_budget)
+                    } else {
+                        0
+                    };
+
+                    if par_run >= 2 {
+                        let mut batch_calls = Vec::with_capacity(par_run);
+                        for proposed in &calls[i..i + par_run] {
+                            budget.calls += 1;
+                            batch_calls.push(ToolCall {
+                                id: format!("{}/d{depth}-c{}", outer.call_id, budget.calls),
+                                name: proposed.name.clone(),
+                                arguments: proposed.arguments.clone(),
+                                signature: None,
+                            });
+                        }
+                        let reborrowed_esc = esc.as_mut().map(|e| Escalation {
+                            config: e.config,
+                            active: &mut *e.active,
+                            lease_turn: e.lease_turn,
+                        });
+                        let batch_outcomes = run_parallel_batch_from(
+                            BatchInput {
+                                calls: &batch_calls,
+                                turn: outer.turn,
+                                origin: outer.origin.clone(),
+                                timeout: TimeoutPolicy::Deadline(deadline),
+                            },
+                            sandbox,
+                            registry,
+                            reborrowed_esc,
+                            Some(timeout_message),
+                        )
+                        .await;
+                        let ran = batch_outcomes.len();
+                        for inner_outcome in batch_outcomes {
+                            let inner_res =
+                                merge_codemode_inner_outcome(outcome, inner_outcome, &mut taint);
+                            if outcome.terminated.is_some() {
+                                return finish_codemode_result(inner_res, taint);
+                            }
+                            results.push(format_codemode_result(&inner_res));
+                        }
+                        for _ in ran..par_run {
+                            results.push(format_codemode_result(&ToolResult::error(
+                                "batch call skipped after earlier batch stop",
+                            )));
+                        }
+                        i += par_run;
+                        continue;
+                    }
+
+                    let proposed = &calls[i];
+                    let inner_res = if proposed.name == "vbash" || proposed.name == "codemode" {
+                        ToolFailure::not_granted(
+                            format!("tool '{}' is not available inside vbash", proposed.name),
+                            Some("Inspect the available tool commands in the vbash schema.".into()),
+                        )
+                        .into_tool_result()
+                    } else {
+                        dispatch_codemode_inner_call(
+                            outer,
+                            &scope,
+                            &proposed.name,
+                            proposed.arguments.clone(),
+                            sandbox,
+                            registry,
+                            esc,
+                            deadline,
+                            timeout_message,
+                            outcome,
+                            depth,
+                            budget,
+                            &mut taint,
+                        )
+                        .await
+                    };
+                    if outcome.terminated.is_some() {
+                        return finish_codemode_result(inner_res, taint);
+                    }
+                    results.push(format_codemode_result(&inner_res));
+                    i += 1;
+                }
+                if let Err(msg) = driver.send_reply(serde_json::Value::Array(results)).await {
+                    return finish_codemode_result(
+                        ToolFailure::execution_failed(format!("vbash: {msg}"), true)
+                            .into_tool_result(),
+                        taint,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn merge_codemode_inner_outcome(

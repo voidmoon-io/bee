@@ -477,6 +477,22 @@ impl Interceptor {
         tags: Vec<String>,
         timeout: Duration,
     ) -> Result<Sent, InterceptError> {
+        let max_seg = self
+            .inner
+            .cfg
+            .http_scope
+            .limits
+            .max_body_bytes
+            .saturating_add(1 << 20);
+        if (bytes.len() as u64) > max_seg {
+            return Err(InterceptError::Worker {
+                code: "request_too_large".into(),
+                message: format!(
+                    "request of {} bytes exceeds maximum control segment size ({max_seg} bytes)",
+                    bytes.len()
+                ),
+            });
+        }
         match self
             .request(
                 |req_id| ToWorker::Send {
@@ -519,6 +535,22 @@ impl Interceptor {
         timeout: Duration,
         budget: Duration,
     ) -> Result<FuzzCounts, InterceptError> {
+        let max_seg = self
+            .inner
+            .cfg
+            .http_scope
+            .limits
+            .max_body_bytes
+            .saturating_add(1 << 20);
+        if let Some(v) = variants.iter().find(|v| (v.len() as u64) > max_seg) {
+            return Err(InterceptError::Worker {
+                code: "request_too_large".into(),
+                message: format!(
+                    "fuzz variant of {} bytes exceeds maximum control segment size ({max_seg} bytes)",
+                    v.len()
+                ),
+            });
+        }
         let (tx, rx) = oneshot::channel();
         self.inner
             .fuzz_waiters

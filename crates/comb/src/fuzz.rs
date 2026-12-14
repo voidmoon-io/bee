@@ -83,14 +83,16 @@ pub fn expand_set(set: &PayloadSet) -> Result<Vec<String>, String> {
             .map(str::to_string)
             .collect(),
         PayloadSet::Range { from, to, step } => {
-            if *step == 0 || (to - from).signum() * step.signum() < 0 {
+            let (from_i, to_i, step_i) = (*from as i128, *to as i128, *step as i128);
+            let diff = to_i - from_i;
+            if step_i == 0 || (diff != 0 && diff.signum() != step_i.signum()) {
                 return Err("range step must move from `from` toward `to`".into());
             }
-            let n = (to - from) / step + 1;
-            if n > MAX_FILE_LINES as i64 {
+            let n = diff / step_i + 1;
+            if n > MAX_FILE_LINES as i128 {
                 return Err(format!("range of {n} values exceeds {MAX_FILE_LINES}"));
             }
-            (0..n).map(|i| (from + i * step).to_string()).collect()
+            (0..n).map(|i| (from_i + i * step_i).to_string()).collect()
         }
         PayloadSet::Inline(v) => v.clone(),
         PayloadSet::ProjectFile(_) => return Err("project files are read by the caller".into()),
@@ -455,5 +457,31 @@ mod tests {
         let outliers = v["outliers"].as_array().unwrap();
         assert_eq!(outliers.len(), 1, "{v}");
         assert_eq!(outliers[0]["key"]["reflected"], true);
+    }
+
+    #[test]
+    fn range_expansion_handles_i64_extremes_without_panicking() {
+        // Previously panicked with division overflow on `i64::MIN / -1` and subtraction overflow.
+        assert!(expand_set(&PayloadSet::Range {
+            from: 0,
+            to: i64::MIN,
+            step: -1,
+        })
+        .is_err());
+        assert!(expand_set(&PayloadSet::Range {
+            from: i64::MIN,
+            to: i64::MAX,
+            step: 1,
+        })
+        .is_err());
+        assert_eq!(
+            expand_set(&PayloadSet::Range {
+                from: i64::MIN,
+                to: i64::MIN,
+                step: 1,
+            })
+            .unwrap(),
+            vec![i64::MIN.to_string()]
+        );
     }
 }

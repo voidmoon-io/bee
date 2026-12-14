@@ -677,3 +677,127 @@ async fn the_reason_the_proxy_stopped_reaches_the_next_http_tool_call() {
         "{shown}"
     );
 }
+
+#[tokio::test]
+async fn held_request_rechecks_scope_after_narrowing_on_release() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+
+    let _rule = add(
+        &mut s,
+        json!({
+            "matcher": { "path_prefix": "/hold-scope" },
+            "action": { "hold": { "timeout_s": 30 } }
+        }),
+    )
+    .await;
+
+    let tok = token(&s, "c_scope_narrow").await;
+    let proxy_port = s.icpt.port();
+    let target_port = http.port();
+    let tok_clone = tok.clone();
+    let req_task = tokio::spawn(async move {
+        forwarded(
+            proxy_port,
+            &tok_clone,
+            "c_scope_narrow",
+            target_port,
+            "/hold-scope",
+        )
+        .await
+    });
+
+    // Wait until the request is held.
+    let mut hold_id = None;
+    for _ in 0..100 {
+        if let Some(h) = s.icpt.rules_and_holds().1.first() {
+            hold_id = Some(h.hold_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let hold_id = hold_id.expect("request should enter hold");
+
+    // Narrow the scope so the target is no longer allowed before releasing the hold.
+    let mut narrowed = s.icpt.http_scope();
+    narrowed.targets.clear();
+    s.icpt.update_scope(narrowed).await.unwrap();
+
+    // Release with Forward: the worker must re-check the narrowed scope and refuse.
+    let (r, _) = s
+        .call(
+            "http_intercept",
+            json!({ "action": "release", "hold_id": hold_id, "decision": "forward" }),
+        )
+        .await;
+    assert!(!r.is_error, "{}", r.content);
+
+    let resp = tokio::time::timeout(Duration::from_secs(10), req_task)
+        .await
+        .expect("held request completes")
+        .unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "expected 403 refusal after scope narrowing while held, got:\n{resp}"
+    );
+    assert_eq!(fixture_requests(&fx), 0, "must not forward after narrowing");
+}
+
+#[tokio::test]
+async fn modify_rule_updates_stored_exchange_method_and_target() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let mut s = session(http).await;
+
+    let _rule = add(
+        &mut s,
+        json!({
+            "matcher": { "path_prefix": "/before" },
+            "action": {
+                "modify": [
+                    { "set_path": { "value": "/echo" } },
+                    { "set_query": { "name": "rewritten", "value": "1" } }
+                ]
+            }
+        }),
+    )
+    .await;
+
+    let tok = token(&s, "c_rewrite_meta").await;
+    let resp = forwarded(
+        s.icpt.port(),
+        &tok,
+        "c_rewrite_meta",
+        http.port(),
+        "/before",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    // The stored exchange must be indexed under its rewritten target and path, not `/before`.
+    let mut stored = None;
+    for _ in 0..50 {
+        stored = s.icpt.with_store(|st| {
+            st.conn()
+                .query_row(
+                    "SELECT method, target, path FROM exchanges WHERE call_id = 'c_rewrite_meta'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .ok()
+        });
+        if stored.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (method, target, path) = stored.expect("exchange recorded");
+    assert_eq!(method.as_deref(), Some("GET"));
+    assert_eq!(target.as_deref(), Some("/echo?rewritten=1"));
+    assert_eq!(path.as_deref(), Some("/echo"));
+}

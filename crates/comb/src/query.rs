@@ -368,18 +368,31 @@ pub fn history(store: &Store, f: &HistoryFilter) -> Result<HistoryResult, QueryE
 pub fn parse_time(s: &str) -> Result<String, QueryError> {
     let now = time::OffsetDateTime::now_utc();
     if let Some(rel) = s.strip_prefix('-') {
-        let (num, unit) = rel.split_at(rel.len().saturating_sub(1));
+        let mut chars = rel.chars();
+        let Some(unit) = chars.next_back() else {
+            return Err(QueryError::Invalid(format!("bad relative time `{s}`")));
+        };
+        let num = chars.as_str();
         let n: i64 = num
             .parse()
             .map_err(|_| QueryError::Invalid(format!("bad relative time `{s}`")))?;
-        let secs = match unit {
-            "s" => n,
-            "m" => n * 60,
-            "h" => n * 3600,
-            "d" => n * 86_400,
+        if n < 0 {
+            return Err(QueryError::Invalid(format!("bad relative time `{s}`")));
+        }
+        let mult: i64 = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
             _ => return Err(QueryError::Invalid(format!("bad relative time `{s}`"))),
         };
-        return Ok(format_ts(now - time::Duration::seconds(secs)));
+        let secs = n
+            .checked_mul(mult)
+            .ok_or_else(|| QueryError::Invalid(format!("relative time `{s}` out of range")))?;
+        let ts = now
+            .checked_sub(time::Duration::seconds(secs))
+            .ok_or_else(|| QueryError::Invalid(format!("relative time `{s}` out of range")))?;
+        return Ok(format_ts(ts));
     }
     // Absolute: anything RFC 3339; normalised to the store's fixed-width format by hand, since the
     // `time` crate here carries formatting only.
@@ -450,6 +463,11 @@ mod tests {
         assert!(parse_time("-10m").is_ok());
         assert!(parse_time("-2h").is_ok());
         assert!(parse_time("-3x").is_err());
+        // Multi-byte UTF-8 and huge durations must return Err, never panic.
+        assert!(parse_time("-é").is_err());
+        assert!(parse_time("-").is_err());
+        assert!(parse_time("-999999999d").is_err());
+        assert!(parse_time("-9223372036854775807d").is_err());
     }
 
     #[test]

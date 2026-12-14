@@ -384,3 +384,82 @@ async fn a_method_beyond_the_ceiling_is_refused_without_asking() {
     assert!(out.result.is_error, "{:?}", out.result);
     assert_eq!(f.fx.counters.requests.load(SeqCst), 0);
 }
+
+#[tokio::test]
+async fn pipelining_and_parsing_desyncs_cannot_bypass_method_or_host_scope() {
+    let (http, _, fx) = vuln_target::start_with(false);
+    let port = http.port();
+    let mut s = Session::start(scope(&target(port), &[]), &[], TOOLS).await;
+
+    // 1. Pipelined DELETE after GET must be rejected before connecting upstream.
+    let pipelined = format!(
+        "GET /echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n\
+         DELETE /echo HTTP/1.1\r\nHost: admin.internal\r\n\r\n"
+    );
+    let (r, _) = s
+        .call(
+            "http_send",
+            json!({ "raw": { "scheme": "http", "host": "127.0.0.1", "port": port, "bytes": pipelined } }),
+        )
+        .await;
+    assert!(r.is_error, "pipelined GET+DELETE must fail: {}", r.content);
+
+    // 2. Double space hiding an out-of-scope absolute-form target authority.
+    let double_sp =
+        format!("GET  http://admin.internal/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let (r, _, events) = s
+        .call_with_events(
+            "http_send",
+            json!({ "raw": { "scheme": "http", "host": "127.0.0.1", "port": port, "bytes": double_sp } }),
+        )
+        .await;
+    assert!(
+        r.is_error,
+        "double-space authority bypass must fail: {}",
+        r.content
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ProxyEventKind::RefusedOutOfScope),
+        "{events:?}"
+    );
+
+    // 3. Bare CR hiding an out-of-scope Host header.
+    let bare_cr = "GET /echo HTTP/1.1\rHost: admin.internal\r\n\r\n";
+    let (r, _, events) = s
+        .call_with_events(
+            "http_send",
+            json!({ "raw": { "scheme": "http", "host": "127.0.0.1", "port": port, "bytes": bare_cr } }),
+        )
+        .await;
+    assert!(r.is_error, "bare-CR Host bypass must fail: {}", r.content);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ProxyEventKind::RefusedOutOfScope),
+        "{events:?}"
+    );
+
+    // 4. Structured URL CRLF smuggling.
+    let (r, _) = s
+        .call(
+            "http_send",
+            json!({
+                "request": {
+                    "url": format!(
+                        "http://127.0.0.1:{port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\nDELETE /echo HTTP/1.1"
+                    )
+                }
+            }),
+        )
+        .await;
+    assert!(
+        r.is_error,
+        "structured URL CRLF smuggling must fail: {}",
+        r.content
+    );
+
+    // Zero requests reached the upstream target.
+    assert_eq!(fx.counters.requests.load(SeqCst), 0);
+}

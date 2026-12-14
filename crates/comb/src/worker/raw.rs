@@ -157,6 +157,7 @@ async fn read_response<S: AsyncRead + Unpin + ?Sized>(
             truncated = n > max_body;
         }
         Framing::Chunked => loop {
+            const MAX_CHUNK_HEADER_BYTES: usize = 64 * 1024;
             let size = loop {
                 match httparse::parse_chunk_size(&buf) {
                     Ok(httparse::Status::Complete((idx, size))) => {
@@ -164,6 +165,9 @@ async fn read_response<S: AsyncRead + Unpin + ?Sized>(
                         break size;
                     }
                     Ok(httparse::Status::Partial) => {
+                        if buf.len() > MAX_CHUNK_HEADER_BYTES {
+                            return Err("chunk size line exceeds 64 KiB".into());
+                        }
                         if read_more(s, &mut buf).await? == 0 {
                             return Err("connection closed mid-chunk".into());
                         }
@@ -174,20 +178,20 @@ async fn read_response<S: AsyncRead + Unpin + ?Sized>(
             if size == 0 {
                 break;
             }
-            wire += size;
-            let mut left = size as usize;
+            wire = wire.saturating_add(size);
+            let mut left: u64 = size;
             while left > 0 {
                 if buf.is_empty() && read_more(s, &mut buf).await? == 0 {
                     return Err("connection closed mid-chunk".into());
                 }
-                let take = left.min(buf.len());
+                let take = left.min(buf.len() as u64) as usize;
                 let room = cap.saturating_sub(body.len());
                 body.extend_from_slice(&buf[..take.min(room)]);
                 if take > room {
                     truncated = true;
                 }
                 buf.drain(..take);
-                left -= take;
+                left -= take as u64;
                 if truncated {
                     break; // inside the chunk too: one huge chunk must not be read to its end
                 }
@@ -211,10 +215,10 @@ async fn read_response<S: AsyncRead + Unpin + ?Sized>(
             let room = cap.saturating_sub(body.len());
             let take = room.min(buf.len());
             body.extend(buf.drain(..take));
-            wire += take as u64;
+            wire = wire.saturating_add(take as u64);
             if !buf.is_empty() {
                 truncated = true;
-                wire += buf.len() as u64;
+                wire = wire.saturating_add(buf.len() as u64);
                 break;
             }
             if read_more(s, &mut buf).await? == 0 {
@@ -356,10 +360,13 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 
 /// Parse a raw request's method and request-target, for the record.
 pub fn request_line(raw: &[u8]) -> (Option<String>, Option<String>) {
-    let line_end = raw.iter().position(|b| *b == b'\n').unwrap_or(raw.len());
+    let line_end = raw
+        .iter()
+        .position(|b| *b == b'\n' || *b == b'\r')
+        .unwrap_or(raw.len());
     let line = String::from_utf8_lossy(&raw[..line_end]);
-    let mut parts = line.trim_end_matches('\r').split(' ');
-    let method = parts.next().filter(|m| !m.is_empty()).map(str::to_string);
+    let mut parts = line.split_ascii_whitespace();
+    let method = parts.next().map(str::to_string);
     let target = parts.next().map(str::to_string);
     (method, target)
 }
@@ -369,8 +376,8 @@ pub fn host_headers(raw: &[u8]) -> Vec<String> {
     let (head, _) = split_head(raw);
     String::from_utf8_lossy(head)
         .split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
         .skip(1)
-        .map(|l| l.trim_end_matches('\r'))
         .take_while(|l| !l.is_empty())
         .filter_map(|l| l.split_once(':'))
         .filter(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
@@ -431,11 +438,187 @@ pub fn split_head(raw: &[u8]) -> (&[u8], &[u8]) {
         if raw[i..].starts_with(b"\r\n\r\n") {
             return raw.split_at(i + 4);
         }
+        if raw[i..].starts_with(b"\r\n\n") || raw[i..].starts_with(b"\n\r\n") {
+            return raw.split_at(i + 3);
+        }
         if raw[i..].starts_with(b"\n\n") {
             return raw.split_at(i + 2);
         }
     }
     (raw, &[])
+}
+
+/// Verify that `raw` carries at most one HTTP/1.1 request with unambiguous framing, so raw sends
+/// cannot smuggle or pipeline a second unchecked request (different method or `Host` virtual host)
+/// onto the same upstream connection.
+pub fn validate_single_request(raw: &[u8]) -> Result<(), String> {
+    let (head, body) = split_head(raw);
+
+    // Reject bare CR anywhere in the head: some servers treat bare `\r` as a line delimiter,
+    // which would split headers differently from `\n`-delimited scope checks.
+    for (i, &b) in head.iter().enumerate() {
+        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
+            return Err("bare CR in request head is not allowed (request-smuggling guard)".into());
+        }
+    }
+
+    // Validate the request line: reject control characters and ambiguous whitespace (leading,
+    // trailing, consecutive spaces, tabs, or >3 tokens) so method and request-target parsing
+    // cannot desync from upstream servers.
+    let line_end = head.iter().position(|b| *b == b'\n').unwrap_or(head.len());
+    let req_line = head[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&head[..line_end]);
+    if req_line.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err("control character in request line is not allowed".into());
+    }
+    let req_line_str =
+        std::str::from_utf8(req_line).map_err(|_| "request line is not valid UTF-8".to_string())?;
+    let tokens: Vec<&str> = req_line_str.split(' ').collect();
+    if !(2..=3).contains(&tokens.len()) || tokens.iter().any(|t| t.is_empty()) {
+        return Err("malformed request line (expected `METHOD SP TARGET [SP VERSION]`)".into());
+    }
+
+    let mut content_lengths: Vec<u64> = Vec::new();
+    let mut transfer_encodings: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(head)
+        .split('\n')
+        .skip(1)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .take_while(|l| !l.is_empty())
+    {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("content-length") {
+            if name != trimmed || name.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+                return Err("malformed Content-Length header name".into());
+            }
+            for part in value.split(',') {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("malformed Content-Length header value".into());
+                }
+                let n = p
+                    .parse::<u64>()
+                    .map_err(|_| "Content-Length overflows u64".to_string())?;
+                content_lengths.push(n);
+            }
+        } else if trimmed.eq_ignore_ascii_case("transfer-encoding") {
+            if name != trimmed || name.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+                return Err("malformed Transfer-Encoding header name".into());
+            }
+            transfer_encodings.push(value.trim().to_ascii_lowercase());
+        }
+    }
+
+    if !transfer_encodings.is_empty() && !content_lengths.is_empty() {
+        return Err(
+            "conflicting Content-Length and Transfer-Encoding headers are not allowed \
+             (request-smuggling guard)"
+                .into(),
+        );
+    }
+
+    if !content_lengths.is_empty() {
+        let first = content_lengths[0];
+        if content_lengths.iter().any(|&v| v != first) {
+            return Err(
+                "conflicting Content-Length headers are not allowed (request-smuggling guard)"
+                    .into(),
+            );
+        }
+        if (body.len() as u64) > first {
+            return Err(
+                "request body exceeds Content-Length (pipelined requests are not allowed)".into(),
+            );
+        }
+        return Ok(());
+    }
+
+    if !transfer_encodings.is_empty() {
+        let codings: Vec<&str> = transfer_encodings
+            .iter()
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let chunked_count = codings.iter().filter(|&&c| c == "chunked").count();
+        if codings.last() != Some(&"chunked") || chunked_count != 1 {
+            return Err("Transfer-Encoding must end with a single `chunked` coding \
+                 (request-smuggling guard)"
+                .into());
+        }
+        return validate_chunked_body_exact(body);
+    }
+
+    if !body.is_empty() {
+        return Err(
+            "unexpected trailing bytes after request head with no Content-Length or \
+             Transfer-Encoding (pipelined requests are not allowed)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Parse a chunked request body completely and reject any trailing (pipelined) bytes after the
+/// final chunk and optional trailers.
+fn validate_chunked_body_exact(mut rest: &[u8]) -> Result<(), String> {
+    loop {
+        let (idx, size) = match httparse::parse_chunk_size(rest) {
+            Ok(httparse::Status::Complete(v)) => v,
+            Ok(httparse::Status::Partial) => {
+                return Err("incomplete chunked request body".into());
+            }
+            Err(_) => return Err("malformed chunked request body".into()),
+        };
+        rest = &rest[idx..];
+        if size == 0 {
+            // Optional trailer headers terminated by a blank line (`\r\n` or `\n`).
+            loop {
+                if let Some(after) = rest.strip_prefix(b"\r\n") {
+                    rest = after;
+                    break;
+                }
+                if let Some(after) = rest.strip_prefix(b"\n") {
+                    rest = after;
+                    break;
+                }
+                let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+                    return Err("unterminated chunked request trailers".into());
+                };
+                let line = &rest[..nl];
+                for (i, &b) in line.iter().enumerate() {
+                    if b == b'\r' && i + 1 != line.len() {
+                        return Err("bare CR in chunked request trailers is not allowed".into());
+                    }
+                }
+                rest = &rest[nl + 1..];
+            }
+            if !rest.is_empty() {
+                return Err(
+                    "trailing bytes after chunked request body (pipelined requests are not allowed)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        let size_usize =
+            usize::try_from(size).map_err(|_| "chunk size exceeds platform bounds".to_string())?;
+        if rest.len() < size_usize {
+            return Err("truncated chunked request body".into());
+        }
+        rest = &rest[size_usize..];
+        if let Some(after) = rest.strip_prefix(b"\r\n") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(b"\n") {
+            rest = after;
+        } else {
+            return Err("missing line break after chunk data".into());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -562,5 +745,95 @@ mod tests {
             (Some("POST".into()), Some("/x?y".into()))
         );
         assert_eq!(split_head(b"GET / HTTP/1.1\nA: b\n\nbody").1, b"body");
+    }
+
+    #[test]
+    fn parsing_desyncs_do_not_hide_authorities_or_hosts() {
+        // Double space in request line must not hide absolute-form target authority.
+        let r = b"GET  http://admin.internal/ HTTP/1.1\r\nHost: app.test\r\n\r\n";
+        assert_eq!(
+            request_authorities(r),
+            vec!["app.test", "admin.internal:80"]
+        );
+        assert!(validate_single_request(r).is_err());
+
+        // Bare CR must not hide a second Host header.
+        let r = b"GET / HTTP/1.1\rHost: admin.internal\r\n\r\n";
+        assert_eq!(request_authorities(r), vec!["admin.internal"]);
+        assert!(validate_single_request(r).is_err());
+
+        let r = b"GET / HTTP/1.1\r\nX-A: 1\rHost: admin.internal\r\n\r\n";
+        assert_eq!(request_authorities(r), vec!["admin.internal"]);
+        assert!(validate_single_request(r).is_err());
+    }
+
+    #[test]
+    fn pipelined_and_smuggled_raw_requests_are_rejected() {
+        // Valid single requests pass (including LF-only and chunked).
+        assert!(validate_single_request(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n").is_ok());
+        assert!(validate_single_request(b"GET / HTTP/1.1\nHost: app.test\n\n").is_ok());
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        .is_ok());
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        )
+        .is_ok());
+
+        // Pipelined request after GET (no CL/TE).
+        assert!(validate_single_request(
+            b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\nDELETE /users/1 HTTP/1.1\r\nHost: admin.internal\r\n\r\n"
+        )
+        .is_err());
+
+        // Pipelined request after mixed CRLF/LF blank line.
+        assert!(validate_single_request(
+            b"GET / HTTP/1.1\r\nHost: app.test\r\n\nDELETE /users/1 HTTP/1.1\r\nHost: admin.internal\r\n\r\n"
+        )
+        .is_err());
+
+        // Pipelined request past Content-Length.
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 0\r\n\r\nDELETE / HTTP/1.1\r\nHost: admin.internal\r\n\r\n"
+        )
+        .is_err());
+
+        // Pipelined request past chunked terminator.
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nDELETE / HTTP/1.1\r\nHost: admin.internal\r\n\r\n"
+        )
+        .is_err());
+
+        // CL + TE smuggling.
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+
+        // Conflicting Content-Length headers.
+        assert!(validate_single_request(
+            b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nContent-Length: 0\r\n\r\nabcd"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn unbounded_chunk_extension_is_rejected_and_wire_len_does_not_overflow() {
+        let mut huge_ext = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+        huge_ext.extend(std::iter::repeat_n(b'a', 70 * 1024));
+        let mut s = huge_ext.as_slice();
+        let err = read_response(&mut s, false, 1024, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(err.contains("chunk size line exceeds"), "{err}");
+
+        // Huge u64 chunk sizes summing past u64::MAX must not overflow wire_len or panic.
+        let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                         1\r\na\r\nffffffffffffffff\r\nbcdef";
+        let r = parse(overflow, false, 4).await;
+        assert_eq!(r.body, b"abcd");
+        assert!(r.truncated);
+        assert_eq!(r.body_wire_len, u64::MAX);
     }
 }

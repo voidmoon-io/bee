@@ -177,13 +177,30 @@ pub fn apply_edits(head: &[u8], body: &[u8], edits: &[Edit]) -> Result<(Vec<u8>,
     for e in edits {
         match e {
             Edit::SetHeader { name, value } => {
-                if value.contains(['\r', '\n']) || name.contains(['\r', '\n', ':']) {
-                    return Err("set_header: a name or value may not contain a line break".into());
+                if name.is_empty()
+                    || name
+                        .bytes()
+                        .any(|b| b == b':' || b.is_ascii_whitespace() || b.is_ascii_control())
+                    || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err("set_header: invalid header name or value".into());
                 }
                 r.set_header(name, value);
             }
             Edit::RemoveHeader { name } => r.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name)),
             Edit::SetQuery { name, value } => {
+                if name
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    || value
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(
+                        "set_query: name and value may not contain whitespace or control characters"
+                            .into(),
+                    );
+                }
                 r.query(|q| match q.iter_mut().find(|(k, _)| k == name) {
                     Some(p) => p.1 = value.clone(),
                     None => q.push((name.clone(), value.clone())),
@@ -191,8 +208,15 @@ pub fn apply_edits(head: &[u8], body: &[u8], edits: &[Edit]) -> Result<(Vec<u8>,
             }
             Edit::RemoveQuery { name } => r.query(|q| q.retain(|(k, _)| k != name)),
             Edit::SetPath { value } => {
-                if !value.starts_with('/') || value.contains([' ', '\r', '\n']) {
-                    return Err("set_path: a path starts with `/` and has no spaces".into());
+                if !value.starts_with('/')
+                    || value
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(
+                        "set_path: a path starts with `/` and has no whitespace or control characters"
+                            .into(),
+                    );
                 }
                 let q = r.target.split_once('?').map(|(_, q)| q.to_string());
                 r.target = match q {
@@ -201,7 +225,11 @@ pub fn apply_edits(head: &[u8], body: &[u8], edits: &[Edit]) -> Result<(Vec<u8>,
                 };
             }
             Edit::SetMethod { value } => {
-                if value.is_empty() || value.contains([' ', '\r', '\n']) {
+                if value.is_empty()
+                    || value
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
                     return Err("set_method: not a token".into());
                 }
                 r.method = value.clone();
@@ -582,6 +610,24 @@ mod tests {
             &[Edit::SetHeader {
                 name: "X".into(),
                 value: "a\r\nB: c".into()
+            }]
+        )
+        .is_err());
+        assert!(apply_edits(
+            HEAD,
+            BODY,
+            &[Edit::SetQuery {
+                name: "a".into(),
+                value: "1 HTTP/1.1\r\nHost: admin.internal\r\n\r\nDELETE / HTTP/1.1".into()
+            }]
+        )
+        .is_err());
+        assert!(apply_edits(
+            HEAD,
+            BODY,
+            &[Edit::SetQuery {
+                name: "a b".into(),
+                value: "1".into()
             }]
         )
         .is_err());

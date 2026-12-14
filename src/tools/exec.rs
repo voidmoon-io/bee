@@ -11,6 +11,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// After the child leader has exited and its process group / session / cgroup have been killed,
+/// stop waiting on an idle pipe still held open by an escaped process (for example a double-forked
+/// `setsid` daemon in host mode without a cgroup).
+const POST_EXIT_PIPE_IDLE: Duration = Duration::from_millis(200);
+/// Hard upper bound on post-exit pipe draining so a continuously writing escaped process cannot
+/// keep a finished foreground call or `job_kill` open indefinitely.
+const POST_EXIT_PIPE_MAX: Duration = Duration::from_millis(500);
 /// Minimum interval between forwarded live output updates per pipe (10 Hz cap).
 pub const STREAM_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum bytes buffered for one live output line before discarding until the next newline.
@@ -88,15 +95,240 @@ struct ChildOwner<'a> {
     finished: bool,
 }
 
-/// SIGKILL the process group `pgid` leads. Only valid while the leader is unreaped.
+/// Snapshot of stopped processes inside a running background job's process tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoppedSummary {
+    /// Whether the job's leader process itself is stopped (`T`/`t`).
+    pub(crate) leader_stopped: bool,
+    /// Number of stopped processes in the job's process tree (including the leader if stopped).
+    pub(crate) stopped_count: usize,
+    /// Signal that stopped the leader, if reported by `waitid(WSTOPPED)` (e.g. `SIGSTOP`).
+    pub(crate) leader_signal: Option<i32>,
+}
+
+/// A parsed subset of Linux `/proc/<pid>/stat` fields used for session/descendant cleanup and
+/// stopped-process detection.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStat {
+    pid: i32,
+    state: char,
+    ppid: i32,
+    pgrp: i32,
+    sid: i32,
+    starttime: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(pid: i32, content: &str) -> Option<ProcStat> {
+    // Field 2 is `(comm)`, which may contain spaces or parentheses; anchor at the last `)`.
+    let (_, rest) = content.rsplit_once(')')?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    let sid = fields.next()?.parse::<i32>().ok()?;
+    // Fields 3..=6 (`state`, `ppid`, `pgrp`, `sid`) were consumed above; skip fields 7..=21
+    // (15 items) to reach field 22 (`starttime`).
+    let starttime = fields.nth(15)?.parse::<u64>().ok()?;
+    Some(ProcStat {
+        pid,
+        state,
+        ppid,
+        pgrp,
+        sid,
+        starttime,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: i32) -> Option<ProcStat> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(pid, &content)
+}
+
+#[cfg(target_os = "linux")]
+fn read_all_proc_stats() -> Vec<ProcStat> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut stats = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if name > 0 {
+            if let Some(stat) = read_proc_stat(name) {
+                stats.push(stat);
+            }
+        }
+    }
+    stats
+}
+
+/// All processes in the unreaped job rooted at `leader_pid`: the leader itself, every process
+/// sharing its session (`sid == leader_pid`), and every monotonic descendant (`starttime >= parent`)
+/// even if it called `setpgid` or `setsid`. Never includes `self_pid` or any process in `self_sid`.
+#[cfg(target_os = "linux")]
+fn job_tree_entries(
+    entries: &[ProcStat],
+    leader_pid: i32,
+    self_pid: i32,
+    self_sid: i32,
+) -> Vec<ProcStat> {
+    if leader_pid <= 0 || leader_pid == self_pid || leader_pid == self_sid {
+        return Vec::new();
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut result = Vec::new();
+
+    for &entry in entries {
+        if entry.pid == self_pid || entry.sid == self_sid {
+            continue;
+        }
+        if (entry.pid == leader_pid || entry.sid == leader_pid) && visited.insert(entry.pid) {
+            queue.push_back(entry);
+            result.push(entry);
+        }
+    }
+
+    while let Some(parent) = queue.pop_front() {
+        for &entry in entries {
+            if entry.pid == self_pid || entry.sid == self_sid {
+                continue;
+            }
+            if entry.ppid == parent.pid
+                && entry.starttime >= parent.starttime
+                && visited.insert(entry.pid)
+            {
+                queue.push_back(entry);
+                result.push(entry);
+            }
+        }
+    }
+
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn current_sid() -> i32 {
+    // SAFETY: `getsid(0)` queries the calling process's own session id with no side effects.
+    unsafe { libc::getsid(0) }
+}
+
+/// Non-leader live PIDs in the unreaped job's session or descendant tree.
+#[cfg(target_os = "linux")]
+fn collect_job_tree_pids(leader_pid: i32) -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let self_sid = current_sid();
+    let entries = read_all_proc_stats();
+    job_tree_entries(&entries, leader_pid, self_pid, self_sid)
+        .into_iter()
+        .filter(|entry| entry.pid != leader_pid && !matches!(entry.state, 'Z' | 'X'))
+        .map(|entry| entry.pid)
+        .collect()
+}
+
+/// Collect PIDs listed across `cgroup.procs` in `root` and any nested cgroups (bounded like
+/// [`remove_cgroup_tree`]).
+#[cfg(target_os = "linux")]
+fn cgroup_tree_pids(root: &std::path::Path) -> Vec<i32> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < dirs.len() {
+        if let Ok(entries) = std::fs::read_dir(&dirs[index]) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) && dirs.len() < 256 {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        index += 1;
+    }
+    let mut pids = Vec::new();
+    for dir in dirs {
+        if let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+            for line in procs.lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    if pid > 0 {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// Peek whether our direct child `pid` is currently stopped via `waitid(WSTOPPED | WNOWAIT)`,
+/// returning the stop signal number if so.
+fn leader_stop_signal(pid: i32) -> Option<i32> {
+    // SAFETY: `siginfo_t` is plain data; zeroed is what `waitid` leaves when nothing matched.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid and writable; `WNOWAIT` inspects without consuming wait state.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `waitid` succeeded; `si_pid` is zero when no stop state is pending.
+    let si_pid = unsafe { info.si_pid() };
+    if si_pid != pid {
+        return None;
+    }
+    if info.si_code == libc::CLD_STOPPED || info.si_code == libc::CLD_TRAPPED {
+        // SAFETY: `si_code` is `CLD_STOPPED`/`CLD_TRAPPED`, so `si_status` holds the stop signal.
+        Some(unsafe { info.si_status() })
+    } else {
+        None
+    }
+}
+
+/// SIGKILL the process group `pgid` leads, plus on Linux every process in its session or
+/// monotonic descendant tree (catching grandchildren that called `setpgid` or `setsid`).
+/// Only valid while the leader is unreaped so `pgid` cannot be recycled as a pid, pgid, or sid.
 fn kill_process_group(pgid: i32) -> io::Result<()> {
-    // SAFETY: process_group(0) established a dedicated group led by this child.
+    #[cfg(target_os = "linux")]
+    let pre_kill_targets = collect_job_tree_pids(pgid);
+
+    // SAFETY: `setsid()` established a dedicated session and process group led by this unreaped
+    // child (`pgid == sid == pid`).
     if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        for pid in pre_kill_targets {
+            // SAFETY: `pid` was verified to belong to this unreaped job's session or monotonic
+            // descendant tree (and neither bee's own pid nor bee's session).
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        // Catch any process forked into the session between the pre-kill snapshot and `kill(-pgid)`.
+        for pid in collect_job_tree_pids(pgid) {
+            // SAFETY: same as above.
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -534,6 +766,7 @@ async fn drain(
     tail_cap: usize,
     reject_overflow: bool,
     stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
+    exited: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> io::Result<Capture> {
     drain_with_interval(
         pipe,
@@ -542,6 +775,7 @@ async fn drain(
         reject_overflow,
         stream,
         STREAM_MIN_INTERVAL,
+        exited,
     )
     .await
 }
@@ -553,6 +787,7 @@ async fn drain_with_interval(
     reject_overflow: bool,
     stream: Option<(ToolStream, &ToolOutputSink<'_>)>,
     min_interval: Duration,
+    mut exited: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> io::Result<Capture> {
     let tail_cap = tail_cap.min(cap);
     let head_cap = cap - tail_cap;
@@ -563,14 +798,85 @@ async fn drain_with_interval(
     };
     let mut chunk = [0; 8192];
     let mut tail = stream.map(|_| LineTail::new(min_interval));
+    // `(idle_deadline, hard_deadline)` once the leader has exited and its tree has been signalled.
+    let mut post_exit: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
     loop {
-        let n = match (stream, tail.as_mut()) {
-            (Some((kind, sink)), Some(t)) => {
-                if let Some(wake) = t.next_wake() {
+        if post_exit.is_none() && exited.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let now = tokio::time::Instant::now();
+            post_exit = Some((now + POST_EXIT_PIPE_IDLE, now + POST_EXIT_PIPE_MAX));
+        }
+
+        let wake = match (stream, tail.as_ref()) {
+            (Some(_), Some(t)) => t.next_wake().map(tokio::time::Instant::from_std),
+            _ => None,
+        };
+        let exit_limit = post_exit.map(|(idle, hard)| idle.min(hard));
+
+        let n = match (wake, exit_limit) {
+            (_, Some(limit)) => {
+                if let Some(w) = wake.filter(|&w| w < limit) {
+                    tokio::select! {
+                        biased;
+                        res = pipe.read(&mut chunk) => res?,
+                        () = tokio::time::sleep_until(w) => {
+                            if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+                                t.maybe_emit(kind, sink);
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        res = pipe.read(&mut chunk) => res?,
+                        () = tokio::time::sleep_until(limit) => {
+                            if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+                                t.flush_eof(kind, sink);
+                            }
+                            return Ok(output);
+                        }
+                    }
+                }
+            }
+            (Some(w), None) => {
+                if let Some(rx) = exited.as_mut() {
                     tokio::select! {
                         res = pipe.read(&mut chunk) => res?,
-                        () = tokio::time::sleep_until(wake.into()) => {
-                            t.maybe_emit(kind, sink);
+                        () = tokio::time::sleep_until(w) => {
+                            if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+                                t.maybe_emit(kind, sink);
+                            }
+                            continue;
+                        }
+                        changed = rx.changed() => {
+                            if changed.is_ok() && *rx.borrow() {
+                                let now = tokio::time::Instant::now();
+                                post_exit = Some((now + POST_EXIT_PIPE_IDLE, now + POST_EXIT_PIPE_MAX));
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        res = pipe.read(&mut chunk) => res?,
+                        () = tokio::time::sleep_until(w) => {
+                            if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
+                                t.maybe_emit(kind, sink);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            (None, None) => {
+                if let Some(rx) = exited.as_mut() {
+                    tokio::select! {
+                        res = pipe.read(&mut chunk) => res?,
+                        changed = rx.changed() => {
+                            if changed.is_ok() && *rx.borrow() {
+                                let now = tokio::time::Instant::now();
+                                post_exit = Some((now + POST_EXIT_PIPE_IDLE, now + POST_EXIT_PIPE_MAX));
+                            }
                             continue;
                         }
                     }
@@ -578,13 +884,15 @@ async fn drain_with_interval(
                     pipe.read(&mut chunk).await?
                 }
             }
-            _ => pipe.read(&mut chunk).await?,
         };
         if n == 0 {
             if let (Some((kind, sink)), Some(t)) = (stream, tail.as_mut()) {
                 t.flush_eof(kind, sink);
             }
             return Ok(output);
+        }
+        if let Some((idle, _)) = &mut post_exit {
+            *idle = tokio::time::Instant::now() + POST_EXIT_PIPE_IDLE;
         }
         output.total = output.total.saturating_add(n);
         if reject_overflow && output.total > cap {
@@ -712,6 +1020,24 @@ fn spawn_child<'a>(
         .invocation_command(program, args)
         .map_err(io::Error::other)?;
     let mut command = Command::from(command);
+    #[cfg(unix)]
+    {
+        let setsid_fn = || {
+            // SAFETY: `libc::setsid` is async-signal-safe. Because `Command::process_group` is
+            // not set, the forked child is not yet a process group leader, so `setsid` atomically
+            // creates a new session (detaching any controlling terminal so children cannot touch
+            // `/dev/tty` or be stopped by SIGTTIN/SIGTTOU) and a dedicated process group led by
+            // this child (`pgid == sid == pid`).
+            if unsafe { libc::setsid() } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: `setsid_fn` only runs async-signal-safe `libc::setsid` after fork.
+        unsafe {
+            command.pre_exec(setsid_fn);
+        }
+    }
     if parent_death {
         #[cfg(target_os = "linux")]
         {
@@ -775,8 +1101,7 @@ fn spawn_child<'a>(
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -847,6 +1172,7 @@ async fn capture_with(
             env,
         },
     )?;
+    let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
     let wait = async {
         let status = match &deadline {
             None => owner.wait().await?,
@@ -863,16 +1189,21 @@ async fn capture_with(
                 }
             }
         };
-        //  killed the group before reaping, so background writers that inherited the
+        // Killed the group/session before reaping, so background writers that inherited the
         // pipes are gone and the drains reach EOF. This adds the cgroup kill.
         owner.signal_async().await?;
+        let _ = exited_tx.send(true);
         Ok::<_, io::Error>(status)
     };
     let write = async {
         if let (Some(data), Some(mut sink)) = (input, stdin) {
-            match sink.write_all(&data).await {
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
-                result => result?,
+            let mut exited = exited_rx.clone();
+            tokio::select! {
+                res = sink.write_all(&data) => match res {
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
+                    result => result?,
+                },
+                _ = exited.wait_for(|&done| done) => (),
             }
         }
         Ok::<_, io::Error>(())
@@ -885,7 +1216,8 @@ async fn capture_with(
             cap,
             if keep_tail { cap / 2 } else { 0 },
             protocol,
-            stream.map(|s| (ToolStream::Stdout, s))
+            stream.map(|s| (ToolStream::Stdout, s)),
+            Some(exited_rx.clone()),
         ),
         drain(
             stderr,
@@ -899,6 +1231,7 @@ async fn capture_with(
             },
             protocol && !stderr_tail,
             stream.map(|s| (ToolStream::Stderr, s)),
+            Some(exited_rx.clone()),
         ),
         write
     )?;
@@ -933,16 +1266,18 @@ impl BackgroundChild {
             stdout,
             stderr,
         } = self;
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
         let wait = async {
-            // As in the foreground:  kills writers that inherited the pipes, before the reap.
+            // As in the foreground: kills writers that inherited the pipes, before the reap.
             let status = owner.wait().await?;
             owner.signal_async().await?;
+            let _ = exited_tx.send(true);
             Ok::<_, io::Error>(status)
         };
         let (status, (), ()) = tokio::try_join!(
             wait,
-            pump(stdout, ToolStream::Stdout, &sink),
-            pump(stderr, ToolStream::Stderr, &sink),
+            pump(stdout, ToolStream::Stdout, &sink, exited_rx.clone()),
+            pump(stderr, ToolStream::Stderr, &sink, exited_rx),
         )?;
         owner.cleanup_async().await?;
         Ok(status)
@@ -953,12 +1288,39 @@ async fn pump(
     mut pipe: impl AsyncRead + Unpin,
     kind: ToolStream,
     sink: &(impl Fn(ToolStream, &[u8]) + Send + Sync),
+    mut exited: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut chunk = [0; 8192];
+    let mut post_exit: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
     loop {
-        let n = pipe.read(&mut chunk).await?;
+        if post_exit.is_none() && *exited.borrow() {
+            let now = tokio::time::Instant::now();
+            post_exit = Some((now + POST_EXIT_PIPE_IDLE, now + POST_EXIT_PIPE_MAX));
+        }
+        let n = if let Some((idle, hard)) = post_exit {
+            let limit = idle.min(hard);
+            tokio::select! {
+                biased;
+                res = pipe.read(&mut chunk) => res?,
+                () = tokio::time::sleep_until(limit) => return Ok(()),
+            }
+        } else {
+            tokio::select! {
+                res = pipe.read(&mut chunk) => res?,
+                changed = exited.changed() => {
+                    if changed.is_ok() && *exited.borrow() {
+                        let now = tokio::time::Instant::now();
+                        post_exit = Some((now + POST_EXIT_PIPE_IDLE, now + POST_EXIT_PIPE_MAX));
+                    }
+                    continue;
+                }
+            }
+        };
         if n == 0 {
             return Ok(());
+        }
+        if let Some((idle, _)) = &mut post_exit {
+            *idle = tokio::time::Instant::now() + POST_EXIT_PIPE_IDLE;
         }
         sink(kind, &chunk[..n]);
     }
@@ -988,6 +1350,82 @@ impl GroupKiller {
         match self.cgroup.as_deref().map(kill_cgroup) {
             Some(Err(e)) if !already_gone(&e) => Err(e),
             _ => Ok(()),
+        }
+    }
+
+    /// Whether the job's leader process itself is currently stopped (`T`/`t`). Fast path for
+    /// `job_wait` wakeups on `SIGCHLD`.
+    pub(crate) fn is_leader_stopped(&self) -> bool {
+        let reaped = lock(&self.reaped);
+        if *reaped {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            read_proc_stat(self.pgid).is_some_and(|s| matches!(s.state, 'T' | 't'))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            leader_stop_signal(self.pgid).is_some()
+        }
+    }
+
+    /// Inspect whether the unreaped job (its leader or any process in its cgroup/session/tree) is
+    /// currently stopped in kernel state `T`/`t`. Returns `None` once reaped or when nothing is
+    /// stopped.
+    pub(crate) fn stopped_state(&self) -> Option<StoppedSummary> {
+        let reaped = lock(&self.reaped);
+        if *reaped {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let leader = read_proc_stat(self.pgid)?;
+            if matches!(leader.state, 'Z' | 'X') {
+                return None;
+            }
+            let leader_stopped = matches!(leader.state, 'T' | 't');
+            let leader_signal = if leader_stopped {
+                leader_stop_signal(self.pgid)
+            } else {
+                None
+            };
+            let mut stopped_count = if let Some(cgroup) = &self.cgroup {
+                cgroup_tree_pids(cgroup)
+                    .into_iter()
+                    .filter_map(read_proc_stat)
+                    .filter(|s| matches!(s.state, 'T' | 't'))
+                    .count()
+            } else {
+                let self_pid = std::process::id() as i32;
+                let self_sid = current_sid();
+                let entries = read_all_proc_stats();
+                job_tree_entries(&entries, self.pgid, self_pid, self_sid)
+                    .into_iter()
+                    .filter(|s| matches!(s.state, 'T' | 't'))
+                    .count()
+            };
+            if leader_stopped {
+                stopped_count = stopped_count.max(1);
+            }
+            if leader_stopped || stopped_count > 0 {
+                Some(StoppedSummary {
+                    leader_stopped,
+                    stopped_count,
+                    leader_signal,
+                })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let sig = leader_stop_signal(self.pgid)?;
+            Some(StoppedSummary {
+                leader_stopped: true,
+                stopped_count: 1,
+                leader_signal: Some(sig),
+            })
         }
     }
 }
@@ -1503,9 +1941,17 @@ mod harness_tests {
         let writer_plain = tokio::spawn(async move {
             w_plain.write_all(&p1).await.unwrap();
         });
-        let plain = drain_with_interval(r_plain, 1024, 0, false, None, Duration::from_millis(50))
-            .await
-            .unwrap();
+        let plain = drain_with_interval(
+            r_plain,
+            1024,
+            0,
+            false,
+            None,
+            Duration::from_millis(50),
+            None,
+        )
+        .await
+        .unwrap();
         writer_plain.await.unwrap();
 
         let (mut w_stream, r_stream) = tokio::io::duplex(64 * 1024);
@@ -1527,6 +1973,7 @@ mod harness_tests {
             false,
             Some((ToolStream::Stdout, &sink as &ToolOutputSink<'_>)),
             Duration::from_millis(50),
+            None,
         )
         .await
         .unwrap();
@@ -1562,6 +2009,7 @@ mod harness_tests {
             false,
             Some((ToolStream::Stderr, &sink2 as &ToolOutputSink<'_>)),
             Duration::from_millis(50),
+            None,
         )
         .await
         .unwrap();
@@ -1651,14 +2099,26 @@ mod harness_tests {
         ops: super::TreeOps,
         report: super::CleanupReport,
     ) -> super::ChildOwner<'static> {
-        let child = super::Command::new(argv[0])
-            .args(&argv[1..])
-            .process_group(0)
+        let mut cmd = super::Command::new(argv[0]);
+        cmd.args(&argv[1..])
             .stdin(super::Stdio::null())
             .stdout(super::Stdio::null())
-            .stderr(super::Stdio::null())
-            .spawn()
-            .expect("spawn child");
+            .stderr(super::Stdio::null());
+        #[cfg(unix)]
+        {
+            let setsid_fn = || {
+                // SAFETY: `libc::setsid` is async-signal-safe and mirrors `spawn_child`.
+                if unsafe { libc::setsid() } == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            // SAFETY: `setsid_fn` only runs async-signal-safe `libc::setsid` after fork.
+            unsafe {
+                cmd.pre_exec(setsid_fn);
+            }
+        }
+        let child = cmd.spawn().expect("spawn child");
         let pgid = child.id().expect("pid") as i32;
         super::ChildOwner {
             child,
@@ -2032,6 +2492,199 @@ mod harness_tests {
             started.elapsed() < std::time::Duration::from_secs(10),
             "the call waited for the background writer: {:?}",
             started.elapsed()
+        );
+        assert!(sb.check_cleanup().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_parens_and_matches_self() {
+        // Comm containing spaces and nested parentheses must not confuse field offsets.
+        let synthetic =
+            "4242 (foo) (bar) baz) T 100 200 300 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 987654 0 0";
+        let parsed = super::parse_proc_stat(4242, synthetic).expect("parse synthetic stat");
+        assert_eq!(parsed.pid, 4242);
+        assert_eq!(parsed.state, 'T');
+        assert_eq!(parsed.ppid, 100);
+        assert_eq!(parsed.pgrp, 200);
+        assert_eq!(parsed.sid, 300);
+        assert_eq!(parsed.starttime, 987_654);
+
+        let self_pid = std::process::id() as i32;
+        let me = super::read_proc_stat(self_pid).expect("read /proc/self/stat");
+        assert_eq!(me.pid, self_pid);
+        // SAFETY: `getppid` is a read-only process query.
+        let ppid = unsafe { libc::getppid() };
+        // SAFETY: `getpgrp` is a read-only process query.
+        let pgrp = unsafe { libc::getpgrp() };
+        // SAFETY: `getsid(0)` is a read-only process query.
+        let sid = unsafe { libc::getsid(0) };
+        assert_eq!(me.ppid, ppid);
+        assert_eq!(me.pgrp, pgrp);
+        assert_eq!(me.sid, sid);
+        assert!(me.starttime > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn job_tree_entries_collects_session_and_descendants_safely() {
+        use super::{job_tree_entries, ProcStat};
+        let self_pid = 10;
+        let self_sid = 10;
+        let leader = ProcStat {
+            pid: 100,
+            state: 'S',
+            ppid: self_pid,
+            pgrp: 100,
+            sid: 100,
+            starttime: 500,
+        };
+        // Child that moved into its own process group (`setpgid(0, 0)`) but remains in leader's session.
+        let setpgid_child = ProcStat {
+            pid: 101,
+            state: 'T',
+            ppid: 100,
+            pgrp: 101,
+            sid: 100,
+            starttime: 510,
+        };
+        // Grandchild that called `setsid()` (new session, still linked by ppid + monotonic starttime).
+        let setsid_grandchild = ProcStat {
+            pid: 102,
+            state: 'T',
+            ppid: 101,
+            pgrp: 102,
+            sid: 102,
+            starttime: 520,
+        };
+        // Stale/recycled PID pointing at `ppid == 100` but started *before* leader: must be ignored.
+        let older_bogus = ProcStat {
+            pid: 103,
+            state: 'S',
+            ppid: 100,
+            pgrp: 103,
+            sid: 103,
+            starttime: 400,
+        };
+        // Harness itself and another process in harness's session: must never be included.
+        let harness = ProcStat {
+            pid: self_pid,
+            state: 'R',
+            ppid: 1,
+            pgrp: self_sid,
+            sid: self_sid,
+            starttime: 100,
+        };
+        let harness_sibling = ProcStat {
+            pid: 11,
+            state: 'S',
+            ppid: 100, // even a weird ppid in harness's session is rejected
+            pgrp: self_sid,
+            sid: self_sid,
+            starttime: 600,
+        };
+        // Unrelated process in another session.
+        let unrelated = ProcStat {
+            pid: 200,
+            state: 'S',
+            ppid: 1,
+            pgrp: 200,
+            sid: 200,
+            starttime: 700,
+        };
+
+        let entries = [
+            harness,
+            harness_sibling,
+            leader,
+            setpgid_child,
+            setsid_grandchild,
+            older_bogus,
+            unrelated,
+        ];
+        let mut found: Vec<i32> = job_tree_entries(&entries, 100, self_pid, self_sid)
+            .into_iter()
+            .map(|e| e.pid)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![100, 101, 102]);
+
+        // Never inspect or signal when leader_pid matches harness's own session id.
+        assert!(job_tree_entries(&entries, self_sid, self_pid, self_sid).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawned_tool_child_runs_in_own_session_without_controlling_terminal() {
+        let sb = super::Sandbox::host(vec![]);
+        // SAFETY: `getsid(0)` is a read-only query of the test runner's own session id.
+        let parent_sid = unsafe { libc::getsid(0) };
+        let cmd = concat!(
+            "stat=$(cat /proc/$$/stat); ",
+            "rest=${stat##*) }; ",
+            "set -- $rest; ",
+            "printf 'pid=%s pgrp=%s sid=%s\\n' \"$$\" \"$3\" \"$4\"; ",
+            "if (exec 3</dev/tty) 2>/dev/null; then echo tty=open; else echo tty=detached; fi"
+        );
+        let res = super::run_child(&sb, "sh", &["-c".into(), cmd.into()], None, 4096).await;
+        assert!(!res.is_error, "{}", res.content);
+        let mut lines = res.content.lines();
+        let ids = lines.next().expect("ids line");
+        let tty = lines.next().expect("tty line");
+        let mut pid = 0i32;
+        let mut pgrp = 0i32;
+        let mut sid = 0i32;
+        for part in ids.split_whitespace() {
+            if let Some(v) = part.strip_prefix("pid=") {
+                pid = v.parse().unwrap();
+            } else if let Some(v) = part.strip_prefix("pgrp=") {
+                pgrp = v.parse().unwrap();
+            } else if let Some(v) = part.strip_prefix("sid=") {
+                sid = v.parse().unwrap();
+            }
+        }
+        assert!(pid > 0, "{ids}");
+        assert_eq!(pgrp, pid, "child must lead its own process group: {ids}");
+        assert_eq!(sid, pid, "child must lead its own session: {ids}");
+        assert_ne!(
+            sid, parent_sid,
+            "child must not share the harness's terminal session: {ids}"
+        );
+        assert_eq!(tty, "tty=detached", "child must have no controlling tty");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_child_with_escaped_setsid_writer_completes_via_post_exit_drain() {
+        let sb = super::Sandbox::host(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        // Double-fork via `setsid` so the sleeper escapes both pgid and ppid before `sh` exits,
+        // while keeping stdout inherited. Post-exit pipe draining must finish cleanly instead of
+        // hanging until the call timeout.
+        let script = format!(
+            "setsid sh -c 'echo $$ > \"{}\"; exec sleep 30' & sleep 0.05; echo leader-finished",
+            pid_file.display()
+        );
+        let started = std::time::Instant::now();
+        let res = super::run_child(&sb, "sh", &["-c".into(), script], None, 4096).await;
+        let elapsed = started.elapsed();
+
+        // Always clean up the intentionally escaped test sleeper before asserting.
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                // SAFETY: `pid` is the sleeper spawned by this test above.
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(res.content.trim(), "leader-finished");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "foreground call hung on escaped setsid writer: {elapsed:?}"
         );
         assert!(sb.check_cleanup().is_ok());
     }

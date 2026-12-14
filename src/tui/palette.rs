@@ -257,8 +257,8 @@ pub fn catalog() -> Vec<PaletteEntry> {
     out
 }
 
-/// Render the centered fuzzy command palette modal over `area`.
-pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PaletteState) {
+/// Render the centered fuzzy command palette modal over `area`, returning its screen rect.
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PaletteState) -> Rect {
     let items = state.matches();
     let total = catalog().len();
     let w = area.width.saturating_sub(6).clamp(36, 68);
@@ -292,7 +292,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PaletteState) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width == 0 || inner.height < 2 {
-        return;
+        return popup;
     }
 
     let [query_row, sep_row, list_area] = Layout::vertical([
@@ -328,7 +328,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PaletteState) {
             Paragraph::new(Line::styled("  no matching commands", dim_style())),
             list_area,
         );
-        return;
+        return popup;
     }
 
     let sel = state.selected.min(items.len() - 1);
@@ -388,6 +388,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &PaletteState) {
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
     }
+    popup
 }
 
 #[cfg(test)]

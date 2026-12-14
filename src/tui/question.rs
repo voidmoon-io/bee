@@ -221,10 +221,10 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .map_or(s.len(), |(byte, _)| byte)
 }
 
-/// Draw the centered `QuestionModal` over `area`.
-pub fn render(frame: &mut Frame<'_>, area: Rect, modal: &QuestionModal) {
+/// Draw the centered `QuestionModal` over `area`, returning its screen rect when rendered.
+pub fn render(frame: &mut Frame<'_>, area: Rect, modal: &QuestionModal) -> Option<Rect> {
     if area.width < 12 || area.height < 6 {
-        return;
+        return None;
     }
 
     let max_w = area.width.saturating_sub(4).clamp(24, 76);
@@ -346,6 +346,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, modal: &QuestionModal) {
             }
         }
     }
+    Some(popup)
 }
 
 /// Slice `input` so the character at `cursor` stays visible within `width` columns.
@@ -544,7 +545,10 @@ mod tests {
         };
         let modal = QuestionModal::from_request(&req);
         let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
-        term.draw(|f| render(f, f.area(), &modal)).unwrap();
+        term.draw(|f| {
+            render(f, f.area(), &modal);
+        })
+        .unwrap();
         let buf = term.backend().buffer();
         let mut out = String::new();
         for y in 0..buf.area.height {

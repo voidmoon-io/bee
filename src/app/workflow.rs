@@ -352,6 +352,14 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         } else {
             Default::default()
         };
+        let judge = cfg
+            .breaker
+            .judge_provider
+            .as_deref()
+            .and_then(|alias| built.models.profiles.get(alias))
+            .map(|m| {
+                Arc::new(bee::breaker::ModelJudge::new(m.clone())) as Arc<dyn bee::breaker::Judge>
+            });
         let hooks_cfg = cfg.hooks.clone();
         let exec: Arc<dyn bee::workflow::AgentStageExecutor> = Arc::new(LiveAgentExecutor {
             model: Arc::from(built.model),
@@ -363,6 +371,11 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
             context: context_inputs,
             stuck: cfg.stuck,
             hooks: hooks_cfg.clone(),
+            delegation: cfg.delegation,
+            accounts: cfg.accounts.clone(),
+            harness_env: cfg.acp.harness_env_passthrough.clone().unwrap_or_default(),
+            breaker: cfg.breaker.clone(),
+            judge,
             siem_scope_advisory: args.siem_scope_advisory,
             http_scope_advisory: args.http_scope_advisory,
         });

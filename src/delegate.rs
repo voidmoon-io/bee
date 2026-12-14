@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::episode::{run_loop, LoopOptions, ProgressSink};
-use crate::grants::escalate::{DenialEscalationHook, LoopEscalation};
+use crate::grants::escalate::{DenialEscalationHook, LoopEscalation, ProxyRefusalHook};
 use crate::hooks::{LoopHook, StepEventKind};
 use crate::provider::{Model, Provenance};
 use crate::sandbox::Sandbox;
@@ -273,6 +273,12 @@ pub struct Delegator<'a> {
     /// The delegating loop's escalation, when it has one: a child escalates through the same
     /// operator, bounded by what the parent holds at spawn (US7).
     pub escalation: Option<&'a LoopEscalation>,
+    /// The delegating loop's `[breaker]` configuration, inherited by subagents so delegated loops
+    /// keep the operator's trouble/spend bounds instead of resetting to defaults.
+    pub breaker: Option<&'a crate::breaker::BreakerConfig>,
+    /// Parent spend caps (e.g. workflow/outer cap and the parent loop's circuit-breaker dollar
+    /// backstop) chained into every subagent so delegated calls count toward and respect them.
+    pub parent_spends: Vec<crate::spend::SpendCap>,
 }
 
 impl<'a> Delegator<'a> {
@@ -282,12 +288,34 @@ impl<'a> Delegator<'a> {
             model,
             defer: false,
             escalation: None,
+            breaker: None,
+            parent_spends: Vec::new(),
         }
     }
 
     /// This delegator, lending its children the delegating loop's escalation (US7).
     pub fn with_escalation(mut self, escalation: Option<&'a LoopEscalation>) -> Self {
         self.escalation = escalation;
+        self
+    }
+
+    /// This delegator, propagating the parent loop's `[breaker]` settings to subagents.
+    pub fn with_breaker(mut self, breaker: Option<&'a crate::breaker::BreakerConfig>) -> Self {
+        self.breaker = breaker;
+        self
+    }
+
+    /// Chain a parent [`crate::spend::SpendCap`] onto every subagent run through this delegator.
+    pub fn with_spend(mut self, spend: Option<crate::spend::SpendCap>) -> Self {
+        if let Some(cap) = spend {
+            if !self
+                .parent_spends
+                .iter()
+                .any(|existing| existing.same(&cap))
+            {
+                self.parent_spends.push(cap);
+            }
+        }
         self
     }
 
@@ -298,6 +326,44 @@ impl<'a> Delegator<'a> {
             model: self.model,
             defer,
             escalation: self.escalation,
+            breaker: self.breaker,
+            parent_spends: self.parent_spends.clone(),
+        }
+    }
+}
+
+/// Collect every distinct ancestor [`crate::spend::SpendCap`] active on the parent loop and
+/// registry, deduplicated by pointer identity so no ancestor is ever double-charged.
+fn parent_spend_caps(parent: &ParentView<'_>, d: &Delegator<'_>) -> Vec<crate::spend::SpendCap> {
+    let mut caps = Vec::new();
+    if let Some(cap) = parent.registry.deps().spend.clone() {
+        caps.push(cap);
+    }
+    for cap in &d.parent_spends {
+        if !caps.iter().any(|existing| existing.same(cap)) {
+            caps.push(cap.clone());
+        }
+    }
+    caps
+}
+
+/// Derive the child's [`crate::spend::SpendCap`] from all active parent caps plus the child's own
+/// `[delegation] max_spend_usd` / `agent.max_spend_usd` bound.
+fn derive_child_spend(
+    mut parent_caps: Vec<crate::spend::SpendCap>,
+    own_cap: Option<f64>,
+) -> Option<crate::spend::SpendCap> {
+    match (parent_caps.len(), own_cap) {
+        (0, None) => None,
+        (0, Some(cap)) => Some(crate::spend::SpendCap::new(cap)),
+        (1, None) => parent_caps.pop(),
+        (_, Some(cap)) => Some(crate::spend::SpendCap::child_of_all(parent_caps, cap)),
+        (_, None) => {
+            let tightest = parent_caps
+                .iter()
+                .map(crate::spend::SpendCap::cap_usd)
+                .fold(f64::INFINITY, f64::min);
+            Some(crate::spend::SpendCap::child_of_all(parent_caps, tightest))
         }
     }
 }
@@ -530,8 +596,8 @@ async fn run_inner(
             "CUT SHORT: the session's shared deadline has already elapsed before starting the subagent.",
         );
     }
-    let parent_spend = parent.registry.deps().spend.clone();
-    if let Some(detail) = parent_spend.as_ref().and_then(|s| s.exhausted()) {
+    let parent_caps = parent_spend_caps(&parent, d);
+    if let Some(detail) = parent_caps.iter().find_map(|s| s.exhausted()) {
         return cut_short(
             &req.agent,
             depth,
@@ -556,14 +622,10 @@ async fn run_inner(
     // one) its HTTP tools refuse rather than record as the parent (026 T058).
     // impact-pivot 07: the child's spend cap, shared by its loop and its `ask_model`. The agent
     // definition may only lower the operator's, and nested subagents chain to their parent's cap
-    // so recursive delegation can never multiply spend beyond an ancestor's ceiling.
+    // (including the parent's circuit-breaker dollar backstop) so recursive delegation can never
+    // multiply spend beyond an ancestor's ceiling.
     let own_cap = lower_cap(cfg.max_spend_usd, agent.max_spend_usd);
-    let spend = match (parent_spend, own_cap) {
-        (Some(parent_cap), Some(cap)) => Some(crate::spend::SpendCap::child_of(&parent_cap, cap)),
-        (Some(parent_cap), None) => Some(parent_cap),
-        (None, Some(cap)) => Some(crate::spend::SpendCap::new(cap)),
-        (None, None) => None,
-    };
+    let spend = derive_child_spend(parent_caps, own_cap);
     let mut deps = (**parent.registry.deps())
         .clone()
         .with_policy(&child_policy);
@@ -757,6 +819,7 @@ async fn run_inner(
                 child_escalation(parent, &req.agent, &escalation_ceiling, &derived)
             }
         }),
+        breaker: d.breaker.cloned().unwrap_or_default(),
         flush_grace: Some(std::time::Duration::from_secs(15)),
         ..LoopOptions::default()
     };
@@ -856,7 +919,16 @@ fn child_escalation(
         .hooks
         .iter()
         .any(|h| h.observes(StepEventKind::KernelDenial));
-    let hooks: Vec<Box<dyn LoopHook>> = vec![Box::new(DenialEscalationHook { enabled: widening })];
+    let mut hooks: Vec<Box<dyn LoopHook>> =
+        vec![Box::new(DenialEscalationHook { enabled: widening })];
+    if parent
+        .hooks
+        .iter()
+        .any(|h| h.observes(StepEventKind::ProxyRefusal))
+    {
+        hooks.push(Box::new(ProxyRefusalHook { enabled: widening }));
+    }
+    hooks.extend(parent.hooks.iter().filter_map(|h| h.inherit_for_subagent()));
     LoopEscalation {
         base: derived.clone(),
         ceiling: if widening {
@@ -871,16 +943,18 @@ fn child_escalation(
 }
 
 /// Escalation state for a worktree-isolated child: carries its derived worktree policy without
-/// widening into the parent's working tree.
+/// widening into the parent's working tree, while preserving all inherited enforcement hooks.
 fn child_escalation_isolated(
     parent: &LoopEscalation,
     agent: &str,
     child_policy: &bee_core::Policy,
 ) -> LoopEscalation {
+    let mut hooks: Vec<Box<dyn LoopHook>> = vec![Box::new(DenialEscalationHook { enabled: false })];
+    hooks.extend(parent.hooks.iter().filter_map(|h| h.inherit_for_subagent()));
     LoopEscalation {
         base: child_policy.clone(),
         ceiling: child_policy.clone(),
-        hooks: vec![Box::new(DenialEscalationHook { enabled: false })],
+        hooks,
         operator: parent.operator.for_subagent(agent),
         default_ttl: parent.default_ttl,
     }
@@ -1285,6 +1359,25 @@ pub const HARNESS_NOTE: &str =
     "NOTE: this subagent is an external harness. bee confined its files \
                                 and network; it did not narrow which programs it ran.";
 
+/// Derive an external ACP harness's policy and apply `[accounts]` credential isolation before any
+/// worktree, proxy, or kernel scope is created.
+#[cfg(any(test, all(feature = "acp", feature = "intercept", feature = "enforce")))]
+fn derive_harness_policy(
+    parent_policy: &bee_core::Policy,
+    agent: &crate::skills::Agent,
+    accounts: &Accounts,
+    stores: &[&str],
+) -> Result<(bee_core::Policy, Option<PathBuf>), RefusalReason> {
+    let mut derived = parent_policy
+        .derive_harness(agent.requested_policy(), stores)
+        .map_err(|e| RefusalReason::OverGrant {
+            detail: e.to_string(),
+        })?;
+    let account_path = apply_account(accounts, agent, &mut derived)
+        .map_err(|detail| RefusalReason::Unavailable { detail })?;
+    Ok((derived, account_path))
+}
+
 /// Delegate to an external harness (026 US3/US4, contracts/harness-runtime.md): derive its policy,
 /// give it a kernel scope and a proxy scope of its own, run it as an ACP client, and report its
 /// final turn. Refused before anything exists when the session has no kernel scope.
@@ -1322,15 +1415,32 @@ async fn harness(
                 ),
             });
         }
-        let derived =
-            match parent_policy.derive_harness(agent.requested_policy(), &present_stores()) {
-                Ok(p) => p,
-                Err(e) => {
-                    return refuse(RefusalReason::OverGrant {
-                        detail: e.to_string(),
-                    })
-                }
+        let (derived, _account_path) =
+            match derive_harness_policy(parent_policy, agent, &cfg.accounts, &present_stores()) {
+                Ok(v) => v,
+                Err(reason) => return refuse(reason),
             };
+        let deadline = match &cfg.budget {
+            Some(b) => parent.deadline.min(b.deadline),
+            None => parent.deadline,
+        };
+        if Instant::now() >= deadline {
+            return cut_short(
+                &req.agent,
+                depth,
+                CutShortReason::Deadline,
+                "CUT SHORT: the session's shared deadline has already elapsed before starting the subagent.",
+            );
+        }
+        let parent_caps = parent_spend_caps(&parent, d);
+        if let Some(detail) = parent_caps.iter().find_map(|s| s.exhausted()) {
+            return cut_short(
+                &req.agent,
+                depth,
+                CutShortReason::Spend,
+                &format!("CUT SHORT: parent {detail}. The task was NOT started."),
+            );
+        }
         let worktree = match agent.isolation {
             AgentIsolation::Inherit => None,
             AgentIsolation::Worktree => match PreparedWorktree::create(parent.sandbox) {
@@ -1450,10 +1560,6 @@ async fn harness(
             }
         };
 
-        let deadline = match &cfg.budget {
-            Some(b) => parent.deadline.min(b.deadline),
-            None => parent.deadline,
-        };
         let progress = cfg.progress.clone().map(|p| {
             let prefix = format!("{}[{}] ", "  ".repeat(depth as usize + 1), req.agent);
             Arc::new(move |line: &str| p(&format!("{prefix}{line}")))
@@ -1666,6 +1772,9 @@ fn child_sandbox(
             #[cfg(feature = "intercept")]
             if let Some(p) = &prepared {
                 compiled = p.tool_policy(compiled);
+            }
+            if !harness {
+                compiled = crate::tools::exec::tool_scope(compiled)?;
             }
             let mode = match compiled.mode {
                 bee_core::Mode::Enforce => ScopeMode::Enforce,
@@ -3599,6 +3708,274 @@ mod tests {
         assert!(
             !escape_denied.success(),
             "Landlock subagent must be blocked from reading outside :project_root"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_escalation_inherits_deny_rules_and_command_hooks_including_isolated() {
+        use crate::hooks::{
+            CommandHookConfig, DenyHookRule, HookEventName, HooksConfig, StepEvent,
+        };
+        use crate::provider::ToolCall;
+
+        let hooks_cfg = HooksConfig {
+            deny: vec![DenyHookRule {
+                tool: "bash".into(),
+                args_pattern: Some("forbidden".into()),
+                reason: Some("blocked by deny rule".into()),
+            }],
+            commands: vec![CommandHookConfig {
+                events: vec![HookEventName::BeforeToolCall],
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"printf '{"action":"deny","reason":"blocked by command hook"}'"#.into(),
+                ],
+                tool: Some("write_file".into()),
+                timeout_secs: Some(5),
+            }],
+        };
+        let parent_policy = policy(&[("/data", Access::Write)]);
+        let derived = parent_policy
+            .derive(policy(&[("/data/in", Access::Read)]))
+            .unwrap();
+
+        let mut parent_hooks: Vec<Box<dyn LoopHook>> =
+            vec![Box::new(DenialEscalationHook { enabled: false })];
+        parent_hooks.extend(hooks_cfg.build_hooks(&[]).unwrap());
+        let parent = LoopEscalation {
+            base: parent_policy.clone(),
+            ceiling: parent_policy.clone(),
+            hooks: parent_hooks,
+            operator: Operator::autonomous(Arc::new(crate::operator::NullOutput)),
+            default_ttl: Ttl::Forever,
+        };
+
+        // Check normal child, nested grandchild, and worktree-isolated child.
+        let child = child_escalation(&parent, "scout", &parent_policy, &derived);
+        let grandchild = child_escalation(&child, "leaf", &derived, &derived);
+        let isolated = child_escalation_isolated(&parent, "wt", &derived);
+
+        let bash_call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "echo forbidden" }),
+            signature: None,
+        };
+        let write_call = ToolCall {
+            id: "c2".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({ "path": "a.txt", "content": "hi" }),
+            signature: None,
+        };
+
+        for (label, esc) in [
+            ("child", &child),
+            ("grandchild", &grandchild),
+            ("isolated", &isolated),
+        ] {
+            assert_eq!(
+                esc.ceiling, derived,
+                "{label}: non-widening parent must not widen child ceiling"
+            );
+            let bash_disp =
+                crate::hooks::dispatch(&esc.hooks, &StepEvent::BeforeToolCall(&bash_call)).await;
+            assert_eq!(
+                bash_disp.deny.as_deref(),
+                Some("blocked by deny rule"),
+                "{label} must inherit [[hooks.deny]]"
+            );
+            let write_disp =
+                crate::hooks::dispatch(&esc.hooks, &StepEvent::BeforeToolCall(&write_call)).await;
+            assert_eq!(
+                write_disp.deny.as_deref(),
+                Some("blocked by command hook"),
+                "{label} must inherit [[hooks.commands]]"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_harness_policy_applies_account_isolation_and_refuses_unknown_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills");
+        let agent_dir = skills_dir.join("ext");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("SKILL.md"),
+            "---\nname: ext\nkind: agent\ndescription: external\nruntime:\n  acp:\n    command: /bin/true\n---\nGo.\n",
+        )
+        .unwrap();
+        let reg = crate::skills::SkillRegistry::discover(&[skills_dir]);
+        let mut agent = reg.agent("ext").expect("agent discovered").clone();
+        agent.account = Some("acct_b".into());
+
+        let parent_policy = policy(&[(":project_root", Access::Write)]);
+        let mut accounts = Accounts::new();
+        accounts.insert("acct_a".into(), PathBuf::from("/creds/acct-a"));
+        accounts.insert("acct_b".into(), PathBuf::from("/creds/acct-b"));
+
+        let (derived, own) = derive_harness_policy(&parent_policy, &agent, &accounts, &[])
+            .expect("account isolated");
+        assert_eq!(own, Some(PathBuf::from("/creds/acct-b")));
+        assert_eq!(
+            derived.filesystem.get("/creds/acct-a"),
+            Some(&Access::Deny),
+            "ACP harness must be denied every other configured account path"
+        );
+        assert!(
+            derived.filesystem.get("/creds/acct-b") != Some(&Access::Deny),
+            "ACP harness must keep access to its own account"
+        );
+
+        // Missing account must be refused fail-closed before any scope exists.
+        let mut missing = Accounts::new();
+        missing.insert("acct_a".into(), PathBuf::from("/creds/acct-a"));
+        let err = derive_harness_policy(&parent_policy, &agent, &missing, &[]).unwrap_err();
+        assert!(
+            matches!(&err, RefusalReason::Unavailable { detail } if detail.contains("acct_b")),
+            "expected Unavailable refusal for missing account, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_subagent_charges_parent_breaker_backstop() {
+        use crate::breaker::BreakerConfig;
+        use crate::provider::mock_model::MockModel;
+        use crate::provider::{ToolCall, Turn, Usage};
+
+        let root = tempfile::tempdir().unwrap();
+        let skills_dir = root.path().join("skills");
+        let worker_dir = skills_dir.join("worker");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::write(
+            worker_dir.join("SKILL.md"),
+            "---\nname: worker\nkind: agent\ndescription: worker\ntools: [read_file]\nturn-limit: 4\n---\nGo.\n",
+        )
+        .unwrap();
+        let agents = Arc::new(crate::skills::SkillRegistry::discover(&[skills_dir]));
+        let priced_model = "anthropic/claude-sonnet-5-5";
+        let one_call_cost = crate::metrics::pricing::cost(
+            priced_model,
+            &Usage {
+                input_tokens: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .expect("model must be priced");
+
+        let expensive_usage = Usage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_clone = calls.clone();
+        let model = MockModel::from_fn(move |_conv| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            match n {
+                // Parent turn 0 (costs 1.0x): delegates to worker.
+                0 => {
+                    let mut t = Turn::calls(vec![ToolCall {
+                        id: "c-task".into(),
+                        name: "task".into(),
+                        arguments: serde_json::json!({ "agent": "worker", "prompt": "do work" }),
+                        signature: None,
+                    }]);
+                    t.usage = Some(expensive_usage);
+                    t
+                }
+                // Subagent turn 0 (costs 1.0x -> total 2.0x > 1.5x parent breaker backstop!).
+                1 => {
+                    let mut t = Turn::calls(vec![ToolCall {
+                        id: "c-read".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({ "path": "missing.txt" }),
+                        signature: None,
+                    }]);
+                    t.usage = Some(expensive_usage);
+                    t
+                }
+                // Neither subagent turn 1 nor parent turn 1 may execute once parent breaker cap is exceeded.
+                _ => panic!("model call {n} must not execute after breaker backstop is reached"),
+            }
+        })
+        .with_id(priced_model);
+
+        let parent_policy = policy(&[(":project_root", Access::Read)]);
+        let mut parent_reg = ToolRegistry::with_deps(Arc::new(crate::tools::ToolDeps {
+            agents: Some(agents.clone()),
+            ..Default::default()
+        }));
+        parent_reg.register("read_file").unwrap();
+        parent_reg.register("task").unwrap();
+        let mut sandbox = Sandbox::host(Vec::new());
+        sandbox.set_cwd(Some(root.path().to_path_buf()));
+
+        let esc = crate::grants::escalate::LoopEscalation {
+            base: parent_policy.clone(),
+            ceiling: parent_policy.clone(),
+            hooks: Vec::new(),
+            operator: Operator::autonomous(Arc::new(crate::operator::NullOutput)),
+            default_ttl: Ttl::Forever,
+        };
+        let opts = LoopOptions {
+            escalation: Some(esc),
+            delegation: Some(Delegation::new(agents, None)),
+            breaker: BreakerConfig {
+                max_spend_usd: Some(one_call_cost * 1.5),
+                ..BreakerConfig::default()
+            },
+            ..LoopOptions::default()
+        };
+        let scenario = Scenario {
+            id: "breaker-delegation".into(),
+            policy_path: PathBuf::from("/dev/null"),
+            system_prompt: "Test.".into(),
+            task: "Delegate.".into(),
+            turn_limit: 4,
+            timeout_secs: 30,
+            tools: vec!["read_file".into(), "task".into()],
+            mode: ScoringMode::Standard,
+            finish: false,
+            workdir: Default::default(),
+            mcp: Default::default(),
+            skills: Vec::new(),
+            ceiling_policy_path: None,
+            security: Default::default(),
+            context: Default::default(),
+            stuck: Default::default(),
+            lease_turns: None,
+            required_tools: Vec::new(),
+            exit_prompt: None,
+        };
+
+        let transcript = run_loop(&model, &scenario, &mut parent_reg, &mut sandbox, &opts).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "parent turn 0 + subagent turn 0 should exhaust the 1.5x backstop and halt both"
+        );
+        assert!(
+            matches!(
+                &transcript.status,
+                EpisodeStatus::Paused { reason, .. } if reason.contains("spend backstop")
+            ),
+            "expected parent paused by breaker spend backstop, got {:?}",
+            transcript.status
+        );
+        let del = transcript.turns[0].calls[0]
+            .child
+            .as_ref()
+            .expect("delegation recorded");
+        assert!(
+            matches!(
+                del.outcome,
+                DelegationOutcome::CutShort {
+                    reason: CutShortReason::Spend
+                }
+            ),
+            "subagent must be cut short by parent breaker spend cap, got {:?}",
+            del.outcome
         );
     }
 }

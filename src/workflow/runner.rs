@@ -177,6 +177,16 @@ pub struct LiveAgentExecutor {
     pub stuck: crate::stuck::StuckConfig,
     /// Configured lifecycle hooks (`[[hooks.deny]]` and operator-only `[[hooks.commands]]`).
     pub hooks: crate::hooks::HooksConfig,
+    /// Operator `[delegation]` depth/concurrency/spend limits applied to stage subagents.
+    pub delegation: crate::delegate::DelegationLimits,
+    /// Operator `[accounts]` credential isolation table applied to stage subagents.
+    pub accounts: crate::delegate::Accounts,
+    /// Operator `[acp] harness_env_passthrough` keys forwarded to stage harness subagents.
+    pub harness_env: Vec<String>,
+    /// Operator `[breaker]` configuration applied to each agent stage and its subagents.
+    pub breaker: crate::breaker::BreakerConfig,
+    /// Optional advisory judge model resolved from `[breaker] judge_provider`.
+    pub judge: Option<Arc<dyn crate::breaker::Judge>>,
     pub siem_scope_advisory: bool,
     pub http_scope_advisory: bool,
 }
@@ -197,6 +207,11 @@ impl LiveAgentExecutor {
             context: Default::default(),
             stuck: Default::default(),
             hooks: Default::default(),
+            delegation: Default::default(),
+            accounts: Default::default(),
+            harness_env: Vec::new(),
+            breaker: Default::default(),
+            judge: None,
             siem_scope_advisory: false,
             http_scope_advisory: false,
         }
@@ -362,6 +377,11 @@ impl AgentStageExecutor for LiveAgentExecutor {
             .await
             .map_err(|e| format!("failed to build stage session: {e}"))?;
         built.sandbox.set_cwd(Some(input.workdir.clone()));
+        if input.spend_cap.is_some() {
+            let mut deps = (**built.registry.deps()).clone();
+            deps.spend = input.spend_cap.clone();
+            built.registry.set_deps(Arc::new(deps));
+        }
         scenario.system_prompt = built.system_prompt.clone();
 
         let opts = LoopOptions {
@@ -373,9 +393,16 @@ impl AgentStageExecutor for LiveAgentExecutor {
                 format!("workflow:{}:{}", input.workflow_name, input.stage_id),
             ),
             tool_refresh: built.tool_refresh.clone(),
-            delegation: built.delegation(None),
+            delegation: built.delegation(None).map(|d| {
+                d.with_limits(self.delegation)
+                    .with_accounts(self.accounts.clone())
+                    .with_harness_env(self.harness_env.clone())
+                    .with_budget(input.shared_budget.clone())
+            }),
             context: self.context,
             stuck: self.stuck,
+            breaker: self.breaker.clone(),
+            judge: self.judge.clone(),
             ..LoopOptions::default()
         };
 

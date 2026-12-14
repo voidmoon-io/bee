@@ -25,7 +25,7 @@ struct Inner {
     max_unpriced_tokens: u64,
     spent_usd: Mutex<f64>,
     unpriced_tokens: AtomicU64,
-    parent: Option<SpendCap>,
+    parents: Vec<SpendCap>,
 }
 
 /// One delegation's spend, shared by every model call made inside it.
@@ -43,8 +43,13 @@ impl SpendCap {
             max_unpriced_tokens,
             spent_usd: Mutex::new(0.0),
             unpriced_tokens: AtomicU64::new(0),
-            parent: None,
+            parents: Vec::new(),
         }))
+    }
+
+    /// True when both handles refer to the exact same underlying [`SpendCap`] instance.
+    pub fn same(&self, other: &SpendCap) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Create a nested subagent spend cap chained to `parent`.
@@ -54,12 +59,30 @@ impl SpendCap {
     /// ancestor cap is reached. Recursive delegation can therefore never multiply spend beyond an
     /// ancestor's cap.
     pub fn child_of(parent: &SpendCap, cap_usd: f64) -> Self {
+        Self::child_of_all(vec![parent.clone()], cap_usd)
+    }
+
+    /// Create a nested spend cap chained to multiple independent ancestor caps (e.g. an outer
+    /// workflow spend cap and the parent loop's circuit-breaker dollar backstop). Duplicate
+    /// handles (by pointer identity) are deduplicated so no ancestor is charged twice.
+    pub fn child_of_all(parents: Vec<SpendCap>, cap_usd: f64) -> Self {
+        let mut unique: Vec<SpendCap> = Vec::with_capacity(parents.len());
+        for p in parents {
+            if !unique.iter().any(|u| u.same(&p)) {
+                unique.push(p);
+            }
+        }
+        let max_unpriced_tokens = unique
+            .iter()
+            .map(|p| p.0.max_unpriced_tokens)
+            .min()
+            .unwrap_or(DEFAULT_MAX_UNPRICED_TOKENS);
         SpendCap(Arc::new(Inner {
             cap_usd: cap_usd.max(0.0),
-            max_unpriced_tokens: parent.0.max_unpriced_tokens,
+            max_unpriced_tokens,
             spent_usd: Mutex::new(0.0),
             unpriced_tokens: AtomicU64::new(0),
-            parent: Some(parent.clone()),
+            parents: unique,
         }))
     }
 
@@ -93,7 +116,7 @@ impl SpendCap {
                 None
             }
         };
-        if let Some(parent) = &self.0.parent {
+        for parent in &self.0.parents {
             parent.record(model_id, usage);
         }
         recorded
@@ -116,7 +139,7 @@ impl SpendCap {
                 self.0.max_unpriced_tokens
             ));
         }
-        if let Some(parent) = &self.0.parent {
+        for parent in &self.0.parents {
             if let Some(why) = parent.exhausted() {
                 return Some(format!("parent {why}"));
             }
@@ -214,5 +237,41 @@ mod tests {
         assert!(child.exhausted().is_some());
         assert!(parent.exhausted().is_none());
         assert!((parent.spent_usd() - one).abs() < 1e-9);
+    }
+
+    #[test]
+    fn child_of_all_charges_and_deduplicates_multiple_parents() {
+        let model = "anthropic/claude-sonnet-5-5";
+        let one = crate::metrics::pricing::cost(model, &usage(1_000_000, 0)).expect("priced");
+        let workflow_cap = SpendCap::new(one * 5.0);
+        let breaker_cap = SpendCap::new(one * 1.5);
+
+        // Pass `workflow_cap` twice to verify deduplication by pointer identity.
+        let child = SpendCap::child_of_all(
+            vec![
+                workflow_cap.clone(),
+                workflow_cap.clone(),
+                breaker_cap.clone(),
+            ],
+            one * 10.0,
+        );
+
+        child.record(model, &usage(1_000_000, 0));
+        assert!(
+            (workflow_cap.spent_usd() - one).abs() < 1e-9,
+            "duplicate parent handle must not be double-charged"
+        );
+        assert!((breaker_cap.spent_usd() - one).abs() < 1e-9);
+        assert!(child.exhausted().is_none());
+
+        // Second call pushes breaker_cap over 1.5x; child must report exhausted even though
+        // workflow_cap and child's own cap still have room.
+        child.record(model, &usage(1_000_000, 0));
+        assert!(breaker_cap.exhausted().is_some());
+        assert!(workflow_cap.exhausted().is_none());
+        let why = child
+            .exhausted()
+            .expect("child must observe exhausted breaker ancestor");
+        assert!(why.contains("parent"), "{why}");
     }
 }

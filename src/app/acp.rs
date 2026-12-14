@@ -260,6 +260,27 @@ impl SessionFactory for Factory {
             .stuck
             .resolve()
             .map_err(|e| format!("invalid [stuck]: {e}"))?;
+        cfg.breaker
+            .resolve()
+            .map_err(|e| format!("invalid [breaker]: {e}"))?;
+        let judge = cfg
+            .breaker
+            .judge_provider
+            .as_deref()
+            .and_then(|alias| model.models.profiles.get(alias))
+            .map(|m| {
+                std::sync::Arc::new(bee::breaker::ModelJudge::new(m.clone()))
+                    as std::sync::Arc<dyn bee::breaker::Judge>
+            });
+        let delegation_timeout_secs = cfg
+            .timeout_secs
+            .max(cfg.tool_timeout_secs)
+            .max(bee::repl::DEFAULT_DELEGATION_TIMEOUT_SECS);
+        {
+            let mut deps = (**built.registry.deps()).clone();
+            deps.task_hints.timeout_secs = Some(delegation_timeout_secs);
+            built.registry.set_deps(std::sync::Arc::new(deps));
+        }
         let escalation = built
             .escalation
             .take()
@@ -269,6 +290,8 @@ impl SessionFactory for Factory {
         let config = ReplConfig {
             system_prompt: built.system_prompt.clone(),
             agent_turn_budget: cfg.budget,
+            tool_timeout_secs: cfg.tool_timeout_secs,
+            delegation_timeout_secs,
             policy_label: policy_label(cfg.policy_path.as_deref(), enforcement),
             mascot: false,
             #[cfg(feature = "mcp")]
@@ -284,6 +307,8 @@ impl SessionFactory for Factory {
             escalation,
             context: context_inputs,
             stuck,
+            breaker: cfg.breaker.clone(),
+            judge,
             state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
             ..ReplConfig::default()
         };

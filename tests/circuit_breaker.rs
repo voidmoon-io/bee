@@ -1140,3 +1140,196 @@ async fn a_termination_in_a_parallel_batch_outranks_a_timeout_and_suppresses_the
         "no flush after a fatal termination"
     );
 }
+
+#[tokio::test]
+async fn repl_delegation_shares_breaker_spend_backstop_and_turn_budget() {
+    use bee::delegate::Delegation;
+    use bee::repl::{run_exchange, ExchangeOutcome, ReplConfig, ReplEscalation};
+    use bee::skills::SkillRegistry;
+    use bee::tools::ToolDeps;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let skills_dir = root.path().join("skills");
+    let worker_dir = skills_dir.join("worker");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::write(
+        worker_dir.join("SKILL.md"),
+        "---\nname: worker\nkind: agent\ndescription: worker\ntools: [read_file]\nturn-limit: 6\n---\nWork.\n",
+    )
+    .unwrap();
+    let agents = Arc::new(SkillRegistry::discover(&[skills_dir]));
+    let policy = bee_core::Policy::from_toml(
+        "[policy]\nname = \"p\"\n[policy.filesystem]\n\":project_root\" = \"read\"\n",
+    )
+    .unwrap();
+
+    // 1. Subagent spend charges the exchange's `[breaker]` dollar backstop.
+    let priced_model = "anthropic/claude-sonnet-5-5";
+    let one_call_cost = bee::metrics::pricing::cost(
+        priced_model,
+        &Usage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        },
+    )
+    .expect("model must be priced");
+    let expensive = Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let model = MockModel::from_fn(
+        move |_conv| match calls_ref.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let mut t = Turn::calls(vec![ToolCall {
+                    id: "r1".into(),
+                    name: "task".into(),
+                    arguments: json!({"agent": "worker", "prompt": "go"}),
+                    signature: None,
+                }]);
+                t.usage = Some(expensive);
+                t
+            }
+            1 => {
+                let mut t = Turn::calls(vec![ToolCall {
+                    id: "w1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "missing.txt"}),
+                    signature: None,
+                }]);
+                t.usage = Some(expensive);
+                t
+            }
+            other => panic!("unexpected call {other} past REPL breaker backstop"),
+        },
+    )
+    .with_id(priced_model);
+
+    let mut reg = ToolRegistry::with_deps(Arc::new(ToolDeps {
+        agents: Some(agents.clone()),
+        ..Default::default()
+    }));
+    reg.register("read_file").unwrap();
+    reg.register("task").unwrap();
+    let mut sb = Sandbox::host(Vec::new());
+    sb.set_cwd(Some(root.path().to_path_buf()));
+
+    let esc = ReplEscalation::new(bee::grants::escalate::LoopEscalation {
+        base: policy.clone(),
+        ceiling: policy.clone(),
+        hooks: Vec::new(),
+        operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
+        default_ttl: bee::grants::Ttl::Forever,
+    })
+    .unwrap();
+    let config = ReplConfig {
+        agent_turn_budget: 0,
+        delegation: Some(Delegation::new(agents.clone(), None)),
+        escalation: Some(esc),
+        breaker: BreakerConfig {
+            max_spend_usd: Some(one_call_cost * 1.5),
+            ..BreakerConfig::default()
+        },
+        ..ReplConfig::default()
+    };
+    let mut convo = Conversation::new("sys", "init");
+    let out = QuietOut::default();
+    let steering = SteeringQueue::default();
+    let res = run_exchange(
+        "delegate", &model, &mut convo, &mut reg, &mut sb, &config, &out, &steering, None,
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(
+            &res.outcome,
+            ExchangeOutcome::Paused { reason, .. } if reason.contains("spend backstop")
+        ),
+        "expected REPL exchange paused by breaker spend backstop, got {:?}",
+        res.outcome
+    );
+
+    // 2. When `agent_turn_budget > 0`, subagent turns consume from the exchange's shared turn pool.
+    let budget_calls = Arc::new(AtomicUsize::new(0));
+    let budget_calls_ref = budget_calls.clone();
+    let budget_model = MockModel::from_fn(move |conv| {
+        match budget_calls_ref.fetch_add(1, Ordering::SeqCst) {
+            // Exchange turn 1 (pool: 2 -> 1): delegates to worker.
+            0 => Turn::calls(vec![ToolCall {
+                id: "b1".into(),
+                name: "task".into(),
+                arguments: json!({"agent": "worker", "prompt": "go"}),
+                signature: None,
+            }]),
+            // Subagent turn 1 (pool: 1 -> 0): calls read_file; subagent turn 2 sees BudgetExhausted.
+            1 => Turn::calls(vec![ToolCall {
+                id: "b2".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "missing.txt"}),
+                signature: None,
+            }]),
+            // Subagent's single tool-less flush wrap-up after BudgetExhausted.
+            2 => {
+                let last_user = conv
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| match m {
+                        bee::provider::Message::User { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                assert!(
+                    last_user.contains("Budget reached"),
+                    "call 2 must be the subagent's BudgetExhausted flush turn, got: {last_user}"
+                );
+                Turn::text("partial summary")
+            }
+            // Parent exchange turn 2 must NOT run because the shared pool is now 0.
+            other => panic!("unexpected call {other} past shared agent_turn_budget=2"),
+        }
+    });
+
+    let esc2 = ReplEscalation::new(bee::grants::escalate::LoopEscalation {
+        base: policy.clone(),
+        ceiling: policy,
+        hooks: Vec::new(),
+        operator: bee::operator::Operator::autonomous(Arc::new(bee::operator::NullOutput)),
+        default_ttl: bee::grants::Ttl::Forever,
+    })
+    .unwrap();
+    let budget_config = ReplConfig {
+        agent_turn_budget: 2,
+        delegation: Some(Delegation::new(agents, None)),
+        escalation: Some(esc2),
+        breaker: BreakerConfig {
+            enabled: Some(false),
+            ..BreakerConfig::default()
+        },
+        ..ReplConfig::default()
+    };
+    let mut convo2 = Conversation::new("sys", "init");
+    let out2 = QuietOut::default();
+    let steering2 = SteeringQueue::default();
+    let res2 = run_exchange(
+        "delegate",
+        &budget_model,
+        &mut convo2,
+        &mut reg,
+        &mut sb,
+        &budget_config,
+        &out2,
+        &steering2,
+        None,
+    )
+    .await;
+    assert_eq!(budget_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        matches!(res2.outcome, ExchangeOutcome::BudgetExhausted),
+        "expected BudgetExhausted when exchange + subagent consume shared turn budget, got {:?}",
+        res2.outcome
+    );
+}

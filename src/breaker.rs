@@ -399,6 +399,13 @@ impl CircuitBreaker {
         self.spend.spent_usd()
     }
 
+    /// Shared handle to this breaker's dollar-backstop [`SpendCap`] when the breaker is enabled.
+    /// Chaining subagent spend onto it ensures delegated model calls count toward the parent's
+    /// backstop and cannot outspend it.
+    pub fn spend_cap(&self) -> Option<SpendCap> {
+        self.cfg.enabled.then(|| self.spend.clone())
+    }
+
     /// Record spend from a main model call or an advisory judge call.
     pub fn record_spend(&mut self, model_id: &str, usage: &Usage) {
         self.spend.record(model_id, usage);

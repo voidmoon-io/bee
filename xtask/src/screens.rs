@@ -655,7 +655,6 @@ fn panel_focus() -> App {
     app
 }
 
-/// The 80×24 floor: single pane, panels reachable only through the `p` overlay — shown open.
 /// A busy turn driven through the real session events, so cards come from the call ledger the way
 /// they do live: background jobs, a long `cd …;` shell command, a failure, and a compaction notice
 /// landing mid-turn.
@@ -751,6 +750,7 @@ fn session_cards() -> App {
     app
 }
 
+/// The 80×24 floor: single pane, panels reachable only through the `p` overlay — shown open.
 fn session_narrow() -> App {
     let mut app = App::new(80, 24).with_model("claude-opus-4-8");
     app.chat

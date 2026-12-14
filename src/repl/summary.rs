@@ -97,28 +97,17 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
     if !result.is_error {
         return Vec::new();
     }
-    let first_is_meaningful = result
-        .content
-        .lines()
-        .next()
-        .is_some_and(|l| !l.trim().is_empty() && l.trim_end() != "[stderr]");
-    let meaningful: Vec<&str> = result
-        .content
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty() && *l != "[stderr]" && !is_preview_noise(l))
-        .collect();
+    let meaningful = meaningful_lines(result);
     let picked: Vec<&str> = if name == "bash" {
         let from = meaningful.len().saturating_sub(MAX_PREVIEW_LINES);
         meaningful[from..].to_vec()
     } else {
-        // When line 0 was already shown as the outcome line, skip it; when line 0 was blank
-        // before `[stderr]` (as `run_child` formats `file-worker` errors for `glob`, `edit_file`,
-        // `ensure_line`, etc.), keep `meaningful[0]` so the worker's diagnostic is shown.
-        let skip = usize::from(first_is_meaningful);
+        // A failed tool other than `bash` has no outcome summary: its card's result line is
+        // already `meaningful[0]` (see `presentation::fallback_outcome`), so the preview starts
+        // after it.
         meaningful
             .iter()
-            .skip(skip)
+            .skip(1)
             .take(MAX_PREVIEW_LINES)
             .copied()
             .collect()
@@ -126,6 +115,22 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
     picked
         .into_iter()
         .map(|l| clip(&safe_line(l), MAX_TARGET_CHARS * 2))
+        .collect()
+}
+
+/// The lines of a result worth showing an operator, in order: Bee's receipt banner, blank lines,
+/// `run_child`'s `[stderr]` marker, the `[exit code: N]` trailer, and bare rules are dropped. The
+/// result line of a card without a summary is the first of these, and a failure preview the rest.
+pub fn meaningful_lines(result: &ToolResult) -> Vec<&str> {
+    crate::tools::runtime::strip_receipt_banner(&result.content, result.receipt_id.as_deref())
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| {
+            !l.trim().is_empty()
+                && l.trim() != "[stderr]"
+                && !l.trim_start().starts_with("[Bee receipt: ")
+                && !is_preview_noise(l)
+        })
         .collect()
 }
 
@@ -137,25 +142,21 @@ fn strip_leading_cd(command: &str) -> &str {
         return command;
     };
     let rest = rest.trim_start();
-    let dir_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    // The directory runs to the first space or `;`; every slice below borrows from `command`.
+    let dir_end = rest
+        .find(|c: char| c.is_whitespace() || c == ';')
+        .unwrap_or(rest.len());
     let (dir, after) = rest.split_at(dir_end);
-    let (dir, after) = match dir.strip_suffix(';') {
-        Some(d) => (d, format!(";{after}")),
-        None => (dir, after.to_string()),
-    };
     if dir.is_empty() || dir.contains(['&', '|', '`', '$', '(']) {
         return command;
     }
     let after = after.trim_start();
-    let tail = after
+    match after
         .strip_prefix("&&")
         .or_else(|| after.strip_prefix(';'))
-        .map(str::trim_start);
-    match tail {
-        Some(t) if !t.is_empty() => {
-            // Re-borrow from `command` so the result keeps its lifetime.
-            &command[command.len() - t.len()..]
-        }
+        .map(str::trim_start)
+    {
+        Some(tail) if !tail.is_empty() => tail,
         _ => command,
     }
 }
@@ -621,6 +622,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_tool_preview_starts_after_its_result_line_despite_noise_and_receipts() {
+        // A rule on line 0 no longer makes the preview skip the real error.
+        assert_eq!(
+            meaningful_lines(&ToolResult::error("---\nerror: permission denied")),
+            vec!["error: permission denied"]
+        );
+        assert!(preview("glob", &ToolResult::error("---\nerror: permission denied")).is_empty());
+        // The receipt banner is neither the result line nor a preview line.
+        let mut r = ToolResult::error(
+            "[Bee receipt: sha256:ab; records tool output, not verification]\nfirst\nsecond",
+        );
+        r.receipt_id = Some("sha256:ab".into());
+        assert_eq!(meaningful_lines(&r), vec!["first", "second"]);
+        assert_eq!(preview("glob", &r), vec!["second".to_string()]);
+        // `run_child`'s blank line + `[stderr]` marker before a worker diagnostic.
+        let worker = ToolResult::error("\n[stderr]\nglob: bad pattern\nhint: escape [");
+        assert_eq!(preview("glob", &worker), vec!["hint: escape [".to_string()]);
+    }
+
+    #[test]
     fn failure_preview_skips_exit_trailer_and_rules() {
         let out = "---\nerror[E0425]: cannot find value `x`\n=====\n[exit code: 101]";
         assert_eq!(
@@ -772,10 +793,13 @@ mod tests {
 
         let worker_err = exited(1, "\n[stderr]\nedit_file: old_string matches 2 times\n");
         assert_eq!(outcome("edit_file", &args, &worker_err), None);
+        // The diagnostic is the card's result line (not `[stderr]`), so the preview has nothing
+        // left to repeat.
         assert_eq!(
-            preview("edit_file", &worker_err),
-            ["edit_file: old_string matches 2 times"]
+            meaningful_lines(&worker_err).first().copied(),
+            Some("edit_file: old_string matches 2 times")
         );
+        assert!(preview("edit_file", &worker_err).is_empty());
 
         // Unframed (harness-review 02): the message is the first line, so the card's fallback
         // outcome shows it and the preview does not repeat it.

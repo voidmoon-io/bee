@@ -434,12 +434,13 @@ impl App {
     }
 
     /// The turn the status rail names: the running one while an exchange is in flight (the same
-    /// number its tool cards carry), the last finished one when idle.
+    /// number its tool cards carry), the last finished one when idle. `turn` alone is not enough:
+    /// it goes `Idle` at the first streamed event, while the exchange's tools are still to run.
     pub(crate) fn display_turn(&self) -> u64 {
-        if self.turn == TurnState::Idle {
-            self.stats.exchanges
-        } else {
+        if self.exchange_running || self.turn != TurnState::Idle {
             u64::from(self.current_turn())
+        } else {
+            self.stats.exchanges
         }
     }
 

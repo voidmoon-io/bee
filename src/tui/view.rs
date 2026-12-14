@@ -1023,8 +1023,11 @@ fn turn_header_line(turn: u32, summary: TurnSummary, continued: bool, width: u16
         }
     }
     spans.push(Span::raw(" "));
-    let used = Line::from(spans.clone()).width();
-    let fill = card_box_width(width).saturating_sub(used + 1);
+    // Keep room for the closing `╮` however narrow the pane: the label is cut, never the corner.
+    let total = card_box_width(width);
+    let mut spans = fit_spans(spans, total.saturating_sub(1));
+    let used: usize = spans.iter().map(Span::width).sum();
+    let fill = total.saturating_sub(used + 1);
     spans.push(Span::styled(
         glyph::HLINE.repeat(fill),
         subtle_border_style(),
@@ -1046,19 +1049,55 @@ fn turn_footer_line(width: u16) -> Line<'static> {
 /// Outer width of a turn's card box: the pane minus one column, so the box never touches the
 /// scrollbar.
 fn card_box_width(width: u16) -> usize {
-    usize::from(width).saturating_sub(1).max(8)
+    usize::from(width)
+        .saturating_sub(1)
+        .max(8)
+        .min(usize::from(width))
 }
 
 /// Width of the content between a card box's `│ ` and ` │`.
 fn card_inner_width(width: u16) -> usize {
-    card_box_width(width).saturating_sub(4).max(4)
+    card_box_width(width).saturating_sub(4).max(1)
 }
 
-/// One row inside a card box: `│ ` + content padded to the inner width + ` │`. The content must
-/// already fit; callers wrap or clip first.
+/// Display columns of `s`, measured the way ratatui lays cells out.
+fn cols(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Spans cut to at most `max` columns in total, the last one ending in `…` if anything was dropped.
+/// Tabs become spaces first: a cell buffer gives `\t` no width, while the terminal would expand it
+/// and push the box edge out.
+fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::with_capacity(spans.len());
+    let mut used = 0usize;
+    for span in spans {
+        let text = if span.content.contains('\t') {
+            span.content.replace('\t', "    ")
+        } else {
+            span.content.into_owned()
+        };
+        let w = cols(&text);
+        if used + w <= max {
+            used += w;
+            out.push(Span::styled(text, span.style));
+            continue;
+        }
+        let clipped = clip_cols(&text, max - used);
+        if !clipped.is_empty() {
+            out.push(Span::styled(clipped, span.style));
+        }
+        break;
+    }
+    out
+}
+
+/// One row inside a card box: `│ ` + content padded to the inner width + ` │`. Content wider than
+/// the box is cut with `…`, so no text can push the right edge out.
 fn boxed_row(content: Vec<Span<'static>>, width: u16) -> Line<'static> {
     let inner = card_inner_width(width);
-    let used = Line::from(content.clone()).width();
+    let content = fit_spans(content, inner);
+    let used: usize = content.iter().map(Span::width).sum();
     let mut spans = Vec::with_capacity(content.len() + 3);
     spans.push(Span::styled("│ ", subtle_border_style()));
     spans.extend(content);
@@ -1067,9 +1106,12 @@ fn boxed_row(content: Vec<Span<'static>>, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `s` cut to at most `max` display columns, ending in `…` when anything was dropped.
+/// `s` cut to at most `max` display columns, ending in `…` when anything was dropped. Cuts fall
+/// between grapheme clusters, so an emoji with its variation selector or a letter with its combining
+/// mark is kept or dropped whole.
 fn clip_cols(s: &str, max: usize) -> String {
-    if textwrap::core::display_width(s) <= max {
+    use unicode_segmentation::UnicodeSegmentation;
+    if cols(s) <= max {
         return s.to_string();
     }
     if max == 0 {
@@ -1077,12 +1119,12 @@ fn clip_cols(s: &str, max: usize) -> String {
     }
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in s.chars() {
-        let w = textwrap::core::display_width(ch.encode_utf8(&mut [0u8; 4]));
+    for g in s.graphemes(true) {
+        let w = cols(g);
         if used + w + 1 > max {
             break;
         }
-        out.push(ch);
+        out.push_str(g);
         used += w;
     }
     out.push('…');
@@ -1096,7 +1138,7 @@ fn clip_cols(s: &str, max: usize) -> String {
 /// rest) instead of wrapping under the box edge.
 fn card_head_spans(head: &crate::repl::presentation::CardHead, inner: usize) -> Vec<Span<'static>> {
     use crate::repl::presentation::HeadStatus;
-    let w = textwrap::core::display_width;
+    let w = cols;
     let (mark_style, name_style, outcome_style) = match head.status {
         HeadStatus::Ok => (
             role_style_bold(ThemeRole::Success),
@@ -1114,19 +1156,34 @@ fn card_head_spans(head: &crate::repl::presentation::CardHead, inner: usize) -> 
             role_style(ThemeRole::Error),
         ),
     };
-    let indent = "  ".repeat(head.depth);
+    // Nesting indents at most four levels; deeper calls keep the four-level indent.
+    let indent = "  ".repeat(head.depth.min(4));
     let lead = format!("{indent}{} ", head.mark());
     let number = format!("#{} ", head.number);
-    let label = head.label().to_string();
-    let replay = if head.replay { " [replay]" } else { "" };
+    let mut label = head.label().to_string();
+    let mut replay = if head.replay { " [replay]" } else { "" };
     // Under a tenth of a second rounds to `0.0s`, which says nothing; leave the column blank.
-    let dur = head
+    let mut dur = head
         .duration
         .filter(|d| d.as_millis() >= 100)
         .map(|d| format!("  {:.1}s", d.as_secs_f64()))
         .unwrap_or_default();
 
-    let fixed = w(&lead) + w(&number) + w(&label) + w(replay) + w(&dur);
+    // When even the fixed parts do not fit (a narrow pane, a long MCP tool name), give up the
+    // duration, then the replay tag, then cut the name; the mark and number always stay.
+    let fixed_of = |label: &str, replay: &str, dur: &str| {
+        w(&lead) + w(&number) + w(label) + w(replay) + w(dur)
+    };
+    if fixed_of(&label, replay, &dur) > inner {
+        dur.clear();
+    }
+    if fixed_of(&label, replay, &dur) > inner {
+        replay = "";
+    }
+    if fixed_of(&label, replay, &dur) > inner {
+        label = clip_cols(&label, inner.saturating_sub(w(&lead) + w(&number)));
+    }
+    let fixed = fixed_of(&label, replay, &dur);
     let mut avail = inner.saturating_sub(fixed);
     // Target and result share what is left. The result keeps at least a third (it says what came
     // of the call); either side gives the other whatever it does not need.
@@ -1177,7 +1234,7 @@ fn context_divider_line(text: &str, width: u16) -> Line<'static> {
         &format!(" {} ", crate::safe_text::safe_line(text)),
         total.saturating_sub(4),
     );
-    let rest = total.saturating_sub(textwrap::core::display_width(&label));
+    let rest = total.saturating_sub(cols(&label));
     let left = 2.min(rest);
     Line::from(vec![
         Span::styled(glyph::HLINE.repeat(left), subtle_border_style()),
@@ -1236,7 +1293,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
             }
             let run_len = end - idx;
             if run_len >= 3 {
-                let tool = msg.tool_name.as_deref().unwrap_or("tool");
+                let tool = crate::safe_text::safe_line(msg.tool_name.as_deref().unwrap_or("tool"));
                 let first_num = msg.call_number.unwrap_or(0);
                 let last_num = app.chat[end - 1].call_number.unwrap_or(first_num);
                 let range = if first_num > 0 && last_num > first_num {
@@ -1247,7 +1304,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 let inner = card_inner_width(width);
                 let head = format!("{} ", glyph::CHECK);
                 let label = clip_cols(&format!("{tool} ×{run_len}"), inner.saturating_sub(2));
-                let tail_w = inner.saturating_sub(2 + textwrap::core::display_width(&label));
+                let tail_w = inner.saturating_sub(2 + cols(&label));
                 out.push(Item::Line(boxed_row(
                     vec![
                         Span::styled(head, role_style_bold(ThemeRole::Success)),
@@ -1369,7 +1426,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 if let Some(num) = msg.call_number {
                     let expanded = app.expanded_detail_lines(num);
                     if !expanded.is_empty() {
-                        let detail_w = body_w.saturating_sub(2).max(4);
+                        let detail_w = body_w.saturating_sub(2).max(1);
                         for dl in expanded {
                             for wl in textwrap::wrap(&dl, detail_w) {
                                 if in_turn_group {
@@ -2612,6 +2669,88 @@ mod tests {
         app.expanded_calls.insert(1);
         let out = render(&mut app, 80, 24);
         assert!(out.contains("job_read id=j1"), "{out}");
+    }
+
+    /// Every row from a turn's top edge to its bottom edge ends in a border cell at the same column
+    /// of the cell buffer (what the terminal draws; a text dump pads wide glyphs with filler cells).
+    fn assert_box_is_square(app: &mut App, w: u16, h: u16) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+        term.draw(|f| view(app, f)).expect("draw");
+        let buf = term.backend().buffer().clone();
+        let out = symbols(&buf);
+        let row = |y: u16| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<Vec<_>>()
+        };
+        let top = (0..h)
+            .find(|&y| row(y).concat().contains("╭─ turn"))
+            .expect(&out);
+        let edge = row(top).iter().rposition(|c| c == "╮").expect(&out);
+        let bottom = (top..h)
+            .find(|&y| row(y).iter().any(|c| c == "╯"))
+            .expect(&out);
+        for y in top + 1..bottom {
+            assert_eq!(row(y)[edge], "│", "row {y} lost its right edge:\n{out}");
+            assert!(
+                row(y)[edge + 1..].iter().all(|c| c == " "),
+                "row {y} spills past:\n{out}"
+            );
+        }
+        assert_eq!(row(bottom)[edge], "╯", "{out}");
+    }
+
+    #[test]
+    fn the_box_stays_square_at_the_narrow_floor_with_long_names_and_wide_text() {
+        let mut app = App::new(40, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        // A long MCP-style tool name that alone overflows the row.
+        session_call(
+            &mut app,
+            "mcp__some_remote_server__a_rather_long_tool_name_indeed",
+            serde_json::json!({ "q": "x" }),
+            ToolResult::ok("ok"),
+        );
+        // Variation-selector emoji (`⚠️` is one column to a per-char count, two to ratatui) and CJK.
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️ 日本語テキスト" }),
+            ToolResult::ok("☀️☀️☀️☀️☀️☀️☀️☀️☀️☀️☀️☀️"),
+        );
+        session_call(
+            &mut app,
+            "bash",
+            serde_json::json!({ "command": "printf 'a\tb'" }),
+            ToolResult::error("col1\tcol2\tcol3\tcol4\tcol5\tcol6\n[exit code: 1]"),
+        );
+        app.expanded_calls.insert(3);
+        assert_box_is_square(&mut app, 40, 24);
+        let out = render(&mut app, 40, 24);
+        assert!(out.contains("#1 mcp__"), "mark and number survive:\n{out}");
+    }
+
+    #[test]
+    fn the_rail_keeps_the_running_turn_after_streaming_goes_idle() {
+        // `TurnDone` arrives at the first streamed event, before the exchange's tools run.
+        let mut app = App::new(100, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        update(
+            &mut app,
+            crate::tui::message::Message::Session(Box::new(
+                crate::tui::events::SessionEvent::TurnDone,
+            )),
+        );
+        session_call(
+            &mut app,
+            "job_read",
+            serde_json::json!({ "id": "j" }),
+            ToolResult::ok("a"),
+        );
+        let out = render(&mut app, 100, 24);
+        let rail = out.lines().nth(1).expect("status rail row");
+        assert!(rail.contains("turn 1"), "{rail}");
+        assert!(out.contains("╭─ turn 1"), "{out}");
     }
 
     #[test]

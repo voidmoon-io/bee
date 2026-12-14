@@ -671,16 +671,14 @@ fn generic_target(arguments: &serde_json::Value) -> String {
     parts.join(" ")
 }
 
-/// The first meaningful line of a result, for tools with no outcome summary. Bee's receipt banner
-/// (`[Bee receipt: sha256:…]`) is provenance for the model, not news for the operator, so it is
-/// skipped.
+/// The first meaningful line of a result, for tools with no outcome summary (see
+/// [`crate::repl::summary::meaningful_lines`]). Bee's receipt banner (`[Bee receipt: sha256:…]`) is
+/// provenance for the model, not news for the operator, so it is skipped.
 fn fallback_outcome(result: &ToolResult) -> String {
-    let body =
-        crate::tools::runtime::strip_receipt_banner(&result.content, result.receipt_id.as_deref());
-    let first = body
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("[Bee receipt: "))
+    let lines = crate::repl::summary::meaningful_lines(result);
+    let first = lines
+        .first()
+        .copied()
         .unwrap_or(if result.is_error { "failed" } else { "done" });
     clip_line(&safe_line(first), MAX_CARD_OUTCOME_CHARS)
 }
@@ -1262,6 +1260,48 @@ pub fn execute_meta_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_targets_show_scalars_as_key_value_never_json() {
+        let args = serde_json::json!({
+            "id": "job-7",
+            "limit": 20,
+            "follow": true,
+            "skip": null,
+            "filters": ["a", "b"],
+            "opts": { "x": 1 },
+            "note": "x".repeat(60),
+            "evil\u{1b}[2J": "v\u{1b}]0;t\u{7}",
+        });
+        let t = generic_target(&args);
+        assert!(
+            t.contains("id=job-7") && t.contains("limit=20") && t.contains("follow=true"),
+            "{t}"
+        );
+        assert!(!t.contains("skip"), "nulls are dropped: {t}");
+        assert!(t.ends_with("+2 more"), "nested values are counted: {t}");
+        assert!(t.contains(&format!("note={}…", "x".repeat(40))), "{t}");
+        assert!(!t.contains('\u{1b}') && !t.contains('{'), "{t:?}");
+        assert_eq!(generic_target(&serde_json::Value::Null), "");
+        assert_eq!(generic_target(&serde_json::json!("bare")), "\"bare\"");
+    }
+
+    #[test]
+    fn fallback_outcomes_skip_receipts_and_name_empty_results() {
+        assert_eq!(fallback_outcome(&ToolResult::ok("")), "done");
+        assert_eq!(fallback_outcome(&ToolResult::error("\n")), "failed");
+        let mut r =
+            ToolResult::ok("[Bee receipt: sha256:ab; records tool output, not verification]");
+        r.receipt_id = Some("sha256:ab".into());
+        assert_eq!(
+            fallback_outcome(&r),
+            "done",
+            "a banner with no body and no newline"
+        );
+        let mut r = ToolResult::ok("[Bee receipt: sha256:ab; x]\n\n  killed job-7\n");
+        r.receipt_id = Some("sha256:ab".into());
+        assert_eq!(fallback_outcome(&r), "killed job-7");
+    }
 
     fn sample_read_event(idx: usize, path: &str, lines: &str, depth: usize) -> CallEvent {
         CallEvent {

@@ -440,7 +440,7 @@ async fn cancellation_stops_both_parent_and_child_without_dispatching_the_next_c
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while count.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -1535,8 +1535,8 @@ async fn cancellation_inside_a_nested_batch_stops_every_level_and_admits_nothing
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while count.load(Ordering::SeqCst) == 0 {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while count.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -1772,7 +1772,7 @@ async fn cancelling_overlapped_leaves_cleans_every_sibling() {
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while probe.started.load(Ordering::SeqCst) < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

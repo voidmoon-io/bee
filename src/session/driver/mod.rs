@@ -103,7 +103,8 @@ pub fn fingerprint(value: &impl serde::Serialize) -> Result<String, DriverError>
 }
 pub fn request_id() -> Result<String, DriverError> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| DriverError::Refused(error.to_string()))?;
+    bee_userspace::hardening::fill_random_bytes(&mut bytes)
+        .map_err(|error| DriverError::Refused(error.to_string()))?;
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
 }
 

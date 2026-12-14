@@ -9,7 +9,7 @@ description = "bee policy types, TOML parsing, compiler, attenuation validator, 
 
 [dependencies]
 bee-common = { workspace = true }
-regex = "1"
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

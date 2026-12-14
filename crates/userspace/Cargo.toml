@@ -13,7 +13,7 @@ bee-core = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 ctor = { version = "0.2", optional = true }
-time = { workspace = true }
+time = { workspace = true, optional = true }
 
 # The eBPF loading path (aya) + BPF object embedding are enabled with the `enforce` feature, which
 # requires the nightly bpf toolchain and a BPF-LSM kernel. Left off by default so the crate — and its
@@ -24,7 +24,7 @@ optional = true
 
 [features]
 default = []
-enforce = ["dep:aya", "bee-common/aya"]
+enforce = ["dep:aya", "dep:time", "bee-common/aya"]
 # Install a `#[ctor]` that hardens the process before `main()` — for agents embedding bee
 # in-process. Carried over from the `bee-hardening` package it came from (consolidation issue 07);
 # nothing in the workspace enables it, but it is a public capability an embedder can still ask for.

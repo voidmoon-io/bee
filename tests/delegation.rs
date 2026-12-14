@@ -91,6 +91,7 @@ struct Setup {
     agents: Arc<SkillRegistry>,
     work: PathBuf,
     /// Where the parent records evidence receipts, when the case keeps them.
+    #[cfg(feature = "findings")]
     evidence: Option<PathBuf>,
 }
 
@@ -107,6 +108,7 @@ fn setup(front: &str) -> Setup {
         _root: root,
         agents,
         work,
+        #[cfg(feature = "findings")]
         evidence: None,
     }
 }
@@ -671,6 +673,7 @@ async fn one_sibling_refused_does_not_stop_the_others() {
     let s = Setup {
         agents: Arc::new(SkillRegistry::discover(&[skills])),
         work: root.path().to_path_buf(),
+        #[cfg(feature = "findings")]
         evidence: None,
         _root: root,
     };

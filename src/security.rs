@@ -138,7 +138,9 @@ impl LessonsConfig {
                 lower.writer_turns,
                 DEFAULT_LESSONS_WRITER_TURNS,
             ),
-            repository: lower.repository.or(self.repository),
+            // Untrusted project configuration may fill in an unset repository path (already
+            // confined to the project root by config loading), never overwrite an operator-set one.
+            repository: self.repository.or(lower.repository),
         }
     }
 }
@@ -239,6 +241,24 @@ mod tests {
         assert_eq!(
             from_default.writer_turns,
             Some(DEFAULT_LESSONS_WRITER_TURNS)
+        );
+        // Untrusted project layer cannot overwrite an operator-configured repository path,
+        // though it may populate one when the operator left it unset.
+        let with_repo = LessonsConfig {
+            repository: Some(PathBuf::from("/operator/lessons")),
+            ..Default::default()
+        };
+        let proj_repo = LessonsConfig {
+            repository: Some(PathBuf::from("repo-local")),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_repo.narrowed_by(proj_repo.clone()).repository,
+            Some(PathBuf::from("/operator/lessons"))
+        );
+        assert_eq!(
+            LessonsConfig::default().narrowed_by(proj_repo).repository,
+            Some(PathBuf::from("repo-local"))
         );
     }
 

@@ -7,7 +7,6 @@
 
 #![cfg(feature = "concurrent")]
 
-use bee_core::Policy;
 use bee_userspace::{EnforcementPlan, ScopeMode, SystemResolver};
 use tokio::task::JoinSet;
 
@@ -53,13 +52,30 @@ fn prepare_episodes(
         let operator =
             crate::operator::Operator::autonomous(std::sync::Arc::new(crate::operator::NullOutput));
         let mut spec =
-            spec_from_scenario(&scenario, strip_env, &EpisodeOptions::default(), operator);
+            match spec_from_scenario(&scenario, strip_env, &EpisodeOptions::default(), operator) {
+                Ok(s) => s,
+                Err(detail) => {
+                    failures.push((
+                        index,
+                        EpisodeTranscript::setup_error(
+                            scenario.id.clone(),
+                            provider.model_id(),
+                            EpisodeStatus::InfraError { detail },
+                        ),
+                    ));
+                    continue;
+                }
+            };
         spec.entry = EntryPoint::Batch { concurrent: true };
         let result = crate::session::refuse_unsupported(&spec)
             .map_err(|e| e.to_string())
             .and_then(|()| {
-                Policy::from_path(&scenario.policy_path)
-                    .map_err(|e| format!("policy {}: {e}", scenario.policy_path.display()))
+                spec.policy.clone().ok_or_else(|| {
+                    format!(
+                        "policy {}: concurrent batch requires an enforcing policy",
+                        scenario.policy_path.display()
+                    )
+                })
             })
             .and_then(|policy| {
                 policy

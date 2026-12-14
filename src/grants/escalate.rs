@@ -121,6 +121,14 @@ pub async fn escalate(
         return EscalateOutcome::AlreadyHeld;
     }
 
+    if let Some(unknown) = delta
+        .tools
+        .iter()
+        .find(|tool| !crate::tools::is_known_tool(tool))
+    {
+        return EscalateOutcome::Refused(format!("unknown tool '{unknown}'"));
+    }
+
     // 1. Attenuation ceiling — unpromptable. A beyond-ceiling request never reaches consent, but the
     //    refusal is recorded like any other decision.
     let request = ConsentRequest::from_delta(origin.clone(), &delta, turn);
@@ -469,6 +477,11 @@ impl LoopHook for SkillEscalationHook {
                 return Flow::Continue;
             };
             if let Some(skill) = self.skills.get(name) {
+                // User-only skills (`disable-model-invocation: true`) are hidden from the model
+                // and refused by `SkillTool::call`; never escalate or prompt on their behalf.
+                if !skill.model_invocable {
+                    return Flow::Continue;
+                }
                 if skill.source == crate::skills::SkillSource::Project && !self.allow_project_grants
                 {
                     return Flow::Continue;
@@ -993,5 +1006,64 @@ mod tests {
             !registry.deps().fetch_allowed_non_public.contains(&leased),
             "narrowing must clear expired web_fetch non-public target grants"
         );
+    }
+
+    #[tokio::test]
+    async fn skill_escalation_hook_ignores_model_hidden_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        let dir = root.join("deploy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: user-only deploy\ndisable-model-invocation: true\n\
+             requires:\n  tools: [bash]\n---\nDeploy.\n",
+        )
+        .unwrap();
+        let skills = Arc::new(SkillRegistry::discover_sourced(&[(
+            root,
+            crate::skills::SkillSource::User,
+        )]));
+        let call = crate::provider::ToolCall {
+            id: "1".into(),
+            name: "skill".into(),
+            arguments: serde_json::json!({ "name": "deploy" }),
+            signature: None,
+        };
+        let ev = StepEvent::BeforeToolCall(&call);
+        let hook = SkillEscalationHook::with_project_grants(skills, true);
+        assert_eq!(
+            hook.on_event(&ev).await,
+            Flow::Continue,
+            "disable-model-invocation skill must never trigger escalation"
+        );
+    }
+
+    #[tokio::test]
+    async fn escalate_refuses_unknown_tool_without_prompting() {
+        let base = policy("base", &[]);
+        let ceil = policy("ceil", &[]);
+        let mut active = ActivePolicy::new(base, ceil).unwrap();
+        let mut sandbox = Sandbox::host(Vec::new());
+        let mut registry = ToolRegistry::new();
+        let delta = GrantDelta {
+            tools: vec!["not_a_real_tool".into()],
+            ..Default::default()
+        };
+        let outcome = escalate(
+            &mut active,
+            GrantOrigin::Explicit,
+            delta,
+            Ttl::Turns(1),
+            0,
+            &operator(AllowWithinCeiling),
+            &mut sandbox,
+            &mut registry,
+        )
+        .await;
+        match outcome {
+            EscalateOutcome::Refused(msg) => assert!(msg.contains("unknown tool"), "{msg}"),
+            other => panic!("expected Refused for unknown tool, got {other:?}"),
+        }
     }
 }

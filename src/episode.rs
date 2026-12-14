@@ -1721,7 +1721,10 @@ async fn run_episode_inner(
     // `[policy.http]` advisory, the sandbox, the Interceptor, the tool surface, MCP servers and
     // escalation.
     #[allow(unused_mut)]
-    let mut spec = spec_from_scenario(scenario, strip_env, &eopts, operator);
+    let mut spec = match spec_from_scenario(scenario, strip_env, &eopts, operator) {
+        Ok(s) => s,
+        Err(detail) => return infra_error(scenario, model, detail),
+    };
     #[cfg(feature = "durable-sessions")]
     if opts.durable.is_some() {
         if scenario.context != Default::default()
@@ -1872,25 +1875,41 @@ pub fn offers_finish(scenario: &Scenario) -> bool {
     scenario.mode == ScoringMode::Standard && scenario.finish
 }
 
-/// The session a scenario asks for. A `policy_path` that does not parse (the `/dev/null` placeholder
-/// of a host run) is no policy: nothing to widen, nothing to grant. An unreadable ceiling is the
-/// policy itself — widening is still on, and widens nothing.
+/// The session a scenario asks for. An empty path or `/dev/null` placeholder is no policy (host
+/// mode). Any other `policy_path` or `ceiling_policy_path` fails closed when unreadable or
+/// unparseable; when both are present, the effective policy is attenuated against the ceiling
+/// before any scope is constructed.
 pub(crate) fn spec_from_scenario(
     scenario: &Scenario,
     strip_env: Vec<String>,
     eopts: &EpisodeOptions,
     operator: crate::operator::Operator,
-) -> crate::session::SessionSpec {
+) -> Result<crate::session::SessionSpec, String> {
     use bee_core::Policy;
-    let policy = Policy::from_path(&scenario.policy_path).ok();
-    let ceiling = scenario.ceiling_policy_path.as_ref().map(|p| {
-        Policy::from_path(p).unwrap_or_else(|_| {
-            policy
-                .clone()
-                .unwrap_or_else(crate::session::parts::empty_policy)
-        })
-    });
-    crate::session::SessionSpec {
+    let policy = if scenario.policy_path.as_os_str().is_empty()
+        || scenario.policy_path == std::path::Path::new("/dev/null")
+    {
+        None
+    } else {
+        Some(
+            Policy::from_path(&scenario.policy_path)
+                .map_err(|e| format!("policy {}: {e}", scenario.policy_path.display()))?,
+        )
+    };
+    let ceiling = match &scenario.ceiling_policy_path {
+        Some(p) => {
+            Some(Policy::from_path(p).map_err(|e| format!("ceiling policy {}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+    let policy = match (policy, &ceiling) {
+        (Some(requested), Some(ceil)) => Some(
+            ceil.derive(requested)
+                .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?,
+        ),
+        (p, _) => p,
+    };
+    Ok(crate::session::SessionSpec {
         entry: if eopts.batch {
             crate::session::EntryPoint::Batch { concurrent: false }
         } else {
@@ -1928,7 +1947,7 @@ pub(crate) fn spec_from_scenario(
         prebuilt_sandbox: None,
         models: eopts.models.clone(),
         hooks: eopts.hooks.clone(),
-    }
+    })
 }
 
 /// R3 cgroup-join spike (004-mcp-client, T016). **Constitution III gate**: proves a stdio MCP server
@@ -2241,5 +2260,71 @@ mod workdir_containment_tests {
             mk_result("c1"),
             mk_result("c2"),
         ]));
+    }
+
+    #[test]
+    fn spec_from_scenario_fails_closed_on_unreadable_ceiling_and_attenuates() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.toml");
+        let ceil_path = dir.path().join("ceiling.toml");
+        std::fs::write(
+            &base_path,
+            "[policy]\nname = \"base\"\nmode = \"enforce\"\n[policy.filesystem]\n\":project_root\" = \"read\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ceil_path,
+            "[policy]\nname = \"ceil\"\nmode = \"enforce\"\n[policy.filesystem]\n\":project_root\" = \"read\"\n\"/secret\" = \"deny\"\n[policy.network]\nallow = [\"api.example.com:443\"]\n",
+        )
+        .unwrap();
+
+        let mk_scenario =
+            |policy_path: std::path::PathBuf, ceiling_policy_path: Option<std::path::PathBuf>| {
+                crate::scenario::Scenario {
+                    lease_turns: None,
+                    required_tools: Vec::new(),
+                    exit_prompt: None,
+                    context: Default::default(),
+                    stuck: Default::default(),
+                    finish: false,
+                    id: "test".into(),
+                    policy_path,
+                    system_prompt: String::new(),
+                    task: String::new(),
+                    turn_limit: 1,
+                    timeout_secs: 1,
+                    tools: vec!["read_file".into()],
+                    mode: Default::default(),
+                    workdir: Default::default(),
+                    mcp: Default::default(),
+                    skills: Vec::new(),
+                    ceiling_policy_path,
+                    security: Default::default(),
+                }
+            };
+        let op =
+            crate::operator::Operator::autonomous(std::sync::Arc::new(crate::operator::NullOutput));
+
+        // 1. Missing/unreadable ceiling fails closed rather than promoting base to its own ceiling.
+        let bad_ceil = mk_scenario(base_path.clone(), Some(dir.path().join("missing.toml")));
+        let err = match super::spec_from_scenario(
+            &bad_ceil,
+            Vec::new(),
+            &super::EpisodeOptions::default(),
+            op.clone(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("unreadable ceiling must fail closed"),
+        };
+        assert!(err.contains("ceiling policy"), "{err}");
+
+        // 2. Valid base + ceiling returns an already-attenuated policy inheriting ceiling limits.
+        let good = mk_scenario(base_path, Some(ceil_path));
+        let spec =
+            super::spec_from_scenario(&good, Vec::new(), &super::EpisodeOptions::default(), op)
+                .unwrap_or_else(|e| panic!("valid base + ceiling should succeed: {e}"));
+        let eff = spec.policy.expect("attenuated policy present");
+        assert_eq!(eff.network.allow, vec!["api.example.com:443".to_string()]);
+        assert_eq!(eff.filesystem.get("/secret"), Some(&bee_core::Access::Deny));
     }
 }

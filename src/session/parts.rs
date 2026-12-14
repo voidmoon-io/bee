@@ -38,26 +38,42 @@ pub(super) struct Grants {
 
 /// Resolve every discovered skill's `requires` against the policy and ceiling, asking the spec's
 /// operator about each within-ceiling request (006). Without a policy there is nothing to widen,
-/// and nothing is asked. With one, each skill directory becomes readable, so bundled resources
-/// resolve, and a granted scanner's report directory becomes writable (FR-010).
-pub(super) async fn resolve_grants(spec: &SessionSpec, skills: &SkillRegistry) -> Grants {
+/// and nothing is asked. When both a policy and a ceiling are present, the base policy is first
+/// attenuated against the ceiling (`ceiling.derive(base)`) so every subsequent step — advisories,
+/// sandbox compilation, Interceptor, SIEM, MCP, guidance, and lessons — operates strictly within
+/// the ceiling. With a policy, each skill directory becomes readable, so bundled resources resolve,
+/// and a granted scanner's report directory becomes writable (FR-010).
+pub(super) async fn resolve_grants(
+    spec: &SessionSpec,
+    skills: &SkillRegistry,
+) -> Result<Grants, String> {
     let Some(base) = &spec.policy else {
-        return Grants {
+        return Ok(Grants {
             policy: empty_policy(),
             tools: Vec::new(),
             granted: Vec::new(),
             refused: Vec::new(),
-        };
+        });
     };
-    let ceiling = spec.ceiling.clone().unwrap_or_else(|| base.clone());
+    let (effective_base, ceiling) = match &spec.ceiling {
+        Some(c) => {
+            let derived = c
+                .derive(base.clone())
+                .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?;
+            (derived, c.clone())
+        }
+        None => (base.clone(), base.clone()),
+    };
     let skill_refs: Vec<&Skill> = skills.iter().collect();
     let mut outcome =
-        crate::skills::resolve_grants(&skill_refs, base, &ceiling, &spec.operator).await;
+        crate::skills::resolve_grants(&skill_refs, &effective_base, &ceiling, &spec.operator).await;
     // Declaring a skills root authorizes reading it: read, never write — a skill's files are inputs.
-    // Never carve out a project skill directory over an explicit `Access::Deny` in the policy.
+    // Never carve out a project skill directory over an explicit `Access::Deny` in either the
+    // effective policy or the ceiling.
     for s in &skill_refs {
         if s.source == crate::skills::SkillSource::Project
-            && policy_explicitly_denies_path(&outcome.policy, &s.dir, &spec.workdir)
+            && (policy_explicitly_denies_path(&outcome.policy, &s.dir, &spec.workdir)
+                || policy_explicitly_denies_path(&ceiling, &s.dir, &spec.workdir))
         {
             continue;
         }
@@ -75,43 +91,37 @@ pub(super) async fn resolve_grants(spec: &SessionSpec, skills: &SkillRegistry) -
         spec.security.findings_dir.as_deref(),
         &spec.workdir,
     );
-    Grants {
+    Ok(Grants {
         policy: outcome.policy,
         tools: outcome.tools,
         granted: outcome.granted,
         refused: outcome.refused,
-    }
+    })
 }
 
 /// True when `policy.filesystem` declares an explicit `Access::Deny` on `target` or one of its
-/// ancestor prefixes (expanding `:project_root` against `workdir`).
+/// ancestor prefixes (expanding `:project_root`, `~/`, and trailing `/*` / `/**` globs against
+/// `workdir`).
 pub(super) fn policy_explicitly_denies_path(
     policy: &Policy,
     target: &std::path::Path,
     workdir: &std::path::Path,
 ) -> bool {
-    let target_canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let workdir_canon = (!workdir.as_os_str().is_empty())
-        .then(|| std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf()));
+    let target_lex = normalize_lexical(target);
+    let target_canon = canonical_with_tail(target);
+    let workdir_lex = (!workdir.as_os_str().is_empty()).then(|| normalize_lexical(workdir));
+    let workdir_canon = (!workdir.as_os_str().is_empty()).then(|| canonical_with_tail(workdir));
     policy.filesystem.iter().any(|(raw, access)| {
         if *access != Access::Deny {
             return false;
         }
-        let expanded = if raw == ":project_root" {
-            match &workdir_canon {
-                Some(w) => w.clone(),
-                None => return false,
-            }
-        } else if let Some(rest) = raw.strip_prefix(":project_root/") {
-            match &workdir_canon {
-                Some(w) => w.join(rest),
-                None => return false,
-            }
-        } else {
-            std::path::PathBuf::from(raw)
-        };
-        let rule_canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-        target.starts_with(&rule_canon) || target_canon.starts_with(&rule_canon)
+        let forms =
+            resolve_policy_rule_forms(raw, workdir_lex.as_deref(), workdir_canon.as_deref());
+        forms.iter().any(|rule| {
+            target.starts_with(rule)
+                || target_lex.starts_with(rule)
+                || target_canon.starts_with(rule)
+        })
     })
 }
 
@@ -730,6 +740,146 @@ mod tests {
         assert_eq!(
             p.filesystem.get(canon.to_str().unwrap()),
             Some(&Access::Deny)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_grants_attenuates_base_against_ceiling_and_refuses_widening() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = empty_policy();
+        base.filesystem.insert(":project_root".into(), Access::Read);
+
+        let mut ceiling = empty_policy();
+        ceiling
+            .filesystem
+            .insert(":project_root".into(), Access::Read);
+        ceiling.filesystem.insert("/secret".into(), Access::Deny);
+        ceiling.network.allow.push("api.example.com:443".into());
+
+        let spec = crate::session::SessionSpec {
+            entry: crate::session::EntryPoint::Headless,
+            label: "attenuate".into(),
+            policy: Some(base),
+            ceiling: Some(ceiling.clone()),
+            enforcement: crate::session::Enforcement::Host,
+            tools: vec!["read_file".into()],
+            ctf_flag: None,
+            skill_roots: Vec::new(),
+            mcp: Default::default(),
+            security: Default::default(),
+            siem: Default::default(),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            project_guidance: false,
+            strip_env: Vec::new(),
+            http_scope_advisory: false,
+            siem_scope_advisory: false,
+            lease_turns: None,
+            operator: crate::operator::Operator::autonomous(std::sync::Arc::new(
+                crate::operator::NullOutput,
+            )),
+            prebuilt_sandbox: None,
+            models: Default::default(),
+            hooks: Default::default(),
+        };
+
+        let grants = match resolve_grants(&spec, &SkillRegistry::default()).await {
+            Ok(g) => g,
+            Err(e) => panic!("valid sub-policy should attenuate cleanly: {e}"),
+        };
+        assert_eq!(
+            grants.policy.network.allow,
+            vec!["api.example.com:443".to_string()],
+            "attenuated policy must inherit ceiling's network allowlist"
+        );
+        assert_eq!(
+            grants.policy.filesystem.get("/secret"),
+            Some(&Access::Deny),
+            "attenuated policy must inherit ceiling's explicit deny"
+        );
+
+        // A requested base that widens beyond the ceiling is refused before any scope exists.
+        let mut wide = empty_policy();
+        wide.filesystem.insert("/etc".into(), Access::Write);
+        let mut bad_spec = spec;
+        bad_spec.policy = Some(wide);
+        let err = match resolve_grants(&bad_spec, &SkillRegistry::default()).await {
+            Err(e) => e,
+            Ok(_) => panic!("policy exceeding ceiling must be refused"),
+        };
+        assert!(err.contains("exceeds capability ceiling"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn policy_explicitly_denies_path_honors_globs_and_ceiling_denies() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let skill_dir = repo.join(".claude").join("skills").join("proj-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: proj-skill\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+
+        let mut p = empty_policy();
+        p.filesystem
+            .insert(":project_root/.claude/**".into(), Access::Deny);
+        assert!(
+            policy_explicitly_denies_path(&p, &skill_dir, &repo),
+            "glob deny :project_root/.claude/** must cover project skill directory"
+        );
+
+        // Even if base didn't repeat the deny, a ceiling deny prevents carving out Read access.
+        let mut base = empty_policy();
+        base.filesystem.insert(":project_root".into(), Access::Read);
+        let mut ceiling = empty_policy();
+        ceiling
+            .filesystem
+            .insert(":project_root".into(), Access::Read);
+        ceiling
+            .filesystem
+            .insert(":project_root/.claude/**".into(), Access::Deny);
+
+        let skills = SkillRegistry::discover_for_project(
+            &[repo.join(".claude").join("skills")],
+            Some(&repo),
+        );
+        let spec = crate::session::SessionSpec {
+            entry: crate::session::EntryPoint::Headless,
+            label: "deny-glob".into(),
+            policy: Some(base),
+            ceiling: Some(ceiling),
+            enforcement: crate::session::Enforcement::Host,
+            tools: vec!["read_file".into()],
+            ctf_flag: None,
+            skill_roots: vec![repo.join(".claude").join("skills")],
+            mcp: Default::default(),
+            security: Default::default(),
+            siem: Default::default(),
+            workdir: repo.clone(),
+            system_prompt: String::new(),
+            project_guidance: false,
+            strip_env: Vec::new(),
+            http_scope_advisory: false,
+            siem_scope_advisory: false,
+            lease_turns: None,
+            operator: crate::operator::Operator::autonomous(std::sync::Arc::new(
+                crate::operator::NullOutput,
+            )),
+            prebuilt_sandbox: None,
+            models: Default::default(),
+            hooks: Default::default(),
+        };
+
+        let grants = resolve_grants(&spec, &skills).await.unwrap();
+        assert!(
+            !grants
+                .policy
+                .filesystem
+                .contains_key(skill_dir.to_str().unwrap()),
+            "project skill dir must not be carved out as Read over a glob deny: {:?}",
+            grants.policy.filesystem
         );
     }
 }

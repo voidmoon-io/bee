@@ -76,7 +76,7 @@ Use `await Promise.all([tools.a(...), tools.b(...)])` or `await call_tools([{{ n
 For more, await them in chunks: `const out = []; for (let i = 0; i < paths.length; i += {MAX_BATCH_CALLS}) out.push(...await Promise.all(paths.slice(i, i + {MAX_BATCH_CALLS}).map(path => tools.read_file({{ path }}))));`. \
 `return <value>` finishes the script with a JSON-serializable result. Nested `codemode` calls work up to {MAX_DEPTH} levels. \
 Shared limits across all levels: at most {MAX_CALLS} inner calls and {MAX_RUNS} VM invocations. \
-`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for deprecated legacy Python scripts, which have no `tools` namespace: call `call_tool(\"name\", {{...}})` or `call_tools([...])` synchronously, without `await`.{mcp_note}\n\n```ts\n{ts_decls}\n```"
+`language` defaults to `\"ts\"` (`\"typescript\"`/`\"js\"` aliases); pass `language: \"python\"` explicitly for Python scripts (Monty 1.7, opt-in via `--features legacy-python`), which support `await tools.<name>(...)` (dict or kwargs), `await asyncio.gather(...)`, synchronous `data.parse`/`lift`/`extract`/`query`/`to`/`describe`/`pipeline`, and legacy sync `call_tool(\"name\", {{...}})` / `call_tools([...])`.{mcp_note}\n\n```ts\n{ts_decls}\n```"
         ),
         parameters: json!({
             "type": "object",

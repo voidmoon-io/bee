@@ -23,92 +23,14 @@
 //! host test can drive it; `ProxyScope` applies it to a live kernel scope.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use bee_core::compiler::{CompiledNet, HttpScope};
 
+use crate::mcp::policy::{classify_ip, IpClass};
+
 /// Addresses a proxy scope holds for one name. Past this, the oldest is evicted at the next admit.
 pub const MAX_ADMITTED_PER_HOST: usize = 16;
-
-/// Coarse address class used to prevent mid-session DNS rebinding from crossing trust boundaries
-/// (e.g., a public target rebinding to loopback, RFC 1918, or cloud IMDS `169.254.169.254`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum IpClass {
-    Public,
-    Private,
-    Loopback,
-    LinkLocal,
-    Special,
-}
-
-fn classify_v4(v4: Ipv4Addr) -> IpClass {
-    let octets = v4.octets();
-    if v4.is_loopback() {
-        IpClass::Loopback
-    } else if v4.is_link_local() {
-        IpClass::LinkLocal
-    } else if v4.is_private()
-        // Shared address space / CGNAT (100.64.0.0/10)
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-    {
-        IpClass::Private
-    } else if v4.is_unspecified()
-        || octets[0] == 0
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        // Benchmarking (198.18.0.0/15) & IETF protocol assignments (192.0.0.0/24)
-        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        // Reserved (240.0.0.0/4)
-        || (octets[0] & 0xf0) == 240
-    {
-        IpClass::Special
-    } else {
-        IpClass::Public
-    }
-}
-
-fn classify_v6(v6: Ipv6Addr) -> IpClass {
-    // Unwrap IPv4-mapped IPv6 (`::ffff:0:0/96`) so `::ffff:169.254.169.254`, `::ffff:127.0.0.1`,
-    // and `::ffff:10.0.0.1` are classified identically to their IPv4 equivalents.
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return classify_v4(v4);
-    }
-    let segs = v6.segments();
-    if v6.is_loopback() {
-        IpClass::Loopback
-    } else if (segs[0] & 0xffc0) == 0xfe80 {
-        // Link-local unicast (fe80::/10)
-        IpClass::LinkLocal
-    } else if (segs[0] & 0xfe00) == 0xfc00 {
-        // Unique local (fc00::/7)
-        IpClass::Private
-    } else if v6.is_unspecified()
-        || v6.is_multicast()
-        // Only IANA Global Unicast (2000::/3) is public; this blocks NAT64 (64:ff9b::/96,
-        // 64:ff9b:1::/48), IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96), discard (100::/64),
-        // deprecated site-local (fec0::/10), and unallocated space.
-        || (segs[0] & 0xe000) != 0x2000
-        // Documentation (2001:db8::/32)
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-        // IETF protocol assignments (2001::/23 — includes Teredo 2001::/32 & benchmarking)
-        || (segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0)
-        // 6to4 transition (2002::/16)
-        || segs[0] == 0x2002
-    {
-        IpClass::Special
-    } else {
-        IpClass::Public
-    }
-}
-
-fn classify_ip(ip: IpAddr) -> IpClass {
-    match ip {
-        IpAddr::V4(v4) => classify_v4(v4),
-        IpAddr::V6(v6) => classify_v6(v6),
-    }
-}
 
 /// Which names a proxy scope declares, on which ports, and which addresses its kernel rules hold
 /// for each.
@@ -118,8 +40,8 @@ pub struct Admissions {
     /// Oldest first. Seeded with the compile-time addresses.
     held: BTreeMap<String, VecDeque<IpAddr>>,
     /// Address classes seen in the operator-compiled scope for each name. Never widened by
-    /// runtime admissions: prevents DNS rebinding from public -> private/loopback/IMDS or
-    /// private -> loopback/IMDS.
+    /// runtime admissions: prevents DNS rebinding across trust boundaries in either direction
+    /// (public <-> private/loopback, or any host -> link-local/IMDS/special).
     seed_classes: BTreeMap<String, BTreeSet<IpClass>>,
 }
 
@@ -194,8 +116,7 @@ impl Admissions {
                 return true;
             }
             match classify_ip(a) {
-                IpClass::Public => true,
-                class @ (IpClass::Private | IpClass::Loopback) => {
+                class @ (IpClass::Public | IpClass::Private | IpClass::Loopback) => {
                     allowed_classes.is_some_and(|s| s.contains(&class))
                 }
                 // Link-local (169.254.0.0/16 IMDS, fe80::/10) and special/transition ranges
@@ -531,7 +452,7 @@ mod tests {
         let mut a = Admissions::new(&scope());
         for i in 0..MAX_ADMITTED_PER_HOST {
             let (next, _) = a
-                .propose("prov.test", &[ip(&format!("93.184.216.{}", i + 1))])
+                .propose("prov.test", &[ip(&format!("127.0.0.{}", i + 10))])
                 .unwrap();
             a = next;
         }
@@ -541,10 +462,10 @@ mod tests {
             !held.contains(&ip("127.0.0.5")),
             "the compile-time address was the oldest"
         );
-        let (next, admitted) = a.propose("prov.test", &[ip("93.184.217.1")]).unwrap();
-        assert_eq!(admitted.evicted, vec![ip("93.184.216.1")]);
+        let (next, admitted) = a.propose("prov.test", &[ip("127.0.1.1")]).unwrap();
+        assert_eq!(admitted.evicted, vec![ip("127.0.0.10")]);
         assert_eq!(next.held("prov.test").len(), MAX_ADMITTED_PER_HOST);
-        assert!(!has(&next.net(), "93.184.216.1", 8443));
+        assert!(!has(&next.net(), "127.0.0.10", 8443));
     }
 
     #[test]
@@ -616,14 +537,23 @@ mod tests {
             limits: HttpLimits::default(),
         };
         let a = Admissions::new(&s);
-        // Private lab host can rotate within Private, but never to Loopback or IMDS.
+        // Private lab host can rotate within Private, but never to Public, Loopback, or IMDS.
         assert!(a.propose("lab.internal", &[ip("10.0.0.6")]).is_ok());
+        assert!(a.propose("lab.internal", &[ip("93.184.216.34")]).is_err());
+        assert!(a
+            .propose("lab.internal", &[ip("2606:4700:4700::1111")])
+            .is_err());
         assert!(a.propose("lab.internal", &[ip("127.0.0.1")]).is_err());
         assert!(a.propose("lab.internal", &[ip("169.254.169.254")]).is_err());
         assert!(a.propose("lab.internal", &[ip("::1")]).is_err());
 
-        // Loopback host can rotate within Loopback (e.g. dual-stack ::1), never to Private or IMDS.
+        // Loopback host can rotate within Loopback (e.g. dual-stack ::1), never to Public,
+        // Private, or IMDS.
         assert!(a.propose("localhost", &[ip("::1")]).is_ok());
+        assert!(a.propose("localhost", &[ip("93.184.216.34")]).is_err());
+        assert!(a
+            .propose("localhost", &[ip("2606:4700:4700::1111")])
+            .is_err());
         assert!(a.propose("localhost", &[ip("10.0.0.1")]).is_err());
         assert!(a.propose("localhost", &[ip("169.254.169.254")]).is_err());
     }

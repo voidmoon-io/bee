@@ -2,7 +2,7 @@
 //! edits, and answer with a **measured** diff against the original.
 //!
 //! With `noise_probe` (the default) the unmodified original is sent once more first, and what differs
-//! between original and probe is suppressed as volatile. The replay is [`ops::replay`].
+//! between original and probe is suppressed as volatile. The replay is [`ops::replay()`].
 
 use std::time::Duration;
 

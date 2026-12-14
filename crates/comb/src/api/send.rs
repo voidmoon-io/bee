@@ -7,7 +7,7 @@
 //!   `Host` and `Content-Length` are added only when absent.
 //!
 //! The send itself — the scope check, redirect following within scope, the preview and the baseline
-//! diff — is [`ops::send`]; this adapter parses arguments and shapes the result.
+//! diff — is [`ops::send()`]; this adapter parses arguments and shapes the result.
 
 use std::time::Duration;
 

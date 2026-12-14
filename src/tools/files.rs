@@ -81,7 +81,7 @@ pub(crate) fn read_budget_for(sandbox: &Sandbox) -> usize {
 }
 
 /// The `max_bytes` for a text read: under both [`DEFAULT_OUTPUT_CAP`] and the session's published
-/// context cap, less [`READ_HEADROOM`] for the worker's closing note.
+/// context cap, less [`crate::tools::OutputBudget`]'s headroom for the worker's closing note.
 fn read_max_bytes(sandbox: &Sandbox) -> usize {
     read_max_bytes_for(read_budget_for(sandbox))
 }

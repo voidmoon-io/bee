@@ -11,7 +11,7 @@
 //! Everything printed here is untrusted: `title` and `evidence` come from a model reading target
 //! source, or verbatim out of a third-party scanner's report. This is a **new output channel** —
 //! it does not pass through the tool-result rendering the front-ends already sanitize — so it does
-//! its own [`safe_text`] escaping (FR-015, extending the 014 treatment).
+//! its own [`bee::safe_text`] escaping (FR-015, extending the 014 treatment).
 
 use std::path::PathBuf;
 use std::process::ExitCode;

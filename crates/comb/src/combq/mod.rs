@@ -13,7 +13,7 @@
 //! `//` and `#` start a line comment, `/* */` a block comment. Keywords and operators are
 //! case-insensitive; string values are case-sensitive except under `cont`/`ncont`.
 //!
-//! [`parse`] type-checks as it goes: a field only accepts the operators and values its type allows,
+//! [`parse()`] type-checks as it goes: a field only accepts the operators and values its type allows,
 //! a regex must compile, and the query is bounded in length, depth and clause count. A query that
 //! parses is one every backend can run.
 

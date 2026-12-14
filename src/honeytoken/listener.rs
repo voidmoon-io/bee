@@ -3,7 +3,7 @@
 //! Captures incoming requests touching any deployed honeytoken (via URL path `/c/<token>`,
 //! arbitrary path segment, query parameter, `Authorization: Bearer`, or `X-API-Key` /
 //! `X-Auth-Token` headers), records full forensic [`HoneytokenTrip`] details into
-//! [`HoneytokenStore`], marks the token [`HoneytokenStatus::Triggered`], emits typed ADR-0004
+//! [`HoneytokenStore`], marks the token [`bee_core::honeytoken::HoneytokenStatus::Triggered`], emits typed ADR-0004
 //! [`HoneytokenEvent`] notifications, and optionally fires an outbound wake webhook.
 //!
 //! **Stealth / zero-fingerprint invariant:** Every HTTP response returns the exact same configured

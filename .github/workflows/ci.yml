@@ -97,7 +97,9 @@ jobs:
       - name: rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: mbx doc --workspace --no-deps --locked
+        run: |
+          mbx doc --workspace --no-deps --locked --document-private-items
+          mbx doc --workspace --features full --no-deps --locked --document-private-items
 
   test:
     name: build & test

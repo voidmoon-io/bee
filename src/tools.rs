@@ -1470,7 +1470,7 @@ impl ToolRegistry {
         }
     }
 
-    /// [`record_receipt`](Self::record_receipt) for a delegation's report, which has no start
+    /// `record_receipt` for a delegation's report, which has no start
     /// time of its own here; a no-op in a build without evidence.
     pub(crate) async fn receipt_report(&self, call: &ToolCall, result: ToolResult) -> ToolResult {
         #[cfg(feature = "findings")]

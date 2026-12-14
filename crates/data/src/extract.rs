@@ -74,6 +74,8 @@ pub struct ExtractOptions {
 struct CompiledField {
     name: String,
     kind: FieldType,
+    /// Present only for synthetic positional capture columns (`col1`, `col2`, ...).
+    positional_index: Option<usize>,
 }
 
 struct CompiledExtractor {
@@ -151,11 +153,10 @@ pub fn extract(
         }
         let mut obj = Map::with_capacity(compiled.fields.len());
         let mut row_matched = true;
-        for (idx, field) in compiled.fields.iter().enumerate() {
-            let matched = if options.mode == ExtractMode::Regex && field.name.starts_with("col") {
-                caps.name(&field.name).or_else(|| caps.get(idx + 1))
-            } else {
-                caps.name(&field.name)
+        for field in &compiled.fields {
+            let matched = match field.positional_index {
+                Some(pos_idx) => caps.get(pos_idx),
+                None => caps.name(&field.name),
             };
             let Some(m) = matched else {
                 continue;
@@ -238,6 +239,7 @@ fn compile_template(
     #[derive(Debug)]
     enum Token {
         Literal(String),
+        Wildcard(FieldType),
         Field { name: String, kind: FieldType },
     }
 
@@ -276,15 +278,11 @@ fn compile_template(
             };
             if raw_name == "_" || raw_name.is_empty() {
                 // Anonymous wildcard placeholder `{_}` or `{}`: matches text without capturing.
-                let idx = seen_names.len();
                 let wildcard_ty = raw_ty
                     .map(FieldType::parse)
                     .transpose()?
                     .unwrap_or_default();
-                tokens.push(Token::Field {
-                    name: format!("__skip_{idx}"),
-                    kind: wildcard_ty,
-                });
+                tokens.push(Token::Wildcard(wildcard_ty));
                 continue;
             }
             if !is_valid_field_name(raw_name) {
@@ -339,32 +337,24 @@ fn compile_template(
         let is_last = idx + 1 == total;
         match token {
             Token::Literal(lit) => re.push_str(&regex::escape(&lit)),
+            Token::Wildcard(kind) => {
+                let subpat = field_subpattern(kind, is_last, options.unanchored);
+                re.push_str("(?:");
+                re.push_str(subpat);
+                re.push(')');
+            }
             Token::Field { name, kind } => {
-                let subpat = match kind {
-                    FieldType::Int => r"-?\d+",
-                    FieldType::Float => r"-?\d+(?:\.\d+)?",
-                    FieldType::Bool => r"(?i:true|false|yes|no|1|0)",
-                    FieldType::Rest => r".*",
-                    FieldType::String | FieldType::Auto | FieldType::Json => {
-                        if is_last && !options.unanchored {
-                            r".+"
-                        } else {
-                            r".+?"
-                        }
-                    }
-                };
-                if name.starts_with("__skip_") {
-                    re.push_str("(?:");
-                    re.push_str(subpat);
-                    re.push(')');
-                } else {
-                    re.push_str("(?P<");
-                    re.push_str(&name);
-                    re.push('>');
-                    re.push_str(subpat);
-                    re.push(')');
-                    fields.push(CompiledField { name, kind });
-                }
+                let subpat = field_subpattern(kind, is_last, options.unanchored);
+                re.push_str("(?P<");
+                re.push_str(&name);
+                re.push('>');
+                re.push_str(subpat);
+                re.push(')');
+                fields.push(CompiledField {
+                    name,
+                    kind,
+                    positional_index: None,
+                });
             }
         }
     }
@@ -380,6 +370,22 @@ fn compile_template(
 
     let regex = build_linear_regex(&re)?;
     Ok(CompiledExtractor { regex, fields })
+}
+
+fn field_subpattern(kind: FieldType, is_last: bool, unanchored: bool) -> &'static str {
+    match kind {
+        FieldType::Int => r"-?\d+",
+        FieldType::Float => r"-?\d+(?:\.\d+)?",
+        FieldType::Bool => r"(?i:true|false|yes|no|1|0)",
+        FieldType::Rest => r".*",
+        FieldType::String | FieldType::Auto | FieldType::Json => {
+            if is_last && !unanchored {
+                r".+"
+            } else {
+                r".+?"
+            }
+        }
+    }
 }
 
 fn compile_named_regex(
@@ -398,6 +404,7 @@ fn compile_named_regex(
         fields.push(CompiledField {
             name: name.to_string(),
             kind,
+            positional_index: None,
         });
     }
 
@@ -415,7 +422,11 @@ fn compile_named_regex(
                 .get(&name)
                 .copied()
                 .unwrap_or(FieldType::String);
-            fields.push(CompiledField { name, kind });
+            fields.push(CompiledField {
+                name,
+                kind,
+                positional_index: Some(i),
+            });
         }
     }
 

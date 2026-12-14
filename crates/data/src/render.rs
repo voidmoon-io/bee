@@ -86,7 +86,7 @@ pub fn render(
         RenderFormat::Toml => render_toml(value)?,
         RenderFormat::Csv => render_delimited(value, b',', limits)?,
         RenderFormat::Tsv => render_delimited(value, b'\t', limits)?,
-        RenderFormat::Dotenv => render_dotenv(value)?,
+        RenderFormat::Dotenv => render_dotenv(value, limits)?,
         RenderFormat::Kv => render_kv(value, limits)?,
         RenderFormat::Md => render_markdown_table(value, limits)?,
         RenderFormat::Table => render_text_table(value, limits)?,
@@ -165,11 +165,58 @@ struct TabularGrid {
     rows: Vec<Vec<String>>,
 }
 
+fn check_tabular_cell_budget(
+    row_count: usize,
+    col_count: usize,
+    limits: &DataLimits,
+) -> Result<(), DataError> {
+    let total_cells = row_count.saturating_mul(col_count);
+    if total_cells > limits.max_nodes {
+        return Err(DataError::LimitExceeded {
+            limit: "max_nodes",
+            detail: format!(
+                "tabular grid ({row_count} rows x {col_count} cols = {total_cells} cells) exceeds {} node limit",
+                limits.max_nodes
+            ),
+        });
+    }
+    // Every tabular cell consumes at least 1 delimiter/separator byte in rendered output.
+    if total_cells > limits.max_output_bytes {
+        return Err(DataError::LimitExceeded {
+            limit: "max_output_bytes",
+            detail: format!(
+                "tabular grid ({row_count} rows x {col_count} cols) exceeds {} byte output limit",
+                limits.max_output_bytes
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn charge_tabular_bytes(
+    used: &mut usize,
+    add: usize,
+    limits: &DataLimits,
+) -> Result<(), DataError> {
+    *used = used.saturating_add(add);
+    if *used > limits.max_output_bytes {
+        return Err(DataError::LimitExceeded {
+            limit: "max_output_bytes",
+            detail: format!(
+                "tabular output exceeds {} byte limit",
+                limits.max_output_bytes
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn extract_tabular(
     value: &Value,
     format_label: &'static str,
     limits: &DataLimits,
 ) -> Result<TabularGrid, DataError> {
+    let mut cell_bytes = 0usize;
     match value {
         Value::Array(items) => {
             if items.is_empty() {
@@ -209,14 +256,24 @@ fn extract_tabular(
                     }
                 }
                 headers.extend(extras);
+                check_tabular_cell_budget(items.len(), headers.len(), limits)?;
+                for h in &headers {
+                    charge_tabular_bytes(&mut cell_bytes, h.len().saturating_add(1), limits)?;
+                }
 
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     let map = item.as_object().expect("checked all objects");
-                    let row = headers
-                        .iter()
-                        .map(|h| format_cell(map.get(h).unwrap_or(&Value::Null)))
-                        .collect();
+                    let mut row = Vec::with_capacity(headers.len());
+                    for h in &headers {
+                        let cell = format_cell(map.get(h).unwrap_or(&Value::Null));
+                        charge_tabular_bytes(
+                            &mut cell_bytes,
+                            cell.len().saturating_add(1),
+                            limits,
+                        )?;
+                        row.push(cell);
+                    }
                     rows.push(row);
                 }
                 Ok(TabularGrid { headers, rows })
@@ -227,29 +284,61 @@ fn extract_tabular(
                     .map(Vec::len)
                     .max()
                     .unwrap_or(0);
-                let headers = (1..=width).map(|i| format!("col{i}")).collect();
-                let rows = items
-                    .iter()
-                    .filter_map(Value::as_array)
-                    .map(|arr| {
-                        (0..width)
-                            .map(|i| format_cell(arr.get(i).unwrap_or(&Value::Null)))
-                            .collect()
-                    })
-                    .collect();
+                check_tabular_cell_budget(items.len(), width, limits)?;
+                let headers: Vec<String> = (1..=width).map(|i| format!("col{i}")).collect();
+                for h in &headers {
+                    charge_tabular_bytes(&mut cell_bytes, h.len().saturating_add(1), limits)?;
+                }
+                let mut rows = Vec::with_capacity(items.len());
+                for arr in items.iter().filter_map(Value::as_array) {
+                    let mut row = Vec::with_capacity(width);
+                    for i in 0..width {
+                        let cell = format_cell(arr.get(i).unwrap_or(&Value::Null));
+                        charge_tabular_bytes(
+                            &mut cell_bytes,
+                            cell.len().saturating_add(1),
+                            limits,
+                        )?;
+                        row.push(cell);
+                    }
+                    rows.push(row);
+                }
                 Ok(TabularGrid { headers, rows })
             } else {
+                check_tabular_cell_budget(items.len(), 1, limits)?;
                 let headers = vec!["value".to_string()];
-                let rows = items.iter().map(|v| vec![format_cell(v)]).collect();
+                let mut rows = Vec::with_capacity(items.len());
+                for v in items {
+                    let cell = format_cell(v);
+                    charge_tabular_bytes(&mut cell_bytes, cell.len().saturating_add(1), limits)?;
+                    rows.push(vec![cell]);
+                }
                 Ok(TabularGrid { headers, rows })
             }
         }
         Value::Object(map) => {
+            if map.len() > limits.max_output_items {
+                return Err(DataError::LimitExceeded {
+                    limit: "max_output_items",
+                    detail: format!(
+                        "{format_label} has {} entries, limit is {}",
+                        map.len(),
+                        limits.max_output_items
+                    ),
+                });
+            }
+            check_tabular_cell_budget(map.len(), 2, limits)?;
             let headers = vec!["key".to_string(), "value".to_string()];
-            let rows = map
-                .iter()
-                .map(|(k, v)| vec![k.clone(), format_cell(v)])
-                .collect();
+            let mut rows = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let cell = format_cell(v);
+                charge_tabular_bytes(
+                    &mut cell_bytes,
+                    k.len().saturating_add(cell.len()).saturating_add(2),
+                    limits,
+                )?;
+                rows.push(vec![k.clone(), cell]);
+            }
             Ok(TabularGrid { headers, rows })
         }
         _ => Err(DataError::Render {
@@ -293,6 +382,19 @@ fn render_delimited(
             format: label,
             detail: e.to_string(),
         })?;
+        writer.flush().map_err(|e| DataError::Render {
+            format: label,
+            detail: e.to_string(),
+        })?;
+        if writer.get_ref().len() > limits.max_output_bytes {
+            return Err(DataError::LimitExceeded {
+                limit: "max_output_bytes",
+                detail: format!(
+                    "rendered {label} output exceeds {} byte limit",
+                    limits.max_output_bytes
+                ),
+            });
+        }
     }
     let bytes = writer.into_inner().map_err(|e| DataError::Render {
         format: label,
@@ -321,6 +423,7 @@ fn render_markdown_table(value: &Value, limits: &DataLimits) -> Result<String, D
     for _ in &grid.headers {
         out.push_str(" --- |");
     }
+    check_output_bytes(&out, limits)?;
     for row in &grid.rows {
         out.push('\n');
         out.push('|');
@@ -364,6 +467,23 @@ fn render_text_table(value: &Value, limits: &DataLimits) -> Result<String, DataE
         })
         .collect();
 
+    let padded_row_bytes: usize = widths
+        .iter()
+        .copied()
+        .sum::<usize>()
+        .saturating_add(cols.saturating_sub(1).saturating_mul(2))
+        .saturating_add(1);
+    let est_bytes = padded_row_bytes.saturating_mul(clean_rows.len().saturating_add(2));
+    if est_bytes > limits.max_output_bytes.saturating_mul(2) {
+        return Err(DataError::LimitExceeded {
+            limit: "max_output_bytes",
+            detail: format!(
+                "rendered table exceeds {} byte limit",
+                limits.max_output_bytes
+            ),
+        });
+    }
+
     let mut out = String::new();
     append_padded_row(&mut out, &grid.headers, &widths, cols);
     out.push('\n');
@@ -375,6 +495,7 @@ fn render_text_table(value: &Value, limits: &DataLimits) -> Result<String, DataE
             out.push('-');
         }
     }
+    check_output_bytes(&out, limits)?;
     for row in &clean_rows {
         out.push('\n');
         append_padded_row(&mut out, row, &widths, cols);
@@ -398,23 +519,33 @@ fn append_padded_row(out: &mut String, cells: &[String], widths: &[usize], cols:
     }
 }
 
-fn render_dotenv(value: &Value) -> Result<String, DataError> {
+fn render_dotenv(value: &Value, limits: &DataLimits) -> Result<String, DataError> {
     let Some(map) = value.as_object() else {
         return Err(DataError::Render {
             format: "dotenv",
             detail: "dotenv requires a JSON object".into(),
         });
     };
-    let mut lines = Vec::with_capacity(map.len());
-    for (k, v) in map {
-        lines.push(format!("{k}={}", format_kv_value(v)));
+    let mut out = String::new();
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&format_kv_value(v));
+        check_output_bytes(&out, limits)?;
     }
-    Ok(lines.join("\n"))
+    Ok(out)
 }
 
 fn render_kv(value: &Value, limits: &DataLimits) -> Result<String, DataError> {
     match value {
-        Value::Object(map) => Ok(format_logfmt_object(map)),
+        Value::Object(map) => {
+            let line = format_logfmt_object(map);
+            check_output_bytes(&line, limits)?;
+            Ok(line)
+        }
         Value::Array(items) => {
             if items.len() > limits.max_output_items {
                 return Err(DataError::LimitExceeded {
@@ -426,17 +557,21 @@ fn render_kv(value: &Value, limits: &DataLimits) -> Result<String, DataError> {
                     ),
                 });
             }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
+            let mut out = String::new();
+            for (idx, item) in items.iter().enumerate() {
                 let Some(map) = item.as_object() else {
                     return Err(DataError::Render {
                         format: "kv",
                         detail: "kv array elements must be JSON objects".into(),
                     });
                 };
-                out.push(format_logfmt_object(map));
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format_logfmt_object(map));
+                check_output_bytes(&out, limits)?;
             }
-            Ok(out.join("\n"))
+            Ok(out)
         }
         _ => Err(DataError::Render {
             format: "kv",

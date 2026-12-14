@@ -461,4 +461,48 @@ mod tests {
             "command must not run when `query` fails pre-spawn compile check"
         );
     }
+
+    #[tokio::test]
+    async fn bash_rejects_ambient_env_and_halt_queries_before_spawning_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut sb = Sandbox::host(vec![]);
+        sb.set_cwd(Some(dir.path().to_path_buf()));
+        let tool = Bash::default();
+
+        for expr in [
+            "env",
+            "halt",
+            "halt_error",
+            "now",
+            "debug",
+            "stderr",
+            "localtime",
+        ] {
+            let res = tool
+                .call(
+                    json!({
+                        "command": format!("touch {}", marker.display()),
+                        "parse": "json",
+                        "query": expr
+                    }),
+                    &sb,
+                )
+                .await;
+            assert!(
+                res.is_error,
+                "query `{expr}` must be refused: {}",
+                res.content
+            );
+            assert!(
+                res.content.contains("invalid arguments"),
+                "query `{expr}` must fail pre-spawn validation: {}",
+                res.content
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "command must not run when ambient jq filter is refused"
+        );
+    }
 }

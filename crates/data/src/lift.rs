@@ -457,7 +457,10 @@ fn lift_table(input: &str, options: &LiftOptions, limits: &DataLimits) -> Result
     // 2. Tab-delimited table detection.
     if lines[0].contains('\t') {
         let joined = lines.join("\n");
-        return lift_delimited(&joined, b'\t', options, limits);
+        let mut sub_opts = options.clone();
+        // `skip_lines` was already applied when building `lines` above.
+        sub_opts.skip_lines = 0;
+        return lift_delimited(&joined, b'\t', &sub_opts, limits);
     }
 
     // 3. Whitespace-aligned CLI column detection (`ps aux`, `ls -la`, `docker ps`, `ss -tulpn`).
@@ -504,11 +507,8 @@ fn lift_pipe_table(
         if trimmed.starts_with('+') && trimmed.chars().all(|c| matches!(c, '+' | '-' | '=' | ' ')) {
             continue;
         }
-        let inner = trimmed
-            .strip_prefix('|')
-            .unwrap_or(trimmed)
-            .strip_suffix('|')
-            .unwrap_or(trimmed);
+        let after_prefix = trimmed.strip_prefix('|').unwrap_or(trimmed);
+        let inner = after_prefix.strip_suffix('|').unwrap_or(after_prefix);
         let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
         // Skip Markdown alignment divider rows (`| --- | :---: | ---: |`).
         let is_divider = !cells.is_empty()
@@ -996,6 +996,7 @@ fn lift_diff(input: &str, limits: &DataLimits) -> Result<Value, DataError> {
     let mut files: Vec<Value> = Vec::new();
     let mut current_file: Option<FileDiff> = None;
     let mut current_hunk: Option<Hunk> = None;
+    let mut total_hunks: usize = 0;
 
     for raw_line in input.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -1022,6 +1023,12 @@ fn lift_diff(input: &str, limits: &DataLimits) -> Result<Value, DataError> {
                 .is_some_and(|f| f.old_path.is_some() || !f.hunks.is_empty())
             {
                 flush_file(&mut files, current_file.take(), current_hunk.take());
+                if files.len() >= limits.max_rows {
+                    return Err(DataError::LimitExceeded {
+                        limit: "max_rows",
+                        detail: format!("diff exceeds {} files", limits.max_rows),
+                    });
+                }
             }
             let f = current_file.get_or_insert(FileDiff {
                 old_path: None,
@@ -1054,6 +1061,13 @@ fn lift_diff(input: &str, limits: &DataLimits) -> Result<Value, DataError> {
                     hunks: Vec::new(),
                 });
                 flush_hunk(f, current_hunk.take());
+                total_hunks = total_hunks.saturating_add(1);
+                if total_hunks > limits.max_rows {
+                    return Err(DataError::LimitExceeded {
+                        limit: "max_rows",
+                        detail: format!("diff exceeds {} hunks", limits.max_rows),
+                    });
+                }
                 current_hunk = Some(Hunk {
                     old_start: old_s,
                     old_lines: old_l,

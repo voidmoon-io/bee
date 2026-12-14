@@ -1,20 +1,1359 @@
 //! Fuel- and recursion-bounded `jaq` (`jq`-compatible) filter evaluation over `serde_json::Value`.
+//!
+//! Enforces strict zero-ambient-authority confinement (excluding `env`, `now`, `halt`, `debug`,
+//! `stderr`, `localtime`, `strflocaltime`) and guards both intermediate allocations (`*`, `+`,
+//! `fromjson`, `tojson`, array/object builders) and cumulative emitted output against [`DataLimits`].
 
 use std::cell::Cell;
+use std::fmt;
+use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
+use jaq_core::box_iter::{box_once, BoxIter};
 use jaq_core::data::{DataT, HasLut};
 use jaq_core::load::{Arena, File, Loader};
-use jaq_core::{unwrap_valr, Compiler, Ctx, Lut, Vars};
+use jaq_core::native::{bome, run, unary, v, Fun};
+use jaq_core::path::Opt;
+use jaq_core::val::{Range, ValT as CoreValT};
+use jaq_core::{Bind, Compiler, Ctx, Error as JaqError, Exn, Lut, RunPtr, ValR, ValX, Vars};
 use jaq_json::{Num, Val};
+use jaq_std::ValT as StdValT;
 use serde_json::{Map, Value};
 
 use crate::limits::{check_value_bounds, DataError, DataLimits};
 
-/// Marker payload used to unwind synchronously out of deep/infinite `jaq` evaluation when step or
-/// live-context fuel is exhausted, without invoking any panic hook or message formatting.
-struct BudgetAbort(&'static str);
+/// Native `jaq-std` functions excluded to preserve zero-ambient-authority determinism and prevent
+/// host environment exfiltration (`env`), host process termination (`halt`), host log/stderr
+/// side-effects (`debug_empty`/`stderr_empty`), and host clock/timezone leaks (`now`, `localtime`,
+/// `strflocaltime`).
+const BLOCKED_STD_FUNS: &[&str] = &[
+    "env",
+    "now",
+    "halt",
+    "debug",
+    "stderr",
+    "debug_empty",
+    "stderr_empty",
+    "localtime",
+    "strflocaltime",
+];
+
+/// `jaq-std` `defs.jq` wrapper definitions whose underlying native functions are excluded above.
+const BLOCKED_STD_DEFS: &[&str] = &["stderr", "debug", "halt", "halt_error"];
+
+/// Marker payload used to unwind synchronously out of deep/infinite or oversized `jaq` evaluation
+/// when step, live-context, depth, node, or byte budgets are exhausted.
+struct BudgetAbort {
+    limit: &'static str,
+    detail: String,
+}
+
+fn budget_abort(limit: &'static str, detail: impl Into<String>) -> ! {
+    resume_unwind(Box::new(BudgetAbort {
+        limit,
+        detail: detail.into(),
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct EvalBudget {
+    max_depth: usize,
+    max_nodes: usize,
+    max_bytes: usize,
+}
+
+thread_local! {
+    static EVAL_BUDGET: Cell<Option<EvalBudget>> = const { Cell::new(None) };
+}
+
+struct EvalBudgetGuard {
+    prev: Option<EvalBudget>,
+}
+
+impl EvalBudgetGuard {
+    fn enter(limits: &DataLimits) -> Self {
+        let budget = EvalBudget {
+            max_depth: limits.max_depth,
+            max_nodes: limits.max_nodes,
+            max_bytes: limits.max_output_bytes.max(limits.max_input_bytes),
+        };
+        let prev = EVAL_BUDGET.with(|slot| slot.replace(Some(budget)));
+        Self { prev }
+    }
+}
+
+impl Drop for EvalBudgetGuard {
+    fn drop(&mut self) {
+        EVAL_BUDGET.with(|slot| slot.set(self.prev));
+    }
+}
+
+fn current_budget() -> EvalBudget {
+    EVAL_BUDGET.with(|slot| slot.get()).unwrap_or(EvalBudget {
+        max_depth: 64,
+        max_nodes: 200_000,
+        max_bytes: 4 * 1024 * 1024,
+    })
+}
+
+/// Newtype over [`jaq_json::Val`] enforcing allocation and recursion ceilings inside `jaq`
+/// operators (`*`, `+`, `/`, `[...]`, `{...}`, `"\(...)"`, `map_*`, `==`, `Ord`, `Display`)
+/// before unbounded allocations or DAG traversals can occur.
+#[derive(Clone, Debug, Default)]
+struct BoundedVal(Val);
+
+const MAX_DISPLAY_BYTES: usize = 2048;
+
+fn write_val_bounded(
+    val: &Val,
+    f: &mut fmt::Formatter<'_>,
+    depth: usize,
+    remaining: &mut usize,
+) -> fmt::Result {
+    fn write_chunk(s: &str, f: &mut fmt::Formatter<'_>, remaining: &mut usize) -> fmt::Result {
+        if *remaining == 0 {
+            return Ok(());
+        }
+        if s.len() <= *remaining {
+            *remaining -= s.len();
+            f.write_str(s)
+        } else {
+            let mut end = *remaining;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            *remaining = 0;
+            f.write_str(&s[..end])?;
+            f.write_str("...")
+        }
+    }
+
+    if *remaining == 0 {
+        return Ok(());
+    }
+    if depth > 16 {
+        return write_chunk("...", f, remaining);
+    }
+    match val {
+        Val::Null => write_chunk("null", f, remaining),
+        Val::Bool(b) => write_chunk(if *b { "true" } else { "false" }, f, remaining),
+        Val::Num(n) => write_chunk(&n.to_string(), f, remaining),
+        Val::TStr(b) | Val::BStr(b) => {
+            let s = String::from_utf8_lossy(b);
+            write_chunk(&s, f, remaining)
+        }
+        Val::Arr(items) => {
+            write_chunk("[", f, remaining)?;
+            for (i, item) in items.iter().enumerate() {
+                if *remaining == 0 {
+                    break;
+                }
+                if i > 0 {
+                    write_chunk(",", f, remaining)?;
+                }
+                write_val_bounded(item, f, depth + 1, remaining)?;
+            }
+            if *remaining > 0 {
+                write_chunk("]", f, remaining)?;
+            }
+            Ok(())
+        }
+        Val::Obj(entries) => {
+            write_chunk("{", f, remaining)?;
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if *remaining == 0 {
+                    break;
+                }
+                if i > 0 {
+                    write_chunk(",", f, remaining)?;
+                }
+                write_val_bounded(k, f, depth + 1, remaining)?;
+                write_chunk(":", f, remaining)?;
+                write_val_bounded(v, f, depth + 1, remaining)?;
+            }
+            if *remaining > 0 {
+                write_chunk("}", f, remaining)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl fmt::Display for BoundedVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut remaining = MAX_DISPLAY_BYTES;
+        write_val_bounded(&self.0, f, 0, &mut remaining)
+    }
+}
+
+fn val_type_rank(v: &Val) -> u8 {
+    match v {
+        Val::Null => 0,
+        Val::Bool(_) => 1,
+        Val::Num(_) => 2,
+        Val::BStr(_) | Val::TStr(_) => 3,
+        Val::Arr(_) => 4,
+        Val::Obj(_) => 5,
+    }
+}
+
+fn bounded_val_eq(
+    lhs: &Val,
+    rhs: &Val,
+    depth: usize,
+    budget: EvalBudget,
+    steps: &mut usize,
+) -> bool {
+    if depth > budget.max_depth {
+        budget_abort(
+            "max_depth",
+            format!("jq comparison nesting depth exceeds {}", budget.max_depth),
+        );
+    }
+    *steps = steps.saturating_add(1);
+    if *steps > budget.max_nodes {
+        budget_abort(
+            "max_nodes",
+            format!("jq comparison exceeded {} steps", budget.max_nodes),
+        );
+    }
+    match (lhs, rhs) {
+        (Val::Null, Val::Null) => true,
+        (Val::Bool(x), Val::Bool(y)) => x == y,
+        (Val::Num(x), Val::Num(y)) => x == y,
+        (Val::BStr(x) | Val::TStr(x), Val::BStr(y) | Val::TStr(y)) => x == y,
+        (Val::Arr(x), Val::Arr(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(a, b)| bounded_val_eq(a, b, depth + 1, budget, steps))
+        }
+        (Val::Obj(x), Val::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, vx)| {
+                    y.get(k)
+                        .is_some_and(|vy| bounded_val_eq(vx, vy, depth + 1, budget, steps))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn bounded_val_cmp(
+    lhs: &Val,
+    rhs: &Val,
+    depth: usize,
+    budget: EvalBudget,
+    steps: &mut usize,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if depth > budget.max_depth {
+        budget_abort(
+            "max_depth",
+            format!("jq comparison nesting depth exceeds {}", budget.max_depth),
+        );
+    }
+    *steps = steps.saturating_add(1);
+    if *steps > budget.max_nodes {
+        budget_abort(
+            "max_nodes",
+            format!("jq comparison exceeded {} steps", budget.max_nodes),
+        );
+    }
+    match (lhs, rhs) {
+        (Val::Null, Val::Null) => Ordering::Equal,
+        (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
+        (Val::Num(x), Val::Num(y)) => x.cmp(y),
+        (Val::BStr(x) | Val::TStr(x), Val::BStr(y) | Val::TStr(y)) => x.cmp(y),
+        (Val::Arr(x), Val::Arr(y)) => {
+            for (a, b) in x.iter().zip(y.iter()) {
+                let ord = bounded_val_cmp(a, b, depth + 1, budget, steps);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Val::Obj(x), Val::Obj(y)) => match (x.len(), y.len()) {
+            (0, 0) => Ordering::Equal,
+            (0, _) => Ordering::Less,
+            (_, 0) => Ordering::Greater,
+            _ => {
+                let mut l: Vec<_> = x.iter().collect();
+                let mut r: Vec<_> = y.iter().collect();
+                l.sort_by(|(ka, _), (kb, _)| bounded_val_cmp(ka, kb, depth + 1, budget, steps));
+                r.sort_by(|(ka, _), (kb, _)| bounded_val_cmp(ka, kb, depth + 1, budget, steps));
+                for ((ka, _), (kb, _)) in l.iter().zip(r.iter()) {
+                    let ord = bounded_val_cmp(ka, kb, depth + 1, budget, steps);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                if l.len() != r.len() {
+                    return l.len().cmp(&r.len());
+                }
+                for ((_, va), (_, vb)) in l.iter().zip(r.iter()) {
+                    let ord = bounded_val_cmp(va, vb, depth + 1, budget, steps);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            }
+        },
+        _ => val_type_rank(lhs).cmp(&val_type_rank(rhs)),
+    }
+}
+
+impl PartialEq for BoundedVal {
+    fn eq(&self, other: &Self) -> bool {
+        let budget = current_budget();
+        let mut steps = 0usize;
+        bounded_val_eq(&self.0, &other.0, 0, budget, &mut steps)
+    }
+}
+
+impl Eq for BoundedVal {}
+
+impl PartialOrd for BoundedVal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BoundedVal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let budget = current_budget();
+        let mut steps = 0usize;
+        bounded_val_cmp(&self.0, &other.0, 0, budget, &mut steps)
+    }
+}
+
+fn map_jaq_err(err: JaqError<Val>) -> JaqError<BoundedVal> {
+    JaqError::str(err.to_string())
+}
+
+fn check_val_tree_bounds(val: &Val, budget: EvalBudget) {
+    let mut stack: Vec<(&Val, usize)> = vec![(val, 0)];
+    let mut nodes: usize = 0;
+    let mut bytes: usize = 0;
+
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > budget.max_depth {
+            budget_abort(
+                "max_depth",
+                format!("jq value nesting depth exceeds {}", budget.max_depth),
+            );
+        }
+        nodes = nodes.saturating_add(1);
+        if nodes > budget.max_nodes {
+            budget_abort(
+                "max_nodes",
+                format!("jq value exceeds {} nodes", budget.max_nodes),
+            );
+        }
+        match cur {
+            Val::TStr(b) | Val::BStr(b) => {
+                bytes = bytes.saturating_add(b.len());
+                if bytes > budget.max_bytes {
+                    budget_abort(
+                        "max_output_bytes",
+                        format!("jq value exceeds {} bytes", budget.max_bytes),
+                    );
+                }
+            }
+            Val::Arr(items) => {
+                for item in items.iter() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Val::Obj(entries) => {
+                for (k, v) in entries.iter() {
+                    stack.push((k, depth + 1));
+                    stack.push((v, depth + 1));
+                }
+            }
+            Val::Null | Val::Bool(_) | Val::Num(_) => {}
+        }
+    }
+}
+
+impl From<bool> for BoundedVal {
+    fn from(v: bool) -> Self {
+        Self(Val::from(v))
+    }
+}
+
+impl From<isize> for BoundedVal {
+    fn from(v: isize) -> Self {
+        Self(Val::from(v))
+    }
+}
+
+impl From<usize> for BoundedVal {
+    fn from(v: usize) -> Self {
+        Self(Val::from(v))
+    }
+}
+
+impl From<f64> for BoundedVal {
+    fn from(v: f64) -> Self {
+        Self(Val::from(v))
+    }
+}
+
+impl From<String> for BoundedVal {
+    fn from(v: String) -> Self {
+        let budget = current_budget();
+        if v.len() > budget.max_bytes {
+            budget_abort(
+                "max_output_bytes",
+                format!(
+                    "jq string of {} bytes exceeds {} byte limit",
+                    v.len(),
+                    budget.max_bytes
+                ),
+            );
+        }
+        Self(Val::from(v))
+    }
+}
+
+impl From<Range<Self>> for BoundedVal {
+    fn from(r: Range<Self>) -> Self {
+        Self(Val::from(r.start.map(|v| v.0)..r.end.map(|v| v.0)))
+    }
+}
+
+impl FromIterator<Self> for BoundedVal {
+    fn from_iter<T: IntoIterator<Item = Self>>(iter: T) -> Self {
+        let budget = current_budget();
+        let mut items = Vec::new();
+        for item in iter {
+            if items.len() >= budget.max_nodes {
+                budget_abort(
+                    "max_nodes",
+                    format!("jq array construction exceeds {} items", budget.max_nodes),
+                );
+            }
+            items.push(item.0);
+        }
+        Self(Val::Arr(Rc::new(items)))
+    }
+}
+
+impl Add for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        let budget = current_budget();
+        match (&self.0, &rhs.0) {
+            (Val::TStr(l), Val::TStr(r)) | (Val::BStr(l), Val::BStr(r))
+                if l.len().saturating_add(r.len()) > budget.max_bytes =>
+            {
+                budget_abort(
+                    "max_output_bytes",
+                    format!(
+                        "jq string concatenation exceeds {} byte limit",
+                        budget.max_bytes
+                    ),
+                );
+            }
+            (Val::Arr(l), Val::Arr(r)) if l.len().saturating_add(r.len()) > budget.max_nodes => {
+                budget_abort(
+                    "max_nodes",
+                    format!("jq array concatenation exceeds {} items", budget.max_nodes),
+                );
+            }
+            (Val::Obj(l), Val::Obj(r)) if l.len().saturating_add(r.len()) > budget.max_nodes => {
+                budget_abort(
+                    "max_nodes",
+                    format!("jq object merge exceeds {} entries", budget.max_nodes),
+                );
+            }
+            _ => {}
+        }
+        (self.0 + rhs.0).map(Self).map_err(map_jaq_err)
+    }
+}
+
+impl Sub for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        (self.0 - rhs.0).map(Self).map_err(map_jaq_err)
+    }
+}
+
+enum RepeatPlan {
+    Allow,
+    EmptyStr,
+    Null,
+}
+
+fn plan_string_repeat(byte_len: usize, num: &Num, budget: EvalBudget) -> RepeatPlan {
+    match num {
+        Num::Int(i) => {
+            if *i <= 0 {
+                return RepeatPlan::Null;
+            }
+            if byte_len == 0 {
+                return RepeatPlan::EmptyStr;
+            }
+            let count = *i as usize;
+            if byte_len
+                .checked_mul(count)
+                .is_none_or(|n| n > budget.max_bytes)
+            {
+                budget_abort(
+                    "max_output_bytes",
+                    format!(
+                        "jq string repetition ({byte_len} * {count}) exceeds {} byte limit",
+                        budget.max_bytes
+                    ),
+                );
+            }
+            RepeatPlan::Allow
+        }
+        Num::BigInt(bi) => {
+            let s = bi.to_string();
+            if s.starts_with('-') || s == "0" {
+                return RepeatPlan::Null;
+            }
+            if byte_len == 0 {
+                return RepeatPlan::EmptyStr;
+            }
+            let ok = s
+                .parse::<usize>()
+                .ok()
+                .and_then(|count| byte_len.checked_mul(count))
+                .is_some_and(|n| n <= budget.max_bytes);
+            if !ok {
+                budget_abort(
+                    "max_output_bytes",
+                    format!(
+                        "jq string repetition ({byte_len} * {s}) exceeds {} byte limit",
+                        budget.max_bytes
+                    ),
+                );
+            }
+            RepeatPlan::Allow
+        }
+        Num::Float(_) | Num::Dec(_) => RepeatPlan::Allow,
+    }
+}
+
+impl Mul for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        let budget = current_budget();
+        match (&self.0, &rhs.0) {
+            (Val::TStr(s), Val::Num(n)) | (Val::Num(n), Val::TStr(s)) => {
+                match plan_string_repeat(s.len(), n, budget) {
+                    RepeatPlan::Allow => {}
+                    RepeatPlan::EmptyStr => return Ok(Self(Val::utf8_str(""))),
+                    RepeatPlan::Null => return Ok(Self(Val::Null)),
+                }
+            }
+            (Val::BStr(s), Val::Num(n)) | (Val::Num(n), Val::BStr(s)) => {
+                match plan_string_repeat(s.len(), n, budget) {
+                    RepeatPlan::Allow => {}
+                    RepeatPlan::EmptyStr => return Ok(Self(Val::byte_str(Vec::<u8>::new()))),
+                    RepeatPlan::Null => return Ok(Self(Val::Null)),
+                }
+            }
+            (Val::Obj(_), Val::Obj(_)) => {
+                check_val_tree_bounds(&self.0, budget);
+                check_val_tree_bounds(&rhs.0, budget);
+            }
+            _ => {}
+        }
+        let out = (self.0 * rhs.0).map(Self).map_err(map_jaq_err)?;
+        if matches!(out.0, Val::Obj(_)) {
+            check_val_tree_bounds(&out.0, budget);
+        }
+        Ok(out)
+    }
+}
+
+impl Div for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn div(self, rhs: Self) -> Self::Output {
+        let budget = current_budget();
+        if let (Val::TStr(l), Val::TStr(r)) | (Val::BStr(l), Val::BStr(r)) = (&self.0, &rhs.0) {
+            if r.is_empty() && l.len() > budget.max_nodes {
+                budget_abort(
+                    "max_nodes",
+                    format!("jq string split exceeds {} items", budget.max_nodes),
+                );
+            }
+        }
+        let out = (self.0 / rhs.0).map(Self).map_err(map_jaq_err)?;
+        if let Val::Arr(ref items) = out.0 {
+            if items.len() > budget.max_nodes {
+                budget_abort(
+                    "max_nodes",
+                    format!(
+                        "jq string split produced more than {} items",
+                        budget.max_nodes
+                    ),
+                );
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Rem for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn rem(self, rhs: Self) -> Self::Output {
+        (self.0 % rhs.0).map(Self).map_err(map_jaq_err)
+    }
+}
+
+impl Neg for BoundedVal {
+    type Output = ValR<Self>;
+
+    fn neg(self) -> Self::Output {
+        (-self.0).map(Self).map_err(map_jaq_err)
+    }
+}
+
+fn resolve_abs_index(index: &Val, len: usize) -> Result<Option<usize>, JaqError<BoundedVal>> {
+    let Some(i) = index.as_isize() else {
+        return Err(JaqError::typ(BoundedVal(index.clone()), "integer"));
+    };
+    if i >= 0 {
+        let idx = i as usize;
+        Ok((idx < len).then_some(idx))
+    } else {
+        let back = i.unsigned_abs();
+        Ok(len.checked_sub(back))
+    }
+}
+
+fn resolve_slice_bounds(
+    range: Range<&BoundedVal>,
+    len: usize,
+) -> Result<(usize, usize), JaqError<BoundedVal>> {
+    let resolve_bound =
+        |v: Option<&BoundedVal>, default: usize| -> Result<usize, JaqError<BoundedVal>> {
+            match v {
+                None => Ok(default),
+                Some(BoundedVal(Val::Null)) => Ok(default),
+                Some(other) => {
+                    let Some(i) = other.0.as_isize() else {
+                        return Err(JaqError::typ(other.clone(), "integer"));
+                    };
+                    if i >= 0 {
+                        Ok((i as usize).min(len))
+                    } else {
+                        Ok(len.saturating_sub(i.unsigned_abs()))
+                    }
+                }
+            }
+        };
+    let start = resolve_bound(range.start, 0)?;
+    let end = resolve_bound(range.end, len)?;
+    Ok((start, end.saturating_sub(start)))
+}
+
+fn char_slice_byte_bounds(s: &[u8], skip_chars: usize, take_chars: usize) -> (usize, usize) {
+    let text = String::from_utf8_lossy(s);
+    let total_chars = text.chars().count();
+    let start_c = skip_chars.min(total_chars);
+    let end_c = start_c.saturating_add(take_chars).min(total_chars);
+    let start_b = text
+        .char_indices()
+        .nth(start_c)
+        .map_or(text.len(), |(idx, _)| idx);
+    let end_b = text
+        .char_indices()
+        .nth(end_c)
+        .map_or(text.len(), |(idx, _)| idx);
+    (start_b, end_b)
+}
+
+impl CoreValT for BoundedVal {
+    fn from_num(n: &str) -> ValR<Self> {
+        Val::from_num(n).map(Self).map_err(map_jaq_err)
+    }
+
+    fn from_map<I: IntoIterator<Item = (Self, Self)>>(iter: I) -> ValR<Self> {
+        let budget = current_budget();
+        let mut pairs = Vec::new();
+        for (k, v) in iter {
+            if pairs.len() >= budget.max_nodes {
+                budget_abort(
+                    "max_nodes",
+                    format!(
+                        "jq object construction exceeds {} entries",
+                        budget.max_nodes
+                    ),
+                );
+            }
+            pairs.push((k.0, v.0));
+        }
+        Val::from_map(pairs).map(Self).map_err(map_jaq_err)
+    }
+
+    fn key_values(self) -> BoxIter<'static, ValR<(Self, Self), Self>> {
+        Box::new(self.0.key_values().map(|res| match res {
+            Ok((k, v)) => Ok((Self(k), Self(v))),
+            Err(e) => Err(map_jaq_err(e)),
+        }))
+    }
+
+    fn values(self) -> Box<dyn Iterator<Item = ValR<Self>>> {
+        Box::new(
+            self.0
+                .values()
+                .map(|res| res.map(Self).map_err(map_jaq_err)),
+        )
+    }
+
+    fn index(self, index: &Self) -> ValR<Self> {
+        self.0.index(&index.0).map(Self).map_err(map_jaq_err)
+    }
+
+    fn range(self, range: Range<&Self>) -> ValR<Self> {
+        let inner_range = range.start.map(|v| &v.0)..range.end.map(|v| &v.0);
+        self.0.range(inner_range).map(Self).map_err(map_jaq_err)
+    }
+
+    fn map_values<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        self,
+        opt: Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        let budget = current_budget();
+        match self.0 {
+            Val::Arr(a) => {
+                let mut out = Vec::new();
+                for item in a.iter().cloned() {
+                    for res in f(Self(item)) {
+                        if out.len() >= budget.max_nodes {
+                            budget_abort(
+                                "max_nodes",
+                                format!("jq array update exceeds {} items", budget.max_nodes),
+                            );
+                        }
+                        out.push(res?.0);
+                    }
+                }
+                Ok(Self(Val::Arr(Rc::new(out))))
+            }
+            Val::Obj(o) => {
+                let mut pairs = Vec::with_capacity(o.len());
+                for (k, v) in o.iter() {
+                    if let Some(res) = f(Self(v.clone())).next() {
+                        if pairs.len() >= budget.max_nodes {
+                            budget_abort(
+                                "max_nodes",
+                                format!("jq object update exceeds {} entries", budget.max_nodes),
+                            );
+                        }
+                        pairs.push((k.clone(), res?.0));
+                    }
+                }
+                Val::from_map(pairs)
+                    .map(Self)
+                    .map_err(|e| Exn::from(map_jaq_err(e)))
+            }
+            v => opt.fail(Self(v), |v| {
+                Exn::from(JaqError::typ(v, "iterable (array or object)"))
+            }),
+        }
+    }
+
+    fn map_index<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        mut self,
+        index: &Self,
+        opt: Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        if let (Val::BStr(_) | Val::TStr(_) | Val::Arr(_), Val::Obj(o)) = (&self.0, &index.0) {
+            let start = o.get(&Val::utf8_str("start")).cloned().map(Self);
+            let end = o.get(&Val::utf8_str("end")).cloned().map(Self);
+            return self.map_range(start.as_ref()..end.as_ref(), opt, f);
+        }
+        let budget = current_budget();
+        match self.0 {
+            Val::Obj(ref mut o) => {
+                let map = Rc::make_mut(o);
+                if let Some(existing) = map.get_mut(&index.0) {
+                    let prev = std::mem::take(existing);
+                    match f(Self(prev)).next().transpose()? {
+                        Some(y) => {
+                            map.insert(index.0.clone(), y.0);
+                        }
+                        None => {
+                            map.swap_remove(&index.0);
+                        }
+                    }
+                } else if let Some(y) = f(Self(Val::Null)).next().transpose()? {
+                    if map.len() >= budget.max_nodes {
+                        budget_abort(
+                            "max_nodes",
+                            format!("jq object update exceeds {} entries", budget.max_nodes),
+                        );
+                    }
+                    map.insert(index.0.clone(), y.0);
+                }
+                Ok(self)
+            }
+            Val::Arr(ref mut a) => {
+                let idx = match resolve_abs_index(&index.0, a.len()) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        return opt.fail(self, |_| {
+                            Exn::from(JaqError::str(format!("index {} out of bounds", index.0)))
+                        });
+                    }
+                    Err(e) => return opt.fail(self, |_| Exn::from(e)),
+                };
+                let arr = Rc::make_mut(a);
+                let prev = std::mem::take(&mut arr[idx]);
+                if let Some(y) = f(Self(prev)).next().transpose()? {
+                    arr[idx] = y.0;
+                } else {
+                    arr.remove(idx);
+                }
+                Ok(self)
+            }
+            _ => opt.fail(self, |v| {
+                Exn::from(JaqError::typ(v, "iterable (array or object)"))
+            }),
+        }
+    }
+
+    fn map_range<'a, I: Iterator<Item = ValX<'a, Self>>>(
+        mut self,
+        range: Range<&Self>,
+        opt: Opt,
+        f: impl Fn(Self) -> I,
+    ) -> ValX<'a, Self> {
+        let budget = current_budget();
+        match self.0 {
+            Val::Arr(ref mut a) => {
+                let (skip, take) = match resolve_slice_bounds(range, a.len()) {
+                    Ok(bounds) => bounds,
+                    Err(e) => return opt.fail(self, |_| Exn::from(e)),
+                };
+                let slice_val = Self(Val::Arr(Rc::new(a[skip..skip + take].to_vec())));
+                let repl = match f(slice_val).next().transpose()? {
+                    Some(BoundedVal(Val::Arr(y))) => y,
+                    Some(other) => return Err(Exn::from(JaqError::typ(other, "array"))),
+                    None => Rc::new(Vec::new()),
+                };
+                let new_len = a.len().saturating_sub(take).saturating_add(repl.len());
+                if new_len > budget.max_nodes {
+                    budget_abort(
+                        "max_nodes",
+                        format!("jq array splice exceeds {} items", budget.max_nodes),
+                    );
+                }
+                Rc::make_mut(a).splice(skip..skip + take, repl.iter().cloned());
+                Ok(self)
+            }
+            Val::TStr(ref b) => {
+                let char_len = String::from_utf8_lossy(b).chars().count();
+                let (skip, take) = match resolve_slice_bounds(range, char_len) {
+                    Ok(bounds) => bounds,
+                    Err(e) => return opt.fail(self, |_| Exn::from(e)),
+                };
+                let (start_b, end_b) = char_slice_byte_bounds(b, skip, take);
+                let slice_val = Self(Val::utf8_str(b[start_b..end_b].to_vec()));
+                let repl = match f(slice_val).next().transpose()? {
+                    Some(BoundedVal(Val::TStr(y))) => y.to_vec(),
+                    Some(other) => return Err(Exn::from(JaqError::typ(other, "string"))),
+                    None => Vec::new(),
+                };
+                let new_len = start_b
+                    .saturating_add(repl.len())
+                    .saturating_add(b.len().saturating_sub(end_b));
+                if new_len > budget.max_bytes {
+                    budget_abort(
+                        "max_output_bytes",
+                        format!("jq string splice exceeds {} byte limit", budget.max_bytes),
+                    );
+                }
+                let mut out = Vec::with_capacity(new_len);
+                out.extend_from_slice(&b[..start_b]);
+                out.extend_from_slice(&repl);
+                out.extend_from_slice(&b[end_b..]);
+                Ok(Self(Val::utf8_str(out)))
+            }
+            Val::BStr(ref b) => {
+                let (skip, take) = match resolve_slice_bounds(range, b.len()) {
+                    Ok(bounds) => bounds,
+                    Err(e) => return opt.fail(self, |_| Exn::from(e)),
+                };
+                let slice_val = Self(Val::byte_str(b[skip..skip + take].to_vec()));
+                let repl = match f(slice_val).next().transpose()? {
+                    Some(BoundedVal(Val::BStr(y))) => y.to_vec(),
+                    Some(other) => return Err(Exn::from(JaqError::typ(other, "string"))),
+                    None => Vec::new(),
+                };
+                let new_len = skip
+                    .saturating_add(repl.len())
+                    .saturating_add(b.len().saturating_sub(skip + take));
+                if new_len > budget.max_bytes {
+                    budget_abort(
+                        "max_output_bytes",
+                        format!("jq byte splice exceeds {} byte limit", budget.max_bytes),
+                    );
+                }
+                let mut out = Vec::with_capacity(new_len);
+                out.extend_from_slice(&b[..skip]);
+                out.extend_from_slice(&repl);
+                out.extend_from_slice(&b[skip + take..]);
+                Ok(Self(Val::byte_str(out)))
+            }
+            _ => opt.fail(self, |v| Exn::from(JaqError::typ(v, "array"))),
+        }
+    }
+
+    fn as_bool(&self) -> bool {
+        self.0.as_bool()
+    }
+
+    fn into_string(self) -> Self {
+        let budget = current_budget();
+        match self.0 {
+            Val::BStr(b) | Val::TStr(b) => Self(Val::TStr(b)),
+            other => {
+                let rendered = bounded_val_to_json_string(&other, budget);
+                Self(Val::utf8_str(rendered))
+            }
+        }
+    }
+}
+
+impl StdValT for BoundedVal {
+    fn into_seq<S: FromIterator<Self>>(self) -> Result<S, Self> {
+        match self.0 {
+            Val::Arr(a) => Ok(a.iter().cloned().map(Self).collect()),
+            other => Err(Self(other)),
+        }
+    }
+
+    fn is_int(&self) -> bool {
+        self.0.is_int()
+    }
+
+    fn as_isize(&self) -> Option<isize> {
+        self.0.as_isize()
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        self.0.as_f64()
+    }
+
+    fn is_utf8_str(&self) -> bool {
+        self.0.is_utf8_str()
+    }
+
+    fn as_bytes(&self) -> Option<&[u8]> {
+        self.0.as_bytes()
+    }
+
+    fn as_sub_str(&self, sub: &[u8]) -> Self {
+        Self(self.0.as_sub_str(sub))
+    }
+
+    fn from_utf8_bytes(b: impl AsRef<[u8]> + Send + 'static) -> Self {
+        let budget = current_budget();
+        let len = b.as_ref().len();
+        if len > budget.max_bytes {
+            budget_abort(
+                "max_output_bytes",
+                format!(
+                    "jq string of {} bytes exceeds {} byte limit",
+                    len, budget.max_bytes
+                ),
+            );
+        }
+        Self(Val::from_utf8_bytes(b))
+    }
+}
+
+fn bounded_val_to_json_string(val: &Val, budget: EvalBudget) -> String {
+    let limits = DataLimits {
+        max_depth: budget.max_depth,
+        max_nodes: budget.max_nodes,
+        max_output_bytes: budget.max_bytes,
+        ..DataLimits::default()
+    };
+    let mut out_budget = OutputBudget::new(&limits);
+    match jaq_val_to_json_budgeted(val, 0, &mut out_budget) {
+        Ok(json_val) => {
+            let rendered = serde_json::to_string(&json_val).unwrap_or_default();
+            if rendered.len() > budget.max_bytes {
+                budget_abort(
+                    "max_output_bytes",
+                    format!(
+                        "jq tojson output ({} bytes) exceeds {} byte limit",
+                        rendered.len(),
+                        budget.max_bytes
+                    ),
+                );
+            }
+            rendered
+        }
+        Err(DataError::LimitExceeded { limit, detail }) => budget_abort(limit, detail),
+        Err(err) => budget_abort("max_output_bytes", err.to_string()),
+    }
+}
+
+fn bounded_contains(
+    lhs: &Val,
+    rhs: &Val,
+    depth: usize,
+    budget: EvalBudget,
+    steps: &mut usize,
+) -> bool {
+    if depth > budget.max_depth {
+        budget_abort(
+            "max_depth",
+            format!("jq contains nesting depth exceeds {}", budget.max_depth),
+        );
+    }
+    *steps = steps.saturating_add(1);
+    if *steps > budget.max_nodes {
+        budget_abort(
+            "max_nodes",
+            format!("jq contains exceeded {} comparisons", budget.max_nodes),
+        );
+    }
+    match (lhs, rhs) {
+        (Val::BStr(l), Val::BStr(r)) | (Val::TStr(l), Val::TStr(r)) => {
+            if r.is_empty() {
+                true
+            } else {
+                l.windows(r.len()).any(|w| w == &r[..])
+            }
+        }
+        (Val::Arr(l), Val::Arr(r)) => r.iter().all(|ri| {
+            l.iter()
+                .any(|li| bounded_contains(li, ri, depth + 1, budget, steps))
+        }),
+        (Val::Obj(l), Val::Obj(r)) => r.iter().all(|(k, rv)| {
+            l.get(k)
+                .is_some_and(|lv| bounded_contains(lv, rv, depth + 1, budget, steps))
+        }),
+        _ => lhs == rhs,
+    }
+}
+
+fn bounded_to_bytes(
+    val: &Val,
+    out: &mut Vec<u8>,
+    depth: usize,
+    budget: EvalBudget,
+) -> Result<(), ()> {
+    if depth > budget.max_depth {
+        budget_abort(
+            "max_depth",
+            format!("jq tobytes nesting depth exceeds {}", budget.max_depth),
+        );
+    }
+    match val {
+        Val::Num(n) => {
+            let byte = n.as_isize().and_then(|i| u8::try_from(i).ok()).ok_or(())?;
+            if out.len() >= budget.max_bytes {
+                budget_abort(
+                    "max_output_bytes",
+                    format!("jq tobytes exceeds {} byte limit", budget.max_bytes),
+                );
+            }
+            out.push(byte);
+            Ok(())
+        }
+        Val::BStr(b) | Val::TStr(b) => {
+            if out.len().saturating_add(b.len()) > budget.max_bytes {
+                budget_abort(
+                    "max_output_bytes",
+                    format!("jq tobytes exceeds {} byte limit", budget.max_bytes),
+                );
+            }
+            out.extend_from_slice(b);
+            Ok(())
+        }
+        Val::Arr(items) => {
+            for item in items.iter() {
+                bounded_to_bytes(item, out, depth + 1, budget)?;
+            }
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+fn bounded_indices(
+    haystack: &Val,
+    needle: &Val,
+    budget: EvalBudget,
+) -> Result<Vec<usize>, JaqError<BoundedVal>> {
+    let mut found = Vec::new();
+    let mut push_idx = |i: usize| {
+        if found.len() >= budget.max_nodes {
+            budget_abort(
+                "max_nodes",
+                format!("jq indices exceeds {} items", budget.max_nodes),
+            );
+        }
+        found.push(i);
+    };
+    match (haystack, needle) {
+        (Val::BStr(_), Val::BStr(y)) | (Val::TStr(_), Val::TStr(y)) if y.is_empty() => {}
+        (Val::TStr(x), Val::TStr(y)) => {
+            let text = String::from_utf8_lossy(x);
+            let pat = String::from_utf8_lossy(y);
+            for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+                if text[byte_idx..].starts_with(pat.as_ref()) {
+                    push_idx(char_idx);
+                }
+            }
+        }
+        (Val::BStr(x), Val::BStr(y)) => {
+            for (i, w) in x.windows(y.len()).enumerate() {
+                if w == &y[..] {
+                    push_idx(i);
+                }
+            }
+        }
+        (Val::Arr(_), Val::Arr(y)) if y.is_empty() => {}
+        (Val::Arr(x), Val::Arr(y)) => {
+            for (i, w) in x.windows(y.len()).enumerate() {
+                if w == &y[..] {
+                    push_idx(i);
+                }
+            }
+        }
+        (Val::Arr(x), y) => {
+            for (i, elem) in x.iter().enumerate() {
+                if elem == y {
+                    push_idx(i);
+                }
+            }
+        }
+        (x, y) => {
+            return Err(JaqError::index(
+                BoundedVal(x.clone()),
+                BoundedVal(y.clone()),
+            ))
+        }
+    }
+    Ok(found)
+}
+
+fn count_json_nodes_bounded(
+    value: &Value,
+    limits: &DataLimits,
+    starting_nodes: usize,
+) -> Result<usize, DataError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    let mut nodes = starting_nodes;
+    while let Some((current, depth)) = stack.pop() {
+        if depth > limits.max_depth {
+            return Err(DataError::LimitExceeded {
+                limit: "max_depth",
+                detail: format!(
+                    "value nesting depth exceeds maximum of {}",
+                    limits.max_depth
+                ),
+            });
+        }
+        nodes = nodes.saturating_add(1);
+        if nodes > limits.max_nodes {
+            return Err(DataError::LimitExceeded {
+                limit: "max_nodes",
+                detail: format!("value contains more than {} nodes", limits.max_nodes),
+            });
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    stack.push((val, depth + 1));
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(nodes)
+}
+
+type MeteredFilter = (&'static str, Box<[Bind]>, RunPtr<MeteredData>);
+
+fn bounded_json_funs() -> impl Iterator<Item = Fun<MeteredData>> {
+    fn base() -> Box<[MeteredFilter]> {
+        Box::new([
+            ("fromjson", v(0), |cv| {
+                let budget = current_budget();
+                let raw_bytes = match cv.1 .0 {
+                    Val::TStr(ref b) => b,
+                    _ => {
+                        return box_once(Err(Exn::from(JaqError::typ(cv.1, "string"))));
+                    }
+                };
+                if raw_bytes.len() > budget.max_bytes {
+                    budget_abort(
+                        "max_output_bytes",
+                        format!(
+                            "jq fromjson input ({} bytes) exceeds {} byte limit",
+                            raw_bytes.len(),
+                            budget.max_bytes
+                        ),
+                    );
+                }
+                let text = match std::str::from_utf8(raw_bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return box_once(Err(Exn::from(JaqError::str(format!(
+                            "cannot parse input as JSON: {e}"
+                        )))));
+                    }
+                };
+                let limits = DataLimits {
+                    max_depth: budget.max_depth,
+                    max_nodes: budget.max_nodes,
+                    max_output_bytes: budget.max_bytes,
+                    ..DataLimits::default()
+                };
+                let mut parsed = Vec::new();
+                let mut total_nodes = 0usize;
+                let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+                for item in &mut stream {
+                    match item {
+                        Ok(v) => {
+                            let nodes = match count_json_nodes_bounded(&v, &limits, total_nodes) {
+                                Ok(n) => n,
+                                Err(DataError::LimitExceeded { limit, detail }) => {
+                                    budget_abort(limit, detail);
+                                }
+                                Err(e) => {
+                                    parsed.push(Err(Exn::from(JaqError::str(e.to_string()))));
+                                    break;
+                                }
+                            };
+                            total_nodes = nodes;
+                            match serde_json::from_value::<Val>(v) {
+                                Ok(val) => parsed.push(Ok(BoundedVal(val))),
+                                Err(e) => {
+                                    parsed.push(Err(Exn::from(JaqError::str(format!(
+                                        "cannot convert JSON value: {e}"
+                                    )))));
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            parsed.push(Err(Exn::from(JaqError::str(format!(
+                                "cannot parse as JSON: {e}"
+                            )))));
+                            break;
+                        }
+                    }
+                }
+                Box::new(parsed.into_iter())
+            }),
+            ("tojson", v(0), |cv| {
+                let budget = current_budget();
+                let s = bounded_val_to_json_string(&cv.1 .0, budget);
+                bome(Ok(BoundedVal(Val::utf8_str(s))))
+            }),
+            ("tobytes", v(0), |cv| {
+                let budget = current_budget();
+                let mut out = Vec::new();
+                match bounded_to_bytes(&cv.1 .0, &mut out, 0, budget) {
+                    Ok(()) => bome(Ok(BoundedVal(Val::byte_str(out)))),
+                    Err(()) => bome(Err(JaqError::str(format!(
+                        "cannot convert {} to bytes",
+                        cv.1
+                    )))),
+                }
+            }),
+            ("length", v(0), |cv| {
+                let res = match &cv.1 .0 {
+                    Val::Null => Ok(BoundedVal(Val::from(0usize))),
+                    Val::Num(_) => {
+                        let zero = Val::from(0isize);
+                        if cv.1 .0 < zero {
+                            (-cv.1 .0).map(BoundedVal).map_err(map_jaq_err)
+                        } else {
+                            Ok(cv.1)
+                        }
+                    }
+                    Val::TStr(s) => Ok(BoundedVal(Val::from(
+                        String::from_utf8_lossy(s).chars().count(),
+                    ))),
+                    Val::BStr(b) => Ok(BoundedVal(Val::from(b.len()))),
+                    Val::Arr(a) => Ok(BoundedVal(Val::from(a.len()))),
+                    Val::Obj(o) => Ok(BoundedVal(Val::from(o.len()))),
+                    Val::Bool(_) => Err(JaqError::str(format!("{} has no length", cv.1))),
+                };
+                bome(res)
+            }),
+            ("contains", v(1), |cv| {
+                let budget = current_budget();
+                unary(cv, move |x, y| {
+                    let mut steps = 0usize;
+                    Ok(BoundedVal::from(bounded_contains(
+                        &x.0, &y.0, 0, budget, &mut steps,
+                    )))
+                })
+            }),
+            ("has", v(1), |cv| {
+                unary(cv, |v, k| match &v.0 {
+                    Val::Obj(o) => Ok(BoundedVal::from(o.contains_key(&k.0))),
+                    Val::Arr(a) => {
+                        let Some(idx) = k.0.as_isize() else {
+                            return Err(JaqError::typ(k, "integer"));
+                        };
+                        Ok(BoundedVal::from(idx >= 0 && (idx as usize) < a.len()))
+                    }
+                    Val::Null => Ok(BoundedVal::from(false)),
+                    _ => Err(JaqError::index(v, k)),
+                })
+            }),
+            ("indices", v(1), |cv| {
+                let budget = current_budget();
+                unary(cv, move |x, y| {
+                    let idxs = bounded_indices(&x.0, &y.0, budget)?;
+                    Ok(BoundedVal(Val::Arr(Rc::new(
+                        idxs.into_iter().map(|i| Val::from(i as isize)).collect(),
+                    ))))
+                })
+            }),
+            ("bsearch", v(1), |cv| {
+                unary(cv, |a, x| match &a.0 {
+                    Val::Arr(arr) => {
+                        let pos = match arr.binary_search(&x.0) {
+                            Ok(i) => i as isize,
+                            Err(i) => -1 - (i as isize),
+                        };
+                        Ok(BoundedVal::from(pos))
+                    }
+                    _ => Err(JaqError::typ(a, "array")),
+                })
+            }),
+        ])
+    }
+    base()
+        .into_vec()
+        .into_iter()
+        .map(|item| run::<MeteredData>(item))
+}
 
 struct StepMeter {
     steps: Cell<usize>,
@@ -37,12 +1376,21 @@ impl StepMeter {
         let next_steps = self.steps.get().saturating_add(1);
         self.steps.set(next_steps);
         if next_steps > self.max_steps {
-            resume_unwind(Box::new(BudgetAbort("max_jq_steps")));
+            budget_abort(
+                "max_jq_steps",
+                format!("jq execution exceeded max_jq_steps ({})", self.max_steps),
+            );
         }
         let next_live = self.live_contexts.get().saturating_add(1);
         self.live_contexts.set(next_live);
         if next_live > self.max_live_contexts {
-            resume_unwind(Box::new(BudgetAbort("max_jq_live_contexts")));
+            budget_abort(
+                "max_jq_live_contexts",
+                format!(
+                    "jq execution exceeded max_jq_live_contexts ({})",
+                    self.max_live_contexts
+                ),
+            );
         }
     }
 
@@ -82,13 +1430,14 @@ impl<'a> HasLut<'a, MeteredData> for MeteredCtx<'a> {
 }
 
 impl DataT for MeteredData {
-    type V<'a> = Val;
+    type V<'a> = BoundedVal;
     type Data<'a> = MeteredCtx<'a>;
 }
 
-/// Parse and compile `filter_expr` without evaluating it, catching syntax or undefined-filter
-/// errors before running an upstream command or pipeline stage.
-pub fn validate_query(filter_expr: &str, limits: &DataLimits) -> Result<(), DataError> {
+fn compile_filter(
+    filter_expr: &str,
+    limits: &DataLimits,
+) -> Result<jaq_core::Filter<MeteredData>, DataError> {
     let expr = filter_expr.trim();
     if expr.is_empty() {
         return Err(DataError::Compile {
@@ -109,26 +1458,84 @@ pub fn validate_query(filter_expr: &str, limits: &DataLimits) -> Result<(), Data
         code: expr,
         path: (),
     };
-    let loader = Loader::new(jaq_core::defs().chain(jaq_std::defs()));
+    let safe_std_defs = jaq_std::defs().filter(|def| !BLOCKED_STD_DEFS.contains(&def.name));
+    let loader = Loader::new(
+        jaq_core::defs()
+            .chain(safe_std_defs)
+            .chain(jaq_json::defs()),
+    );
     let arena = Arena::default();
     let modules = loader
         .load(&arena, program)
         .map_err(|errs| DataError::Compile {
             detail: format_load_errors(&errs),
         })?;
-    let std_funs = jaq_std::funs::<MeteredData>()
-        .filter(|(name, _, _)| !matches!(*name, "now" | "debug" | "stderr"));
+
+    // Exclude every ambient-authority, side-effecting, host-timezone, or process-exit function
+    // so evaluation remains strictly pure and deterministic.
+    let std_funs =
+        jaq_std::funs::<MeteredData>().filter(|(name, _, _)| !BLOCKED_STD_FUNS.contains(name));
+
     Compiler::<_, MeteredData>::default()
         .with_funs(
             jaq_core::funs::<MeteredData>()
                 .chain(std_funs)
-                .chain(jaq_json::funs::<MeteredData>()),
+                .chain(bounded_json_funs()),
         )
         .compile(modules)
-        .map(|_| ())
         .map_err(|errs| DataError::Compile {
             detail: format_compile_errors(&errs),
         })
+}
+
+/// Parse and compile `filter_expr` without evaluating it, catching syntax or undefined-filter
+/// errors before running an upstream command or pipeline stage.
+pub fn validate_query(filter_expr: &str, limits: &DataLimits) -> Result<(), DataError> {
+    compile_filter(filter_expr, limits).map(|_| ())
+}
+
+struct OutputBudget<'a> {
+    limits: &'a DataLimits,
+    nodes: usize,
+    bytes: usize,
+}
+
+impl<'a> OutputBudget<'a> {
+    fn new(limits: &'a DataLimits) -> Self {
+        Self {
+            limits,
+            nodes: 0,
+            bytes: 0,
+        }
+    }
+
+    fn charge_node(&mut self) -> Result<(), DataError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > self.limits.max_nodes {
+            return Err(DataError::LimitExceeded {
+                limit: "max_nodes",
+                detail: format!(
+                    "jq output contains more than {} nodes",
+                    self.limits.max_nodes
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, n: usize) -> Result<(), DataError> {
+        self.bytes = self.bytes.saturating_add(n);
+        if self.bytes > self.limits.max_output_bytes {
+            return Err(DataError::LimitExceeded {
+                limit: "max_output_bytes",
+                detail: format!(
+                    "jq output exceeds {} byte limit",
+                    self.limits.max_output_bytes
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Evaluate `filter_expr` against `input`, returning every emitted JSON value in order.
@@ -137,57 +1544,15 @@ pub fn query_all(
     input: &Value,
     limits: &DataLimits,
 ) -> Result<Vec<Value>, DataError> {
-    let expr = filter_expr.trim();
-    if expr.is_empty() {
-        return Err(DataError::Compile {
-            detail: "jq filter expression must not be empty".into(),
-        });
-    }
-    if expr.len() > limits.max_query_bytes {
-        return Err(DataError::LimitExceeded {
-            limit: "max_query_bytes",
-            detail: format!(
-                "jq filter is {} bytes, limit is {} bytes",
-                expr.len(),
-                limits.max_query_bytes
-            ),
-        });
-    }
+    let filter = compile_filter(filter_expr, limits)?;
     check_value_bounds(input, limits)?;
-
-    let program = File {
-        code: expr,
-        path: (),
-    };
-    let loader = Loader::new(jaq_core::defs().chain(jaq_std::defs()));
-    let arena = Arena::default();
-    let modules = loader
-        .load(&arena, program)
-        .map_err(|errs| DataError::Compile {
-            detail: format_load_errors(&errs),
-        })?;
-
-    // Exclude ambient clock/stderr functions (`now`, `debug`, `stderr`) so evaluation remains
-    // purely deterministic and side-effect-free while preserving regex, math, and `@format` filters.
-    let std_funs = jaq_std::funs::<MeteredData>()
-        .filter(|(name, _, _)| !matches!(*name, "now" | "debug" | "stderr"));
-
-    let filter = Compiler::<_, MeteredData>::default()
-        .with_funs(
-            jaq_core::funs::<MeteredData>()
-                .chain(std_funs)
-                .chain(jaq_json::funs::<MeteredData>()),
-        )
-        .compile(modules)
-        .map_err(|errs| DataError::Compile {
-            detail: format_compile_errors(&errs),
-        })?;
 
     let input_val: Val = serde_json::from_value(input.clone()).map_err(|e| DataError::Eval {
         detail: format!("cannot convert input value into jq runtime representation: {e}"),
     })?;
 
     let run = catch_unwind(AssertUnwindSafe(|| {
+        let _budget_guard = EvalBudgetGuard::enter(limits);
         let meter = StepMeter::new(limits);
         let data = MeteredCtx {
             lut: &filter.lut,
@@ -195,7 +1560,8 @@ pub fn query_all(
         };
         let ctx = Ctx::<MeteredData>::new(data, Vars::new([]));
         let mut results = Vec::new();
-        for item in filter.id.run((ctx, input_val)).map(unwrap_valr) {
+        let mut out_budget = OutputBudget::new(limits);
+        for item in filter.id.run((ctx, BoundedVal(input_val))) {
             if results.len() >= limits.max_output_items {
                 return Err(DataError::LimitExceeded {
                     limit: "max_output_items",
@@ -205,11 +1571,24 @@ pub fn query_all(
                     ),
                 });
             }
-            let val = item.map_err(|e| DataError::Eval {
-                detail: e.to_string(),
-            })?;
-            let json_val = jaq_val_to_json(&val, 0, limits)?;
-            check_value_bounds(&json_val, limits)?;
+            let val = match item {
+                Ok(v) => v,
+                Err(exn) => match exn.get_err() {
+                    Ok(err) => {
+                        return Err(DataError::Eval {
+                            detail: err.to_string(),
+                        });
+                    }
+                    Err(exn) => {
+                        let detail = match exn.get_halt() {
+                            Ok(code) => format!("jq filter halted with code {code}"),
+                            Err(_) => "jq filter terminated with internal exception".into(),
+                        };
+                        return Err(DataError::Eval { detail });
+                    }
+                },
+            };
+            let json_val = jaq_val_to_json_budgeted(&val.0, 0, &mut out_budget)?;
             results.push(json_val);
         }
         Ok(results)
@@ -218,15 +1597,10 @@ pub fn query_all(
     match run {
         Ok(res) => res,
         Err(payload) => {
-            if let Some(BudgetAbort(which)) = payload.downcast_ref::<BudgetAbort>() {
-                let max = if *which == "max_jq_steps" {
-                    limits.max_jq_steps
-                } else {
-                    limits.max_jq_live_contexts
-                };
+            if let Some(abort) = payload.downcast_ref::<BudgetAbort>() {
                 Err(DataError::LimitExceeded {
-                    limit: which,
-                    detail: format!("jq execution exceeded {which} ({max})"),
+                    limit: abort.limit,
+                    detail: abort.detail.clone(),
                 })
             } else {
                 resume_unwind(payload)
@@ -247,37 +1621,65 @@ pub fn query(filter_expr: &str, input: &Value, limits: &DataLimits) -> Result<Va
     }
 }
 
-fn jaq_val_to_json(val: &Val, depth: usize, limits: &DataLimits) -> Result<Value, DataError> {
-    if depth > limits.max_depth {
+fn jaq_val_to_json_budgeted(
+    val: &Val,
+    depth: usize,
+    budget: &mut OutputBudget<'_>,
+) -> Result<Value, DataError> {
+    if depth > budget.limits.max_depth {
         return Err(DataError::LimitExceeded {
             limit: "max_depth",
-            detail: format!("jq output nesting depth exceeds {}", limits.max_depth),
+            detail: format!(
+                "jq output nesting depth exceeds {}",
+                budget.limits.max_depth
+            ),
         });
     }
+    budget.charge_node()?;
     match val {
-        Val::Null => Ok(Value::Null),
-        Val::Bool(b) => Ok(Value::Bool(*b)),
-        Val::Num(num) => jaq_num_to_json(num),
+        Val::Null => {
+            budget.charge_bytes(4)?;
+            Ok(Value::Null)
+        }
+        Val::Bool(b) => {
+            budget.charge_bytes(if *b { 4 } else { 5 })?;
+            Ok(Value::Bool(*b))
+        }
+        Val::Num(num) => {
+            let v = jaq_num_to_json(num)?;
+            budget.charge_bytes(v.to_string().len())?;
+            Ok(v)
+        }
         Val::TStr(bytes) | Val::BStr(bytes) => {
+            budget.charge_bytes(bytes.len().saturating_add(2))?;
             Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
         }
         Val::Arr(items) => {
-            let mut arr = Vec::with_capacity(items.len());
-            for item in items.iter() {
-                arr.push(jaq_val_to_json(item, depth + 1, limits)?);
+            budget.charge_bytes(2)?;
+            let mut arr = Vec::with_capacity(items.len().min(budget.limits.max_nodes));
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    budget.charge_bytes(1)?;
+                }
+                arr.push(jaq_val_to_json_budgeted(item, depth + 1, budget)?);
             }
             Ok(Value::Array(arr))
         }
         Val::Obj(entries) => {
-            let mut map = Map::with_capacity(entries.len());
-            for (k, v) in entries.iter() {
+            budget.charge_bytes(2)?;
+            let mut map = Map::with_capacity(entries.len().min(budget.limits.max_nodes));
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    budget.charge_bytes(1)?;
+                }
                 let key = match k {
                     Val::TStr(bytes) | Val::BStr(bytes) => {
                         String::from_utf8_lossy(bytes).into_owned()
                     }
                     other => other.to_string(),
                 };
-                map.insert(key, jaq_val_to_json(v, depth + 1, limits)?);
+                budget.charge_bytes(key.len().saturating_add(3))?;
+                map.insert(key, jaq_val_to_json_budgeted(v, depth + 1, budget)?);
             }
             Ok(Value::Object(map))
         }

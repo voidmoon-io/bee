@@ -85,7 +85,7 @@ impl ScriptLanguage {
 /// Runtime identifier of the Monty Python worker. Defined here, not in `crate::python`, because
 /// durable fingerprints and checkpoint recovery name it in every build, with or without the
 /// `legacy-python` feature.
-pub const PYTHON_RUNTIME_ID: &str = "monty-1.4.0/bee-python-2/postcard-1";
+pub const PYTHON_RUNTIME_ID: &str = "monty-1.7.0/bee-python-3/cbor-17";
 
 /// What a Python script gets from a build without the `legacy-python` feature.
 #[cfg(not(feature = "legacy-python"))]
@@ -103,7 +103,7 @@ pub enum Request {
         #[serde(default)]
         visual: bool,
         /// Optional list of registered tool names exposed on the `tools` namespace for
-        /// `Object.keys(tools)` introspection in PsychoScript. Ignored by `python-worker`.
+        /// `Object.keys(tools)` (PsychoScript) and `tools.<name>(...)` (Monty Python).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
     },
@@ -111,7 +111,7 @@ pub enum Request {
         snapshot: Vec<u8>,
         result: Value,
         /// Registered tool names kept live across resumes for `Object.keys(tools)` and
-        /// strict namespace resolution in PsychoScript. Ignored by `python-worker`.
+        /// strict namespace resolution in both PsychoScript and Monty Python.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
     },

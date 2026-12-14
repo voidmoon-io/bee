@@ -76,10 +76,32 @@ impl ReadOnlyWorkspaceFs {
         Ok(candidate)
     }
 
+    /// Verify that the parent directory of `lexical` resolves inside `self.canonical_root`
+    /// without traversing an escaping intermediate symlink.
+    fn ensure_parent_contained(&self, lexical: &Path) -> bashkit::Result<()> {
+        if lexical == self.canonical_root {
+            return Ok(());
+        }
+        if let Some(parent) = lexical.parent() {
+            if parent != self.canonical_root && !parent.as_os_str().is_empty() {
+                let canon_parent = std::fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&self.canonical_root) {
+                    return Err(IoError::new(
+                        ErrorKind::PermissionDenied,
+                        "path parent escapes /workspace root",
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve `vfs_path` and verify that following any symlinks keeps the target inside
     /// `self.canonical_root`.
     fn resolve_contained(&self, vfs_path: &Path) -> bashkit::Result<PathBuf> {
         let lexical = self.resolve_lexical(vfs_path)?;
+        self.ensure_parent_contained(&lexical)?;
         // Probe `symlink_metadata` first so missing paths return `NotFound` cleanly and kernel
         // `EACCES` denials surface verbatim.
         let _ = std::fs::symlink_metadata(&lexical)?;
@@ -142,10 +164,39 @@ impl FileSystemExt for ReadOnlyWorkspaceFs {
 impl FileSystem for ReadOnlyWorkspaceFs {
     async fn read_file(&self, path: &Path) -> bashkit::Result<Vec<u8>> {
         let resolved = self.resolve_contained(path)?;
-        let file = std::fs::File::open(&resolved)?;
+        // Check file type before opening so a FIFO (named pipe) or socket inside `/workspace`
+        // cannot block `open(2)`.
+        let pre_meta = std::fs::symlink_metadata(&resolved)?;
+        if pre_meta.is_dir() {
+            return Err(IoError::other("is a directory").into());
+        }
+        if !pre_meta.is_file() {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                "cannot read non-regular file under /workspace",
+            )
+            .into());
+        }
+        let file = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+            }
+            opts.open(&resolved)?
+        };
         let meta = file.metadata()?;
         if meta.is_dir() {
             return Err(IoError::other("is a directory").into());
+        }
+        if !meta.is_file() {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                "cannot read non-regular file under /workspace",
+            )
+            .into());
         }
         if meta.len() > MAX_WORKSPACE_FILE_BYTES {
             return Err(IoError::other(format!(
@@ -192,18 +243,7 @@ impl FileSystem for ReadOnlyWorkspaceFs {
 
     async fn lstat(&self, path: &Path) -> bashkit::Result<Metadata> {
         let lexical = self.resolve_lexical(path)?;
-        if let Some(parent) = lexical.parent() {
-            if parent != self.canonical_root {
-                let canon_parent = std::fs::canonicalize(parent)?;
-                if !canon_parent.starts_with(&self.canonical_root) {
-                    return Err(IoError::new(
-                        ErrorKind::PermissionDenied,
-                        "path parent escapes /workspace root",
-                    )
-                    .into());
-                }
-            }
-        }
+        self.ensure_parent_contained(&lexical)?;
         let meta = std::fs::symlink_metadata(&lexical)?;
         Ok(to_bashkit_metadata(&meta))
     }
@@ -264,14 +304,13 @@ impl FileSystem for ReadOnlyWorkspaceFs {
             Ok(p) => p,
             Err(_) => return Ok(false),
         };
+        if self.ensure_parent_contained(&lexical).is_err() {
+            return Ok(false);
+        }
         match std::fs::symlink_metadata(&lexical) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    Ok(std::fs::canonicalize(&lexical)
-                        .is_ok_and(|t| t.starts_with(&self.canonical_root)))
-                } else {
-                    Ok(true)
-                }
+            Ok(_) => {
+                Ok(std::fs::canonicalize(&lexical)
+                    .is_ok_and(|t| t.starts_with(&self.canonical_root)))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -292,6 +331,7 @@ impl FileSystem for ReadOnlyWorkspaceFs {
 
     async fn read_link(&self, path: &Path) -> bashkit::Result<PathBuf> {
         let lexical = self.resolve_lexical(path)?;
+        self.ensure_parent_contained(&lexical)?;
         let target = std::fs::read_link(&lexical)?;
         let resolved = std::fs::canonicalize(&lexical)?;
         if !resolved.starts_with(&self.canonical_root) {

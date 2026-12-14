@@ -287,6 +287,14 @@ async fn prepare_bash(
         bash.set_env(k, v);
     }
 
+    if !mounted_workspace && request.cwd.is_none() {
+        let mut state = bash.shell_state();
+        if state.cwd.starts_with("/workspace") {
+            state.cwd = PathBuf::from("/scratch");
+            bash.restore_shell_state(&state);
+        }
+    }
+
     if let Some(ref explicit_cwd) = request.cwd {
         if explicit_cwd.trim().is_empty() || explicit_cwd.contains('\0') {
             return Err("virtual bash `cwd` must be a non-empty path without NUL bytes".into());
@@ -396,11 +404,15 @@ where
     let exec_res = {
         let exec_fut = bash.exec(&request.script);
         tokio::pin!(exec_fut);
+        let mut rpc_closed = false;
         loop {
             tokio::select! {
                 res = &mut exec_fut => break res,
-                maybe_ticket = rpc_rx.recv() => {
-                    let Some(ticket) = maybe_ticket else { continue };
+                maybe_ticket = rpc_rx.recv(), if !rpc_closed => {
+                    let Some(ticket) = maybe_ticket else {
+                        rpc_closed = true;
+                        continue;
+                    };
                     let out_frame = match ticket.action {
                         RpcAction::Call { name, arguments } => WorkerFrame::Call { name, arguments },
                         RpcAction::Batch { calls } => WorkerFrame::Batch { calls },

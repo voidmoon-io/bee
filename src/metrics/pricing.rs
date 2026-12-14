@@ -461,5 +461,24 @@ mod tests {
             .is_some_and(|usd| usd > 0.0));
         // Zero-cost placeholder rows stay unpriced.
         assert_eq!(rates("groq/allam-2-7b"), None);
+        // Routed OpenRouter models configured via `provider = "openai-compat"` resolve via
+        // OpenRouter's catalog (including newer `-MMDD` snapshots), while bare local names stay unpriced.
+        assert!(cost(
+            "openai-compat/deepseek/deepseek-v4.1-flash-1214",
+            &usage(1_000_000, 1_000_000)
+        )
+        .is_some_and(|usd| usd > 0.0));
+        assert!(cost(
+            "openai-compat/deepseek/deepseek-v4-pro",
+            &usage(1_000_000, 1_000_000)
+        )
+        .is_some_and(|usd| usd > 0.0));
+        assert_eq!(
+            cost(
+                "openai-compat/deepseek/deepseek-v4.1-flash:free",
+                &usage(1_000_000, 1_000_000)
+            ),
+            None
+        );
     }
 }

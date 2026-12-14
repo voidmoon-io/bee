@@ -29,23 +29,84 @@ use rig_core::catalog::{Catalog, ModelSpec};
 
 /// Look up `model_id` in Rig's built-in model catalog when it carries an explicit vendor prefix.
 ///
-/// `mock/` and `openai-compat/` are skipped deliberately: `mock/` is an offline test double, and
-/// `openai-compat/` covers arbitrary local/custom endpoints (Ollama, vLLM, etc.) whose limits and
-/// pricing cannot be guessed from a bare model name. Bee's `gemini/` prefix maps to Rig's
-/// `gcp.gemini` catalog vendor.
+/// `mock/` and bare `openai-compat/<model>` names (local Ollama, vLLM, etc.) are skipped
+/// deliberately because their limits and pricing cannot be guessed from a bare local model name.
+/// Routed `openai-compat/<vendor>/<model>` slugs (such as OpenRouter's
+/// `deepseek/deepseek-v4.1-flash-1214`) resolve against Rig's `openrouter/` catalog first and then
+/// the upstream `<vendor>/<model>` directly. Bee's `gemini/` prefix maps to Rig's `gcp.gemini`
+/// catalog vendor.
 pub(crate) fn catalog_spec(model_id: &str) -> Option<&'static ModelSpec> {
     let (vendor, rest) = model_id.split_once('/')?;
-    if matches!(vendor, "mock" | "openai-compat") || rest.is_empty() {
+    if vendor == "mock" || rest.is_empty() {
         return None;
     }
     let catalog = Catalog::builtin();
-    if vendor == "gemini" {
-        return catalog
-            .resolve(&format!("gcp.gemini/{rest}"))
-            .ok()
-            .map(|r| r.spec);
+    if vendor == "openai-compat" {
+        if !rest.contains('/') {
+            return None;
+        }
+        return resolve_with_date_fallback(catalog, &format!("openrouter/{rest}"))
+            .or_else(|| resolve_with_date_fallback(catalog, rest));
     }
-    catalog.resolve(model_id).ok().map(|r| r.spec)
+    if vendor == "gemini" {
+        return resolve_with_date_fallback(catalog, &format!("gcp.gemini/{rest}"));
+    }
+    resolve_with_date_fallback(catalog, model_id)
+}
+
+/// Resolve `id` in `catalog`, falling back to the base model name when `id` carries a trailing
+/// numeric date snapshot suffix (`-MMDD`, `-YYYYMMDD`, or `-YYYY-MM-DD`, e.g.
+/// `deepseek-v4.1-flash-1214` → `deepseek-v4.1-flash`).
+fn resolve_with_date_fallback(catalog: &'static Catalog, id: &str) -> Option<&'static ModelSpec> {
+    if let Ok(resolved) = catalog.resolve(id) {
+        return Some(resolved.spec);
+    }
+    let base = strip_date_snapshot(id)?;
+    catalog.resolve(base).ok().map(|r| r.spec)
+}
+
+fn strip_date_snapshot(id: &str) -> Option<&str> {
+    // Only strip numeric date suffixes on the model leaf (never `:free` or other tags).
+    let leaf_start = id.rfind('/').map_or(0, |i| i + 1);
+    let leaf = &id[leaf_start..];
+    if leaf.contains(':') {
+        return None;
+    }
+    // `-YYYY-MM-DD` (11 bytes)
+    if let Some(stem) = leaf.get(..leaf.len().saturating_sub(11)) {
+        let tail = &leaf[stem.len()..];
+        let b = tail.as_bytes();
+        if b.len() == 11
+            && b[0] == b'-'
+            && b[5] == b'-'
+            && b[8] == b'-'
+            && b[1..5].iter().all(u8::is_ascii_digit)
+            && b[6..8].iter().all(u8::is_ascii_digit)
+            && b[9..11].iter().all(u8::is_ascii_digit)
+            && !stem.is_empty()
+        {
+            return Some(&id[..leaf_start + stem.len()]);
+        }
+    }
+    // `-YYYYMMDD` (9 bytes) or `-MMDD` (5 bytes, valid month/day)
+    let (stem, digits) = leaf.rsplit_once('-')?;
+    if stem.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let is_date = match digits.len() {
+        8 => {
+            let mm: u8 = digits[4..6].parse().ok()?;
+            let dd: u8 = digits[6..8].parse().ok()?;
+            (1..=12).contains(&mm) && (1..=31).contains(&dd)
+        }
+        4 => {
+            let mm: u8 = digits[0..2].parse().ok()?;
+            let dd: u8 = digits[2..4].parse().ok()?;
+            (1..=12).contains(&mm) && (1..=31).contains(&dd)
+        }
+        _ => false,
+    };
+    is_date.then(|| &id[..leaf_start + stem.len()])
 }
 
 /// The context window of `model_id` (`"<provider>/<model>"` or a bare model name), or `None` when bee
@@ -171,5 +232,15 @@ mod tests {
         assert!(context_window("openrouter/aion-labs/aion-2.0").is_some_and(|n| n > 0));
         // Zero-context image models in the catalog are ignored.
         assert_eq!(context_window("openai/chatgpt-image-latest"), None);
+        // Routed `openai-compat/<vendor>/<model>` (e.g. OpenRouter) resolves through Rig's catalog,
+        // including newer `-MMDD` date snapshots, while bare local names stay `None`.
+        assert!(
+            context_window("openai-compat/deepseek/deepseek-v4.1-flash-1214")
+                .is_some_and(|n| n >= 128_000)
+        );
+        assert!(
+            context_window("openai-compat/deepseek/deepseek-v4-pro").is_some_and(|n| n >= 128_000)
+        );
+        assert_eq!(context_window("openai-compat/qwen2.5-coder"), None);
     }
 }

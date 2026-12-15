@@ -351,11 +351,17 @@ fn login(v: &Value) -> &str {
 
 /// `2024-05-01T12:34:56Z` → `2024-05-01 12:34Z`.
 pub fn short_time(t: &str) -> String {
-    if t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') {
-        format!("{} {}Z", &t[..10], &t[11..16])
-    } else {
-        t.to_string()
+    if t.as_bytes().get(10) == Some(&b'T') {
+        if let (Some(day), Some(hm)) = (t.get(..10), t.get(11..16)) {
+            return format!("{day} {hm}Z");
+        }
     }
+    t.to_string()
+}
+
+/// Safe 12-byte prefix of a commit SHA without risking UTF-8 boundary panics on untrusted input.
+pub fn short_sha(sha: &str) -> &str {
+    &sha[..sha.floor_char_boundary(sha.len().min(12))]
 }
 
 fn names(v: &Value, key: &str, field: &str) -> Vec<String> {
@@ -691,7 +697,7 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
     let stats = c.get("stats").cloned().unwrap_or(Value::Null);
     let mut out = format!(
         "# {repo} commit {}\n\nAuthor: {} <{}>{} · {}\n",
-        &sha[..sha.len().min(12)],
+        short_sha(sha),
         s(&author, "name"),
         s(&author, "email"),
         c.get("author")
@@ -1004,13 +1010,13 @@ pub fn render_tag_release(release: &Value, c: &Value, repo: &str) -> (String, Va
     let stats = c.get("stats").cloned().unwrap_or(Value::Null);
     out.push_str(&format!(
         "\n## Tagged commit\n\n{} · {} · {}\n{}\nChanges: +{} −{} in {files} file(s). Read `{repo}@{}` for the diff.\n",
-        &sha[..sha.len().min(12)],
+        short_sha(sha),
         s(&author, "name"),
         short_time(s(&author, "date")),
         s(&commit, "message").lines().next().unwrap_or(""),
         stats.get("additions").and_then(Value::as_u64).unwrap_or(0),
         stats.get("deletions").and_then(Value::as_u64).unwrap_or(0),
-        &sha[..sha.len().min(12)],
+        short_sha(sha),
     ));
     data["commit"] = json!({
         "sha": sha, "message": s(&commit, "message"), "date": s(&author, "date"),
@@ -1399,5 +1405,19 @@ mod tests {
         assert!(text.contains("@bob"));
         assert_eq!(data["labels"][0], "security");
         assert_eq!(data["comments"][0]["author"], "bob");
+    }
+
+    #[test]
+    fn short_time_and_short_sha_never_panic_on_multibyte_utf8() {
+        assert_eq!(short_time("2024-05-01T12:34:56Z"), "2024-05-01 12:34Z");
+        // Byte 10 is 'T', byte 16 lands inside the multi-byte 'é' (bytes 15..17).
+        assert_eq!(short_time("0123456789T1234é"), "0123456789T1234é");
+        // Multi-byte character straddling byte 10.
+        assert_eq!(short_time("012345678éT123456"), "012345678éT123456");
+
+        assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
+        // Byte 12 lands inside the multi-byte 'é' (bytes 11..13).
+        assert_eq!(short_sha("0123456789aé"), "0123456789a");
+        assert_eq!(short_sha("ééééééé"), "éééééé");
     }
 }

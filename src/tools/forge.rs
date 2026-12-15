@@ -37,6 +37,19 @@ pub const GITHUB_READ_TOOLS: &[&str] = &["gh_read", "gh_list", "gh_search", "gh_
 const WORKER_CAP: usize = 24 * 1024 * 1024;
 /// Most comment pages (100 each) `gh_read` fetches for one issue or PR.
 const MAX_COMMENT_PAGES: u32 = 5;
+fn is_github_dir_listing(entries: &[Value]) -> bool {
+    entries.iter().all(|e| {
+        e.as_object().is_some_and(|obj| {
+            obj.get("name").and_then(Value::as_str).is_some()
+                && obj.get("path").and_then(Value::as_str).is_some()
+                && matches!(
+                    obj.get("type").and_then(Value::as_str),
+                    Some("file" | "dir" | "symlink" | "submodule")
+                )
+        })
+    })
+}
+
 const RAW: &str = "application/vnd.github.raw+json";
 
 // ── transport ────────────────────────────────────────────────────────────────────────────────────
@@ -628,8 +641,21 @@ impl GhRead {
                     }
                 })?;
                 match &resp.body {
-                    ApiBody::Json(Value::Array(entries)) => {
+                    ApiBody::Json(Value::Array(entries)) if is_github_dir_listing(entries) => {
                         Ok(github::render_dir(&slug, path, git_ref.as_deref(), entries))
+                    }
+                    ApiBody::Json(Value::Array(items)) => {
+                        let rendered = serde_json::to_string_pretty(items).unwrap_or_default();
+                        let header = format!(
+                            "# {what}{}\n\n{moved}",
+                            git_ref
+                                .as_ref()
+                                .map(|g| format!(" @ {g}"))
+                                .unwrap_or_default()
+                        );
+                        let data = json!({"kind": "file", "repo": slug, "path": path, "ref": git_ref,
+                                          "content": rendered, "truncated": resp.truncated});
+                        Ok((format!("{header}{rendered}"), data))
                     }
                     ApiBody::Text(t) => {
                         if t.contains('\0') {
@@ -968,7 +994,7 @@ fn list_item(kind: &str, slug: &str, v: &Value) -> (String, Value) {
             (
                 format!(
                     "{slug}@{} {} {}: {}",
-                    &sha[..sha.len().min(12)],
+                    github::short_sha(sha),
                     github::short_time(date),
                     if user != "ghost" {
                         format!("@{user}")
@@ -996,7 +1022,7 @@ fn list_item(kind: &str, slug: &str, v: &Value) -> (String, Value) {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             (
-                format!("{} {}", st("name"), &sha[..sha.len().min(12)]),
+                format!("{} {}", st("name"), github::short_sha(sha)),
                 json!({"name": st("name"), "sha": sha, "protected": v.get("protected")}),
             )
         }
@@ -2393,5 +2419,57 @@ mod tests {
             assert!(t.codemode_eligible());
             assert!(t.is_parallel_safe());
         }
+    }
+
+    #[tokio::test]
+    async fn gh_read_does_not_misclassify_json_array_files_as_directories() {
+        let mut fake = Fake::default();
+        fake.routes.insert(
+            "/repos/o/r/contents/fixtures.json?".into(),
+            ok(json!([{"id": 1, "rule": "sqli"}, {"id": 2, "rule": "xss"}])),
+        );
+        fake.routes.insert(
+            "/repos/o/r/contents/src?".into(),
+            ok(json!([
+                {"name": "lib.rs", "path": "src/lib.rs", "type": "file", "size": 42}
+            ])),
+        );
+        let read = GhRead(api(Arc::new(fake)));
+        let sb = Sandbox::host(Vec::new());
+
+        let file_out = read
+            .execute(
+                ReadArgs {
+                    target: "o/r:fixtures.json".into(),
+                    offset: None,
+                    limit: None,
+                    include: None,
+                },
+                &ctx(),
+                &sb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(file_out.data["kind"], "file");
+        assert!(file_out.data["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"sqli\""));
+
+        let dir_out = read
+            .execute(
+                ReadArgs {
+                    target: "o/r:src".into(),
+                    offset: None,
+                    limit: None,
+                    include: None,
+                },
+                &ctx(),
+                &sb,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dir_out.data["kind"], "directory");
+        assert!(dir_out.summary.contains("lib.rs"));
     }
 }

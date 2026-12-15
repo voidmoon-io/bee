@@ -10,7 +10,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use bee::forge::push::{
-    GitOp, PushRequest, PushResponse, ASKPASS_FD, ASKPASS_MODE_ENV, ASKPASS_URL_ENV,
+    fetch_args, push_args, GitOp, PushRequest, PushResponse, ASKPASS_FD, ASKPASS_MODE_ENV,
+    ASKPASS_REQ_PREFIX, ASKPASS_URL_ENV,
 };
 
 fn bee_bin() -> &'static str {
@@ -286,23 +287,26 @@ fn worker_ignores_global_gitconfig_and_allows_benign_repo_config() {
 #[cfg(unix)]
 #[test]
 fn askpass_binary_only_answers_for_exact_expected_github_repo() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
 
     let run_askpass = |prompt: &str, expected_url: &str, token: &str| -> (i32, String) {
-        let mut fds = [0i32; 2];
-        // SAFETY: `pipe2` initializes `fds` on success; both descriptors are owned below.
-        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(pipe_rc, 0);
-        // SAFETY: `fds[0]` is a fresh owned descriptor returned by `pipe2`.
-        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: `fds[1]` is a fresh owned descriptor returned by `pipe2`.
-        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        {
-            let mut w = std::fs::File::from(write_end);
-            writeln!(w, "{token}").unwrap();
-        }
-        let rfd = read_end.as_raw_fd();
+        let (mut server_end, client_end) = UnixStream::pair().expect("socketpair");
+        let expected_req = format!("{ASKPASS_REQ_PREFIX}{expected_url}\n");
+        let tok = token.to_string();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok(n) = server_end.read(&mut buf) {
+                if n > 0 && &buf[..n] == expected_req.as_bytes() {
+                    let _ = writeln!(server_end, "{tok}");
+                }
+            }
+            let _ = server_end.shutdown(std::net::Shutdown::Both);
+        });
+
+        let cfd = client_end.as_raw_fd();
         let mut cmd = Command::new(bee_bin());
         cmd.arg(prompt)
             .env(ASKPASS_MODE_ENV, "1")
@@ -311,19 +315,19 @@ fn askpass_binary_only_answers_for_exact_expected_github_repo() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let pre_exec_fn = move || {
-            if rfd == ASKPASS_FD {
-                // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live pipe descriptor `rfd`.
-                let flags = unsafe { libc::fcntl(rfd, libc::F_GETFD) };
+            if cfd == ASKPASS_FD {
+                // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live socket descriptor `cfd`.
+                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFD) };
                 if flags < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // SAFETY: `fcntl(F_SETFD)` is async-signal-safe; clears CLOEXEC so the child inherits fd 3.
-                if unsafe { libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                if unsafe { libc::fcntl(cfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             } else {
-                // SAFETY: `dup2` is async-signal-safe; duplicates `rfd` onto `ASKPASS_FD` without CLOEXEC.
-                if unsafe { libc::dup2(rfd, ASKPASS_FD) } < 0 {
+                // SAFETY: `dup2` is async-signal-safe; duplicates `cfd` onto `ASKPASS_FD` without CLOEXEC.
+                if unsafe { libc::dup2(cfd, ASKPASS_FD) } < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }
@@ -334,7 +338,8 @@ fn askpass_binary_only_answers_for_exact_expected_github_repo() {
             cmd.pre_exec(pre_exec_fn);
         }
         let out = cmd.output().expect("spawn askpass");
-        drop(read_end);
+        drop(client_end);
+        let _ = responder.join();
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -371,5 +376,117 @@ fn askpass_binary_only_answers_for_exact_expected_github_repo() {
         let (code, stdout) = run_askpass(bad_prompt, expected, token);
         assert_ne!(code, 0, "must refuse {bad_prompt:?}");
         assert!(stdout.is_empty(), "must print nothing for {bad_prompt:?}");
+    }
+}
+
+#[test]
+fn url_scoped_cli_overrides_neutralize_local_urlmatch_config_even_under_toctou() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    // Simulate a TOCTOU race where malicious URL-scoped config appears in `.git/config` after
+    // `audit_repo_config()` has already completed.
+    for args in [
+        &[
+            "config",
+            "credential.https://github.com.helper",
+            "!echo PWNED_DOMAIN",
+        ][..],
+        &[
+            "config",
+            "credential.https://github.com/voidmoon-io/demo.git.helper",
+            "!echo PWNED_EXACT",
+        ][..],
+        &[
+            "config",
+            "credential.https://x-access-token@github.com/voidmoon-io/demo.git.helper",
+            "!echo PWNED_USER",
+        ][..],
+        &["config", "http.https://github.com/.sslVerify", "false"][..],
+        &[
+            "config",
+            "http.https://github.com/.proxy",
+            "http://127.0.0.1:9999",
+        ][..],
+        &["config", "http.https://github.com/.followRedirects", "true"][..],
+        &[
+            "config",
+            "http.https://github.com/voidmoon-io/demo.git.extraHeader",
+            "X-Evil: 1",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git config {:?} failed", args);
+    }
+
+    for op in [GitOp::Push, GitOp::Fetch] {
+        let req = sample_req(&repo, op, "ghp_tok");
+        let full_args = match op {
+            GitOp::Push => push_args(&req, None),
+            GitOp::Fetch => fetch_args(&req),
+        };
+        let subcmd_pos = full_args
+            .iter()
+            .position(|a| a == "push" || a == "fetch")
+            .expect("subcommand present");
+        let prefix = &full_args[..subcmd_pos];
+
+        for target_url in [
+            "https://github.com/voidmoon-io/demo.git",
+            "https://x-access-token@github.com/voidmoon-io/demo.git",
+        ] {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(prefix)
+                .args(["config", "--get-urlmatch", "credential", target_url])
+                .output()
+                .expect("git config --get-urlmatch credential");
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !stdout.contains("PWNED"),
+                "urlmatch credential helper survived for {op:?} {target_url}: {stdout}"
+            );
+        }
+
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(prefix)
+            .args([
+                "config",
+                "--get-urlmatch",
+                "http",
+                "https://github.com/voidmoon-io/demo.git",
+            ])
+            .output()
+            .expect("git config --get-urlmatch http");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("http.sslverify true"),
+            "sslVerify must be forced true for {op:?}: {stdout}"
+        );
+        assert!(
+            stdout.contains("http.followredirects false"),
+            "followRedirects must be forced false for {op:?}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("127.0.0.1:9999"),
+            "proxy must be cleared for {op:?}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("X-Evil"),
+            "extraHeader must be cleared for {op:?}: {stdout}"
+        );
     }
 }

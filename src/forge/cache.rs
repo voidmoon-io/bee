@@ -9,11 +9,14 @@
 //! uncached.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{ApiRequest, ApiResponse, Method};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -108,10 +111,16 @@ impl Cache {
             return;
         }
         let path = self.path_for(req, secret);
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        if write_private(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        } else {
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp{}.{seq}", std::process::id()));
+        let Ok(mut f) = create_private_file(&tmp) else {
+            return;
+        };
+        let write_and_rename = std::io::Write::write_all(&mut f, &bytes).and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, &path)
+        });
+        if write_and_rename.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -125,15 +134,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)
+        .open(path)
 }
 
 #[cfg(test)]
@@ -189,5 +196,41 @@ mod tests {
             cache.prepare(&mut other, "tok-b").is_none(),
             "another account must miss"
         );
+    }
+
+    #[test]
+    fn concurrent_stores_for_same_key_do_not_collide_or_leak_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().join("forge"));
+        let req = ApiRequest::get(Service::Github, "/repos/o/r");
+        std::thread::scope(|s| {
+            for i in 0..16u64 {
+                let c = cache.clone();
+                let r = req.clone();
+                s.spawn(move || {
+                    c.settle(
+                        &r,
+                        "tok-shared",
+                        None,
+                        resp(200, Some(&format!("\"e{i}\"")), serde_json::json!({"n": i})),
+                    );
+                });
+            }
+        });
+        let mut probe = req.clone();
+        let stored = cache
+            .prepare(&mut probe, "tok-shared")
+            .expect("entry must be readable after concurrent stores");
+        assert!(stored.json().unwrap()["n"].as_u64().is_some());
+        let entries: Vec<_> = std::fs::read_dir(cache.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "no stray temp files should remain: {entries:?}"
+        );
+        assert!(entries[0].ends_with(".json"));
     }
 }

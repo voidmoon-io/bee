@@ -176,7 +176,15 @@ impl TypedTool for GhEnsureComment {
         let prov = remote(format!("github:{owner}/{repo}"));
         let mut data = json!({"repo": format!("{owner}/{repo}"), "number": number, "key": a.key});
         let (action, url) = match (existing, body) {
-            (None, None) => ("absent", String::new()),
+            (None, None) => {
+                if more {
+                    return Err(ToolFailure::precondition(
+                        format!("{slug} has more than {} comments; bee read only the first {}, so it cannot confirm `{}` is absent", MAX_COMMENT_PAGES * 100, MAX_COMMENT_PAGES * 100, a.key),
+                        "Check or delete the comment by hand.",
+                    ));
+                }
+                ("absent", String::new())
+            }
             (Some(c), None) => {
                 let id = c.get("id").and_then(Value::as_u64).unwrap_or(0);
                 send(
@@ -1045,5 +1053,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.hint.unwrap().contains("commit and push"));
+    }
+
+    #[tokio::test]
+    async fn ensure_comment_absent_refuses_when_comments_exceed_page_limit() {
+        let page: Vec<Value> = (0..100)
+            .map(|i| json!({"id": i, "body": "unrelated", "html_url": "u"}))
+            .collect();
+        let mut responses = Vec::new();
+        for p in 1..=MAX_COMMENT_PAGES {
+            let mut r = resp(200, Value::Array(page.clone()));
+            r.link = Some(format!(
+                "<https://api.github.com/repos/o/r/issues/1/comments?page={}>; rel=\"next\"",
+                p + 1
+            ));
+            responses.push(r);
+        }
+        let (a, _) = api(responses);
+        let err = GhEnsureComment(a)
+            .execute(
+                CommentArgs {
+                    target: "o/r#1".into(),
+                    key: "audit-note".into(),
+                    body: None,
+                    absent: true,
+                },
+                &ToolContext::default(),
+                &sb(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            crate::tools::runtime::ToolFailureKind::PreconditionFailed
+        );
+        assert!(err.message.contains("cannot confirm"));
     }
 }

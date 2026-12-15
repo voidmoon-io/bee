@@ -166,9 +166,9 @@ pub async fn execute(
     sandbox: &crate::Sandbox,
 ) -> Result<Response, String> {
     match lang {
-        ScriptLanguage::TypeScript => psychoscript::execute(request, sandbox).await,
+        ScriptLanguage::TypeScript => Box::pin(psychoscript::execute(request, sandbox)).await,
         #[cfg(feature = "legacy-python")]
-        ScriptLanguage::Python => crate::python::execute(request, sandbox).await,
+        ScriptLanguage::Python => Box::pin(crate::python::execute(request, sandbox)).await,
         #[cfg(not(feature = "legacy-python"))]
         ScriptLanguage::Python => {
             let _ = (request, sandbox);
@@ -203,20 +203,16 @@ where
         return Err(spec.request_too_large.into());
     }
     let exe = crate::tools::exec::bee_executable()?;
-    let result = tokio::time::timeout(
+    let exe_str = exe.to_str().ok_or("worker path is not UTF-8")?;
+    let args = [
+        spec.subcommand.to_string(),
+        "--parent".to_string(),
+        std::process::id().to_string(),
+    ];
+    let result = Box::pin(tokio::time::timeout(
         spec.timeout,
-        crate::tools::exec::run_worker(
-            sandbox,
-            exe.to_str().ok_or("worker path is not UTF-8")?,
-            &[
-                spec.subcommand.into(),
-                "--parent".into(),
-                std::process::id().to_string(),
-            ],
-            input,
-            spec.max_frame,
-        ),
-    )
+        crate::tools::exec::run_worker(sandbox, exe_str, &args, input, spec.max_frame),
+    ))
     .await
     .map_err(|_| format!("{} worker deadline exceeded", spec.label))?;
     if result.is_error || result.truncated {

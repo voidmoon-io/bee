@@ -518,7 +518,7 @@ async fn run(
                         let slot = Slot::new(live);
                         sessions.insert(id.clone(), slot.clone());
                         reply(Ok(LoadSessionResponse::new().config_options(options)));
-                        watch_wakeups(&slot, id.clone(), tx.clone());
+                        watch_wakeups(&slot, id, tx.clone());
                         for n in notices {
                             sink.send(agent_text(&format!("bee: {n}\n")));
                         }

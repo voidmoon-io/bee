@@ -152,7 +152,7 @@ impl Wakeups {
         timezone: Option<&str>,
         until: Option<&str>,
     ) -> Result<Created, String> {
-        let now = timer::now_unix();
+        let now = timer::now_unix_ceil();
         let note = note.trim();
         if note.is_empty() {
             return Err("`note` is empty: write what to do when you wake, and why".into());
@@ -429,12 +429,14 @@ mod tests {
     #[tokio::test]
     async fn a_wakeup_comes_due_once_and_carries_the_note() {
         let (_tmp, w) = open();
-        w.create(&after("1s"), "check the scan\nthen report", None, None)
+        let start = std::time::Instant::now();
+        w.create(&after("2s"), "check the scan\nthen report", None, None)
             .unwrap();
         assert!(w.take_due().is_none(), "not yet");
-        tokio::time::timeout(Duration::from_secs(4), w.due())
+        tokio::time::timeout(Duration::from_secs(6), w.due())
             .await
-            .expect("due within its second");
+            .expect("due soon after its time");
+        assert!(start.elapsed() >= Duration::from_secs(2), "cut short");
         let fired = w.take_due().unwrap();
         assert!(fired.prompt.contains("not from the user"));
         assert!(fired.prompt.ends_with("check the scan\nthen report"));
@@ -468,7 +470,7 @@ mod tests {
     async fn one_missed_while_closed_runs_late_on_resume_and_only_once() {
         let (tmp, w) = open();
         w.create(&after("1h"), "n", None, None).unwrap();
-        age(&w, "w1", 3 * 3600);
+        age(&w, "w1", 3 * 3600 + 30);
         drop(w);
 
         let w = reopen(&tmp, "s1");

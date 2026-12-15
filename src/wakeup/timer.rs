@@ -19,6 +19,12 @@ pub fn now_unix() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
+/// The wall clock, rounded up to a whole second: a wait counted from here is never cut short.
+pub fn now_unix_ceil() -> i64 {
+    let now = jiff::Timestamp::now();
+    now.as_second() + i64::from(now.subsec_nanosecond() > 0)
+}
+
 async fn coarse(unix: i64) {
     loop {
         let left = unix - now_unix();

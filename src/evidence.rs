@@ -55,6 +55,46 @@ pub struct ReceiptMeta {
     pub marker: Option<String>,
 }
 
+/// The call metadata a history query can return without exposing the result body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptSummary {
+    pub id: String,
+    pub sequence: u64,
+    pub observed_at: String,
+    pub call_id: String,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub is_error: bool,
+    pub truncated: bool,
+    pub original_len: Option<usize>,
+    pub result_bytes: usize,
+}
+
+/// Bounded filters for [`EvidenceStore::history`]. Results are newest first.
+#[derive(Debug, Clone, Default)]
+pub struct ReceiptFilter {
+    pub call_id: Option<String>,
+    pub tool: Option<String>,
+    /// Case-insensitive substring over the call id, tool and serialized arguments. Result bodies
+    /// are deliberately not searched here; fetch one receipt and use its bounded `grep` view.
+    pub search: Option<String>,
+    /// Return entries with a sequence strictly below this pagination cursor.
+    pub before: Option<u64>,
+    /// Zero selects the store default; the store clamps every page to a bounded size.
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptPage {
+    pub calls: Vec<ReceiptSummary>,
+    /// Pass as `before` for the next older page, or `None` when there are no more matching calls.
+    pub next_before: Option<u64>,
+    /// Matching calls before pagination.
+    pub total: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvidenceStore {
     root: PathBuf,
@@ -62,6 +102,9 @@ pub struct EvidenceStore {
     /// Durable only: receipt IDs the session store committed. A file on disk is not provenance;
     /// the sandbox may be able to write there, so a durable citation must name a committed ID.
     committed: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Session-local call metadata, shared by clones. This never goes into the model's context;
+    /// `receipt_get` projects bounded pages from it on demand.
+    history: Arc<Mutex<Vec<ReceiptSummary>>>,
 }
 
 impl EvidenceStore {
@@ -77,6 +120,7 @@ impl EvidenceStore {
             root: root.into(),
             session_id: session.0.clone(),
             committed: Some(Arc::default()),
+            history: Arc::default(),
         })
     }
 
@@ -98,6 +142,10 @@ impl EvidenceStore {
                 .expect("committed receipts lock")
                 .remove(id);
         }
+        self.history
+            .lock()
+            .expect("receipt history lock")
+            .retain(|entry| entry.id != id);
     }
 
     pub fn session_id(&self) -> &str {
@@ -114,6 +162,7 @@ impl EvidenceStore {
                 NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ),
             committed: None,
+            history: Arc::default(),
         }
     }
 
@@ -151,6 +200,11 @@ impl EvidenceStore {
         }
         let id = format!("sha256:{:x}", Sha256::digest(&bytes));
         Storage::open(&self.root)?.publish_blob(&filename(&id)?, &bytes)?;
+        // A durable receipt becomes visible to the session only when its journal commits the id;
+        // `publish`/`admit_committed` index it there instead.
+        if self.committed.is_none() {
+            self.index_receipt(id.clone(), &receipt);
+        }
         Ok(id)
     }
 
@@ -214,7 +268,10 @@ impl EvidenceStore {
     pub fn publish(&self, publication: &ReceiptPublication, attempt: &Attempt) -> io::Result<()> {
         self.validate_prepared(publication, attempt)?;
         Storage::open(&self.root)?
-            .publish_blob(&filename(&publication.id)?, publication.bytes.as_bytes())
+            .publish_blob(&filename(&publication.id)?, publication.bytes.as_bytes())?;
+        let receipt = self.validate_prepared(publication, attempt)?;
+        self.index_receipt(publication.id.clone(), &receipt);
+        Ok(())
     }
 
     /// Delivery checks disk even after publication was acknowledged in an earlier activation.
@@ -239,6 +296,104 @@ impl EvidenceStore {
         let name = filename(id)?;
         let bytes = Storage::open(&self.root)?.read_blob(&name, MAX_RECEIPT_BYTES as u64)?;
         decode(id, &bytes)
+    }
+
+    fn index_receipt(&self, id: String, receipt: &Receipt) {
+        if receipt.session_id != self.session_id {
+            return;
+        }
+        let mut history = self.history.lock().expect("receipt history lock");
+        if history.iter().any(|entry| entry.id == id) {
+            return;
+        }
+        let attachments: usize = receipt
+            .result
+            .attachments
+            .iter()
+            .map(|attachment| attachment.byte_len)
+            .sum();
+        history.push(ReceiptSummary {
+            id,
+            sequence: receipt.sequence,
+            observed_at: receipt.observed_at.clone(),
+            call_id: receipt.call_id.clone(),
+            tool: receipt.tool.clone(),
+            arguments: receipt.arguments.clone(),
+            is_error: receipt.result.is_error,
+            truncated: receipt.result.truncated,
+            original_len: receipt.result.original_len,
+            result_bytes: receipt.result.content.len().saturating_add(attachments),
+        });
+    }
+
+    /// Rebuild only the metadata of newly committed durable receipts. This runs on demand from the
+    /// blocking `receipt_get` call, never while a durable session is being opened.
+    fn backfill_committed(&self) {
+        let Some(committed) = &self.committed else {
+            return;
+        };
+        let committed: Vec<String> = committed
+            .lock()
+            .expect("committed receipts lock")
+            .iter()
+            .cloned()
+            .collect();
+        let indexed: BTreeSet<String> = self
+            .history
+            .lock()
+            .expect("receipt history lock")
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        for id in committed.into_iter().filter(|id| !indexed.contains(id)) {
+            if let Ok(receipt) = self.get(&id) {
+                self.index_receipt(id, &receipt);
+            }
+        }
+    }
+
+    /// Search this session's call history without putting the history itself into the conversation.
+    /// Pages are newest first and carry no result bodies; the returned receipt id selects a bounded
+    /// result view through `receipt_get`.
+    pub fn history(&self, filter: ReceiptFilter) -> ReceiptPage {
+        self.backfill_committed();
+        let search = filter.search.as_deref().map(str::to_lowercase);
+        let mut entries: Vec<ReceiptSummary> = self
+            .history
+            .lock()
+            .expect("receipt history lock")
+            .iter()
+            .filter(|entry| {
+                filter
+                    .call_id
+                    .as_ref()
+                    .is_none_or(|call_id| &entry.call_id == call_id)
+                    && filter.tool.as_ref().is_none_or(|tool| &entry.tool == tool)
+                    && filter.before.is_none_or(|before| entry.sequence < before)
+                    && search.as_ref().is_none_or(|needle| {
+                        let needle = needle.as_str();
+                        entry.call_id.to_lowercase().contains(needle)
+                            || entry.tool.to_lowercase().contains(needle)
+                            || entry.arguments.to_string().to_lowercase().contains(needle)
+                    })
+            })
+            .cloned()
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.sequence));
+        let total = entries.len();
+        let limit = if filter.limit == 0 {
+            20
+        } else {
+            filter.limit.clamp(1, 100)
+        };
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_before = has_more.then(|| entries.last().map_or(0, |entry| entry.sequence));
+        ReceiptPage {
+            calls: entries,
+            next_before,
+            total,
+        }
     }
 
     pub fn validate_citations(&self, ids: &[String]) -> io::Result<()> {

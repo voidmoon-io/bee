@@ -941,6 +941,12 @@ pub async fn run_exchange_with_attachments(
         text: user_message.to_string(),
         attachments,
     });
+    // The preamble is the session's first message; this exchange's request must survive compaction
+    // on its own, or the model is left answering the first message (a bad `[context]` is reported
+    // where the exchange builds its context below).
+    if let Ok(ctx) = lock_state(config).context_for(&config.context, model.id()) {
+        ctx.begin_exchange(conversation, conversation.messages.len() - 1);
+    }
 
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut audit_all: Vec<AuditEvent> = Vec::new();
@@ -1776,6 +1782,18 @@ pub async fn run_exchange_with_attachments(
 
 /// The REPL's session state, recovering from a poisoned lock: the state is plain data, and a panic
 /// elsewhere must not wedge the session.
+/// The compaction state to save with `messages` in the session record, so `--resume` restores it.
+/// Takes the state lock briefly: never call it while holding [`lock_state`].
+pub(crate) fn compaction_snapshot(
+    config: &ReplConfig,
+    messages: &[Message],
+) -> Option<crate::context::CompactionSnapshot> {
+    lock_state(config)
+        .context
+        .as_ref()
+        .and_then(|c| c.compaction_snapshot(messages))
+}
+
 pub(crate) fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
     config.state.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2245,7 +2263,11 @@ pub fn commit_staged_undo(
     *last_user_message = message_log.last().cloned();
     if let Some(hist) = &config.history {
         let ctx = session_context(model_id, &conversation.system, registry);
-        let _ = hist.save_if_persisted(&conversation.messages, &ctx);
+        let _ = hist.save_if_persisted(
+            &conversation.messages,
+            compaction_snapshot(config, &conversation.messages),
+            &ctx,
+        );
     }
     Some(format!(
         "committed undo to before turn {} (rewound conversation to {}).",
@@ -2383,7 +2405,11 @@ pub fn apply_undo(
             );
             if let Some(hist) = &config.history {
                 let ctx = session_context(model_id, &conversation.system, registry);
-                if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+                if let Err(e) = hist.save_if_persisted(
+                    &conversation.messages,
+                    compaction_snapshot(config, &conversation.messages),
+                    &ctx,
+                ) {
                     msg.push_str(&format!(" (warning: could not update session record: {e})"));
                 }
             }
@@ -3266,7 +3292,7 @@ mod tests {
             .history
             .as_ref()
             .unwrap()
-            .save_messages(&convo.messages, &ctx)
+            .save_messages(&convo.messages, None, &ctx)
             .unwrap();
         assert_eq!(convo.messages.len(), 2);
         assert_eq!(last_user.as_deref(), Some("first"));
@@ -3292,7 +3318,7 @@ mod tests {
             .history
             .as_ref()
             .unwrap()
-            .save_messages(&convo.messages, &ctx)
+            .save_messages(&convo.messages, None, &ctx)
             .unwrap();
         assert_eq!(convo.messages.len(), 6);
         assert_eq!(std::fs::read_to_string(&created).unwrap(), "kept");

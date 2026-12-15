@@ -967,7 +967,11 @@ fn save_history(
 ) {
     if let Some(hist) = &config.history {
         let ctx = crate::repl::session_context(model_id, &conversation.system, registry);
-        if let Err(e) = hist.save_if_persisted(&conversation.messages, &ctx) {
+        if let Err(e) = hist.save_if_persisted(
+            &conversation.messages,
+            crate::repl::compaction_snapshot(config, &conversation.messages),
+            &ctx,
+        ) {
             output.error(&format!("session record: {e}"));
         }
     }

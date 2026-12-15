@@ -56,6 +56,10 @@ struct TestModel {
     seen: Mutex<Vec<Seen>>,
     /// The content each call's result must have when it is verbatim.
     content: fn(&str) -> String,
+    /// Optional assistant prose that remains after result elision and can force summarization.
+    assistant_prose_bytes: usize,
+    /// Added to each call's number, so a second exchange's calls do not reuse the first's ids.
+    call_offset: usize,
 }
 
 impl TestModel {
@@ -67,7 +71,19 @@ impl TestModel {
             summary_calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
             content,
+            assistant_prose_bytes: 0,
+            call_offset: 0,
         }
+    }
+
+    fn with_call_offset(mut self, offset: usize) -> Self {
+        self.call_offset = offset;
+        self
+    }
+
+    fn with_assistant_prose(mut self, bytes: usize) -> Self {
+        self.assistant_prose_bytes = bytes;
+        self
     }
 
     fn summaries(&self) -> usize {
@@ -114,11 +130,12 @@ impl Model for TestModel {
         let k = self.agent_calls.fetch_add(1, Ordering::SeqCst);
         if k < self.calls {
             Ok(Turn {
-                text: None,
+                text: (self.assistant_prose_bytes > 0)
+                    .then(|| "p".repeat(self.assistant_prose_bytes)),
                 tool_calls: vec![ToolCall {
-                    id: format!("c{k}"),
+                    id: format!("c{}", k + self.call_offset),
                     name: SCRIPTED.into(),
-                    arguments: json!({ "k": k }),
+                    arguments: json!({ "k": k + self.call_offset }),
                     signature: None,
                 }],
                 reasoning: Vec::new(),
@@ -188,7 +205,16 @@ fn assert_invariants(convo: &Conversation, content: fn(&str) -> String) {
             ..
         } = x
         {
-            assert_eq!(c, &content(call_id), "recent result {call_id} was edited");
+            let body = if c.starts_with("[Bee receipt: ") {
+                c.split_once('\n').map_or(c.as_str(), |(_, body)| body)
+            } else {
+                c.as_str()
+            };
+            assert_eq!(
+                body,
+                &content(call_id),
+                "recent result {call_id} was edited"
+            );
         }
     }
     // The head is only ever bee's summary and marker, and elision never touched them.
@@ -228,13 +254,17 @@ fn tool_for(model: &TestModel) -> (Sandbox, ToolRegistry) {
     tool_with(model, |_| None)
 }
 
-/// A sandbox and the `scripted` tool, whose call `c{k}` returns `content("c{k}")`, or what `custom`
-/// gives for `k`.
+/// A sandbox and the `scripted` tool, whose `k`th call (`c{k + call_offset}`) returns that id's
+/// content, or what `custom` gives for `k`.
 fn tool_with(model: &TestModel, custom: fn(usize) -> Option<Attempt>) -> (Sandbox, ToolRegistry) {
     let audit = Arc::new(ScriptedAudit::default());
     let sb = Sandbox::host_scripted(Vec::new(), audit.clone());
     let attempts = (0..model.calls)
-        .map(|k| custom(k).unwrap_or_else(|| Attempt::ok(&(model.content)(&format!("c{k}")))))
+        .map(|k| {
+            custom(k).unwrap_or_else(|| {
+                Attempt::ok(&(model.content)(&format!("c{}", k + model.call_offset)))
+            })
+        })
         .collect();
     let mut registry = ToolRegistry::new();
     registry.insert(Box::new(ScriptedTool::new(audit, attempts)));
@@ -348,6 +378,81 @@ async fn summarizes_above_hard() {
     );
     assert!(m.summaries() >= 1);
     assert_no_recall_tool(&m);
+}
+
+/// When one pass needs both stages, the summary model sees the pre-elision result, not the stub.
+#[tokio::test]
+async fn summarization_uses_pre_elision_results() {
+    let m = TestModel::new(12, Summary::Ok, content_2k).with_assistant_prose(1_200);
+    let r = episode(&m, inputs(8192, true)).await;
+    assert!(
+        kinds(&r.t).contains(&CompactionKind::Elided),
+        "{:?}",
+        kinds(&r.t)
+    );
+    assert!(
+        kinds(&r.t).contains(&CompactionKind::Summarized),
+        "{:?}",
+        kinds(&r.t)
+    );
+    let summary_request = m
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|seen| seen.summary)
+        .and_then(|seen| seen.messages.first().cloned())
+        .expect("a summary request");
+    let Message::User { text, .. } = summary_request else {
+        panic!("summary request was not a user message")
+    };
+    assert!(
+        text.contains("c0:xxxx"),
+        "the summary received an elision stub instead of the original result: {text}"
+    );
+}
+
+/// Structural compaction must not make an earlier call unidentifiable or its result unrecoverable.
+#[cfg(feature = "findings")]
+#[tokio::test]
+async fn summarized_calls_remain_identifiable_and_recoverable() {
+    let m = TestModel::new(40, Summary::Ok, content_600);
+    let root = tempfile::tempdir().unwrap();
+    let store = bee::evidence::EvidenceStore::new(root.path(), "compaction-history");
+    let (sb, mut registry) = tool_for(&m);
+    registry.enable_evidence(store.clone());
+    let r = episode_in(&m, inputs(8192, true), sb, registry).await;
+    assert!(
+        m.summaries() > 0,
+        "the run must cross structural compaction"
+    );
+    assert!(r.t.compactions.iter().any(|e| {
+        matches!(e.kind, CompactionKind::Summarized) && e.turns.is_some_and(|(a, _)| a == 0)
+    }));
+    let last = m.agent_requests().pop().unwrap();
+    assert!(
+        last.messages.iter().any(|message| matches!(
+            message,
+            Message::User { text, .. }
+                if text.contains("receipt_get") && text.contains("call_id") && text.contains("search")
+        )),
+        "the compacted request does not teach call-history recovery: {:?}",
+        last.messages
+    );
+
+    // Turn zero is no longer in the prompt, but its exact provider call id still finds the receipt.
+    let history = store.history(bee::evidence::ReceiptFilter {
+        call_id: Some("c0".into()),
+        ..Default::default()
+    });
+    assert_eq!(history.total, 1);
+    let entry = &history.calls[0];
+    assert_eq!(entry.tool, SCRIPTED);
+    assert_eq!(entry.arguments, json!({"k":0}));
+    assert_eq!(
+        store.get(&entry.id).unwrap().result.content,
+        content_600("c0")
+    );
 }
 
 /// FR-003: the preamble and the recent window are verbatim on every request. The model asserts the
@@ -714,6 +819,174 @@ async fn repl_clear_resets() {
         .unwrap()
         .iter()
         .any(|l| l.starts_with("context: summarized turns 0–")));
+}
+
+/// The previous summary request a model saw, from its first summary call.
+fn previous_summary_seen(model: &TestModel) -> String {
+    let seen = model.seen.lock().unwrap();
+    let request = seen.iter().find(|s| s.summary).expect("a summary call");
+    let Some(Message::User { text, .. }) = request.messages.first() else {
+        panic!("summary request was not a user message")
+    };
+    text.split("\n\nTurns to fold in:")
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// Run one REPL exchange of `calls` tool calls numbered from `offset` on `convo` under `config`.
+async fn resume_round(
+    config: &ReplConfig,
+    convo: &mut Conversation,
+    calls: usize,
+    offset: usize,
+) -> TestModel {
+    let m = TestModel::new(calls, Summary::Ok, content_600).with_call_offset(offset);
+    let (mut sb, mut registry) = tool_for(&m);
+    let steering = Arc::new(Mutex::new(VecDeque::new()));
+    let out = Lines(Mutex::new(Vec::new()));
+    run_exchange(
+        "go",
+        &m,
+        convo,
+        &mut registry,
+        &mut sb,
+        config,
+        &out,
+        &steering,
+        None,
+    )
+    .await;
+    m
+}
+
+/// A resumed session restores which head message is bee's summary (from the record, never from its
+/// text), so the next summary builds on it instead of folding it in as an ordinary user turn.
+#[tokio::test]
+async fn resumed_session_restores_compaction_state() {
+    use bee::context::{CompactionSnapshot, ContextManager};
+    let fresh = || ReplConfig {
+        agent_turn_budget: 60,
+        context: inputs(8192, true),
+        ..ReplConfig::default()
+    };
+    let first = fresh();
+    let mut convo = Conversation {
+        system: "test".into(),
+        messages: Vec::new(),
+    };
+    let m = resume_round(&first, &mut convo, 40, 0).await;
+    assert!(m.summaries() > 0, "the first session must summarize");
+    let snapshot = first
+        .state
+        .lock()
+        .unwrap()
+        .context
+        .as_ref()
+        .unwrap()
+        .compaction_snapshot(&convo.messages)
+        .expect("a compacted conversation has a snapshot");
+    assert!(snapshot.head_summary);
+    // Through JSON, as the session record stores it.
+    let stored: CompactionSnapshot =
+        serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+
+    // Control: without the snapshot the summary is just another turn to fold.
+    let unrestored = fresh();
+    let mut control = convo.clone();
+    let m = resume_round(&unrestored, &mut control, 40, 1000).await;
+    assert_eq!(previous_summary_seen(&m), "Previous summary:\nnone");
+
+    // A tampered snapshot is refused rather than trusted.
+    let (mut ctx, _) =
+        ContextManager::for_session(&inputs(8192, true), None, "mock/compaction").unwrap();
+    let mut tampered = stored.clone();
+    tampered
+        .summary
+        .as_mut()
+        .unwrap()
+        .text
+        .push_str(" (edited)");
+    assert!(ctx.restore_compaction(tampered, &convo.messages).is_err());
+
+    ctx.restore_compaction(stored, &convo.messages).unwrap();
+    let resumed = fresh();
+    resumed.state.lock().unwrap().context = Some(ctx);
+    let m = resume_round(&resumed, &mut convo, 40, 1000).await;
+    let previous = previous_summary_seen(&m);
+    assert!(
+        previous.starts_with("Previous summary:\nsummary #"),
+        "the resumed summary did not build on the recorded one: {previous}"
+    );
+}
+
+/// In a REPL the preamble is the session's first message, not the current task. Every request of an
+/// exchange must still carry that exchange's own message verbatim, exactly once, however much
+/// compaction folds; and once the next exchange starts, the old request is history again.
+#[tokio::test]
+async fn each_request_keeps_the_current_exchange_message() {
+    let config = ReplConfig {
+        agent_turn_budget: 60,
+        context: inputs(8192, true),
+        ..ReplConfig::default()
+    };
+    let steering = Arc::new(Mutex::new(VecDeque::new()));
+    let out = Lines(Mutex::new(Vec::new()));
+    let mut convo = Conversation {
+        system: "test".into(),
+        messages: Vec::new(),
+    };
+    for round in 0..3usize {
+        // The test model's invariants pin the preamble to "go".
+        let ask = if round == 0 {
+            "go".to_string()
+        } else {
+            format!("TASK-{round}")
+        };
+        let m = TestModel::new(40, Summary::Ok, content_600).with_call_offset(round * 1000);
+        let (mut sb, mut registry) = tool_for(&m);
+        run_exchange(
+            &ask,
+            &m,
+            &mut convo,
+            &mut registry,
+            &mut sb,
+            &config,
+            &out,
+            &steering,
+            None,
+        )
+        .await;
+        assert!(m.summaries() > 0, "round {round} must summarize");
+        for (i, req) in m.agent_requests().iter().enumerate() {
+            let users: Vec<&str> = req
+                .messages
+                .iter()
+                .filter_map(|x| match x {
+                    Message::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for u in &users {
+                assert!(
+                    seen.insert(*u),
+                    "round {round} request {i}: {u:?} sent twice"
+                );
+            }
+            assert_eq!(
+                users.iter().filter(|u| **u == ask).count(),
+                1,
+                "round {round} request {i} lost the current request: {users:?}"
+            );
+            if round == 2 {
+                assert!(
+                    !users.contains(&"TASK-1") || i < 10,
+                    "round 2 request {i} still pins the previous request: {users:?}"
+                );
+            }
+        }
+    }
 }
 
 /// FR-018: each compaction is shown as one progress line, from contracts/context.md.

@@ -38,10 +38,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
 
+use crate::context::CompactionSnapshot;
 use crate::provider::Message;
 
-/// On-disk JSON schema version. Records with a different version are refused explicitly.
-pub const SCHEMA_VERSION: u32 = 1;
+/// On-disk JSON schema version written by this build. v2 added the optional compaction snapshot.
+pub const SCHEMA_VERSION: u32 = 2;
+/// The schema before compaction snapshots. Still read; such records carry no snapshot.
+pub const PRE_COMPACTION_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum allowed serialized session record size on read or write (16 MiB).
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -218,6 +221,10 @@ pub struct SessionRecord {
     pub system_prompt_hash: String,
     pub tools: Vec<String>,
     pub messages: Vec<Message>,
+    /// Compaction state for `messages` (v2+), so a resumed session knows which head messages bee
+    /// inserted. Absent when nothing was compacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSnapshot>,
 }
 
 /// The active session's configuration fingerprint for compatibility checking on resume.
@@ -264,11 +271,25 @@ impl SessionRecord {
             system_prompt_hash: ctx.system_prompt_hash.clone(),
             tools: ctx.tools.clone(),
             messages: Vec::new(),
+            compaction: None,
         }
     }
 
     /// Update the record's conversation and active context metadata, refreshing `updated_at`.
     pub fn update(&mut self, messages: Vec<Message>, ctx: &SessionContext) {
+        self.update_with_compaction(messages, None, ctx);
+    }
+
+    /// [`update`](Self::update), recording the compaction state that goes with `messages`. Writing
+    /// always upgrades the record to the current schema.
+    pub fn update_with_compaction(
+        &mut self,
+        messages: Vec<Message>,
+        compaction: Option<CompactionSnapshot>,
+        ctx: &SessionContext,
+    ) {
+        self.schema_version = SCHEMA_VERSION;
+        self.compaction = compaction;
         self.updated_at = rfc3339_now();
         self.model_id = ctx.model_id.clone();
         self.system_prompt_hash = ctx.system_prompt_hash.clone();
@@ -429,7 +450,14 @@ pub fn workdir_matches(recorded: &str, candidate: &Path) -> bool {
 
 /// Validate an untrusted deserialized [`SessionRecord`] against all invariants.
 fn validate_record(record: &SessionRecord, expected_id: &str) -> Result<(), HistoryError> {
-    if record.schema_version != SCHEMA_VERSION {
+    if record.schema_version == PRE_COMPACTION_SCHEMA_VERSION && record.compaction.is_some() {
+        return Err(HistoryError::Malformed(
+            "a v1 record cannot carry a compaction snapshot".into(),
+        ));
+    }
+    if record.schema_version != SCHEMA_VERSION
+        && record.schema_version != PRE_COMPACTION_SCHEMA_VERSION
+    {
         return Err(HistoryError::UnsupportedVersion {
             found: record.schema_version,
             expected: SCHEMA_VERSION,
@@ -592,6 +620,7 @@ impl SessionStore {
             system_prompt_hash: source.system_prompt_hash,
             tools: source.tools,
             messages: source.messages,
+            compaction: source.compaction,
         };
         self.save(&forked)?;
         Ok(forked)
@@ -659,6 +688,8 @@ pub struct SessionHistoryHandle {
     pub startup_notices: Vec<String>,
     /// Pre-loaded conversation messages to restore when the REPL starts.
     pub initial_messages: Vec<Message>,
+    /// The compaction state recorded with `initial_messages`, for the front-end to restore.
+    pub initial_compaction: Option<CompactionSnapshot>,
 }
 
 impl SessionHistoryHandle {
@@ -670,6 +701,7 @@ impl SessionHistoryHandle {
             persisted: AtomicBool::new(false),
             startup_notices: Vec::new(),
             initial_messages: Vec::new(),
+            initial_compaction: None,
         }
     }
 
@@ -692,12 +724,14 @@ impl SessionHistoryHandle {
             ));
         }
         record.messages = initial_messages.clone();
+        let initial_compaction = record.compaction.clone();
         SessionHistoryHandle {
             store,
             record: Mutex::new(record),
             persisted: AtomicBool::new(true),
             startup_notices: notices,
             initial_messages,
+            initial_compaction,
         }
     }
 
@@ -713,11 +747,12 @@ impl SessionHistoryHandle {
     pub fn save_messages(
         &self,
         messages: &[Message],
+        compaction: Option<CompactionSnapshot>,
         ctx: &SessionContext,
     ) -> Result<(), HistoryError> {
         let snapshot = {
             let mut rec = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            rec.update(messages.to_vec(), ctx);
+            rec.update_with_compaction(messages.to_vec(), compaction, ctx);
             rec.clone()
         };
         self.store.save(&snapshot)?;
@@ -730,12 +765,13 @@ impl SessionHistoryHandle {
     pub fn save_if_persisted(
         &self,
         messages: &[Message],
+        compaction: Option<CompactionSnapshot>,
         ctx: &SessionContext,
     ) -> Result<(), HistoryError> {
         if !self.persisted.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.save_messages(messages, ctx)
+        self.save_messages(messages, compaction, ctx)
     }
 }
 
@@ -967,6 +1003,74 @@ mod tests {
     }
 
     #[test]
+    fn v1_records_load_and_only_v2_records_carry_compaction_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        ensure_private_dir(store.dir()).unwrap();
+        let record = |id: &str, version: u32, compaction: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({
+                "schema_version": version,
+                "id": id,
+                "workdir": "/tmp",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "model_id": "mock/m",
+                "system_prompt_hash": "abc",
+                "tools": [],
+                "messages": []
+            });
+            if let Some(c) = compaction {
+                v["compaction"] = c;
+            }
+            fs::write(
+                store.dir().join(format!("{id}.json")),
+                serde_json::to_vec(&v).unwrap(),
+            )
+            .unwrap();
+        };
+        let snapshot = CompactionSnapshot {
+            turns_gone: 3,
+            removed: 3,
+            head_marker: true,
+            ..CompactionSnapshot::default()
+        };
+        let snapshot_json = serde_json::to_value(&snapshot).unwrap();
+
+        record("old", PRE_COMPACTION_SCHEMA_VERSION, None);
+        let old = store.load("old").unwrap();
+        assert_eq!(old.compaction, None);
+
+        record(
+            "forged",
+            PRE_COMPACTION_SCHEMA_VERSION,
+            Some(snapshot_json.clone()),
+        );
+        assert!(matches!(
+            store.load("forged"),
+            Err(HistoryError::Malformed(_))
+        ));
+
+        record("new", SCHEMA_VERSION, Some(snapshot_json));
+        assert_eq!(
+            store.load("new").unwrap().compaction,
+            Some(snapshot.clone())
+        );
+
+        // Saving a v1 record upgrades it, and a fork carries the snapshot with the messages.
+        let mut upgraded = old;
+        let ctx = SessionContext::new("mock/m", "sys", Vec::<String>::new());
+        upgraded.update_with_compaction(Vec::new(), Some(snapshot.clone()), &ctx);
+        store.save(&upgraded).unwrap();
+        let reloaded = store.load("old").unwrap();
+        assert_eq!(reloaded.schema_version, SCHEMA_VERSION);
+        assert_eq!(reloaded.compaction, Some(snapshot.clone()));
+        assert_eq!(
+            store.fork("old", "fork").unwrap().compaction,
+            Some(snapshot)
+        );
+    }
+
+    #[test]
     fn load_refuses_malformed_oversized_wrong_version_unknown_fields_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions")).with_max_bytes(512);
@@ -1016,7 +1120,7 @@ mod tests {
             store.load("v99"),
             Err(HistoryError::UnsupportedVersion {
                 found: 99,
-                expected: 1
+                expected: SCHEMA_VERSION
             })
         ));
 

@@ -16,7 +16,7 @@ pub mod config;
 pub mod precompute;
 pub mod summary;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ use summary::SummaryState;
 
 pub use budget::{ContextBudget, WindowSource};
 pub use config::{ConfigError, ContextConfig, ResolvedContext};
+use serde::{Deserialize, Serialize};
 
 /// What a session knows about its context before it starts: the `[context]` layers below the scenario
 /// (user and project config), and the provider file's `context_window` and `max_tokens`.
@@ -83,6 +84,13 @@ pub struct ContextManager {
     /// marker. Known by position, never by text (analysis U2).
     head_summary: bool,
     head_marker: bool,
+    /// Whether the head ends with the current exchange's request, lifted out of a fold so the model
+    /// never loses what it was asked (the preamble is the session's *first* message, which in a
+    /// REPL is not the current task).
+    head_request: bool,
+    /// Index of the current exchange's request while it is still among the turns (or pinned in the
+    /// head), from [`ContextManager::begin_exchange`]. `None` when the request is the preamble.
+    request: Option<usize>,
     /// Turns folded or removed so far: the number the oldest remaining turn would have had.
     turns_gone: u32,
     /// Turns removed so far, as the marker states.
@@ -92,6 +100,30 @@ pub struct ContextManager {
     last_model_turn_at: Option<Instant>,
     /// Single background precomputed compaction slot (aborted on drop/reset/error/fork).
     precompute: PrecomputeSlot,
+}
+
+/// The current request taken out of a fold's range, to be put back after the head.
+struct RequestLift {
+    carried: Option<Message>,
+    len_before: usize,
+}
+
+/// The compaction state a session record carries, so a resumed conversation compacts as the live one
+/// would have: which head messages are bee's summary and removal marker (known by position, never by
+/// text), how many turns are gone, and the call notes stubs and summaries are written from.
+/// Precompute jobs and calibration are transient and stay out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSnapshot {
+    pub summary: Option<SummaryState>,
+    pub head_summary: bool,
+    pub head_marker: bool,
+    /// The head ends with the last exchange's request, lifted out of a fold.
+    pub head_request: bool,
+    pub turns_gone: u32,
+    pub removed: u32,
+    /// Notes for the calls whose results are still in the conversation, by call id.
+    pub notes: BTreeMap<String, CallNote>,
 }
 
 impl ContextManager {
@@ -131,6 +163,8 @@ impl ContextManager {
                 summary: None,
                 head_summary: false,
                 head_marker: false,
+                head_request: false,
+                request: None,
                 turns_gone: 0,
                 removed: 0,
                 events: Vec::new(),
@@ -295,7 +329,49 @@ impl ContextManager {
     }
 
     fn head_len(&self) -> usize {
-        usize::from(self.head_summary) + usize::from(self.head_marker)
+        usize::from(self.head_summary)
+            + usize::from(self.head_marker)
+            + usize::from(self.head_request)
+    }
+
+    /// Mark `messages[index]` as the request the exchange now starting answers. The request a
+    /// previous exchange pinned in the head goes back to being an ordinary turn message.
+    pub fn begin_exchange(&mut self, convo: &Conversation, index: usize) {
+        if self.head_request {
+            self.head_request = false;
+            self.precompute.cancel();
+        }
+        let preamble = convo.messages.len().min(1);
+        self.request = (index >= preamble && index < convo.messages.len()).then_some(index);
+    }
+
+    /// Before a fold drains `start..end`: take a copy of the current request if the fold would take
+    /// it, and note the length so an untouched request can follow its index.
+    fn lift_request(&self, convo: &Conversation, start: usize, end: usize) -> RequestLift {
+        RequestLift {
+            carried: self
+                .request
+                .filter(|i| (start..end).contains(i))
+                .map(|i| convo.messages[i].clone()),
+            len_before: convo.messages.len(),
+        }
+    }
+
+    /// After a fold has rewritten the head: put a lifted request back at the end of the head, or
+    /// move the request's index by however much the conversation before it shrank or grew.
+    fn settle_request(&mut self, convo: &mut Conversation, lift: RequestLift) {
+        let head_end = convo.messages.len().min(1)
+            + usize::from(self.head_summary)
+            + usize::from(self.head_marker);
+        if let Some(message) = lift.carried {
+            convo.messages.insert(head_end, message);
+            self.head_request = true;
+            self.request = Some(head_end);
+        } else if self.head_request {
+            self.request = Some(head_end);
+        } else if let Some(i) = self.request {
+            self.request = (i + convo.messages.len()).checked_sub(lift.len_before);
+        }
     }
 
     /// Bring the request `convo` and `tools` make within budget, then measure it (contracts/context.md
@@ -610,7 +686,7 @@ impl ContextManager {
                     candidate.key.first_turn,
                     candidate.key.last_turn,
                 );
-                let summary_msg_bytes = state.message_text().len();
+                let summary_msg_bytes = with_history_recovery(state.message_text(), tools).len();
                 let removed_text: usize = convo.messages[preamble..candidate.key.fold_end]
                     .iter()
                     .map(budget::message_bytes)
@@ -626,11 +702,12 @@ impl ContextManager {
                 );
                 if projected <= self.budget.tokens() {
                     self.turns_gone += candidate.key.fold_count as u32;
+                    let lift = self.lift_request(convo, preamble, candidate.key.fold_end);
                     convo.messages.drain(preamble..candidate.key.fold_end);
                     convo.messages.insert(
                         preamble,
                         Message::User {
-                            text: state.message_text(),
+                            text: with_history_recovery(state.message_text(), tools),
                             attachments: Vec::new(),
                         },
                     );
@@ -638,6 +715,7 @@ impl ContextManager {
                     self.head_summary = true;
                     self.head_marker = false;
                     self.precompute.cancel();
+                    self.settle_request(convo, lift);
                     self.events.push(CompactionEvent {
                         turn,
                         kind: CompactionKind::Summarized,
@@ -701,17 +779,19 @@ impl ContextManager {
             Ok((text, usage)) => {
                 // The new summary replaces the whole head, folding any marker into itself.
                 let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+                let lift = self.lift_request(convo, preamble, fold_end);
                 convo.messages.drain(preamble..fold_end);
                 convo.messages.insert(
                     preamble,
                     Message::User {
-                        text: state.message_text(),
+                        text: with_history_recovery(state.message_text(), tools),
                         attachments: Vec::new(),
                     },
                 );
                 self.summary = Some(state);
                 self.head_summary = true;
                 self.head_marker = false;
+                self.settle_request(convo, lift);
                 self.events.push(CompactionEvent {
                     turn,
                     kind: CompactionKind::Summarized,
@@ -726,10 +806,11 @@ impl ContextManager {
             }
             Err(error) => {
                 // 3. Remove instead, keeping the summary and leaving one marker (R7).
+                let lift = self.lift_request(convo, head_end, fold_end);
                 convo.messages.drain(head_end..fold_end);
                 self.removed += fold as u32;
                 let marker = Message::User {
-                    text: compact::removal_marker(self.removed),
+                    text: with_history_recovery(compact::removal_marker(self.removed), tools),
                     attachments: Vec::new(),
                 };
                 let at = preamble + usize::from(self.head_summary);
@@ -739,6 +820,7 @@ impl ContextManager {
                     convo.messages.insert(at, marker);
                     self.head_marker = true;
                 }
+                self.settle_request(convo, lift);
                 self.events.push(CompactionEvent {
                     turn,
                     kind: CompactionKind::Removed,
@@ -804,17 +886,19 @@ impl ContextManager {
 
         self.turns_gone += fold as u32;
         let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+        let lift = self.lift_request(convo, preamble, fold_end);
         convo.messages.drain(preamble..fold_end);
         convo.messages.insert(
             preamble,
             Message::User {
-                text: state.message_text(),
+                text: with_history_recovery(state.message_text(), tools),
                 attachments: Vec::new(),
             },
         );
         self.summary = Some(state);
         self.head_summary = true;
         self.head_marker = false;
+        self.settle_request(convo, lift);
         self.events.push(CompactionEvent {
             turn,
             kind: CompactionKind::Summarized,
@@ -950,17 +1034,19 @@ impl ContextManager {
             match outcome {
                 Ok((text, usage)) => {
                     let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+                    let lift = self.lift_request(convo, preamble, fold_end);
                     convo.messages.drain(preamble..fold_end);
                     convo.messages.insert(
                         preamble,
                         Message::User {
-                            text: state.message_text(),
+                            text: with_history_recovery(state.message_text(), tools),
                             attachments: Vec::new(),
                         },
                     );
                     self.summary = Some(state);
                     self.head_summary = true;
                     self.head_marker = false;
+                    self.settle_request(convo, lift);
                     self.events.push(CompactionEvent {
                         turn,
                         kind: CompactionKind::Summarized,
@@ -974,10 +1060,11 @@ impl ContextManager {
                     summary_usage = usage;
                 }
                 Err(error) => {
+                    let lift = self.lift_request(convo, head_end, fold_end);
                     convo.messages.drain(head_end..fold_end);
                     self.removed += fold as u32;
                     let marker = Message::User {
-                        text: compact::removal_marker(self.removed),
+                        text: with_history_recovery(compact::removal_marker(self.removed), tools),
                         attachments: Vec::new(),
                     };
                     let at = preamble + usize::from(self.head_summary);
@@ -987,6 +1074,7 @@ impl ContextManager {
                         convo.messages.insert(at, marker);
                         self.head_marker = true;
                     }
+                    self.settle_request(convo, lift);
                     self.events.push(CompactionEvent {
                         turn,
                         kind: CompactionKind::Removed,
@@ -1041,10 +1129,119 @@ impl ContextManager {
         self.summary = None;
         self.head_summary = false;
         self.head_marker = false;
+        self.head_request = false;
+        self.request = None;
         self.turns_gone = 0;
         self.removed = 0;
         self.events.clear();
     }
+
+    /// The state a session record needs to resume compaction over `messages`, or `None` when this
+    /// conversation holds nothing bee inserted and no call worth a note. Notes for calls no longer in
+    /// `messages` are dropped, which keeps the snapshot bounded by the conversation it describes.
+    pub fn compaction_snapshot(&self, messages: &[Message]) -> Option<CompactionSnapshot> {
+        let live: HashSet<&str> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let snapshot = CompactionSnapshot {
+            summary: self.summary.clone(),
+            head_summary: self.head_summary,
+            head_marker: self.head_marker,
+            head_request: self.head_request,
+            turns_gone: self.turns_gone,
+            removed: self.removed,
+            notes: self
+                .notes
+                .iter()
+                .filter(|(id, _)| live.contains(id.as_str()))
+                .map(|(id, note)| (id.clone(), note.clone()))
+                .collect(),
+        };
+        (snapshot != CompactionSnapshot::default()).then_some(snapshot)
+    }
+
+    /// Adopt a resumed record's compaction state for `messages`. The record is untrusted: the head it
+    /// claims must be exactly the summary and marker this state would have inserted at those
+    /// positions, or nothing is adopted and the conversation compacts as an ordinary one. Any
+    /// precompute for the previous conversation is cancelled either way.
+    pub fn restore_compaction(
+        &mut self,
+        snapshot: CompactionSnapshot,
+        messages: &[Message],
+    ) -> Result<(), String> {
+        self.reset();
+        validate_snapshot(&snapshot, messages)?;
+        let live: HashSet<&str> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.notes = snapshot
+            .notes
+            .into_iter()
+            .filter(|(id, _)| live.contains(id.as_str()))
+            .collect();
+        self.summary = snapshot.summary;
+        self.head_summary = snapshot.head_summary;
+        self.head_marker = snapshot.head_marker;
+        self.head_request = snapshot.head_request;
+        self.request = snapshot.head_request.then(|| {
+            messages.len().min(1)
+                + usize::from(snapshot.head_summary)
+                + usize::from(snapshot.head_marker)
+        });
+        self.turns_gone = snapshot.turns_gone;
+        self.removed = snapshot.removed;
+        Ok(())
+    }
+}
+
+/// The checks [`ContextManager::restore_compaction`] makes before adopting a snapshot.
+fn validate_snapshot(s: &CompactionSnapshot, messages: &[Message]) -> Result<(), String> {
+    if s.head_summary != s.summary.is_some() {
+        return Err("summary state does not match the head it claims".into());
+    }
+    if (s.head_marker && s.removed == 0) || s.removed > s.turns_gone {
+        return Err("removal count does not match the head it claims".into());
+    }
+    let user_text = |i: usize| match messages.get(i) {
+        Some(Message::User { text, .. }) => Some(text.as_str()),
+        _ => None,
+    };
+    let preamble = messages.len().min(1);
+    if let Some(summary) = &s.summary {
+        let nonce_ok = (8..=64).contains(&summary.nonce.len())
+            && summary
+                .nonce
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !nonce_ok || summary.first_turn > summary.last_turn || summary.last_turn >= s.turns_gone
+        {
+            return Err("summary bounds or nonce are invalid".into());
+        }
+        if !user_text(preamble).is_some_and(|t| t.starts_with(&summary.message_text())) {
+            return Err("the conversation does not hold the recorded summary".into());
+        }
+    }
+    if s.head_marker {
+        let at = preamble + usize::from(s.head_summary);
+        if !user_text(at).is_some_and(|t| t.starts_with(&compact::removal_marker(s.removed))) {
+            return Err("the conversation does not hold the recorded removal marker".into());
+        }
+    }
+    if s.head_request {
+        let at = preamble + usize::from(s.head_summary) + usize::from(s.head_marker);
+        if user_text(at).is_none() {
+            return Err("the conversation does not hold the recorded request".into());
+        }
+    }
+    Ok(())
 }
 
 /// Count logical lines in `s` (`0` for empty, otherwise newline count plus trailing partial line).
@@ -1058,6 +1255,20 @@ fn count_lines(s: &str) -> usize {
     } else {
         newlines + 1
     }
+}
+
+/// Keep recovery actionable after whole turns leave the prompt. The history itself stays outside
+/// the conversation; only this fixed-size instruction is added, and only when the session offers
+/// the tool that can answer it.
+fn with_history_recovery(mut text: String, tools: &[ToolSchema]) -> String {
+    if tools.iter().any(|schema| schema.name == "receipt_get") {
+        text.push_str(
+            "\n[bee: earlier calls may be outside this context. Call receipt_get without `id` to \
+             list this session's calls; filter with `call_id`, `tool`, `search`, or `before`, then \
+             use the returned receipt `id` to read the result.]",
+        );
+    }
+    text
 }
 
 /// The progress or info line for a compaction (contracts/context.md "Progress and info lines"), without

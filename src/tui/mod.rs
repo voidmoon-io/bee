@@ -232,7 +232,11 @@ pub async fn run(
                                 &conversation.system,
                                 registry,
                             );
-                            let _ = hist.save_if_persisted(&conversation.messages, &ctx);
+                            let _ = hist.save_if_persisted(
+                                &conversation.messages,
+                                crate::repl::compaction_snapshot(config, &conversation.messages),
+                                &ctx,
+                            );
                         }
                         crate::repl::ReplOutput::info(
                             &session_sink,
@@ -305,8 +309,14 @@ pub async fn run(
                                             &conversation.system,
                                             registry,
                                         );
-                                        let _ =
-                                            hist.save_if_persisted(&conversation.messages, &sctx);
+                                        let _ = hist.save_if_persisted(
+                                            &conversation.messages,
+                                            crate::repl::compaction_snapshot(
+                                                config,
+                                                &conversation.messages,
+                                            ),
+                                            &sctx,
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -364,6 +374,7 @@ pub async fn run(
                 &conversation,
                 &mut ledger,
                 before,
+                !result.compactions.is_empty(),
                 registry,
                 config,
                 active_model.id(),
@@ -530,22 +541,30 @@ fn replay_history(app: &mut App, messages: &[crate::provider::Message]) {
 
 /// After a turn: mark where it began for `/undo` and save the session record, as `--resume` reads
 /// it. A cancelled turn leaves the conversation as it found it, so there is nothing to record.
+/// `compacted` is required because compaction can rewrite history while the total message count
+/// shrinks; message count alone cannot prove that the exchange left no new state to save.
+#[allow(clippy::too_many_arguments)]
 pub fn record_exchange(
     app: &mut App,
     conversation: &Conversation,
     ledger: &mut SessionLedger,
     before: usize,
+    compacted: bool,
     registry: &ToolRegistry,
     config: &ReplConfig,
     model_id: &str,
 ) {
-    if conversation.messages.len() <= before {
+    if !compacted && conversation.messages.len() <= before {
         return;
     }
     ledger.exchange_starts.push(before);
     if let Some(hist) = &config.history {
         let ctx = crate::repl::session_context(model_id, &conversation.system, registry);
-        if let Err(e) = hist.save_messages(&conversation.messages, &ctx) {
+        if let Err(e) = hist.save_messages(
+            &conversation.messages,
+            crate::repl::compaction_snapshot(config, &conversation.messages),
+            &ctx,
+        ) {
             app.chat.push(ChatMessage::text(
                 Role::Alert,
                 format!("error: session record: {e}"),
@@ -1697,6 +1716,7 @@ mod resume_tests {
             &opening.conversation,
             &mut opening.ledger,
             before,
+            false,
             &registry,
             &config,
             model.id(),
@@ -1704,6 +1724,108 @@ mod resume_tests {
         assert!(chat_text(&app).contains("and tests"));
         assert_eq!(opening.ledger.exchange_starts, vec![before]);
         assert_eq!(store.load("repl-saved").unwrap().messages.len(), 4);
+    }
+
+    #[test]
+    fn record_exchange_saves_a_shrunken_post_compaction_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let ctx = SessionContext::new("mock/scripted", "sys", Vec::<String>::new());
+        let old_messages = vec![
+            M::User {
+                text: "old task".into(),
+                attachments: Vec::new(),
+            },
+            M::Assistant {
+                text: Some("old one".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+            M::Assistant {
+                text: Some("old two".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+            M::Assistant {
+                text: Some("old three".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+            M::Assistant {
+                text: Some("old four".into()),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+        ];
+        let mut record = SessionRecord::new("repl-compacted".into(), dir.path(), &ctx);
+        record.update(old_messages, &ctx);
+        store.save(&record).unwrap();
+        let history = SessionHistoryHandle::restored(
+            store.clone(),
+            store.load("repl-compacted").unwrap(),
+            &ctx,
+            Vec::new(),
+        );
+        let config = ReplConfig {
+            system_prompt: "sys".into(),
+            mascot: false,
+            history: Some(history),
+            ..ReplConfig::default()
+        };
+        let registry = ToolRegistry::new();
+        let mut app = App::new(120, 40);
+        let mut ledger = SessionLedger::new();
+        let conversation = Conversation {
+            system: "sys".into(),
+            messages: vec![
+                M::User {
+                    text: "old task".into(),
+                    attachments: Vec::new(),
+                },
+                M::User {
+                    text: "[bee: summary of earlier turns]".into(),
+                    attachments: Vec::new(),
+                },
+                M::Assistant {
+                    text: None,
+                    tool_calls: vec![crate::provider::ToolCall {
+                        id: "new-call".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path":"new.txt"}),
+                        signature: None,
+                    }],
+                    reasoning: Vec::new(),
+                },
+                M::ToolResult {
+                    call_id: "new-call".into(),
+                    name: "read_file".into(),
+                    content: "UNIQUE_RESULT".into(),
+                    is_error: false,
+                    provenance: crate::provider::Provenance::Child,
+                    attachments: Vec::new(),
+                },
+                M::Assistant {
+                    text: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+            ],
+        };
+        record_exchange(
+            &mut app,
+            &conversation,
+            &mut ledger,
+            5,
+            true,
+            &registry,
+            &config,
+            "mock/scripted",
+        );
+        let saved = store.load("repl-compacted").unwrap();
+        assert_eq!(
+            serde_json::to_value(saved.messages).unwrap(),
+            serde_json::to_value(conversation.messages).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1743,6 +1865,7 @@ mod resume_tests {
             &opening.conversation,
             &mut opening.ledger,
             0,
+            false,
             &registry,
             &config,
             model.id(),

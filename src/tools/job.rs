@@ -442,6 +442,17 @@ impl JobTable {
             })
     }
 
+    /// How job `id` ended, or `None` while it runs. `Err`: this session has no such job.
+    pub fn ended(&self, id: &str) -> Result<Option<String>, String> {
+        let job = self.get(id)?;
+        Ok((!job.running()).then(|| job.describe()))
+    }
+
+    /// Turns true when job `id` ends, and closes if the job is dropped.
+    pub fn done(&self, id: &str) -> Result<watch::Receiver<bool>, String> {
+        Ok(self.get(id)?.done.clone())
+    }
+
     /// Kill every job and refuse new ones: the session is ending. Synchronous, so a session's
     /// `Drop` can run it before its scopes are torn down.
     pub fn kill_all(&self) {

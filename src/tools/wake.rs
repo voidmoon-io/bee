@@ -1,5 +1,11 @@
 //! `wake_create`, `wake_list`, `wake_cancel`: the agent's way to be started again later
 //! ([`crate::wakeup`]).
+//!
+//! A wakeup with a condition is checked once before it is made, while the user is there to answer for
+//! anything new it needs, so a mistyped address or a script that throws is an error now and not a wait
+//! that never ends. That check is a call of its own with the session's hooks and consent, which only the
+//! call lifecycle can make: it handles `wake_create` with a condition itself
+//! (`prepare` and `finish`, from `crate::call`).
 
 use std::sync::Arc;
 
@@ -8,9 +14,11 @@ use serde_json::{json, Value};
 
 use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
-use crate::tools::{EffectClass, Tool, ToolResult};
+use crate::tools::{EffectClass, Tool, ToolRegistry, ToolResult};
+use crate::wakeup::condition::{Condition, Seen};
 use crate::wakeup::store::{State, Wakeup};
-use crate::wakeup::{first_line, timer, when, Wakeups};
+use crate::wakeup::watch::MIN_CHECK_SECS;
+use crate::wakeup::{first_line, quote_seen, timer, when, Wakeups};
 
 /// The wakeup tools. Registered only in a session that can be woken: the TUI and `bee acp`.
 pub const WAKE_TOOLS: &[&str] = &["wake_create", "wake_list", "wake_cancel"];
@@ -32,10 +40,171 @@ struct WakeCancel(Arc<Wakeups>);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateArgs {
-    when: when::When,
+    when: WhenArgs,
     note: String,
     timezone: Option<String>,
     until: Option<String>,
+    check_every: Option<String>,
+}
+
+/// `when` as the agent writes it: one key, a time or a condition.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhenArgs {
+    at: Option<String>,
+    after: Option<String>,
+    cron: Option<String>,
+    every: Option<String>,
+    ci: Option<String>,
+    url_down: Option<String>,
+    url_up: Option<String>,
+    job: Option<String>,
+    script: Option<String>,
+}
+
+impl WhenArgs {
+    /// The condition, if it is one, having checked that exactly one key was given.
+    fn condition(&self) -> Result<Option<Condition>, String> {
+        let keys = [
+            &self.at,
+            &self.after,
+            &self.cron,
+            &self.every,
+            &self.ci,
+            &self.url_down,
+            &self.url_up,
+            &self.job,
+            &self.script,
+        ];
+        if keys.iter().filter(|k| k.is_some()).count() != 1 {
+            return Err(
+                "`when` takes exactly one of at, after, cron, every, ci, url_down, url_up, job, \
+                 script"
+                    .into(),
+            );
+        }
+        Ok(if let Some(target) = &self.ci {
+            Some(Condition::ci(target)?)
+        } else if let Some(url) = &self.url_down {
+            Some(Condition::UrlDown { url: url.clone() })
+        } else if let Some(url) = &self.url_up {
+            Some(Condition::UrlUp { url: url.clone() })
+        } else if let Some(id) = &self.job {
+            Some(Condition::Job { id: id.clone() })
+        } else if let Some(source) = &self.script {
+            Some(Condition::script(source)?)
+        } else {
+            None
+        })
+    }
+
+    fn time(&self) -> when::When {
+        when::When {
+            at: self.at.clone(),
+            after: self.after.clone(),
+            cron: self.cron.clone(),
+            every: self.every.clone(),
+        }
+    }
+}
+
+/// A wakeup with a condition, ready for its first check.
+pub(crate) struct Pending {
+    wakeups: Arc<Wakeups>,
+    args: CreateArgs,
+    check_every: Option<i64>,
+    pub condition: Condition,
+}
+
+/// Read a `wake_create` call that waits for a condition. `None`: it is an ordinary call — it names a
+/// time, or is wrong in a way the tool itself reports.
+pub(crate) fn prepare(
+    registry: &ToolRegistry,
+    arguments: &Value,
+) -> Option<Result<Pending, ToolResult>> {
+    let wakeups = registry.deps().wakeups.clone()?;
+    let args: CreateArgs = serde_json::from_value(arguments.clone()).ok()?;
+    let condition = args.when.condition().ok()??;
+    let ready = || {
+        crate::wakeup::check_note(&args.note)?;
+        wakeups.check_room()?;
+        let check_every = match &args.check_every {
+            None => None,
+            Some(_) if matches!(condition, Condition::Job { .. }) => {
+                return Err("a job is not polled, so `check_every` does not apply to it".into());
+            }
+            Some(text) => {
+                let (tz, _) = when::zone(args.timezone.as_deref())?;
+                let secs = when::parse_span(text, timer::now_unix(), &tz)?;
+                if secs < MIN_CHECK_SECS {
+                    return Err(format!("`check_every` is at least {MIN_CHECK_SECS}s"));
+                }
+                Some(secs)
+            }
+        };
+        let tool = condition.tool();
+        if !matches!(condition, Condition::Job { .. }) && !registry.contains(tool) {
+            return Err(format!(
+                "this condition is checked with `{tool}`, which this session does not have"
+            ));
+        }
+        Ok(check_every)
+    };
+    Some(match ready() {
+        Ok(check_every) => Ok(Pending {
+            wakeups: wakeups.clone(),
+            args,
+            check_every,
+            condition,
+        }),
+        Err(e) => Err(ToolResult::error(format!("wake_create: {e}"))),
+    })
+}
+
+/// Create the wakeup, now that its first check has seen `first` — unless there is nothing to wait for,
+/// or no way to tell.
+pub(crate) fn finish(registry: &ToolRegistry, pending: Pending, first: Option<Seen>) -> ToolResult {
+    let Pending {
+        wakeups,
+        args,
+        check_every,
+        condition,
+    } = pending;
+    let first =
+        first.unwrap_or_else(|| crate::wakeup::check::look_at_job(&wakeups, registry, &condition));
+    let saw = match &first {
+        Seen::Met { seen } | Seen::Suspect { seen } => {
+            return ToolResult::ok(format!(
+                "Nothing to wait for, so no wakeup was created: waiting until {}, and it is so \
+                 already. The check saw:\n{}",
+                condition.describe(),
+                quote_seen("wake_create", seen)
+            ))
+        }
+        Seen::Failed { why, .. } => {
+            return ToolResult::error(format!(
+                "wake_create: the check does not work, so no wakeup was created:\n{}",
+                quote_seen("wake_create", why)
+            ))
+        }
+        Seen::Waiting { seen, .. } => seen.clone(),
+    };
+    match wakeups.create_watch(
+        condition,
+        first,
+        check_every,
+        &args.note,
+        args.timezone.as_deref(),
+        args.until.as_deref(),
+    ) {
+        Ok(c) => ToolResult::ok(format!(
+            "Created {}. It is now {}. Checked once just now, the check saw:\n{}",
+            line(&c.wakeup, c.now),
+            when::describe(c.now, &c.wakeup.tz()),
+            quote_seen("wake_create", &saw)
+        )),
+        Err(e) => ToolResult::error(format!("wake_create: {e}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,14 +226,20 @@ impl Tool for WakeCreate {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "wake_create".into(),
-            description: "Start yourself again later, in this conversation. Use it instead of \
-                sleeping or polling when there is nothing to do until some time, or when the user \
-                asks for something later or on a schedule: create the wakeup, then end your turn. \
-                When it is due you get a new turn whose message is your `note`, with the same \
-                permissions you have now. Waiting costs nothing. \
-                It runs while this session is open; if the session is closed when it comes due, it \
-                runs, marked late, when the user next resumes the session — tell the user this if \
-                the timing matters. The result says the exact time it was set for; check it."
+            description: "Start yourself again later, in this conversation: at a time, on a \
+                schedule, or when something happens (CI finishes, a site goes down, a background \
+                job ends, a script of yours says so). Use it instead of sleeping or polling when \
+                there is nothing to do until then: create the wakeup, then end your turn. When it \
+                is due you get a new turn whose message is your `note`, with the same permissions \
+                you have now. Waiting costs nothing: bee makes the checks, between turns, without \
+                a model. \
+                A condition is checked once right away: a check that does not work is an error, and \
+                if there is nothing left to wait for you are told instead of woken. It wakes you \
+                once. You are also woken if the check stops working or `until` comes first; the \
+                message says which. \
+                Wakeups run while this session is open; if it is closed, a time that passes runs, \
+                marked late, and conditions are checked again, when the user next resumes it — tell \
+                the user this if the timing matters. The result says what was set; check it."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -88,6 +263,26 @@ impl Tool for WakeCreate {
                             "every": {
                                 "type": "string",
                                 "description": "Repeat at an interval, first run one interval from now: 30m. At least 5m."
+                            },
+                            "ci": {
+                                "type": "string",
+                                "description": "When CI finishes, pass or fail: a pull request (owner/repo#12; follows new pushes), a commit or branch (owner/repo@main), or an Actions run URL. Check the commit in the result: just after a push GitHub may still show the last one."
+                            },
+                            "url_down": {
+                                "type": "string",
+                                "description": "When this URL stops answering with a 2xx status. A bad answer is confirmed before you are woken."
+                            },
+                            "url_up": {
+                                "type": "string",
+                                "description": "When this URL answers with a 2xx status."
+                            },
+                            "job": {
+                                "type": "string",
+                                "description": "When this background job ends: the id `bash` returned."
+                            },
+                            "script": {
+                                "type": "string",
+                                "description": "For anything else: TypeScript as in `codemode`, with the same `tools`, run at each check. It ends with `return { wake: boolean, reason?: string, payload?: any, next_state?: object }`. `payload` reaches you when you wake; `next_state` is `inputs.state` in the next run (null in the first), to notice a change. It runs many times with nobody watching, so it should only look. Example: const r = await tools.bash({command: 'kubectl get pods -o json'}); return {wake: !r.ok, reason: r.text};"
                             }
                         },
                         "additionalProperties": false
@@ -102,7 +297,11 @@ impl Tool for WakeCreate {
                     },
                     "until": {
                         "type": "string",
-                        "description": "For `cron` and `every`: when to stop repeating, in the form `at` takes. Default: 7 days after the first run."
+                        "description": "When to stop repeating (`cron`, `every`) or waiting (a condition): a time as `at` takes, or a span such as 2h. Default: 7 days. Not for `at` and `after`."
+                    },
+                    "check_every": {
+                        "type": "string",
+                        "description": "For ci, url_down, url_up and script: the time between checks, at least 15s. Leave it out unless the timing matters: bee starts at 30s and slows down as the wait grows."
                     }
                 },
                 "required": ["when", "note"],
@@ -116,8 +315,21 @@ impl Tool for WakeCreate {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("wake_create", e),
         };
+        match args.when.condition() {
+            Err(e) => return ToolResult::error(format!("wake_create: {e}")),
+            // `crate::call` takes these before they get here.
+            Ok(Some(_)) => {
+                return ToolResult::error(
+                    "wake_create: a condition can only be set by a direct tool call",
+                )
+            }
+            Ok(None) => {}
+        }
+        if args.check_every.is_some() {
+            return ToolResult::error("wake_create: `check_every` applies only to a condition");
+        }
         match self.0.create(
-            &args.when,
+            &args.when.time(),
             &args.note,
             args.timezone.as_deref(),
             args.until.as_deref(),
@@ -167,7 +379,13 @@ impl Tool for WakeList {
         } else {
             let lines: Vec<String> = active
                 .iter()
-                .map(|w| format!("- {}\n  note: {}", line(w, now), first_line(&w.note)))
+                .map(|w| {
+                    let last = w.watch.as_ref().and_then(|watch| watch.live.last.as_ref());
+                    let saw = last.map_or(String::new(), |(_, seen)| {
+                        format!("\n  last seen:\n{}", quote_seen(&w.id, &first_line(seen)))
+                    });
+                    format!("- {}\n  note: {}{saw}", line(w, now), first_line(&w.note))
+                })
                 .collect();
             format!("Waiting:\n{}", lines.join("\n"))
         };
@@ -220,12 +438,32 @@ impl Tool for WakeCancel {
 }
 
 /// One wakeup in a line, in its own time zone.
-fn line(w: &Wakeup, now: i64) -> String {
+pub(crate) fn line(w: &Wakeup, now: i64) -> String {
     let tz = w.tz();
     let at = |t| when::describe(t, &tz);
     match w.state {
         State::Cancelled => format!("{} (cancelled)", w.id),
         State::Done => format!("{} (ran {})", w.id, at(w.last_fired_at.unwrap_or(w.due_at))),
+        State::Active if w.watching() => {
+            let Some(watch) = &w.watch else {
+                return w.id.clone();
+            };
+            let mut out = format!("{}, waiting until {}", w.id, watch.condition.describe());
+            if let Some((when, _)) = &watch.live.last {
+                if *when < now {
+                    let ago = when::human_secs(now - when);
+                    out.push_str(&format!("; checked {ago} ago"));
+                }
+            }
+            if !matches!(watch.condition, Condition::Job { .. }) {
+                let next = when::human_secs(w.due_at - now);
+                out.push_str(&format!("; next check in {next}"));
+            }
+            match w.until {
+                Some(u) => format!("{out}; stops waiting {}", at(u)),
+                None => out,
+            }
+        }
         State::Active => {
             let due = if w.due_at <= now {
                 format!("{}, due {}", w.id, at(w.due_at))
@@ -254,7 +492,6 @@ fn line(w: &Wakeup, now: i64) -> String {
 mod tests {
     use super::*;
     use crate::provider::ToolCall;
-    use crate::tools::ToolRegistry;
     use crate::wakeup::store::WakeupStore;
 
     async fn call(reg: &ToolRegistry, name: &str, arguments: Value) -> ToolResult {

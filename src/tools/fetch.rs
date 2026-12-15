@@ -10,11 +10,13 @@ use serde_json::json;
 
 use crate::fetch::{
     validate_url_syntax, AllowedTarget, FetchRequest, FetchResponse, DEFAULT_TEXT_CAP_BYTES,
-    DEFAULT_TIMEOUT_SECS, MAX_REDIRECTS, MAX_TEXT_CAP_BYTES, MAX_TIMEOUT_SECS,
+    DEFAULT_TIMEOUT_SECS, MAX_REDIRECTS, MAX_TEXT_CAP_BYTES, MAX_TIMEOUT_SECS, WORKER_FAILED,
+    WORKER_REFUSED,
 };
 use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::tools::exec::{bee_executable, run_child};
+use crate::tools::runtime::ToolFailure;
 use crate::tools::{Tool, ToolResult};
 use crate::transcript::DEFAULT_OUTPUT_CAP;
 
@@ -73,9 +75,9 @@ impl Tool for WebFetchTool {
                     },
                     "max_bytes": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "maximum": MAX_TEXT_CAP_BYTES,
-                        "description": format!("Maximum text bytes to return (default {DEFAULT_TEXT_CAP_BYTES}, max {MAX_TEXT_CAP_BYTES}).")
+                        "description": format!("Maximum text bytes to return (default {DEFAULT_TEXT_CAP_BYTES}, max {MAX_TEXT_CAP_BYTES}). 0 asks only for the HTTP status, whatever it is, without downloading the body.")
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -107,7 +109,9 @@ impl Tool for WebFetchTool {
             }
         };
 
+        let status_only = args.max_bytes == Some(0);
         let req = FetchRequest {
+            status_only,
             url: args.url,
             allowed_non_public: self.allowed_non_public.clone(),
             max_bytes: args.max_bytes,
@@ -129,6 +133,15 @@ impl Tool for WebFetchTool {
         .await;
 
         if raw.is_error || raw.truncated {
+            // Whether the server could not be reached or the request was never allowed out: a caller
+            // watching a site must not take the second for the first.
+            let message = raw.content.trim().to_string();
+            raw.failure = match raw.exit_code {
+                Some(WORKER_REFUSED) => Some(ToolFailure::not_granted(message, None)),
+                Some(WORKER_FAILED) => Some(ToolFailure::unavailable(message, None)),
+                _ => None,
+            }
+            .map(Box::new);
             return raw.with_provenance(Provenance::Remote {
                 source: format!("web:{initial_host}"),
             });
@@ -155,6 +168,13 @@ impl Tool for WebFetchTool {
         }
 
         raw.content = text;
+        raw.data = Some(json!({
+            "url": parsed.final_url,
+            "status": parsed.status,
+            "content_type": parsed.content_type,
+            "text": parsed.content,
+            "truncated": parsed.truncated,
+        }));
         raw.truncated = parsed.truncated;
         raw.with_provenance(Provenance::Remote {
             source: format!("web:{}", parsed.final_host),

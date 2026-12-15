@@ -433,6 +433,20 @@ pub async fn run(
                 if let Some(fired) = wakeups.and_then(|w| w.take_due()) {
                     crate::repl::ReplOutput::info(&session_sink, &fired.notice);
                     woken = Some(fired.prompt);
+                } else if let Some(w) = wakeups {
+                    let open = check_wakeups(
+                        &mut app,
+                        &mut terminal,
+                        &mut events,
+                        crate::wakeup::check::run_checks(w, registry, sandbox, config),
+                        &session_sink,
+                        &mut session_rx,
+                    )
+                    .await?;
+                    crate::wakeup::check::settle(sandbox).await;
+                    if !open {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -460,6 +474,57 @@ pub async fn run(
     Ok(ledger
         .into_session(conversation, final_model_id, config, sandbox)
         .await)
+}
+
+/// Drive `checks` (a wakeup's conditions, `crate::wakeup::check`) with the screen still live. Sending a
+/// message or quitting drops them: the operator never waits for a check, and it is due again after.
+/// `false` when the input is gone.
+async fn check_wakeups(
+    app: &mut App,
+    terminal: &mut Tui,
+    events: &mut EventStream,
+    checks: impl std::future::Future<Output = Vec<String>>,
+    sink: &SessionSink,
+    rx: &mut UnboundedReceiver<SessionEvent>,
+) -> io::Result<bool> {
+    tokio::pin!(checks);
+    loop {
+        // Only motion that is already on screen ticks; a check shows nothing.
+        let period = tick_interval(app);
+        let tick = async {
+            match period {
+                Some(period) => tokio::time::sleep(period).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            problems = &mut checks => {
+                for problem in problems {
+                    crate::repl::ReplOutput::error(sink, &problem);
+                }
+                return Ok(true);
+            }
+            Some(ev) = rx.recv() => update(app, Message::session(ev)),
+            maybe = events.next() => match maybe {
+                Some(Ok(ev)) => {
+                    if let Some(msg) = message_from_event(ev) {
+                        update(app, msg);
+                    }
+                    if drain_intents(app, terminal) {
+                        terminal.clear()?;
+                    }
+                    if app.should_quit || app.has_outbox() {
+                        return Ok(true);
+                    }
+                }
+                Some(Err(_)) | None => return Ok(false),
+            },
+            () = tick => app.periodic_redraws += 1,
+        }
+        app.advance_overlay(std::time::Instant::now());
+        app.tick_clock(std::time::Instant::now());
+        terminal.draw(|f| view::view(app, f))?;
+    }
 }
 
 /// What a session starts with: its conversation, its ledger, and whether an unfinished durable

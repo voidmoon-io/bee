@@ -496,6 +496,8 @@ pub struct PullParts<'a> {
     pub review_comments: &'a [Value],
     pub files: &'a [Value],
     pub check_runs: &'a [Value],
+    /// The head commit's CI as one verdict ([`ci_verdict`]), when it was asked for.
+    pub ci: Option<&'a Value>,
     pub diff: Option<&'a str>,
 }
 
@@ -558,6 +560,9 @@ pub fn render_pull(pr: &Value, p: &PullParts<'_>) -> (String, Value) {
         .collect();
     if !checks.is_empty() {
         out.push_str("\n## Checks\n");
+        if let Some(ci) = p.ci {
+            out.push_str(&format!("{}\n", describe_ci(ci)));
+        }
         for c in &checks {
             let verdict = c["conclusion"]
                 .as_str()
@@ -651,6 +656,7 @@ pub fn render_pull(pr: &Value, p: &PullParts<'_>) -> (String, Value) {
         "url": s(pr, "html_url"),
         "body": s(pr, "body"),
         "checks": checks,
+        "ci": p.ci,
         "files": p.files.iter().map(|f| json!({
             "path": s(f, "filename"),
             "status": s(f, "status"),
@@ -689,7 +695,158 @@ pub fn touched_functions(patch: &str) -> Vec<String> {
 const PATCH_FILE_LINES: usize = 120;
 const PATCH_TOTAL_LINES: usize = 600;
 
-pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
+/// Whether a finished check, suite or run counts as a pass.
+fn conclusion_ok(conclusion: &str) -> bool {
+    matches!(conclusion, "success" | "neutral" | "skipped")
+}
+
+/// One verdict on a commit's CI from GitHub's three accounts of it: check runs, check suites, and the
+/// older commit statuses. `state` is `none` (nothing reported), `pending`, `passed` or `failed`.
+///
+/// The check runs alone are not enough to call CI finished. A job that `needs` another has no run
+/// until that one ends, so for a moment every run there is has completed; only its suite says more is
+/// coming.
+pub fn ci_verdict(sha: &str, runs: &Value, suites: &Value, statuses: &Value) -> Value {
+    let list = |v: &Value, key: &str| -> Vec<Value> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+
+    // A cancelled run and the run that replaced it can both be listed: the newer one counts.
+    let mut latest: std::collections::BTreeMap<(u64, String), Value> = Default::default();
+    for run in list(runs, "check_runs") {
+        let app = run.get("app").map_or(0, |a| number(a, "id"));
+        let key = (app, s(&run, "name").to_string());
+        if latest
+            .get(&key)
+            .is_none_or(|old| number(old, "id") <= number(&run, "id"))
+        {
+            latest.insert(key, run);
+        }
+    }
+    let mut passed = 0usize;
+    let mut failed: Vec<Value> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    for run in latest.values() {
+        let conclusion = s(run, "conclusion");
+        if s(run, "status") != "completed" {
+            pending.push(s(run, "name").to_string());
+        } else if conclusion_ok(conclusion) {
+            passed += 1;
+        } else {
+            failed.push(json!({"name": s(run, "name"), "conclusion": conclusion,
+                               "url": s(run, "html_url")}));
+        }
+    }
+    for status in list(statuses, "statuses") {
+        match s(&status, "state") {
+            "success" => passed += 1,
+            "pending" => pending.push(s(&status, "context").to_string()),
+            other => failed.push(json!({"name": s(&status, "context"), "conclusion": other,
+                                        "url": s(&status, "target_url")})),
+        }
+    }
+    let seen = passed + failed.len() + pending.len();
+    let more_than_listed = number(runs, "total_count") > 100;
+    for suite in list(suites, "check_suites") {
+        let app = suite.get("app");
+        let name = app.map_or("", |a| s(a, "name"));
+        // An installed app that never reports leaves its suite queued and empty for good. Actions
+        // makes a suite only for a workflow that will run.
+        let reports = number(&suite, "latest_check_runs_count") > 0
+            || app.is_some_and(|a| s(a, "slug") == "github-actions");
+        if s(&suite, "status") != "completed" {
+            if reports && pending.is_empty() {
+                pending.push(format!("{name} (more jobs to come)"));
+            }
+        } else if more_than_listed && failed.is_empty() && !conclusion_ok(s(&suite, "conclusion")) {
+            failed.push(json!({"name": name, "conclusion": s(&suite, "conclusion"), "url": ""}));
+        }
+    }
+    let state = if !pending.is_empty() {
+        "pending"
+    } else if !failed.is_empty() {
+        "failed"
+    } else if passed > 0 {
+        "passed"
+    } else {
+        "none"
+    };
+    json!({
+        "state": state,
+        "sha": sha,
+        "total": seen.max(number(runs, "total_count") as usize),
+        "passed": passed,
+        "failed": failed,
+        "pending": pending,
+    })
+}
+
+/// [`ci_verdict`] for one Actions run.
+fn run_verdict(run: &Value, jobs: &[Value]) -> Value {
+    let conclusion = s(run, "conclusion");
+    let state = match s(run, "status") {
+        "completed" if conclusion_ok(conclusion) => "passed",
+        "completed" => "failed",
+        _ => "pending",
+    };
+    let done = |j: &&Value| s(j, "status") == "completed";
+    let named = |j: &Value| json!({"name": s(j, "name"), "conclusion": s(j, "conclusion"), "url": s(j, "html_url")});
+    json!({
+        "state": state,
+        "sha": s(run, "head_sha"),
+        "total": jobs.len(),
+        "passed": jobs.iter().filter(done).filter(|j| conclusion_ok(s(j, "conclusion"))).count(),
+        "failed": jobs.iter().filter(done).filter(|j| !conclusion_ok(s(j, "conclusion"))).map(named).collect::<Vec<_>>(),
+        "pending": jobs.iter().filter(|j| !done(j)).map(|j| s(j, "name")).collect::<Vec<_>>(),
+    })
+}
+
+/// A verdict in a line: `CI failed on 1a2b3c4d5e6f: clippy (failure); 6 passed`.
+pub fn describe_ci(ci: &Value) -> String {
+    const NAMED: usize = 10;
+    let number = |key: &str| ci.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let items = |key: &str| -> Vec<String> {
+        let all = ci.get(key).and_then(Value::as_array);
+        let all = all.map(Vec::as_slice).unwrap_or_default();
+        let mut out: Vec<String> = all
+            .iter()
+            .take(NAMED)
+            .map(|v| match v.as_str() {
+                Some(name) => name.to_string(),
+                None => format!("{} ({})", s(v, "name"), s(v, "conclusion")),
+            })
+            .collect();
+        if all.len() > NAMED {
+            out.push(format!("{} more", all.len() - NAMED));
+        }
+        out
+    };
+    let sha = short_sha(s(ci, "sha"));
+    let (passed, failed) = (number("passed"), items("failed"));
+    match s(ci, "state") {
+        "passed" => format!("CI passed on {sha}: {passed} passed"),
+        "failed" if failed.is_empty() => format!("CI failed on {sha}"),
+        "failed" => format!("CI failed on {sha}: {}; {passed} passed", failed.join(", ")),
+        "pending" => {
+            let failed = if failed.is_empty() {
+                String::new()
+            } else {
+                format!("; already failed: {}", failed.join(", "))
+            };
+            format!(
+                "CI is running on {sha}: {passed} passed, waiting for {}{failed}",
+                items("pending").join(", ")
+            )
+        }
+        _ => format!("CI has reported nothing on {sha}"),
+    }
+}
+
+pub fn render_commit(c: &Value, repo: &str, ci: Option<&Value>) -> (String, Value) {
     let commit = c.get("commit").cloned().unwrap_or(Value::Null);
     let author = commit.get("author").cloned().unwrap_or(Value::Null);
     let message = s(&commit, "message");
@@ -730,6 +887,9 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
         s(c, "html_url"),
         message.trim_end()
     ));
+    if let Some(ci) = ci {
+        out.push_str(&format!("\n{}\n", describe_ci(ci)));
+    }
     let files = c
         .get("files")
         .and_then(Value::as_array)
@@ -797,6 +957,7 @@ pub fn render_commit(c: &Value, repo: &str) -> (String, Value) {
                     "login": c.get("author").and_then(|a| a.get("login")) },
         "date": s(&author, "date"),
         "parents": parents,
+        "ci": ci,
         "url": s(c, "html_url"),
         "additions": stats.get("additions"),
         "deletions": stats.get("deletions"),
@@ -1117,7 +1278,7 @@ pub fn render_run(run: &Value, jobs: &[Value], repo: &str) -> (String, Value) {
         "kind": "run", "repo": repo, "id": run.get("id"), "title": s(run, "display_title"),
         "workflow": s(run, "name"), "event": s(run, "event"), "branch": s(run, "head_branch"),
         "head_sha": s(run, "head_sha"), "status": s(run, "status"), "conclusion": run.get("conclusion"),
-        "url": s(run, "html_url"), "jobs": job_data,
+        "url": s(run, "html_url"), "jobs": job_data, "ci": run_verdict(run, jobs),
     });
     (out, data)
 }
@@ -1379,7 +1540,7 @@ mod tests {
             "files": [{"filename": "src/p.c", "status": "modified", "additions": 2, "deletions": 1,
                        "patch": "@@ -10,3 +10,4 @@ static int parse_hdr(buf *b)\n-x\n+y\n+z"}]
         });
-        let (text, data) = render_commit(&c, "o/r");
+        let (text, data) = render_commit(&c, "o/r", None);
         assert!(text.contains("fix: bounds check"));
         assert_eq!(
             data["files"][0]["touched_functions"][0],
@@ -1419,5 +1580,75 @@ mod tests {
         // Byte 12 lands inside the multi-byte 'é' (bytes 11..13).
         assert_eq!(short_sha("0123456789aé"), "0123456789a");
         assert_eq!(short_sha("ééééééé"), "éééééé");
+    }
+
+    fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> Value {
+        json!({"id": id, "name": name, "status": status, "conclusion": conclusion,
+               "html_url": "u", "app": {"id": 1}})
+    }
+
+    fn verdict(runs: Vec<Value>, suites: Value, statuses: Value) -> Value {
+        ci_verdict(
+            "0123456789abcdef",
+            &json!({"total_count": runs.len(), "check_runs": runs}),
+            &json!({ "check_suites": suites }),
+            &json!({ "statuses": statuses }),
+        )
+    }
+
+    #[test]
+    fn ci_is_not_finished_while_a_suite_has_more_jobs_to_come() {
+        let done = || vec![run(1, "build", "completed", Some("success"))];
+        let actions = |status: &str, conclusion: Option<&str>| {
+            json!({"status": status, "conclusion": conclusion, "latest_check_runs_count": 1,
+                   "app": {"slug": "github-actions", "name": "GitHub Actions"}})
+        };
+        // Installed and never reporting: seen on this repository.
+        let silent = json!({"status": "queued", "conclusion": null, "latest_check_runs_count": 0,
+                            "app": {"slug": "factory-droid", "name": "Droid"}});
+        let v = verdict(
+            done(),
+            json!([actions("in_progress", None), silent]),
+            json!([]),
+        );
+        assert_eq!(v["state"], "pending", "{v}");
+        assert!(describe_ci(&v).contains("more jobs to come"));
+        let v = verdict(
+            done(),
+            json!([actions("completed", Some("success")), silent]),
+            json!([]),
+        );
+        assert_eq!(v["state"], "passed", "{v}");
+        assert_eq!(describe_ci(&v), "CI passed on 0123456789ab: 1 passed");
+        assert_eq!(verdict(vec![], json!([silent]), json!([]))["state"], "none");
+    }
+
+    #[test]
+    fn ci_counts_the_newest_run_of_each_check_and_the_old_statuses() {
+        let v = verdict(
+            vec![
+                run(1, "lint", "completed", Some("cancelled")),
+                run(2, "lint", "completed", Some("success")),
+                run(3, "docs", "completed", Some("skipped")),
+            ],
+            json!([]),
+            json!([{"context": "deploy", "state": "success"}]),
+        );
+        assert_eq!((&v["state"], &v["passed"]), (&json!("passed"), &json!(3)));
+        let v = verdict(
+            vec![run(1, "lint", "completed", Some("failure"))],
+            json!([]),
+            json!([{"context": "deploy", "state": "pending"}]),
+        );
+        assert_eq!(v["state"], "pending");
+        let said = describe_ci(&v);
+        assert!(said.contains("waiting for deploy"), "{said}");
+        assert!(said.contains("already failed: lint (failure)"), "{said}");
+        let v = verdict(
+            vec![run(1, "lint", "completed", Some("timed_out"))],
+            json!([]),
+            json!([]),
+        );
+        assert_eq!(v["state"], "failed");
     }
 }

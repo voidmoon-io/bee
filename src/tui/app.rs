@@ -1011,6 +1011,11 @@ impl App {
         self.outbox.take()
     }
 
+    /// Whether a submitted line is waiting to be taken.
+    pub fn has_outbox(&self) -> bool {
+        self.outbox.is_some()
+    }
+
     /// Take the operator's request to cancel the running turn, if they made one.
     pub fn take_cancel_request(&mut self) -> bool {
         std::mem::take(&mut self.cancel_requested)

@@ -154,6 +154,19 @@ pub fn parse_time(text: &str, tz: &TimeZone) -> Result<i64, String> {
     to_unix(civil, tz).ok_or_else(|| format!("the time '{text}' is out of range"))
 }
 
+/// The end of a wait: a time as [`parse_time`] takes it, or a span from now.
+pub fn parse_end(text: &str, now: i64, tz: &TimeZone) -> Result<i64, String> {
+    match plus(now, text, tz) {
+        Ok((_, at)) => Ok(at),
+        Err(_) => parse_time(text, tz),
+    }
+}
+
+/// `text` as a number of seconds from `now`.
+pub fn parse_span(text: &str, now: i64, tz: &TimeZone) -> Result<i64, String> {
+    plus(now, text, tz).map(|(_, at)| at - now)
+}
+
 /// The time zone named `name`, or the machine's, with the name to store and show.
 pub fn zone(name: Option<&str>) -> Result<(TimeZone, String), String> {
     match name.map(str::trim).filter(|n| !n.is_empty()) {

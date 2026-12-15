@@ -13,6 +13,8 @@
 //! A wakeup the agent set ([`crate::wakeup`]) starts a turn of its own when it comes due and nothing
 //! is running: its updates reach the client outside any `session/prompt`. A prompt that arrives
 //! meanwhile waits for that turn instead of being refused, since its sender could not have known.
+//! What a wakeup waits for is checked while the session is idle, as a task too; a prompt or a change of
+//! model does not wait for that, it cuts the check short and bee makes it again later.
 //!
 //! A session offers one config option, `model` (category `model`): the models the factory lists
 //! ([`ModelChoice`]). `session/set_config_option` switches it for the next prompt — never during one,
@@ -126,7 +128,16 @@ struct Slot {
 
 struct Running {
     handle: tokio::task::AbortHandle,
-    wakeup: bool,
+    work: Work,
+}
+
+/// What a session is busy with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Prompt,
+    Wakeup,
+    /// Checking what its wakeups wait for. A prompt does not wait for it.
+    Checks,
 }
 
 impl Slot {
@@ -560,6 +571,9 @@ async fn run(
                     ));
                     continue;
                 };
+                if stop_checks(&slot) {
+                    drop(slot.live.lock().await);
+                }
                 match set_config(&slot, &req, store.as_ref()) {
                     Err(why) => reply(Err(AcpError::invalid_params().data(why))),
                     Ok(set) => {
@@ -807,21 +821,26 @@ fn start_prompt(
             return;
         }
     };
-    let during_wakeup = slot
-        .running
-        .lock()
-        .expect("running")
-        .as_ref()
-        .map(|r| r.wakeup);
+    stop_checks(slot);
+    let busy = (slot.running.lock().expect("running").as_ref()).map(|r| r.work);
     let mut waiting = slot.waiting.lock().expect("waiting");
-    match during_wakeup {
-        Some(true) if waiting.is_none() => *waiting = Some((req, reply)),
+    match busy {
+        Some(Work::Wakeup) if waiting.is_none() => *waiting = Some((req, reply)),
         Some(_) => reply(Err(
             AcpError::invalid_params().data("a prompt is already running in this session")
         )),
         None => {
             drop(waiting);
-            run_turn(slot, cx, tx, id, (text, attachments), store, false, reply);
+            run_turn(
+                slot,
+                cx,
+                tx,
+                id,
+                (text, attachments),
+                store,
+                Work::Prompt,
+                reply,
+            );
         }
     }
 }
@@ -846,9 +865,73 @@ fn run_due(
         };
         sink.send(agent_text(&format!("bee: {}\n\n", fired.notice)));
         let turn = (fired.prompt, Vec::new());
-        run_turn(slot, cx, tx, id, turn, store, true, Box::new(|_| {}));
+        run_turn(
+            slot,
+            cx,
+            tx,
+            id,
+            turn,
+            store,
+            Work::Wakeup,
+            Box::new(|_| {}),
+        );
+    } else {
+        run_checks(slot, wakeups, cx, tx, id);
     }
     slot.rearm.notify_one();
+}
+
+/// Make a running check give way; it is due again when the session is next idle. Returns whether there
+/// was one. It lets go of the session a moment later, when its task is dropped.
+fn stop_checks(slot: &Slot) -> bool {
+    let mut running = slot.running.lock().expect("running");
+    let checks = running.take_if(|r| r.work == Work::Checks);
+    if let Some(checks) = &checks {
+        checks.handle.abort();
+    }
+    checks.is_some()
+}
+
+/// Check what the idle session's wakeups wait for, if any check is due, as a task of its own.
+fn run_checks(
+    slot: &Arc<Slot>,
+    wakeups: &Arc<Wakeups>,
+    cx: &ConnectionTo<Client>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    id: String,
+) {
+    if wakeups.take_checks().is_empty() {
+        return;
+    }
+    let mut running = slot.running.lock().expect("running");
+    let (live, wakeups) = (slot.live.clone(), wakeups.clone());
+    let sink = ConnectionSink {
+        cx: cx.clone(),
+        session_id: id.clone(),
+    };
+    let checks = tokio::spawn(async move {
+        let mut live = live.lock_owned().await;
+        let Live {
+            session, config, ..
+        } = &mut *live;
+        let (registry, sandbox) = (&mut session.registry, &mut session.sandbox);
+        for problem in crate::wakeup::check::run_checks(&wakeups, registry, sandbox, config).await {
+            sink.send(agent_text(&format!("bee: {problem}\n")));
+        }
+    });
+    *running = Some(Running {
+        handle: checks.abort_handle(),
+        work: Work::Checks,
+    });
+    drop(running);
+    let (slot, tx) = (slot.clone(), tx.clone());
+    tokio::spawn(async move {
+        let this = checks.id();
+        let _ = checks.await;
+        // Whatever cut the checks short may have taken their place.
+        let _ = (slot.running.lock().expect("running")).take_if(|r| r.handle.id() == this);
+        let _ = tx.send(Msg::Idle(id));
+    });
 }
 
 /// Run one turn of an idle session as its own task, and report [`Msg::Idle`] when it ends.
@@ -860,7 +943,7 @@ fn run_turn(
     id: String,
     (text, attachments): (String, Vec<crate::provider::Attachment>),
     store: Option<SessionStore>,
-    wakeup: bool,
+    work: Work,
     reply: Reply<PromptResponse>,
 ) {
     let mut running = slot.running.lock().expect("running");
@@ -879,6 +962,7 @@ fn run_turn(
             ..
         } = &mut *guard;
         *turn_start = conversation.messages.len();
+        crate::wakeup::check::settle(&mut session.sandbox).await;
         let output = AcpOutput::new(ConnectionSink {
             cx: cx.clone(),
             session_id: id.clone(),
@@ -916,7 +1000,7 @@ fn run_turn(
     });
     *running = Some(Running {
         handle: exchange.abort_handle(),
-        wakeup,
+        work,
     });
     drop(running);
     let slot = slot.clone();

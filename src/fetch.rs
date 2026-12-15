@@ -42,6 +42,10 @@ pub const MAX_RAW_BODY_BYTES: usize = 512 * 1024;
 pub const DEFAULT_TEXT_CAP_BYTES: usize = 32 * 1024;
 /// Hard ceiling on formatted text bytes returned by the worker.
 pub const MAX_TEXT_CAP_BYTES: usize = 64 * 1024;
+/// `bee fetch-worker`'s exit code for a request it would not make.
+pub const WORKER_REFUSED: i32 = 1;
+/// `bee fetch-worker`'s exit code for a request that got no usable answer.
+pub const WORKER_FAILED: i32 = 2;
 /// Maximum size of a serialized `FetchRequest` accepted on stdin.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
@@ -129,6 +133,9 @@ pub struct FetchRequest {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_raw_bytes: Option<usize>,
+    /// Stop at the response's headers: any HTTP status is an answer, and no body is downloaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_only: bool,
 }
 
 /// Structured exit-0 payload emitted by `bee fetch-worker` on stdout.
@@ -659,7 +666,7 @@ pub async fn fetch_with_resolver_and_proxy(
         let mut resp = tokio::time::timeout(remaining, client.get(current_url.clone()).send())
             .await
             .map_err(|_| FetchError::TimedOut(timeout_secs))?
-            .map_err(|e| FetchError::Network(e.to_string()))?;
+            .map_err(|e| FetchError::Network(crate::forge::with_causes(&e)))?;
 
         let status = resp.status();
         if is_redirect_status(status) {
@@ -681,6 +688,17 @@ pub async fn fetch_with_resolver_and_proxy(
                 current_port = next_port;
                 continue;
             }
+        }
+
+        if req.status_only {
+            return Ok(FetchResponse {
+                final_url: current_url.to_string(),
+                final_host: current_host,
+                status: status.as_u16(),
+                content_type: None,
+                content: String::new(),
+                truncated: false,
+            });
         }
 
         if !status.is_success() {
@@ -1131,11 +1149,11 @@ pub fn run_worker(stdin: &mut impl Read, stdout: &mut impl Write, stderr: &mut i
         },
         Err(err @ FetchError::Refused(_)) => {
             let _ = writeln!(stderr, "{err}");
-            1
+            WORKER_REFUSED as u8
         }
         Err(err) => {
             let _ = writeln!(stderr, "{err}");
-            2
+            WORKER_FAILED as u8
         }
     }
 }

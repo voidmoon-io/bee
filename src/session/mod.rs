@@ -341,14 +341,12 @@ async fn build_from(
     // 5. The tool surface, built from the session's dependencies (FR-013). The Interceptor joins
     //    below, once it is running; `set_deps` rebuilds the tools named before it.
     let run_id = format!("{}-{}", spec.label, std::process::id());
-    // The struct update supplies the feature-gated fields, which a slim build does not have.
     let hunt_checkpoint_enabled = cfg!(feature = "source")
         && spec
             .tools
             .iter()
             .chain(&grants.tools)
             .any(|t| t == "hunt_checkpoint");
-    #[allow(clippy::needless_update)]
     let deps = ToolDeps {
         ctf_flag: spec.ctf_flag.clone(),
         // Only model-facing skills make a `skill` tool worth offering.
@@ -437,7 +435,7 @@ async fn build_from(
             format!("bee-episode-{label}-{}", std::process::id())
         }
     };
-    #[cfg_attr(not(feature = "intercept"), allow(unused_mut, unused_variables))]
+    #[cfg_attr(not(feature = "intercept"), allow(unused_variables))]
     let (mut sandbox, http_prepared) = match prebuilt {
         // A concurrent batch's scope, already created on its shared engine. `[policy.http]` was
         // refused above, so there is no proxy to prepare.

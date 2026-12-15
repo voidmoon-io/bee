@@ -59,7 +59,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 /// `http_*` / `siem_*` tools when the active policy configures them.
 pub fn default_tools_for(policy: Option<&Policy>) -> Vec<String> {
     let mut tools: Vec<String> = DEFAULT_TOOLS.iter().map(|s| (*s).to_string()).collect();
-    #[allow(unused_mut, unused_variables)]
     let mut push = |name: &str| {
         if !tools.iter().any(|t| t == name) {
             tools.push(name.to_string());

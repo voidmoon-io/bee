@@ -218,7 +218,6 @@ impl Recorder {
     }
 
     /// Append one call to the log.
-    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         model_id: &str,

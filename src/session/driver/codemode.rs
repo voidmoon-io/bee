@@ -441,7 +441,6 @@ impl Driver {
     }
 
     /// None means the outer result was committed and delivered. Some is an ordinary leaf call.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn script_next(
         &mut self,
         outer: ToolCall,
@@ -549,7 +548,6 @@ impl Driver {
             .map(|i| scripts[i].outer.id.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn script_advance(
         &mut self,
         compatibility: &str,

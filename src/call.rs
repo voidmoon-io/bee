@@ -2034,7 +2034,6 @@ pub(crate) fn first_denial(audit: &[AuditEvent]) -> Option<(String, String, Opti
 }
 
 /// Run the widen cycle for `delta` from `origin`, recording it under `trigger`.
-#[allow(clippy::too_many_arguments)]
 async fn widen(
     e: &mut Escalation<'_>,
     trigger: Trigger,
@@ -2120,7 +2119,6 @@ pub(crate) async fn before_call(
 
 /// The reactive step (007 US1): dispatch `KernelDenial` for the first denial; on a proposed grant
 /// scoped to the denied resource, widen.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reactive(
     e: &mut Escalation<'_>,
     op: &str,

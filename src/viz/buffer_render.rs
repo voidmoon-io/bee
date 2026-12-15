@@ -29,8 +29,7 @@ fn markdown_rows(content: &str, width: u16) -> Vec<Line<'static>> {
 
 /// The deterministic terminal-row height a spec occupies at `width` (before any caller clamp).
 /// Bordered widgets include their 2 frame rows. Exposed so tests can assert composed-layout heights
-/// (SC-014). `width` is threaded through for width-dependent wrapping (future) and nested layouts.
-#[allow(clippy::only_used_in_recursion)]
+/// (SC-014). `width` drives width-dependent widgets (`Markdown`, `StatBoard`) and nested layouts.
 pub fn spec_height(spec: &RenderSpec, width: u16) -> u16 {
     let h = match spec {
         RenderSpec::Separator => 1,

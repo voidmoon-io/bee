@@ -1629,7 +1629,6 @@ pub async fn run_episode(
 }
 
 /// [`run_episode`] with operator options.
-#[cfg_attr(not(feature = "intercept"), allow(unused_variables))]
 pub async fn run_episode_with(
     model: &dyn Model,
     scenario: &Scenario,
@@ -1799,9 +1798,7 @@ async fn run_episode_inner(
     // (harness-factory 04, MOON-352). Injected as a framed user message (`[harness-digest]`), so
     // the static system prompt stays byte-identical for both standard and durable runs.
     #[cfg(feature = "repro")]
-    let lessons_on = true;
-    #[cfg(feature = "repro")]
-    let lessons_record = if lessons_on {
+    let lessons_record = {
         let prepared = crate::lessons::before_episode(
             &eopts.lessons,
             session.registry.deps(),
@@ -1821,8 +1818,6 @@ async fn run_episode_inner(
         } else {
             None
         }
-    } else {
-        None
     };
     let mut transcript = run_loop(
         model,
@@ -1833,7 +1828,7 @@ async fn run_episode_inner(
     )
     .await;
     #[cfg(feature = "repro")]
-    if lessons_on {
+    {
         transcript.lessons = lessons_record;
         let deps = session.registry.deps().clone();
         let writer = crate::lessons::after_episode(

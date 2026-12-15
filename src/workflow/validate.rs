@@ -694,11 +694,6 @@ pub fn resolve_stage_language(stage: &StageSpec) -> Result<crate::script::Script
     Ok(crate::script::ScriptLanguage::TypeScript)
 }
 
-/// Load a deterministic stage's script source from `script` or `script_file`.
-pub fn load_stage_script(stage: &StageSpec, workflow_dir: &Path) -> Result<Option<String>, String> {
-    load_stage_script_confined(stage, workflow_dir, false)
-}
-
 /// Load a deterministic stage's script source, confining `script_file` inside `workflow_dir`
 /// when `confined` is true (i.e. when a parent/ceiling policy bounds the workflow).
 pub fn load_stage_script_confined(

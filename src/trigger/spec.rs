@@ -251,11 +251,6 @@ impl TriggerSpec {
         Ok(crate::script::ScriptLanguage::TypeScript)
     }
 
-    /// Load the probe's script source (inline or from `script_path`).
-    pub fn load_probe_source(&self) -> Result<String, String> {
-        self.load_probe_source_confined(false)
-    }
-
     /// Load the probe's script source, confining `script_path` inside [`Self::trigger_root`]
     /// when `confined` is true (i.e. when a ceiling policy bounds the trigger).
     pub fn load_probe_source_confined(&self, confined: bool) -> Result<String, String> {
@@ -294,11 +289,6 @@ impl TriggerSpec {
             .mcp_config
             .as_deref()
             .map(|p| self.resolve_path(p))
-    }
-
-    /// Resolved path to the optional `wake.workflow` target (MOON-381).
-    pub fn wake_workflow_path(&self) -> Option<PathBuf> {
-        self.wake.workflow.as_deref().map(|p| self.resolve_path(p))
     }
 
     /// Resolved path to the wake action policy TOML (directly from `wake.policy` or from

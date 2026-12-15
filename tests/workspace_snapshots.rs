@@ -375,3 +375,318 @@ fn large_files_above_cap_are_skipped_and_never_deleted_on_undo() {
     // Skipped large file must NEVER be deleted or overwritten by undo.
     assert_eq!(fs::read(ws.join("big.bin")).unwrap(), big_payload);
 }
+
+#[cfg(unix)]
+#[test]
+fn predictable_temp_file_symlink_cannot_overwrite_or_chmod_external_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(ws.join("sub/target.txt"), "original\n").unwrap();
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "DO-NOT-TOUCH\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-tmp-sym".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    fs::write(ws.join("sub/target.txt"), "mutated\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    // Plant the old predictable temp-file symlink targeting an external secret file.
+    let pid = std::process::id();
+    let trap = ws.join(format!("sub/.target.txt.bee-snap-{pid}"));
+    std::os::unix::fs::symlink(&secret, &trap).unwrap();
+
+    store.stage_undo(Some(1)).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("sub/target.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "DO-NOT-TOUCH\n");
+    assert_eq!(
+        fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_blob_in_store_is_refused_on_diff_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(ws.join("app.txt"), "v1\n").unwrap();
+    let secret = outside.join("shadow.txt");
+    fs::write(&secret, "TOP-SECRET-DATA\n").unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-blob-sym".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    let blob_hash = pre.files["app.txt"].sha256.clone();
+
+    fs::write(ws.join("app.txt"), "v2\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    // Replace stored blob with a symlink to an external secret file.
+    let blob_path = ws
+        .join(".bee/snapshots/snap-blob-sym/objects")
+        .join(&blob_hash[..2])
+        .join(&blob_hash);
+    fs::remove_file(&blob_path).unwrap();
+    std::os::unix::fs::symlink(&secret, &blob_path).unwrap();
+
+    let diff_err = store.diff_turn(Some(1)).unwrap_err();
+    assert!(
+        matches!(diff_err, SnapshotError::SymlinkEscape(_)),
+        "expected SymlinkEscape on diff_turn, got {diff_err:?}"
+    );
+    let undo_err = store.stage_undo(Some(1)).unwrap_err();
+    assert!(
+        matches!(undo_err, SnapshotError::SymlinkEscape(_)),
+        "expected SymlinkEscape on stage_undo, got {undo_err:?}"
+    );
+    // Workspace file must NOT have been overwritten with external secret contents.
+    assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "v2\n");
+}
+
+#[test]
+fn tampered_blob_digest_aborts_restore_before_mutating_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::write(ws.join("a.txt"), "a-v1\n").unwrap();
+    fs::write(ws.join("b.txt"), "b-v1\n").unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-corrupt".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    let b_hash = pre.files["b.txt"].sha256.clone();
+
+    fs::write(ws.join("a.txt"), "a-v2\n").unwrap();
+    fs::write(ws.join("b.txt"), "b-v2\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    // Tamper with b.txt's stored blob (same byte length, wrong SHA-256).
+    let blob_path = ws
+        .join(".bee/snapshots/snap-corrupt/objects")
+        .join(&b_hash[..2])
+        .join(&b_hash);
+    fs::write(&blob_path, "XXXX\n").unwrap();
+
+    let diff_err = store.diff_turn(Some(1)).unwrap_err();
+    assert!(
+        matches!(diff_err, SnapshotError::CorruptObject(_, _)),
+        "expected CorruptObject on diff_turn, got {diff_err:?}"
+    );
+    let undo_err = store.stage_undo(Some(1)).unwrap_err();
+    assert!(
+        matches!(undo_err, SnapshotError::CorruptObject(_, _)),
+        "expected CorruptObject on stage_undo, got {undo_err:?}"
+    );
+    // Pre-flight verification must prevent half-applied restores: a.txt stays at v2.
+    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "a-v2\n");
+    assert_eq!(fs::read_to_string(ws.join("b.txt")).unwrap(), "b-v2\n");
+}
+
+#[test]
+fn tampered_manifest_tree_id_traversal_and_tree_digest_mismatch_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::write(ws.join("app.txt"), "v1\n").unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-tree".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    fs::write(ws.join("app.txt"), "v2\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    // 1. Tamper with stored tree JSON so its content no longer matches its content-addressed id.
+    let tree_path = ws
+        .join(".bee/snapshots/snap-tree/trees")
+        .join(format!("{}.json", pre.id));
+    let mut tree_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&tree_path).unwrap()).unwrap();
+    tree_json["files"]["app.txt"]["mode"] = json!(0o777);
+    fs::write(&tree_path, serde_json::to_vec(&tree_json).unwrap()).unwrap();
+
+    let err = store.stage_undo(Some(1)).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::CorruptObject(_, _)),
+        "expected CorruptObject on tampered tree, got {err:?}"
+    );
+
+    // 2. Tamper with session.json to inject a `../` path traversal in `pre_tree`.
+    let manifest_path = ws.join(".bee/snapshots/snap-tree/session.json");
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest_json["turns"][0]["pre_tree"] = json!("../../../../etc/passwd");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest_json).unwrap()).unwrap();
+
+    let err = SnapshotStore::open(ws.clone(), "snap-tree".into()).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::CorruptObject(_, _)),
+        "expected CorruptObject on traversal tree id in manifest, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_open_and_capture_refuse_symlinked_store_dirs_and_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. Symlinked `.bee/snapshots` must be refused on open without creating outside directories.
+    fs::create_dir_all(ws.join(".bee")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join(".bee/snapshots")).unwrap();
+    let err = SnapshotStore::open(ws.clone(), "snap-dir-sym".into()).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::SymlinkEscape(_)),
+        "expected SymlinkEscape for symlinked .bee/snapshots, got {err:?}"
+    );
+    assert!(!outside.join("snap-dir-sym").exists());
+
+    // 2. Pre-planted symlink at target blob path must be refused during capture_tree.
+    fs::remove_file(ws.join(".bee/snapshots")).unwrap();
+    let payload = b"hello-world\n";
+    let digest = bee::snapshot::sha256_hex(payload);
+    fs::write(ws.join("hello.txt"), payload).unwrap();
+    let secret = outside.join("do-not-clobber.txt");
+    fs::write(&secret, "KEEP-ME\n").unwrap();
+
+    let store = SnapshotStore::open(ws.clone(), "snap-preplant".into()).unwrap();
+    let bucket_dir = ws
+        .join(".bee/snapshots/snap-preplant/objects")
+        .join(&digest[..2]);
+    fs::create_dir_all(&bucket_dir).unwrap();
+    std::os::unix::fs::symlink(&secret, bucket_dir.join(&digest)).unwrap();
+
+    let err = store.capture_tree().unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::SymlinkEscape(_)),
+        "expected SymlinkEscape on pre-planted blob symlink, got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "KEEP-ME\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_deletion_refuses_symlinked_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("victim.txt"), "MUST-SURVIVE\n").unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-del-sym".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+
+    fs::create_dir_all(ws.join("nested/dir")).unwrap();
+    fs::write(ws.join("nested/dir/victim.txt"), "created\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    // Replace `nested/dir` with a symlink pointing outside the workspace before `/undo`.
+    fs::remove_dir_all(ws.join("nested/dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("nested/dir")).unwrap();
+
+    let err = store.stage_undo(Some(1)).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::SymlinkEscape(_)),
+        "expected SymlinkEscape when deleting under symlinked parent, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("victim.txt")).unwrap(),
+        "MUST-SURVIVE\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_git_readonly_modes_and_concurrent_captures_are_safe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::create_dir_all(ws.join("vendor/subrepo/.git")).unwrap();
+    fs::write(
+        ws.join("vendor/subrepo/.git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join(".bee/siem")).unwrap();
+    fs::write(ws.join(".bee/siem/obs.sqlite"), "siem-db").unwrap();
+
+    let ro = ws.join("readonly.txt");
+    fs::write(&ro, "readonly-v1\n").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-conc".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    assert!(!pre.files.contains_key("vendor/subrepo/.git/HEAD"));
+    assert!(!pre.files.contains_key(".bee/siem/obs.sqlite"));
+    assert_eq!(pre.files["readonly.txt"].mode, 0o444);
+
+    // Concurrent CaptureHandle::capture_tree calls must never collide on temp files.
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let h = store.capture_handle();
+            std::thread::spawn(move || h.capture_tree().unwrap().id)
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), pre.id);
+    }
+
+    // Mutate readonly file and nested .git/HEAD, then undo.
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&ro, "readonly-v2\n").unwrap();
+    fs::write(ws.join("vendor/subrepo/.git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    store.record_turn(0, &pre, &post).unwrap();
+
+    store.stage_undo(Some(1)).unwrap();
+    assert_eq!(fs::read_to_string(&ro).unwrap(), "readonly-v1\n");
+    assert_eq!(
+        fs::metadata(&ro).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    // Nested .git/HEAD must remain untouched by undo.
+    assert_eq!(
+        fs::read_to_string(ws.join("vendor/subrepo/.git/HEAD")).unwrap(),
+        "ref: refs/heads/dev\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_tree_skips_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::write(ws.join("normal.txt"), "hello\n").unwrap();
+
+    let fifo_path = ws.join("trap.fifo");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path for creating a test FIFO.
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let store = SnapshotStore::open(ws, "snap-fifo".into()).unwrap();
+    let tree = store.capture_tree().unwrap();
+    assert!(tree.files.contains_key("normal.txt"));
+    assert!(!tree.files.contains_key("trap.fifo"));
+}

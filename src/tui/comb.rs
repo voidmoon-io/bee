@@ -3,7 +3,7 @@
 //! Represents each turn's tool calls as staggered 2-row interlocking 5-column wax bricks whose color
 //! encodes live outcome and whose shade texture + glyph encode tool weight (`░⬡` passive reads,
 //! `▒⬣` shell/scripts, `▓⬢` workspace edits, `◇❖` external/MCP, `✗` error, `⚠` kernel denial).
-//! Rendering is derived live from [`CallLedger`] + active [`Verbosity`] + focused cell so toggling
+//! Rendering is derived live from [`CallLedger`] + active [`crate::repl::presentation::Verbosity`] + focused cell so toggling
 //! between Quiet (comb + status) and Code (comb + inline code/diffs ran) immediately re-flows the
 //! entire transcript.
 

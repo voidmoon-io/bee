@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues live as local Markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues (`voidmoon-io/bee`). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

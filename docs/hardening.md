@@ -133,5 +133,4 @@ Conversation row counts and scroll offsets use `usize`. Terminal coordinates are
 only after clipping to the visible window, so rows beyond 65,535 remain reachable. Chat-history
 retention is unchanged.
 
-See [the VM harness](../test/vm/README.md) for live enforcement verification and
-[the implementation report](../.scratch/tigerstyle-hardening/IMPLEMENTATION.md) for audit coverage.
+See [the VM harness](../test/vm/README.md) for live enforcement verification.

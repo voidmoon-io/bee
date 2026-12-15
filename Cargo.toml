@@ -220,7 +220,7 @@ sec = ["findings", "astgrep", "gitlog", "cvss", "scanners", "source", "repro"]
 # tests/core_deps_guard.rs). NB: `rcgen` 0.14 declares MSRV 1.88, which equals this package's own
 # floor — see the `rust-version` note on `[package]` (research R20).
 intercept = [
-    # The interceptor library (.scratch/comb).
+    # The interceptor library (crates/comb).
     "dep:comb",
     # The worker's control channel is its stdio.
     "tokio/io-std",

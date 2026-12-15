@@ -6,8 +6,7 @@ Updated: 2026-10-22.
 
 This proposal captures the direction discussed after inspecting Bee and
 [ARTEX](https://github.com/jlgore/ARTEX/tree/0ca194271cc31953992b37921ca48c2387e5c399).
-The [research notes](../.scratch/artex-harness/research.md) preserve the source references,
-implementation limitations, and inspected revisions. The review was static; it did not run live scans
+The review was static; it did not run live scans
 or verify deployment behavior.
 
 ## Goal and first user journey

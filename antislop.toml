@@ -7,7 +7,6 @@
 
 exclude = [
     "target/**",
-    ".scratch/**",
     "specs/**",
     "docs/**",
     "tests/**",

@@ -1,15 +1,18 @@
 //! Context windows of the models bee knows (025 research R3), in tokens. Kept in step with
 //! `metrics::pricing`, which matches the same ids.
 //!
-//! The table is deliberately conservative. Every Claude model (including Claude 5) is listed at
-//! 200,000 tokens, its standard window: a model with a larger optional window (1M) is only that
-//! large when the account and request opt in, so bee assumes the smaller one and lets
-//! `[context] window_tokens` raise it. Likewise GPT-5's 400,000 total window reserves 128,000 for
+//! The table lists what a plain request may carry. Claude 4.6 and later (all of Claude 5) take
+//! 1,000,000 tokens with no opt-in; earlier models, Haiku 4.5 included, take 200,000, as does a
+//! Claude name whose version bee cannot read. GPT-5's 400,000 total window reserves 128,000 for
 //! output/reasoning and caps prompts at 272,000 input tokens, so bee lists 272,000. Guessing low
 //! only makes compaction start earlier; guessing high would send requests the provider refuses.
+//!
+//! A large window is not a target: `[context] working_tokens` bounds how much of it bee fills.
 
-/// The standard window of every Claude model (including Claude 5).
+/// The window of Claude models before 4.6, and of one whose version bee cannot read.
 const CLAUDE_WINDOW: u32 = 200_000;
+/// The default window of Claude 4.6 and later.
+const CLAUDE_1M_WINDOW: u32 = 1_000_000;
 /// OpenAI GPT-5 prompt input limit (400k total context less the 128k output/reasoning partition).
 const GPT_5_WINDOW: u32 = 272_000;
 /// OpenAI GPT-4.1 context window (~1,047,576 tokens, rounded down conservatively).
@@ -109,11 +112,25 @@ fn strip_date_snapshot(id: &str) -> Option<&str> {
     is_date.then(|| &id[..leaf_start + stem.len()])
 }
 
+/// The `(major, minor)` version in a Claude model name: `claude-opus-5-5`, `claude-opus-4.6`,
+/// `claude-3-5-sonnet-20241022`. A date snapshot is not a minor version.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let mut parts = model
+        .split(['-', '.', '@', ':'])
+        .skip_while(|part| part.parse::<u32>().is_err());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .filter(|minor| *minor < 100)
+        .unwrap_or(0);
+    (major < 100).then_some((major, minor))
+}
+
 /// The context window of `model_id` (`"<provider>/<model>"` or a bare model name), or `None` when bee
 /// does not know it.
 ///
-/// Bee's conservative table takes precedence (e.g. Claude stays at 200k unless opted into 1M, and
-/// GPT-5 reserves its output partition at 272k). Models outside Bee's table fall back to Rig's
+/// Bee's own table takes precedence (e.g. GPT-5 reserves its output partition at 272k). Models outside Bee's table fall back to Rig's
 /// built-in [`Catalog`] when `model_id` carries a known `<vendor>/` prefix.
 pub fn context_window(model_id: &str) -> Option<u32> {
     if model_id.starts_with("mock/") {
@@ -121,7 +138,10 @@ pub fn context_window(model_id: &str) -> Option<u32> {
     }
     let model = model_id.rsplit('/').next().unwrap_or(model_id);
     if model.starts_with("claude-") {
-        return Some(CLAUDE_WINDOW);
+        return Some(match claude_version(model) {
+            Some(version) if version >= (4, 6) => CLAUDE_1M_WINDOW,
+            _ => CLAUDE_WINDOW,
+        });
     }
     if model == "gpt-5" || model.starts_with("gpt-5-") || model.starts_with("gpt-5.") {
         return Some(GPT_5_WINDOW);
@@ -154,16 +174,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_models_are_known_with_or_without_a_provider_prefix() {
+    fn claude_windows_follow_the_version_with_or_without_a_provider_prefix() {
         for id in [
             "anthropic/claude-opus-5-5",
             "anthropic/claude-sonnet-5-5",
+            "claude-haiku-5-5",
             "claude-fable-5",
             "claude-fable-5-2",
-            "claude-haiku-4-5",
+            "claude-opus-5-20260401",
             "anthropic/claude-sonnet-4-6",
-            "claude-opus-4-8",
+            "openai-compat/anthropic/claude-opus-4.8",
+        ] {
+            assert_eq!(context_window(id), Some(1_000_000), "{id}");
+        }
+        for id in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
             "openai-compat/claude-haiku-4-5",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-5@20251101",
+            "claude-3-5-sonnet-20241022",
+            "claude-next",
         ] {
             assert_eq!(context_window(id), Some(200_000), "{id}");
         }
@@ -223,8 +254,8 @@ mod tests {
 
     #[test]
     fn rig_catalog_fallback_covers_other_known_vendors_without_overriding_bee_defaults() {
-        // Bee's conservative overrides stay primary.
-        assert_eq!(context_window("anthropic/claude-fable-5"), Some(200_000));
+        // Bee's own table stays primary.
+        assert_eq!(context_window("anthropic/claude-haiku-4-5"), Some(200_000));
         assert_eq!(context_window("openai/gpt-5"), Some(272_000));
         // Models outside Bee's table resolve through Rig's built-in catalog.
         assert!(context_window("deepseek/deepseek-v4-pro").is_some_and(|n| n > 0));

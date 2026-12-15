@@ -171,16 +171,22 @@ pub fn tokens(bytes: usize, ratio: f32) -> u32 {
     (bytes as f64 / f64::from(ratio)).ceil() as u32
 }
 
+/// The whole input of the request `usage` bills for: uncached, read from cache and written to it.
+/// `None` when the provider reported no input size.
+pub fn request_tokens(usage: &Usage) -> Option<u32> {
+    let total = u64::from(usage.input_tokens)
+        + u64::from(usage.cache_read_tokens)
+        + usage.total_cache_write_tokens();
+    (total > 0).then(|| u32::try_from(total).unwrap_or(u32::MAX))
+}
+
 /// The ratio after observing that `sent_bytes` were billed as the request size in `usage`: the
 /// running ratio moved halfway toward the observed one, kept within [2, 6]. A provider that reports
 /// no input size leaves it as it was.
 pub fn recalibrate(ratio: f32, sent_bytes: usize, usage: &Usage) -> f32 {
-    let observed = u64::from(usage.input_tokens)
-        + u64::from(usage.cache_read_tokens)
-        + usage.total_cache_write_tokens();
-    if observed == 0 || sent_bytes == 0 {
+    let Some(observed) = request_tokens(usage).filter(|_| sent_bytes > 0) else {
         return ratio;
-    }
+    };
     let seen = (sent_bytes as f64 / observed as f64) as f32;
     (0.5 * ratio + 0.5 * seen).clamp(MIN_RATIO, MAX_RATIO)
 }
@@ -216,7 +222,7 @@ mod tests {
         let b = ContextBudget::new("anthropic/claude-sonnet-4-6", None, Some(80_000), 4096);
         assert_eq!((b.window, b.source), (80_000, WindowSource::ProviderFile));
         let b = ContextBudget::new("anthropic/claude-sonnet-4-6", None, None, 4096);
-        assert_eq!((b.window, b.source), (200_000, WindowSource::Table));
+        assert_eq!((b.window, b.source), (1_000_000, WindowSource::Table));
         let b = ContextBudget::new("openai-compat/local", None, None, 4096);
         assert_eq!(
             (b.window, b.source),

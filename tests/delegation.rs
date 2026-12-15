@@ -794,3 +794,49 @@ async fn an_oversized_report_is_truncated_visibly() {
     assert!(res.original_len.unwrap() > res.content.len());
     assert!(res.content.len() <= bee::transcript::DEFAULT_OUTPUT_CAP + 512);
 }
+
+/// A subagent works under its parent's `[context]` settings, not bee's defaults.
+#[tokio::test]
+async fn a_subagent_inherits_the_parents_context_settings() {
+    let s = setup("tools: [read_file]\nturn-limit: 4\n");
+    let big = s.work.join("big.txt");
+    std::fs::write(&big, "line\n".repeat(2_000)).unwrap();
+    let seen = Arc::new(Mutex::new(None::<usize>));
+    let (sink, calls) = (seen.clone(), std::sync::atomic::AtomicUsize::new(0));
+    let model = MockModel::from_fn(move |convo| {
+        match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => turn(vec![task("p1", "reader")]),
+            1 => turn(vec![call("c1", "read_file", json!({"path": big}))]),
+            2 => {
+                *sink.lock().unwrap() = convo.messages.iter().find_map(|m| match m {
+                    bee::provider::Message::ToolResult { content, .. } => Some(content.len()),
+                    _ => None,
+                });
+                turn(vec![finish("c2", "read it")])
+            }
+            _ => text("done"),
+        }
+    });
+    let mut registry = ToolRegistry::with_deps(Arc::new(bee::tools::ToolDeps {
+        agents: Some(s.agents.clone()),
+        ..Default::default()
+    }));
+    registry.register("task").unwrap();
+    registry.register("read_file").unwrap();
+    let mut opts = LoopOptions {
+        escalation: Some(escalation(open_policy())),
+        delegation: delegation(&s),
+        ..LoopOptions::default()
+    };
+    opts.context.config.result_cap_bytes = Some(1_000);
+    run_loop(
+        &model,
+        &scenario("parent", &["task", "read_file"], 5, 60),
+        &mut registry,
+        &mut Sandbox::host(Vec::new()),
+        &opts,
+    )
+    .await;
+    let len = seen.lock().unwrap().expect("the child read the file");
+    assert!(len < 2_000, "the child saw {len} bytes of a capped result");
+}

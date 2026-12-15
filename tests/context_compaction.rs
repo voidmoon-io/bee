@@ -1714,77 +1714,77 @@ async fn precompute_respects_cache_ttl_spend_cap_stale_invalidation_and_cancella
     );
 }
 
+struct OverflowRecoveryModel {
+    agent_attempts: AtomicUsize,
+    overflow_on_attempts: Vec<usize>,
+    seen_message_bytes: Mutex<Vec<usize>>,
+    summary_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Model for OverflowRecoveryModel {
+    fn id(&self) -> &str {
+        "mock/overflow-recovery"
+    }
+
+    async fn complete(
+        &self,
+        convo: &Conversation,
+        tools: &[ToolSchema],
+    ) -> Result<Turn, ModelError> {
+        if convo.system.starts_with(SUMMARY_PROMPT) {
+            self.summary_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(text("compact summary of earlier turns", None));
+        }
+        let attempt = self.agent_attempts.fetch_add(1, Ordering::SeqCst);
+        let bytes = bee::context::budget::estimate_bytes(convo, tools);
+        self.seen_message_bytes.lock().unwrap().push(bytes);
+
+        if self.overflow_on_attempts.contains(&attempt) {
+            return Err(ModelError::ContextOverflow(
+                "prompt is too long: 150000 tokens > 128000 maximum".into(),
+            ));
+        }
+        match attempt {
+            0 | 1 => Ok(Turn {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: format!("c{attempt}"),
+                    name: "big_out".into(),
+                    arguments: json!({ "n": attempt }),
+                    signature: None,
+                }],
+                usage: None,
+                stop: StopReason::ToolUse,
+                stop_details: None,
+                reasoning: Vec::new(),
+            }),
+            _ => Ok(text("recovered after emergency compaction", None)),
+        }
+    }
+}
+
+struct BigOutTool;
+
+#[async_trait::async_trait]
+impl bee::tools::Tool for BigOutTool {
+    fn name(&self) -> &'static str {
+        "big_out"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "big_out".into(),
+            description: "returns bulky text".into(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+    async fn call(&self, args: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
+        ToolResult::ok(format!("chunk-{}: {}", args["n"], "x".repeat(4000)))
+    }
+}
+
 #[tokio::test]
 async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retries_once() {
-    struct OverflowRecoveryModel {
-        agent_attempts: AtomicUsize,
-        overflow_on_attempts: Vec<usize>,
-        seen_message_bytes: Mutex<Vec<usize>>,
-        summary_calls: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl Model for OverflowRecoveryModel {
-        fn id(&self) -> &str {
-            "mock/overflow-recovery"
-        }
-
-        async fn complete(
-            &self,
-            convo: &Conversation,
-            tools: &[ToolSchema],
-        ) -> Result<Turn, ModelError> {
-            if convo.system.starts_with(SUMMARY_PROMPT) {
-                self.summary_calls.fetch_add(1, Ordering::SeqCst);
-                return Ok(text("compact summary of earlier turns", None));
-            }
-            let attempt = self.agent_attempts.fetch_add(1, Ordering::SeqCst);
-            let bytes = bee::context::budget::estimate_bytes(convo, tools);
-            self.seen_message_bytes.lock().unwrap().push(bytes);
-
-            if self.overflow_on_attempts.contains(&attempt) {
-                return Err(ModelError::ContextOverflow(
-                    "prompt is too long: 150000 tokens > 128000 maximum".into(),
-                ));
-            }
-            match attempt {
-                0 | 1 => Ok(Turn {
-                    text: None,
-                    tool_calls: vec![ToolCall {
-                        id: format!("c{attempt}"),
-                        name: "big_out".into(),
-                        arguments: json!({ "n": attempt }),
-                        signature: None,
-                    }],
-                    usage: None,
-                    stop: StopReason::ToolUse,
-                    stop_details: None,
-                    reasoning: Vec::new(),
-                }),
-                _ => Ok(text("recovered after emergency compaction", None)),
-            }
-        }
-    }
-
-    struct BigOutTool;
-
-    #[async_trait::async_trait]
-    impl bee::tools::Tool for BigOutTool {
-        fn name(&self) -> &'static str {
-            "big_out"
-        }
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: "big_out".into(),
-                description: "returns bulky text".into(),
-                parameters: json!({ "type": "object" }),
-            }
-        }
-        async fn call(&self, args: serde_json::Value, _sandbox: &Sandbox) -> ToolResult {
-            ToolResult::ok(format!("chunk-{}: {}", args["n"], "x".repeat(4000)))
-        }
-    }
-
     // 1. Simulated provider overflow on turn 3 (attempt index 2) triggers one emergency compaction
     //    pass and succeeds on retry.
     let model = OverflowRecoveryModel {
@@ -1880,4 +1880,69 @@ async fn emergency_compaction_recovers_from_simulated_provider_overflow_and_retr
         "expected the overflow to end the episode, got {:?}",
         transcript3.status
     );
+}
+
+/// The REPL recovers from a provider's refusal for length as the episode loop does: one hard
+/// compaction, one retry, and `ContextExhausted` when the retry is refused too.
+#[tokio::test]
+async fn the_repl_compacts_and_retries_once_after_a_provider_overflow() {
+    async fn exchange(
+        overflow_on_attempts: Vec<usize>,
+        compaction: bool,
+    ) -> (OverflowRecoveryModel, bee::repl::ExchangeResult) {
+        let model = OverflowRecoveryModel {
+            agent_attempts: AtomicUsize::new(0),
+            overflow_on_attempts,
+            seen_message_bytes: Mutex::new(Vec::new()),
+            summary_calls: AtomicUsize::new(0),
+        };
+        let config = ReplConfig {
+            context: inputs(200_000, compaction),
+            ..ReplConfig::default()
+        };
+        let mut registry = ToolRegistry::new();
+        registry.insert(Box::new(BigOutTool));
+        let mut convo = Conversation {
+            system: "test".into(),
+            messages: Vec::new(),
+        };
+        let result = run_exchange(
+            "go",
+            &model,
+            &mut convo,
+            &mut registry,
+            &mut Sandbox::host(vec![]),
+            &config,
+            &Lines(Mutex::new(Vec::new())),
+            &Arc::new(Mutex::new(VecDeque::new())),
+            None,
+        )
+        .await;
+        (model, result)
+    }
+    use bee::repl::ExchangeOutcome;
+
+    let (model, recovered) = exchange(vec![2], true).await;
+    assert!(
+        matches!(recovered.outcome, ExchangeOutcome::Responded),
+        "{:?}",
+        recovered.outcome
+    );
+    assert!(!recovered.compactions.is_empty());
+    let seen = model.seen_message_bytes.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "2 tool turns + 1 overflow + 1 retried turn");
+    assert!(seen[3] < seen[2], "the retry is smaller: {seen:?}");
+
+    let (model, refused) = exchange(vec![2, 3], true).await;
+    assert!(
+        matches!(refused.outcome, ExchangeOutcome::ContextExhausted(_)),
+        "{:?}",
+        refused.outcome
+    );
+    assert_eq!(model.agent_attempts.load(Ordering::SeqCst), 4);
+
+    let (model, off) = exchange(vec![2], false).await;
+    assert!(matches!(off.outcome, ExchangeOutcome::ContextExhausted(_)));
+    assert_eq!(model.agent_attempts.load(Ordering::SeqCst), 3);
+    assert!(off.compactions.is_empty());
 }

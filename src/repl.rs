@@ -1180,26 +1180,13 @@ pub async fn run_exchange_with_attachments(
                         model_turn,
                     )
                     .await;
-                let mut structural_compaction = false;
-                for e in ctx.take_events() {
-                    if matches!(
-                        e.kind,
-                        crate::transcript::CompactionKind::Summarized
-                            | crate::transcript::CompactionKind::Removed
-                    ) {
-                        structural_compaction = true;
-                    }
-                    output.info(&crate::context::describe(&e, ctx.budget().tokens()));
-                    compactions.push(e);
-                }
-                if structural_compaction {
-                    if let Some(ref digest) = config.lessons_digest {
-                        if conversation.ensure_lessons_digest(digest) {
-                            output.info("lessons: re-injected harness digest after compaction");
-                            turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
-                        }
-                    }
-                }
+                compactions.extend(report_compactions(
+                    &mut ctx,
+                    conversation,
+                    config,
+                    output,
+                    &mut turn_notes,
+                ));
                 lock_state(config).context = Some(ctx);
                 r.map_err(|e| e.detail)
             }
@@ -1209,7 +1196,7 @@ pub async fn run_exchange_with_attachments(
                 usage_total = Some(usage_total.map_or(u, |acc| acc + u));
             }
         }
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(p) => p,
             Err(detail) => {
                 output.error(&format!("context exhausted: {detail}"));
@@ -1222,81 +1209,91 @@ pub async fn run_exchange_with_attachments(
         // stream-open latency and the wait for the first token, which is the gap that otherwise
         // feels dead. `consume_stream` stops it on the first event.
         output.busy_start();
-        let stream =
-            match stream_with_retry(model, conversation, &schemas, config.max_retries).await {
-                Ok(s) => {
-                    if let Some(note) = model.take_advisory() {
-                        output.info(&note);
-                    }
-                    s
-                }
-                Err(detail) => {
-                    output.busy_stop();
-                    if crate::provider::is_content_filter_detail(&detail) {
-                        let rolled_back = model_calls == 0;
-                        if rolled_back {
-                            conversation.messages.truncate(conversation_len_before);
-                        }
-                        output.error(&content_filter_notice(&detail, rolled_back));
-                    } else {
-                        output.error(&detail);
-                    }
-                    if let Some(rec) = recorder {
-                        rec.record(
-                            model.id(),
-                            Usage::default(),
-                            turn_start.elapsed().as_millis() as u64,
-                            None,
-                            if crate::provider::is_content_filter_detail(&detail) {
-                                "content_filter"
-                            } else {
-                                "error"
-                            },
-                            "error",
-                        );
-                    }
-                    end!(exchange_error(detail));
-                }
-            };
+        let mut overflow_retried = false;
         let Streamed {
             turn,
             ttft_ms,
             reasoning_chars: turn_reasoning,
-        } = match consume_stream(
-            stream,
-            output,
-            turn_start,
-            (config.stream_idle_secs > 0).then(|| Duration::from_secs(config.stream_idle_secs)),
-        )
-        .await
-        {
-            Ok(t) => t,
-            Err(detail) => {
-                if crate::provider::is_content_filter_detail(&detail) {
-                    let rolled_back = model_calls == 0;
-                    if rolled_back {
-                        conversation.messages.truncate(conversation_len_before);
+        } = loop {
+            let attempt =
+                match stream_with_retry(model, conversation, &schemas, config.max_retries).await {
+                    Ok(stream) => {
+                        if let Some(note) = model.take_advisory() {
+                            output.info(&note);
+                        }
+                        let idle = (config.stream_idle_secs > 0)
+                            .then(|| Duration::from_secs(config.stream_idle_secs));
+                        consume_stream(stream, output, turn_start, idle).await
                     }
-                    output.error(&content_filter_notice(&detail, rolled_back));
-                } else {
-                    output.error(&detail);
-                }
-                if let Some(rec) = recorder {
-                    rec.record(
-                        model.id(),
-                        Usage::default(),
-                        turn_start.elapsed().as_millis() as u64,
-                        None,
-                        if crate::provider::is_content_filter_detail(&detail) {
-                            "content_filter"
-                        } else {
-                            "error"
-                        },
-                        "error",
-                    );
-                }
-                end!(exchange_error(detail));
+                    Err(detail) => {
+                        output.busy_stop();
+                        Err(detail)
+                    }
+                };
+            let detail = match attempt {
+                Ok(streamed) => break streamed,
+                Err(detail) => detail,
+            };
+            let filtered = crate::provider::is_content_filter_detail(&detail);
+            if let Some(rec) = recorder {
+                rec.record(
+                    model.id(),
+                    Usage::default(),
+                    turn_start.elapsed().as_millis() as u64,
+                    None,
+                    if filtered { "content_filter" } else { "error" },
+                    "error",
+                );
             }
+            // The estimate ran low and the provider refused the request for its length: compact
+            // hard and send the turn once more, as the episode loop does. Never twice for one turn.
+            if crate::context::is_context_overflow(&detail) && !overflow_retried {
+                overflow_retried = true;
+                // As for `prepare`: the manager leaves the state for the await.
+                let taken = lock_state(config).context.take();
+                if let Some(mut ctx) = taken {
+                    let (compacted, usage) = ctx
+                        .emergency_compact(
+                            conversation,
+                            &schemas,
+                            model,
+                            Instant::now() + SUMMARY_TIMEOUT,
+                            model_turn,
+                        )
+                        .await;
+                    compactions.extend(report_compactions(
+                        &mut ctx,
+                        conversation,
+                        config,
+                        output,
+                        &mut turn_notes,
+                    ));
+                    lock_state(config).context = Some(ctx);
+                    if let Some(u) = usage {
+                        breaker.record_spend(model.id(), &u);
+                        usage_total = Some(usage_total.map_or(u, |acc| acc + u));
+                    }
+                    if compacted {
+                        prepared.sent_bytes =
+                            crate::context::budget::estimate_bytes(conversation, &schemas);
+                        output.info(
+                            "context: compacted after the provider refused the request for its length; retrying",
+                        );
+                        output.busy_start();
+                        continue;
+                    }
+                }
+            }
+            if filtered {
+                let rolled_back = model_calls == 0;
+                if rolled_back {
+                    conversation.messages.truncate(conversation_len_before);
+                }
+                output.error(&content_filter_notice(&detail, rolled_back));
+            } else {
+                output.error(&detail);
+            }
+            end!(exchange_error(detail));
         };
         model_calls += 1;
         last_stop = Some(turn.stop.clone());
@@ -1394,6 +1391,7 @@ pub async fn run_exchange_with_attachments(
             crate::delegate::Delegator::new(cfg, model)
                 .with_escalation(parent_escalation)
                 .with_breaker(Some(&config.breaker))
+                .with_context(config.context)
                 .with_spend(breaker.spend_cap())
         });
         let calls = &turn.tool_calls;
@@ -1796,6 +1794,32 @@ pub(crate) fn compaction_snapshot(
 
 pub(crate) fn lock_state(config: &ReplConfig) -> std::sync::MutexGuard<'_, ReplState> {
     config.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tell the operator about the compactions `ctx` just ran, and put the lessons digest back when one
+/// of them folded it away. Returns them for the record.
+fn report_compactions(
+    ctx: &mut crate::context::ContextManager,
+    conversation: &mut Conversation,
+    config: &ReplConfig,
+    output: &dyn ReplOutput,
+    turn_notes: &mut Vec<HarnessNote>,
+) -> Vec<crate::transcript::CompactionEvent> {
+    use crate::transcript::CompactionKind;
+    let events = ctx.take_events();
+    for e in &events {
+        output.info(&crate::context::describe(e, ctx.working_tokens()));
+    }
+    let folded = events
+        .iter()
+        .any(|e| matches!(e.kind, CompactionKind::Summarized | CompactionKind::Removed));
+    if let Some(digest) = config.lessons_digest.as_ref().filter(|_| folded) {
+        if conversation.ensure_lessons_digest(digest) {
+            output.info("lessons: re-injected harness digest after compaction");
+            turn_notes.push(HarnessNote::new(NoteKind::Lessons, digest.clone()));
+        }
+    }
+    events
 }
 
 /// The outcome for a provider error: a refusal for length is the context budget, not the provider.

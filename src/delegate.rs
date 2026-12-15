@@ -279,6 +279,8 @@ pub struct Delegator<'a> {
     /// Parent spend caps (e.g. workflow/outer cap and the parent loop's circuit-breaker dollar
     /// backstop) chained into every subagent so delegated calls count toward and respect them.
     pub parent_spends: Vec<crate::spend::SpendCap>,
+    /// The delegating loop's context settings. A child on the same model keeps all of them.
+    pub context: crate::context::ContextInputs,
 }
 
 impl<'a> Delegator<'a> {
@@ -290,7 +292,26 @@ impl<'a> Delegator<'a> {
             escalation: None,
             breaker: None,
             parent_spends: Vec::new(),
+            context: crate::context::ContextInputs::default(),
         }
+    }
+
+    /// This delegator, propagating the parent loop's `[context]` settings to subagents.
+    pub fn with_context(mut self, context: crate::context::ContextInputs) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// The context settings for a child: the parent's, less what describes the parent's model when
+    /// the child runs on another one.
+    fn child_context(&self, own_model: bool) -> crate::context::ContextInputs {
+        let mut context = self.context;
+        if own_model {
+            context.config.window_tokens = None;
+            context.provider_window = None;
+            context.max_tokens = None;
+        }
+        context
     }
 
     /// This delegator, lending its children the delegating loop's escalation (US7).
@@ -328,6 +349,7 @@ impl<'a> Delegator<'a> {
             escalation: self.escalation,
             breaker: self.breaker,
             parent_spends: self.parent_spends.clone(),
+            context: self.context,
         }
     }
 }
@@ -820,6 +842,7 @@ async fn run_inner(
             }
         }),
         breaker: d.breaker.cloned().unwrap_or_default(),
+        context: d.child_context(agent.model.is_some()),
         flush_grace: Some(std::time::Duration::from_secs(15)),
         ..LoopOptions::default()
     };
@@ -3977,5 +4000,32 @@ mod tests {
             "subagent must be cut short by parent breaker spend cap, got {:?}",
             del.outcome
         );
+    }
+
+    /// What describes the parent's model does not follow a child onto another one.
+    #[test]
+    fn a_child_on_another_model_drops_the_parents_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Delegation::new(
+            Arc::new(SkillRegistry::discover(&[temp.path().to_path_buf()])),
+            None,
+        );
+        let model = crate::provider::mock_model::MockModel::scripted(Vec::new());
+        let mut context = crate::context::ContextInputs {
+            provider_window: Some(64_000),
+            max_tokens: Some(2_048),
+            ..Default::default()
+        };
+        context.config.window_tokens = Some(32_000);
+        context.config.working_tokens = Some(20_000);
+        let d = Delegator::new(&cfg, &model).with_context(context);
+
+        let same = d.child_context(false);
+        assert_eq!(same.config, context.config);
+        assert_eq!(same.provider_window, Some(64_000));
+        let other = d.child_context(true);
+        assert_eq!(other.config.window_tokens, None);
+        assert_eq!((other.provider_window, other.max_tokens), (None, None));
+        assert_eq!(other.config.working_tokens, Some(20_000));
     }
 }

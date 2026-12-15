@@ -72,6 +72,12 @@ pub struct ContextExhausted {
 pub struct ContextManager {
     cfg: ResolvedContext,
     budget: ContextBudget,
+    /// What the thresholds are shares of: the budget, or a smaller working size
+    /// ([`working_size`]).
+    working: u32,
+    /// The input tokens the provider billed for the most recent request, until the conversation is
+    /// next rewritten outside a request. Never a sum over an exchange.
+    last_request_tokens: Option<u32>,
     /// Bytes per token (R2).
     ratio: f32,
     /// Estimated media tokens in the most recent [`prepare`](Self::prepare) call, so
@@ -147,6 +153,7 @@ impl ContextManager {
             max_tokens,
         );
         let resolved = cfg.resolve(budget.window, max_tokens)?;
+        let working = working_size(&budget, cfg.working_tokens);
         let notice = (budget.source == WindowSource::Default).then(|| {
             format!(
                 "context: window unknown for {model_id}; assuming {} tokens (set [context] window_tokens)",
@@ -157,6 +164,8 @@ impl ContextManager {
             ContextManager {
                 cfg: resolved,
                 budget,
+                working,
+                last_request_tokens: None,
                 ratio: budget::INITIAL_RATIO,
                 last_media_tokens: 0,
                 notes: HashMap::new(),
@@ -188,6 +197,8 @@ impl ContextManager {
         self.precompute.cancel();
         self.cfg = fresh.cfg;
         self.budget = fresh.budget;
+        self.working = fresh.working;
+        self.last_request_tokens = None;
         self.ratio = fresh.ratio;
         self.last_media_tokens = 0;
         self.last_model_turn_at = None;
@@ -196,6 +207,18 @@ impl ContextManager {
 
     pub fn budget(&self) -> &ContextBudget {
         &self.budget
+    }
+
+    /// The tokens compaction keeps the conversation under. At most the request budget, which is
+    /// still what a request is refused for exceeding.
+    pub fn working_tokens(&self) -> u32 {
+        self.working
+    }
+
+    /// The input tokens (uncached, cache read and cache write) billed for the last request, or
+    /// `None` when the provider has not reported one for this conversation as it stands.
+    pub fn last_request_tokens(&self) -> Option<u32> {
+        self.last_request_tokens
     }
 
     /// The manager's current estimate of what this conversation plus tool schemas costs, using the
@@ -216,7 +239,7 @@ impl ContextManager {
     /// The bytes of one tool result the model may receive: the smaller of the configured byte cap and
     /// a share of the budget (FR-020).
     pub fn result_cap(&self) -> usize {
-        let share = f64::from(self.budget.tokens())
+        let share = f64::from(self.working_tokens())
             * f64::from(self.cfg.result_cap_share)
             * f64::from(self.ratio);
         (self.cfg.result_cap_bytes as usize).min(share as usize)
@@ -325,7 +348,7 @@ impl ContextManager {
 
     /// `share` of the budget, in bytes at the current ratio.
     fn share_bytes(&self, share: f32) -> usize {
-        (f64::from(self.budget.tokens()) * f64::from(share) * f64::from(self.ratio)) as usize
+        (f64::from(self.working_tokens()) * f64::from(share) * f64::from(self.ratio)) as usize
     }
 
     fn head_len(&self) -> usize {
@@ -450,7 +473,7 @@ impl ContextManager {
                 return None;
             }
         }
-        let b = f64::from(self.budget.tokens());
+        let b = f64::from(self.working_tokens());
         let hard = (b * f64::from(self.cfg.hard)) as u32;
         let lead = (b * f64::from(self.cfg.hard - self.cfg.precompute_lead)) as u32;
         let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
@@ -469,7 +492,7 @@ impl ContextManager {
             convo,
             &spans,
             self.ratio,
-            self.budget.tokens(),
+            self.working_tokens(),
             self.cfg.recent_share,
         );
         if recent == 0 {
@@ -595,7 +618,7 @@ impl ContextManager {
         deadline: Instant,
         turn: u32,
     ) -> (Option<Usage>, bool) {
-        let b = f64::from(self.budget.tokens());
+        let b = f64::from(self.working_tokens());
         let soft = (b * f64::from(self.cfg.soft)) as u32;
         let hard = (b * f64::from(self.cfg.hard)) as u32;
         let target_tokens = (b * f64::from(self.cfg.soft - self.cfg.target_gap)) as u32;
@@ -614,7 +637,7 @@ impl ContextManager {
             convo,
             &spans,
             self.ratio,
-            self.budget.tokens(),
+            self.working_tokens(),
             self.cfg.recent_share,
         );
         if recent == 0 {
@@ -700,7 +723,7 @@ impl ContextManager {
                     media_tokens.saturating_sub(removed_media),
                     self.ratio,
                 );
-                if projected <= self.budget.tokens() {
+                if projected <= self.working_tokens() {
                     self.turns_gone += candidate.key.fold_count as u32;
                     let lift = self.lift_request(convo, preamble, candidate.key.fold_end);
                     convo.messages.drain(preamble..candidate.key.fold_end);
@@ -863,7 +886,7 @@ impl ContextManager {
 
         let before = budget::estimate_tokens(convo, tools, self.ratio);
         let max_bytes = self.share_bytes(self.cfg.summary_share).max(4096);
-        let b = f64::from(self.budget.tokens());
+        let b = f64::from(self.working_tokens());
         let words = ((b * f64::from(self.cfg.summary_share) * 0.75) as u32).max(200);
 
         let mut prev = self.summary.as_ref().map(|s| s.text.clone());
@@ -1007,7 +1030,7 @@ impl ContextManager {
             let (first, last) = (self.turns_gone, self.turns_gone + fold as u32 - 1);
             let before_fold = budget::estimate_tokens(convo, tools, self.ratio);
             let max_bytes = self.share_bytes(self.cfg.summary_share).max(4096);
-            let b = f64::from(self.budget.tokens());
+            let b = f64::from(self.working_tokens());
             let words = ((b * f64::from(self.cfg.summary_share) * 0.75) as u32).max(200);
 
             let mut prev = self.summary.as_ref().map(|s| s.text.clone());
@@ -1110,6 +1133,7 @@ impl ContextManager {
         let media_tokens = std::mem::take(&mut self.last_media_tokens);
         self.last_model_turn_at = Some(at);
         if let Some(u) = usage {
+            self.last_request_tokens = budget::request_tokens(u);
             self.ratio = budget::recalibrate_text(self.ratio, sent_bytes, media_tokens, u);
         }
     }
@@ -1123,6 +1147,7 @@ impl ContextManager {
     /// model, not the conversation. Any in-flight background precompute task is aborted.
     pub fn reset(&mut self) {
         self.precompute.cancel();
+        self.last_request_tokens = None;
         self.last_media_tokens = 0;
         self.last_model_turn_at = None;
         self.notes.clear();
@@ -1242,6 +1267,14 @@ fn validate_snapshot(s: &CompactionSnapshot, messages: &[Message]) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// The tokens the thresholds are shares of: the configured working size, or bee's default, when the
+/// budget is larger than that.
+fn working_size(budget: &ContextBudget, configured: Option<u32>) -> u32 {
+    configured
+        .unwrap_or(config::DEFAULT_WORKING_TOKENS)
+        .min(budget.tokens())
 }
 
 /// Count logical lines in `s` (`0` for empty, otherwise newline count plus trailing partial line).

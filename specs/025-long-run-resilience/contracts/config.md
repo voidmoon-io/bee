@@ -7,7 +7,8 @@ Defaults and validation are in [data-model.md](../data-model.md). Every key is o
 ```toml
 [context]
 window_tokens    = 200000   # overrides the model table and the provider file
-compaction       = true     # default false until SC-010 has run
+working_tokens   = 300000   # compaction keeps the conversation under this
+compaction       = true     # the default
 soft             = 0.60
 hard             = 0.85
 target_gap       = 0.10

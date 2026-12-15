@@ -285,7 +285,7 @@ pub async fn run(
                                 )
                                 .await;
                             let events_out = ctx.take_events();
-                            let budget_tokens = ctx.budget().tokens();
+                            let budget_tokens = ctx.working_tokens();
                             lock_state(config).context = Some(ctx);
                             match res {
                                 Ok(_) => {
@@ -883,27 +883,22 @@ fn footer(
 
 /// Fold one finished exchange into the status rail's telemetry.
 ///
-/// Context usage comes from the exchange's own last request (`input + cache read + cache write`),
-/// which is the most honest live number available after compaction: it is what the provider
-/// actually billed, not a byte estimate made before the compact. The budget is the manager's
-/// current ceiling. Both are absent on a run with no usage report, and the rail then omits `ctx`
-/// rather than showing a made-up zero.
+/// Context usage is the last request's billed input, which the context manager keeps:
+/// `ExchangeResult::usage` is a sum over the exchange's model calls and says nothing about the size
+/// of any one request. It is measured against the size compaction works to. Both are zero when there
+/// is no such number (no usage report, or a durable session, which has no manager), and the rail then
+/// keeps what it last showed.
 fn exchange_stats(
     result: &crate::repl::ExchangeResult,
     elapsed: std::time::Duration,
     model_id: &str,
     config: &ReplConfig,
 ) -> app::ExchangeStats {
-    let context_used = result.usage.map_or(0, |usage| {
-        u64::from(usage.input_tokens)
-            + u64::from(usage.cache_read_tokens)
-            + u64::from(usage.cache_write_tokens)
-            + u64::from(usage.cache_write_1h_tokens)
-    });
-    let context_budget = lock_state(config)
+    let (context_used, context_budget) = lock_state(config)
         .context
         .as_ref()
-        .map_or(0, |ctx| u64::from(ctx.budget().tokens()));
+        .and_then(|ctx| Some((ctx.last_request_tokens()?, ctx.working_tokens())))
+        .unwrap_or_default();
     app::ExchangeStats {
         model_calls: result.model_calls,
         usage: result.usage,
@@ -911,8 +906,8 @@ fn exchange_stats(
             .usage
             .and_then(|usage| crate::metrics::pricing::cost(model_id, &usage)),
         elapsed_secs: elapsed.as_secs_f64(),
-        context_used: context_used.min(u64::from(u32::MAX)) as u32,
-        context_budget: context_budget.min(u64::from(u32::MAX)) as u32,
+        context_used,
+        context_budget,
     }
 }
 
@@ -1268,6 +1263,39 @@ mod scheduler_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The gauge shows the size of the last request, not the exchange's running total.
+    #[test]
+    fn the_context_gauge_shows_the_last_request() {
+        let config = super::ReplConfig::default();
+        let usage = |input_tokens| crate::provider::Usage {
+            input_tokens,
+            ..Default::default()
+        };
+        {
+            let mut state = super::lock_state(&config);
+            let ctx = state
+                .context_for(&config.context, "anthropic/claude-opus-5-5")
+                .unwrap();
+            ctx.observe(1_000, Some(&usage(200_000)));
+            ctx.observe(1_000, Some(&usage(210_000)));
+        }
+        let result = crate::repl::ExchangeResult {
+            usage: Some(usage(410_000)),
+            model_calls: 2,
+            ..crate::repl::ExchangeResult::cancelled()
+        };
+        let stats = super::exchange_stats(
+            &result,
+            std::time::Duration::from_secs(1),
+            "anthropic/claude-opus-5-5",
+            &config,
+        );
+        assert_eq!(
+            (stats.context_used, stats.context_budget),
+            (210_000, 300_000)
+        );
+    }
+
     use super::*;
     use crate::repl::{ExchangeOutcome, ExchangeResult};
     use crate::tui::events::SessionEvent;

@@ -12,18 +12,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::watch::Watch;
 use super::when::Schedule;
 use crate::session::history::{canonical_workdir, ensure_private_dir, sessions_dir_from};
 
 const SCHEMA_VERSION: u32 = 1;
 /// Larger than any wakeup the tools can write.
-const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
 const LEASE_FILE: &str = "lease";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Waiting for `due_at`.
+    /// Waiting for `due_at`, or for its condition.
     Active,
     /// Ran for the last time.
     Done,
@@ -43,8 +44,12 @@ pub struct Wakeup {
     /// IANA name.
     pub timezone: String,
     pub created_at: i64,
+    /// When its turn is due; while it waits for a condition, when that is next checked.
     pub due_at: i64,
-    /// A repeating wakeup does not run after this.
+    /// What it waits for, when that is not a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
+    /// A repeating wakeup does not run after this, and a condition is not waited for any longer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
     pub state: State,
@@ -65,11 +70,17 @@ impl Wakeup {
             timezone: "UTC".into(),
             created_at: 0,
             due_at: 0,
+            watch: None,
             until: None,
             state: State::Active,
             runs: 0,
             last_fired_at: None,
         }
+    }
+
+    /// Whether it is still waiting for its condition, so that what is due is a check, not a turn.
+    pub fn watching(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.outcome.is_none())
     }
 
     pub fn number(&self) -> u32 {
@@ -219,10 +230,11 @@ impl WakeupStore {
             let Ok((wakeups, _)) = self.load(&other) else {
                 continue;
             };
-            let due: Vec<i64> = wakeups
+            // Nobody has looked at a condition since its session closed, so it is never overdue.
+            let due: Vec<bool> = wakeups
                 .iter()
                 .filter(|w| w.state == State::Active)
-                .map(|w| w.due_at)
+                .map(|w| !w.watching() && w.due_at <= now)
                 .collect();
             // Taking the lease is the only honest test of whether someone holds it.
             if due.is_empty() || !matches!(self.lease(&other), Ok(Some(_))) {
@@ -231,7 +243,7 @@ impl WakeupStore {
             out.push(Waiting {
                 session_id: other,
                 count: due.len(),
-                overdue: due.iter().filter(|d| **d <= now).count(),
+                overdue: due.iter().filter(|overdue| **overdue).count(),
             });
         }
         out.sort_by(|a, b| a.session_id.cmp(&b.session_id));

@@ -326,22 +326,41 @@ milestones in metrics). Unique milestone completions refill turn and tool-call a
 ### Wakeups
 
 An agent can ask to be started again later, in the same conversation: "wake me up when September
-ends", "every weekday at nine, look at new issues". It calls `wake_create` with a time and a note to
-its future self, ends its turn, and is given a new turn with that note when the time comes.
-`wake_list` and `wake_cancel` manage what is waiting.
+ends", "wake me when CI passes", "wake me when this site stops answering 200". It calls `wake_create`
+with a time or a condition and a note to its future self, ends its turn, and is given a new turn with
+that note when the time comes or the condition holds. `wake_list` and `wake_cancel` manage what is
+waiting, and the list survives context compaction.
 
-- `when` is one of `at` (a date or time), `after` (`20m`, `1d`), `cron` (five fields) or `every`
-  (`30m`). Times are read on an IANA zone's clock, the machine's unless `timezone` says otherwise, and
-  follow its daylight-saving changes.
-- Waiting costs nothing: bee sleeps on one kernel timer until the earliest wakeup, with no polling,
-  and the timer keeps to the wall clock across suspend.
+A time is one of `at` (a date or time), `after` (`20m`, `1d`), `cron` (five fields) or `every` (`30m`).
+Times are read on an IANA zone's clock, the machine's unless `timezone` says otherwise, and follow its
+daylight-saving changes. A condition wakes the agent once, with what was seen, and is one of:
+
+| `when` | Wakes when | Checked with |
+|---|---|---|
+| `ci` | CI finishes, passed or failed, on a PR, commit, branch or run | `gh_read` |
+| `url_down` | a URL stops answering with a 2xx status, twice in a row | `web_fetch` |
+| `url_up` | a URL answers with a 2xx status | `web_fetch` |
+| `job` | a background job ends | nothing: bee is told |
+| `script` | a JavaScript codemode snippet returns `{wake: true}` | `codemode` |
+
+- A check is the call the agent could have made itself, so it needs the same tool and passes the same
+  policy, grants and hooks. The first is made inside `wake_create`: a condition that already holds, or a
+  check that cannot work, is reported there and then. Later ones run only while the session is idle and
+  never ask for consent; one that is refused or keeps failing wakes the agent to deal with it. No model
+  is called until the condition holds.
+- Waiting for a time costs nothing: bee sleeps on one kernel timer until the earliest wakeup, and the
+  timer keeps to the wall clock across suspend. Checks start 30 seconds apart and slow down as the wait
+  grows, to once every 1 to 5 minutes; `check_every` sets a fixed gap (at least 15 seconds). Checks due
+  at about the same time are made together, one check serves every wakeup with the same condition, and
+  an unchanged CI answer does not count against GitHub's rate limit.
 - A wakeup's turn runs under the session's own policy and consent. It grants nothing.
 - Wakeups are saved under `~/.local/state/bee/wakeups`. One that comes due while its session is closed
   runs, marked late, when the session is next opened with `--resume`; starting bee in the same
   directory says which sessions have wakeups waiting. A repeating wakeup that missed several runs
   makes one.
-- A repeat runs at most every 5 minutes and ends after 7 days unless `until` says otherwise. A session
-  holds at most 20 waiting wakeups.
+- A repeat runs at most every 5 minutes. Repeats and conditions end after 7 days unless `until` says
+  otherwise, and the agent is woken if a condition has not held by then. A session holds at most 20
+  waiting wakeups.
 
 They are offered in `bee repl` and `bee acp`, not to batch runs, durable sessions or subagents.
 

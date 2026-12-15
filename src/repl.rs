@@ -1175,6 +1175,7 @@ pub async fn run_exchange_with_attachments(
             Ok(mut ctx) => {
                 sandbox.set_read_budget(ctx.result_cap());
                 ctx.track_plan(&registry.deps().plan);
+                ctx.track_wakeups(registry.deps().wakeups.as_ref());
                 let r = ctx
                     .prepare(
                         conversation,

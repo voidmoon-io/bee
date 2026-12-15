@@ -65,6 +65,16 @@ fn text_turn(t: &str) -> Turn {
     }
 }
 
+fn job_named_in(messages: &[bee::provider::Message]) -> Option<String> {
+    messages.iter().rev().find_map(|m| match m {
+        bee::provider::Message::ToolResult { content, .. } => content
+            .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+            .find(|w| w.starts_with("job-"))
+            .map(str::to_string),
+        _ => None,
+    })
+}
+
 /// Builds host sessions around one scripted model per session, in the order sessions open.
 #[derive(Default)]
 struct TestFactory {
@@ -107,7 +117,10 @@ impl SessionFactory for TestFactory {
             policy: self.policy.clone(),
             ceiling: self.ceiling.clone(),
             enforcement: bee::session::Enforcement::Host,
-            tools: vec!["write_file".into(), "bash".into(), "ask_user".into()],
+            tools: (["write_file", "bash", "ask_user"].iter())
+                .chain(self.wakeups.iter().map(|_| &"codemode"))
+                .map(|t| t.to_string())
+                .collect(),
             ctf_flag: None,
             skill_roots: Vec::new(),
             mcp: Default::default(),
@@ -162,11 +175,15 @@ impl SessionFactory for TestFactory {
                     recorded.lock().unwrap().extend(attachments.iter().cloned());
                 }
             }
-            turns
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Turn::text("[mock] script exhausted"))
+            let next = turns.lock().unwrap().pop_front();
+            let mut turn = next.unwrap_or_else(|| Turn::text("[mock] script exhausted"));
+            // A job's id is known only once it has started.
+            for call in &mut turn.tool_calls {
+                if call.arguments["when"]["job"] == "$JOB" {
+                    call.arguments["when"]["job"] = json!(job_named_in(&convo.messages));
+                }
+            }
+            turn
         });
         let models = if self.offer_fast {
             vec![
@@ -1380,4 +1397,94 @@ async fn cancel_during_a_wakeup_also_ends_the_prompt_waiting_for_it() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(next, StopReason::EndTurn);
     assert!(seen.text().contains("still here"));
+}
+
+// A wakeup that waits for a job is fired by the job's end.
+#[tokio::test]
+async fn the_end_of_a_job_starts_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(TestFactory {
+        wakeups: Some(dir.path().join("wakeups")),
+        ..factory(vec![vec![
+            tool_turn(
+                "c1",
+                "bash",
+                json!({"command": "sleep 1", "background": true}),
+            ),
+            tool_turn(
+                "c2",
+                "wake_create",
+                json!({"when": {"job": "$JOB"}, "note": "read its log"}),
+            ),
+            text_turn("Waiting for it."),
+            text_turn("It is done."),
+        ]])
+    });
+    let seen = Arc::new(Seen::default());
+    let cwd = dir.path().to_path_buf();
+    with_client(f, seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        cx.send_request(PromptRequest::new(id, text("build it")))
+            .block_task()
+            .await?;
+        wait_for_text(&seen, "read its log").await;
+        wait_for_text(&seen, "It is done.").await;
+        Ok(())
+    })
+    .await;
+}
+
+// A check between turns is nobody's prompt: a prompt and a change of model cut it short and go ahead.
+#[tokio::test]
+async fn a_prompt_or_a_model_change_does_not_wait_for_a_running_check() {
+    let dir = tempfile::tempdir().unwrap();
+    // Quick the first time, when the wakeup is made. From then on it hangs.
+    let script = "await tools.bash({command: 'test ! -e slow || { echo x >> checks; sleep 30; }; touch slow'});
+                  return {wake: false};";
+    let f = Arc::new(TestFactory {
+        wakeups: Some(dir.path().join("wakeups")),
+        offer_fast: true,
+        ..factory(vec![vec![
+            tool_turn(
+                "c1",
+                "wake_create",
+                json!({"when": {"script": script}, "note": "n", "until": "1s"}),
+            ),
+            text_turn("ok"),
+            text_turn("still here"),
+        ]])
+    });
+    let seen = Arc::new(Seen::default());
+    let cwd = dir.path().to_path_buf();
+    let checks = dir.path().join("checks");
+    let running = async |n: usize| {
+        for _ in 0..200 {
+            let made = std::fs::read_to_string(&checks).unwrap_or_default();
+            if made.lines().count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("check {n} never ran: {}", seen.text());
+    };
+    let took = with_client(f, seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        cx.send_request(PromptRequest::new(id.clone(), text("watch it")))
+            .block_task()
+            .await?;
+        running(1).await;
+        let started = Instant::now();
+        cx.send_request(PromptRequest::new(id.clone(), text("hello?")))
+            .block_task()
+            .await?;
+        // It was not recorded, so it is made again once the session is idle.
+        running(2).await;
+        cx.send_request(SetSessionConfigOptionRequest::new(id, "model", "fast"))
+            .block_task()
+            .await?;
+        Ok(started.elapsed())
+    })
+    .await;
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(seen.text().contains("still here"), "{}", seen.text());
 }

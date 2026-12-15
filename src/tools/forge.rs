@@ -25,7 +25,8 @@ use crate::forge::{
 use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::tools::runtime::{
-    EffectClass, ToolContext, ToolFailure, TypedOutput, TypedTool, TypedToolAdapter,
+    EffectClass, ToolContext, ToolFailure, ToolFailureKind, TypedOutput, TypedTool,
+    TypedToolAdapter,
 };
 use crate::tools::{Tool, ToolContract};
 
@@ -277,10 +278,15 @@ pub struct ReadArgs {
 
 const INCLUDES: &[&str] = &["comments", "reviews", "files", "checks", "diff", "readme"];
 
-struct Includes(Vec<String>);
+struct Includes {
+    list: Vec<String>,
+    /// The caller named the parts, rather than taking the default ones.
+    asked: bool,
+}
 
 impl Includes {
     fn parse(raw: Option<Vec<String>>) -> Result<Self, ToolFailure> {
+        let asked = raw.is_some();
         let list = match raw {
             None => vec!["comments", "reviews", "files", "checks", "readme"]
                 .into_iter()
@@ -297,10 +303,10 @@ impl Includes {
                 ),
             ));
         }
-        Ok(Self(list))
+        Ok(Self { list, asked })
     }
     fn has(&self, k: &str) -> bool {
-        self.0.iter().any(|i| i == k)
+        self.list.iter().any(|i| i == k)
     }
 }
 
@@ -336,6 +342,13 @@ pub(crate) fn community_health_alternatives(
 
 pub struct GhRead(pub GithubApi);
 
+/// What `gh_read` says of a commit's checks.
+#[derive(Default)]
+struct Checks {
+    runs: Vec<Value>,
+    ci: Option<Value>,
+}
+
 impl GhRead {
     pub fn tool() -> Box<dyn Tool> {
         Box::new(TypedToolAdapter(GhRead(GithubApi::default())))
@@ -365,6 +378,46 @@ impl GhRead {
         Ok((all, total > u64::from(MAX_COMMENT_PAGES) * 100))
     }
 
+    /// A commit's checks, and its CI as one verdict. They are context: a token that may not read
+    /// them still gets what was asked for.
+    async fn checks(
+        &self,
+        sandbox: &Sandbox,
+        base: &str,
+        sha: &str,
+    ) -> Result<Checks, ToolFailure> {
+        let get = |what: &str| {
+            ApiRequest::get(Service::Github, format!("{base}/commits/{sha}/{what}"))
+                .query("per_page", "100")
+        };
+        let resp = self
+            .0
+            .call(
+                sandbox,
+                vec![get("check-runs"), get("check-suites"), get("status")],
+            )
+            .await?;
+        let body = |i: usize| resp[i].json().filter(|_| resp[i].is_success());
+        let none = Value::Null;
+        let runs = body(0);
+        let statuses = body(2);
+        Ok(Checks {
+            ci: (runs.is_some() || statuses.is_some()).then(|| {
+                github::ci_verdict(
+                    sha,
+                    runs.unwrap_or(&none),
+                    body(1).unwrap_or(&none),
+                    statuses.unwrap_or(&none),
+                )
+            }),
+            runs: runs
+                .and_then(|v| v.get("check_runs"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        })
+    }
+
     async fn read_pull(
         &self,
         sandbox: &Sandbox,
@@ -374,12 +427,18 @@ impl GhRead {
         inc: &Includes,
     ) -> Result<(String, Value), ToolFailure> {
         let base = format!("/repos/{owner}/{repo}");
-        let mut calls = vec![
-            ApiRequest::get(Service::Github, format!("{base}/pulls/{number}")),
-            ApiRequest::get(Service::Github, format!("{base}/issues/{number}/comments"))
-                .query("per_page", "100"),
-        ];
         let want = |k: &str| inc.has(k);
+        let mut calls = vec![ApiRequest::get(
+            Service::Github,
+            format!("{base}/pulls/{number}"),
+        )];
+        let idx_comments = want("comments").then(|| {
+            calls.push(
+                ApiRequest::get(Service::Github, format!("{base}/issues/{number}/comments"))
+                    .query("per_page", "100"),
+            );
+            calls.len() - 1
+        });
         let idx_reviews = want("reviews").then(|| {
             calls.push(
                 ApiRequest::get(Service::Github, format!("{base}/pulls/{number}/reviews"))
@@ -409,16 +468,12 @@ impl GhRead {
         let what = format!("{owner}/{repo} PR #{number}");
         let pr = json_of(&resp[0], &what)?.clone();
         let total = pr.get("comments").and_then(Value::as_u64).unwrap_or(0);
-        let (comments, _) = if want("comments") {
-            self.comments(
-                sandbox,
-                format!("{base}/issues/{number}/comments"),
-                &resp[1],
-                total,
-            )
-            .await?
-        } else {
-            (Vec::new(), false)
+        let (comments, _) = match idx_comments {
+            Some(i) => {
+                let path = format!("{base}/issues/{number}/comments");
+                self.comments(sandbox, path, &resp[i], total).await?
+            }
+            None => (Vec::new(), false),
         };
         let (reviews, review_comments) = match idx_reviews {
             Some(i) => (
@@ -438,36 +493,10 @@ impl GhRead {
             },
             None => None,
         };
-        let check_runs = if want("checks") {
-            let sha = pr
-                .get("head")
-                .and_then(|h| h.get("sha"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if sha.is_empty() {
-                Vec::new()
-            } else {
-                let r = self
-                    .0
-                    .call(
-                        sandbox,
-                        vec![ApiRequest::get(
-                            Service::Github,
-                            format!("{base}/commits/{sha}/check-runs"),
-                        )
-                        .query("per_page", "100")],
-                    )
-                    .await?;
-                // Checks are context: a token without `checks:read` still gets the PR.
-                r[0].json()
-                    .filter(|_| r[0].is_success())
-                    .and_then(|v| v.get("check_runs"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            }
-        } else {
-            Vec::new()
+        let sha = pr.pointer("/head/sha").and_then(Value::as_str);
+        let checks = match sha.filter(|_| want("checks")) {
+            Some(sha) => self.checks(sandbox, &base, sha).await?,
+            None => Checks::default(),
         };
         Ok(github::render_pull(
             &pr,
@@ -476,7 +505,8 @@ impl GhRead {
                 reviews: &reviews,
                 review_comments: &review_comments,
                 files: &files,
-                check_runs: &check_runs,
+                check_runs: &checks.runs,
+                ci: checks.ci.as_ref(),
                 diff: diff.as_deref(),
             },
         ))
@@ -522,18 +552,22 @@ impl GhRead {
                 repo,
                 number,
             } => {
+                // A URL that says it is a pull request almost always is one.
+                if matches!(r, GhRef::Pull { .. }) {
+                    match self.read_pull(sandbox, owner, repo, *number, inc).await {
+                        Err(e) if e.kind == ToolFailureKind::NotFound => {}
+                        read => return read,
+                    }
+                }
                 let base = format!("/repos/{owner}/{repo}/issues/{number}");
-                let resp = self
-                    .0
-                    .call(
-                        sandbox,
-                        vec![
-                            ApiRequest::get(Service::Github, base.clone()),
-                            ApiRequest::get(Service::Github, format!("{base}/comments"))
-                                .query("per_page", "100"),
-                        ],
-                    )
-                    .await?;
+                let mut calls = vec![ApiRequest::get(Service::Github, base.clone())];
+                if inc.has("comments") {
+                    calls.push(
+                        ApiRequest::get(Service::Github, format!("{base}/comments"))
+                            .query("per_page", "100"),
+                    );
+                }
+                let resp = self.0.call(sandbox, calls).await?;
                 let issue = json_of(&resp[0], &format!("{owner}/{repo}#{number}"))?.clone();
                 if issue.get("pull_request").is_some() {
                     return self.read_pull(sandbox, owner, repo, *number, inc).await;
@@ -573,7 +607,18 @@ impl GhRead {
                     .and_then(|r| r.json())
                 {
                     Some(release) => Ok(github::render_tag_release(release, c, &slug)),
-                    None => Ok(github::render_commit(c, &slug)),
+                    None => {
+                        // Only when asked by name: a commit's checks are three more requests.
+                        let sha = c.get("sha").and_then(Value::as_str);
+                        let ci = match sha.filter(|_| inc.asked && inc.has("checks")) {
+                            Some(sha) => {
+                                let base = format!("/repos/{slug}");
+                                self.checks(sandbox, &base, sha).await?.ci
+                            }
+                            None => None,
+                        };
+                        Ok(github::render_commit(c, &slug, ci.as_ref()))
+                    }
                 }
             }
             GhRef::File {
@@ -811,7 +856,7 @@ impl TypedTool for GhRead {
                     "include": {
                         "type": "array",
                         "items": { "type": "string", "enum": INCLUDES },
-                        "description": "For issues/PRs/repos: parts to fetch. Default: everything except `diff` (a PR's full unified diff)."
+                        "description": "For issues/PRs/repos: parts to fetch. Default: everything except `diff` (a PR's full unified diff). `checks`, named here, also adds a commit's CI; `data.ci.state` is none, pending, passed or failed."
                     }
                 },
                 "required": ["ref"],
@@ -2133,6 +2178,50 @@ mod tests {
         assert!(out.summary.contains("ci — failure"));
         assert!(out.summary.contains("APPROVED"));
         assert!(out.summary.contains("modified src/a.rs (+3 −1)"));
+    }
+
+    #[tokio::test]
+    async fn asking_only_for_checks_asks_github_for_nothing_else() {
+        let mut fake = Fake::default();
+        fake.routes.insert(
+            "/repos/o/r/pulls/9?".into(),
+            ok(json!({"number": 9, "state": "open", "head": {"sha": "deadbeef"}})),
+        );
+        fake.routes.insert(
+            "/repos/o/r/commits/main?".into(),
+            ok(json!({"sha": "deadbeef", "commit": {}})),
+        );
+        fake.routes.insert(
+            "/repos/o/r/commits/deadbeef/check-runs?per_page=100".into(),
+            ok(json!({"total_count": 1, "check_runs": [
+                {"id": 1, "name": "ci", "status": "completed", "conclusion": "failure"}]})),
+        );
+        let fake = Arc::new(fake);
+        let read = GhRead(api(fake.clone()));
+        for (target, include, calls) in [
+            ("https://github.com/o/r/pull/9", Some(vec!["checks"]), 4),
+            ("o/r@main", Some(vec!["checks"]), 5),
+            ("o/r@main", None, 2),
+        ] {
+            fake.seen.lock().unwrap().clear();
+            let asked = include.is_some();
+            let out = read
+                .execute(
+                    ReadArgs {
+                        target: target.into(),
+                        offset: None,
+                        limit: None,
+                        include: include.map(|l| l.into_iter().map(str::to_string).collect()),
+                    },
+                    &ctx(),
+                    &Sandbox::host(Vec::new()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fake.seen.lock().unwrap().len(), calls, "{target}");
+            assert_eq!(out.data["ci"]["state"] == "failed", asked, "{}", out.data);
+            assert_eq!(out.summary.contains("CI failed on deadbeef"), asked);
+        }
     }
 
     #[tokio::test]

@@ -111,6 +111,8 @@ pub struct ContextManager {
     trail: ArtifactTrail,
     /// The session's live plan, for the state packet.
     plan: Option<SharedPlan>,
+    /// The session's wakeups, stated beside the plan.
+    wakeups: Option<std::sync::Arc<crate::wakeup::Wakeups>>,
     events: Vec<CompactionEvent>,
     /// Timestamp of the last completed model turn, for cache-TTL-aware precomputation (MOON-347).
     last_model_turn_at: Option<Instant>,
@@ -205,6 +207,7 @@ impl ContextManager {
                 removed: 0,
                 trail: ArtifactTrail::default(),
                 plan: None,
+                wakeups: None,
                 events: Vec::new(),
                 last_model_turn_at: None,
                 precompute: PrecomputeSlot::default(),
@@ -431,6 +434,11 @@ impl ContextManager {
         self.plan = Some(plan.clone());
     }
 
+    /// The session's wakeups, so a fold can say what is already waiting.
+    pub fn track_wakeups(&mut self, wakeups: Option<&std::sync::Arc<crate::wakeup::Wakeups>>) {
+        self.wakeups = wakeups.cloned();
+    }
+
     /// The most bytes of state a fold adds beside the summary.
     fn packet_bytes(&self) -> usize {
         self.share_bytes(PACKET_SHARE).min(packet::MAX_PACKET_BYTES)
@@ -444,7 +452,14 @@ impl ContextManager {
             .plan
             .as_ref()
             .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        if let Some(state) = packet::render(&self.trail, plan.as_ref(), self.packet_bytes()) {
+        let wakeups = self
+            .wakeups
+            .as_ref()
+            .map(|w| w.waiting())
+            .unwrap_or_default();
+        if let Some(state) =
+            packet::render(&self.trail, plan.as_ref(), &wakeups, self.packet_bytes())
+        {
             text.push('\n');
             text.push_str(&state);
         }

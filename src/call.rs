@@ -928,6 +928,32 @@ fn run_call_inner_scoped<'a, 'e: 'a>(
             return;
         }
 
+        // A wakeup's condition is checked once as it is made, by a call with hooks and consent of its
+        // own, so this path makes it too.
+        if tc.name == "wake_create" && !from_codemode && registry.contains(&tc.name) {
+            if let Some(prepared) = crate::tools::wake::prepare(registry, &tc.arguments) {
+                outcome.result = match prepared {
+                    Err(refused) => refused,
+                    Ok(pending) => {
+                        run_wake_create(
+                            pending,
+                            &tc.id,
+                            (input.turn, origin, input.timeout),
+                            sandbox,
+                            registry,
+                            &mut esc,
+                            deadline,
+                            timeout_message,
+                            outcome,
+                        )
+                        .await
+                    }
+                };
+                after_tool_result(&mut esc, tc, outcome, sandbox, registry).await;
+                return;
+            }
+        }
+
         // In-memory codemode routes every inner tool call through `run_call_inner_scoped` so
         // `BeforeToolCall`/`AfterToolResult` hooks and per-call escalation apply to each inner
         // call individually, and an escalation never replays earlier script side effects.
@@ -1195,6 +1221,55 @@ async fn after_tool_result(
             outcome.terminated = Some(reason);
         }
     }
+}
+
+/// Check the condition of a `wake_create` call, as a call of its own, then create the wakeup. The
+/// check's kernel events, escalations and time are this call's.
+#[allow(clippy::too_many_arguments)]
+async fn run_wake_create(
+    pending: crate::tools::wake::Pending,
+    call_id: &str,
+    (turn, origin, timeout): (u32, CallOrigin, TimeoutPolicy),
+    sandbox: &mut Sandbox,
+    registry: &mut ToolRegistry,
+    esc: &mut Option<Escalation<'_>>,
+    deadline: Instant,
+    timeout_message: &str,
+    outcome: &mut CallOutcome,
+) -> ToolResult {
+    let now = crate::wakeup::timer::now_unix();
+    let Some(mut check) = pending.condition.call(&serde_json::Value::Null, now) else {
+        return crate::tools::wake::finish(registry, pending, None);
+    };
+    check.id = format!("{call_id}/check");
+    let mut checked = stopped(timeout_message.to_string(), false, false);
+    run_call_inner_scoped(
+        CallInput {
+            call: &check,
+            turn,
+            origin,
+            timeout,
+        },
+        sandbox,
+        registry,
+        esc.as_mut().map(|e| Escalation {
+            config: e.config,
+            active: &mut *e.active,
+            lease_turn: e.lease_turn,
+        }),
+        None,
+        None,
+        deadline,
+        timeout_message,
+        &mut checked,
+        None,
+    )
+    .await;
+    let first = pending.condition.judge(&checked, 0);
+    // The answer is bee's own; it quotes what the check saw as untrusted.
+    let mut provenance = crate::provider::Provenance::Harness;
+    merge_codemode_inner_outcome(outcome, checked, &mut provenance);
+    crate::tools::wake::finish(registry, pending, Some(first))
 }
 
 /// Longest test output `tool_create` echoes back, per test.

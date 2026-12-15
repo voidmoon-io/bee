@@ -84,6 +84,7 @@ mod tui_paint_latency;
 mod tui_restore;
 mod validate;
 mod visual_typescript_api;
+mod wakeups;
 mod webhook_ingress;
 mod workspace_snapshots;
 

@@ -556,6 +556,17 @@ pub struct Operator {
     log: ConsentLog,
     /// The subagents this operator answers for, outermost first (018 US7). Empty for the session.
     subagents: Vec<String>,
+    /// How many [`Operator::unattended`] spans are open.
+    unattended: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// While this lives nobody is asked anything ([`Operator::unattended`]).
+pub struct Unattended(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Unattended {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Operator {
@@ -598,7 +609,19 @@ impl Operator {
             timeout,
             log: ConsentLog::default(),
             subagents: Vec::new(),
+            unattended: Arc::default(),
         }
+    }
+
+    /// Ask nobody until the guard is dropped: work bee does on its own between turns (a wakeup's
+    /// check) runs with what the session already holds, and must not put a question on the screen of
+    /// someone who asked for nothing. An [`OperatorKind::Autonomous`] operator asks nobody anyway, and
+    /// keeps deciding by its ceiling.
+    #[must_use = "consent is asked again as soon as the guard is dropped"]
+    pub fn unattended(&self) -> Unattended {
+        self.unattended
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Unattended(self.unattended.clone())
     }
 
     /// Attach a dedicated question channel for `ask_user`, separate from consent.
@@ -671,6 +694,19 @@ impl Operator {
     /// Decide `request`: ask the adapter, bounded by the timeout; record the decision; tell the
     /// output. The only way bee asks for consent.
     pub async fn consent(&self, request: ConsentRequest) -> ConsentRecord {
+        let unattended = self.unattended.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        if unattended && self.kind == OperatorKind::Interactive {
+            // Not a decision anyone made, so neither logged nor announced.
+            return ConsentRecord {
+                seq: u32::MAX,
+                request,
+                decision: Verdict::Refused,
+                reason: Reason::DeniedByOperator,
+                operator: self.kind,
+                lease: None,
+                ts: now_rfc3339(),
+            };
+        }
         let reason = match tokio::time::timeout(self.timeout, self.consent.decide(&request)).await {
             Ok(Decision::Granted) => Reason::Granted,
             Ok(Decision::Denied) => Reason::DeniedByOperator,
@@ -777,6 +813,24 @@ mod tests {
         ] {
             assert!(lines.contains(needle), "{needle} missing from:\n{lines}");
         }
+    }
+
+    #[tokio::test]
+    async fn nobody_is_asked_while_unattended() {
+        let (consent, mut asked) = ChannelConsent::new();
+        let session = Operator::interactive(consent, Arc::new(NullOutput));
+        let guard = session.unattended();
+        let refused = session.for_subagent("scout").consent(request()).await;
+        assert_eq!(refused.decision, Verdict::Refused);
+        assert!(asked.try_recv().is_err());
+        assert!(session.log().is_empty(), "nobody decided anything");
+        drop(guard);
+        let answer = async {
+            let ask = asked.recv().await.unwrap();
+            let _ = ask.reply.send(Decision::Granted);
+        };
+        let (granted, ()) = tokio::join!(session.consent(request()), answer);
+        assert_eq!(granted.decision, Verdict::Granted);
     }
 
     #[tokio::test]

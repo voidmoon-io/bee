@@ -16,6 +16,9 @@ fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn bee(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bee"))
         .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .args(args)
         .env_remove("ANTHROPIC_API_KEY")
         .output()

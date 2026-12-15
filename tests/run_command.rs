@@ -75,8 +75,10 @@ fn bee_run(args: &[&str]) -> Output {
     a.extend_from_slice(args);
     Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(&a)
-        .env("XDG_CONFIG_HOME", empty.path())
+        .current_dir(empty.path())
         .env("HOME", empty.path())
+        .env("XDG_CONFIG_HOME", empty.path().join("config"))
+        .env("XDG_STATE_HOME", empty.path().join("state"))
         .output()
         .unwrap()
 }

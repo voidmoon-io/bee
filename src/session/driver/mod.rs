@@ -130,6 +130,10 @@ fn conversation_full_reason(bytes: u64, limit: u64) -> String {
     )
 }
 
+/// Clock source returning milliseconds since the Unix epoch. Used by tests to drive durable
+/// deadlines and quota-park windows deterministically without wall-clock sleeps.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Shared by the driver and UI. Sending a control queues it; only the driver's acknowledgement
 /// means it was durably admitted. The bounded queue rejects overload rather than dropping input.
 pub struct Session {
@@ -154,6 +158,16 @@ impl Session {
         compatibility: String,
         resume: Option<String>,
         observer: Option<Arc<dyn Observer>>,
+    ) -> Result<Arc<Self>, DriverError> {
+        Self::open_with_clock(path, id, compatibility, resume, observer, None).await
+    }
+    pub async fn open_with_clock(
+        path: PathBuf,
+        id: SessionId,
+        compatibility: String,
+        resume: Option<String>,
+        observer: Option<Arc<dyn Observer>>,
+        clock: Option<Clock>,
     ) -> Result<Arc<Self>, DriverError> {
         let evidence = EvidenceStore::for_session(path.join("evidence"), &id)?;
         let (storage, snapshot, activation, inbox, archived) =
@@ -215,7 +229,8 @@ impl Session {
             });
         let (controls, rx) = mpsc::channel(16);
         let current = Arc::new(Mutex::new(None));
-        let clock_epoch_ms = now_ms()
+        let wall_ms = clock.as_ref().map_or_else(now_ms, |c| c());
+        let clock_epoch_ms = wall_ms
             .max(snapshot.observed_ms())
             .max(journal.as_ref().map_or(0, |j| j.observed_ms));
         let mut driver = Driver {
@@ -228,6 +243,7 @@ impl Session {
             current: current.clone(),
             evidence: evidence.clone(),
             interrupted: false,
+            clock,
             clock_epoch_ms,
             clock_start: std::time::Instant::now(),
             retention: Retention::default(),
@@ -235,7 +251,7 @@ impl Session {
             wait_on_park: false,
             lessons_digest: None,
         };
-        driver.apply(Event::Activate { now_ms: now_ms() }).await?;
+        driver.apply(Event::Activate { now_ms: wall_ms }).await?;
         Ok(Arc::new(Self {
             driver: tokio::sync::Mutex::new(driver),
             controls,
@@ -501,6 +517,7 @@ struct Driver {
     current: Arc<Mutex<Option<String>>>,
     evidence: EvidenceStore,
     interrupted: bool,
+    clock: Option<Clock>,
     clock_epoch_ms: u64,
     clock_start: std::time::Instant,
     retention: Retention,
@@ -603,18 +620,28 @@ impl Driver {
         }
         Ok(submission)
     }
-    fn time(&mut self) -> u64 {
-        let now = observed_time(
-            now_ms(),
-            self.journal()
-                .observed_ms
-                .max(self.state.committed().observed_ms()),
-            self.clock_epoch_ms,
+    pub(super) fn wall_ms(&self) -> u64 {
+        self.clock.as_ref().map_or_else(now_ms, |c| c())
+    }
+    fn clock_elapsed_ms(&self) -> u64 {
+        if self.clock.is_some() {
+            0
+        } else {
             self.clock_start
                 .elapsed()
                 .as_millis()
                 .try_into()
-                .unwrap_or(u64::MAX),
+                .unwrap_or(u64::MAX)
+        }
+    }
+    fn time(&mut self) -> u64 {
+        let now = observed_time(
+            self.wall_ms(),
+            self.journal()
+                .observed_ms
+                .max(self.state.committed().observed_ms()),
+            self.clock_epoch_ms,
+            self.clock_elapsed_ms(),
         );
         self.journal_mut().observed_ms = now;
         now
@@ -645,7 +672,7 @@ impl Driver {
                 conversation: conversation::StoredConversation::new(system.into()),
                 next_operation: 1,
                 next_wake_generation: 1,
-                observed_ms: now_ms(),
+                observed_ms: self.wall_ms(),
                 active: None,
                 finished: BTreeMap::new(),
                 receipts: Default::default(),

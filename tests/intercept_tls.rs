@@ -310,6 +310,9 @@ fn the_bundle_holds_system_roots_plus_one_ca_and_no_key_anywhere() {
     );
     let out = Command::new(env!("CARGO_BIN_EXE_bee"))
         .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .args([
             "run",
             "--scenario",

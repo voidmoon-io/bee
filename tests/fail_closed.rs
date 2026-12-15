@@ -36,12 +36,17 @@ fn policy(dir: &Path, name: &str) -> PathBuf {
     )
 }
 
+/// Run the real `bee` binary in an isolated empty directory with `HOME`, `XDG_CONFIG_HOME`, and
+/// `XDG_STATE_HOME` pointed at it so the developer's `~/.config/bee/config.toml` (e.g.
+/// `[sandbox] backend = "host"`) and project `.bee.toml` cannot affect enforcement assertions.
 fn bee(args: &[&str]) -> Output {
     let empty = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(args)
-        .env("XDG_CONFIG_HOME", empty.path())
+        .current_dir(empty.path())
         .env("HOME", empty.path())
+        .env("XDG_CONFIG_HOME", empty.path().join("config"))
+        .env("XDG_STATE_HOME", empty.path().join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

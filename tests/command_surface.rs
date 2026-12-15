@@ -10,8 +10,13 @@
 use std::process::{Command, Output};
 
 fn bee(args: &[&str]) -> Output {
+    let empty = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(args)
+        .current_dir(empty.path())
+        .env("HOME", empty.path())
+        .env("XDG_CONFIG_HOME", empty.path().join("config"))
+        .env("XDG_STATE_HOME", empty.path().join("state"))
         .output()
         .unwrap()
 }

@@ -315,8 +315,16 @@ mod durable_quota_park {
 
     #[tokio::test]
     async fn durable_quota_park_commits_refuses_early_resume_and_resumes_after_window() {
+        use std::sync::atomic::AtomicU64;
+
         let dir = tempfile::tempdir().unwrap();
         let session_dir = dir.path().join("session");
+
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock: bee::session::driver::Clock = {
+            let now = now.clone();
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
 
         let model = ScriptedRouteModel::new(
             "anthropic/claude-opus-4-6",
@@ -342,11 +350,13 @@ mod durable_quota_park {
         };
 
         // 1. Initial run hits 429 Retry-After -> parks durably and exits cleanly without cancelling.
-        let s1 = Session::open(
+        let s1 = Session::open_with_clock(
             session_dir.clone(),
             SessionId("park-test".into()),
             "compat".into(),
             None,
+            None,
+            Some(clock.clone()),
         )
         .await
         .unwrap();
@@ -374,6 +384,7 @@ mod durable_quota_park {
                 ..
             } => {
                 assert_eq!(provider, "anthropic/claude-opus-4-6");
+                assert_eq!(resume_after_ms, 1_000_600);
                 resume_after_ms
             }
             other => panic!("expected DriverError::Parked, got {other:?}"),
@@ -388,12 +399,16 @@ mod durable_quota_park {
         assert_eq!(parked.status, 429);
         drop(s1);
 
-        // 2. Reopening before resume_after_ms refuses to contact the provider and returns Parked.
-        let s2 = Session::open(
+        // 2. Reopening before resume_after_ms (even 1ms early) refuses to contact the provider and
+        // returns Parked.
+        now.store(resume_after_ms - 1, Ordering::SeqCst);
+        let s2 = Session::open_with_clock(
             session_dir.clone(),
             SessionId("park-test".into()),
             "compat".into(),
             Some("req-1".into()),
+            None,
+            Some(clock.clone()),
         )
         .await
         .unwrap();
@@ -453,12 +468,14 @@ mod durable_quota_park {
         drop(s2);
 
         // 3. Once the park window elapses, reopening resumes the exact uncommitted turn to completion.
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        let s3 = Session::open(
+        now.store(resume_after_ms, Ordering::SeqCst);
+        let s3 = Session::open_with_clock(
             session_dir,
             SessionId("park-test".into()),
             "compat".into(),
             Some("req-1".into()),
+            None,
+            Some(clock),
         )
         .await
         .unwrap();

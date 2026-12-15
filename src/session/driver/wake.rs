@@ -82,7 +82,7 @@ impl super::Driver {
             // its full delay on this process's monotonic clock if the wall clock went back.
             let deadline = token.wake.deadline_ms;
             let conservative = deadline.saturating_sub(self.time());
-            let mut released = deadline.saturating_sub(super::now_ms());
+            let mut released = deadline.saturating_sub(self.wall_ms());
             if token.wake.delay_ms > 0 {
                 let local = token.wake.delay_ms.saturating_sub(elapsed_ms(waiting));
                 released = released.min(local);
@@ -95,12 +95,13 @@ impl super::Driver {
             )
             .await?;
             let now = self.time();
+            let wall = self.wall_ms();
             if self.active().wake.as_ref().is_some_and(|w| {
                 w.accepts(
                     &token,
                     self.state.activation(),
                     now,
-                    super::now_ms(),
+                    wall,
                     elapsed_ms(waiting),
                 )
             }) {

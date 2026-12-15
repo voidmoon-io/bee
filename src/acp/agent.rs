@@ -451,6 +451,21 @@ async fn run(
                         };
                         replay_history(&messages, &sink);
 
+                        if let Some(snapshot) = record.compaction.clone() {
+                            let restored = {
+                                let mut state = crate::repl::lock_state(&live.config);
+                                state
+                                    .context_for(&live.config.context, live.model.id())
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|c| c.restore_compaction(snapshot, &messages))
+                            };
+                            if let Err(e) = restored {
+                                notices.push(format!(
+                                    "session notice: compaction state not restored ({e}); earlier \
+                                     summaries will compact as ordinary turns"
+                                ));
+                            }
+                        }
                         live.conversation.messages = messages;
                         live.record = Some(*record);
                         let options = vec![model_option(&live)];
@@ -712,8 +727,9 @@ fn set_config(
     if let Some(store) = store {
         let ctx = live.context();
         let messages = live.conversation.messages.clone();
+        let compaction = crate::repl::compaction_snapshot(&live.config, &messages);
         if let Some(rec) = live.record.as_mut() {
-            rec.update(messages, &ctx);
+            rec.update_with_compaction(messages, compaction, &ctx);
             if let Err(e) = store.save(rec) {
                 notices.push(format!("session record: {e}"));
             }
@@ -781,7 +797,11 @@ fn prompt(
                 &conversation.system,
                 session.registry.schemas().into_iter().map(|s| s.name),
             );
-            rec.update(conversation.messages.clone(), &ctx);
+            rec.update_with_compaction(
+                conversation.messages.clone(),
+                crate::repl::compaction_snapshot(config, &conversation.messages),
+                &ctx,
+            );
             if let Err(e) = store.save(rec) {
                 let sink = ConnectionSink { cx, session_id: id };
                 sink.send(agent_text(&format!("bee: session record: {e}\n")));

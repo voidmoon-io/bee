@@ -414,3 +414,108 @@ async fn receipt_get_slices_by_lines_bytes_grep_and_preserves_provenance() {
         .await;
     assert!(bad.is_error);
 }
+
+#[tokio::test]
+async fn receipt_history_recovers_call_identity_without_embedding_result_bodies() {
+    let root = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::new(root.path().join("evidence"), "history-test");
+    let identified = |id: &str, tool: &str, arguments: serde_json::Value| ToolCall {
+        id: id.into(),
+        name: tool.into(),
+        arguments,
+        signature: None,
+    };
+    let mut ids = Vec::new();
+    for (id, tool, args, body) in [
+        (
+            "c0",
+            "bash",
+            json!({"command":"cat first.log"}),
+            "first-secret-body",
+        ),
+        (
+            "c1",
+            "read_file",
+            json!({"path":"src/lib.rs"}),
+            "second-secret-body",
+        ),
+        (
+            "c2",
+            "bash",
+            json!({"command":"git status"}),
+            "third-secret-body",
+        ),
+    ] {
+        ids.push(
+            store
+                .record(&identified(id, tool, args), &ToolResult::ok(body))
+                .unwrap(),
+        );
+    }
+
+    let page = store.history(bee::evidence::ReceiptFilter {
+        limit: 2,
+        ..Default::default()
+    });
+    assert_eq!(page.total, 3);
+    assert_eq!(page.calls.len(), 2);
+    assert_eq!(page.calls[0].call_id, "c2");
+    assert_eq!(page.calls[1].call_id, "c1");
+    assert!(page.next_before.is_some());
+    let older = store.history(bee::evidence::ReceiptFilter {
+        before: page.next_before,
+        limit: 2,
+        ..Default::default()
+    });
+    assert_eq!(older.calls.len(), 1);
+    assert_eq!(older.calls[0].call_id, "c0");
+    assert_eq!(older.calls[0].id, ids[0]);
+    assert_eq!(older.next_before, None);
+
+    let found = store.history(bee::evidence::ReceiptFilter {
+        search: Some("FIRST.LOG".into()),
+        ..Default::default()
+    });
+    assert_eq!(found.total, 1);
+    assert_eq!(found.calls[0].call_id, "c0");
+    let by_call = store.history(bee::evidence::ReceiptFilter {
+        call_id: Some("c1".into()),
+        ..Default::default()
+    });
+    assert_eq!(by_call.calls[0].tool, "read_file");
+    let serialized = serde_json::to_string(&page).unwrap();
+    assert!(!serialized.contains("secret-body"), "{serialized}");
+    assert!(serialized.contains("git status"), "{serialized}");
+
+    // The public tool exposes the same bounded projection, and its schema no longer requires id.
+    let mut registry = ToolRegistry::new();
+    registry.enable_evidence(store.clone());
+    let schema = registry.schema_for("receipt_get").unwrap();
+    assert!(schema.parameters["required"].is_null());
+    let listed = registry
+        .execute(
+            &identified("history", "receipt_get", json!({})),
+            &Sandbox::host(Vec::new()),
+        )
+        .await;
+    assert!(!listed.is_error, "{}", listed.content);
+    let body = listed
+        .content
+        .split_once('\n')
+        .map_or(listed.content.as_str(), |(_, body)| body);
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert!(parsed["calls"].as_array().unwrap().len() >= 3);
+
+    // A separately constructed reviewer gets no session history merely by sharing the directory.
+    let reviewer = EvidenceStore::new(root.path().join("evidence"), "reviewer");
+    assert_eq!(reviewer.history(Default::default()).total, 0);
+    assert_eq!(reviewer.get(&ids[0]).unwrap().call_id, "c0");
+
+    // Reattaching the owning durable session lazily rebuilds metadata from committed receipts.
+    let session = bee::session::durable::SessionId(store.session_id().to_string());
+    let reattached = EvidenceStore::for_session(root.path().join("evidence"), &session).unwrap();
+    reattached.admit_committed(&ids);
+    let restored = reattached.history(Default::default());
+    assert_eq!(restored.total, 3);
+    assert_eq!(restored.calls[0].call_id, "c2");
+}

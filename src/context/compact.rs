@@ -12,14 +12,19 @@
 
 use crate::call::CallOutcome;
 use crate::provider::{Conversation, Message, Provenance, ToolCall};
+use serde::{Deserialize, Serialize};
 
 use super::budget;
 
 /// The most denials a stub lists before "and N more".
 pub const MAX_DENIALS: usize = 5;
+/// The original result prefix retained for a later summary call. Captured when the call completes,
+/// before output capping or any compaction can replace it.
+pub const RESULT_PREVIEW_BYTES: usize = 2048;
 
 /// How a call ended, as a stub states it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NoteOutcome {
     Ok,
     Error,
@@ -44,7 +49,8 @@ impl NoteOutcome {
 
 /// What a stub needs to know about a call, recorded when its result is pushed (R5): the message
 /// itself carries no audit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CallNote {
     pub tool: String,
     pub args_short: String,
@@ -57,6 +63,9 @@ pub struct CallNote {
     /// For a `task` call, the report's first line (`subagent 'x' — CUT SHORT: …`): how the
     /// subagent ended must outlive its report, or an elided cut-short reads as a bare error (#201).
     pub headline: Option<String>,
+    /// Original result prefix for the summary model. The live conversation may later be capped or
+    /// elided, but that must not starve the summarizer of the evidence it is meant to retain.
+    pub result_preview: String,
 }
 
 impl CallNote {
@@ -108,6 +117,7 @@ impl CallNote {
             headline: (call.name == "task")
                 .then(|| headline(&result.content))
                 .flatten(),
+            result_preview: result_preview(&result.content),
         }
     }
 
@@ -121,6 +131,7 @@ impl CallNote {
             denials: Vec::new(),
             receipt: None,
             headline: None,
+            result_preview: String::new(),
         }
     }
 
@@ -144,6 +155,7 @@ impl CallNote {
             denials: Vec::new(),
             receipt: receipt_in(content),
             headline: (name == "task").then(|| headline(content)).flatten(),
+            result_preview: result_preview(content),
         }
     }
 
@@ -175,6 +187,10 @@ impl CallNote {
             self.original_bytes
         )
     }
+}
+
+fn result_preview(content: &str) -> String {
+    content[..content.floor_char_boundary(RESULT_PREVIEW_BYTES)].to_string()
 }
 
 /// The most bytes of a report's first line a stub keeps.

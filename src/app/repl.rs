@@ -312,7 +312,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         provider_window: cfg.provider.context_window,
         max_tokens: cfg.provider.max_tokens,
     };
-    let context = match bee::context::ContextManager::for_session(
+    let mut context = match bee::context::ContextManager::for_session(
         &context_inputs,
         None,
         session.model.id(),
@@ -450,7 +450,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
     }
     let policy_label = policy_label(&cfg, enforcement);
 
-    let history = match finalize_history(
+    let mut history = match finalize_history(
         ordinary_history_mode,
         preloaded_history,
         &cwd,
@@ -465,6 +465,19 @@ async fn repl(args: ReplArgs) -> ExitCode {
             return ExitCode::from(EX_IOERR);
         }
     };
+
+    // A resumed or forked record knows which of its head messages bee inserted; without that the next
+    // compaction would treat an old summary as an ordinary turn.
+    if let Some(h) = history.as_mut() {
+        if let Some(snapshot) = h.initial_compaction.take() {
+            if let Err(e) = context.restore_compaction(snapshot, &h.initial_messages) {
+                h.startup_notices.push(format!(
+                    "session notice: compaction state not restored ({e}); earlier summaries will \
+                     compact as ordinary turns"
+                ));
+            }
+        }
+    }
 
     let snapshots = if args.snapshots || cfg.snapshots {
         #[cfg(feature = "durable-sessions")]
@@ -981,6 +994,7 @@ mod tests {
                     text: "diverged".into(),
                     attachments: Vec::new(),
                 }],
+                None,
                 &new_ctx,
             )
             .unwrap();

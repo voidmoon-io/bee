@@ -303,6 +303,12 @@ pub struct App {
     pub dock_zoom: bool,
     /// Call card numbers (`#n`) currently expanded inline in the chat transcript (`e` in Chat focus).
     pub expanded_calls: std::collections::HashSet<usize>,
+    /// Currently focused Micro-Wax Comb brick (`#n`), peeked inline below the turn's comb (`←`/`→` or click).
+    pub selected_call: Option<usize>,
+    /// Screen hitboxes for Micro-Wax Comb bricks captured by the latest draw pass for click-to-peek.
+    pub comb_hits: Vec<super::comb::CombHit>,
+    /// Animation phase for running Micro-Wax bricks (advances on tick while tools are in flight).
+    pub comb_tick: u64,
     /// Bounded queue of operator interactions with dock panels (`UiEvent`, capped at 8).
     pub ui_events: std::collections::VecDeque<UiEvent>,
     /// Dock panel hitboxes captured by the latest draw pass for mouse clicks.
@@ -387,6 +393,9 @@ impl App {
             palette: None,
             dock_zoom: false,
             expanded_calls: std::collections::HashSet::new(),
+            selected_call: None,
+            comb_hits: Vec::new(),
+            comb_tick: 0,
             ui_events: std::collections::VecDeque::new(),
             dock_hits: Vec::new(),
             ui_prefs: super::layout_store::UiLayoutPrefs::default(),
@@ -471,19 +480,71 @@ impl App {
         lines
     }
 
-    /// Toggle inline detail expansion for the most recent tool call card in the transcript.
+    /// Toggle inline detail expansion for the focused comb cell (or the most recent tool call card
+    /// when no cell is selected).
     pub(crate) fn toggle_latest_call_expanded(&mut self) {
-        if let Some(num) = self
-            .chat
-            .iter()
-            .rev()
-            .find_map(|m| (m.role == Role::Tool).then_some(m.call_number).flatten())
-        {
+        let target = self.selected_call.or_else(|| {
+            self.chat
+                .iter()
+                .rev()
+                .find_map(|m| (m.role == Role::Tool).then_some(m.call_number).flatten())
+        });
+        if let Some(num) = target {
             if !self.expanded_calls.remove(&num) {
                 self.expanded_calls.insert(num);
                 self.chat_cues.push(ChatCue::CardExpand(num));
             }
         }
+    }
+
+    /// Flip between Quiet/Comb (status-only comb + failures) and Verbose/Code (comb + code ran).
+    pub fn toggle_call_verbosity(&mut self) {
+        let next = self.verbosity().toggle();
+        self.verbosity.store(next.to_u8(), Ordering::SeqCst);
+        let label = if next == Verbosity::Verbose {
+            "call view: code (verbose)"
+        } else {
+            "call view: quiet comb"
+        };
+        self.copy_notice = Some((label.to_string(), Instant::now()));
+    }
+
+    /// Step [`App::selected_call`] backward (`delta < 0`) or forward (`delta > 0`) across top-level
+    /// tool calls in the transcript.
+    pub(crate) fn step_selected_call(&mut self, delta: isize) {
+        let mut ordered: Vec<usize> = Vec::new();
+        for msg in &self.chat {
+            if msg.role == Role::Tool && msg.parent.is_none() {
+                if let Some(n) = msg.call_number {
+                    if !ordered.contains(&n) {
+                        ordered.push(n);
+                    }
+                }
+            }
+        }
+        if ordered.is_empty() {
+            self.selected_call = None;
+            return;
+        }
+        let next = match self
+            .selected_call
+            .and_then(|cur| ordered.iter().position(|&n| n == cur))
+        {
+            Some(idx) => {
+                let len = ordered.len() as isize;
+                let wrapped = (idx as isize + delta).rem_euclid(len) as usize;
+                ordered[wrapped]
+            }
+            None => {
+                if delta < 0 {
+                    *ordered.last().expect("non-empty")
+                } else {
+                    ordered[0]
+                }
+            }
+        };
+        self.selected_call = Some(next);
+        self.chat_cues.push(ChatCue::CardExpand(next));
     }
 
     fn open_help(&mut self) {
@@ -677,9 +738,7 @@ impl App {
                 }
             }
             PaletteAction::CycleVerbosity => {
-                let next = self.verbosity().toggle();
-                self.verbosity.store(next.to_u8(), Ordering::Relaxed);
-                self.copy_notice = Some((format!("verbosity: {}", next.as_str()), Instant::now()));
+                self.toggle_call_verbosity();
             }
             PaletteAction::ToggleMouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
@@ -1054,6 +1113,25 @@ impl App {
             }
             return;
         }
+        // Check Micro-Wax Comb brick hitboxes: single-click peeks that call inline (click again to close).
+        if let Some(hit) = self
+            .comb_hits
+            .iter()
+            .find(|h| {
+                col >= h.area.x && col < h.area.right() && row >= h.area.y && row < h.area.bottom()
+            })
+            .cloned()
+        {
+            self.selection = None;
+            self.click_tracker = None;
+            if self.selected_call == Some(hit.call_number) {
+                self.selected_call = None;
+            } else {
+                self.selected_call = Some(hit.call_number);
+                self.chat_cues.push(ChatCue::CardExpand(hit.call_number));
+            }
+            return;
+        }
         let Some(pos) = self.chat_viewport.hit_test(col, row) else {
             self.selection = None;
             self.click_tracker = None;
@@ -1253,7 +1331,12 @@ pub fn update(app: &mut App, msg: Message) {
         Message::MouseDown(col, row) => app.mouse_down_at(col, row, Instant::now()),
         Message::MouseDrag(col, row) => app.mouse_drag(col, row),
         Message::MouseUp(col, row) => app.mouse_up(col, row),
-        Message::Tick | Message::Suspend | Message::Resume => {}
+        Message::Tick => {
+            if app.running_tools() > 0 && app.visual.animations {
+                app.comb_tick = app.comb_tick.wrapping_add(1);
+            }
+        }
+        Message::Suspend | Message::Resume => {}
         Message::Key(key) => handle_key(app, key),
         Message::Session(ev) => handle_session(app, *ev),
     }
@@ -1371,6 +1454,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             // Emacs kill-to-line-end when the operator is editing a line).
             KeyCode::Char('k') if app.focus != Focus::Input || app.input.text().is_empty() => {
                 app.open_palette();
+                return;
+            }
+            // Ctrl+O toggles call view between Quiet (Micro-Wax comb + status) and Code (code ran)
+            // from any focus so the operator can inspect or fold code mid-turn without switching panes.
+            KeyCode::Char('o') => {
+                app.toggle_call_verbosity();
                 return;
             }
             _ => {}
@@ -1525,6 +1614,9 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('?') => app.open_help(),
         KeyCode::Char(':') => app.open_palette(),
         KeyCode::Char('e') => app.toggle_latest_call_expanded(),
+        KeyCode::Char('v') => app.toggle_call_verbosity(),
+        KeyCode::Left | KeyCode::Char('h') => app.step_selected_call(-1),
+        KeyCode::Right | KeyCode::Char('l') => app.step_selected_call(1),
         // Toggle the panel overlay (single-pane layouts, US3 T036). Bound in chat focus so `p` stays
         // an ordinary character while typing — the contract's "any" context, minus the input line.
         // Opening it moves focus to the panels: the overlay is what the operator just asked to
@@ -1557,8 +1649,9 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
             app.selection = None;
             app.click_tracker = None;
         }
-        // Esc closes the overlay first, then cancels an in-flight turn if one is running.
+        // Esc closes the overlay first, then clears a comb peek, then cancels an in-flight turn.
         KeyCode::Esc if app.panels_visible => app.panels_visible = false,
+        KeyCode::Esc if app.selected_call.is_some() => app.selected_call = None,
         KeyCode::Esc if app.exchange_running => app.cancel_requested = true,
         KeyCode::Char('i') | KeyCode::Enter => app.set_focus(Focus::Input),
         KeyCode::Char('g') => {
@@ -1658,7 +1751,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 .lock()
                 .expect("call ledger")
                 .record_event(event.clone(), None);
-            let card_lines = render_call_card(number, &event, None, app.verbosity());
+            let card_lines = render_call_card(number, &event, None, Verbosity::Normal);
             let mut body_cards = Vec::new();
             let mut denial_parts = Vec::new();
             for line in card_lines {
@@ -1763,7 +1856,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 },
                 outcome: CallOutcome::Running,
             };
-            let card_lines = render_call_card(number, &event, None, app.verbosity());
+            let card_lines = render_call_card(number, &event, None, Verbosity::Normal);
             if !card_lines.is_empty() {
                 let first_in_turn = !app.chat.iter().any(|m| m.turn == Some(turn));
                 let mut row = ChatMessage::call_card(card_lines);
@@ -1856,7 +1949,7 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 .lock()
                 .expect("call ledger")
                 .finish_plain(inv, &name, &args, *result, audit, dur);
-            let card_lines = render_call_card(number, &event, dur, app.verbosity());
+            let card_lines = render_call_card(number, &event, dur, Verbosity::Normal);
             let mut body_cards = Vec::new();
             let mut denial_parts = Vec::new();
             for line in card_lines {
@@ -2052,6 +2145,9 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             app.pending_tool_calls.clear();
             app.effects.cancel_chat();
             app.chat_cues.clear();
+            app.selected_call = None;
+            app.expanded_calls.clear();
+            app.comb_hits.clear();
             app.status_indicator = None;
             app.plan = None;
             app.status_state = None;

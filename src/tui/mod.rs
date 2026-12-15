@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod chat;
+pub mod comb;
 pub mod effects;
 // The TUI's event sink: the shared turn loop's output as a stream of events (008, moved from
 // `bee::session` by 024 so that name can hold the Session builder).

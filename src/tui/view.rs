@@ -41,10 +41,12 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     if app.layout_mode == LayoutMode::TooSmall {
         app.mascot_visible = false;
         app.dock_hits.clear();
+        app.comb_hits.clear();
         too_small(frame, area);
         return;
     }
     app.dock_hits.clear();
+    app.comb_hits.clear();
 
     // status rail (identity + telemetry, 2 rows) · chat (fill) · input (grows with its text,
     // bordered) · footer (1). The rail is fixed-height so the chat pane does not shift when a
@@ -326,6 +328,18 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
             format!("  {}", app.model_id),
             surface_style(ThemeRole::Text),
         ));
+    }
+    // Live call-view mode pill (`QUIET ^O` vs `CODE ^O`) so the operator always sees whether
+    // turns show the compact Micro-Wax comb or expanded code blocks.
+    if area.width >= 56 {
+        let (mode_label, mode_role) =
+            if app.verbosity() == crate::repl::presentation::Verbosity::Verbose {
+                (" CODE ^O ", ThemeRole::Accent)
+            } else {
+                (" QUIET ^O ", ThemeRole::Dim)
+            };
+        left.push(Span::styled("  ", surface_style(ThemeRole::Dim)));
+        left.push(Span::styled(mode_label, pill_style(mode_role)));
     }
     if let Some(plan_summary) = app.plan.as_ref().and_then(|p| p.compact_status_line()) {
         left.push(Span::styled("  ", surface_style(ThemeRole::Dim)));
@@ -634,12 +648,28 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
         ]
     } else {
         let show_p = !app.panels.is_empty() && app.layout_mode == LayoutMode::SinglePane;
-        let mut parts: Vec<(&str, &str)> = vec![
-            ("Enter", "send"),
-            ("↑↓/PgUp·Dn", "scroll"),
-            ("Tab", "focus"),
-            ("^K", "palette"),
-        ];
+        let mode_verb = if app.verbosity() == crate::repl::presentation::Verbosity::Verbose {
+            "quiet"
+        } else {
+            "code"
+        };
+        let mut parts: Vec<(&str, &str)> = if app.focus == Focus::Chat {
+            vec![
+                ("←→", "cell"),
+                ("e", "peek"),
+                ("^O", mode_verb),
+                ("Tab", "focus"),
+                ("^K", "palette"),
+            ]
+        } else {
+            vec![
+                ("Enter", "send"),
+                ("↑↓/PgUp·Dn", "scroll"),
+                ("^O", mode_verb),
+                ("Tab", "focus"),
+                ("^K", "palette"),
+            ]
+        };
         if show_p {
             parts.push(("p", "panels"));
         }
@@ -692,7 +722,8 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
             + parts.len().saturating_sub(1) * 3
     };
     for droppable in [
-        "palette", "pin", "ask", "zoom", "yank", "scroll", "select", "collapse", "focus",
+        "palette", "pin", "ask", "zoom", "yank", "scroll", "select", "collapse", "cell", "peek",
+        "code", "quiet", "focus",
     ] {
         if hint_len(&parts) <= width {
             break;
@@ -811,6 +842,9 @@ enum RowTag {
 enum Item<'a> {
     Line(Line<'static>),
     Tagged(Line<'static>, RowTag),
+    /// One row of a B3 Micro-Wax Comb inside a turn box, carrying per-brick `(inner_x, w, call_number)`
+    /// hit offsets so mouse clicks and `card_land` effects target exact bricks.
+    CombRow(Line<'static>, Vec<(u16, u16, usize)>),
     /// A row already rendered and cached on the message (010) — borrowed, not re-parsed.
     Cached(&'a Line<'static>),
     /// An inline widget, the number of rows it occupies, and its optional effect.
@@ -821,7 +855,7 @@ enum Item<'a> {
 impl Item<'_> {
     fn height(&self) -> u16 {
         match self {
-            Item::Line(_) | Item::Tagged(_, _) | Item::Cached(_) => 1,
+            Item::Line(_) | Item::Tagged(_, _) | Item::CombRow(_, _) | Item::Cached(_) => 1,
             Item::Widget(_, h, _) => *h,
             Item::Mascot => crate::viz::bee::idle_frame(std::time::Duration::ZERO)
                 .0
@@ -890,6 +924,7 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         std::collections::HashMap::new();
     let mut divider_rects: std::collections::HashMap<usize, Rect> =
         std::collections::HashMap::new();
+    let mut comb_hits: Vec<super::comb::CombHit> = Vec::new();
     let mut mascot_rect: Option<Rect> = None;
 
     let mut y = 0usize; // absolute row index within the whole flow
@@ -911,6 +946,30 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                             Paragraph::new(l.clone()),
                             Rect::new(area.x, draw_y, area.width, 1),
                         );
+                    }
+                }
+                Item::CombRow(l, bricks) => {
+                    if avail > 0 {
+                        frame.render_widget(
+                            Paragraph::new(l.clone()),
+                            Rect::new(area.x, draw_y, area.width, 1),
+                        );
+                        // Box left border is `"│ "` (2 cols). Record screen rects for click-to-peek
+                        // and per-brick `card_land` animation.
+                        for &(inner_x, brick_w, call_number) in bricks {
+                            let x = area.x.saturating_add(2).saturating_add(inner_x);
+                            if x < area.right() {
+                                let w = brick_w.min(area.right().saturating_sub(x));
+                                if w > 0 {
+                                    let rect = Rect::new(x, draw_y, w, 1);
+                                    comb_hits.push(super::comb::CombHit {
+                                        area: rect,
+                                        call_number,
+                                    });
+                                    card_head_rects.entry(call_number).or_insert(rect);
+                                }
+                            }
+                        }
                     }
                 }
                 Item::Tagged(l, tag) => {
@@ -1016,6 +1075,7 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     }
 
     // Record the rendered chat geometry so mouse clicks/drags map to exact chat-flow rows.
+    app.comb_hits = comb_hits;
     app.chat_viewport = ChatViewport {
         area,
         top,
@@ -1146,6 +1206,7 @@ struct TurnSummary {
 
 fn turn_summaries(app: &App) -> std::collections::HashMap<u32, TurnSummary> {
     let mut out: std::collections::HashMap<u32, TurnSummary> = std::collections::HashMap::new();
+    let ledger = app.calls.lock().ok();
     for msg in &app.chat {
         let Some(turn) = msg.turn else { continue };
         if msg.role != Role::Tool || msg.call_number.is_none() {
@@ -1153,13 +1214,26 @@ fn turn_summaries(app: &App) -> std::collections::HashMap<u32, TurnSummary> {
         }
         let entry = out.entry(turn).or_default();
         entry.calls += 1;
-        if msg.card_lines.iter().any(|line| {
-            matches!(
-                line.kind,
-                crate::repl::presentation::CardLineKind::Error
-                    | crate::repl::presentation::CardLineKind::Denial
-            )
-        }) {
+        let is_failed = msg
+            .call_number
+            .and_then(|n| ledger.as_deref()?.get(n))
+            .map(|card| match &card.event.outcome {
+                crate::repl::presentation::CallOutcome::Unresolved { .. } => true,
+                crate::repl::presentation::CallOutcome::Completed { result, audit } => {
+                    result.is_error || audit.iter().any(|ev| ev.decision == "denied")
+                }
+                crate::repl::presentation::CallOutcome::Running => false,
+            })
+            .unwrap_or_else(|| {
+                msg.card_lines.iter().any(|line| {
+                    matches!(
+                        line.kind,
+                        crate::repl::presentation::CardLineKind::Error
+                            | crate::repl::presentation::CardLineKind::Denial
+                    )
+                })
+            });
+        if is_failed {
             entry.failed += 1;
         }
     }
@@ -1416,102 +1490,222 @@ fn context_divider_line(text: &str, width: u16) -> Line<'static> {
     ])
 }
 
-/// True when `msg` is a compact single-line successful call card eligible for run collapsing.
-fn is_collapsible_success(app: &App, msg: &super::chat::ChatMessage) -> bool {
-    msg.role == Role::Tool
-        && msg.turn.is_some()
-        && msg.tool_name.is_some()
-        && msg.card_lines.len() == 1
-        && msg.card_lines[0].kind == crate::repl::presentation::CardLineKind::Success
-        && msg
-            .call_number
-            .is_none_or(|n| !app.expanded_calls.contains(&n))
-}
-
 /// Lay the chat out into row-units (see [`Item`]). Text wraps to the pane width; widgets get their
 /// natural rendered height, capped so one chart can't fill the pane.
 fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
+    use super::comb::{
+        collect_turn_cells, detail_lines_for_call, layout_comb_rows, CombStatus, ToolCategory,
+    };
+    use crate::repl::presentation::Verbosity;
+
     let mut out: Vec<Item<'_>> = Vec::new();
     let wrap_w = width.max(8) as usize;
     let turns = turn_summaries(app);
-    let mut active_turn: Option<u32> = None;
     let mut opened_turns: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let msg_count = app.chat.len();
-    let collapse_enabled = app.verbosity() != crate::repl::presentation::Verbosity::Verbose;
+    let verbosity = app.verbosity();
     let mut idx = 0usize;
     while idx < msg_count {
         let msg = &app.chat[idx];
-        // Group tool cards by their exchange under a vertical rail.
+        // Group consecutive messages belonging to the same turn into a closed turn card box
+        // topped by the B3 Micro-Wax Comb.
         if let Some(turn) = msg.turn {
-            if active_turn != Some(turn) {
-                let summary = turns.get(&turn).copied().unwrap_or_default();
-                let continued = !opened_turns.insert(turn);
-                out.push(Item::Tagged(
-                    turn_header_line(turn, summary, continued, width),
-                    RowTag::TurnHeader(turn),
-                ));
-                active_turn = Some(turn);
+            let mut turn_end = idx + 1;
+            while turn_end < msg_count && app.chat[turn_end].turn == Some(turn) {
+                turn_end += 1;
             }
-        } else {
-            active_turn = None;
-        }
-        // Collapse ≥3 consecutive successful single-line cards of the same tool in the same turn.
-        if collapse_enabled && is_collapsible_success(app, msg) {
-            let mut end = idx + 1;
-            while end < msg_count
-                && is_collapsible_success(app, &app.chat[end])
-                && app.chat[end].turn == msg.turn
-                && app.chat[end].tool_name == msg.tool_name
-            {
-                end += 1;
+            let summary = turns.get(&turn).copied().unwrap_or_default();
+            let continued = !opened_turns.insert(turn);
+            out.push(Item::Tagged(
+                turn_header_line(turn, summary, continued, width),
+                RowTag::TurnHeader(turn),
+            ));
+
+            let inner_w = card_inner_width(width);
+            // Lock once per turn block and release before pushing anything that could re-enter.
+            let (cells, details_by_call) = {
+                let ledger_guard = app.calls.lock().ok();
+                let ledger = ledger_guard.as_deref();
+                let cells = collect_turn_cells(&app.chat, idx..turn_end, ledger);
+                let mut per_call: Vec<(
+                    usize,
+                    Option<crate::repl::presentation::CardHead>,
+                    Vec<super::comb::DetailRow>,
+                    bool,
+                )> = Vec::new();
+                for cell in &cells {
+                    let is_selected = app.selected_call == Some(cell.call_number);
+                    let is_expanded = app.expanded_calls.contains(&cell.call_number);
+                    let show_detail = match verbosity {
+                        Verbosity::Verbose => {
+                            ToolCategory::shows_code_in_verbose(&cell.tool_name)
+                                || cell.status.is_alarm()
+                                || is_selected
+                                || is_expanded
+                        }
+                        Verbosity::Normal => {
+                            cell.status.is_alarm()
+                                || cell.status == CombStatus::Running
+                                || is_selected
+                                || is_expanded
+                        }
+                        Verbosity::Quiet => cell.status.is_alarm() || is_selected || is_expanded,
+                    };
+                    if !show_detail {
+                        continue;
+                    }
+                    let include_passive = is_selected || is_expanded;
+                    let head = ledger
+                        .and_then(|l| l.get(cell.call_number))
+                        .and_then(|card| {
+                            crate::repl::presentation::card_head(
+                                cell.call_number,
+                                &card.event,
+                                card.duration,
+                            )
+                        });
+                    let detail_rows = ledger
+                        .map(|l| {
+                            detail_lines_for_call(
+                                cell.call_number,
+                                &cell.children,
+                                l,
+                                inner_w,
+                                include_passive,
+                            )
+                        })
+                        .unwrap_or_default();
+                    per_call.push((
+                        cell.call_number,
+                        head,
+                        detail_rows,
+                        is_selected || is_expanded,
+                    ));
+                }
+                (cells, per_call)
+            };
+
+            // 1. Render the B3 Micro-Wax Comb rows at the top of the turn box.
+            let comb_rows = layout_comb_rows(
+                &cells,
+                inner_w,
+                app.selected_call,
+                app.comb_tick,
+                app.visual.animations,
+            );
+            for crow in comb_rows {
+                out.push(Item::CombRow(boxed_row(crow.spans, width), crow.bricks));
             }
-            let run_len = end - idx;
-            if run_len >= 3 {
-                let tool = crate::safe_text::safe_line(msg.tool_name.as_deref().unwrap_or("tool"));
-                let first_num = msg.call_number.unwrap_or(0);
-                let last_num = app.chat[end - 1].call_number.unwrap_or(first_num);
-                let range = if first_num > 0 && last_num > first_num {
-                    format!("  #{first_num}..#{last_num}")
-                } else {
-                    String::new()
-                };
-                let inner = card_inner_width(width);
-                let head = format!("{} ", glyph::CHECK);
-                let label = clip_cols(&format!("{tool} ×{run_len}"), inner.saturating_sub(2));
-                let tail_w = inner.saturating_sub(2 + cols(&label));
-                let collapsed_line = boxed_row(
-                    vec![
-                        Span::styled(head, role_style_bold(ThemeRole::Success)),
-                        Span::styled(label, role_style_bold(ThemeRole::Text)),
-                        Span::styled(
-                            clip_cols(&format!("{range}  (e to expand)"), tail_w),
-                            dim_style(),
-                        ),
-                    ],
-                    width,
-                );
-                if last_num > 0 {
+
+            // 2. Render expanded / code / alarm / running call blocks below the comb.
+            let mut rendered_calls: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            for (call_number, head, detail_rows, is_inspected) in details_by_call {
+                rendered_calls.insert(call_number);
+                let cell = cells.iter().find(|c| c.call_number == call_number);
+                let chat_msg = cell.map(|c| &app.chat[c.chat_index]);
+
+                if let Some(head) = &head {
+                    let spans = card_head_spans(head, inner_w);
                     out.push(Item::Tagged(
-                        collapsed_line,
+                        boxed_row(spans, width),
                         RowTag::CardHead {
-                            call_number: last_num,
+                            call_number,
                             boxed: true,
                         },
                     ));
-                } else {
-                    out.push(Item::Line(collapsed_line));
+                    for dr in detail_rows {
+                        let line = boxed_row(dr.spans, width);
+                        if is_inspected {
+                            out.push(Item::Tagged(
+                                line,
+                                RowTag::CardDetail {
+                                    call_number,
+                                    boxed: true,
+                                },
+                            ));
+                        } else {
+                            out.push(Item::Line(line));
+                        }
+                    }
+                    // For a running call in Normal mode, also show live streaming output tail.
+                    if verbosity != Verbosity::Quiet {
+                        if let Some(m) = chat_msg {
+                            if cell.is_some_and(|c| c.status == CombStatus::Running) {
+                                for cl in m.card_lines.iter().filter(|l| {
+                                    l.kind == crate::repl::presentation::CardLineKind::Preview
+                                }) {
+                                    let style = card_line_style(cl.kind);
+                                    for wl in textwrap::wrap(&cl.text, inner_w) {
+                                        out.push(Item::Line(boxed_row(
+                                            vec![Span::styled(wl.into_owned(), style)],
+                                            width,
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(m) = chat_msg {
+                    // Synthetic test card not backed by CallLedger: render its pre-baked lines.
+                    for (line_idx, cl) in m.card_lines.iter().enumerate() {
+                        let style = card_line_style(cl.kind);
+                        for (wrap_idx, wl) in
+                            textwrap::wrap(&cl.text, inner_w).into_iter().enumerate()
+                        {
+                            let line = boxed_row(vec![Span::styled(wl.into_owned(), style)], width);
+                            if line_idx == 0 && wrap_idx == 0 {
+                                out.push(Item::Tagged(
+                                    line,
+                                    RowTag::CardHead {
+                                        call_number,
+                                        boxed: true,
+                                    },
+                                ));
+                            } else if is_inspected {
+                                out.push(Item::Tagged(
+                                    line,
+                                    RowTag::CardDetail {
+                                        call_number,
+                                        boxed: true,
+                                    },
+                                ));
+                            } else {
+                                out.push(Item::Line(line));
+                            }
+                        }
+                    }
                 }
-                let next_turn = app.chat.get(end).and_then(|m| m.turn);
-                if end == msg_count || next_turn != msg.turn {
-                    out.push(Item::Line(turn_footer_line(width)));
-                    out.push(Item::Line(Line::raw("")));
-                    active_turn = None;
-                }
-                idx = end;
-                continue;
             }
+
+            // 3. Render any standalone non-tool messages inside the turn (e.g. ungrouped Alert
+            //    denial lines or nameless plain tool cards without a call_number).
+            for m in &app.chat[idx..turn_end] {
+                if m.role == Role::Tool && m.call_number.is_some() {
+                    continue;
+                }
+                if m.role == Role::Alert
+                    && m.call_number.is_some_and(|n| rendered_calls.contains(&n))
+                {
+                    // Already surfaced inline under the call's detail block via its audit trail.
+                    continue;
+                }
+                if let Body::Text(t) = &m.body {
+                    let style = line_style(m.role);
+                    for wl in textwrap::wrap(t, inner_w.max(4)) {
+                        out.push(Item::Line(boxed_row(
+                            vec![Span::styled(wl.into_owned(), style)],
+                            width,
+                        )));
+                    }
+                }
+            }
+
+            out.push(Item::Line(turn_footer_line(width)));
+            out.push(Item::Line(Line::raw("")));
+            idx = turn_end;
+            continue;
         }
-        let next_turn = app.chat.get(idx + 1).and_then(|m| m.turn);
         // Markdown, already rendered by the refresh pass — borrowed rather than rebuilt.
         if let Some(lines) = msg.cached_markdown(width) {
             out.extend(lines.iter().map(Item::Cached));
@@ -1540,7 +1734,6 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
             idx += 1;
             continue;
         }
-        let in_turn_group = msg.turn.is_some();
         match &msg.body {
             // Finished assistant prose renders as markdown (010): the model writes it either way, so
             // showing it raw just litters the pane with `#` and `**`. Still-streaming prose stays
@@ -1562,13 +1755,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 );
             }
             Body::Text(_) if !msg.card_lines.is_empty() => {
-                let body_w = if in_turn_group {
-                    card_inner_width(width)
-                } else {
-                    wrap_w.max(4)
-                };
-                // The first line of a numbered call is drawn from its structured head (styled
-                // parts, fitted to one row); the plain text is the fallback for everything else.
+                let body_w = wrap_w.max(4);
                 let head = msg
                     .call_number
                     .filter(|_| {
@@ -1580,8 +1767,6 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         )
                     })
                     .and_then(|n| {
-                        // Locked per card and released at once: `expanded_detail_lines` below
-                        // takes the same lock, and a std `Mutex` is not re-entrant.
                         let ledger = app.calls.lock().ok()?;
                         let card = ledger.get(n)?;
                         crate::repl::presentation::card_head(n, &card.event, card.duration)
@@ -1589,17 +1774,13 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 let skip = usize::from(head.is_some());
                 if let Some(head) = &head {
                     let spans = card_head_spans(head, body_w);
-                    let line = if in_turn_group {
-                        boxed_row(spans, width)
-                    } else {
-                        Line::from(spans)
-                    };
+                    let line = Line::from(spans);
                     if let Some(call_number) = msg.call_number {
                         out.push(Item::Tagged(
                             line,
                             RowTag::CardHead {
                                 call_number,
-                                boxed: in_turn_group,
+                                boxed: false,
                             },
                         ));
                     } else {
@@ -1612,18 +1793,14 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         .into_iter()
                         .enumerate()
                     {
-                        let line = if in_turn_group {
-                            boxed_row(vec![Span::styled(wl.into_owned(), style)], width)
-                        } else {
-                            Line::styled(wl.into_owned(), style)
-                        };
+                        let line = Line::styled(wl.into_owned(), style);
                         if skip == 0 && line_idx == 0 && wrap_idx == 0 {
                             if let Some(call_number) = msg.call_number {
                                 out.push(Item::Tagged(
                                     line,
                                     RowTag::CardHead {
                                         call_number,
-                                        boxed: in_turn_group,
+                                        boxed: false,
                                     },
                                 ));
                                 continue;
@@ -1638,19 +1815,11 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                         let detail_w = body_w.saturating_sub(2).max(1);
                         for dl in expanded {
                             for wl in textwrap::wrap(&dl, detail_w) {
-                                let line = if in_turn_group {
-                                    boxed_row(
-                                        vec![Span::styled(format!("  {wl}"), dim_style())],
-                                        width,
-                                    )
-                                } else {
-                                    Line::styled(format!("  {wl}"), dim_style())
-                                };
                                 out.push(Item::Tagged(
-                                    line,
+                                    Line::styled(format!("  {wl}"), dim_style()),
                                     RowTag::CardDetail {
                                         call_number: num,
-                                        boxed: in_turn_group,
+                                        boxed: false,
                                     },
                                 ));
                             }
@@ -1658,9 +1827,7 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                     }
                 }
             }
-            Body::Text(t)
-                if msg.role == Role::System && !in_turn_group && t.starts_with("context: ") =>
-            {
+            Body::Text(t) if msg.role == Role::System && t.starts_with("context: ") => {
                 out.push(Item::Tagged(
                     context_divider_line(t, width),
                     RowTag::ContextDivider(idx),
@@ -1673,24 +1840,19 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                 // one block. Everything else is unmarked — tool lines already carry ▸/✓/✗ from the
                 // reducer, and marking every row marks nothing.
                 let user = msg.role == Role::User;
-                let body_w = if in_turn_group {
-                    card_inner_width(width)
-                } else if user {
+                let body_w = if user {
                     wrap_w.saturating_sub(2)
                 } else {
                     wrap_w
                 };
                 for (i, wl) in textwrap::wrap(t, body_w.max(4)).into_iter().enumerate() {
-                    let line = match (user, in_turn_group, i) {
-                        (true, _, 0) => Line::from(vec![
+                    let line = match (user, i) {
+                        (true, 0) => Line::from(vec![
                             Span::styled("❯ ", role_style(ThemeRole::Accent)),
                             Span::styled(wl.into_owned(), style),
                         ]),
-                        (true, _, _) => {
+                        (true, _) => {
                             Line::from(vec![Span::raw("  "), Span::styled(wl.into_owned(), style)])
-                        }
-                        (false, true, _) => {
-                            boxed_row(vec![Span::styled(wl.into_owned(), style)], width)
                         }
                         _ => Line::styled(wl.into_owned(), style),
                     };
@@ -1703,17 +1865,6 @@ fn chat_items(app: &App, width: u16) -> Vec<Item<'_>> {
                     .clamp(1, MAX_INLINE_WIDGET_ROWS);
                 out.push(Item::Widget(spec, h, effect.as_ref()));
             }
-        }
-        // Keep sibling calls inside the same turn tight (no blank gap between them); close the
-        // rail cleanly once the turn group ends.
-        let continues_same_turn = in_turn_group && idx + 1 < msg_count && next_turn == msg.turn;
-        if continues_same_turn {
-            idx += 1;
-            continue;
-        }
-        if in_turn_group {
-            out.push(Item::Line(turn_footer_line(width)));
-            active_turn = None;
         }
         out.push(Item::Line(Line::raw(""))); // blank between messages
         idx += 1;
@@ -1732,7 +1883,9 @@ pub(crate) fn chat_row_buffer(app: &App, abs_row: usize) -> Option<Buffer> {
         let end = y.saturating_add(h);
         if abs_row >= y && abs_row < end {
             return match item {
-                Item::Line(l) | Item::Tagged(l, _) => Some(render_line_to_buffer(l, width)),
+                Item::Line(l) | Item::Tagged(l, _) | Item::CombRow(l, _) => {
+                    Some(render_line_to_buffer(l, width))
+                }
                 Item::Cached(l) => Some(render_line_to_buffer(l, width)),
                 Item::Widget(spec, wh, _) => {
                     let full = Rect::new(0, 0, width, (*wh).max(1));
@@ -1779,7 +1932,7 @@ pub(crate) fn extract_selection_text(app: &App, selection: ChatSelection) -> Str
         let first_r = y.max(start.row);
         let last_r = (item_end - 1).min(end.row);
         match item {
-            Item::Line(l) | Item::Tagged(l, _) => {
+            Item::Line(l) | Item::Tagged(l, _) | Item::CombRow(l, _) => {
                 let buf = render_line_to_buffer(l, width);
                 let col_start = if first_r == start.row { start.col } else { 0 };
                 let col_end = if first_r == end.row {
@@ -2278,29 +2431,24 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     let key_col = 13usize;
     let keys = [
         ("Enter", "send message (Shift+Enter: newline)"),
-        (
-            "↑ ↓  wheel",
-            "scroll the chat (or move within a multi-line input)",
-        ),
+        ("↑ ↓  wheel", "scroll chat / move in multi-line input"),
         ("Ctrl-P/N", "previous / next input history"),
-        ("PgUp PgDn", "page the chat"),
-        ("gg G", "top / bottom"),
+        ("PgUp/Dn gg G", "page chat · top / bottom"),
         ("Tab", "cycle focus (input · chat · dock)"),
         ("Ctrl-K  :", "open command palette (themes, dock, viz)"),
-        ("e", "chat focus: expand/collapse latest tool call"),
+        ("Ctrl-O  v", "toggle quiet Micro-Wax comb / verbose code"),
+        ("←→ click e", "step/click comb cell · expand call detail"),
         ("p", "toggle panel overlay (narrow layouts)"),
         ("j k h l 1-9", "dock focus: switch tab"),
         ("P  [ ]  a", "dock focus: pin · reorder · ask about panel"),
         ("z  Space  x", "dock focus: zoom · collapse · close"),
-        ("y", "yank selection or newest message (OSC 52)"),
+        ("y  m", "yank selection · toggle mouse capture"),
         (
             "drag / 2×·3×",
             "select & copy chat text (Shift+drag: native)",
         ),
-        ("m", "toggle mouse capture (native terminal select)"),
-        ("? Esc", "close this help"),
-        ("Esc  Ctrl-C", "while the agent works: cancel the turn"),
-        ("q  Ctrl-C", "quit (Ctrl-C twice while the agent works)"),
+        ("? Esc", "close help · clear peek · cancel turn"),
+        ("q  Ctrl-C", "quit (Ctrl-C twice while working)"),
         ("Ctrl-Z", "suspend (fg to resume)"),
     ];
     // No inner heading: the box's " help " title already names it, and two labels for one popup is
@@ -2688,11 +2836,30 @@ mod tests {
         edit.tool_name = Some("edit_file".into());
         app.chat.push(edit);
 
-        let out = render(&mut app, 90, 24);
-        assert!(out.contains("read_file ×4"), "run should collapse:\n{out}");
-        assert!(out.contains("#1..#4"), "range shown:\n{out}");
-        assert!(out.contains("- Constraint::Length(1),"), "diff del:\n{out}");
-        assert!(out.contains("+ Constraint::Length(2),"), "diff add:\n{out}");
+        // In default Quiet-Comb mode, all 5 calls pack into a 2-row staggered Micro-Wax comb.
+        let quiet = render(&mut app, 90, 24);
+        assert!(quiet.contains("░ rd⬡"), "read wax bricks:\n{quiet}");
+        assert!(quiet.contains("▓ ed⬢"), "edit wax brick:\n{quiet}");
+        assert!(
+            !quiet.contains("- Constraint::Length(1),"),
+            "quiet comb hides diff until toggled or peeked:\n{quiet}"
+        );
+
+        // Toggling to Code (Verbose) mode retroactively expands the edit diff inside the turn card.
+        app.toggle_call_verbosity();
+        let verbose = render(&mut app, 90, 24);
+        assert!(
+            verbose.contains("CODE ^O"),
+            "header reflects code mode:\n{verbose}"
+        );
+        assert!(
+            verbose.contains("- Constraint::Length(1),"),
+            "diff del:\n{verbose}"
+        );
+        assert!(
+            verbose.contains("+ Constraint::Length(2),"),
+            "diff add:\n{verbose}"
+        );
     }
 
     #[test]
@@ -2817,7 +2984,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_draws_as_a_closed_box_with_one_row_per_call() {
+    fn a_turn_draws_as_a_closed_box_with_micro_wax_comb_and_code_mode() {
         let mut app = App::new(80, 24);
         update(&mut app, crate::tui::message::Message::ExchangeStarted);
         let long = format!(
@@ -2841,39 +3008,35 @@ mod tests {
             receipt,
         );
 
-        let out = render(&mut app, 80, 24);
-        let lines: Vec<&str> = out.lines().collect();
-        let top = lines
-            .iter()
-            .position(|l| l.contains("╭─ turn 1"))
-            .expect(&out);
-        let bottom = top
-            + lines[top..]
-                .iter()
-                .position(|l| l.contains("╯"))
-                .expect(&out);
-        // Two calls, two rows: the long command is cut, not wrapped under the edge.
-        assert_eq!(bottom - top - 1, 2, "{out}");
-        let width = |l: &str| l.trim_end().chars().count();
-        for row in &lines[top..=bottom] {
-            assert_eq!(width(row), width(lines[top]), "ragged box edge:\n{out}");
-        }
-        assert!(lines[top].trim_end().ends_with('╮'), "{out}");
+        // Default Quiet-Comb mode: square closed box containing the 2 staggered Micro-Wax bricks.
+        assert_box_is_square(&mut app, 80, 24);
+        let quiet = render(&mut app, 80, 24);
+        assert!(quiet.contains("╭─ turn 1"), "{quiet}");
+        assert!(quiet.contains("▒ $ ⬣"), "bash wax brick:\n{quiet}");
+        assert!(quiet.contains("▒job⬢"), "job_kill wax brick:\n{quiet}");
         assert!(
-            lines[top + 1].contains("$ cargo test"),
-            "cd dropped, $ label:\n{out}"
+            !quiet.contains("Bee receipt"),
+            "receipt banner leaked:\n{quiet}"
         );
-        assert!(lines[top + 1].contains('…'), "{out}");
+        assert!(!quiet.contains('{'), "raw JSON leaked:\n{quiet}");
+
+        // Toggle to Code mode + peek call #2: styled heads and code ran appear inside a square box.
+        app.toggle_call_verbosity();
+        app.selected_call = Some(2);
+        assert_box_is_square(&mut app, 80, 24);
+        let code = render(&mut app, 80, 24);
         assert!(
-            lines[top + 2].contains("job_kill id=job-7"),
-            "key=value target:\n{out}"
+            code.contains("$ cargo test"),
+            "cd dropped, $ label in code mode:\n{code}"
         );
-        assert!(lines[top + 2].contains("killed job-7"), "{out}");
+        assert!(code.contains("┃ "), "guttered command block:\n{code}");
         assert!(
-            !out.contains("Bee receipt"),
-            "receipt banner leaked:\n{out}"
+            code.contains("job_kill id=job-7"),
+            "key=value target on peeked call:\n{code}"
         );
-        assert!(!out.contains('{'), "raw JSON leaked:\n{out}");
+        assert!(code.contains("killed job-7"), "{code}");
+        assert!(!code.contains("Bee receipt"), "receipt leaked:\n{code}");
+        assert!(!code.contains('{'), "raw JSON leaked:\n{code}");
     }
 
     #[test]
@@ -2946,10 +3109,81 @@ mod tests {
             serde_json::json!({ "command": "printf 'a\tb'" }),
             ToolResult::error("col1\tcol2\tcol3\tcol4\tcol5\tcol6\n[exit code: 1]"),
         );
+        app.expanded_calls.insert(1);
         app.expanded_calls.insert(3);
         assert_box_is_square(&mut app, 40, 24);
         let out = render(&mut app, 40, 24);
+        assert!(out.contains("◇ mc❖"), "mcp brick rendered:\n{out}");
         assert!(out.contains("#1 mcp__"), "mark and number survive:\n{out}");
+    }
+
+    #[test]
+    fn clicking_a_comb_brick_and_ctrl_o_toggle_live_code_view() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new(90, 24);
+        update(&mut app, crate::tui::message::Message::ExchangeStarted);
+        session_call(
+            &mut app,
+            "vbash",
+            serde_json::json!({ "command": "# list crates\nls crates" }),
+            ToolResult::ok("core\ndata\n"),
+        );
+        session_call(
+            &mut app,
+            "edit_file",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "old_string": "old_line",
+                "new_string": "new_line"
+            }),
+            ToolResult::ok("edited src/lib.rs: 1 replacement"),
+        );
+
+        // Quiet comb hides scripts until clicked or toggled to Code mode.
+        let quiet = render(&mut app, 90, 24);
+        assert!(quiet.contains("QUIET ^O"), "{quiet}");
+        assert!(quiet.contains("▒ vb⬣"), "{quiet}");
+        assert!(quiet.contains("▓ ed⬢"), "{quiet}");
+        assert!(
+            !quiet.contains("ls crates"),
+            "hidden in quiet comb:\n{quiet}"
+        );
+        assert_eq!(app.comb_hits.len(), 2, "hitboxes recorded for both bricks");
+
+        // Clicking the vbash brick peeks its script inline; clicking again closes the peek.
+        let vbash_hit = app.comb_hits[0].clone();
+        app.mouse_down_at(
+            vbash_hit.area.x + 1,
+            vbash_hit.area.y,
+            std::time::Instant::now(),
+        );
+        assert_eq!(app.selected_call, Some(1));
+        let peeked = render_settled(&mut app, 90, 24);
+        assert!(
+            peeked.contains("ls crates"),
+            "peek shows vbash script:\n{peeked}"
+        );
+        app.mouse_down_at(
+            vbash_hit.area.x + 1,
+            vbash_hit.area.y,
+            std::time::Instant::now(),
+        );
+        assert_eq!(app.selected_call, None);
+
+        // Global Ctrl+O toggles live to Code mode even while Input has focus.
+        assert_eq!(app.focus, Focus::Input);
+        update(
+            &mut app,
+            crate::tui::message::Message::Key(KeyEvent::new(
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL,
+            )),
+        );
+        let code = render(&mut app, 90, 24);
+        assert!(code.contains("CODE ^O"), "{code}");
+        assert!(code.contains("ls crates"), "vbash code shown:\n{code}");
+        assert!(code.contains("- old_line"), "edit diff del shown:\n{code}");
+        assert!(code.contains("+ new_line"), "edit diff add shown:\n{code}");
     }
 
     #[test]
@@ -3996,11 +4230,11 @@ mod tests {
             serde_json::json!({ "command": "echo hi" }),
             ToolResult::ok("hi"),
         );
-        // Frame 0 registers TurnOpen + CardLand without scrambling the box or text.
+        // Frame 0 registers TurnOpen + CardLand on the Micro-Wax brick without scrambling the box.
         let buf = draw_buffer(&mut app, 80, 24);
         assert!(app.effects.is_running(), "card_land / turn_open started");
         assert!(symbols(&buf).contains("╭─ turn 1"));
-        assert!(symbols(&buf).contains("$ echo hi"));
+        assert!(symbols(&buf).contains("▒ $ ⬣"));
 
         // Push enough lines to overflow the pane, then scroll up: viewport shift cancels chat fx.
         for i in 0..30 {

@@ -100,6 +100,86 @@ pub fn keycap_style() -> Style {
     }
 }
 
+/// Visual density tier for a Micro-Wax Comb brick's background tint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaxTier {
+    /// Subtle frosted surface (passive reads, cached replays).
+    Frosted,
+    /// Medium weave surface (shell, `vbash`, `codemode`, external calls).
+    Weave,
+    /// Rich dense wax (file edits, writes, errors, running baseline).
+    Dense,
+    /// High-emphasis wax (focused/selected brick, kernel denials, running pulse peak).
+    Bright,
+}
+
+fn mix_rgb(base: (u8, u8, u8), tint: (u8, u8, u8), pct: u16) -> Color {
+    let inv = 100u16.saturating_sub(pct);
+    let r = ((u16::from(base.0) * inv + u16::from(tint.0) * pct) / 100) as u8;
+    let g = ((u16::from(base.1) * inv + u16::from(tint.1) * pct) / 100) as u8;
+    let b = ((u16::from(base.2) * inv + u16::from(tint.2) * pct) / 100) as u8;
+    Color::Rgb(r, g, b)
+}
+
+/// Style for one Micro-Wax Comb brick: semantic foreground + theme-blended wax background on
+/// truecolor themes, clean ANSI degradation on 16-color themes, and monochrome bold/reverse under
+/// `NO_COLOR`.
+pub fn wax_cell_style(role: Role, tier: WaxTier, bold: bool) -> Style {
+    if !palette::is_color_enabled() {
+        let mut st = Style::default();
+        if bold || matches!(tier, WaxTier::Dense | WaxTier::Bright) {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        if tier == WaxTier::Bright {
+            st = st.add_modifier(Modifier::REVERSED);
+        }
+        return st;
+    }
+    let active = theme::active_theme();
+    let fg_tc = active.get(role);
+    let mut st = Style::default().fg(theme_to_ratatui_color(fg_tc));
+    if bold {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    match (fg_tc, active.extended("surface0")) {
+        (
+            theme::ThemeColor::Rgb { r, g, b },
+            Some(theme::ThemeColor::Rgb {
+                r: sr,
+                g: sg,
+                b: sb,
+            }),
+        ) => {
+            // Pull surface0 slightly deeper on dark themes so wax cells sit crisply on the canvas.
+            let dark = (u16::from(*sr) + u16::from(*sg) + u16::from(*sb)) < 384;
+            let base = if dark {
+                (
+                    sr.saturating_sub(14),
+                    sg.saturating_sub(14),
+                    sb.saturating_sub(14),
+                )
+            } else {
+                (*sr, *sg, *sb)
+            };
+            let pct = match tier {
+                WaxTier::Frosted => 14,
+                WaxTier::Weave => 26,
+                WaxTier::Dense => 38,
+                WaxTier::Bright => 50,
+            };
+            st = st.bg(mix_rgb(base, (*r, *g, *b), pct));
+        }
+        _ => {
+            // Basic ANSI theme (e.g. `honeycomb`): reserve reverse video for high-emphasis cells
+            // so the 16-color palette stays legible without harsh background blocks.
+            if tier == WaxTier::Bright {
+                st = st.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+            }
+        }
+    }
+    st
+}
+
 /// Subtle hairline border color (`surface2` on truecolor themes, else `Role::Dim`).
 pub fn subtle_border_style() -> Style {
     if !palette::is_color_enabled() {
@@ -130,5 +210,21 @@ mod tests {
         // With NO_COLOR unset: a foreground color is carried.
         std::env::remove_var("NO_COLOR");
         assert!(role_style(Role::Info).fg.is_some());
+    }
+
+    #[test]
+    fn wax_cell_style_honors_no_color_and_bright_emphasis() {
+        let _no_color = crate::viz::palette::lock_no_color();
+        std::env::set_var("NO_COLOR", "1");
+        let frosted = wax_cell_style(Role::Success, WaxTier::Frosted, false);
+        assert_eq!(frosted, Style::default());
+        let bright = wax_cell_style(Role::Accent, WaxTier::Bright, true);
+        assert!(bright.fg.is_none());
+        assert!(bright.bg.is_none());
+        assert!(bright.add_modifier.contains(Modifier::REVERSED));
+        assert!(bright.add_modifier.contains(Modifier::BOLD));
+        std::env::remove_var("NO_COLOR");
+        let colored = wax_cell_style(Role::Success, WaxTier::Weave, false);
+        assert!(colored.fg.is_some());
     }
 }

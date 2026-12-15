@@ -58,6 +58,7 @@ pub fn target(name: &str, args: &Value) -> Option<String> {
                 first.to_string()
             }
         }
+        "vbash" => vbash_target(s("command").or_else(|| s("script"))?),
         "codemode" => codemode_target(s("source")?),
         _ => return None,
     };
@@ -67,7 +68,7 @@ pub fn target(name: &str, args: &Value) -> Option<String> {
 /// What came of a completed call, for the result line: `None` when the tool has no summary, and the
 /// caller shows the first line of output instead.
 pub fn outcome(name: &str, args: &Value, result: &ToolResult) -> Option<String> {
-    if name == "bash" {
+    if matches!(name, "bash" | "vbash") {
         return Some(clip(&safe_line(&bash_outcome(result)), MAX_TARGET_CHARS));
     }
     if result.is_error {
@@ -98,7 +99,7 @@ pub fn preview(name: &str, result: &ToolResult) -> Vec<String> {
         return Vec::new();
     }
     let meaningful = meaningful_lines(result);
-    let picked: Vec<&str> = if name == "bash" {
+    let picked: Vec<&str> = if matches!(name, "bash" | "vbash") {
         let from = meaningful.len().saturating_sub(MAX_PREVIEW_LINES);
         meaningful[from..].to_vec()
     } else {
@@ -253,6 +254,30 @@ fn glob_outcome(output: &str, truncated: bool) -> String {
         "no matches".to_string()
     } else {
         count(matched, "file", capped)
+    }
+}
+
+/// A `vbash` script's first `#` comment (skipping shebangs), else its first non-empty command line.
+fn vbash_target(command: &str) -> String {
+    let comment = command.lines().map(str::trim).find_map(|l| {
+        if l.starts_with("#!") {
+            return None;
+        }
+        let text = l.strip_prefix('#')?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    });
+    if let Some(c) = comment {
+        return c;
+    }
+    let trimmed = strip_leading_cd(command.trim());
+    let mut non_empty = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("#!"));
+    match (non_empty.next(), non_empty.next()) {
+        (Some(first), Some(_)) => format!("{first} …"),
+        (Some(first), None) => first.to_string(),
+        (None, _) => format!("{}-line script", lines(command)),
     }
 }
 
@@ -608,6 +633,31 @@ mod tests {
         );
         let bare = json!({ "source": "a = 1\nb = 2\n" });
         assert_eq!(target("codemode", &bare).as_deref(), Some("2-line script"));
+    }
+
+    #[test]
+    fn vbash_uses_first_comment_or_command_and_tallies_exit() {
+        let commented = json!({ "command": "#!/usr/bin/env bash\n# inspect targets\nls src" });
+        assert_eq!(
+            target("vbash", &commented).as_deref(),
+            Some("inspect targets")
+        );
+        let plain = json!({ "command": "cd /workspace && rg Verbosity src/tui\necho done" });
+        assert_eq!(
+            target("vbash", &plain).as_deref(),
+            Some("rg Verbosity src/tui …")
+        );
+        assert_eq!(
+            outcome("vbash", &plain, &exited(0, "ok")).as_deref(),
+            Some("exit 0")
+        );
+        assert_eq!(
+            preview(
+                "vbash",
+                &exited(1, "line1\n[stderr]\nfatal: boom\n[exit code: 1]")
+            ),
+            vec!["line1".to_string(), "fatal: boom".to_string()]
+        );
     }
 
     #[test]

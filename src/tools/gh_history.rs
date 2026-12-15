@@ -220,10 +220,17 @@ fn text_of(r: &ApiResponse) -> Option<String> {
 /// Whether an advisory's source code location is `slug` (case-insensitive, `.git` tolerated).
 fn same_repo(url: &str, slug: &str) -> bool {
     let u = url
+        .trim()
         .trim_end_matches('/')
         .trim_end_matches(".git")
         .to_ascii_lowercase();
-    u.ends_with(&format!("github.com/{}", slug.to_ascii_lowercase()))
+    let slug_lc = slug.to_ascii_lowercase();
+    let rest = u
+        .strip_prefix("https://github.com/")
+        .or_else(|| u.strip_prefix("http://github.com/"))
+        .or_else(|| u.strip_prefix("git@github.com:"))
+        .or_else(|| u.strip_prefix("ssh://git@github.com/"));
+    rest == Some(slug_lc.as_str())
 }
 
 /// Commit SHAs of `slug` referenced by an advisory.
@@ -478,7 +485,7 @@ impl TypedTool for GhSecurityHistory {
             entry.severity = s(adv, "severity").to_string();
             entry.advisory = s(adv, "html_url").to_string();
             for (sha, url) in advisory_commits(adv, &slug) {
-                let short = sha[..sha.len().min(12)].to_string();
+                let short = crate::forge::github::short_sha(&sha).to_string();
                 entry.fixes.insert(short.clone());
                 fix_commits.entry(short).or_insert(url);
             }
@@ -513,7 +520,7 @@ impl TypedTool for GhSecurityHistory {
                 if ids.is_empty() {
                     continue;
                 }
-                let short = sha[..sha.len().min(12)].to_string();
+                let short = crate::forge::github::short_sha(sha).to_string();
                 let when = c
                     .get("commit")
                     .and_then(|m| m.get("committer"))
@@ -682,7 +689,7 @@ impl TypedTool for GhSecurityHistory {
                         date: date(when),
                         kind: "candidate",
                         ids: Vec::new(),
-                        title: format!("{} {first}", &sha[..sha.len().min(12)]),
+                        title: format!("{} {first}", crate::forge::github::short_sha(sha)),
                         url: s(&c, "html_url").to_string(),
                     });
                 }
@@ -951,6 +958,9 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].0, "abcdef1234567890");
         assert!(same_repo("https://github.com/o/r.git", "O/R"));
+        assert!(same_repo("git@github.com:o/r.git", "o/r"));
         assert!(!same_repo("https://github.com/o/r2", "o/r"));
+        assert!(!same_repo("https://evil-github.com/o/r", "o/r"));
+        assert!(!same_repo("https://attacker.example/github.com/o/r", "o/r"));
     }
 }

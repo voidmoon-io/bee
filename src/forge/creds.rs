@@ -249,14 +249,35 @@ fn credential_for(key: String) -> Credential {
     }
 }
 
+const MAX_LINEAR_KEY_FILE_BYTES: u64 = 4096;
+static NEXT_KEY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Read the key file, refusing one that is not a private regular file of ours.
+///
+/// Opens with `O_NOFOLLOW | O_CLOEXEC` and validates ownership/mode via `fstat` on the opened
+/// descriptor (with a bounded read) to eliminate symlink/swap TOCTOU races.
 pub fn read_linear_key_file(path: &std::path::Path) -> Result<Option<String>, String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "{} must be a regular file owned by you",
+                path.display()
+            ));
+        }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
     if !meta.file_type().is_file() || meta.uid() != me {
@@ -272,8 +293,18 @@ pub fn read_linear_key_file(path: &std::path::Path) -> Result<Option<String>, St
             meta.mode() & 0o777
         ));
     }
-    let text = std::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    file.take(MAX_LINEAR_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_LINEAR_KEY_FILE_BYTES {
+        return Err(format!(
+            "{} exceeds maximum key file size ({MAX_LINEAR_KEY_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(Some(text.trim().to_string()).filter(|k| !k.is_empty()))
 }
 
@@ -287,18 +318,28 @@ pub fn save_linear_key(path: &std::path::Path, key: &str) -> Result<(), String> 
         .mode(0o700)
         .create(dir)
         .map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    let seq = NEXT_KEY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}.{seq}", std::process::id()));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    f.write_all(key.trim().as_bytes())
+    if let Err(e) = f
+        .write_all(key.trim().as_bytes())
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("saving {}: {e}", path.display()))
+    {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("writing {}: {e}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("saving {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// Whether a Linear credential is likely available without reading it: the env var, or a saved key.
@@ -364,5 +405,25 @@ mod linear_tests {
             credential_for("lin_oauth_x".into()).scheme,
             AuthScheme::Bearer
         );
+    }
+
+    #[test]
+    fn key_file_rejects_symlinks_and_oversized_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real-key");
+        save_linear_key(&target, "lin_api_real").unwrap();
+        let link = tmp.path().join("link-key");
+        symlink(&target, &link).unwrap();
+        assert!(read_linear_key_file(&link)
+            .unwrap_err()
+            .contains("must be a regular file"));
+
+        let huge = tmp.path().join("huge-key");
+        std::fs::write(&huge, "a".repeat(MAX_LINEAR_KEY_FILE_BYTES as usize + 16)).unwrap();
+        std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_linear_key_file(&huge)
+            .unwrap_err()
+            .contains("exceeds maximum key file size"));
     }
 }

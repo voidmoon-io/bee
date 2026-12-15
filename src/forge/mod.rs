@@ -334,14 +334,16 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .user_agent(concat!("bee/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_host = attempt
-                .url()
-                .host_str()
-                .is_some_and(|h| h == Service::Github.host() || h == Service::Linear.host());
+            let url = attempt.url();
+            let same_host = url.scheme() == "https"
+                && url.port_or_known_default() == Some(443)
+                && url
+                    .host_str()
+                    .is_some_and(|h| h == Service::Github.host() || h == Service::Linear.host());
             let first_host = attempt.previous().first().and_then(|u| u.host_str());
             if attempt.previous().len() > MAX_REDIRECTS
                 || !same_host
-                || first_host != attempt.url().host_str()
+                || first_host != url.host_str()
             {
                 attempt.stop()
             } else {
@@ -448,7 +450,7 @@ async fn one_call(
     };
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
-    let is_json = header_str(&headers, "content-type").is_some_and(|ct| ct.contains("json"));
+    let is_json = header_str(&headers, "content-type").is_some_and(|ct| content_type_is_json(&ct));
     let (bytes, truncated) = match read_capped(resp, MAX_BODY_BYTES).await {
         Ok(v) => v,
         Err(e) => return ApiResponse::transport_error(format!("reading body: {e}")),
@@ -475,6 +477,26 @@ async fn one_call(
         truncated,
         error: None,
     }
+}
+
+/// Whether an HTTP `Content-Type` header describes a structured JSON API envelope rather than a
+/// raw file payload.
+///
+/// GitHub's raw file media types (`application/vnd.github.raw+json`,
+/// `application/vnd.github.v3.raw+json`, etc.) return raw file bytes whose contents may happen to
+/// be valid JSON (e.g. `package.json` or array fixture files) and must remain `ApiBody::Text` so
+/// `gh_read` never misclassifies them as directory listings or metadata envelopes.
+fn content_type_is_json(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media.starts_with("application/vnd.github") && media.contains(".raw") {
+        return false;
+    }
+    media == "application/json" || media.ends_with("+json")
 }
 
 async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>, bool), String> {
@@ -545,5 +567,32 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run_worker(&mut body.as_slice(), &mut out, &mut err), 1);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn raw_github_media_types_are_not_parsed_as_json_envelopes() {
+        for raw_ct in [
+            "application/vnd.github.raw+json",
+            "application/vnd.github.raw+json; charset=utf-8",
+            "application/vnd.github.v3.raw+json",
+            "application/vnd.github.v3.raw",
+            "text/plain; charset=utf-8",
+        ] {
+            assert!(
+                !content_type_is_json(raw_ct),
+                "{raw_ct} must stay ApiBody::Text"
+            );
+        }
+        for json_ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/vnd.github+json; charset=utf-8",
+            "application/problem+json",
+        ] {
+            assert!(
+                content_type_is_json(json_ct),
+                "{json_ct} must parse as JSON"
+            );
+        }
     }
 }

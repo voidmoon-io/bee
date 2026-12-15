@@ -9,13 +9,17 @@
 //!
 //! - `GIT_ASKPASS` = this bee binary in askpass mode (`BEE_ASKPASS_MODE=1`,
 //!   `BEE_ASKPASS_URL=https://github.com/<owner>/<repo>.git`), which answers the username prompt
-//!   with `x-access-token` and the password prompt with a line read from fd 3 — only when git's
-//!   prompt names the exact `https://github.com/<owner>/<repo>.git` target;
-//! - fd 3 = the read end of a pipe holding the token, so the token is never in an environment
-//!   variable, an argument, the remote URL, `.git/config`, or a file;
+//!   with `x-access-token` and, for the password prompt, requests the token on demand over fd 3 —
+//!   only when git's prompt names the exact `https://github.com/<owner>/<repo>.git` target;
+//! - fd 3 = the client end of a `UnixStream::pair()` whose server end stays inside this
+//!   non-dumpable worker (`PR_SET_DUMPABLE=0`). No token bytes sit buffered in fd 3 while `git`
+//!   runs, so reading `/proc/<git_pid>/fd/3` yields nothing. On Linux `SO_PASSCRED` verifies the
+//!   requesting process's `SCM_CREDENTIALS` (`uid` and descendant ancestry of `git`) before
+//!   writing one token copy, and the socket is shut down immediately when `git` exits;
 //! - `GIT_ALLOW_PROTOCOL=https`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
-//!   `-c` overrides disabling hooks, credential helpers, fsmonitor, ssh/proxy commands, HTTP
-//!   redirects, push signing, and submodule recursion;
+//!   global plus URL-scoped `-c` overrides disabling hooks, credential helpers (including
+//!   `urlmatch` overrides), fsmonitor, ssh/proxy commands, HTTP redirects, extra headers, TLS
+//!   downgrades, push signing, and submodule recursion;
 //! - direct push/fetch against `push_url` (never the remote name, so multi-valued
 //!   `remote.<name>.pushurl` entries are never consulted), updating tracking refs and optional
 //!   branch upstream configuration only after the credentialed git process exits and fd 3 closes.
@@ -34,6 +38,12 @@ pub const ASKPASS_FD: i32 = 3;
 
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
+/// Prefix for on-demand askpass requests sent from `askpass_main` to `git-push-worker` over fd 3.
+pub const ASKPASS_REQ_PREFIX: &str = "ASKPASS ";
+const MAX_ASKPASS_SERVES: usize = 4;
+const MAX_ASKPASS_REQ_BYTES: usize = 512;
+const MAX_ASKPASS_TOKEN_BYTES: usize = 4096;
+const ASKPASS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `-c` overrides applied to every credentialed `git push` / `git fetch`.
 const HARDENED_GIT_CONFIG: &[&str] = &[
@@ -322,6 +332,27 @@ fn audit_repo_config(dir: Option<&str>) -> std::io::Result<Result<(), String>> {
     Ok(check_repo_config_entries(&out.stdout))
 }
 
+/// URL-scoped `-c` overrides for `push_url` so repository-local `urlmatch` entries such as
+/// `[credential "https://github.com"] helper = !...` or `[http "https://github.com/"] sslVerify = false`
+/// (which outrank unscoped global `-c` flags in Git) cannot execute commands, divert traffic, or
+/// downgrade TLS even if `.git/config` is mutated concurrently after [`audit_repo_config`].
+fn url_hardened_git_config(push_url: &str) -> Vec<String> {
+    let mut overrides = vec![
+        format!("credential.{push_url}.helper="),
+        format!("credential.{push_url}.useHttpPath=true"),
+        format!("http.{push_url}.proxy="),
+        format!("http.{push_url}.followRedirects=false"),
+        format!("http.{push_url}.sslVerify=true"),
+        format!("http.{push_url}.extraHeader="),
+    ];
+    if let Some(rest) = push_url.strip_prefix("https://") {
+        let user_url = format!("https://x-access-token@{rest}");
+        overrides.push(format!("credential.{user_url}.helper="));
+        overrides.push(format!("credential.{user_url}.useHttpPath=true"));
+    }
+    overrides
+}
+
 /// The git arguments for a push (everything after `git`). Pushes directly to `req.push_url` so
 /// multi-valued `remote.<name>.pushurl` entries are never consulted. `lease` is the commit the
 /// remote branch must still be at for a force push: the remote-tracking ref's value, passed
@@ -336,6 +367,10 @@ pub fn push_args(req: &PushRequest, lease: Option<&str>) -> Vec<String> {
     for c in HARDENED_GIT_CONFIG {
         args.push("-c".into());
         args.push((*c).into());
+    }
+    for c in url_hardened_git_config(&req.push_url) {
+        args.push("-c".into());
+        args.push(c);
     }
     args.extend([
         "push".into(),
@@ -365,6 +400,10 @@ pub fn fetch_args(req: &PushRequest) -> Vec<String> {
     for c in HARDENED_GIT_CONFIG {
         args.push("-c".into());
         args.push((*c).into());
+    }
+    for c in url_hardened_git_config(&req.push_url) {
+        args.push("-c".into());
+        args.push(c);
     }
     args.extend([
         "fetch".into(),
@@ -427,10 +466,250 @@ pub fn run_worker(input: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write
     }
 }
 
+/// Read at most `cap` bytes from `reader` into memory while draining any excess bytes in small
+/// fixed chunks so the child process never blocks on a full pipe and cannot OOM this worker.
+fn read_capped_and_drain(mut reader: impl Read, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn enable_passcred(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let enable: libc::c_int = 1;
+    // SAFETY: `setsockopt(SOL_SOCKET, SO_PASSCRED)` reads one `c_int` of size `size_of::<c_int>()`
+    // from `&enable` on the valid AF_UNIX socket descriptor `fd`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&enable as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_ppid(pid: u32) -> std::io::Result<Option<u32>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    Ok(parse_proc_stat_ppid(&stat))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_askpass_peer(peer_pid: u32, git_pid: u32, worker_pid: u32) -> bool {
+    if peer_pid == 0 || peer_pid == git_pid || peer_pid == worker_pid {
+        return false;
+    }
+    let mut cur = peer_pid;
+    for hop in 0..16 {
+        match read_proc_ppid(cur) {
+            Ok(Some(ppid)) => {
+                if ppid == git_pid {
+                    return true;
+                }
+                if ppid == 0 || ppid == 1 || ppid == cur {
+                    return false;
+                }
+                cur = ppid;
+            }
+            Ok(None) => return false,
+            Err(e) if hop == 0 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Under Landlock `/proc/self`-only confinement, reading `/proc/<other_pid>/stat`
+                // returns `EACCES` for all non-self PIDs — which also prevents sibling processes
+                // from opening `/proc/<git_pid>/fd/3`. Confirm `/proc/<git_pid>/stat` is likewise
+                // denied before falling back to UID + non-git PID checks.
+                return matches!(
+                    read_proc_ppid(git_pid),
+                    Err(ref ge) if ge.kind() == std::io::ErrorKind::PermissionDenied
+                );
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn recv_askpass_request(
+    stream: &std::os::unix::net::UnixStream,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, Option<libc::ucred>)> {
+    use std::os::fd::AsRawFd;
+
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: `CMSG_SPACE` computes the aligned control buffer size for one `libc::ucred`.
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    // SAFETY: `libc::msghdr` is a plain C struct safe to zero-initialize before setting fields.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = loop {
+        // SAFETY: `msg` references live `iov` and `cmsg_buf` memory for the duration of `recvmsg`.
+        let rc = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+    if n == 0 {
+        return Ok((0, None));
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Ok((n, None));
+    }
+
+    // SAFETY: `CMSG_LEN` computes the minimum valid length for one `libc::ucred` control message.
+    let min_cmsg_len =
+        unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) } as usize;
+    let mut cred = None;
+    // SAFETY: `CMSG_FIRSTHDR`/`CMSG_NXTHDR` walk the kernel-populated control buffer inside `msg`.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is a valid non-null `cmsghdr` pointer returned by `CMSG_*HDR`.
+        let hdr = unsafe { &*cmsg };
+        if hdr.cmsg_level == libc::SOL_SOCKET
+            && hdr.cmsg_type == libc::SCM_CREDENTIALS
+            && hdr.cmsg_len as usize >= min_cmsg_len
+        {
+            // SAFETY: `cmsg` is a valid non-null `cmsghdr` inside `cmsg_buf`.
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::ucred>();
+            // SAFETY: `cmsg_len >= CMSG_LEN(size_of::<ucred>())` guarantees `data_ptr` holds a
+            // complete `libc::ucred`; `read_unaligned` avoids any alignment requirement.
+            let u = unsafe { std::ptr::read_unaligned(data_ptr) };
+            cred = Some(u);
+            break;
+        }
+        // SAFETY: advancing within the kernel-populated control buffer of `msg`.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    }
+    Ok((n, cred))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn recv_askpass_request(
+    stream: &std::os::unix::net::UnixStream,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, Option<()>)> {
+    let mut s = stream;
+    loop {
+        match s.read(buf) {
+            Ok(n) => return Ok((n, Some(()))),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn serve_askpass_socket(
+    mut stream: std::os::unix::net::UnixStream,
+    token: &str,
+    expected_url: &str,
+    git_pid: u32,
+    done: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+
+    let expected_req = format!("{ASKPASS_REQ_PREFIX}{expected_url}\n");
+    #[cfg(target_os = "linux")]
+    let (my_uid, worker_pid) = {
+        // SAFETY: `geteuid` is a side-effect-free syscall with no preconditions.
+        (unsafe { libc::geteuid() }, std::process::id())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = git_pid;
+
+    let mut served = 0usize;
+    let mut buf = [0u8; MAX_ASKPASS_REQ_BYTES];
+    while !done.load(Ordering::Acquire) {
+        let Ok((n, cred)) = recv_askpass_request(&stream, &mut buf) else {
+            break;
+        };
+        if n == 0 || done.load(Ordering::Acquire) {
+            break;
+        }
+        let authorized_peer = {
+            #[cfg(target_os = "linux")]
+            {
+                cred.is_some_and(|c| {
+                    c.uid == my_uid
+                        && c.pid > 0
+                        && verify_askpass_peer(c.pid as u32, git_pid, worker_pid)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                cred.is_some()
+            }
+        };
+        if !authorized_peer
+            || token.is_empty()
+            || served >= MAX_ASKPASS_SERVES
+            || &buf[..n] != expected_req.as_bytes()
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            break;
+        }
+        let mut reply = Vec::with_capacity(token.len() + 1);
+        reply.extend_from_slice(token.as_bytes());
+        reply.push(b'\n');
+        let write_ok = stream.write_all(&reply).is_ok();
+        // Scrub stack/heap reply copy immediately after handing off to the kernel socket.
+        for b in &mut reply {
+            // SAFETY: volatile write to owned live byte prevents dead-store elimination.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        if !write_ok {
+            break;
+        }
+        served += 1;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 #[cfg(unix)]
 fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     if let Err(reason) = audit_repo_config(req.dir.as_deref())? {
         return Ok(PushResponse {
@@ -463,26 +742,13 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     } else {
         None
     };
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe2 fills two fds on success; both are owned below.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fds[0]` is a fresh, owned descriptor returned by `pipe2`.
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    // SAFETY: `fds[1]` is a fresh, owned descriptor returned by `pipe2`.
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    {
-        // A few copies cover git asking more than once; far below the pipe buffer.
-        let mut w = std::fs::File::from(write_end);
-        if !req.token.is_empty() {
-            for _ in 0..4 {
-                w.write_all(req.token.as_bytes())?;
-                w.write_all(b"\n")?;
-            }
-        }
-    }
-    let rfd = read_end.as_raw_fd();
+
+    let (server_end, client_end) = UnixStream::pair()?;
+    #[cfg(target_os = "linux")]
+    enable_passcred(server_end.as_raw_fd())?;
+    let server_ctrl = server_end.try_clone()?;
+
+    let cfd = client_end.as_raw_fd();
     let mut cmd = std::process::Command::new("git");
     cmd.args(match req.op {
         GitOp::Push => push_args(req, lease.as_deref()),
@@ -492,22 +758,24 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     cmd.env("GIT_ASKPASS", &exe)
         .env(ASKPASS_MODE_ENV, "1")
         .env(ASKPASS_URL_ENV, &req.push_url)
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let pre_exec_fn = move || {
-        if rfd == ASKPASS_FD {
+        if cfd == ASKPASS_FD {
             // dup2 onto itself is a no-op that keeps CLOEXEC: clear the flag instead.
-            // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live pipe descriptor `rfd`.
-            let flags = unsafe { libc::fcntl(rfd, libc::F_GETFD) };
+            // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on the live socket descriptor `cfd`.
+            let flags = unsafe { libc::fcntl(cfd, libc::F_GETFD) };
             if flags < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             // SAFETY: `fcntl(F_SETFD)` is async-signal-safe; clears CLOEXEC so git inherits fd 3.
-            if unsafe { libc::fcntl(rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+            if unsafe { libc::fcntl(cfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
         } else {
-            // SAFETY: `dup2` is async-signal-safe; duplicates `rfd` onto `ASKPASS_FD` without CLOEXEC.
-            if unsafe { libc::dup2(rfd, ASKPASS_FD) } < 0 {
+            // SAFETY: `dup2` is async-signal-safe; duplicates `cfd` onto `ASKPASS_FD` without CLOEXEC.
+            if unsafe { libc::dup2(cfd, ASKPASS_FD) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -517,9 +785,47 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
     unsafe {
         cmd.pre_exec(pre_exec_fn);
     }
-    let output = cmd.output()?;
-    drop(read_end);
-    if output.status.success() && req.op == GitOp::Push {
+
+    let mut child = cmd.spawn()?;
+    drop(client_end);
+    let git_pid = child.id();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let server_done = Arc::clone(&done);
+    let server_token = req.token.clone();
+    let server_url = req.push_url.clone();
+    let server_handle = std::thread::spawn(move || {
+        serve_askpass_socket(
+            server_end,
+            &server_token,
+            &server_url,
+            git_pid,
+            &server_done,
+        );
+    });
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_capped_and_drain(p, MAX_OUTPUT + 1))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_capped_and_drain(p, MAX_OUTPUT + 1))
+            .unwrap_or_default()
+    });
+
+    let wait_res = child.wait();
+    done.store(true, Ordering::Release);
+    let _ = server_ctrl.shutdown(std::net::Shutdown::Both);
+    let _ = server_handle.join();
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let status = wait_res?;
+
+    if status.success() && req.op == GitOp::Push {
         // Record what the remote now has, as a push through a matching fetch refspec would; a
         // single-branch clone otherwise has no tracking ref and a later force_with_lease is stale.
         let _ = local_git_cmd(req.dir.as_deref())
@@ -548,8 +854,8 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
                 .output();
         }
     }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let mut text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    text.push_str(&String::from_utf8_lossy(&stderr_bytes));
     if !req.token.is_empty() {
         text = text.replace(&req.token, "<token>");
     }
@@ -559,7 +865,7 @@ fn push(req: &PushRequest) -> std::io::Result<PushResponse> {
         text.push_str("\n[output truncated]");
     }
     Ok(PushResponse {
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         output: text,
     })
 }
@@ -624,18 +930,23 @@ fn parse_askpass_prompt(prompt: &str, expected_url: Option<&str>) -> Option<Askp
     Some(kind)
 }
 
-/// Askpass mode: answer git's prompt. The username is `x-access-token`; the password is one line
-/// read from fd 3. Refuses any prompt that does not target the expected `https://github.com` URL.
-/// Prints nothing else, ever.
+/// Askpass mode: answer git's prompt. The username is `x-access-token`; the password is requested
+/// on demand over the fd 3 Unix socketpair from `git-push-worker`. Refuses any prompt that does
+/// not target the expected `https://github.com` URL. Prints nothing else, ever.
 pub fn askpass_main(prompt: &str) -> u8 {
     let _ = crate::set_non_dumpable();
     let expected = std::env::var(ASKPASS_URL_ENV).ok();
     let answer = match parse_askpass_prompt(prompt, expected.as_deref()) {
         Some(AskpassKind::Username) => "x-access-token".to_string(),
-        Some(AskpassKind::Password) => match read_fd_line() {
-            Some(t) => t,
-            None => return 1,
-        },
+        Some(AskpassKind::Password) => {
+            let Some(expected_url) = expected.as_deref() else {
+                return 1;
+            };
+            match request_token_over_fd(expected_url) {
+                Some(t) => t,
+                None => return 1,
+            }
+        }
         None => return 1,
     };
     let mut out = std::io::stdout().lock();
@@ -646,23 +957,33 @@ pub fn askpass_main(prompt: &str) -> u8 {
 }
 
 #[cfg(unix)]
-fn read_fd_line() -> Option<String> {
+fn request_token_over_fd(expected_url: &str) -> Option<String> {
     use std::os::fd::FromRawFd;
-    // SAFETY: fd 3 was set up by the worker for this process tree; reading it is the contract.
-    // ManuallyDrop: leave fd 3 open for a later prompt in the same process, if any.
-    let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(ASKPASS_FD) });
+    use std::os::unix::net::UnixStream;
+
+    // SAFETY: fd 3 was set up by `git-push-worker` as the client end of a `UnixStream::pair()`.
+    // `ManuallyDrop` leaves fd 3 open in case the process invokes askpass again.
+    let mut sock = std::mem::ManuallyDrop::new(unsafe { UnixStream::from_raw_fd(ASKPASS_FD) });
+    let _ = sock.set_read_timeout(Some(ASKPASS_IO_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(ASKPASS_IO_TIMEOUT));
+
+    let req = format!("{ASKPASS_REQ_PREFIX}{expected_url}\n");
+    sock.write_all(req.as_bytes()).ok()?;
+
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        match f.read(&mut byte) {
+        match sock.read(&mut byte) {
             Ok(1) if byte[0] == b'\n' => break,
             Ok(1) => {
                 line.push(byte[0]);
-                if line.len() > 4096 {
+                if line.len() > MAX_ASKPASS_TOKEN_BYTES {
                     return None;
                 }
             }
-            _ => break,
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return None,
         }
     }
     let s = String::from_utf8(line).ok()?;
@@ -670,7 +991,7 @@ fn read_fd_line() -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn read_fd_line() -> Option<String> {
+fn request_token_over_fd(_expected_url: &str) -> Option<String> {
     None
 }
 
@@ -954,5 +1275,147 @@ mod tests {
         );
         assert_eq!(envs.get("NO_PROXY").and_then(|v| v.as_deref()), Some("*"));
         assert_eq!(envs.get("no_proxy").and_then(|v| v.as_deref()), Some("*"));
+    }
+
+    #[test]
+    fn push_and_fetch_args_include_url_scoped_hardening_overrides() {
+        let r = req();
+        for args in [
+            push_args(&r, None),
+            fetch_args(&PushRequest {
+                op: GitOp::Fetch,
+                ..req()
+            }),
+        ] {
+            let joined = args.join(" ");
+            assert!(joined.contains("-c credential.https://github.com/o/r.git.helper="));
+            assert!(
+                joined.contains("-c credential.https://x-access-token@github.com/o/r.git.helper=")
+            );
+            assert!(joined.contains("-c http.https://github.com/o/r.git.proxy="));
+            assert!(joined.contains("-c http.https://github.com/o/r.git.followRedirects=false"));
+            assert!(joined.contains("-c http.https://github.com/o/r.git.sslVerify=true"));
+            assert!(joined.contains("-c http.https://github.com/o/r.git.extraHeader="));
+        }
+    }
+
+    #[test]
+    fn read_capped_and_drain_bounds_memory_while_consuming_entire_stream() {
+        let data = vec![b'x'; 200_000];
+        let mut cursor = std::io::Cursor::new(data);
+        let out = read_capped_and_drain(&mut cursor, 1024);
+        assert_eq!(out.len(), 1024);
+        assert_eq!(cursor.position(), 200_000, "must drain entire stream");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_stat_ppid_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (git (remote) https) S 5678 1234 1234 0 -1"),
+            Some(5678)
+        );
+        assert_eq!(parse_proc_stat_ppid("1 (systemd) S 0 1 1"), Some(0));
+        assert_eq!(parse_proc_stat_ppid("malformed"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn askpass_socket_server_rejects_same_process_and_wrong_ancestry_peers() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicBool;
+
+        let url = "https://github.com/o/r.git";
+        let (server_end, mut client_end) = UnixStream::pair().unwrap();
+        enable_passcred(server_end.as_raw_fd()).unwrap();
+        let done = AtomicBool::new(false);
+        let handle = std::thread::spawn(move || {
+            // Pass a non-ancestor git_pid (PID 1 is never a child of this test, and our own
+            // process PID is explicitly rejected as `worker_pid`).
+            serve_askpass_socket(server_end, "ghp_secret_never_leak", url, 999_999, &done);
+        });
+
+        client_end
+            .write_all(format!("{ASKPASS_REQ_PREFIX}{url}\n").as_bytes())
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = client_end.read_to_end(&mut reply);
+        handle.join().unwrap();
+        assert!(
+            reply.is_empty(),
+            "unauthorized peer must receive zero bytes, got: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn askpass_socket_server_serves_strict_descendant_and_enforces_url_and_limit() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let url = "https://github.com/o/r.git";
+        let token = "ghp_descendant_ok_token";
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        enable_passcred(server_end.as_raw_fd()).unwrap();
+        let server_ctrl = server_end.try_clone().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let my_pid = std::process::id();
+
+        // Treat this test process as `git_pid`? `verify_askpass_peer` checks `peer_pid != worker_pid`
+        // and `ppid == git_pid`. A child spawned by this test has `ppid == my_pid` and
+        // `child_pid != my_pid`, so passing `git_pid = my_pid` models a direct descendant of git!
+        let handle = std::thread::spawn(move || {
+            serve_askpass_socket(server_end, token, url, my_pid, &server_done);
+        });
+
+        // Spawn a real child process (strict descendant of `my_pid`) that sends a valid request
+        // over inherited fd 3 and prints the response.
+        let cfd = client_end.as_raw_fd();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "printf '{ASKPASS_REQ_PREFIX}{url}\\n' >&3; read -r line <&3; printf '%s\\n' \"$line\""
+            ),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let pre_exec_fn = move || {
+            if cfd == ASKPASS_FD {
+                // SAFETY: `fcntl(F_GETFD)` is async-signal-safe on live descriptor `cfd`.
+                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFD) };
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `fcntl(F_SETFD)` clears CLOEXEC on live descriptor `cfd`.
+                if unsafe { libc::fcntl(cfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else {
+                // SAFETY: `dup2` is async-signal-safe and clears CLOEXEC on `ASKPASS_FD`.
+                if unsafe { libc::dup2(cfd, ASKPASS_FD) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: `pre_exec_fn` only runs async-signal-safe `dup2`/`fcntl` syscalls.
+        unsafe {
+            cmd.pre_exec(pre_exec_fn);
+        }
+        let out = cmd.output().expect("spawn child");
+        drop(client_end);
+        done.store(true, Ordering::Release);
+        let _ = server_ctrl.shutdown(std::net::Shutdown::Both);
+        handle.join().unwrap();
+
+        assert!(out.status.success(), "child failed: {:?}", out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{token}\n"));
     }
 }

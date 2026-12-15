@@ -73,12 +73,15 @@ pub fn github_slug(url: &str) -> Option<(String, String)> {
         .or_else(|| {
             url.strip_prefix("https://")
                 .and_then(|r| r.split_once('@'))
+                .filter(|(userinfo, _)| !userinfo.is_empty() && !userinfo.contains('/'))
                 .and_then(|(_, r)| r.strip_prefix("github.com/"))
         })?;
     let rest = rest.trim_end_matches('/').trim_end_matches(".git");
     let (owner, repo) = rest.split_once('/')?;
     let ok = |s: &str| {
         !s.is_empty()
+            && s != "."
+            && s != ".."
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
@@ -666,6 +669,13 @@ mod tests {
         }
         assert_eq!(github_slug("https://gitlab.com/o/r.git"), None);
         assert_eq!(github_slug("https://github.com/o/r/extra"), None);
+        assert_eq!(
+            github_slug("https://gitlab.example/user@github.com/o/r.git"),
+            None
+        );
+        assert_eq!(github_slug("https://@github.com/o/r.git"), None);
+        assert_eq!(github_slug("https://github.com/./r.git"), None);
+        assert_eq!(github_slug("https://github.com/o/.."), None);
     }
 
     #[test]

@@ -119,6 +119,31 @@ pub fn set_non_dumpable() -> io::Result<()> {
     Ok(())
 }
 
+/// Arm `PR_SET_PDEATHSIG(SIGKILL)` on Linux and verify `getppid()` still matches
+/// `expected_parent`, closing the fork/exec parent-death race.
+///
+/// Fork-safe (async-signal-safe raw syscalls only, no heap allocation) so it can be called both
+/// from `CommandExt::pre_exec` hooks and directly at worker startup. No-op on non-Linux targets.
+#[cfg(target_os = "linux")]
+pub fn arm_parent_death_signal(expected_parent: u32) -> io::Result<()> {
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes a single integer signal argument and has no
+    // pointer preconditions.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `getppid` is an async-signal-safe, side-effect-free syscall.
+    if unsafe { libc::getppid() } as u32 != expected_parent {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
+}
+
+/// No-op on non-Linux targets (Linux-specific `PR_SET_PDEATHSIG`).
+#[cfg(not(target_os = "linux"))]
+pub fn arm_parent_death_signal(_expected_parent: u32) -> io::Result<()> {
+    Ok(())
+}
+
 /// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG
 /// (`getrandom(2)` on Linux, `/dev/urandom` on other Unix targets).
 ///
@@ -220,5 +245,22 @@ mod tests {
         assert_ne!(a, [0u8; 32]);
         assert_ne!(b, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arm_parent_death_signal_verifies_expected_parent() {
+        // SAFETY: `getppid` is a side-effect-free syscall returning the parent PID.
+        let ppid = unsafe { libc::getppid() } as u32;
+        arm_parent_death_signal(ppid).expect("matching parent PID succeeds");
+
+        let mut sig: libc::c_int = 0;
+        // SAFETY: `PR_GET_PDEATHSIG` writes a single `c_int` to the valid pointer `&mut sig`.
+        let rc = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut sig as *mut libc::c_int) };
+        assert_eq!(rc, 0, "PR_GET_PDEATHSIG should succeed");
+        assert_eq!(sig, libc::SIGKILL, "PDEATHSIG should be armed with SIGKILL");
+
+        let err = arm_parent_death_signal(0).expect_err("mismatched parent PID must fail closed");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
     }
 }

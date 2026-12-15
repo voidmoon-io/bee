@@ -15,7 +15,6 @@ pub mod builtins;
 pub mod vfs;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -463,49 +462,25 @@ pub async fn execute(
     }
     let outer_timeout =
         clamped_timeout(request.timeout_ms) + Duration::from_millis(WORKER_SLACK_MS);
-    let input = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    if input.len() > MAX_FRAME_BYTES {
-        return Err("virtual bash request exceeds frame byte limit".into());
-    }
-    let exe = crate::tools::exec::bee_executable()?;
-    let result = tokio::time::timeout(
-        outer_timeout,
-        crate::tools::exec::run_worker(
-            sandbox,
-            exe.to_str().ok_or("worker executable path is not UTF-8")?,
-            &[
-                "bashkit-worker".into(),
-                "--parent".into(),
-                std::process::id().to_string(),
-            ],
-            input,
-            MAX_FRAME_BYTES,
-        ),
+    crate::script::execute_json_worker(
+        sandbox,
+        &request,
+        &crate::script::JsonWorkerSpec {
+            subcommand: "bashkit-worker",
+            label: "virtual bash",
+            max_frame: MAX_FRAME_BYTES,
+            timeout: outer_timeout,
+            request_too_large: "virtual bash request exceeds frame byte limit",
+        },
     )
     .await
-    .map_err(|_| "virtual bash worker deadline exceeded".to_string())?;
-
-    if result.is_error || result.truncated {
-        return Err(result.content);
-    }
-    serde_json::from_str(&result.content)
-        .map_err(|e| format!("invalid virtual bash worker response: {e}"))
 }
 
 /// Entry point for the hidden `bee bashkit-worker --parent <pid> [--rpc]` subprocess.
 pub fn worker_main(parent: u32, rpc: bool) -> std::process::ExitCode {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` has no pointer preconditions and ensures the worker dies with its supervisor.
-        let pdeath = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-        // SAFETY: `getppid` has no preconditions and catches a supervisor exit before `prctl` completed.
-        let current_parent = unsafe { libc::getppid() };
-        if pdeath != 0 || current_parent as u32 != parent {
-            return std::process::ExitCode::FAILURE;
-        }
+    if bee_userspace::hardening::arm_parent_death_signal(parent).is_err() {
+        return std::process::ExitCode::FAILURE;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = parent;
 
     let _ = crate::set_non_dumpable();
 
@@ -527,28 +502,13 @@ pub fn worker_main(parent: u32, rpc: bool) -> std::process::ExitCode {
         };
     }
 
-    let response = (|| {
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .take((MAX_FRAME_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err("virtual bash request exceeds frame byte limit".into());
-        }
-        let req: VbashRequest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        evaluate(req)
-    })()
+    let response = crate::script::read_bounded_json(
+        std::io::stdin(),
+        MAX_FRAME_BYTES,
+        "virtual bash request exceeds frame byte limit",
+    )
+    .and_then(evaluate)
     .unwrap_or_else(VbashResponse::fatal);
 
-    match serde_json::to_vec(&response) {
-        Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => {
-            if std::io::stdout().write_all(&bytes).is_ok() {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            }
-        }
-        _ => std::process::ExitCode::FAILURE,
-    }
+    crate::script::write_bounded_json(std::io::stdout(), &response, MAX_FRAME_BYTES)
 }

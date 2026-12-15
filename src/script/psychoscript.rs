@@ -7,7 +7,6 @@
 //! directly into Bee's codemode resume loop (both in-memory REPL and SQLite durable sessions).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,13 +18,14 @@ use psychoscript::{
 };
 use serde_json::{json, Value};
 
-use super::{ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_SOURCE};
+use super::{
+    ProposedCall, Request, Response, MAX_BATCH_CALLS, MAX_CHECKPOINT, MAX_FRAME, MAX_OUTPUT_BYTES,
+    MAX_SOURCE,
+};
 
 pub const RUNTIME_ID: &str = "psychoscript-0.8.0/bee-ts-1/json-1";
 
-const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 64;
 const WORKER_EXEC_TIMEOUT_MS: u64 = 1_000;
 const MAX_DATA_OPS_PER_TURN: usize = 256;
@@ -85,32 +85,18 @@ pub fn compile_check(source: &str) -> Result<(), String> {
 
 /// Execute one step (`Start` or `Resume`) inside a disposable sandboxed `bee psychoscript-worker`.
 pub async fn execute(request: Request, sandbox: &crate::Sandbox) -> Result<Response, String> {
-    let input = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    if input.len() > MAX_FRAME {
-        return Err("TypeScript request exceeds byte limit".into());
-    }
-    let exe = crate::tools::exec::bee_executable()?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        crate::tools::exec::run_worker(
-            sandbox,
-            exe.to_str().ok_or("worker path is not UTF-8")?,
-            &[
-                "psychoscript-worker".into(),
-                "--parent".into(),
-                std::process::id().to_string(),
-            ],
-            input,
-            MAX_FRAME,
-        ),
+    super::execute_json_worker(
+        sandbox,
+        &request,
+        &super::JsonWorkerSpec {
+            subcommand: "psychoscript-worker",
+            label: "TypeScript",
+            max_frame: MAX_FRAME,
+            timeout: Duration::from_secs(3),
+            request_too_large: "TypeScript request exceeds byte limit",
+        },
     )
     .await
-    .map_err(|_| "TypeScript worker deadline exceeded".to_string())?;
-    if result.is_error || result.truncated {
-        return Err(result.content);
-    }
-    serde_json::from_str(&result.content)
-        .map_err(|e| format!("invalid TypeScript worker response: {e}"))
 }
 
 #[derive(Default)]
@@ -568,17 +554,7 @@ fn make_durable_batch_fn(bridge: Arc<WorkerBridge>) -> DurableFunction {
 }
 
 fn script_data_limits() -> bee_data::DataLimits {
-    bee_data::DataLimits {
-        max_input_bytes: MAX_OUTPUT_BYTES,
-        max_rows: 10_000,
-        max_depth: MAX_VALUE_DEPTH,
-        max_nodes: 100_000,
-        max_query_bytes: 16 * 1024,
-        max_jq_steps: 150_000,
-        max_jq_live_contexts: 64,
-        max_output_items: 10_000,
-        max_output_bytes: MAX_OUTPUT_BYTES,
-    }
+    super::script_data_limits(MAX_VALUE_DEPTH)
 }
 
 fn host_data_err(prefix: &str, err: bee_data::DataError) -> HostValue {
@@ -1067,42 +1043,19 @@ async fn evaluate_async(request: Request) -> Result<Response, String> {
 
 /// Entry point for the hidden `bee psychoscript-worker --parent <pid>` subprocess.
 pub fn worker_main(parent: u32) -> std::process::ExitCode {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` only sets the calling thread's parent-death signal.
-        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-        // SAFETY: `getppid` is a side-effect-free syscall returning the current parent PID.
-        let ppid = unsafe { libc::getppid() };
-        if rc != 0 || ppid as u32 != parent {
-            return std::process::ExitCode::FAILURE;
-        }
+    if bee_userspace::hardening::arm_parent_death_signal(parent).is_err() {
+        return std::process::ExitCode::FAILURE;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = parent;
 
-    let response = (|| {
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .take((MAX_FRAME + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_FRAME {
-            return Err("TypeScript request exceeds byte limit".into());
-        }
-        evaluate(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?)
-    })()
+    let response = super::read_bounded_json(
+        std::io::stdin(),
+        MAX_FRAME,
+        "TypeScript request exceeds byte limit",
+    )
+    .and_then(evaluate)
     .unwrap_or_else(|message| Response::Error { message });
 
-    match serde_json::to_vec(&response) {
-        Ok(bytes) if bytes.len() <= MAX_FRAME => {
-            if std::io::stdout().write_all(&bytes).is_ok() {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            }
-        }
-        _ => std::process::ExitCode::FAILURE,
-    }
+    super::write_bounded_json(std::io::stdout(), &response, MAX_FRAME)
 }
 
 #[cfg(test)]

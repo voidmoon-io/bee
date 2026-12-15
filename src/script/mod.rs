@@ -15,6 +15,8 @@ use serde_json::Value;
 pub const MAX_SOURCE: usize = 64 * 1024;
 pub const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH_CALLS: usize = 4;
+pub(crate) const MAX_FRAME: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Which bounded VM executes a codemode script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -164,14 +166,112 @@ pub async fn execute(
     sandbox: &crate::Sandbox,
 ) -> Result<Response, String> {
     match lang {
-        ScriptLanguage::TypeScript => psychoscript::execute(request, sandbox).await,
+        ScriptLanguage::TypeScript => Box::pin(psychoscript::execute(request, sandbox)).await,
         #[cfg(feature = "legacy-python")]
-        ScriptLanguage::Python => crate::python::execute(request, sandbox).await,
+        ScriptLanguage::Python => Box::pin(crate::python::execute(request, sandbox)).await,
         #[cfg(not(feature = "legacy-python"))]
         ScriptLanguage::Python => {
             let _ = (request, sandbox);
             Err(PYTHON_UNAVAILABLE.into())
         }
+    }
+}
+
+/// Wire framing and timeout configuration for a hidden one-shot JSON worker subprocess
+/// (`bee <subcommand> --parent <pid>`).
+pub(crate) struct JsonWorkerSpec<'a> {
+    pub subcommand: &'a str,
+    pub label: &'a str,
+    pub max_frame: usize,
+    pub timeout: std::time::Duration,
+    pub request_too_large: &'a str,
+}
+
+/// Dispatch one bounded JSON request/response turn to a hidden `bee <subcommand> --parent <pid>`
+/// worker subprocess inside `sandbox`.
+pub(crate) async fn execute_json_worker<Req, Resp>(
+    sandbox: &crate::Sandbox,
+    request: &Req,
+    spec: &JsonWorkerSpec<'_>,
+) -> Result<Resp, String>
+where
+    Req: Serialize,
+    Resp: serde::de::DeserializeOwned,
+{
+    let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    if input.len() > spec.max_frame {
+        return Err(spec.request_too_large.into());
+    }
+    let exe = crate::tools::exec::bee_executable()?;
+    let exe_str = exe.to_str().ok_or("worker path is not UTF-8")?;
+    let args = [
+        spec.subcommand.to_string(),
+        "--parent".to_string(),
+        std::process::id().to_string(),
+    ];
+    let result = Box::pin(tokio::time::timeout(
+        spec.timeout,
+        crate::tools::exec::run_worker(sandbox, exe_str, &args, input, spec.max_frame),
+    ))
+    .await
+    .map_err(|_| format!("{} worker deadline exceeded", spec.label))?;
+    if result.is_error || result.truncated {
+        return Err(result.content);
+    }
+    serde_json::from_str(&result.content)
+        .map_err(|e| format!("invalid {} worker response: {e}", spec.label))
+}
+
+/// Read and deserialize a bounded JSON request from `reader`, failing closed if the payload
+/// exceeds `max_frame` bytes.
+pub(crate) fn read_bounded_json<Req: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    max_frame: usize,
+    request_too_large: &str,
+) -> Result<Req, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take((max_frame + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max_frame {
+        return Err(request_too_large.into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Serialize `response` as JSON and write it to `writer` if it fits within `max_frame` bytes.
+pub(crate) fn write_bounded_json<Resp: Serialize>(
+    mut writer: impl std::io::Write,
+    response: &Resp,
+    max_frame: usize,
+) -> std::process::ExitCode {
+    match serde_json::to_vec(response) {
+        Ok(bytes) if bytes.len() <= max_frame => {
+            if writer.write_all(&bytes).is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+        _ => std::process::ExitCode::FAILURE,
+    }
+}
+
+/// Shared [`bee_data::DataLimits`] for bounded codemode script runtimes, parameterized by each
+/// runtime's maximum value nesting depth.
+pub(crate) fn script_data_limits(max_depth: usize) -> bee_data::DataLimits {
+    bee_data::DataLimits {
+        max_input_bytes: MAX_OUTPUT_BYTES,
+        max_rows: 10_000,
+        max_depth,
+        max_nodes: 100_000,
+        max_query_bytes: 16 * 1024,
+        max_jq_steps: 150_000,
+        max_jq_live_contexts: 64,
+        max_output_items: 10_000,
+        max_output_bytes: MAX_OUTPUT_BYTES,
     }
 }
 
@@ -695,5 +795,31 @@ mod tests {
         assert!(parse_query_all_option(json!({ "all": true }).as_object().unwrap()).unwrap());
         assert!(parse_query_all_option(json!({ "all": "yes" }).as_object().unwrap()).is_err());
         assert!(parse_query_all_option(json!({ "extra": true }).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn bounded_json_helpers_enforce_frame_limits() {
+        let payload = br#"{"ok":true}"#;
+        let parsed: Value =
+            read_bounded_json(&payload[..], payload.len(), "too large").expect("exact limit fits");
+        assert_eq!(parsed, json!({ "ok": true }));
+
+        let err = read_bounded_json::<Value>(&payload[..], payload.len() - 1, "too large")
+            .expect_err("payload over limit must be refused");
+        assert_eq!(err, "too large");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            write_bounded_json(&mut out, &parsed, payload.len()),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(out, payload);
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_bounded_json(&mut refused, &parsed, payload.len() - 1),
+            std::process::ExitCode::FAILURE
+        );
+        assert!(refused.is_empty());
     }
 }

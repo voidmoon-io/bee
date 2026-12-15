@@ -445,7 +445,10 @@ async fn one_call(
         Ok(r) => r,
         // reqwest errors carry the URL (no secret: the token is a header) — keep the text short.
         Err(e) => {
-            return ApiResponse::transport_error(format!("request failed: {}", e.without_url()))
+            return ApiResponse::transport_error(format!(
+                "request failed: {}",
+                with_causes(&e.without_url())
+            ))
         }
     };
     let status = resp.status().as_u16();
@@ -514,6 +517,22 @@ async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>
         out.extend_from_slice(&chunk);
     }
     Ok((out, false))
+}
+
+/// `e` and what caused it: reqwest's own text says only that sending failed, not whether the name did
+/// not resolve, the connection was refused or the certificate was bad.
+pub(crate) fn with_causes(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let line = c.to_string();
+        if !text.contains(&line) {
+            text.push_str(": ");
+            text.push_str(&line);
+        }
+        cause = c.source();
+    }
+    text
 }
 
 #[cfg(test)]

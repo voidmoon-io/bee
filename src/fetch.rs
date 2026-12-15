@@ -666,7 +666,7 @@ pub async fn fetch_with_resolver_and_proxy(
         let mut resp = tokio::time::timeout(remaining, client.get(current_url.clone()).send())
             .await
             .map_err(|_| FetchError::TimedOut(timeout_secs))?
-            .map_err(|e| FetchError::Network(with_causes(&e)))?;
+            .map_err(|e| FetchError::Network(crate::forge::with_causes(&e)))?;
 
         let status = resp.status();
         if is_redirect_status(status) {
@@ -772,22 +772,6 @@ pub async fn fetch_with_resolver_and_proxy(
     Err(FetchError::Refused(format!(
         "redirect limit exceeded (max {MAX_REDIRECTS} hops)"
     )))
-}
-
-/// `e` and what caused it: reqwest's own text says only that sending failed, not whether the name did
-/// not resolve, the connection was refused or the certificate was bad.
-fn with_causes(e: &reqwest::Error) -> String {
-    let mut text = e.to_string();
-    let mut cause = std::error::Error::source(e);
-    while let Some(c) = cause {
-        let line = c.to_string();
-        if !text.contains(&line) {
-            text.push_str(": ");
-            text.push_str(&line);
-        }
-        cause = c.source();
-    }
-    text
 }
 
 fn is_binary_content_type(ct: &str) -> bool {

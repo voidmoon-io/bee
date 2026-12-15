@@ -207,8 +207,8 @@ pub fn catalog() -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             category: "view",
-            label: "Toggle call verbosity (normal / verbose)",
-            hint: "/verbose",
+            label: "Toggle call view (quiet comb / verbose code)",
+            hint: "^O",
             action: PaletteAction::CycleVerbosity,
         },
         PaletteEntry {

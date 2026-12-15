@@ -112,6 +112,16 @@ impl CallEvent {
                 };
                 text.push_str(&format!("\n{lang}:\n{source}"));
             }
+        } else if self.call.name == "vbash" {
+            if let Some(cmd) = self
+                .call
+                .arguments
+                .get("command")
+                .or_else(|| self.call.arguments.get("script"))
+                .and_then(|v| v.as_str())
+            {
+                text.push_str(&format!("\nvbash:\n{cmd}"));
+            }
         }
         match &self.outcome {
             CallOutcome::Running => {}

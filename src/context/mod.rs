@@ -13,6 +13,7 @@
 pub mod budget;
 pub mod compact;
 pub mod config;
+pub mod packet;
 pub mod precompute;
 pub mod summary;
 
@@ -21,17 +22,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::metrics::Recorder;
+use crate::plan::SharedPlan;
 use crate::provider::{Conversation, Message, Model, ToolSchema, Usage};
 use crate::spend::SpendCap;
 use crate::transcript::{CompactionEvent, CompactionKind};
 
 use compact::{CallNote, TurnSpan};
+use packet::ArtifactTrail;
 use precompute::{PrecomputeJob, PrecomputeKey, PrecomputeSlot};
 use summary::SummaryState;
 
 pub use budget::{ContextBudget, WindowSource};
 pub use config::{ConfigError, ContextConfig, ResolvedContext};
 use serde::{Deserialize, Serialize};
+
+/// The share of the working size a fold's state packet may take.
+const PACKET_SHARE: f32 = 0.05;
 
 /// What a session knows about its context before it starts: the `[context]` layers below the scenario
 /// (user and project config), and the provider file's `context_window` and `max_tokens`.
@@ -101,11 +107,29 @@ pub struct ContextManager {
     turns_gone: u32,
     /// Turns removed so far, as the marker states.
     removed: u32,
+    /// The files touched in turns that are gone, for the state packet.
+    trail: ArtifactTrail,
+    /// The session's live plan, for the state packet.
+    plan: Option<SharedPlan>,
     events: Vec<CompactionEvent>,
     /// Timestamp of the last completed model turn, for cache-TTL-aware precomputation (MOON-347).
     last_model_turn_at: Option<Instant>,
     /// Single background precomputed compaction slot (aborted on drop/reset/error/fork).
     precompute: PrecomputeSlot,
+}
+
+/// The turns a compaction takes out of the conversation, and what its event says about them.
+struct Fold {
+    /// The model turn it runs before.
+    turn: u32,
+    /// Where the head begins and ends, and where the folded turns end.
+    preamble: usize,
+    head_end: usize,
+    end: usize,
+    /// The turns folded, and the numbers of the first and last.
+    count: u32,
+    turns: (u32, u32),
+    before_tokens: u32,
 }
 
 /// The current request taken out of a fold's range, to be put back after the head.
@@ -128,6 +152,9 @@ pub struct CompactionSnapshot {
     pub head_request: bool,
     pub turns_gone: u32,
     pub removed: u32,
+    /// The files touched in turns that are gone.
+    #[serde(default, skip_serializing_if = "ArtifactTrail::is_empty")]
+    pub trail: ArtifactTrail,
     /// Notes for the calls whose results are still in the conversation, by call id.
     pub notes: BTreeMap<String, CallNote>,
 }
@@ -176,6 +203,8 @@ impl ContextManager {
                 request: None,
                 turns_gone: 0,
                 removed: 0,
+                trail: ArtifactTrail::default(),
+                plan: None,
                 events: Vec::new(),
                 last_model_turn_at: None,
                 precompute: PrecomputeSlot::default(),
@@ -395,6 +424,113 @@ impl ContextManager {
         } else if let Some(i) = self.request {
             self.request = (i + convo.messages.len()).checked_sub(lift.len_before);
         }
+    }
+
+    /// The session's live plan, so a fold can state it. Call before [`prepare`](Self::prepare).
+    pub fn track_plan(&mut self, plan: &SharedPlan) {
+        self.plan = Some(plan.clone());
+    }
+
+    /// The most bytes of state a fold adds beside the summary.
+    fn packet_bytes(&self) -> usize {
+        self.share_bytes(PACKET_SHARE).min(packet::MAX_PACKET_BYTES)
+    }
+
+    /// The text of the head message that stands in for the turns now gone: `text`, how to find their
+    /// calls again, and the state bee kept.
+    fn head_message(&self, text: String, tools: &[ToolSchema]) -> Message {
+        let mut text = with_history_recovery(text, tools);
+        let plan = self
+            .plan
+            .as_ref()
+            .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        if let Some(state) = packet::render(&self.trail, plan.as_ref(), self.packet_bytes()) {
+            text.push('\n');
+            text.push_str(&state);
+        }
+        Message::User {
+            text,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Replace the head and the folded turns with the new summary `text`, which covers any earlier
+    /// summary and marker.
+    fn fold_into_summary(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        fold: Fold,
+        text: String,
+        usage: Option<Usage>,
+    ) {
+        let (first, last) = fold.turns;
+        let state = SummaryState::next(self.summary.as_ref(), text, first, last);
+        self.turns_gone += fold.count;
+        self.trail
+            .record(&convo.messages[fold.head_end..fold.end], &self.notes);
+        let lift = self.lift_request(convo, fold.preamble, fold.end);
+        convo.messages.drain(fold.preamble..fold.end);
+        convo.messages.insert(
+            fold.preamble,
+            self.head_message(state.message_text(), tools),
+        );
+        self.summary = Some(state);
+        self.head_summary = true;
+        self.head_marker = false;
+        self.settle_request(convo, lift);
+        self.events.push(CompactionEvent {
+            turn: fold.turn,
+            kind: CompactionKind::Summarized,
+            items: fold.count,
+            turns: Some(fold.turns),
+            before_tokens: fold.before_tokens,
+            after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+            usage,
+            error: None,
+        });
+    }
+
+    /// Remove the folded turns after a summary call failed, keeping any summary and leaving one
+    /// marker (R7). The state goes with the marker, the newest head message, and leaves the summary's.
+    fn remove_fold(
+        &mut self,
+        convo: &mut Conversation,
+        tools: &[ToolSchema],
+        fold: Fold,
+        error: String,
+    ) {
+        self.turns_gone += fold.count;
+        self.removed += fold.count;
+        self.trail
+            .record(&convo.messages[fold.head_end..fold.end], &self.notes);
+        let lift = self.lift_request(convo, fold.head_end, fold.end);
+        convo.messages.drain(fold.head_end..fold.end);
+        if let Some(summary) = self.summary.as_ref().filter(|_| self.head_summary) {
+            convo.messages[fold.preamble] = Message::User {
+                text: with_history_recovery(summary.message_text(), tools),
+                attachments: Vec::new(),
+            };
+        }
+        let marker = self.head_message(compact::removal_marker(self.removed), tools);
+        let at = fold.preamble + usize::from(self.head_summary);
+        if self.head_marker {
+            convo.messages[at] = marker;
+        } else {
+            convo.messages.insert(at, marker);
+            self.head_marker = true;
+        }
+        self.settle_request(convo, lift);
+        self.events.push(CompactionEvent {
+            turn: fold.turn,
+            kind: CompactionKind::Removed,
+            items: fold.count,
+            turns: Some(fold.turns),
+            before_tokens: fold.before_tokens,
+            after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
+            usage: None,
+            error: Some(error),
+        });
     }
 
     /// Bring the request `convo` and `tools` make within budget, then measure it (contracts/context.md
@@ -648,6 +784,22 @@ impl ContextManager {
         // 1. Elision (R5): bulky text results and old attachments in the middle region.
         let before = total_tokens(text_bytes, media_tokens, self.ratio);
         let bulky_bytes = (self.cfg.bulky_tokens as f32 * self.ratio) as usize;
+        // Every edit to the middle rewrites the provider's cached prefix and costs a model its
+        // reasoning from there on, so an elision must free a whole batch: one that frees a result
+        // at a time would pay that on every turn. Under `hard` it waits until there is a batch; over
+        // it, a small one does not stand in for folding.
+        let batch = (b * f64::from(self.cfg.target_gap)) as u32;
+        let worthwhile = compact::elidable_tokens(
+            convo,
+            &self.notes,
+            head_end,
+            middle_end,
+            bulky_bytes,
+            self.ratio,
+        ) >= batch;
+        if !worthwhile && before < hard {
+            return (None, false);
+        }
         let elided = compact::elide(
             convo,
             &self.notes,
@@ -672,7 +824,7 @@ impl ContextManager {
                 error: None,
             });
         }
-        if after_elide < hard {
+        if after_elide < hard && worthwhile {
             return (None, false);
         }
 
@@ -709,7 +861,8 @@ impl ContextManager {
                     candidate.key.first_turn,
                     candidate.key.last_turn,
                 );
-                let summary_msg_bytes = with_history_recovery(state.message_text(), tools).len();
+                let summary_msg_bytes =
+                    with_history_recovery(state.message_text(), tools).len() + self.packet_bytes();
                 let removed_text: usize = convo.messages[preamble..candidate.key.fold_end]
                     .iter()
                     .map(budget::message_bytes)
@@ -724,31 +877,17 @@ impl ContextManager {
                     self.ratio,
                 );
                 if projected <= self.working_tokens() {
-                    self.turns_gone += candidate.key.fold_count as u32;
-                    let lift = self.lift_request(convo, preamble, candidate.key.fold_end);
-                    convo.messages.drain(preamble..candidate.key.fold_end);
-                    convo.messages.insert(
-                        preamble,
-                        Message::User {
-                            text: with_history_recovery(state.message_text(), tools),
-                            attachments: Vec::new(),
-                        },
-                    );
-                    self.summary = Some(state);
-                    self.head_summary = true;
-                    self.head_marker = false;
                     self.precompute.cancel();
-                    self.settle_request(convo, lift);
-                    self.events.push(CompactionEvent {
+                    let fold = Fold {
                         turn,
-                        kind: CompactionKind::Summarized,
-                        items: candidate.key.fold_count as u32,
-                        turns: Some((candidate.key.first_turn, candidate.key.last_turn)),
+                        preamble,
+                        head_end,
+                        end: candidate.key.fold_end,
+                        count: candidate.key.fold_count as u32,
+                        turns: (candidate.key.first_turn, candidate.key.last_turn),
                         before_tokens: before,
-                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-                        usage: candidate.usage,
-                        error: None,
-                    });
+                    };
+                    self.fold_into_summary(convo, tools, fold, candidate.text, candidate.usage);
                     return (candidate.usage, candidate.billed);
                 }
             }
@@ -796,64 +935,22 @@ impl ContextManager {
             deadline,
         )
         .await;
-        self.turns_gone += fold as u32;
-
+        let fold = Fold {
+            turn,
+            preamble,
+            head_end,
+            end: fold_end,
+            count: fold as u32,
+            turns: (first, last),
+            before_tokens: before,
+        };
         match outcome {
             Ok((text, usage)) => {
-                // The new summary replaces the whole head, folding any marker into itself.
-                let state = SummaryState::next(self.summary.as_ref(), text, first, last);
-                let lift = self.lift_request(convo, preamble, fold_end);
-                convo.messages.drain(preamble..fold_end);
-                convo.messages.insert(
-                    preamble,
-                    Message::User {
-                        text: with_history_recovery(state.message_text(), tools),
-                        attachments: Vec::new(),
-                    },
-                );
-                self.summary = Some(state);
-                self.head_summary = true;
-                self.head_marker = false;
-                self.settle_request(convo, lift);
-                self.events.push(CompactionEvent {
-                    turn,
-                    kind: CompactionKind::Summarized,
-                    items: fold as u32,
-                    turns: Some((first, last)),
-                    before_tokens: before,
-                    after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-                    usage,
-                    error: None,
-                });
+                self.fold_into_summary(convo, tools, fold, text, usage);
                 (usage, false)
             }
             Err(error) => {
-                // 3. Remove instead, keeping the summary and leaving one marker (R7).
-                let lift = self.lift_request(convo, head_end, fold_end);
-                convo.messages.drain(head_end..fold_end);
-                self.removed += fold as u32;
-                let marker = Message::User {
-                    text: with_history_recovery(compact::removal_marker(self.removed), tools),
-                    attachments: Vec::new(),
-                };
-                let at = preamble + usize::from(self.head_summary);
-                if self.head_marker {
-                    convo.messages[at] = marker;
-                } else {
-                    convo.messages.insert(at, marker);
-                    self.head_marker = true;
-                }
-                self.settle_request(convo, lift);
-                self.events.push(CompactionEvent {
-                    turn,
-                    kind: CompactionKind::Removed,
-                    items: fold as u32,
-                    turns: Some((first, last)),
-                    before_tokens: before,
-                    after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-                    usage: None,
-                    error: Some(error),
-                });
+                self.remove_fold(convo, tools, fold, error);
                 (None, false)
             }
         }
@@ -907,31 +1004,16 @@ impl ContextManager {
         )
         .await?;
 
-        self.turns_gone += fold as u32;
-        let state = SummaryState::next(self.summary.as_ref(), text, first, last);
-        let lift = self.lift_request(convo, preamble, fold_end);
-        convo.messages.drain(preamble..fold_end);
-        convo.messages.insert(
-            preamble,
-            Message::User {
-                text: with_history_recovery(state.message_text(), tools),
-                attachments: Vec::new(),
-            },
-        );
-        self.summary = Some(state);
-        self.head_summary = true;
-        self.head_marker = false;
-        self.settle_request(convo, lift);
-        self.events.push(CompactionEvent {
+        let fold = Fold {
             turn,
-            kind: CompactionKind::Summarized,
-            items: fold as u32,
-            turns: Some((first, last)),
+            preamble,
+            head_end,
+            end: fold_end,
+            count: fold as u32,
+            turns: (first, last),
             before_tokens: before,
-            after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-            usage,
-            error: None,
-        });
+        };
+        self.fold_into_summary(convo, tools, fold, text, usage);
         Ok(usage)
     }
 
@@ -1051,64 +1133,22 @@ impl ContextManager {
                 deadline,
             )
             .await;
-            self.turns_gone += fold as u32;
             folded_count = fold;
-
+            let fold = Fold {
+                turn,
+                preamble,
+                head_end,
+                end: fold_end,
+                count: fold as u32,
+                turns: (first, last),
+                before_tokens: before_fold,
+            };
             match outcome {
                 Ok((text, usage)) => {
-                    let state = SummaryState::next(self.summary.as_ref(), text, first, last);
-                    let lift = self.lift_request(convo, preamble, fold_end);
-                    convo.messages.drain(preamble..fold_end);
-                    convo.messages.insert(
-                        preamble,
-                        Message::User {
-                            text: with_history_recovery(state.message_text(), tools),
-                            attachments: Vec::new(),
-                        },
-                    );
-                    self.summary = Some(state);
-                    self.head_summary = true;
-                    self.head_marker = false;
-                    self.settle_request(convo, lift);
-                    self.events.push(CompactionEvent {
-                        turn,
-                        kind: CompactionKind::Summarized,
-                        items: fold as u32,
-                        turns: Some((first, last)),
-                        before_tokens: before_fold,
-                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-                        usage,
-                        error: None,
-                    });
+                    self.fold_into_summary(convo, tools, fold, text, usage);
                     summary_usage = usage;
                 }
-                Err(error) => {
-                    let lift = self.lift_request(convo, head_end, fold_end);
-                    convo.messages.drain(head_end..fold_end);
-                    self.removed += fold as u32;
-                    let marker = Message::User {
-                        text: with_history_recovery(compact::removal_marker(self.removed), tools),
-                        attachments: Vec::new(),
-                    };
-                    let at = preamble + usize::from(self.head_summary);
-                    if self.head_marker {
-                        convo.messages[at] = marker;
-                    } else {
-                        convo.messages.insert(at, marker);
-                        self.head_marker = true;
-                    }
-                    self.settle_request(convo, lift);
-                    self.events.push(CompactionEvent {
-                        turn,
-                        kind: CompactionKind::Removed,
-                        items: fold as u32,
-                        turns: Some((first, last)),
-                        before_tokens: before_fold,
-                        after_tokens: budget::estimate_tokens(convo, tools, self.ratio),
-                        usage: None,
-                        error: Some(error),
-                    });
-                }
+                Err(error) => self.remove_fold(convo, tools, fold, error),
             }
         }
 
@@ -1158,6 +1198,7 @@ impl ContextManager {
         self.request = None;
         self.turns_gone = 0;
         self.removed = 0;
+        self.trail = ArtifactTrail::default();
         self.events.clear();
     }
 
@@ -1179,6 +1220,7 @@ impl ContextManager {
             head_request: self.head_request,
             turns_gone: self.turns_gone,
             removed: self.removed,
+            trail: self.trail.clone(),
             notes: self
                 .notes
                 .iter()
@@ -1223,6 +1265,7 @@ impl ContextManager {
         });
         self.turns_gone = snapshot.turns_gone;
         self.removed = snapshot.removed;
+        self.trail = snapshot.trail.bounded();
         Ok(())
     }
 }

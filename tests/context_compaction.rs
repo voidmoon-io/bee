@@ -1946,3 +1946,124 @@ async fn the_repl_compacts_and_retries_once_after_a_provider_overflow() {
     assert_eq!(model.agent_attempts.load(Ordering::SeqCst), 3);
     assert!(off.compactions.is_empty());
 }
+
+/// Elision edits the cached prefix, so it waits for a whole batch: one result at a time, every turn,
+/// would cost a cache rewrite per turn.
+#[tokio::test]
+async fn elision_frees_a_whole_batch_or_waits() {
+    // Prose that elision cannot touch keeps the estimate over `soft` after each pass.
+    let m = TestModel::new(40, Summary::Ok, content_2k).with_assistant_prose(900);
+    let r = episode(&m, inputs(16_384, true)).await;
+    let budget = f64::from(
+        bee::context::ContextManager::for_session(&inputs(16_384, true), None, m.id())
+            .unwrap()
+            .0
+            .working_tokens(),
+    );
+    let elided: Vec<_> =
+        r.t.compactions
+            .iter()
+            .filter(|e| e.kind == CompactionKind::Elided)
+            .collect();
+    assert!(!elided.is_empty());
+    for e in elided {
+        let freed = f64::from(e.before_tokens - e.after_tokens);
+        assert!(
+            freed >= budget * 0.10 - 1.0 || f64::from(e.before_tokens) >= budget * 0.85 - 1.0,
+            "a small elision under `hard`: {e:?}"
+        );
+    }
+}
+
+/// A fold states what bee knows itself: the files touched and the plan as it stands. The next fold
+/// replaces that state, whether it summarizes or removes, and a resumed session keeps it.
+#[tokio::test]
+async fn a_fold_states_the_files_touched_and_the_plan() {
+    use bee::context::ContextManager;
+    use std::time::{Duration, Instant};
+
+    fn edit(convo: &mut Conversation, n: usize) {
+        let id = format!("w{n}");
+        convo.messages.push(Message::Assistant {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: id.clone(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": format!("src/file_{n}.rs") }),
+                signature: None,
+            }],
+            reasoning: Vec::new(),
+        });
+        convo.messages.push(Message::ToolResult {
+            call_id: id,
+            name: "edit_file".into(),
+            content: "edited".into(),
+            is_error: false,
+            provenance: bee::provider::Provenance::Child,
+            attachments: Vec::new(),
+        });
+    }
+    fn packets(convo: &Conversation) -> Vec<&str> {
+        convo
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { text, .. } if text.contains("source=\"bee:state\"") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let plan = bee::plan::SharedPlan::default();
+    plan.lock()
+        .unwrap()
+        .add("m1", "wire the parser", "tests pass", None)
+        .unwrap();
+    let (mut ctx, _) =
+        ContextManager::for_session(&inputs(64_000, true), None, "mock/compaction").unwrap();
+    ctx.track_plan(&plan);
+    let mut convo = Conversation::new("s", "go");
+    for n in 0..3 {
+        edit(&mut convo, n);
+    }
+    let ok = TestModel::new(0, Summary::Ok, content_600);
+    ctx.compact_now(&mut convo, &[], &ok, deadline, 0)
+        .await
+        .unwrap();
+    let first = packets(&convo);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("[pending] m1: wire the parser"));
+    assert!(first[0].contains("src/file_0.rs") && first[0].contains("src/file_1.rs"));
+    assert!(
+        !first[0].contains("src/file_2.rs"),
+        "the newest turn is still in the conversation"
+    );
+
+    // Through a session record.
+    let snapshot = ctx.compaction_snapshot(&convo.messages).unwrap();
+    let stored = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+    let (mut ctx, _) =
+        ContextManager::for_session(&inputs(64_000, true), None, "mock/compaction").unwrap();
+    ctx.restore_compaction(stored, &convo.messages).unwrap();
+    plan.lock().unwrap().start("m1").unwrap();
+    ctx.track_plan(&plan);
+
+    // The next fold loses its summary call: the marker carries the state, and only the marker.
+    edit(&mut convo, 3);
+    let failing = TestModel::new(0, Summary::Fail, content_600);
+    let (compacted, _) = ctx
+        .emergency_compact(&mut convo, &[], &failing, deadline, 1)
+        .await;
+    assert!(compacted);
+    let second = packets(&convo);
+    assert_eq!(second.len(), 1, "state is replaced, not stacked");
+    assert!(second[0].starts_with("[bee] "), "{}", second[0]);
+    assert!(second[0].contains("[in progress] m1: wire the parser"));
+    for n in 0..3 {
+        assert!(second[0].contains(&format!("src/file_{n}.rs")));
+    }
+    assert!(ctx.compaction_snapshot(&convo.messages).is_some());
+}

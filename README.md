@@ -246,14 +246,17 @@ because it can be: accuracy falls and each turn costs more well before then. Pas
 **elision** replaces bulky old results with one-line stubs that keep what was denied; past `hard`,
 **summarization** folds the oldest turns in the middle region into a summary framed as untrusted
 data (or removes them with a marker if that call fails). The preamble and recent window are never
-touched, and the transcript always keeps every turn in full. With `precompute = true`, bee spawns a
-single cache-aware background summarization task once estimated tokens cross `hard -
-precompute_lead` while the prompt cache is still hot (`cache_ttl_secs`, aligned with 1-hour extended
-prompt-cache TTL), swapping ready summaries in with zero synchronous wait when `hard` triggers.
-`compaction` is on by default (`compaction = false` turns it off); `precompute` is **off by
-default** until paired runs validate completion parity. If the provider still refuses a request for
-its length, bee compacts hard and retries that turn once. Subagents inherit these settings; one that
-runs on another model uses that model's own window.
+touched, and the transcript always keeps every turn in full. Beside the summary bee puts what it
+knows itself: the plan as it stands, and the files its file tools changed and read. Each fold
+replaces that state. Elision frees at least `target_gap` at a time, because every edit to earlier
+messages rewrites the prompt cache. With `precompute = true`, bee spawns a single cache-aware
+background summarization task once estimated tokens cross `hard - precompute_lead` while the prompt
+cache is still hot (`cache_ttl_secs`, aligned with 1-hour extended prompt-cache TTL), swapping ready
+summaries in with zero synchronous wait when `hard` triggers. `compaction` is on by default
+(`compaction = false` turns it off); `precompute` is **off by default** until paired runs validate
+completion parity. If the provider still refuses a request for its length, bee compacts hard and
+retries that turn once. Subagents inherit these settings; one that runs on another model uses that
+model's own window.
 
 ```toml
 # ~/.config/bee/config.toml, .bee/config.toml, or a scenario file (top-level, beside [scenario])

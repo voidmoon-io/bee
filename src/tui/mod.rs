@@ -130,6 +130,8 @@ pub async fn run(
     let mut active_model_override: Option<Arc<dyn Model>> = None;
 
     let mut events = EventStream::new();
+    // A wakeup that came due, to run as the next turn (`crate::wakeup`).
+    let mut woken: Option<String> = None;
     // An unfinished durable submission resumes before any new input is taken.
     if resume_durable {
         let active_model: &dyn Model = active_model_override.as_deref().unwrap_or(model);
@@ -175,8 +177,13 @@ pub async fn run(
 
         // A submitted line runs through the shared slash-command router first; anything else starts
         // a model turn driven to completion while still pumping the UI.
-        if let Some(text) = queued.pop_front().or_else(|| app.take_outbox()) {
-            if let Some(p) = &hist_path {
+        let wakeup = woken.take();
+        let is_wakeup = wakeup.is_some();
+        if let Some(text) = wakeup
+            .or_else(|| queued.pop_front())
+            .or_else(|| app.take_outbox())
+        {
+            if let Some(p) = hist_path.as_ref().filter(|_| !is_wakeup) {
                 input::InputState::append_history(p, &text);
             }
             let current_model_id = active_model_override
@@ -184,18 +191,25 @@ pub async fn run(
                 .map(Model::id)
                 .unwrap_or_else(|| model.id())
                 .to_string();
-            let prompt = match handle_tui_submission(
-                &text,
-                &mut app,
-                &mut conversation,
-                &mut ledger,
-                registry,
-                sandbox,
-                config,
-                &current_model_id,
-                &session_sink,
-                &mut session_rx,
-            ) {
+            let action = if is_wakeup {
+                // bee's own message: never a slash command, whatever the note says.
+                ledger.record_user_message(&text);
+                CommandAction::Send(text)
+            } else {
+                handle_tui_submission(
+                    &text,
+                    &mut app,
+                    &mut conversation,
+                    &mut ledger,
+                    registry,
+                    sandbox,
+                    config,
+                    &current_model_id,
+                    &session_sink,
+                    &mut session_rx,
+                )
+            };
+            let prompt = match action {
                 CommandAction::Quit => {
                     app.should_quit = true;
                     break;
@@ -389,17 +403,21 @@ pub async fn run(
         enum IdleWake {
             Input(Option<Result<crossterm::event::Event, io::Error>>),
             Session(Box<SessionEvent>),
+            Due,
             Tick,
         }
+        let wakeups = config.wakeups.as_ref();
         let wake = match tick_interval(&app) {
             Some(period) => tokio::select! {
                 ev = events.next() => IdleWake::Input(ev),
                 Some(ev) = session_rx.recv() => IdleWake::Session(Box::new(ev)),
+                () = crate::wakeup::due(wakeups) => IdleWake::Due,
                 _ = tokio::time::sleep(period) => IdleWake::Tick,
             },
             None => tokio::select! {
                 ev = events.next() => IdleWake::Input(ev),
                 Some(ev) = session_rx.recv() => IdleWake::Session(Box::new(ev)),
+                () = crate::wakeup::due(wakeups) => IdleWake::Due,
             },
         };
         match wake {
@@ -409,6 +427,13 @@ pub async fn run(
             }
             IdleWake::Session(ev) => {
                 update(&mut app, Message::Session(ev));
+                continue;
+            }
+            IdleWake::Due => {
+                if let Some(fired) = wakeups.and_then(|w| w.take_due()) {
+                    crate::repl::ReplOutput::info(&session_sink, &fired.notice);
+                    woken = Some(fired.prompt);
+                }
                 continue;
             }
             IdleWake::Input(Some(Ok(ev))) => {

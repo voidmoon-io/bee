@@ -146,6 +146,9 @@ pub const PROVISIONAL_TABLE: &[(&str, StepClass)] = &[
     ("http_intercept", StepClass::Analysis),
     ("cvss", StepClass::Paperwork),
     ("ask_user", StepClass::Paperwork),
+    ("wake_create", StepClass::Paperwork),
+    ("wake_list", StepClass::Paperwork),
+    ("wake_cancel", StepClass::Paperwork),
     // CTF terminal tools: ending the run, like `finish`.
     ("submit_flag", StepClass::Paperwork),
     ("give_up", StepClass::Paperwork),

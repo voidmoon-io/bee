@@ -152,6 +152,8 @@ pub struct ReplConfig {
     pub lessons_digest: Option<String>,
     /// Switchable model profiles (`"default"` plus `[providers.<alias>]`) offered by `/model`.
     pub model_profiles: Vec<ReplModelProfile>,
+    /// The session's wakeups, which the front-end runs when they come due. `None`: it has none.
+    pub wakeups: Option<Arc<crate::wakeup::Wakeups>>,
 }
 
 /// The REPL's session-lifetime context state (025). [`ReplState::reset`] is `/clear`'s half of it.
@@ -299,6 +301,7 @@ impl Default for ReplConfig {
             judge: None,
             lessons_digest: None,
             model_profiles: Vec::new(),
+            wakeups: None,
         }
     }
 }

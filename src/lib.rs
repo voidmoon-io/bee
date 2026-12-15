@@ -121,6 +121,8 @@ pub mod tools;
 pub mod transcript;
 // Deterministic cron & event workflows: zero-LLM Monty probes waking agents only on trigger (MOON-344).
 pub mod trigger;
+// Wakeups: an agent asks to be started again later, in the same conversation.
+pub mod wakeup;
 pub mod workflow;
 // The top of a model turn: lease expiry, release, MCP refresh (024 FR-028–FR-030).
 pub mod turn;

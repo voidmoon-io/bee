@@ -57,6 +57,7 @@ pub mod task;
 pub mod tool_create;
 #[cfg(feature = "vbash")]
 pub mod vbash;
+pub mod wake;
 
 // Security analysis tools (016-native-tools). Each is gated by its family's feature so a build that
 // selects none of them compiles none of them; `outcome` above is NOT gated, because the fail-closed
@@ -109,6 +110,7 @@ pub use gh_ensure::GITHUB_ENSURE_TOOLS;
 pub use job::JOB_TOOLS;
 pub use linear::{LINEAR_EDIT_TOOLS, LINEAR_READ_TOOLS};
 pub use linear_ensure::LINEAR_ENSURE_TOOLS;
+pub use wake::WAKE_TOOLS;
 
 /// The CTF terminal tools (US3), enabled only when a scenario lists them.
 pub const CTF_TOOLS: &[&str] = &["submit_flag", "give_up"];
@@ -284,6 +286,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || name == "status"
         || RUN_TOOLS.contains(&name)
         || PLAN_TOOLS.contains(&name)
+        || WAKE_TOOLS.contains(&name)
         || CODEMODE_TOOLS.contains(&name)
         || VBASH_TOOLS.contains(&name)
         || HARNESS_STATE_TOOLS.contains(&name)
@@ -682,6 +685,9 @@ pub struct ToolDeps {
     /// The session's shared milestone plan (MOON-335), shared by `plan`, `finish`, and the durable
     /// driver.
     pub plan: crate::plan::SharedPlan,
+    /// The session's wakeups. `None` — a batch run, a subagent — registers no `wake_*` tool: nothing
+    /// would be there to wake.
+    pub wakeups: Option<std::sync::Arc<crate::wakeup::Wakeups>>,
     /// Root directory for reversible runtime harness-state edits (MOON-353). `None` uses
     /// `.bee/harness-state` under the current directory.
     pub harness_state_dir: Option<std::path::PathBuf>,
@@ -1603,6 +1609,9 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
         "give_up" => Box::new(ctf::GiveUp),
         "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
+        "wake_create" | "wake_list" | "wake_cancel" => {
+            return Ok(deps.wakeups.as_ref().and_then(|w| wake::build(name, w)))
+        }
         "codemode" => Box::new(codemode::CodemodeTool),
         #[cfg(feature = "vbash")]
         "vbash" => Box::new(vbash::VbashTool),

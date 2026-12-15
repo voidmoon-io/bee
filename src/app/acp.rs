@@ -281,6 +281,13 @@ impl SessionFactory for Factory {
             deps.task_hints.timeout_secs = Some(delegation_timeout_secs);
             built.registry.set_deps(std::sync::Arc::new(deps));
         }
+        // The session's id is its saved conversation's, whether it is new or being loaded.
+        let wakeups = bee::wakeup::store::WakeupStore::default_location(&req.cwd)
+            .map(bee::wakeup::Wakeups::new);
+        if let Some(w) = &wakeups {
+            bee::wakeup::install(&mut built.registry, w, &cfg.tools);
+            notices.extend(w.attach(&req.id));
+        }
         let escalation = built
             .escalation
             .take()
@@ -310,6 +317,7 @@ impl SessionFactory for Factory {
             breaker: cfg.breaker.clone(),
             judge,
             state: std::sync::Mutex::new(bee::repl::ReplState::with_context(context)),
+            wakeups,
             ..ReplConfig::default()
         };
         Ok(OpenedSession {

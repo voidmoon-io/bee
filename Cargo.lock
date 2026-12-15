@@ -525,6 +525,7 @@ dependencies = [
  "hyper-util",
  "ignore",
  "insta",
+ "jiff 0.2.38",
  "libc",
  "memmap2",
  "monty",

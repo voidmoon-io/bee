@@ -81,6 +81,8 @@ struct TestFactory {
     audit: Option<Arc<bee::sandbox::ScriptedAudit>>,
     /// Offer a second model, `fast` (`mock/fast`), beside the session's own (`default`).
     offer_fast: bool,
+    /// Where sessions keep their wakeups. `None`: they have no `wake_*` tools.
+    wakeups: Option<std::path::PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -134,9 +136,20 @@ impl SessionFactory for TestFactory {
             .take()
             .map(ReplEscalation::new)
             .transpose()?;
+        let wakeups = self.wakeups.as_ref().map(|root| {
+            let w = bee::wakeup::Wakeups::new(bee::wakeup::store::WakeupStore::new(root, &req.cwd));
+            let tools: Vec<String> = bee::tools::WAKE_TOOLS
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            bee::wakeup::install(&mut session.registry, &w, &tools);
+            w.attach(&req.id);
+            w
+        });
         let config = ReplConfig {
             system_prompt: "test".into(),
             escalation,
+            wakeups,
             ..ReplConfig::default()
         };
         let turns = Mutex::new(VecDeque::from(script));
@@ -1259,4 +1272,112 @@ async fn a_loaded_session_keeps_the_model_it_was_switched_to() {
     )
     .await;
     assert_eq!(model_option(&loaded).0, "fast");
+}
+
+/// Poll until the client has seen `what`.
+async fn wait_for_text(seen: &Seen, what: &str) {
+    for _ in 0..200 {
+        if seen.text().contains(what) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never saw {what:?}: {}", seen.text());
+}
+
+fn wake_in_a_second(id: &str, note: &str) -> Turn {
+    let args = json!({"when": {"after": "1s"}, "note": note});
+    tool_turn(id, "wake_create", args)
+}
+
+// A due wakeup starts a turn with nobody asking, and a prompt that lands during it is answered after
+// it rather than refused.
+#[tokio::test]
+async fn a_due_wakeup_runs_a_turn_and_a_prompt_meanwhile_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(TestFactory {
+        wakeups: Some(dir.path().join("wakeups")),
+        ..factory(vec![vec![
+            wake_in_a_second("c1", "look at the build"),
+            text_turn("I will look later."),
+            tool_turn(
+                "c2",
+                "bash",
+                json!({"command": "sleep 1; echo built > out"}),
+            ),
+            text_turn("The build is fine."),
+            text_turn("Answering you now."),
+        ]])
+    });
+    let seen = Arc::new(Seen::default());
+    let cwd = dir.path().to_path_buf();
+    let stop = with_client(f, seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        cx.send_request(PromptRequest::new(id.clone(), text("check it later")))
+            .block_task()
+            .await?;
+        assert!(!seen.text().contains("bee: wakeup"));
+        wait_for_text(&seen, "bee: wakeup w1: look at the build").await;
+        let r = cx
+            .send_request(PromptRequest::new(id, text("hello?")))
+            .block_task()
+            .await?;
+        Ok(r.stop_reason)
+    })
+    .await;
+    assert_eq!(stop, StopReason::EndTurn);
+    assert!(
+        dir.path().join("out").exists(),
+        "the wakeup's turn finished"
+    );
+    let said = seen.text();
+    let woke = said.find("The build is fine.").expect("the wakeup's turn");
+    let answered = said.find("Answering you now.").expect("the prompt's turn");
+    assert!(woke < answered, "{said}");
+}
+
+// Cancel ends both the wakeup's turn and the prompt waiting behind it.
+#[tokio::test]
+async fn cancel_during_a_wakeup_also_ends_the_prompt_waiting_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(TestFactory {
+        wakeups: Some(dir.path().join("wakeups")),
+        ..factory(vec![vec![
+            wake_in_a_second("c1", "n"),
+            text_turn("ok"),
+            tool_turn("c2", "bash", json!({"command": "sleep 30"})),
+            text_turn("still here"),
+        ]])
+    });
+    let seen = Arc::new(Seen::default());
+    let cwd = dir.path().to_path_buf();
+    let (waiting, took, next) = with_client(f, seen.clone(), async |cx| {
+        let id = new_session(&cx, &cwd).await?;
+        cx.send_request(PromptRequest::new(id.clone(), text("later")))
+            .block_task()
+            .await?;
+        wait_for_text(&seen, "bee: wakeup w1").await;
+        let started = Instant::now();
+        let waiting = cx
+            .send_request(PromptRequest::new(id.clone(), text("hello?")))
+            .block_task();
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cx.send_notification(CancelNotification::new(id.clone()))
+        };
+        let (r, sent) = tokio::join!(waiting, cancel);
+        sent?;
+        let took = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let next = cx
+            .send_request(PromptRequest::new(id, text("again")))
+            .block_task()
+            .await?;
+        Ok((r?.stop_reason, took, next.stop_reason))
+    })
+    .await;
+    assert_eq!(waiting, StopReason::Cancelled);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(next, StopReason::EndTurn);
+    assert!(seen.text().contains("still here"));
 }

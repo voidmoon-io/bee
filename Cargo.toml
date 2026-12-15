@@ -286,6 +286,8 @@ getrandom = { version = "0.3", optional = true }
 tempfile = { version = "3", optional = true }
 bee-core = { workspace = true }
 bee-data = { workspace = true }
+# Time zones for wakeups; `time` has none. Already in the tree through jaq.
+jiff = "0.2"
 bee-userspace = { workspace = true }
 
 rig-core = { workspace = true }

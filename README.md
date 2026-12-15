@@ -320,6 +320,28 @@ optional `verify_cmd` runs that command inside the session's existing sandbox (e
 milestones in metrics). Unique milestone completions refill turn and tool-call allowances, and
 `finish(outcome="completed")` is refused while any milestone remains open.
 
+### Wakeups
+
+An agent can ask to be started again later, in the same conversation: "wake me up when September
+ends", "every weekday at nine, look at new issues". It calls `wake_create` with a time and a note to
+its future self, ends its turn, and is given a new turn with that note when the time comes.
+`wake_list` and `wake_cancel` manage what is waiting.
+
+- `when` is one of `at` (a date or time), `after` (`20m`, `1d`), `cron` (five fields) or `every`
+  (`30m`). Times are read on an IANA zone's clock, the machine's unless `timezone` says otherwise, and
+  follow its daylight-saving changes.
+- Waiting costs nothing: bee sleeps on one kernel timer until the earliest wakeup, with no polling,
+  and the timer keeps to the wall clock across suspend.
+- A wakeup's turn runs under the session's own policy and consent. It grants nothing.
+- Wakeups are saved under `~/.local/state/bee/wakeups`. One that comes due while its session is closed
+  runs, marked late, when the session is next opened with `--resume`; starting bee in the same
+  directory says which sessions have wakeups waiting. A repeating wakeup that missed several runs
+  makes one.
+- A repeat runs at most every 5 minutes and ends after 7 days unless `until` says otherwise. A session
+  holds at most 20 waiting wakeups.
+
+They are offered in `bee repl` and `bee acp`, not to batch runs, durable sessions or subagents.
+
 ### Multi-provider failover & durable quota parking
 
 Operator-only `[provider.failover]` and `[provider.quota_park]` keep long runs moving across

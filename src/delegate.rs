@@ -654,6 +654,8 @@ async fn run_inner(
     deps.spend = spend.clone();
     // The child's background jobs are its own, killed before its scope goes.
     deps.jobs = Arc::default();
+    // A child ends with its report, so there would be nothing left to wake.
+    deps.wakeups = None;
     // hf-12: the pivot-test cap, counted by the child's `hunt_checkpoint`. An inherited cap is kept,
     // so a child cannot reset its own count by delegating again with a fresh one.
     #[cfg(feature = "source")]

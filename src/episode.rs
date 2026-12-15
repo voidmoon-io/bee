@@ -296,6 +296,7 @@ pub async fn run_loop(
         }
         Err(e) => return infra_error(scenario, model, format!("invalid [context]: {e}")),
     };
+    ctx.track_plan(&registry.deps().plan);
     // 025 US3: a standard run whose surface has `finish` must end through it. The surface decides,
     // so a loop driven with a hand-built registry keeps its old ending unless it registers `finish`.
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");

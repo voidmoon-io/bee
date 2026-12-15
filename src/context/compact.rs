@@ -344,6 +344,39 @@ pub fn recent_start(
     spans.len() - kept
 }
 
+/// About how many tokens [`elide`] would free from `messages[from..to]` if it had no target.
+pub fn elidable_tokens(
+    convo: &Conversation,
+    notes: &std::collections::HashMap<String, CallNote>,
+    from: usize,
+    to: usize,
+    bulky_bytes: usize,
+    ratio: f32,
+) -> u32 {
+    let (mut bytes, mut media) = (0usize, 0u32);
+    for m in &convo.messages[from..to] {
+        media = media.saturating_add(budget::message_media_tokens(m));
+        if let Message::ToolResult {
+            call_id,
+            name,
+            content,
+            is_error,
+            attachments,
+            ..
+        } = m
+        {
+            if content.len() > bulky_bytes {
+                let stub = match notes.get(call_id.as_str()) {
+                    Some(n) => n.stub(),
+                    None => CallNote::from_message(name, content, *is_error, attachments).stub(),
+                };
+                bytes += content.len().saturating_sub(stub.len());
+            }
+        }
+    }
+    budget::tokens(bytes, ratio).saturating_add(media)
+}
+
 /// Replace bulky tool results and old attachments in `messages[from..to]` with stubs, oldest first,
 /// until the estimated token count (`tokens(text_bytes, ratio) + media_tokens`, kept up to date
 /// here) is at most `target_tokens`. Returns how many items were elided.

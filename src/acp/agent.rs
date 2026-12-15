@@ -10,6 +10,10 @@
 //! dropping the exchange kills the tool processes it started (`tools/exec.rs`, `ChildOwner`) and any
 //! subagent scope it opened, and the conversation is put back as it was before the prompt.
 //!
+//! A wakeup the agent set ([`crate::wakeup`]) starts a turn of its own when it comes due and nothing
+//! is running: its updates reach the client outside any `session/prompt`. A prompt that arrives
+//! meanwhile waits for that turn instead of being refused, since its sender could not have known.
+//!
 //! A session offers one config option, `model` (category `model`): the models the factory lists
 //! ([`ModelChoice`]). `session/set_config_option` switches it for the next prompt — never during one,
 //! which it refuses — and the history is made safe for the new model the way a load makes it safe.
@@ -50,6 +54,7 @@ use crate::session::history::{
     workdir_matches, HistoryError, SessionContext, SessionRecord, SessionStore,
 };
 use crate::session::Session;
+use crate::wakeup::Wakeups;
 
 /// The id of the session config option that picks the model.
 pub const MODEL_CONFIG_ID: &str = "model";
@@ -78,6 +83,10 @@ enum Msg {
         SetSessionConfigOptionRequest,
         Reply<SetSessionConfigOptionResponse>,
     ),
+    /// A wakeup of the session is due, or may be: its watcher waits to be told to look again.
+    Due(String),
+    /// The session's running turn ended.
+    Idle(String),
 }
 
 /// A model the session may switch to, built.
@@ -107,7 +116,48 @@ struct Live {
 
 struct Slot {
     live: Arc<tokio::sync::Mutex<Live>>,
-    running: Mutex<Option<tokio::task::AbortHandle>>,
+    running: Mutex<Option<Running>>,
+    /// The prompt that arrived while a wakeup's turn ran. It goes next.
+    waiting: Mutex<Option<(PromptRequest, Reply<PromptResponse>)>>,
+    wakeups: Option<Arc<Wakeups>>,
+    /// Tells the session's watcher that the due wakeup was dealt with.
+    rearm: tokio::sync::Notify,
+}
+
+struct Running {
+    handle: tokio::task::AbortHandle,
+    wakeup: bool,
+}
+
+impl Slot {
+    fn new(live: Live) -> Arc<Slot> {
+        Arc::new(Slot {
+            wakeups: live.config.wakeups.clone(),
+            live: Arc::new(tokio::sync::Mutex::new(live)),
+            running: Mutex::new(None),
+            waiting: Mutex::new(None),
+            rearm: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+/// Report each time one of the session's wakeups is due. It holds the slot weakly, so it does not keep
+/// a closed session alive.
+fn watch_wakeups(slot: &Arc<Slot>, id: String, tx: mpsc::UnboundedSender<Msg>) {
+    let Some(wakeups) = slot.wakeups.clone() else {
+        return;
+    };
+    let slot = Arc::downgrade(slot);
+    tokio::spawn(async move {
+        loop {
+            wakeups.due().await;
+            let Some(slot) = slot.upgrade() else { return };
+            if tx.send(Msg::Due(id.clone())).is_err() {
+                return;
+            }
+            slot.rearm.notified().await;
+        }
+    });
 }
 
 /// Serve ACP on `input`/`output` until the client closes it, then shut every session down. A session
@@ -310,16 +360,12 @@ async fn run(
                             .as_ref()
                             .map(|_| SessionRecord::new(id.clone(), &cwd, &ctx));
                         let options = vec![model_option(&live)];
-                        sessions.insert(
-                            id.clone(),
-                            Arc::new(Slot {
-                                live: Arc::new(tokio::sync::Mutex::new(live)),
-                                running: Mutex::new(None),
-                            }),
-                        );
+                        let slot = Slot::new(live);
+                        sessions.insert(id.clone(), slot.clone());
                         reply(Ok(
                             NewSessionResponse::new(id.clone()).config_options(options)
                         ));
+                        watch_wakeups(&slot, id.clone(), tx.clone());
                         let sink = ConnectionSink {
                             cx: cx.clone(),
                             session_id: id,
@@ -469,14 +515,10 @@ async fn run(
                         live.conversation.messages = messages;
                         live.record = Some(*record);
                         let options = vec![model_option(&live)];
-                        sessions.insert(
-                            id.clone(),
-                            Arc::new(Slot {
-                                live: Arc::new(tokio::sync::Mutex::new(live)),
-                                running: Mutex::new(None),
-                            }),
-                        );
+                        let slot = Slot::new(live);
+                        sessions.insert(id.clone(), slot.clone());
                         reply(Ok(LoadSessionResponse::new().config_options(options)));
+                        watch_wakeups(&slot, id.clone(), tx.clone());
                         for n in notices {
                             sink.send(agent_text(&format!("bee: {n}\n")));
                         }
@@ -491,22 +533,24 @@ async fn run(
                     ));
                     continue;
                 };
-                let (text, attachments) = match prompt_parts(&req.prompt) {
-                    Ok(p) => p,
-                    Err(why) => {
-                        reply(Err(AcpError::invalid_params().data(why)));
-                        continue;
-                    }
+                start_prompt(&slot, &cx, &tx, id, req, store.clone(), reply);
+            }
+            Msg::Due(id) => {
+                if let Some(slot) = sessions.get(&id) {
+                    run_due(slot, &cx, &tx, id, store.clone());
+                }
+            }
+            Msg::Idle(id) => {
+                let Some(slot) = sessions.get(&id).cloned() else {
+                    continue;
                 };
-                prompt(
-                    &slot,
-                    cx.clone(),
-                    id,
-                    text,
-                    attachments,
-                    store.clone(),
-                    reply,
-                );
+                let waiting = slot.waiting.lock().expect("waiting").take();
+                match waiting {
+                    Some((req, reply)) => {
+                        start_prompt(&slot, &cx, &tx, id, req, store.clone(), reply);
+                    }
+                    None => run_due(&slot, &cx, &tx, id, store.clone()),
+                }
             }
             Msg::SetConfig(req, reply) => {
                 let id = req.session_id.to_string();
@@ -537,8 +581,11 @@ async fn run(
             }
             Msg::Cancel(n) => {
                 if let Some(slot) = sessions.get(&n.session_id.to_string()) {
-                    if let Some(h) = slot.running.lock().expect("running").take() {
-                        h.abort();
+                    if let Some((_, reply)) = slot.waiting.lock().expect("waiting").take() {
+                        reply(Ok(PromptResponse::new(StopReason::Cancelled)));
+                    }
+                    if let Some(r) = slot.running.lock().expect("running").take() {
+                        r.handle.abort();
                     }
                 }
             }
@@ -742,25 +789,83 @@ fn set_config(
     })
 }
 
-/// Start `text` (and any multimodal `attachments`) as the session's prompt, unless one is already
-/// running.
-fn prompt(
+/// Answer a `session/prompt`: run it now, or after the wakeup's turn it arrived during. A second
+/// prompt while the client's own is running or waiting is refused.
+fn start_prompt(
     slot: &Arc<Slot>,
-    cx: ConnectionTo<Client>,
+    cx: &ConnectionTo<Client>,
+    tx: &mpsc::UnboundedSender<Msg>,
     id: String,
-    text: String,
-    attachments: Vec<crate::provider::Attachment>,
+    req: PromptRequest,
     store: Option<SessionStore>,
     reply: Reply<PromptResponse>,
 ) {
-    let mut running = slot.running.lock().expect("running");
-    if running.is_some() {
-        reply(Err(
+    let (text, attachments) = match prompt_parts(&req.prompt) {
+        Ok(p) => p,
+        Err(why) => {
+            reply(Err(AcpError::invalid_params().data(why)));
+            return;
+        }
+    };
+    let during_wakeup = slot
+        .running
+        .lock()
+        .expect("running")
+        .as_ref()
+        .map(|r| r.wakeup);
+    let mut waiting = slot.waiting.lock().expect("waiting");
+    match during_wakeup {
+        Some(true) if waiting.is_none() => *waiting = Some((req, reply)),
+        Some(_) => reply(Err(
             AcpError::invalid_params().data("a prompt is already running in this session")
-        ));
+        )),
+        None => {
+            drop(waiting);
+            run_turn(slot, cx, tx, id, (text, attachments), store, false, reply);
+        }
+    }
+}
+
+/// Run the session's due wakeup as a turn of its own, if one is due and nothing is running. While
+/// something is, the end of that turn looks again.
+fn run_due(
+    slot: &Arc<Slot>,
+    cx: &ConnectionTo<Client>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    id: String,
+    store: Option<SessionStore>,
+) {
+    if slot.running.lock().expect("running").is_some() {
         return;
     }
+    let Some(wakeups) = &slot.wakeups else { return };
+    if let Some(fired) = wakeups.take_due() {
+        let sink = ConnectionSink {
+            cx: cx.clone(),
+            session_id: id.clone(),
+        };
+        sink.send(agent_text(&format!("bee: {}\n\n", fired.notice)));
+        let turn = (fired.prompt, Vec::new());
+        run_turn(slot, cx, tx, id, turn, store, true, Box::new(|_| {}));
+    }
+    slot.rearm.notify_one();
+}
+
+/// Run one turn of an idle session as its own task, and report [`Msg::Idle`] when it ends.
+#[allow(clippy::too_many_arguments)]
+fn run_turn(
+    slot: &Arc<Slot>,
+    cx: &ConnectionTo<Client>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    id: String,
+    (text, attachments): (String, Vec<crate::provider::Attachment>),
+    store: Option<SessionStore>,
+    wakeup: bool,
+    reply: Reply<PromptResponse>,
+) {
+    let mut running = slot.running.lock().expect("running");
     let live = slot.live.clone();
+    let (cx, tx, ended) = (cx.clone(), tx.clone(), id.clone());
     let exchange = tokio::spawn(async move {
         let mut guard = live.lock_owned().await;
         let Live {
@@ -809,7 +914,10 @@ fn prompt(
         }
         result
     });
-    *running = Some(exchange.abort_handle());
+    *running = Some(Running {
+        handle: exchange.abort_handle(),
+        wakeup,
+    });
     drop(running);
     let slot = slot.clone();
     tokio::spawn(async move {
@@ -829,6 +937,7 @@ fn prompt(
                 AcpError::internal_error().data(format!("prompt failed: {e}"))
             )),
         }
+        let _ = tx.send(Msg::Idle(ended));
     });
 }
 
@@ -1164,7 +1273,7 @@ async fn shutdown(sessions: HashMap<String, Arc<Slot>>) -> Result<(), String> {
     let mut failures = Vec::new();
     for slot in sessions.values() {
         if let Some(h) = slot.running.lock().expect("running").take() {
-            h.abort();
+            h.handle.abort();
         }
     }
     for (id, slot) in sessions {

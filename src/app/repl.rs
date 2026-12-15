@@ -449,6 +449,16 @@ async fn repl(args: ReplArgs) -> ExitCode {
         );
     }
     let policy_label = policy_label(&cfg, enforcement);
+    // Before the history is opened: the record notes which tools the session holds. Wakeups belong to
+    // a saved conversation, so a session with nowhere to save one is not offered them.
+    let wakeups = ordinary_history_mode
+        .is_some()
+        .then(|| bee::wakeup::store::WakeupStore::default_location(&cwd))
+        .flatten()
+        .map(bee::wakeup::Wakeups::new);
+    if let Some(w) = &wakeups {
+        bee::wakeup::install(&mut built.registry, w, &cfg.tools);
+    }
 
     let mut history = match finalize_history(
         ordinary_history_mode,
@@ -469,6 +479,9 @@ async fn repl(args: ReplArgs) -> ExitCode {
     // A resumed or forked record knows which of its head messages bee inserted; without that the next
     // compaction would treat an old summary as an ordinary turn.
     if let Some(h) = history.as_mut() {
+        if let Some(w) = &wakeups {
+            h.startup_notices.extend(w.attach(&h.id()));
+        }
         if let Some(snapshot) = h.initial_compaction.take() {
             if let Err(e) = context.restore_compaction(snapshot, &h.initial_messages) {
                 h.startup_notices.push(format!(
@@ -621,6 +634,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         judge,
         lessons_digest,
         model_profiles,
+        wakeups,
         ..ReplConfig::default()
     };
 

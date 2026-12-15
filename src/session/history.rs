@@ -775,7 +775,7 @@ impl SessionHistoryHandle {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), HistoryError> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), HistoryError> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| HistoryError::Io(format!("create {}: {e}", parent.display())))?;

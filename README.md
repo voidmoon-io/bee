@@ -240,32 +240,38 @@ end stay visible) plus an omission marker citing the durable `receipt_id` when r
 with `context_lines` and `max_matches`) while preserving untrusted `<untrusted-data>` provenance
 envelopes.
 
-With `compaction = true`, a long session stays inside the budget: past `soft`, **elision** replaces
-bulky old results with one-line stubs that keep what was denied; past `hard`, **summarization**
-folds the oldest turns in the middle region into a summary framed as untrusted data (or removes
-them with a marker if that call fails). The preamble and recent window are never touched, and the
-transcript always keeps every turn in full. With `precompute = true`, bee spawns a single
-cache-aware background summarization task once estimated tokens cross `hard - precompute_lead`
-while the prompt cache is still hot (`cache_ttl_secs`, aligned with 1-hour extended prompt-cache
-TTL), swapping ready summaries in with zero synchronous wait when `hard` triggers. Both
-`compaction` and `precompute` are **off by default** until paired runs validate completion parity.
+A long session compacts itself, so it stays under the **working size**: 300,000 tokens
+(`working_tokens`), or the budget if that is smaller. A model with a 1M window is not filled just
+because it can be: accuracy falls and each turn costs more well before then. Past `soft`,
+**elision** replaces bulky old results with one-line stubs that keep what was denied; past `hard`,
+**summarization** folds the oldest turns in the middle region into a summary framed as untrusted
+data (or removes them with a marker if that call fails). The preamble and recent window are never
+touched, and the transcript always keeps every turn in full. With `precompute = true`, bee spawns a
+single cache-aware background summarization task once estimated tokens cross `hard -
+precompute_lead` while the prompt cache is still hot (`cache_ttl_secs`, aligned with 1-hour extended
+prompt-cache TTL), swapping ready summaries in with zero synchronous wait when `hard` triggers.
+`compaction` is on by default (`compaction = false` turns it off); `precompute` is **off by
+default** until paired runs validate completion parity. If the provider still refuses a request for
+its length, bee compacts hard and retries that turn once. Subagents inherit these settings; one that
+runs on another model uses that model's own window.
 
 ```toml
 # ~/.config/bee/config.toml, .bee/config.toml, or a scenario file (top-level, beside [scenario])
 [context]
 window_tokens     = 200000  # default: model table, else [provider] context_window, else 32000
-compaction        = false
+working_tokens    = 300000  # compaction keeps the conversation under this
+compaction        = true
 precompute        = false   # background precomputed compaction ahead of `hard`
 precompute_lead   = 0.15    # start precomputing at `hard - precompute_lead`
 cache_ttl_secs    = 3600    # skip background precompute once prompt cache is cold
-soft              = 0.60    # share of the budget where elision starts
+soft              = 0.60    # share of the working size where elision starts
 hard              = 0.85    # share where summarization starts
 target_gap        = 0.10    # compaction aims for soft − target_gap
 recent_share      = 0.30    # share kept verbatim at the end (never fewer than two turns)
 bulky_tokens      = 300     # a result above this may be elided
 summary_share     = 0.10    # the summary's maximum size
 result_cap_bytes  = 24000   # the model sees at most min(result_cap_bytes,
-result_cap_share  = 0.10    #   result_cap_share of the budget) of one result
+result_cap_share  = 0.10    #   result_cap_share of the working size) of one
 result_head_share = 0.35    # 35% head / 65% tail preview on truncated tool results
 
 [stuck]

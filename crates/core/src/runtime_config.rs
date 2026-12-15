@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_SOFT: f32 = 0.60;
 /// Default share of the budget above which old turns are summarized.
 pub const DEFAULT_HARD: f32 = 0.85;
+/// Default ceiling on the tokens compaction keeps a conversation under. The window says what the
+/// provider accepts; accuracy falls and every turn costs more long before a 1M-token window is
+/// full, so the shares below are taken of the smaller of the two.
+pub const DEFAULT_WORKING_TOKENS: u32 = 300_000;
 /// Default gap below `soft` that compaction aims for (FR-015).
 pub const DEFAULT_TARGET_GAP: f32 = 0.10;
 /// Default share of the budget kept verbatim at the end of the conversation.
@@ -47,6 +51,10 @@ pub const DEFAULT_STOP_AFTER: u32 = 8;
 pub struct ContextConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_tokens: Option<u32>,
+    /// The size compaction works to keep the conversation under: `soft`, `hard` and the other shares
+    /// are of this or the request budget, whichever is smaller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +93,7 @@ impl ContextConfig {
     pub fn merge(self, over: ContextConfig) -> ContextConfig {
         ContextConfig {
             window_tokens: over.window_tokens.or(self.window_tokens),
+            working_tokens: over.working_tokens.or(self.working_tokens),
             compaction: over.compaction.or(self.compaction),
             soft: over.soft.or(self.soft),
             hard: over.hard.or(self.hard),
@@ -106,6 +115,7 @@ impl ContextConfig {
     /// - `precompute` may be disabled (`false`), never turned on (`true`, spends model calls);
     /// - `window_tokens` may only be lowered when already bounded (callers without a prior bound
     ///   still clamp against the provider/model window);
+    /// - `working_tokens` may only be lowered against the current value or default;
     /// - `soft`, `hard`, `bulky_tokens`, `result_cap_bytes`, `result_cap_share`, and
     ///   `cache_ttl_secs` may only be lowered against the current value or default (non-finite
     ///   floats are passed through so [`Self::resolve`] still rejects them).
@@ -129,6 +139,11 @@ impl ContextConfig {
                 (None, Some(b)) => Some(b),
                 (a, None) => a,
             },
+            working_tokens: min_u32(
+                self.working_tokens,
+                lower.working_tokens,
+                DEFAULT_WORKING_TOKENS,
+            ),
             compaction: match lower.compaction {
                 Some(true) => Some(true),
                 _ => self.compaction,
@@ -225,6 +240,11 @@ impl ContextConfig {
             return Err(ConfigError(
                 "[context] bulky_tokens and result_cap_bytes must be above 0".into(),
             ));
+        }
+        if self.working_tokens.is_some_and(|w| w < MIN_INPUT_TOKENS) {
+            return Err(ConfigError(format!(
+                "[context] working_tokens must be at least {MIN_INPUT_TOKENS}"
+            )));
         }
         if window < MIN_INPUT_TOKENS.saturating_add(max_tokens) {
             return Err(ConfigError(format!(
@@ -398,6 +418,16 @@ mod tests {
         assert_eq!(narrowed.result_cap_share, Some(0.08));
         assert_eq!(narrowed.precompute, Some(false));
         assert_eq!(narrowed.cache_ttl_secs, Some(1_800));
+
+        // An unset working size is bounded by bee's default.
+        let raised = ContextConfig {
+            working_tokens: Some(900_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            user.narrowed_by(raised).working_tokens,
+            Some(DEFAULT_WORKING_TOKENS)
+        );
 
         // Non-finite floats pass through so `resolve()` still refuses them.
         let nan = ContextConfig {

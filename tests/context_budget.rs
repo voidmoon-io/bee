@@ -96,7 +96,7 @@ fn window_from_table_provider_and_config() {
     .unwrap()
     .0;
     assert_eq!(table.budget().source, WindowSource::Table);
-    assert_eq!(table.budget().window, 200_000);
+    assert_eq!(table.budget().window, 1_000_000);
 
     let provider = ContextInputs {
         provider_window: Some(131_072),
@@ -347,4 +347,64 @@ async fn the_repl_refuses_an_oversize_request_too() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(out.0.lock().unwrap()[0].starts_with("context exhausted:"));
+}
+
+#[test]
+fn a_large_window_is_not_a_target() {
+    let manager = |config: ContextConfig, model: &str| {
+        ContextManager::for_session(&inputs(config), None, model)
+            .unwrap()
+            .0
+    };
+    let default = manager(ContextConfig::default(), "anthropic/claude-opus-5-5");
+    assert_eq!(default.budget().window, 1_000_000);
+    assert_eq!(default.working_tokens(), 300_000);
+    // Whatever named the window.
+    let configured = manager(window(1_000_000), "mock/x");
+    assert_eq!(configured.working_tokens(), 300_000);
+    // Never more than a request may hold.
+    let small = manager(ContextConfig::default(), "anthropic/claude-haiku-4-5");
+    assert_eq!(small.working_tokens(), small.budget().tokens());
+    // An operator may ask for more, or less.
+    for tokens in [600_000, 50_000] {
+        let m = manager(
+            ContextConfig {
+                working_tokens: Some(tokens),
+                ..ContextConfig::default()
+            },
+            "anthropic/claude-opus-5-5",
+        );
+        assert_eq!(m.working_tokens(), tokens);
+    }
+    assert!(ContextManager::for_session(
+        &inputs(ContextConfig {
+            working_tokens: Some(100),
+            ..ContextConfig::default()
+        }),
+        None,
+        "mock/x",
+    )
+    .is_err());
+}
+
+#[test]
+fn the_last_request_is_measured_whole_and_forgotten_on_reset() {
+    let mut m = ContextManager::for_session(&inputs(window(200_000)), None, "mock/x")
+        .unwrap()
+        .0;
+    assert_eq!(m.last_request_tokens(), None);
+    let usage = |input_tokens| Usage {
+        input_tokens,
+        cache_read_tokens: 70,
+        cache_write_tokens: 20,
+        cache_write_1h_tokens: 5,
+        ..Usage::default()
+    };
+    m.observe(1_000, Some(&usage(500)));
+    m.observe(1_000, Some(&usage(5)));
+    assert_eq!(m.last_request_tokens(), Some(100), "the last, not the sum");
+    m.observe(1_000, None);
+    assert_eq!(m.last_request_tokens(), Some(100));
+    m.reset();
+    assert_eq!(m.last_request_tokens(), None);
 }

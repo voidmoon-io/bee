@@ -9,7 +9,8 @@ does today (FR-039).
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `window_tokens` | `Option<u32>` | provider file → model table → 32,000 | Model context window (R3) |
-| `compaction` | `Option<bool>` | `false`; `true` after SC-010 | Elision and summarization on/off |
+| `working_tokens` | `Option<u32>` | 300,000 | Size compaction keeps the conversation under; the shares below are of this or the budget, whichever is smaller |
+| `compaction` | `Option<bool>` | `true` | Elision and summarization on/off |
 | `soft` | `Option<f32>` | 0.60 | Elision threshold, share of budget |
 | `hard` | `Option<f32>` | 0.85 | Summarization threshold |
 | `target_gap` | `Option<f32>` | 0.10 | Compaction stops at `soft − target_gap` (FR-015) |
@@ -20,7 +21,7 @@ does today (FR-039).
 | `result_cap_share` | `Option<f32>` | 0.10 | Per-result cap as a share of budget |
 
 Validation: `0 < soft < hard < 1`; `0 < target_gap < soft`; the shares lie in `(0, 0.5]`;
-`window_tokens ≥ 4,096 + max_tokens`. A violation is a configuration error at start-up (exit 64), never
+`window_tokens ≥ 4,096 + max_tokens`; `working_tokens ≥ 4,096`. A violation is a configuration error at start-up (exit 64), never
 a silent clamp.
 
 ## ContextBudget

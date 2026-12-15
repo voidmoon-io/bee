@@ -322,6 +322,10 @@ pub async fn run_loop(
         crate::delegate::Delegator::new(config, model)
             .with_escalation(opts.escalation.as_ref())
             .with_breaker(Some(&opts.breaker))
+            .with_context(crate::context::ContextInputs {
+                config: opts.context.config.merge(scenario.context),
+                ..opts.context
+            })
             .with_spend(opts.spend.clone())
             .with_spend(breaker.spend_cap())
     });
@@ -483,7 +487,7 @@ pub async fn run_loop(
             }
             emit(
                 opts,
-                format!("  {}", crate::context::describe(&e, ctx.budget().tokens())),
+                format!("  {}", crate::context::describe(&e, ctx.working_tokens())),
             );
             compactions.push(e);
         }
@@ -564,10 +568,7 @@ pub async fn run_loop(
                             }
                             emit(
                                 opts,
-                                format!(
-                                    "  {}",
-                                    crate::context::describe(&e, ctx.budget().tokens())
-                                ),
+                                format!("  {}", crate::context::describe(&e, ctx.working_tokens())),
                             );
                             compactions.push(e);
                         }

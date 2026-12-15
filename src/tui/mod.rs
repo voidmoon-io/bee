@@ -529,7 +529,6 @@ fn replay_history(app: &mut App, messages: &[crate::provider::Message]) {
 
 /// After a turn: mark where it began for `/undo` and save the session record, as `--resume` reads
 /// it. A cancelled turn leaves the conversation as it found it, so there is nothing to record.
-#[allow(clippy::too_many_arguments)]
 pub fn record_exchange(
     app: &mut App,
     conversation: &Conversation,

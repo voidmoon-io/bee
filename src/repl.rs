@@ -2213,7 +2213,6 @@ fn parse_turn_arg(arg: Option<&str>, cmd: &str) -> Result<Option<usize>, String>
 /// Phase 3 (**commit**) for staged workspace undo (MOON-350): if an `/undo` is staged, finalize
 /// the rewind before sending the next user prompt, truncating `conversation`, syncing the REPL
 /// ledger, resetting transient state (including context/codemode state), and saving session history.
-#[allow(clippy::too_many_arguments)]
 pub fn commit_staged_undo(
     conversation: &mut Conversation,
     exchange_starts: &mut Vec<usize>,

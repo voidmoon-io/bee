@@ -11,7 +11,6 @@ use super::*;
 use crate::provider::ToolCall;
 
 impl Driver {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn overlap_batch(
         &mut self,
         registry: &mut ToolRegistry,

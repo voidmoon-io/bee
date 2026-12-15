@@ -191,7 +191,6 @@ fn count_substrings(haystack_lower: &str, needles: &[&str]) -> u32 {
 }
 
 /// Extract structural features and fail-closed scrubbed text for one outgoing model turn.
-#[allow(clippy::too_many_arguments)]
 pub fn extract_turn_features(
     convo: &Conversation,
     tools: &[ToolSchema],

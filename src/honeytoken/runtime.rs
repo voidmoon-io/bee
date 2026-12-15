@@ -146,7 +146,6 @@ pub struct HoneytokenRuntime {
     siem: Option<SiemRuntime>,
     project_root: Option<String>,
     session_id: String,
-    engagement_id: Option<String>,
 }
 
 impl HoneytokenRuntime {
@@ -161,7 +160,6 @@ impl HoneytokenRuntime {
             siem: None,
             project_root: None,
             session_id: session_id.into(),
-            engagement_id: None,
         }
     }
 
@@ -172,11 +170,6 @@ impl HoneytokenRuntime {
 
     pub fn with_project_root(mut self, root: Option<String>) -> Self {
         self.project_root = root;
-        self
-    }
-
-    pub fn with_engagement_id(mut self, engagement_id: Option<String>) -> Self {
-        self.engagement_id = engagement_id;
         self
     }
 
@@ -305,7 +298,7 @@ impl HoneytokenRuntime {
 
         let record = HoneytokenRecord {
             id: id.clone(),
-            engagement_id: req.engagement_id.or_else(|| self.engagement_id.clone()),
+            engagement_id: req.engagement_id,
             session_id: self.session_id.clone(),
             kind: req.kind,
             label,

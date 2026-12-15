@@ -338,7 +338,6 @@ fn named(hosts: &[(String, std::net::IpAddr)], host: &str) -> Option<Vec<std::ne
 /// kernel rules first (026 R9). In advisory mode the worker is a hardened child with no scope.
 /// `resolver` is how the worker resolves names ([`super::sidecar::system_resolver`] outside tests).
 /// `attribution` names the subagent this proxy records for; `None` for a session's own.
-#[allow(clippy::too_many_arguments)]
 pub async fn start(
     prepared: Prepared,
     sandbox: &mut Sandbox,

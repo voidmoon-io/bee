@@ -24,16 +24,31 @@ pub enum SpawnError {
     Io(#[from] io::Error),
 }
 
-/// Resolve a command name to an absolute path via `PATH` (or return it if already absolute).
+/// True if `path` exists (following symlinks) as a regular file with at least one execute bit set.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111) != 0)
+}
+
+/// Resolve a command name to an executable path via `PATH` (or directly if it contains `/`).
+///
+/// Follows POSIX semantics:
+/// * Empty command names never resolve.
+/// * Commands containing `/` (absolute or relative) are checked directly and never joined onto
+///   `PATH` entries.
+/// * Directories and non-executable files are skipped.
 pub fn resolve_in_path(cmd: &str) -> Option<PathBuf> {
+    if cmd.is_empty() {
+        return None;
+    }
     let p = Path::new(cmd);
-    if p.is_absolute() {
-        return p.exists().then(|| p.to_path_buf());
+    if cmd.contains('/') {
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(cmd))
-        .find(|c| c.exists())
+        .find(|c| is_executable_file(c))
 }
 
 /// True if `path` is setuid/setgid or carries file capabilities — bee must refuse these (FR-015).
@@ -102,14 +117,15 @@ where
     cmd.args(args);
     // Strip LD_* (and DYLD_* on macOS) in the PARENT (fork-safe): remove them from the child's
     // environment before exec. Doing this in pre_exec would deadlock — env access takes locks and
-    // allocates, which is unsafe after fork() in a multithreaded process.
-    for key in crate::hardening::ld_env_keys(std::env::vars().map(|(k, _)| k)) {
-        cmd.env_remove(key);
-    }
-    #[cfg(target_os = "macos")]
-    for (key, _) in std::env::vars() {
-        if key.starts_with("DYLD_") {
-            cmd.env_remove(key);
+    // allocates, which is unsafe after fork() in a multithreaded process. Use `vars_os()` so a
+    // non-UTF-8 ambient environment variable never panics the launcher.
+    for (key, _) in std::env::vars_os() {
+        let bytes = key.as_bytes();
+        let strip = bytes.starts_with(b"LD_");
+        #[cfg(target_os = "macos")]
+        let strip = strip || bytes.starts_with(b"DYLD_");
+        if strip {
+            cmd.env_remove(&key);
         }
     }
     // SAFETY: the pre_exec closure runs in the forked child before exec and issues only
@@ -147,6 +163,18 @@ mod tests {
     fn resolves_absolute_and_path() {
         assert!(resolve_in_path("/bin/sh").is_some() || resolve_in_path("/usr/bin/sh").is_some());
         assert!(resolve_in_path("definitely-not-a-real-binary-xyz").is_none());
+        assert!(resolve_in_path("").is_none());
+        // Directories and non-executable files must never resolve as executables.
+        assert!(resolve_in_path("/tmp").is_none());
+        let dir = std::env::temp_dir().join(format!("bee-resolve-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let non_exec = dir.join("plain.txt");
+        std::fs::write(&non_exec, "not executable").unwrap();
+        assert!(resolve_in_path(non_exec.to_str().unwrap()).is_none());
+        // Relative paths containing '/' must not be joined onto PATH entries (e.g. `./sh`).
+        assert!(resolve_in_path("./sh").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

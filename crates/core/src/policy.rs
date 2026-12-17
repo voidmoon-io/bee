@@ -570,6 +570,7 @@ impl HoneytokenPolicy {
                 return false;
             };
             norm_candidate == norm_allowed
+                || (norm_allowed == "/" && norm_candidate.starts_with('/'))
                 || norm_candidate
                     .strip_prefix(&norm_allowed)
                     .is_some_and(|rest| rest.starts_with('/'))
@@ -679,16 +680,34 @@ fn validate_callback_base_url(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| t.strip_prefix("http://"))
         .ok_or_else(|| format!("callback_base_url '{url}' must start with http:// or https://"))?;
-    if rest.contains('#') || rest.contains('?') {
+    if rest.contains('#') || rest.contains('?') || rest.contains('\\') {
         return Err(format!(
-            "callback_base_url '{url}' must not include query string or fragment"
+            "callback_base_url '{url}' must not include query string, fragment, or backslash"
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
     if authority.is_empty() || authority.contains('@') {
         return Err(format!(
             "callback_base_url '{url}' must specify a host without embedded credentials"
         ));
+    }
+    if !path.is_empty() {
+        for seg in path.split('/') {
+            if seg == "." || seg == ".." {
+                return Err(format!(
+                    "callback_base_url '{url}' must not contain '.' or '..' path segments"
+                ));
+            }
+        }
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return Err(format!(
+                "callback_base_url '{url}' must not contain percent-encoded dot or slash sequences"
+            ));
+        }
     }
     Ok(())
 }

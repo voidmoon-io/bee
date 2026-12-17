@@ -227,3 +227,93 @@ allow_http_listener = true
     .unwrap();
     assert!(no_listener.derive(wants_listener).is_err());
 }
+
+#[test]
+fn callback_base_url_rejects_traversal_and_normalizes_scheme_and_host_case() {
+    let parent = Policy::from_toml(
+        r#"
+[policy]
+name = "parent"
+mode = "enforce"
+[policy.honeytoken]
+callback_base_url = "https://canary.example.test/team-a"
+"#,
+    )
+    .unwrap();
+
+    for bad_url in [
+        "https://canary.example.test/team-a/../team-b",
+        "https://canary.example.test/team-a/./sub",
+        "https://canary.example.test/team-a/%2e%2e/team-b",
+        "https://canary.example.test/team-a/%2E%2E/team-b",
+        "https://canary.example.test/team-a/sub%2f..%2fteam-b",
+        "https://canary.example.test/team-a\\..\\team-b",
+        "https://canary.example.test/team-a/%5c..%5cteam-b",
+    ] {
+        // Rejected at TOML parse time (`Policy::from_toml` validates `[policy.honeytoken]`).
+        assert!(
+            Policy::from_toml(&format!(
+                "[policy]\nname = \"bad\"\nmode = \"enforce\"\n\
+                 [policy.honeytoken]\ncallback_base_url = {bad_url:?}\n"
+            ))
+            .is_err(),
+            "from_toml must reject traversal URL '{bad_url}'"
+        );
+        // Also rejected when constructed directly in Rust and passed to `validate()` / `derive()`.
+        let mut child = parent.clone();
+        child.honeytoken.as_mut().unwrap().callback_base_url = Some(bad_url.to_string());
+        assert!(
+            child.honeytoken.as_ref().unwrap().validate().is_err(),
+            "validate must reject traversal URL '{bad_url}'"
+        );
+        assert!(
+            parent.derive(child).is_err(),
+            "derive must reject traversal URL '{bad_url}'"
+        );
+    }
+
+    // Scheme and host case differences normalize cleanly while preserving path containment.
+    let mixed_case = Policy::from_toml(
+        r#"
+[policy]
+name = "mixed-case"
+mode = "enforce"
+[policy.honeytoken]
+callback_base_url = "https://CANARY.Example.TEST/team-a/sub"
+"#,
+    )
+    .unwrap();
+    assert!(parent.derive(mixed_case).is_ok());
+
+    // Path remains case-sensitive.
+    let wrong_path_case = Policy::from_toml(
+        r#"
+[policy]
+name = "wrong-path-case"
+mode = "enforce"
+[policy.honeytoken]
+callback_base_url = "https://canary.example.test/TEAM-A/sub"
+"#,
+    )
+    .unwrap();
+    assert!(parent.derive(wrong_path_case).is_err());
+}
+
+#[test]
+fn honeytoken_path_allowed_covers_root_slash() {
+    let policy = Policy::from_toml(
+        r#"
+[policy]
+name = "root"
+mode = "enforce"
+[policy.honeytoken]
+allowed_paths = ["/"]
+"#,
+    )
+    .unwrap();
+    let ht = policy.honeytoken.as_ref().unwrap();
+    assert!(ht.path_allowed("/", None));
+    assert!(ht.path_allowed("/tmp/decoy", None));
+    assert!(!ht.path_allowed("relative/decoy", None));
+    assert!(!ht.path_allowed("/tmp/../etc/passwd", None));
+}

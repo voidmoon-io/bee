@@ -157,8 +157,13 @@ pub fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
 }
 
 /// Remove every `LD_*` variable from the current process environment.
+/// Uses `vars_os()` so non-UTF-8 ambient variables never panic.
 pub fn strip_ld_env() {
-    for key in ld_env_keys(std::env::vars().map(|(k, _)| k)) {
+    use std::os::unix::ffi::OsStrExt;
+    let to_remove: Vec<_> = std::env::vars_os()
+        .filter_map(|(k, _)| k.as_bytes().starts_with(b"LD_").then_some(k))
+        .collect();
+    for key in to_remove {
         std::env::remove_var(key);
     }
 }

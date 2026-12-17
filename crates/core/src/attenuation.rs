@@ -104,6 +104,132 @@ fn prefix_contains(outer: &[u8], inner: &[u8]) -> bool {
     inner.len() > outer.len() && inner.starts_with(outer) && inner[outer.len()] == b'/'
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    Root,
+    Home,
+    ProjectRoot,
+}
+
+/// Split a lexically normalized prefix into its anchor and remaining suffix (`b""` or starting with
+/// `b'/'`).
+fn split_anchor(path: &[u8]) -> Option<(Anchor, &[u8])> {
+    if let Some(rest) = path.strip_prefix(b":project_root") {
+        if rest.is_empty() || rest.starts_with(b"/") {
+            return Some((Anchor::ProjectRoot, rest));
+        }
+    }
+    if let Some(rest) = path.strip_prefix(b"~") {
+        if rest.is_empty() || rest.starts_with(b"/") {
+            return Some((Anchor::Home, rest));
+        }
+    }
+    if path == b"/" {
+        return Some((Anchor::Root, b""));
+    }
+    if path.starts_with(b"/") {
+        return Some((Anchor::Root, path));
+    }
+    None
+}
+
+/// True iff `haystack` (starting with `/`) contains `needle` (non-empty, starting with `/`,
+/// no trailing `/`) at path-component boundaries — i.e. `haystack` ends with `needle` or has
+/// `needle` immediately followed by `/`.
+fn contains_path_segment_sequence(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    if haystack.ends_with(needle) {
+        return true;
+    }
+    let max_start = haystack.len() - needle.len();
+    for i in 0..max_start {
+        if &haystack[i..i + needle.len()] == needle && haystack[i + needle.len()] == b'/' {
+            return true;
+        }
+    }
+    false
+}
+
+/// True iff any non-empty trailing component sequence of `outer_suffix` (starting at a `/`) is a
+/// path prefix of `inner_suffix`. Catches straddling cross-token overlaps such as
+/// `outer = "~/.local/share/opencode"` vs `inner = ":project_root/opencode/auth"`.
+fn suffix_prefix_segment_overlap(outer_suffix: &[u8], inner_suffix: &[u8]) -> bool {
+    if outer_suffix.is_empty() || inner_suffix.is_empty() {
+        return false;
+    }
+    for (idx, &b) in outer_suffix.iter().enumerate() {
+        if b == b'/' {
+            let tail = &outer_suffix[idx..];
+            if prefix_contains(tail, inner_suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True iff `inner` equals or lies beneath `outer` directly (same anchor) OR could equal or lie
+/// beneath `outer` under some host resolution of `~` / `:project_root` (cross-anchor aliasing).
+///
+/// Fails closed when `outer` is a token-anchored restriction (`PROTECTED_DEFAULTS`,
+/// `HARNESS_STORES`, or a parent token-anchored denial/read-only rule) and `inner` is an absolute
+/// or differently-anchored child grant whose resolved path could otherwise equal or outrank `outer`
+/// at compile/load time.
+fn may_alias_inside(outer: &[u8], inner: &[u8]) -> bool {
+    if prefix_contains(outer, inner) {
+        return true;
+    }
+    let (Some((outer_anchor, outer_suffix)), Some((inner_anchor, inner_suffix))) =
+        (split_anchor(outer), split_anchor(inner))
+    else {
+        return false;
+    };
+    if outer_anchor == inner_anchor {
+        return false;
+    }
+    match (outer_anchor, inner_anchor) {
+        (Anchor::Home | Anchor::ProjectRoot, Anchor::Root) => {
+            if outer_suffix.is_empty() {
+                inner != b"/"
+            } else {
+                contains_path_segment_sequence(inner, outer_suffix)
+            }
+        }
+        (Anchor::Home, Anchor::ProjectRoot) | (Anchor::ProjectRoot, Anchor::Home) => {
+            if outer_suffix.is_empty() {
+                !inner_suffix.is_empty()
+            } else if inner_suffix.is_empty() {
+                false
+            } else {
+                contains_path_segment_sequence(inner_suffix, outer_suffix)
+                    || suffix_prefix_segment_overlap(outer_suffix, inner_suffix)
+            }
+        }
+        (Anchor::Root, Anchor::Home | Anchor::ProjectRoot) => false,
+        _ => false,
+    }
+}
+
+/// Normalize a `callback_base_url` for containment checks: lowercase scheme and authority (RFC 3986
+/// case-insensitive), preserve path case, and strip trailing `/`.
+fn normalize_callback_url_for_prefix(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let authority_end = trimmed[rest_start..]
+        .find('/')
+        .map(|i| rest_start + i)
+        .unwrap_or(trimmed.len());
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(&trimmed[..authority_end].to_ascii_lowercase());
+    out.push_str(&trimmed[authority_end..]);
+    out
+}
+
 impl Policy {
     /// Derive a validated child policy that is provably ⊆ `self`. Returns the **effective** child —
     /// the request plus every parent restriction it left out (see the module docs) — or the first
@@ -175,15 +301,26 @@ impl Policy {
                 egress.push(hp);
             }
         }
+        if parent_http.is_none() && !self.network.allow.is_empty() && egress.is_empty() {
+            return Err(AttenuationError::new(
+                "network",
+                "harness must declare at least one provider host when parent enforces [policy.network]",
+            ));
+        }
         let requested_fs = request.filesystem.clone();
         let mut child = self.derive(request)?;
 
         // Its kernel network is the proxy port alone; every name it reaches is in its proxy's scope.
         child.network.allow.clear();
-        let mut http = parent_http.cloned().unwrap_or_default();
-        if parent_http.is_none() {
-            http.targets.clear();
-        }
+        let mut http = if let Some(parent_h) = parent_http {
+            // Preserve any validated narrowing the child requested in `[policy.http]` (targets,
+            // methods, inspect, insecure_upstream, limits) rather than widening back to parent.
+            child.http.take().unwrap_or_else(|| parent_h.clone())
+        } else {
+            let mut h = crate::policy::HttpPolicy::default();
+            h.targets.clear();
+            h
+        };
         // The provider hosts, and nothing else the parent tunnels: a harness reaches what it
         // declared.
         http.egress = egress
@@ -198,11 +335,12 @@ impl Policy {
             let jointly_named = fs_explicitly_grants_prefix(&requested_fs, store_bytes)
                 && fs_explicitly_grants_prefix(&self.filesystem, store_bytes);
             if !jointly_named {
-                // Remove any child rule targeting the store or a subpath beneath it (e.g.
-                // `~/.codex/auth.json` or `~//.codex`) so a more-specific entry can never
-                // override the store-level denial downstream.
+                // Remove any child rule targeting the store or a subpath beneath it — including
+                // absolute or cross-token spellings (e.g. `/home/alice/.codex/auth.json` or
+                // `:project_root/.codex/auth.json`) — so a more-specific entry can never override
+                // the store-level denial downstream.
                 child.filesystem.retain(|raw, _| {
-                    !matches!(region_of(raw), Some(Region::Prefix(kp)) if prefix_contains(store_bytes, &kp))
+                    !matches!(region_of(raw), Some(Region::Prefix(kp)) if may_alias_inside(store_bytes, &kp))
                 });
                 child.filesystem.insert(store_key, Access::Deny);
             }
@@ -629,11 +767,11 @@ impl Policy {
                     "parent declares no [policy.honeytoken].callback_base_url",
                 ));
             };
-            let p_norm = parent_url.trim_end_matches('/');
-            let c_norm = child_url.trim_end_matches('/');
+            let p_norm = normalize_callback_url_for_prefix(parent_url);
+            let c_norm = normalize_callback_url_for_prefix(child_url);
             let covered = c_norm == p_norm
                 || c_norm
-                    .strip_prefix(p_norm)
+                    .strip_prefix(&p_norm)
                     .is_some_and(|rest| rest.starts_with('/'));
             if !covered {
                 return Err(AttenuationError::new(
@@ -757,8 +895,33 @@ impl Policy {
 
         // 1b. FR-008 protected regions are injected at compile time, *after* this check, and a
         // more-specific rule out-ranks them at load. A broad parent grant must therefore not let a
-        // child reach into `~/.ssh` (or write `.git`) by naming it precisely.
+        // child reach into `~/.ssh` (or write `.git`) by naming it precisely — including via an
+        // absolute or cross-token spelling such as `/home/alice/.ssh` or `:project_root/.ssh`.
         self.check_protected(cap, pc, access)?;
+
+        // 1c. Cross-anchor parent restrictions: if the parent holds a token-anchored denial or
+        // lesser grant (e.g. `:project_root/secrets = deny` or `~ = deny`) and the child grants a
+        // differently-anchored path that could resolve equal to or inside it (e.g.
+        // `/work/repo/secrets/key.pem`), fail closed so the child's resolved path cannot outrank
+        // the parent's restriction at compile time.
+        let pc_anchor = split_anchor(pc).map(|(a, _)| a);
+        for (pr, &pa) in &self.filesystem {
+            if access.is_subset_of(pa) {
+                continue;
+            }
+            if let Some(Region::Prefix(pd)) = region_of(pr) {
+                let pd_anchor = split_anchor(&pd).map(|(a, _)| a);
+                if pd_anchor != pc_anchor && may_alias_inside(&pd, pc) {
+                    return Err(AttenuationError::new(
+                        cap,
+                        format!(
+                            "path may alias restricted parent rule '{pr}'; \
+                             cannot prove containment across unresolved path tokens"
+                        ),
+                    ));
+                }
+            }
+        }
 
         // 2. Any parent rule that REDUCES access *inside* pc must be replicated by the child.
         for (pr, &pa) in &self.filesystem {
@@ -804,7 +967,7 @@ impl Policy {
             let Some(Region::Prefix(pp)) = region_of(raw) else {
                 continue; // the table holds concrete paths; a glob there would be a bug.
             };
-            if !prefix_contains(&pp, pc) {
+            if !may_alias_inside(&pp, pc) {
                 continue;
             }
             if protected.grants(access.to_bits()) {
@@ -814,7 +977,7 @@ impl Policy {
                 pa != Access::Deny
                     && access.is_subset_of(pa)
                     && matches!(region_of(pr), Some(Region::Prefix(pe))
-                        if prefix_contains(&pp, &pe) && prefix_contains(&pe, pc))
+                        if may_alias_inside(&pp, &pe) && prefix_contains(&pe, pc))
             });
             if !overridden {
                 return Err(AttenuationError::new(

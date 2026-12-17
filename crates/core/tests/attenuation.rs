@@ -600,3 +600,130 @@ name = "c"
 "#);
     assert!(parent.derive(with_deny).is_ok());
 }
+
+#[test]
+fn absolute_and_cross_token_aliases_cannot_escape_protected_defaults() {
+    // Broad absolute parent grants must not let a child name protected dirs by resolved path.
+    let abs_parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/home/alice" = "write"
+"/work/repo" = "write"
+"#);
+    for (path, access) in [
+        ("/home/alice/.ssh", "read"),
+        ("/home/alice/.ssh", "write"),
+        ("/home/alice/.ssh/id_rsa", "read"),
+        ("/home/alice/.aws", "read"),
+        ("/home/alice/.aws/credentials", "read"),
+        ("/work/repo/.bee", "read"),
+        ("/work/repo/.bee/findings/ledger.jsonl", "write"),
+        ("/work/repo/.git", "write"),
+        ("/work/repo/.git/hooks/pre-commit", "write"),
+    ] {
+        let child = p(&format!(
+            "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{path}\" = \"{access}\"\n"
+        ));
+        let err = abs_parent
+            .derive(child)
+            .expect_err(&format!("must reject protected alias '{path}' = {access}"));
+        assert!(
+            err.reason.contains("protected region"),
+            "unexpected error for '{path}': {err}"
+        );
+    }
+
+    // Legitimate absolute paths (and read-only `.git` which FR-008 permits) still succeed.
+    let ok_child = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/home/alice/projects" = "write"
+"/home/alice/.ssh-notes" = "read"
+"/work/repo/src" = "write"
+"/work/repo/.git" = "read"
+"#);
+    assert!(abs_parent.derive(ok_child).is_ok());
+
+    // Explicit parent override of `/home/alice/.ssh` allows the child to inherit it.
+    let override_parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/home/alice" = "write"
+"/home/alice/.ssh" = "read"
+"#);
+    let override_child = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/home/alice/.ssh/config" = "read"
+"#);
+    assert!(override_parent.derive(override_child).is_ok());
+
+    // Cross-token aliases (`:project_root/.ssh` under `:project_root = write`, or
+    // `~/repo/.bee` under `~ = write`) must also be rejected.
+    let token_parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+"~" = "write"
+"#);
+    for (path, access) in [
+        (":project_root/.ssh", "read"),
+        (":project_root/.ssh/id_rsa", "read"),
+        (":project_root/.aws/config", "read"),
+        ("~/repo/.bee", "read"),
+        ("~/repo/.git", "write"),
+    ] {
+        let child = p(&format!(
+            "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{path}\" = \"{access}\"\n"
+        ));
+        assert!(
+            token_parent.derive(child).is_err(),
+            "must reject cross-token protected alias '{path}' = {access}"
+        );
+    }
+}
+
+#[test]
+fn absolute_and_cross_token_grants_cannot_override_parent_token_restrictions() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/" = "write"
+":project_root/secrets" = "deny"
+"~/.config/vault" = "read"
+"#);
+
+    for (path, access) in [
+        ("/work/repo/secrets", "read"),
+        ("/work/repo/secrets/key.pem", "read"),
+        ("/home/alice/.config/vault", "write"),
+        ("/home/alice/.config/vault/token", "write"),
+    ] {
+        let child = p(&format!(
+            "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{path}\" = \"{access}\"\n"
+        ));
+        let err = parent
+            .derive(child)
+            .expect_err(&format!("must reject aliasing grant '{path}' = {access}"));
+        assert!(
+            err.reason.contains("may alias restricted parent rule"),
+            "unexpected error for '{path}': {err}"
+        );
+    }
+
+    // Non-overlapping absolute paths and read-only grants matching `read` restriction still pass.
+    let ok = p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/tmp/work" = "write"
+"/home/alice/.config/vault/token" = "read"
+"#);
+    assert!(parent.derive(ok).is_ok());
+}

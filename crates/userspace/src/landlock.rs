@@ -655,7 +655,7 @@ impl LandlockPlan {
     /// `drop_privileges`, `landlock_restrict_self`, and [`SeccompFilter::apply`] before `execve`.
     pub fn command(&self, program: &str, args: &[String]) -> Result<Command, SpawnError> {
         let ruleset_fd = self.build_ruleset_fd()?;
-        let prepared_masks = prepare_mount_masks(&self.mount_masks)?;
+        let prepared_masks = prepare_mount_masks(&self.mount_masks, &self.fs_grants)?;
         let seccomp = self.seccomp.clone();
         let allow_proc_self = self.allow_proc_self;
         let handled_fs = handled_access_fs(self.abi);
@@ -763,14 +763,26 @@ pub fn probe_userns() -> bool {
     }
 }
 
+/// One pre-encoded mount mask plus its intermediate ancestor directories strictly beneath the
+/// shallowest covering writable grant (checked shallowest-first with `lstat` so a symlink planted
+/// at an intermediate component beneath a writable root fails closed with `ELOOP`).
+struct PreparedMaskEntry {
+    ancestors: Vec<CString>,
+    path: CString,
+    kind: MaskKind,
+}
+
 /// Pre-formatted, fork-safe mount mask payloads built in the parent process.
 struct PreparedMasks {
     uid_map: Vec<u8>,
     gid_map: Vec<u8>,
-    entries: Vec<(CString, MaskKind)>,
+    entries: Vec<PreparedMaskEntry>,
 }
 
-fn prepare_mount_masks(masks: &[MountMask]) -> io::Result<Option<PreparedMasks>> {
+fn prepare_mount_masks(
+    masks: &[MountMask],
+    fs_grants: &[LandlockFsGrant],
+) -> io::Result<Option<PreparedMasks>> {
     if masks.is_empty() {
         return Ok(None);
     }
@@ -780,9 +792,32 @@ fn prepare_mount_masks(masks: &[MountMask]) -> io::Result<Option<PreparedMasks>>
     let gid = unsafe { libc::getegid() };
     let mut entries = Vec::with_capacity(masks.len());
     for m in masks {
-        let c = CString::new(m.path.as_os_str().as_bytes())
+        let mut ancestors = Vec::new();
+        if let Some(writable_root) = fs_grants
+            .iter()
+            .filter(|g| g.writable && is_strict_descendant(&g.path, &m.path))
+            .min_by_key(|g| path_depth(&g.path))
+        {
+            let mut cur = m.path.parent();
+            while let Some(p) = cur {
+                if !is_strict_descendant(&writable_root.path, p) {
+                    break;
+                }
+                let c = CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "mount mask ancestor has NUL")
+                })?;
+                ancestors.push(c);
+                cur = p.parent();
+            }
+            ancestors.reverse();
+        }
+        let path = CString::new(m.path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mount mask path has NUL"))?;
-        entries.push((c, m.kind));
+        entries.push(PreparedMaskEntry {
+            ancestors,
+            path,
+            kind: m.kind,
+        });
     }
     Ok(Some(PreparedMasks {
         uid_map: format!("{uid} {uid} 1\n").into_bytes(),
@@ -810,7 +845,29 @@ fn apply_mount_masks(masks: &PreparedMasks) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    for (path, kind) in &masks.entries {
+    'masks: for entry in &masks.entries {
+        // Verify no intermediate component beneath a writable parent grant was replaced with a
+        // symlink: `lstat(target)` alone only checks the leaf and would follow symlinked parents
+        // out of the workspace.
+        for anc in &entry.ancestors {
+            let mut st = MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: valid C string and writable stat buffer.
+            if unsafe { libc::lstat(anc.as_ptr(), st.as_mut_ptr()) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    continue 'masks;
+                }
+                return Err(err);
+            }
+            // SAFETY: lstat succeeded.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+        }
+
+        let path = &entry.path;
+        let kind = entry.kind;
         // Inspect the target without following symlinks: a symlink (including a dangling one) at a
         // carve-out path must fail closed rather than masking an attacker-chosen target or
         // silently skipping via ENOENT.
@@ -1864,6 +1921,36 @@ mod tests {
             err.raw_os_error(),
             Some(libc::ELOOP),
             "dangling symlink at carve-out target must fail closed with ELOOP, got {err:?}"
+        );
+
+        // 5. A symlinked intermediate directory beneath a writable parent grant must ALSO fail
+        //    closed with ELOOP rather than being followed to an outside directory.
+        let outside_dir = base.join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "outside-secret\n").unwrap();
+        let nested_dir = work.join("sub");
+        let nested_secret = nested_dir.join("secret.txt");
+        let nested_compiled = CompiledPolicy {
+            fs: vec![
+                prefix(
+                    work.as_os_str().as_bytes(),
+                    AccessMode::READ.union(AccessMode::WRITE),
+                ),
+                prefix(nested_secret.as_os_str().as_bytes(), AccessMode::DENY),
+            ],
+            ..CompiledPolicy::default()
+        };
+        let nested_plan = LandlockPlan::prepare(&nested_compiled, abi, true).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &nested_dir).unwrap();
+        let err = nested_plan
+            .command("/bin/true", &[])
+            .unwrap()
+            .status()
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "symlinked intermediate ancestor beneath writable parent must fail closed with ELOOP, got {err:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "tear test --runs 30"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0",
+    "@types/bun": "^1.4.5"
+  }
+}

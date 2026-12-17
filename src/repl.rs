@@ -140,6 +140,8 @@ pub struct ReplConfig {
     /// Optional shared model handle used to spawn background precomputed compaction when
     /// `[context] precompute = true` (MOON-347).
     pub precompute_model: Option<Arc<dyn Model>>,
+    /// Ask the operator before executing built-in text edits.
+    pub review_edits: bool,
     /// Opt-in shadow workspace snapshot store for `/diff`, `/undo`, and `/redo` (MOON-350).
     pub snapshots: Option<Arc<Mutex<crate::snapshot::SnapshotStore>>>,
     /// Progress-based circuit breaker & dollar backstop settings (MOON-334).
@@ -297,6 +299,7 @@ impl Default for ReplConfig {
             history: None,
             precompute_model: None,
             snapshots: None,
+            review_edits: false,
             breaker: crate::breaker::BreakerConfig::default(),
             judge: None,
             lessons_digest: None,
@@ -1400,6 +1403,10 @@ pub async fn run_exchange_with_attachments(
                 .with_spend(breaker.spend_cap())
         });
         let calls = &turn.tool_calls;
+        #[cfg(feature = "tui")]
+        let reviews = config
+            .review_edits
+            .then(crate::tools::files::review::Queue::default);
         let mut next = 0;
         while next < calls.len() {
             let (seg_end, fan_out, parallel_batch) = match &delegator {
@@ -1505,7 +1512,9 @@ pub async fn run_exchange_with_attachments(
                     let sink = |stream: crate::tools::ToolStream, chunk: &str| {
                         output.tool_output(tool_name, stream, chunk);
                     };
-                    let outcome = crate::call::run_call_with_sink(
+                    #[cfg(feature = "tui")]
+                    let review = reviews.as_ref().map(|q| q.scope(at, calls, registry));
+                    let call = crate::call::run_call_with_sink(
                         crate::call::CallInput {
                             call: tc,
                             turn: model_turn,
@@ -1517,8 +1526,14 @@ pub async fn run_exchange_with_attachments(
                         escalation,
                         call_delegator.as_ref(),
                         Some(&sink as &crate::tools::ToolOutputSink<'_>),
-                    )
-                    .await;
+                    );
+                    #[cfg(feature = "tui")]
+                    let outcome = match review {
+                        Some(scope) => crate::tools::files::review::SCOPE.scope(scope, call).await,
+                        None => call.await,
+                    };
+                    #[cfg(not(feature = "tui"))]
+                    let outcome = call.await;
                     drop(active_guard);
                     let stop = outcome.terminated.is_some()
                         || outcome.timed_out

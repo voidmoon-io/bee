@@ -125,6 +125,12 @@ pub struct ReplArgs {
     /// `/diff`, `/undo`, and `/redo` without touching `.git` (MOON-350).
     #[arg(long)]
     pub snapshots: bool,
+    /// Require review before edit_file, write_file and ensure_line write. Does not cover shell commands.
+    #[arg(long)]
+    pub review_edits: bool,
+    /// Open a multi-agent workspace with independent Bee sessions (Linux, ghostty feature).
+    #[arg(long, conflicts_with_all=["session_dir","resume","fork","save"])]
+    pub workspace: bool,
 }
 
 impl ReplArgs {
@@ -198,6 +204,27 @@ async fn repl(args: ReplArgs) -> ExitCode {
         eprintln!("{CMD}: --no-tui: the inline REPL was removed; {ALTERNATIVES}");
         return ExitCode::from(EX_USAGE);
     }
+    if args.workspace {
+        #[cfg(all(feature = "ghostty", target_os = "linux"))]
+        {
+            if let Err(why) = check_terminal() {
+                eprintln!("{CMD}: {why}");
+                return ExitCode::from(EX_USAGE);
+            }
+            return match bee::tui::workspace::run().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{CMD}: {e}");
+                    ExitCode::from(EX_IOERR)
+                }
+            };
+        }
+        #[cfg(not(all(feature = "ghostty", target_os = "linux")))]
+        {
+            eprintln!("{CMD}: --workspace requires Linux and --features ghostty");
+            return ExitCode::from(EX_USAGE);
+        }
+    }
     let durable_args = match args.durable_args() {
         Ok(d) => d,
         Err(error) => {
@@ -207,6 +234,10 @@ async fn repl(args: ReplArgs) -> ExitCode {
     };
     if let Err(error) = durable_args.validate() {
         eprintln!("{CMD}: {error}");
+        return ExitCode::from(EX_USAGE);
+    }
+    if args.review_edits && durable_args.session_dir.is_some() {
+        eprintln!("{CMD}: --review-edits is unavailable in durable sessions");
         return ExitCode::from(EX_USAGE);
     }
     if durable_args.request_id.is_some() {
@@ -630,6 +661,7 @@ async fn repl(args: ReplArgs) -> ExitCode {
         history,
         precompute_model: Some(model.clone()),
         snapshots,
+        review_edits: args.review_edits,
         breaker: cfg.breaker.clone(),
         judge,
         lessons_digest,

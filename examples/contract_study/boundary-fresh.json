@@ -1,0 +1,16 @@
+{
+  "ledger": {
+    "random": 12,
+    "pool": 10,
+    "disagreement": 12,
+    "disagreement_then_pool": 10,
+    "any_of_200": 30
+  },
+  "greedy": {
+    "random": 8,
+    "pool": 4,
+    "disagreement": 30,
+    "disagreement_then_pool": 30,
+    "any_of_200": 30
+  }
+}

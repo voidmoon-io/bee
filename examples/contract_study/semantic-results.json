@@ -1,0 +1,302 @@
+{
+  "calls": 22,
+  "cost_usd": 0.0019863122,
+  "results": {
+    "cooldown": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "expiry": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "ledger": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 1,
+        "graph": 0,
+        "holdout": true,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 4,
+        "holdout": true,
+        "random": 0
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "lru": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "queue": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "quota": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "streak": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    },
+    "undo": {
+      "correct": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "first": {
+        "baseline": false,
+        "direct": 0,
+        "graph": 0,
+        "holdout": false,
+        "random": 0
+      },
+      "larger_n": {
+        "baseline": false,
+        "direct": 1,
+        "graph": 0,
+        "holdout": true,
+        "random": 0
+      },
+      "lost_last": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      },
+      "reversed": {
+        "baseline": true,
+        "direct": 1,
+        "graph": 30,
+        "holdout": true,
+        "random": 30
+      }
+    }
+  }
+}

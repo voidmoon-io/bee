@@ -1,0 +1,72 @@
+{
+  "direct": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 1,
+      "ledger/larger_n": 0,
+      "undo/larger_n": 1
+    },
+    "holdout_passes_flagged": {},
+    "runs": 1
+  },
+  "diverse_long": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 7,
+      "ledger/larger_n": 1,
+      "undo/larger_n": 30
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  },
+  "diverse_overflow": {
+    "all_misses_caught": 2,
+    "detections": {
+      "ledger/first": 9,
+      "ledger/larger_n": 5,
+      "undo/larger_n": 30
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  },
+  "long": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 19,
+      "ledger/larger_n": 2,
+      "undo/larger_n": 10
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  },
+  "mixed_long": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 20,
+      "ledger/larger_n": 1,
+      "undo/larger_n": 18
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  },
+  "mixed_pairs": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 18,
+      "ledger/larger_n": 0,
+      "undo/larger_n": 18
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  },
+  "pairs": {
+    "all_misses_caught": 0,
+    "detections": {
+      "ledger/first": 0,
+      "ledger/larger_n": 4,
+      "undo/larger_n": 0
+    },
+    "holdout_passes_flagged": {},
+    "runs": 30
+  }
+}

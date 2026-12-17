@@ -1,0 +1,136 @@
+{
+  "extra_cases": 5,
+  "results": {
+    "correct": {
+      "baseline_misses": [],
+      "disagreement_then_pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "generated": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "hybrid": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "wrong": 0
+    },
+    "first": {
+      "baseline_misses": [
+        "greedy",
+        "ledger"
+      ],
+      "disagreement_then_pool": {
+        "additional_detections": {
+          "greedy": 100,
+          "ledger": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "generated": {
+        "additional_detections": {
+          "greedy": 63,
+          "ledger": 74
+        },
+        "holdout_passes_flagged": {}
+      },
+      "hybrid": {
+        "additional_detections": {
+          "greedy": 100,
+          "ledger": 74
+        },
+        "holdout_passes_flagged": {}
+      },
+      "pool": {
+        "additional_detections": {
+          "greedy": 8,
+          "ledger": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "wrong": 2
+    },
+    "larger_n": {
+      "baseline_misses": [
+        "ledger",
+        "undo"
+      ],
+      "disagreement_then_pool": {
+        "additional_detections": {
+          "ledger": 99,
+          "undo": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "generated": {
+        "additional_detections": {
+          "ledger": 0,
+          "undo": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "hybrid": {
+        "additional_detections": {
+          "ledger": 77,
+          "undo": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "pool": {
+        "additional_detections": {
+          "ledger": 64,
+          "undo": 100
+        },
+        "holdout_passes_flagged": {}
+      },
+      "wrong": 31
+    },
+    "lost_last": {
+      "baseline_misses": [],
+      "disagreement_then_pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "generated": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "hybrid": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "wrong": 32
+    },
+    "reversed": {
+      "baseline_misses": [],
+      "disagreement_then_pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "generated": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "hybrid": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "pool": {
+        "additional_detections": {},
+        "holdout_passes_flagged": {}
+      },
+      "wrong": 30
+    }
+  },
+  "seeds": 100
+}

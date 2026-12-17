@@ -4,7 +4,11 @@
 //! is terminal: the loop records `Finished { outcome, summary, turn }` and runs nothing after it.
 //! An invalid one is an ordinary error result, and the run goes on (FR-032).
 
+pub mod contract;
+pub mod discovery;
+
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,13 +78,17 @@ impl Finish {
     /// Build a `finish` tool that respects an active milestone [`crate::plan::SharedPlan`]
     /// (refusing `outcome = "completed"` while any milestone remains open, MOON-335).
     pub fn with_plan(plan: crate::plan::SharedPlan) -> FinishWithPlan {
-        FinishWithPlan { plan }
+        FinishWithPlan {
+            plan,
+            contract: None,
+        }
     }
 }
 
 /// `finish` wired to the session's shared milestone plan (MOON-335).
 pub struct FinishWithPlan {
     plan: crate::plan::SharedPlan,
+    pub(super) contract: Option<Arc<contract::Contract>>,
 }
 
 fn finish_schema() -> ToolSchema {
@@ -140,10 +148,14 @@ impl Tool for FinishWithPlan {
     }
 
     fn schema(&self) -> ToolSchema {
-        finish_schema()
+        let mut schema = finish_schema();
+        if self.contract.is_some() {
+            schema.description.push_str(" Required checks must pass for completion. Advisory checks are recorded only. If operator review is needed, report blocked.");
+        }
+        schema
     }
 
-    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+    async fn call(&self, arguments: Value, sandbox: &Sandbox) -> ToolResult {
         match check(&arguments) {
             Ok((FinishOutcome::Completed, _)) => {
                 let open: Vec<String> = {
@@ -168,6 +180,9 @@ impl Tool for FinishWithPlan {
                         open.len(),
                         open.join(", ")
                     ));
+                }
+                if let Some(contract) = &self.contract {
+                    return contract.complete(sandbox).await;
                 }
                 ToolResult::terminal_ok("run finished: completed")
             }

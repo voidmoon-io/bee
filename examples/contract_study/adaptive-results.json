@@ -1,0 +1,671 @@
+{
+  "calls": 42,
+  "generation_usd": 0.003812034,
+  "peer_conflicts": [
+    "local_extrema"
+  ],
+  "results": {
+    "clamp4": {
+      "holdout_failures": [
+        "aliases",
+        "buckets",
+        "cooldown",
+        "cycle",
+        "deltas",
+        "dense_rank",
+        "diffs",
+        "expiry",
+        "greedy",
+        "limits",
+        "local_extrema",
+        "overlay",
+        "pages",
+        "prefix",
+        "queue",
+        "quota",
+        "range",
+        "rotation",
+        "runs",
+        "spans",
+        "streak",
+        "units",
+        "versions",
+        "waterfill",
+        "zigzag"
+      ],
+      "missed_after_five": [
+        "cooldown",
+        "local_extrema",
+        "queue",
+        "streak"
+      ],
+      "policies": {
+        "adaptive": {
+          "detected": 24,
+          "extensions": 8,
+          "extra:batch": 1,
+          "extra:lru": 1,
+          "extra:undo": 1,
+          "extra_checks": 200,
+          "holdout_passes_flagged": 3,
+          "miss:local_extrema": 1,
+          "peer_outputs": 150,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 630,
+          "extensions": 8,
+          "extra:batch": 30,
+          "extra_checks": 200,
+          "holdout_passes_flagged": 30,
+          "miss:cooldown": 30,
+          "miss:local_extrema": 30,
+          "miss:queue": 30,
+          "miss:streak": 30,
+          "peer_outputs": 150,
+          "runs": 30
+        },
+        "family": {
+          "detected": 24,
+          "extensions": 7,
+          "extra:batch": 1,
+          "extra:lru": 1,
+          "extra:undo": 1,
+          "extra_checks": 195,
+          "holdout_passes_flagged": 3,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 21,
+          "extensions": 0,
+          "extra:batch": 1,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 1,
+          "miss:cooldown": 1,
+          "miss:local_extrema": 1,
+          "miss:queue": 1,
+          "miss:streak": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 705,
+          "extensions": 8,
+          "extra:batch": 30,
+          "extra:lru": 24,
+          "extra:undo": 27,
+          "extra_checks": 200,
+          "holdout_passes_flagged": 81,
+          "miss:cooldown": 6,
+          "miss:local_extrema": 30,
+          "miss:queue": 3,
+          "miss:streak": 6,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 23,
+          "extensions": 6,
+          "extra:batch": 1,
+          "extra:lru": 1,
+          "extra_checks": 167,
+          "holdout_passes_flagged": 2,
+          "miss:local_extrema": 1,
+          "miss:streak": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 24,
+          "extensions": 10,
+          "extra:batch": 1,
+          "extra:lru": 1,
+          "extra:undo": 1,
+          "extra_checks": 210,
+          "holdout_passes_flagged": 3,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "correct": {
+      "holdout_failures": [],
+      "missed_after_five": [],
+      "policies": {
+        "adaptive": {
+          "detected": 0,
+          "extensions": 17,
+          "extra_checks": 245,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 800,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 0,
+          "extensions": 17,
+          "extra_checks": 245,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 800,
+          "runs": 30
+        },
+        "family": {
+          "detected": 0,
+          "extensions": 16,
+          "extra_checks": 240,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 0,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 0,
+          "extensions": 17,
+          "extra_checks": 245,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 0,
+          "extensions": 18,
+          "extra_checks": 181,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 0,
+          "extensions": 32,
+          "extra_checks": 320,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "first": {
+      "holdout_failures": [
+        "greedy",
+        "ledger"
+      ],
+      "missed_after_five": [],
+      "policies": {
+        "adaptive": {
+          "detected": 2,
+          "extensions": 16,
+          "extra_checks": 240,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 750,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 60,
+          "extensions": 16,
+          "extra_checks": 240,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 750,
+          "runs": 30
+        },
+        "family": {
+          "detected": 2,
+          "extensions": 15,
+          "extra_checks": 235,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 2,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 60,
+          "extensions": 16,
+          "extra_checks": 240,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 2,
+          "extensions": 18,
+          "extra_checks": 181,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 2,
+          "extensions": 30,
+          "extra_checks": 310,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "larger_n": {
+      "holdout_failures": [
+        "aliases",
+        "batch",
+        "buckets",
+        "cancellation",
+        "cooldown",
+        "cycle",
+        "deltas",
+        "dense_rank",
+        "diffs",
+        "expiry",
+        "greedy",
+        "ledger",
+        "limits",
+        "local_extrema",
+        "lru",
+        "overlay",
+        "pages",
+        "prefix",
+        "queue",
+        "quota",
+        "range",
+        "ranges",
+        "rotation",
+        "runs",
+        "spans",
+        "streak",
+        "undo",
+        "units",
+        "versions",
+        "waterfill",
+        "zigzag"
+      ],
+      "missed_after_five": [
+        "ledger"
+      ],
+      "policies": {
+        "adaptive": {
+          "detected": 30,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 907,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 23,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "family": {
+          "detected": 30,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 30,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 900,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 30,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 30,
+          "extensions": 1,
+          "extra_checks": 161,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 30,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:ledger": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "lost_last": {
+      "holdout_failures": [
+        "aliases",
+        "batch",
+        "buckets",
+        "cancellation",
+        "cooldown",
+        "cycle",
+        "deltas",
+        "dense_rank",
+        "diffs",
+        "expiry",
+        "flags",
+        "greedy",
+        "ledger",
+        "limits",
+        "local_extrema",
+        "lru",
+        "overlay",
+        "pages",
+        "prefix",
+        "queue",
+        "quota",
+        "range",
+        "ranges",
+        "rotation",
+        "runs",
+        "spans",
+        "streak",
+        "undo",
+        "units",
+        "versions",
+        "waterfill",
+        "zigzag"
+      ],
+      "missed_after_five": [],
+      "policies": {
+        "adaptive": {
+          "detected": 32,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 960,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "family": {
+          "detected": 32,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 32,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 960,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 32,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 32,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "reversed": {
+      "holdout_failures": [
+        "aliases",
+        "batch",
+        "buckets",
+        "cancellation",
+        "cooldown",
+        "cycle",
+        "deltas",
+        "dense_rank",
+        "diffs",
+        "expiry",
+        "flags",
+        "greedy",
+        "ledger",
+        "limits",
+        "local_extrema",
+        "lru",
+        "overlay",
+        "pages",
+        "prefix",
+        "queue",
+        "quota",
+        "range",
+        "rotation",
+        "runs",
+        "streak",
+        "undo",
+        "units",
+        "versions",
+        "waterfill",
+        "zigzag"
+      ],
+      "missed_after_five": [],
+      "policies": {
+        "adaptive": {
+          "detected": 30,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 100,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 900,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 100,
+          "runs": 30
+        },
+        "family": {
+          "detected": 30,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 30,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 900,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 30,
+          "extensions": 1,
+          "extra_checks": 161,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 30,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    },
+    "truncate12": {
+      "holdout_failures": [
+        "aliases",
+        "batch",
+        "buckets",
+        "cancellation",
+        "cooldown",
+        "cycle",
+        "deltas",
+        "dense_rank",
+        "diffs",
+        "expiry",
+        "flags",
+        "greedy",
+        "ledger",
+        "limits",
+        "local_extrema",
+        "lru",
+        "overlay",
+        "pages",
+        "prefix",
+        "queue",
+        "quota",
+        "range",
+        "ranges",
+        "rotation",
+        "runs",
+        "spans",
+        "streak",
+        "undo",
+        "units",
+        "versions",
+        "waterfill",
+        "zigzag"
+      ],
+      "missed_after_five": [
+        "dense_rank",
+        "limits",
+        "local_extrema"
+      ],
+      "policies": {
+        "adaptive": {
+          "detected": 29,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:dense_rank": 1,
+          "miss:limits": 1,
+          "miss:local_extrema": 1,
+          "peer_outputs": 100,
+          "runs": 1
+        },
+        "adaptive_graph": {
+          "detected": 870,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:dense_rank": 30,
+          "miss:limits": 30,
+          "miss:local_extrema": 30,
+          "peer_outputs": 100,
+          "runs": 30
+        },
+        "family": {
+          "detected": 29,
+          "extensions": 1,
+          "extra_checks": 165,
+          "holdout_passes_flagged": 0,
+          "miss:dense_rank": 1,
+          "miss:limits": 1,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "five": {
+          "detected": 29,
+          "extensions": 0,
+          "extra_checks": 160,
+          "holdout_passes_flagged": 0,
+          "miss:dense_rank": 1,
+          "miss:limits": 1,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "matched_random": {
+          "detected": 890,
+          "extensions": 2,
+          "extra_checks": 170,
+          "holdout_passes_flagged": 0,
+          "miss:dense_rank": 10,
+          "miss:limits": 30,
+          "miss:local_extrema": 30,
+          "peer_outputs": 0,
+          "runs": 30
+        },
+        "range": {
+          "detected": 30,
+          "extensions": 1,
+          "extra_checks": 161,
+          "holdout_passes_flagged": 0,
+          "miss:limits": 1,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        },
+        "ten": {
+          "detected": 30,
+          "extensions": 3,
+          "extra_checks": 175,
+          "holdout_passes_flagged": 0,
+          "miss:limits": 1,
+          "miss:local_extrema": 1,
+          "peer_outputs": 0,
+          "runs": 1
+        }
+      }
+    }
+  }
+}

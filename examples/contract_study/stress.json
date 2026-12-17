@@ -1,0 +1,1186 @@
+[
+  {
+    "name": "lru",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 22,
+        "peer": 22,
+        "property": 22,
+        "combined": 22,
+        "consensus": 22,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 23,
+        "peer": 23,
+        "property": 23,
+        "combined": 23,
+        "consensus": 23,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "undo",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 1,
+        "peer": 1,
+        "property": 1,
+        "combined": 1,
+        "consensus": 1,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 95,
+        "peer": 95,
+        "property": 95,
+        "combined": 95,
+        "consensus": 95,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "cooldown",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 27,
+        "property": 49,
+        "combined": 62,
+        "consensus": 26,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 19,
+        "peer": 11,
+        "property": 19,
+        "combined": 19,
+        "consensus": 8,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 93,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 93,
+        "peer": 93,
+        "property": 93,
+        "combined": 93,
+        "consensus": 86,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "expiry",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 61,
+        "peer": 61,
+        "property": 61,
+        "combined": 61,
+        "consensus": 61,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 89,
+        "peer": 89,
+        "property": 89,
+        "combined": 89,
+        "consensus": 89,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "queue",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 10,
+        "peer": 10,
+        "property": 10,
+        "combined": 10,
+        "consensus": 10,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 94,
+        "peer": 94,
+        "property": 94,
+        "combined": 94,
+        "consensus": 94,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "ledger",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 5,
+        "property": 73,
+        "combined": 73,
+        "consensus": 5,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 3,
+        "peer": 3,
+        "property": 3,
+        "combined": 3,
+        "consensus": 3,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 94,
+        "peer": 94,
+        "property": 94,
+        "combined": 94,
+        "consensus": 94,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "streak",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 26,
+        "peer": 26,
+        "property": 26,
+        "combined": 26,
+        "consensus": 26,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 23,
+        "peer": 23,
+        "property": 23,
+        "combined": 23,
+        "consensus": 23,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "quota",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 97,
+        "peer": 97,
+        "property": 97,
+        "combined": 97,
+        "consensus": 97,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 89,
+        "peer": 89,
+        "property": 89,
+        "combined": 89,
+        "consensus": 89,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "waterfill",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 90,
+        "peer": 90,
+        "property": 90,
+        "combined": 90,
+        "consensus": 90,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "spans",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 16,
+        "peer": 16,
+        "property": 16,
+        "combined": 16,
+        "consensus": 16,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 0,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "zigzag",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 80,
+        "peer": 80,
+        "property": 80,
+        "combined": 80,
+        "consensus": 80,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 31,
+        "peer": 31,
+        "property": 31,
+        "combined": 31,
+        "consensus": 31,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 79,
+        "peer": 79,
+        "property": 79,
+        "combined": 79,
+        "consensus": 79,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "cancellation",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 23,
+        "peer": 23,
+        "property": 23,
+        "combined": 23,
+        "consensus": 23,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 85,
+        "peer": 85,
+        "property": 85,
+        "combined": 85,
+        "consensus": 85,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 82,
+        "peer": 82,
+        "property": 82,
+        "combined": 82,
+        "consensus": 82,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "dense_rank",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 85,
+        "combined": 85,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 65,
+        "peer": 65,
+        "property": 65,
+        "combined": 65,
+        "consensus": 65,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 80,
+        "peer": 80,
+        "property": 80,
+        "combined": 80,
+        "consensus": 80,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "rotation",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 35,
+        "combined": 35,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 42,
+        "peer": 42,
+        "property": 41,
+        "combined": 42,
+        "consensus": 42,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 93,
+        "peer": 93,
+        "property": 93,
+        "combined": 93,
+        "consensus": 93,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "greedy",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 59,
+        "peer": 59,
+        "property": 59,
+        "combined": 59,
+        "consensus": 59,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 36,
+        "peer": 36,
+        "property": 36,
+        "combined": 36,
+        "consensus": 36,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 88,
+        "peer": 88,
+        "property": 88,
+        "combined": 88,
+        "consensus": 88,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "local_extrema",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 31,
+        "peer": 31,
+        "property": 31,
+        "combined": 31,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 24,
+        "peer": 24,
+        "property": 24,
+        "combined": 24,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 86,
+        "peer": 86,
+        "property": 86,
+        "combined": 86,
+        "consensus": 0,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "aliases",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 67,
+        "peer": 67,
+        "property": 67,
+        "combined": 67,
+        "consensus": 67,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 94,
+        "peer": 94,
+        "property": 94,
+        "combined": 94,
+        "consensus": 94,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "overlay",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 58,
+        "peer": 58,
+        "property": 58,
+        "combined": 58,
+        "consensus": 58,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 89,
+        "peer": 89,
+        "property": 89,
+        "combined": 89,
+        "consensus": 89,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "limits",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 60,
+        "combined": 60,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 74,
+        "peer": 74,
+        "property": 74,
+        "combined": 74,
+        "consensus": 74,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 89,
+        "peer": 89,
+        "property": 89,
+        "combined": 89,
+        "consensus": 89,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "units",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 66,
+        "peer": 66,
+        "property": 66,
+        "combined": 66,
+        "consensus": 66,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 88,
+        "peer": 88,
+        "property": 88,
+        "combined": 88,
+        "consensus": 88,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "flags",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 0,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 74,
+        "peer": 74,
+        "property": 74,
+        "combined": 74,
+        "consensus": 74,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "deltas",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 62,
+        "peer": 62,
+        "property": 62,
+        "combined": 62,
+        "consensus": 62,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 91,
+        "peer": 91,
+        "property": 91,
+        "combined": 91,
+        "consensus": 91,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "versions",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 36,
+        "combined": 36,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 94,
+        "peer": 94,
+        "property": 94,
+        "combined": 94,
+        "consensus": 94,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 91,
+        "peer": 91,
+        "property": 91,
+        "combined": 91,
+        "consensus": 91,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "range",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 75,
+        "peer": 75,
+        "property": 75,
+        "combined": 75,
+        "consensus": 75,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 83,
+        "peer": 83,
+        "property": 83,
+        "combined": 83,
+        "consensus": 83,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "pages",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 82,
+        "peer": 82,
+        "property": 82,
+        "combined": 82,
+        "consensus": 82,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 95,
+        "peer": 95,
+        "property": 95,
+        "combined": 95,
+        "consensus": 95,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "batch",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 26,
+        "peer": 26,
+        "property": 26,
+        "combined": 26,
+        "consensus": 26,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 94,
+        "peer": 94,
+        "property": 94,
+        "combined": 94,
+        "consensus": 94,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "ranges",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 9,
+        "peer": 9,
+        "property": 9,
+        "combined": 9,
+        "consensus": 9,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 36,
+        "peer": 36,
+        "property": 36,
+        "combined": 36,
+        "consensus": 36,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 0,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "diffs",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 85,
+        "combined": 85,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 85,
+        "peer": 85,
+        "property": 85,
+        "combined": 85,
+        "consensus": 85,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 85,
+        "peer": 85,
+        "property": 85,
+        "combined": 85,
+        "consensus": 85,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 85,
+        "peer": 85,
+        "property": 85,
+        "combined": 85,
+        "consensus": 85,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "prefix",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 93,
+        "combined": 93,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 42,
+        "peer": 42,
+        "property": 42,
+        "combined": 42,
+        "consensus": 42,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 91,
+        "peer": 91,
+        "property": 91,
+        "combined": 91,
+        "consensus": 91,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "buckets",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 44,
+        "peer": 44,
+        "property": 44,
+        "combined": 44,
+        "consensus": 44,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 93,
+        "peer": 93,
+        "property": 93,
+        "combined": 93,
+        "consensus": 93,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "runs",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 24,
+        "peer": 24,
+        "property": 24,
+        "combined": 24,
+        "consensus": 24,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 97,
+        "peer": 97,
+        "property": 97,
+        "combined": 97,
+        "consensus": 97,
+        "unavailable": 0
+      }
+    }
+  },
+  {
+    "name": "cycle",
+    "counts": {
+      "correct": {
+        "total": 100,
+        "peer": 0,
+        "property": 0,
+        "combined": 0,
+        "consensus": 0,
+        "unavailable": 0
+      },
+      "larger_n": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "lost_last": {
+        "total": 100,
+        "peer": 100,
+        "property": 100,
+        "combined": 100,
+        "consensus": 100,
+        "unavailable": 0
+      },
+      "reversed": {
+        "total": 95,
+        "peer": 95,
+        "property": 95,
+        "combined": 95,
+        "consensus": 95,
+        "unavailable": 0
+      }
+    }
+  }
+]

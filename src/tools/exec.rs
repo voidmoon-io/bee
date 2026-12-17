@@ -1078,6 +1078,62 @@ fn spawn_child<'a>(
     args: &[String],
     options: SpawnOptions,
 ) -> io::Result<Spawned<'a>> {
+    let mut owner = spawn_process(sandbox, program, args, options, None)?;
+    let stdout = owner.child.stdout.take().expect("piped stdout");
+    let stderr = owner.child.stderr.take().expect("piped stderr");
+    let stdin = owner.child.stdin.take();
+    Ok(Spawned {
+        owner,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(all(feature = "ghostty", target_os = "linux"))]
+pub(crate) struct PtyChild(ChildOwner<'static>);
+
+#[cfg(all(feature = "ghostty", target_os = "linux"))]
+impl PtyChild {
+    pub(crate) fn start(
+        sandbox: &Sandbox,
+        slave: std::fs::File,
+        command: Option<&str>,
+    ) -> io::Result<Self> {
+        if !sandbox.allows_terminal() {
+            return Err(io::Error::other(
+                "terminal requires Landlock or host without per-call hooks",
+            ));
+        }
+        let streams = [slave.try_clone()?, slave.try_clone()?, slave];
+        let options = SpawnOptions {
+            stdin: true,
+            cwd: sandbox.cwd().map(Into::into),
+            isolate_home: false,
+            parent_death: true,
+            env: vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("ENV".into(), String::new()),
+            ],
+        };
+        let args = match command {
+            None => vec!["-i".into()],
+            Some(cmd) => vec!["-c".into(), cmd.into()],
+        };
+        spawn_process(sandbox, "/bin/sh", &args, options, Some(streams)).map(Self)
+    }
+    pub(crate) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.0.try_reap()
+    }
+}
+
+fn spawn_process<'a>(
+    sandbox: &Sandbox,
+    program: &str,
+    args: &[String],
+    options: SpawnOptions,
+    pty: Option<[std::fs::File; 3]>,
+) -> io::Result<ChildOwner<'a>> {
     let SpawnOptions {
         stdin,
         cwd,
@@ -1156,11 +1212,26 @@ fn spawn_child<'a>(
         }
     }
     command.envs(env);
-    command
-        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    if let Some([input, output, error]) = pty {
+        command.stdin(input).stdout(output).stderr(error);
+        #[cfg(target_os = "linux")]
+        // SAFETY: after setsid, attach only our private slave fd using a single ioctl.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    } else {
+        command
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    command.kill_on_drop(true);
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1171,7 +1242,7 @@ fn spawn_child<'a>(
         }
     };
     let pgid = child.id().expect("newly spawned child has a pid") as i32;
-    let mut owner = ChildOwner {
+    let owner = ChildOwner {
         child,
         pgid,
         cgroup,
@@ -1184,15 +1255,7 @@ fn spawn_child<'a>(
         removal: None,
         finished: false,
     };
-    let stdout = owner.child.stdout.take().expect("piped stdout");
-    let stderr = owner.child.stderr.take().expect("piped stderr");
-    let stdin = owner.child.stdin.take();
-    Ok(Spawned {
-        owner,
-        stdin,
-        stdout,
-        stderr,
-    })
+    Ok(owner)
 }
 
 async fn capture_with(
@@ -1582,6 +1645,41 @@ pub async fn run_child_with_env(
         program,
         cap,
     )
+}
+
+/// Git's NUL-delimited output is a protocol. Never merge diagnostics into paths.
+#[cfg(feature = "tui")]
+pub(crate) async fn git_output(sandbox: &Sandbox, args: &[String]) -> Result<String, String> {
+    let options = CaptureOptions {
+        input: None,
+        cap: 2 * 1024 * 1024,
+        protocol: true,
+        cwd: sandbox.cwd().map(Into::into),
+        isolate_home: false,
+        parent_death: true,
+        stream: None,
+        keep_tail: false,
+        deadline: None,
+        stderr_tail: true,
+        env: vec![
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
+            ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ],
+    };
+    let (status, out, err) = capture_with(sandbox, "git", args, options)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !(status.success() || status.code() == Some(1) && args.iter().any(|s| s == "--no-index")) {
+        return Err(err
+            .text()
+            .lines()
+            .last()
+            .unwrap_or("Git failed")
+            .to_string());
+    }
+    String::from_utf8(out.bytes).map_err(|_| "Git returned binary or non-UTF-8 data".into())
 }
 
 /// [`run_child`], optionally forwarding throttled live stdout/stderr lines to `sink`.

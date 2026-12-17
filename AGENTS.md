@@ -11,3 +11,7 @@ The tracker uses the default triage-label vocabulary. See `docs/agents/triage-la
 ### Domain docs
 
 This is a single-context repo. See `docs/agents/domain.md`.
+
+# Agent Rules <!-- tessl-managed -->
+
+@.tessl/RULES.md follow the [instructions](.tessl/RULES.md)

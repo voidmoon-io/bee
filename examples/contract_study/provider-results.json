@@ -1,0 +1,98 @@
+{
+  "correct/probe": {
+    "wrong": 0,
+    "flagged": 0,
+    "missed": [],
+    "false_alarms": []
+  },
+  "correct/expanded": {
+    "wrong": 0,
+    "flagged": 0,
+    "missed": [],
+    "false_alarms": []
+  },
+  "correct/holdout": {
+    "wrong": 0,
+    "flagged": 0,
+    "missed": [],
+    "false_alarms": []
+  },
+  "first/probe": {
+    "wrong": 2,
+    "flagged": 0,
+    "missed": [
+      "greedy",
+      "ledger"
+    ],
+    "false_alarms": []
+  },
+  "first/expanded": {
+    "wrong": 2,
+    "flagged": 2,
+    "missed": [],
+    "false_alarms": []
+  },
+  "first/holdout": {
+    "wrong": 2,
+    "flagged": 2,
+    "missed": [],
+    "false_alarms": []
+  },
+  "larger_n/probe": {
+    "wrong": 31,
+    "flagged": 29,
+    "missed": [
+      "ledger",
+      "undo"
+    ],
+    "false_alarms": []
+  },
+  "larger_n/expanded": {
+    "wrong": 31,
+    "flagged": 31,
+    "missed": [],
+    "false_alarms": []
+  },
+  "larger_n/holdout": {
+    "wrong": 31,
+    "flagged": 31,
+    "missed": [],
+    "false_alarms": []
+  },
+  "lost_last/probe": {
+    "wrong": 32,
+    "flagged": 32,
+    "missed": [],
+    "false_alarms": []
+  },
+  "lost_last/expanded": {
+    "wrong": 32,
+    "flagged": 32,
+    "missed": [],
+    "false_alarms": []
+  },
+  "lost_last/holdout": {
+    "wrong": 32,
+    "flagged": 32,
+    "missed": [],
+    "false_alarms": []
+  },
+  "reversed/probe": {
+    "wrong": 30,
+    "flagged": 30,
+    "missed": [],
+    "false_alarms": []
+  },
+  "reversed/expanded": {
+    "wrong": 30,
+    "flagged": 30,
+    "missed": [],
+    "false_alarms": []
+  },
+  "reversed/holdout": {
+    "wrong": 30,
+    "flagged": 30,
+    "missed": [],
+    "false_alarms": []
+  }
+}

@@ -86,6 +86,11 @@ pub struct RunArgs {
     /// The task/prompt to give the agent — builds a scenario on the fly (no TOML needed).
     #[arg(long)]
     pub task: Option<String>,
+    /// Run trusted project tests before editing and require green results at completion.
+    /// Defaults to unittest. Executes project code unconfined with --host.
+    #[arg(long, value_enum, value_delimiter = ',', num_args = 0..=1, require_equals = true,
+        default_missing_value = "unittest", conflicts_with_all = ["batch", "workflow", "session_dir"])]
+    pub discover_checks: Vec<bee::tools::finish::discovery::Builtin>,
     /// Policy for the scope when using --task. May also come from configuration.
     #[arg(long)]
     pub policy: Option<PathBuf>,
@@ -383,6 +388,7 @@ async fn run(args: RunArgs) -> ExitCode {
 
     let episode_options = EpisodeOptions {
         batch: false,
+        discover_checks: args.discover_checks.iter().map(|p| p.provider()).collect(),
         http_scope_advisory: args.http_scope_advisory,
         siem: cfg.siem.clone(),
         siem_scope_advisory: args.siem_scope_advisory,

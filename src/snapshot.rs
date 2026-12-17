@@ -362,6 +362,52 @@ impl SnapshotStore {
         self.render_tree_diff(&pre, &post, &record.changed_files)
     }
 
+    /// Immutable inputs for the changes explorer. Read only verified snapshot objects.
+    /// A session ends at the staged tree until redo restores the original workspace.
+    #[cfg(feature = "tui")]
+    pub(crate) fn review_trees(
+        &self,
+        turn: Option<usize>,
+    ) -> Result<(TreeSnapshot, TreeSnapshot), SnapshotError> {
+        let (from, to) = if let Some(n) = turn {
+            let record = self
+                .turns
+                .iter()
+                .find(|r| r.turn == n)
+                .ok_or(SnapshotError::TurnNotFound(n))?;
+            (&record.pre_tree, &record.post_tree)
+        } else {
+            let first = self.turns.first().ok_or(SnapshotError::NoTurns)?;
+            let last = self.turns.last().ok_or(SnapshotError::NoTurns)?;
+            (
+                &first.pre_tree,
+                self.staged_undo
+                    .as_ref()
+                    .map_or(&last.post_tree, |u| &u.pre_tree),
+            )
+        };
+        Ok((self.load_tree(from)?, self.load_tree(to)?))
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn review_file(
+        &self,
+        path: &str,
+        from: &TreeSnapshot,
+        to: &TreeSnapshot,
+    ) -> Result<String, SnapshotError> {
+        let load = |tree: &TreeSnapshot| {
+            tree.files
+                .get(path)
+                .map(|e| self.load_blob(&e.sha256))
+                .transpose()
+        };
+        let old = load(from)?;
+        let new = load(to)?;
+        // Keep path text out of the patch grammar. The UI displays the path separately.
+        Ok(render_file_diff("file", old.as_deref(), new.as_deref()))
+    }
+
     /// Phase 1 (**stage**): `/undo [turn]`.
     ///
     /// Captures the current workspace as `original` (unless an undo is already staged, preserving

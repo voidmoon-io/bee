@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::chat::{ChatMessage, Role};
 use super::effects::{CardOutcome, ChatCue, Chrome, Effects, UiCue};
 use super::input::InputState;
+use super::interaction::{Regions, Scroll};
 use super::message::Message;
 use super::overlay::Overlay;
 use super::panels::PanelRegistry;
@@ -41,6 +42,8 @@ pub enum Focus {
     Chat,
     /// The panel column (or the panel overlay): j/k select, Space collapses, x closes.
     Panels,
+    #[cfg(feature = "ghostty")]
+    Output,
 }
 
 /// Whether an assistant turn is in flight (drives the spinner / "thinking" line).
@@ -176,6 +179,14 @@ pub struct App {
     pub panels: PanelRegistry,
     pub input: InputState,
     pub focus: Focus,
+    pub(super) edits: Option<tokio::sync::mpsc::UnboundedReceiver<crate::tools::files::EditAsk>>,
+    pub(super) review: Option<super::changes::Review>,
+    pub(super) snapshots: Option<super::changes::Store>,
+    pub(super) regions: Regions,
+    #[cfg(feature = "ghostty")]
+    pub(super) output: super::output::Output,
+    #[cfg(feature = "ghostty")]
+    output_return: Focus,
     pub turn: TurnState,
     pub layout_mode: LayoutMode,
     pub size: (u16, u16),
@@ -314,6 +325,7 @@ pub struct App {
     /// Dock panel hitboxes captured by the latest draw pass for mouse clicks.
     pub dock_hits: Vec<DockHit>,
     /// Persisted UI layout preferences loaded from `~/.config/bee/ui.toml` / `.bee/ui.toml`.
+    divider: Option<Focus>,
     pub ui_prefs: super::layout_store::UiLayoutPrefs,
     /// True when the operator changed a persistent UI preference and the loop should flush it.
     pub ui_prefs_dirty: bool,
@@ -333,6 +345,14 @@ impl App {
             panels: PanelRegistry::new(),
             input: InputState::default(),
             focus: Focus::Input,
+            edits: None,
+            review: None,
+            snapshots: None,
+            regions: Regions::default(),
+            #[cfg(feature = "ghostty")]
+            output: Default::default(),
+            #[cfg(feature = "ghostty")]
+            output_return: Focus::Input,
             turn: TurnState::Idle,
             layout_mode: LayoutMode::from_size(cols, rows),
             size: (cols, rows),
@@ -398,6 +418,7 @@ impl App {
             comb_tick: 0,
             ui_events: std::collections::VecDeque::new(),
             dock_hits: Vec::new(),
+            divider: None,
             ui_prefs: super::layout_store::UiLayoutPrefs::default(),
             ui_prefs_dirty: false,
         }
@@ -420,9 +441,9 @@ impl App {
         self.visual.animations
             && self.consent.is_none()
             && self.question.is_none()
-            && self.palette.is_none()
             && self.layout_mode != LayoutMode::TooSmall
             && !self.help_open
+            && self.palette.is_none()
             && !self.overlay_open()
             && !self.overlay_active()
     }
@@ -559,14 +580,20 @@ impl App {
         self.ui_cues.push(UiCue::ModalOpen);
     }
 
-    fn set_focus(&mut self, next: Focus) {
+    pub(super) fn set_focus(&mut self, next: Focus) {
         if self.focus == next {
             return;
+        }
+        #[cfg(feature = "ghostty")]
+        if next == Focus::Output {
+            self.output_return = self.focus;
         }
         self.focus = next;
         match next {
             Focus::Input => self.ui_cues.push(UiCue::FocusInput),
             Focus::Panels => self.ui_cues.push(UiCue::FocusDock),
+            #[cfg(feature = "ghostty")]
+            Focus::Output => {}
             Focus::Chat => {}
         }
     }
@@ -952,6 +979,9 @@ impl App {
     /// Stamp the frame clock, setting [`App::dt`] to the time since the previous frame. The first
     /// frame gets a zero delta, so nothing jumps mid-animation on a session that has just started.
     pub fn tick_clock(&mut self, now: Instant) {
+        #[cfg(all(feature = "ghostty", target_os = "linux"))]
+        self.output.pump();
+        self.poll_edits();
         self.dt = match self.last_frame {
             Some(prev) => now.saturating_duration_since(prev),
             None => Duration::ZERO,
@@ -1064,12 +1094,28 @@ impl App {
 
     /// Whether the chat viewport is unobscured and eligible for mouse text selection.
     pub fn chat_interactive(&self) -> bool {
+        self.pointer_enabled() && !self.overlay_open()
+    }
+
+    pub(super) fn pointer_enabled(&self) -> bool {
         self.layout_mode != LayoutMode::TooSmall
             && self.consent.is_none()
             && self.question.is_none()
+            && self.palette.is_none()
             && !self.help_open
-            && !self.overlay_open()
             && !self.overlay_active()
+    }
+
+    fn pointer_target(&self, col: u16, row: u16) -> Option<Focus> {
+        if !self.pointer_enabled() {
+            return None;
+        }
+        let target = self.regions.target(col, row)?;
+        // A dock sheet may cover both transcript and output on narrow screens.
+        if self.overlay_open() && !matches!(target, Focus::Input | Focus::Panels) {
+            return None;
+        }
+        Some(target)
     }
 
     fn record_yank(&mut self, text: String) {
@@ -1079,10 +1125,39 @@ impl App {
 
     /// Handle left mouse button press at terminal `(col, row)` with an explicit timestamp (unit-testable).
     pub fn mouse_down_at(&mut self, col: u16, row: u16, now: Instant) {
-        if !self.chat_interactive() {
+        if self.pointer_enabled() {
+            if let Some(review) = self.review.as_mut() {
+                review.click(col, row);
+                return;
+            }
+        }
+        let target = self.pointer_target(col, row);
+        self.divider = match target {
+            Some(Focus::Panels)
+                if self.layout_mode == LayoutMode::TwoPane && col == self.regions.dock.x =>
+            {
+                target
+            }
+            #[cfg(feature = "ghostty")]
+            Some(Focus::Output) if row == self.regions.output.y => target,
+            _ => None,
+        };
+        if let Some(focus) = self.divider {
+            self.set_focus(focus);
+            self.selection = None;
+            return;
+        }
+        if target != Some(Focus::Chat) {
             self.selection = None;
             self.click_tracker = None;
-            return;
+            match target {
+                Some(Focus::Panels) => {}
+                Some(focus) => {
+                    self.set_focus(focus);
+                    return;
+                }
+                None => return,
+            }
         }
         // Check dock hitboxes first: clicking a dock panel focuses it and records a `UiEvent`.
         if let Some(hit) = self
@@ -1113,6 +1188,10 @@ impl App {
             }
             return;
         }
+        if target == Some(Focus::Panels) {
+            self.set_focus(Focus::Panels);
+            return;
+        }
         // Check Micro-Wax Comb brick hitboxes: single-click peeks that call inline (click again to close).
         if let Some(hit) = self
             .comb_hits
@@ -1124,6 +1203,9 @@ impl App {
         {
             self.selection = None;
             self.click_tracker = None;
+            if self.open_changes(Some(hit.call_number), None) {
+                return;
+            }
             if self.selected_call == Some(hit.call_number) {
                 self.selected_call = None;
             } else {
@@ -1132,6 +1214,7 @@ impl App {
             }
             return;
         }
+        self.set_focus(Focus::Chat);
         let Some(pos) = self.chat_viewport.hit_test(col, row) else {
             self.selection = None;
             self.click_tracker = None;
@@ -1244,16 +1327,83 @@ impl App {
         !self.panels.is_empty() && (self.layout_mode == LayoutMode::TwoPane || self.panels_visible)
     }
 
-    fn cycle_focus(&mut self) {
-        let next = match self.focus {
-            Focus::Input => Focus::Chat,
-            // Panels join the cycle only while they are actually on screen — Tab never lands focus
-            // on a region the operator cannot see.
-            Focus::Chat if self.panels_reachable() => Focus::Panels,
-            Focus::Chat => Focus::Input,
-            Focus::Panels => Focus::Input,
+    fn cycle_focus(&mut self, reverse: bool) {
+        self.set_focus(
+            self.regions
+                .cycle(self.focus, self.panels_reachable(), reverse),
+        );
+    }
+
+    #[cfg(feature = "ghostty")]
+    pub(super) fn close_output(&mut self) {
+        self.output.open = false;
+        self.regions.output = Default::default();
+        if self.focus == Focus::Output {
+            let previous = match self.output_return {
+                Focus::Panels if !self.panels_reachable() => Focus::Input,
+                other => other,
+            };
+            self.set_focus(previous);
+        }
+        self.invalidate_effects();
+    }
+
+    fn scroll_chat(&mut self, action: Scroll) {
+        match action {
+            Scroll::Up(n) => self.scroll_up(n as usize),
+            Scroll::Down(n) => self.scroll_down(n as usize),
+            Scroll::Top => self.scroll_to_top(),
+            Scroll::Bottom => self.scroll_to_bottom(),
+        }
+    }
+
+    fn wheel(&mut self, col: u16, row: u16, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+        if self.pointer_enabled() {
+            #[cfg(all(feature = "ghostty", target_os = "linux"))]
+            if self.review.as_ref().is_some_and(|r| r.tests)
+                && self.regions.target(col, row) == Some(Focus::Output)
+            {
+                self.output.scroll(if delta < 0 {
+                    Scroll::Up(delta.unsigned_abs())
+                } else {
+                    Scroll::Down(delta as u16)
+                });
+                return;
+            }
+            if let Some(review) = self.review.as_mut() {
+                review.wheel(col, row, delta);
+                return;
+            }
+        }
+        let action = if delta < 0 {
+            Scroll::Up(delta.unsigned_abs())
+        } else {
+            Scroll::Down(delta as u16)
         };
-        self.set_focus(next);
+        match self.pointer_target(col, row) {
+            Some(Focus::Chat) => self.scroll_chat(action),
+            Some(Focus::Panels) => self.step_panel(delta > 0),
+            #[cfg(feature = "ghostty")]
+            Some(Focus::Output) => self.output.scroll(action),
+            _ => {}
+        }
+    }
+
+    fn step_panel(&mut self, forward: bool) {
+        let last = self.panels.len().saturating_sub(1);
+        let next = if forward {
+            self.panel_sel.saturating_add(1)
+        } else {
+            self.panel_sel.saturating_sub(1)
+        }
+        .min(last);
+        if next != self.panel_sel {
+            self.panel_sel = next;
+            self.ui_cues.push(UiCue::FocusDock);
+        }
     }
 
     fn push_line(&mut self, role: Role, s: impl Into<String>) {
@@ -1309,8 +1459,18 @@ pub fn update(app: &mut App, msg: Message) {
         Message::Quit => app.should_quit = true,
         Message::ExchangeStarted => app.start_exchange(),
         Message::ExchangeStats(delta) => app.stats.absorb(*delta),
-        Message::ExchangeFinished(outcome) => app.finish_exchange(outcome),
+        Message::ExchangeFinished(outcome) => {
+            app.finish_exchange(outcome);
+            // A snapshot pair is recorded only after a turn finishes.
+            if app.review.as_ref().is_some_and(|review| review.session) {
+                app.open_changes(None, None);
+            }
+        }
         Message::Resize(cols, rows) => {
+            app.divider = None;
+            app.regions = Regions::default();
+            app.dock_hits.clear();
+            app.comb_hits.clear();
             app.size = (cols, rows);
             app.layout_mode = LayoutMode::from_size(cols, rows);
             app.selection = None;
@@ -1318,9 +1478,24 @@ pub fn update(app: &mut App, msg: Message) {
             app.invalidate_effects();
         }
         Message::Paste(s) => {
+            if app.pointer_enabled() && app.review.as_mut().is_some_and(|r| r.paste(&s)) {
+                return;
+            }
+            #[cfg(all(feature = "ghostty", target_os = "linux"))]
+            if app.focus == Focus::Output && app.review.is_none() && app.chat_interactive() {
+                if let Some(tab) = app.output.active() {
+                    tab.paste(&s);
+                    return;
+                }
+            }
             if let Some(modal) = &mut app.question {
                 modal.insert_str(&s);
-            } else {
+            } else if app.review.is_none()
+                && app.focus == Focus::Input
+                && app.consent.is_none()
+                && !app.help_open
+                && app.palette.is_none()
+            {
                 app.input.insert_str(&s);
             }
         }
@@ -1328,7 +1503,40 @@ pub fn update(app: &mut App, msg: Message) {
         // the operator is typing or reading, because neither is a text-editing gesture.
         Message::ScrollUp(n) => app.scroll_up(n as usize),
         Message::ScrollDown(n) => app.scroll_down(n as usize),
+        Message::Wheel { col, row, delta } => app.wheel(col, row, delta),
         Message::MouseDown(col, row) => app.mouse_down_at(col, row, Instant::now()),
+        Message::MouseDrag(col, _row) | Message::MouseUp(col, _row) if app.divider.is_some() => {
+            if app.chat_interactive() && app.review.is_none() {
+                match app.divider {
+                    Some(Focus::Panels) => {
+                        app.ui_prefs.dock_width = Some(app.size.0.saturating_sub(col).max(20).min(
+                            crate::visual_gate::panel_width_cap(app.visual.level, app.size.0),
+                        ))
+                    }
+                    #[cfg(feature = "ghostty")]
+                    Some(Focus::Output) => {
+                        app.ui_prefs.output_height = Some(
+                            app.regions
+                                .output
+                                .bottom()
+                                .saturating_sub(_row.max(app.regions.chat.y + 1))
+                                .max(3),
+                        )
+                    }
+                    _ => {}
+                }
+                if matches!(msg, Message::MouseUp(..)) {
+                    app.divider = None;
+                    app.snapshot_ui_prefs();
+                }
+            } else {
+                app.divider = None;
+            }
+        }
+        Message::MouseDrag(_, _) | Message::MouseUp(_, _) if !app.chat_interactive() => {
+            app.selection = None;
+            app.click_tracker = None;
+        }
         Message::MouseDrag(col, row) => app.mouse_drag(col, row),
         Message::MouseUp(col, row) => app.mouse_up(col, row),
         Message::Tick => {
@@ -1368,12 +1576,67 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         }
         return;
     }
+    if app.pointer_enabled() && app.review_input(key) {
+        return;
+    }
+    if app.review.as_ref().is_some_and(|r| r.approving()) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+            || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            app.review = None;
+        } else if app.pointer_enabled() {
+            let review = app.review.as_mut().unwrap();
+            if key.code == KeyCode::Char('y')
+                && key.modifiers == KeyModifiers::CONTROL
+                && review.approve()
+            {
+                app.review = None;
+            } else {
+                review.key(key.code)
+            }
+        }
+        return;
+    }
     // The help overlay swallows input; `?` or Esc closes it.
     if app.help_open {
         if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
             app.help_open = false;
         }
         return;
+    }
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    if app.review.is_none() && app.chat_interactive() {
+        match key.code {
+            KeyCode::F(12) => {
+                app.open_palette();
+                return;
+            }
+            KeyCode::F(6) => {
+                if app.exchange_running {
+                    app.system_line("Start a shell between turns");
+                } else {
+                    app.output.requested = true;
+                }
+                return;
+            }
+            KeyCode::F(7) if app.output.open => {
+                app.output.cycle();
+                app.set_focus(Focus::Output);
+                return;
+            }
+            KeyCode::F(8) if app.focus == Focus::Output => {
+                app.output.close();
+                return;
+            }
+            KeyCode::F(4 | 5) => {}
+            _ if app.focus == Focus::Output => {
+                if let Some(tab) = app.output.active() {
+                    tab.key(key);
+                    return;
+                }
+            }
+            _ => {}
+        }
     }
     // The fuzzy command palette modal swallows keys while open.
     if let Some(mut pal) = app.palette.take() {
@@ -1398,6 +1661,23 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         }
         app.palette = Some(pal);
         return;
+    }
+    // Review is read-only. Consent and questions above it retain priority.
+    if !app.overlay_active()
+        && !(key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'z' | 'd')))
+    {
+        if let Some(review) = app.review.as_mut() {
+            match key.code {
+                KeyCode::F(5) | KeyCode::Esc | KeyCode::Char('q') => app.review = None,
+                code => review.key(code),
+            }
+            return;
+        }
+        if key.code == KeyCode::F(5) && app.chat_interactive() {
+            app.open_changes(None, None);
+            return;
+        }
     }
     // An overlay is the most intrusive thing on screen, so Esc reaches it before focus dispatch —
     // the operator escapes a takeover from either focus, with one key, always (FR-016). It sits
@@ -1465,8 +1745,22 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             _ => {}
         }
     }
-    if key.code == KeyCode::Tab {
-        app.cycle_focus();
+    #[cfg(feature = "ghostty")]
+    if key.code == KeyCode::F(4) && app.chat_interactive() {
+        if app.output.open {
+            app.close_output();
+        } else {
+            app.selection = None;
+            app.output.open = true;
+            app.set_focus(Focus::Output);
+            app.invalidate_effects();
+        }
+        return;
+    }
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        app.cycle_focus(
+            key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
+        );
         return;
     }
     // Panels focus with no panels left (pruned, cleared, TTL'd) falls back to input rather than
@@ -1478,6 +1772,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         Focus::Input => handle_input_key(app, key),
         Focus::Chat => handle_chat_key(app, key),
         Focus::Panels => handle_panels_key(app, key),
+        #[cfg(feature = "ghostty")]
+        Focus::Output => match key.code {
+            KeyCode::Esc => app.close_output(),
+            KeyCode::Char('i') => app.set_focus(Focus::Input),
+            KeyCode::Char('?') => app.open_help(),
+            code => {
+                if let Some(action) = Scroll::from_key(code) {
+                    app.output.scroll(action)
+                }
+            }
+        },
     }
 }
 
@@ -1490,18 +1795,10 @@ fn handle_panels_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('?') => app.open_help(),
         KeyCode::Char(':') => app.open_palette(),
         KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
-            let next = app.panel_sel.saturating_sub(1);
-            if next != app.panel_sel {
-                app.panel_sel = next;
-                app.ui_cues.push(UiCue::FocusDock);
-            }
+            app.step_panel(false);
         }
         KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
-            let next = (app.panel_sel + 1).min(len.saturating_sub(1));
-            if next != app.panel_sel {
-                app.panel_sel = next;
-                app.ui_cues.push(UiCue::FocusDock);
-            }
+            app.step_panel(true)
         }
         KeyCode::Char(c @ '1'..='9') => {
             let target = (c as usize) - ('1' as usize);
@@ -1661,12 +1958,11 @@ fn handle_chat_key(app: &mut App, key: KeyEvent) {
                 app.pending_g = true;
             }
         }
-        KeyCode::Char('G') => app.scroll_to_bottom(),
-        KeyCode::Up | KeyCode::Char('k') => app.scroll_up(1),
-        KeyCode::Down | KeyCode::Char('j') => app.scroll_down(1),
-        KeyCode::PageUp => app.scroll_up(10),
-        KeyCode::PageDown => app.scroll_down(10),
-        _ => {}
+        code => {
+            if let Some(action) = Scroll::from_key(code) {
+                app.scroll_chat(action);
+            }
+        }
     }
 }
 
@@ -1873,6 +2169,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         SessionEvent::ToolOutput { name, stderr, line } => {
             // Child output is untrusted: defang it before it becomes a card line.
             let clean = safe_line(&line);
+            #[cfg(feature = "ghostty")]
+            app.output.push(&name, stderr, &clean);
             let clean = clean.trim_end();
             if clean.is_empty() || app.verbosity() == Verbosity::Quiet {
                 return;
@@ -2141,7 +2439,13 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
         // too (010). Panels are agent-owned view state rather than conversation, so they stay — the
         // command says "conversation history", and it means it.
         SessionEvent::Cleared => {
+            app.review = None;
             app.chat.clear();
+            #[cfg(feature = "ghostty")]
+            {
+                app.close_output();
+                app.output = Default::default();
+            }
             app.pending_tool_calls.clear();
             app.effects.cancel_chat();
             app.chat_cues.clear();

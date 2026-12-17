@@ -1,0 +1,35 @@
+{
+  "name": "tpscloud/charmedimsure",
+  "version": "0.1.2",
+  "summary": "Source-verified skills for the Charm terminal stack: Bubble Tea v2, Bubbles v2, Lip Gloss v2, Huh v2, Log v2, Glamour v2, plus the gum and vhs CLIs.",
+  "private": false,
+  "skills": {
+    "charmed-bubbles": {
+      "path": "skills/charmed-bubbles/SKILL.md"
+    },
+    "charmed-bubbletea": {
+      "path": "skills/charmed-bubbletea/SKILL.md"
+    },
+    "charmed-ecosystem": {
+      "path": "skills/charmed-ecosystem/SKILL.md"
+    },
+    "charmed-glamour": {
+      "path": "skills/charmed-glamour/SKILL.md"
+    },
+    "charmed-gum": {
+      "path": "skills/charmed-gum/SKILL.md"
+    },
+    "charmed-huh": {
+      "path": "skills/charmed-huh/SKILL.md"
+    },
+    "charmed-lipgloss": {
+      "path": "skills/charmed-lipgloss/SKILL.md"
+    },
+    "charmed-log": {
+      "path": "skills/charmed-log/SKILL.md"
+    },
+    "charmed-vhs": {
+      "path": "skills/charmed-vhs/SKILL.md"
+    }
+  }
+}

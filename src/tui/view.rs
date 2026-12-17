@@ -9,15 +9,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use super::app::{App, Focus, LayoutMode, TurnState};
 use super::chat::{Body, Role};
 use super::effects::{self, ChatCue, Chrome, UiCue};
 use super::panels::{self, PanelArea};
+use super::scrollbox::{split_gutter, GUTTER as CHAT_GUTTER};
 use super::selection::{
     extract_row_slice, highlight_selection_in_buffer, render_line_to_buffer, ChatSelection,
     ChatViewport,
@@ -37,6 +36,7 @@ use crate::viz::theme::Role as ThemeRole;
 /// effects pass mutates the buffer after every widget has drawn into it.
 pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     let area = frame.area();
+    app.regions = Default::default();
 
     if app.layout_mode == LayoutMode::TooSmall {
         app.mascot_visible = false;
@@ -59,18 +59,46 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     ])
     .areas(area);
 
+    app.regions.input = input;
     let [identity, telemetry] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(header);
     render_header(app, frame, identity);
     render_status_rail(app, frame, telemetry);
+    if app.pointer_enabled() {
+        if let Some(review) = app.review.as_mut() {
+            app.mascot_visible = false;
+            let body = Rect::new(chat.x, chat.y, chat.width, area.bottom() - chat.y);
+            #[cfg(all(feature = "ghostty", target_os = "linux"))]
+            let body = if review.tests && !review.fullscreen && body.height >= 9 {
+                let [top, output] = Layout::vertical([
+                    Constraint::Min(5),
+                    Constraint::Length(
+                        app.ui_prefs
+                            .output_height
+                            .unwrap_or(body.height / 3)
+                            .clamp(4, body.height - 5),
+                    ),
+                ])
+                .areas(body);
+                app.regions.output = output;
+                app.output.render(frame, output, false);
+                top
+            } else {
+                body
+            };
+            review.draw(frame, body);
+            return;
+        }
+    }
     // In TwoPane with live panels, split a right-hand panel column off the chat area (FR-012); with
     // no panels (US1) chat keeps the full width, so the US1 layout is untouched.
     let mut dock_strip: Option<Rect> = None;
     if app.layout_mode == LayoutMode::TwoPane && !app.panels.is_empty() {
-        let panel_w = panel_column_width(chat.width, app.visual.level);
+        let panel_w = dock_width(app, chat.width);
         let [chat_area, panel_area] =
             Layout::horizontal([Constraint::Min(20), Constraint::Length(panel_w)]).areas(chat);
         render_chat(app, frame, chat_area);
+        app.regions.dock = panel_area;
         render_panels(app, frame, panel_area);
         dock_strip = Some(Rect::new(panel_area.x, panel_area.y, panel_area.width, 1));
         // The column's first appearance is a *layout* change — the chat pane giving up width — so it
@@ -105,6 +133,7 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
     };
     if dock_strip.is_none() {
         if let Some(sheet) = sheet_rect {
+            app.regions.dock = sheet;
             let inner_y = sheet.y.saturating_add(1);
             if inner_y < sheet.bottom() && sheet.width > 2 {
                 dock_strip = Some(Rect::new(sheet.x + 1, inner_y, sheet.width - 2, 1));
@@ -263,7 +292,7 @@ fn render_panel_overlay(app: &mut App, frame: &mut Frame<'_>, area: Rect) -> Opt
         })
         .unwrap_or(3);
     let max_h = area.height.saturating_sub(2).max(5).min(area.height);
-    let h = content.saturating_add(2).clamp(5, max_h);
+    let h = content.saturating_add(2).clamp(5.min(max_h), max_h);
     let sheet = Rect::new(area.x, area.bottom().saturating_sub(h), w, h);
     frame.render_widget(Clear, sheet);
 
@@ -354,6 +383,8 @@ fn render_header(app: &App, frame: &mut Frame<'_>, area: Rect) {
             Focus::Input => ("INPUT", ThemeRole::Dim),
             Focus::Chat => ("CHAT", ThemeRole::Accent),
             Focus::Panels => ("DOCK", ThemeRole::Accent),
+            #[cfg(feature = "ghostty")]
+            Focus::Output => ("OUTPUT", ThemeRole::Accent),
         };
         left.push(Span::styled("  ", surface_style(ThemeRole::Dim)));
         left.push(Span::styled(
@@ -677,6 +708,34 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
         parts
     };
 
+    #[cfg(feature = "ghostty")]
+    if app.focus == Focus::Output {
+        parts = vec![
+            ("↑↓/PgUp·Dn", "scroll"),
+            ("End", "follow"),
+            ("Tab", "focus"),
+            ("Esc", "close"),
+        ];
+    } else {
+        parts.insert(1, ("F4", "output"));
+    }
+
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    if app.focus == Focus::Output {
+        if app.output.shell_selected() {
+            parts = vec![
+                ("F4", "hide"),
+                ("F6", "new shell"),
+                ("F7", "next tab"),
+                ("F8", "close"),
+                ("^C", "interrupt"),
+            ];
+        } else {
+            parts.insert(0, ("F6", "shell"));
+            parts.insert(1, ("F7", "next tab"));
+        }
+    }
+    parts.insert(1, ("F5", "changes"));
     // Build any active status prefixes first so width accounting below keeps hints from clipping.
     let mut prefix_spans: Vec<Span<'_>> = vec![Span::styled(" ", surface_style(ThemeRole::Dim))];
     let mut prefix_cols: usize = 1;
@@ -723,7 +782,7 @@ fn render_footer(app: &App, frame: &mut Frame<'_>, area: Rect) {
     };
     for droppable in [
         "palette", "pin", "ask", "zoom", "yank", "scroll", "select", "collapse", "cell", "peek",
-        "code", "quiet", "focus",
+        "code", "quiet", "focus", "output", "changes",
     ] {
         if hint_len(&parts) <= width {
             break;
@@ -865,29 +924,29 @@ impl Item<'_> {
     }
 }
 
-/// Width of the scrollbar gutter reserved on the right of the chat pane (010).
-pub(crate) const CHAT_GUTTER: u16 = 1;
-
-/// Split the scrollbar gutter off the right edge of the chat pane. Reserved unconditionally rather
-/// than only while content overflows: a gutter that appeared on overflow would re-wrap the entire
-/// flow at that exact moment, shifting every line sideways under the reader's eye.
-fn split_gutter(area: Rect) -> (Rect, Option<Rect>) {
-    if area.width <= CHAT_GUTTER {
-        return (area, None);
-    }
-    let text = Rect {
-        width: area.width - CHAT_GUTTER,
-        ..area
-    };
-    let gutter = Rect {
-        x: area.x + area.width - CHAT_GUTTER,
-        width: CHAT_GUTTER,
-        ..area
-    };
-    (text, Some(gutter))
-}
-
 fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+    #[cfg(feature = "ghostty")]
+    let area = if app.output.open && area.height >= 4 {
+        let [chat, output] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(
+                app.ui_prefs
+                    .output_height
+                    .unwrap_or((area.height / 2).min(14))
+                    .clamp(3, area.height - 1),
+            ),
+        ])
+        .areas(area);
+        app.regions.output = output;
+        app.output.render(frame, output, app.focus == Focus::Output);
+        chat
+    } else {
+        if app.output.open {
+            app.close_output();
+        }
+        area
+    };
+    app.regions.chat = area;
     let (area, gutter) = split_gutter(area);
     let width = area.width.max(1);
     // Refresh any markdown whose cache cannot answer for this width, including completed blocks of
@@ -991,6 +1050,20 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                                     Rect::new(area.x, draw_y, area.width, 1)
                                 };
                                 card_head_rects.insert(call_number, rect);
+                                if app
+                                    .calls
+                                    .lock()
+                                    .expect("call ledger")
+                                    .get(call_number)
+                                    .is_some_and(|card| {
+                                        super::changes::edit_preview(&card.event).is_some()
+                                    })
+                                {
+                                    comb_hits.push(super::comb::CombHit {
+                                        area: rect,
+                                        call_number,
+                                    });
+                                }
                             }
                             RowTag::CardDetail { call_number, boxed } => {
                                 let row_rect = if boxed && box_w > 4 {
@@ -1135,24 +1208,7 @@ fn render_chat(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         super::effects::apply(&mut app.effects, None, &spec, &ctx);
     }
 
-    // Where the reader is in the flow. Drawn only when the conversation is taller than the pane —
-    // a fully-visible conversation has no scroll position worth reporting.
-    if let (Some(gutter), true) = (gutter, total > height) {
-        let mut state = ScrollbarState::new(total)
-            .position(top)
-            .viewport_content_length(height);
-        frame.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .track_symbol(Some("│"))
-                .thumb_symbol("┃")
-                .style(subtle_border_style())
-                .thumb_style(role_style(ThemeRole::Accent))
-                .begin_symbol(None)
-                .end_symbol(None),
-            gutter,
-            &mut state,
-        );
-    }
+    super::scrollbox::draw_scrollbar(frame, gutter, total, top, height);
 }
 
 /// Draw an inline widget richly (the same truecolor path panels use) into the chat flow, honoring
@@ -2000,6 +2056,17 @@ const MIN_PANEL_ROWS: u16 = 3;
 /// two-pane layout (≥120 cols ⇒ ⌊w/3⌋ ≥ 40, and the base is clamped to 50), so `panels-wide` widens
 /// nothing there today. It is not dead: it still separates the tiers on narrower surfaces, and it is
 /// the tier that admits `Overlay` requests one step below takeover.
+fn dock_width(app: &App, cols: u16) -> u16 {
+    app.ui_prefs.dock_width.map_or_else(
+        || panel_column_width(cols, app.visual.level),
+        |w| {
+            w.max(20)
+                .min(cols.saturating_sub(20))
+                .min(crate::visual_gate::panel_width_cap(app.visual.level, cols))
+        },
+    )
+}
+
 pub(crate) fn panel_column_width(cols: u16, level: crate::config::VisualLevel) -> u16 {
     let base = (cols / 3).clamp(30, 50).min(cols.saturating_sub(20));
     base.min(crate::visual_gate::panel_width_cap(level, cols))
@@ -2015,11 +2082,11 @@ pub fn viewport_for(app: &App) -> crate::viz::viewport::Viewport {
     let two_pane = app.layout_mode == LayoutMode::TwoPane && !app.panels.is_empty();
 
     let (inline_cols, panel_w) = if two_pane {
-        let pw = panel_column_width(cols, app.visual.level);
+        let pw = dock_width(app, cols);
         (cols.saturating_sub(pw), pw)
     } else if app.layout_mode == LayoutMode::TwoPane {
         // No panels yet, but a column *would* be carved out as soon as one appears.
-        (cols, panel_column_width(cols, app.visual.level))
+        (cols, dock_width(app, cols))
     } else {
         (cols, 0)
     };
@@ -2434,7 +2501,12 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
         ("↑ ↓  wheel", "scroll chat / move in multi-line input"),
         ("Ctrl-P/N", "previous / next input history"),
         ("PgUp/Dn gg G", "page chat · top / bottom"),
-        ("Tab", "cycle focus (input · chat · dock)"),
+        ("Tab / ⇧Tab", "cycle focus forward / backward"),
+        ("F5", "changes · click an edit to review it"),
+        #[cfg(feature = "ghostty")]
+        ("F4", "toggle output · drag top border to resize"),
+        #[cfg(all(feature = "ghostty", target_os = "linux"))]
+        ("F6/F7/F8", "new shell / next tab / close shell"),
         ("Ctrl-K  :", "open command palette (themes, dock, viz)"),
         ("Ctrl-O  v", "toggle quiet Micro-Wax comb / verbose code"),
         ("←→ click e", "step/click comb cell · expand call detail"),
@@ -2860,6 +2932,130 @@ mod tests {
             verbose.contains("+ Constraint::Length(2),"),
             "diff add:\n{verbose}"
         );
+    }
+
+    #[test]
+    fn dragging_dividers_updates_layout_on_release() {
+        use crate::tui::message::Message;
+        let mut app = App::new(120, 30);
+        app.panels.upsert("panel", RenderSpec::Separator);
+        render(&mut app, 120, 30);
+        let dock = app.regions.dock;
+        update(&mut app, Message::MouseDown(dock.x, dock.y + 1));
+        update(&mut app, Message::MouseDrag(95, dock.y + 1));
+        assert!(!app.ui_prefs_dirty);
+        update(&mut app, Message::MouseUp(95, dock.y + 1));
+        render(&mut app, 120, 30);
+        assert_eq!(app.regions.dock.width, 25);
+        assert!(app.ui_prefs_dirty);
+        #[cfg(feature = "ghostty")]
+        {
+            update(&mut app, Message::key(crossterm::event::KeyCode::F(4)));
+            render(&mut app, 120, 30);
+            let area = app.regions.output;
+            update(&mut app, Message::MouseDown(2, area.y));
+            update(&mut app, Message::MouseUp(2, area.bottom() - 7));
+            render(&mut app, 120, 30);
+            assert_eq!(app.regions.output.height, 7);
+        }
+    }
+    #[test]
+    fn pointer_routes_without_stealing_keyboard_focus_and_respects_modals() {
+        use crate::tui::message::Message;
+        use crossterm::event::KeyCode;
+        let mut app = App::new(120, 24);
+        app.panels.upsert("a", RenderSpec::Separator);
+        app.panels.upsert("b", RenderSpec::Separator);
+        render(&mut app, 120, 24);
+        let dock = app.regions.dock;
+        let chat = app.regions.chat;
+        let input = app.regions.input;
+        let wheel = |area: Rect, delta| Message::Wheel {
+            col: area.x,
+            row: area.y,
+            delta,
+        };
+        update(&mut app, wheel(dock, 3));
+        assert_eq!(app.panel_sel, 1);
+        assert_eq!(app.scroll, 0);
+        update(&mut app, wheel(chat, -3));
+        assert_eq!(app.scroll, 3);
+        assert_eq!(app.focus, Focus::Input);
+        update(&mut app, Message::key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Panels);
+        update(&mut app, Message::MouseDown(chat.x, chat.y));
+        assert_eq!(app.focus, Focus::Chat);
+        update(&mut app, Message::MouseDown(input.x, input.y));
+        assert_eq!(app.focus, Focus::Input);
+        app.palette = Some(crate::tui::palette::PaletteState::open());
+        update(&mut app, wheel(chat, -3));
+        update(&mut app, Message::MouseDown(chat.x, chat.y));
+        assert_eq!(app.scroll, 3);
+        assert_eq!(app.focus, Focus::Input);
+    }
+
+    #[cfg(feature = "ghostty")]
+    #[test]
+    fn tool_output_is_read_only_scrollable_and_cleared_with_the_session() {
+        use crate::tui::{events::SessionEvent, message::Message};
+        use crossterm::event::KeyCode;
+        let mut app = App::new(100, 28);
+        app.visual.animations = false;
+        let line = |line: String, stderr| {
+            Message::session(SessionEvent::ToolOutput {
+                name: "bash".into(),
+                stderr,
+                line,
+            })
+        };
+        for i in 0..40 {
+            update(&mut app, line(format!("row-{i:02}"), false));
+        }
+        update(&mut app, line("before\x1b[2Jafter 界".into(), true));
+        update(&mut app, Message::key(KeyCode::F(4)));
+        let out = render(&mut app, 100, 28);
+        assert!(
+            out.contains("[bash stderr] before")
+                && out.contains("after 界")
+                && out.contains("row-39"),
+            "{out}"
+        );
+        assert!(!out.contains('\x1b'));
+        assert_eq!(app.focus, Focus::Output);
+        update(&mut app, Message::char('x'));
+        update(&mut app, Message::Paste("ignored".into()));
+        assert!(app.input.text().is_empty());
+        update(&mut app, Message::key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Input);
+        let area = app.regions.output;
+        update(
+            &mut app,
+            Message::Wheel {
+                col: area.x,
+                row: area.y,
+                delta: -100,
+            },
+        );
+        let out = render(&mut app, 100, 28);
+        assert!(out.contains("row-00") && !out.contains("row-39"), "{out}");
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.scroll, 0);
+        update(&mut app, Message::MouseDown(area.x, area.y));
+        assert_eq!(app.focus, Focus::Output);
+        update(&mut app, Message::key(KeyCode::End));
+        update(&mut app, Message::Resize(80, 24));
+        assert!(render(&mut app, 80, 24).contains("row-39"));
+        update(&mut app, Message::key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Input);
+        assert!(!app.output.open);
+        update(&mut app, Message::session(SessionEvent::Cleared));
+        update(&mut app, Message::key(KeyCode::F(4)));
+        assert!(render(&mut app, 80, 24).contains("Waiting for foreground"));
+        update(&mut app, Message::Resize(40, 10));
+        render(&mut app, 40, 10);
+        update(&mut app, line("small-screen".into(), false));
+        let out = render(&mut app, 40, 10);
+        assert!(out.contains("small-screen"), "{out}");
     }
 
     #[test]

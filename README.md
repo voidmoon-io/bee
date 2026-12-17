@@ -210,12 +210,171 @@ Built-in `explore` (read-only) and `general` subagents are available through the
 the box — including in `bee repl --host` (with the honest `UNENFORCED` notice) — and any
 operator-authored `SKILL.md` with `kind: agent` overrides or extends them.
 
-Keys: `↑`/`↓` and the mouse wheel scroll the conversation (moving the cursor first inside a
+`↑`/`↓` scroll the conversation (moving the cursor first inside a
 multi-line `Shift+Enter` input), `PgUp`/`PgDn` page it, `gg`/`G` jump to the ends,
-`Ctrl-P`/`Ctrl-N` walk input history, `Tab` cycles focus, `p` toggles the panel overlay on narrow
+`Ctrl-P`/`Ctrl-N` walk input history, `Tab` and `Shift+Tab` cycle focus, `p` toggles the panel overlay on narrow
 terminals, `c` continues past a circuit-breaker pause (when input is empty), `y` yanks via OSC 52,
 `?` opens help, `q` quits. Mouse reporting is on so the wheel works; native drag-to-select uses your
 terminal's `Shift`-click gesture.
+
+Click the prompt, chat, or a panel to focus it. The wheel scrolls the pane under the
+pointer or switches dock tabs without moving keyboard focus.
+
+### Reviewing changes
+
+Press **F5** to open the session changes explorer. Click a completed file edit
+in chat to inspect that call alone. The viewer keeps the prompt intact and
+opens side by side when there is room for two code columns. Underlining marks
+the changed portion of paired lines. Syntax colors use the file extension.
+
+| Key | Action |
+| --- | --- |
+| `Tab`, then `↑` / `↓` and `Enter` | Browse the file tree and return to the diff |
+| Click a folder or use `←` / `→` in the tree | Collapse or expand a directory |
+| `[` / `]` | Previous or next file |
+| `g` | Open or refresh the Git explorer between turns |
+| `m`, then `Enter` | Save a comment on the current hunk |
+| `Ctrl-R` | Send saved comments to the agent for revision |
+| `F9` | Enter a test command between turns on Linux with Ghostty |
+| `n` / `p` | Next or previous hunk |
+| `v` | Switch unified and split layouts when both fit |
+| `c` | Hide or restore unchanged context lines |
+| `z` | Toggle fullscreen |
+| Arrows, `PgUp` / `PgDn`, `Home` / `End` | Pan or scroll the diff |
+| `Esc`, `q` or `F5` | Close review |
+
+With **`--snapshots`**, F5 compares the first recorded pre-turn tree with the
+latest completed post-turn tree, including workspace edits made outside Bee
+between captures. A staged `/undo` changes the comparison endpoint to the
+restored tree. `/redo` returns to the recorded session comparison.
+`/diff [turn]` opens that turn in the viewer and keeps its text in chat.
+
+Without snapshots, **Edit activity** groups successful `edit_file`, `write_file`
+and `ensure_line` calls in this conversation by path. Counts sum those individual
+edits, so a line edited twice can count twice. Use Git or snapshots to see
+changes made outside these file tools. A star marks partial previews. Binary files,
+large summaries and omitted previews can lack line counts. The explorer keeps
+up to 4 MiB of patch text per review and never opens a tool-supplied path.
+
+### Git, comments and tests
+
+Press **F5**, then **g** to browse tracked and untracked files under the current
+directory. The two status columns show the index and working tree. For example,
+` M` means an unstaged modification, `M ` a staged one and `??` an untracked file.
+Counts add the staged and unstaged changes. Select a file to load its preview.
+Unchanged tracked files show their index contents. Press **g** again to refresh.
+Close and reopen **F5** to return to session history.
+
+Git runs in a sandbox slot and requires the `bash` tool and permission to execute
+Git. Bee skips system and global Git configuration, external diffs and text
+conversion. Each Git command has a 2 MiB output limit. The explorer reports
+errors if Git is unavailable or the sandbox denies access.
+
+Use **n** or **p** to position a hunk at the top of the diff. Press **m** to edit
+its note, **Enter** to save or **Esc** to cancel. Saving an empty note removes it.
+**Ctrl-R** sends all notes with their file paths and hunk ranges to the agent.
+Your chat draft stays intact. Closing review discards unsent notes.
+
+With Linux Ghostty support, press **F9** in a completed review and enter a
+command such as `cargo test -p bee --lib`. **Enter** runs it under the same
+conditions as a shell tab. The pane below the diff shows output and the process
+exit status. Use the wheel to scroll, **Ctrl-C** to interrupt, **F4** to hide or
+**F8** to close. An explicitly chosen `--host` session runs commands on the host.
+Test commands run on files already on disk.
+
+### Review edits before writing
+
+Start `bee repl` with **`--review-edits`** to review each proposed `edit_file`,
+`write_file` or `ensure_line` change. Bee groups up to eight consecutive edits
+to distinct paths from one model response. Repeated paths and intervening tools
+start a new review. All hunks start selected, including files you have yet to visit.
+
+Use **[** and **]** to change files and **a** to toggle the current file.
+Use **n** and **p** to move between hunks, then **Space** or a click on a hunk
+header to toggle it. **Ctrl-Y** applies the selection and returns any notes with
+each tool result. **Ctrl-R** rejects the queue and sends your notes for revision.
+**Esc** or **q** rejects the queue without feedback.
+
+Bee executes each approved call in order and reports how many hunks it applied.
+If a later file fails its precondition, earlier writes remain in place.
+
+The sandboxed file worker reads the file again before writing. A stale preview,
+a closed prompt or an expired call cannot authorize the write. Review supports
+regular UTF-8 files up to 256 KiB and refuses oversized previews. Tabs, carriage
+returns and literal backslashes are escaped for display. An empty new file has
+one selectable hunk.
+
+This option is unavailable in durable sessions. It covers the three built-in
+file tools in the current session. Shell commands, external tools, delegated
+agents and snapshot restores can still change files independently. Use the
+sandbox policy and tool allowlist to restrict those paths.
+
+### Multi-agent workspaces
+
+On Linux, build with `cargo build -p bee --features ghostty` and run
+`target/debug/bee repl --workspace` with your usual model and sandbox options.
+Each split starts a fresh Bee process with its own conversation, approvals,
+and terminal tabs. Up to eight agents can run at once. They share the working
+directory, so coordinate edits to the same files. Use `--review-edits` to
+inspect proposed changes from the built-in file tools.
+
+**F10** opens searchable workspace commands. **F12** opens the focused agent's
+command palette. The first click in another pane focuses it.
+
+| Action | Shortcut |
+| --- | --- |
+| Split to the right or below | Alt+V or Alt+H |
+| Focus a neighbor or cycle panes | Alt+Arrow or Alt+N |
+| Grow or shrink the focused pane | Alt+= or Alt+−, or drag a divider |
+| Maximize or restore | Alt+Z |
+| Save or load a named layout | Alt+S or Alt+L |
+| Close a pane or quit the workspace | Alt+W or Alt+Q |
+
+When space is tight, Bee shows only the focused pane. Other agents keep
+running. Enlarge the terminal to see the splits again.
+
+Named layouts in `$XDG_CONFIG_HOME/bee/workspaces.json` (by default
+`~/.config/bee/workspaces.json`) store splits, sizes, focus, and maximization.
+Loading a layout keeps live agents and requires enough slots for all of them.
+Press **Enter** in an empty slot to start a fresh agent. Loading never replays
+commands or starts agents. Use **F10** to delete a layout.
+
+Workspace mode is incompatible with `--session-dir`, `--resume`, `--fork`,
+and `--save`.
+
+### Workspace and terminal tabs
+
+Drag the left edge of the side dock or the top border of the output pane.
+Bee saves the sizes in the user UI preferences on release and clamps them to
+the available space. Project `.bee/ui.toml` can override `dock_width` in columns
+and `output_height` in rows. Restoring a layout never launches a process.
+
+Build with `cargo build -p bee --features ghostty` to enable **F4** in `bee repl`.
+On Linux the first build needs Zig 0.17.x and downloads pinned libghostty-vt release
+sources. Set `ZIG` to the compiler's absolute path if needed. The default build skips Ghostty.
+
+**F4** opens or closes the output pane below chat. While focused, use `j`/`k`,
+the arrows, or `PgUp`/`PgDn` to scroll, `Home` to see the oldest retained line,
+`End` to follow new output, and `Esc` to close. Use `Tab` to leave the pane open
+while typing in the prompt.
+
+The pane keeps bounded, in-memory history of foreground tool output, including
+lines received while closed. `/clear` discards it. This is a rate-limited preview
+that can skip lines. Bee sanitizes terminal controls and labels stderr. The tool output
+tab is always read-only.
+
+On Linux, **F6** starts an interactive `/bin/sh` between turns when the `bash`
+tool is enabled. **F7** cycles through tool output and up to eight shells.
+**F8** closes the focused shell. **F4** hides or restores the pane while shells
+keep running. Click the prompt to return keyboard focus. In a focused shell,
+Tab, Esc and Ctrl-C go to the child. Paste accepts a single line without
+control characters. Use the mouse wheel for scrollback. Closing Bee or using
+`/clear` drops the tabs.
+
+Shells use the session's Landlock policy at launch. In an explicitly unenforced
+`--host` session, the tab is marked **HOST**. Interactive tabs are unavailable
+under live eBPF scopes and in sessions requiring per-call environment or proxy
+hooks. A failed launch never retries with weaker confinement.
 
 ### Editor integration (`bee acp`)
 

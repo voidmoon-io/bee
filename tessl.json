@@ -1,0 +1,18 @@
+{
+  "name": "bee",
+  "mode": "vendored",
+  "dependencies": {
+    "tpscloud/charmedimsure": {
+      "version": "0.1.2"
+    }
+  },
+  "agents": [
+    "claude-code",
+    "cursor",
+    "gemini",
+    "antigravity",
+    "codex",
+    "copilot",
+    "copilot-vscode"
+  ]
+}

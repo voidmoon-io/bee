@@ -682,6 +682,8 @@ pub struct ToolDeps {
     /// The session's shared milestone plan (MOON-335), shared by `plan`, `finish`, and the durable
     /// driver.
     pub plan: crate::plan::SharedPlan,
+    /// Opt-in completion policy, installed by the embedding harness for this session.
+    pub completion: Option<std::sync::Arc<finish::contract::Contract>>,
     /// Root directory for reversible runtime harness-state edits (MOON-353). `None` uses
     /// `.bee/harness-state` under the current directory.
     pub harness_state_dir: Option<std::path::PathBuf>,
@@ -1601,7 +1603,11 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => return Ok(None),
         },
         "give_up" => Box::new(ctf::GiveUp),
-        "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
+        "finish" => {
+            let mut tool = finish::Finish::with_plan(deps.plan.clone());
+            tool.contract = deps.completion.clone();
+            Box::new(tool)
+        }
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
         "codemode" => Box::new(codemode::CodemodeTool),
         #[cfg(feature = "vbash")]

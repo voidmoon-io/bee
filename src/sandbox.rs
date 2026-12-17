@@ -196,6 +196,8 @@ impl AuditState {
 /// call — is added back.
 #[derive(Default)]
 struct ChildEnv {
+    #[cfg(feature = "tui")]
+    review: Option<crate::tools::files::EditSender>,
     cleanup_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     audit_state: Box<std::sync::Mutex<AuditState>>,
     // Shared slices rather than owned buffers keep `ChildEnv` — carried unboxed by
@@ -652,6 +654,22 @@ impl Sandbox {
         !matches!(self, Sandbox::Host(_))
     }
 
+    // Persistent shells cannot participate in per-call hooks or live cgroup policy changes.
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    pub(crate) fn allows_terminal(&self) -> bool {
+        matches!(self, Self::Landlock(_) | Self::Host(_)) && self.workspace_commands_allowed()
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn workspace_commands_allowed(&self) -> bool {
+        let env = self.child_env();
+        env.hooks.is_none()
+            && env.provider.is_none()
+            && env.extra_providers.is_empty()
+            && env.http_scope.is_none()
+            && env.call.is_none()
+    }
+
     /// Recompile `policy` and re-populate the live scope's rule maps (007-dynamic-grants). Host is a
     /// no-op (no kernel scope). Every enforced scope reloads through its supervisor, including a
     /// concurrent episode's (018 SC-007).
@@ -898,6 +916,14 @@ impl Sandbox {
         }))
     }
 
+    #[cfg(feature = "tui")]
+    pub(crate) fn edit_review(&self) -> Option<&crate::tools::files::EditSender> {
+        self.child_env().review.as_ref()
+    }
+    #[cfg(feature = "tui")]
+    pub(crate) fn set_edit_review(&mut self, tx: Option<crate::tools::files::EditSender>) {
+        self.child_env_mut().review = tx;
+    }
     fn child_env(&self) -> &ChildEnv {
         match self {
             #[cfg(feature = "enforce")]
@@ -1565,6 +1591,10 @@ impl Sandbox {
                 }
             };
             let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
+            #[cfg(feature = "tui")]
+            {
+                env.review = self.edit_review().cloned();
+            }
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
             env.policy_root = self.child_env().policy_root.clone();
@@ -1595,6 +1625,10 @@ impl Sandbox {
         let slot_id: Option<u64> = None;
 
         let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
+        #[cfg(feature = "tui")]
+        {
+            env.review = self.edit_review().cloned();
+        }
         env.cleanup_error = self.child_env().cleanup_error.clone();
         env.cwd = self.child_env().cwd.clone();
         env.policy_root = self.child_env().policy_root.clone();
@@ -1663,6 +1697,10 @@ impl Sandbox {
                 }
             };
             let mut env = ChildEnv::new(self.child_env().strip_env.to_vec());
+            #[cfg(feature = "tui")]
+            {
+                env.review = self.edit_review().cloned();
+            }
             env.cleanup_error = self.child_env().cleanup_error.clone();
             env.cwd = self.child_env().cwd.clone();
             env.read_budget = self.child_env().read_budget;
@@ -1690,6 +1728,8 @@ impl Sandbox {
             })),
             _ => Self::host(self.child_env().strip_env.to_vec()),
         };
+        #[cfg(feature = "tui")]
+        slot.set_edit_review(self.edit_review().cloned());
         slot.child_env_mut().cleanup_error = self.child_env().cleanup_error.clone();
         slot.child_env_mut().cwd = self.child_env().cwd.clone();
         slot.child_env_mut().read_budget = self.child_env().read_budget;

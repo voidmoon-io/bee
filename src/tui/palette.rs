@@ -112,7 +112,7 @@ impl PaletteState {
 }
 
 /// Subsequence fuzzy scorer: prefers contiguous matches and word-boundary hits.
-fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+pub(super) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     if let Some(pos) = haystack.find(needle) {
         return Some(200 - pos as i32);
     }

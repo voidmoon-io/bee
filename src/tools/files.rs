@@ -147,12 +147,25 @@ async fn run_structured_file_worker_with_cap(
     }
 }
 
+#[cfg(feature = "tui")]
+pub(crate) type EditSender = tokio::sync::mpsc::UnboundedSender<EditAsk>;
+#[cfg(feature = "tui")]
+pub(crate) mod review;
+#[cfg(feature = "tui")]
+pub(crate) use review::EditAsk;
+
 /// [`run_structured_file_worker_with_cap`] with [`DEFAULT_OUTPUT_CAP`].
 async fn run_structured_file_worker(
     tool: &str,
     req: &FileRequest,
     sandbox: &Sandbox,
 ) -> (ToolResult, Option<Vec<String>>, Option<usize>) {
+    #[cfg(feature = "tui")]
+    if matches!(tool, "edit_file" | "write_file" | "ensure_line") {
+        if let Some(tx) = sandbox.edit_review() {
+            return (review::reviewed(tool, req, sandbox, tx).await, None, None);
+        }
+    }
     run_structured_file_worker_with_cap(tool, req, sandbox, DEFAULT_OUTPUT_CAP).await
 }
 
@@ -262,6 +275,55 @@ struct EditArgs {
     edits: Option<Vec<crate::fileops::EditItem>>,
 }
 
+fn edit_request(arguments: serde_json::Value) -> Result<EditRequest, ToolResult> {
+    let args: EditArgs = match serde_json::from_value(arguments) {
+        Ok(a) => a,
+        Err(e) => return Err(ToolResult::invalid_args("edit_file", e)),
+    };
+    let req = match args.edits {
+        Some(edits) => {
+            if args.old_string.is_some() || args.new_string.is_some() || args.replace_all.is_some()
+            {
+                return Err(ToolResult::invalid_args(
+                        "edit_file",
+                        "`edits` is mutually exclusive with top-level `old_string`, `new_string`, and `replace_all`",
+                    ));
+            }
+            if edits.is_empty() {
+                return Err(ToolResult::invalid_args(
+                    "edit_file",
+                    "`edits` must contain at least one edit",
+                ));
+            }
+            EditRequest {
+                path: args.path.clone(),
+                old_string: String::new(),
+                new_string: String::new(),
+                replace_all: false,
+                edits: Some(edits),
+                structured_output: true,
+            }
+        }
+        None => {
+            let (Some(old_string), Some(new_string)) = (args.old_string, args.new_string) else {
+                return Err(ToolResult::invalid_args(
+                    "edit_file",
+                    "provide either (`old_string` and `new_string`) or `edits`",
+                ));
+            };
+            EditRequest {
+                path: args.path.clone(),
+                old_string,
+                new_string,
+                replace_all: args.replace_all.unwrap_or(false),
+                edits: None,
+                structured_output: true,
+            }
+        }
+    };
+    Ok(req)
+}
+
 /// `{ path, old_string, new_string, replace_all? }` or `{ path, edits: [...] }` → `bee file-worker`
 /// with an edit request on stdin.
 pub struct EditFile;
@@ -322,55 +384,11 @@ impl Tool for EditFile {
         }
     }
     async fn call(&self, arguments: serde_json::Value, sandbox: &Sandbox) -> ToolResult {
-        let args: EditArgs = match serde_json::from_value(arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::invalid_args("edit_file", e),
+        let req = match edit_request(arguments) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
-        let req = match args.edits {
-            Some(edits) => {
-                if args.old_string.is_some()
-                    || args.new_string.is_some()
-                    || args.replace_all.is_some()
-                {
-                    return ToolResult::invalid_args(
-                        "edit_file",
-                        "`edits` is mutually exclusive with top-level `old_string`, `new_string`, and `replace_all`",
-                    );
-                }
-                if edits.is_empty() {
-                    return ToolResult::invalid_args(
-                        "edit_file",
-                        "`edits` must contain at least one edit",
-                    );
-                }
-                EditRequest {
-                    path: args.path.clone(),
-                    old_string: String::new(),
-                    new_string: String::new(),
-                    replace_all: false,
-                    edits: Some(edits),
-                    structured_output: true,
-                }
-            }
-            None => {
-                let (Some(old_string), Some(new_string)) = (args.old_string, args.new_string)
-                else {
-                    return ToolResult::invalid_args(
-                        "edit_file",
-                        "provide either (`old_string` and `new_string`) or `edits`",
-                    );
-                };
-                EditRequest {
-                    path: args.path.clone(),
-                    old_string,
-                    new_string,
-                    replace_all: args.replace_all.unwrap_or(false),
-                    edits: None,
-                    structured_output: true,
-                }
-            }
-        };
-        let path = args.path;
+        let path = req.path.clone();
         let (mut res, _, _) =
             run_structured_file_worker("edit_file", &FileRequest::Edit(req), sandbox).await;
         if !res.is_error {

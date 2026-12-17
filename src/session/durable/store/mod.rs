@@ -145,7 +145,8 @@ impl Store {
         }
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=16777216;")?;
         let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).map_err(|e| StoreError::Entropy(e.to_string()))?;
+        bee_userspace::hardening::fill_random_bytes(&mut random)
+            .map_err(|e| StoreError::Entropy(e.to_string()))?;
         let activation = ActivationId(u128::from_le_bytes(random));
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

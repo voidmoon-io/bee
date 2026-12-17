@@ -515,7 +515,6 @@ dependencies = [
  "cvss",
  "flate2",
  "futures-util",
- "getrandom 0.3.4",
  "gix",
  "globset",
  "http",

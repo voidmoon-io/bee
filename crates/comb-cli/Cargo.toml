@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["io-std", "sync"] }
 libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

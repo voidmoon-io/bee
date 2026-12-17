@@ -1,7 +1,7 @@
 //! The `render` tool's TypeScript surface (PsychoScript).
 //!
 //! These exercise the same visual vocabulary as the legacy Monty tests (`visual_python_api.rs`), but
-//! through `src/script/visual.ts`. The point is parity: a script written in TypeScript must produce
+//! through `crates/script/src/visual.ts`. The point is parity: a script written in TypeScript must produce
 //! the same pure-serde `RenderOutcome`, and every cap in `render_api::validate_outcome` still
 //! applies after the worker exits.
 

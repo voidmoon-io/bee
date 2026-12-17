@@ -190,7 +190,7 @@ dither, levels) can live beside `ascii_art` as another `RenderSpec` source, not 
 
 | Slice | What | Status |
 |---|---|---|
-| 1 | TypeScript visual runtime (`src/script/visual.ts`) | Done |
+| 1 | TypeScript visual runtime (`crates/script/src/visual.ts`) | Done |
 | 2 | Host status rail + visual context meter | Done |
 | 3 | `telemetry` widget + host bindings | Done |
 | 4 | `PanelOp::Patch` + `open_panel()` fluent handles | Done |

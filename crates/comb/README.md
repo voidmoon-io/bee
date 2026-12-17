@@ -123,3 +123,48 @@ comb tools
 ```
 
 `history` and `har` open the store read-only. They see every session unless the filter sets `"all_sessions": false`.
+
+### TypeScript and OpenCode
+
+Build with `cargo build --release -p comb-cli`. From the checkout root, OpenCode can use
+the [comb skill](../../.opencode/skills/comb/SKILL.md) to run the same command as a shell user.
+`comb script` reads a TypeScript function body from stdin, runs it in PsychoScript inside the CLI
+process with Bee's VM limits, and prints its return value as JSON. Errors go to stderr with a
+nonzero exit.
+
+**Offline** (no `--policy`): only `http_history`, against the read-only store, with the same
+filters and all-session default as `comb history`. A result over 24 KiB fails the script.
+
+```sh
+./target/release/comb script --project . <<'COMB_TS'
+const result = await tools.http_history({status_range: [500, 599], limit: 20});
+return {matched: result.data.total_matched, sampled: result.data.returned};
+COMB_TS
+```
+
+**Live** (`--policy FILE`): the script gets a proxy session of its own, scoped by the policy's
+`[policy.http]` table exactly as `comb serve` is, and the Repeater tools: `http_scope`,
+`http_send`, `http_get`, `http_history`, `http_replay` and `http_sitemap`. Fuzzing and
+interactive interception stay with `comb serve`. Exchanges are recorded in the same store, and
+`http_history` reads across sessions unless `all_sessions: false` is passed.
+
+```sh
+./target/release/comb script --project . --policy policy.toml <<'COMB_TS'
+const sent = await tools.http_send({request: {url: "http://127.0.0.1:8080/api/me"}});
+const r = await tools.http_replay({
+  id: sent.data.id,
+  edits: [{set_header: {name: "Authorization", value: "Bearer other-user"}}],
+});
+return r.ok ? r.data.diff : r.failure;
+COMB_TS
+```
+
+Results follow bee's codemode `ToolResult`: `{ok, is_error, text, data?, provenance?, failure?}`.
+A refusal (out of scope, method not allowed, pacing limit) is a result with `ok: false` and the
+same `failure` object `comb serve` returns, so the script can see and act on it; malformed
+arguments and tools outside the set end the script. Enforcement is advisory, as for every
+standalone session (see [Enforcement](#enforcement-read-this-first)). Treat returned values as
+untrusted, potentially sensitive data.
+
+Await each call. A script makes at most 16 calls by default (`--max-calls`, up to 256),
+including batches of up to four with `Promise.all`. Source is limited to 64 KiB.

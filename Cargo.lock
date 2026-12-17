@@ -509,6 +509,7 @@ dependencies = [
  "bee-common",
  "bee-core",
  "bee-data",
+ "bee-script",
  "bee-userspace",
  "bstr",
  "candle-core",
@@ -539,7 +540,6 @@ dependencies = [
  "monty-alloc",
  "monty-types",
  "proptest",
- "psychoscript",
  "ratatui",
  "rcgen",
  "regex",
@@ -609,6 +609,17 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+]
+
+[[package]]
+name = "bee-script"
+version = "0.2.0"
+dependencies = [
+ "bee-data",
+ "psychoscript",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1152,6 +1163,7 @@ name = "comb-cli"
 version = "0.2.0"
 dependencies = [
  "bee-core",
+ "bee-script",
  "clap",
  "comb",
  "libc",

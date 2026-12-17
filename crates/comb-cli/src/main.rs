@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod resolver;
+mod script;
 mod serve;
 
 #[derive(Parser)]
@@ -49,6 +50,26 @@ enum Cmd {
         #[arg(long)]
         ca_bundle: Option<PathBuf>,
     },
+    /// Evaluate TypeScript from stdin and print the returned JSON value.
+    ///
+    /// Without `--policy` the script reads recorded history only. With it, the script also gets the
+    /// Repeater tools (`http_scope`, `http_send`, `http_get`, `http_replay`, `http_sitemap`)
+    /// against that policy's `[policy.http]` scope, through a proxy session of its own.
+    Script {
+        /// Where `.bee/http/` (the store) lives.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// A bee policy file; its `[policy.http]` table is the scope live calls may reach.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Session id for live calls (default: a fresh one).
+        #[arg(long, requires = "policy")]
+        session: Option<String>,
+        /// Most tool calls one script may make.
+        #[arg(long, default_value_t = script::DEFAULT_CALLS,
+              value_parser = clap::value_parser!(u16).range(1..=script::MAX_CALLS as i64))]
+        max_calls: u16,
+    },
     /// Print the tool definitions as JSON.
     Tools,
     /// List recorded exchanges from a store, offline. FILTER is `http_history`'s argument as JSON.
@@ -77,6 +98,22 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Worker { session } => comb::worker::run(&session),
+        Cmd::Script {
+            project,
+            policy,
+            session,
+            max_calls,
+        } => match match policy {
+            None => script::run_offline(&project, max_calls.into()),
+            Some(policy) => scoped_session(&policy, &project, session)
+                .and_then(|s| script::run_live(s, max_calls.into())),
+        } {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => fail(&message),
+        },
         Cmd::Tools => {
             println!(
                 "{}",
@@ -185,10 +222,40 @@ fn serve_options(
             listen.ip()
         ));
     }
+    let scoped = scoped_session(&policy, &project, session)?;
+    let listener =
+        std::net::TcpListener::bind(listen).map_err(|e| format!("listen on {listen}: {e}"))?;
+    let ca_bundle = match ca_bundle {
+        Some(p) => p,
+        None => private_dir(&scoped.session_id)?.join("ca-bundle.pem"),
+    };
+    Ok(ServeOptions {
+        session_id: scoped.session_id,
+        project_root: scoped.project_root,
+        http_scope: scoped.http_scope,
+        listener,
+        worker_exe: scoped.worker_exe,
+        ca_bundle,
+    })
+}
+
+/// A session bound to the operator's `[policy.http]` scope: what `serve` and a live `script` share.
+pub struct ScopedSession {
+    pub session_id: String,
+    pub project_root: PathBuf,
+    pub http_scope: bee_core::compiler::HttpScope,
+    pub worker_exe: PathBuf,
+}
+
+fn scoped_session(
+    policy: &Path,
+    project: &Path,
+    session: Option<String>,
+) -> Result<ScopedSession, String> {
     let project_root = project
         .canonicalize()
         .map_err(|e| format!("--project {}: {e}", project.display()))?;
-    let text = std::fs::read_to_string(&policy)
+    let text = std::fs::read_to_string(policy)
         .map_err(|e| format!("--policy {}: {e}", policy.display()))?;
     let parsed = bee_core::Policy::from_toml(&text).map_err(|e| format!("policy: {e}"))?;
     let worker_exe = std::env::current_exe()
@@ -199,20 +266,11 @@ fn serve_options(
         .compile_http(&resolver, &worker_exe)
         .map_err(|e| format!("[policy.http]: {e}"))?
         .ok_or("the policy has no active [policy.http] table, so there is nothing to intercept")?;
-    let listener =
-        std::net::TcpListener::bind(listen).map_err(|e| format!("listen on {listen}: {e}"))?;
-    let session_id = session.unwrap_or_else(fresh_session_id);
-    let ca_bundle = match ca_bundle {
-        Some(p) => p,
-        None => private_dir(&session_id)?.join("ca-bundle.pem"),
-    };
-    Ok(ServeOptions {
-        session_id,
+    Ok(ScopedSession {
+        session_id: session.unwrap_or_else(fresh_session_id),
         project_root,
         http_scope: compiled.http_scope,
-        listener,
         worker_exe,
-        ca_bundle,
     })
 }
 

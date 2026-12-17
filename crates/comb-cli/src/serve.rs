@@ -212,7 +212,7 @@ fn error(id: Value, code: &str, message: &str) -> Value {
     json!({ "id": id, "ok": false, "error": { "code": code, "message": message } })
 }
 
-fn call_error(id: Value, e: CallError) -> Value {
+pub(crate) fn call_error(id: Value, e: CallError) -> Value {
     match e {
         CallError::Op(OpError::Unavailable(m)) => error(id, "interceptor_unavailable", &m),
         CallError::Op(OpError::Invalid(m)) => error(id, "invalid_args", &m),

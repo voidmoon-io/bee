@@ -1,0 +1,17 @@
+[package]
+name = "bee-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.99.1"
+description = "Bounded PsychoScript evaluation and script worker protocol shared by Bee and Comb."
+
+[dependencies]
+bee-data.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
+
+[lints]
+workspace = true

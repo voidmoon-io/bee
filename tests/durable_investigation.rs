@@ -185,8 +185,7 @@ impl Observer for CrashAt {
             || (matches!(self.0.as_str(), "probe-result" | "consent-expiry")
                 && first
                 && !record.pending())
-            || (matches!(self.0.as_str(), "worker-result" | "expired-result")
-                && record.completion.is_some())
+            || (self.0 == "worker-result" && record.completion.is_some())
         {
             pause();
         }
@@ -247,9 +246,6 @@ async fn investigation_child() {
     let root = PathBuf::from(std::env::var_os("BEE_INVESTIGATION_ROOT").unwrap());
     let mode = std::env::var("BEE_INVESTIGATION_MODE").unwrap();
     let mut requested_limits = limits();
-    if mode == "expired-result" {
-        requested_limits.timeout_ms = 5_000;
-    }
     if mode == "consent-expiry" {
         requested_limits.tool_timeout_ms = 5_000;
     }
@@ -618,18 +614,21 @@ async fn changed_probe_profile_cannot_mix_old_observations_with_new_execution() 
 #[tokio::test]
 async fn expired_submission_imports_recorded_observation_without_new_work() {
     let root = fixture();
-    kill_at(root.path(), "expired-result");
+    kill_at(root.path(), "worker-result");
     let recorded = worker(root.path());
-    let deadline = recorded.spec.deadline_ms;
-    while std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        <= u128::from(deadline)
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let session = open(root.path(), None).await;
+    // Let the real worker finish with its normal budget. Reopen one full submission
+    // lifetime after the last commit so expiry never races the subprocess setup.
+    let expired = snapshot(root.path()).observed_ms() + limits().timeout_ms + 1;
+    let session = Session::open_with_clock(
+        root.path().join("session"),
+        SessionId("investigation".into()),
+        "fixture-config".into(),
+        None,
+        None,
+        Some(Arc::new(move || expired)),
+    )
+    .await
+    .unwrap();
     let mut registry = registry(root.path(), &session);
     let no_model = MockModel::from_fn(|_| panic!("expired submission called provider"))
         .with_id("investigation-script");

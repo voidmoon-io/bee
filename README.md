@@ -57,6 +57,10 @@ cargo test                              # unit, integration, and property tests 
 cargo clippy --workspace --all-targets
 ```
 
+The [Tear CLI models](test/tear/README.md) exercise concurrent initialization,
+provider configuration, and durable request replay against the built binary.
+CI runs them in the durable investigation recovery job.
+
 > **MSRV note.** The `bee` application package requires Rust **1.97.1** (`rig-core` 0.47; Monty
 > 1.4 with `legacy-python`). `comb` and `comb-cli` require **1.96**. The embeddable sandbox crates — `bee-core`,
 > `bee-common`, and `bee-userspace` — keep **1.85**.

@@ -688,6 +688,8 @@ pub struct ToolDeps {
     /// The session's wakeups. `None` — a batch run, a subagent — registers no `wake_*` tool: nothing
     /// would be there to wake.
     pub wakeups: Option<std::sync::Arc<crate::wakeup::Wakeups>>,
+    /// Opt-in completion policy, installed by the embedding harness for this session.
+    pub completion: Option<std::sync::Arc<finish::contract::Contract>>,
     /// Root directory for reversible runtime harness-state edits (MOON-353). `None` uses
     /// `.bee/harness-state` under the current directory.
     pub harness_state_dir: Option<std::path::PathBuf>,
@@ -1607,7 +1609,11 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             None => return Ok(None),
         },
         "give_up" => Box::new(ctf::GiveUp),
-        "finish" => Box::new(finish::Finish::with_plan(deps.plan.clone())),
+        "finish" => {
+            let mut tool = finish::Finish::with_plan(deps.plan.clone());
+            tool.contract = deps.completion.clone();
+            Box::new(tool)
+        }
         "plan" => Box::new(plan::PlanTool::new(deps.plan.clone())),
         "wake_create" | "wake_list" | "wake_cancel" => {
             return Ok(deps.wakeups.as_ref().and_then(|w| wake::build(name, w)))

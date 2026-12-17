@@ -1543,6 +1543,8 @@ fn write_with_parents(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 /// settings from the operator's own configuration.
 #[derive(Clone, Default)]
 pub struct EpisodeOptions {
+    /// Trusted test providers to run before editing and at Finish. Empty disables discovery.
+    pub discover_checks: Vec<crate::tools::finish::discovery::Provider>,
     /// One episode of a sequential `bee run --batch`: the session is built as a batch entry, so
     /// it stays reproducible (no plugins).
     pub batch: bool,
@@ -1592,6 +1594,7 @@ pub struct EpisodeOptions {
 impl std::fmt::Debug for EpisodeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpisodeOptions")
+            .field("discover_checks", &self.discover_checks)
             .field("http_scope_advisory", &self.http_scope_advisory)
             .field("siem_scope_advisory", &self.siem_scope_advisory)
             .field("context", &self.context)
@@ -1678,6 +1681,23 @@ async fn run_episode_inner(
     eopts: EpisodeOptions,
     #[cfg(feature = "durable-sessions")] durable: Option<crate::session::driver::RunBinding>,
 ) -> EpisodeTranscript {
+    if !eopts.discover_checks.is_empty() {
+        #[cfg(feature = "durable-sessions")]
+        if durable.is_some() {
+            return infra_error(
+                scenario,
+                model,
+                "check discovery cannot resume a durable baseline".into(),
+            );
+        }
+        if eopts.batch || !offers_finish(scenario) {
+            return infra_error(
+                scenario,
+                model,
+                "check discovery needs one standard episode with finish enabled".into(),
+            );
+        }
+    }
     #[cfg(feature = "durable-sessions")]
     if durable.is_some()
         && (!scenario.workdir.create_files.is_empty()
@@ -1791,6 +1811,21 @@ async fn run_episode_inner(
     #[cfg(feature = "durable-sessions")]
     if opts.durable.is_some() {
         system_prompt = scenario.system_prompt.clone();
+    }
+    if !eopts.discover_checks.is_empty() {
+        let note = match crate::tools::finish::discovery::install(
+            &mut session.registry,
+            &session.sandbox,
+            &eopts.discover_checks,
+        )
+        .await
+        {
+            Ok(note) => note,
+            Err(detail) => return infra_error(scenario, model, detail),
+        };
+        emit(&opts, &note);
+        system_prompt.push('\n');
+        system_prompt.push_str(&note);
     }
     let scenario = Scenario {
         system_prompt,

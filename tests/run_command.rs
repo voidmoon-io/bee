@@ -270,3 +270,69 @@ fn concurrent_without_the_feature_is_an_explicit_refusal() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--features concurrent"), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn discovery_blocks_a_regression_until_the_script_repairs_it() {
+    if skip_on_enforcement_build() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "app.py", "value = 1\n");
+    write(root, "test_app.py", "import unittest, app\nclass Case(unittest.TestCase):\n    def test_value(self): self.assertEqual(app.value, 1)\n");
+    let provider = write(
+        root,
+        "script.toml",
+        r#"
+[provider]
+provider = "mock"
+[[provider.script]]
+tool = "bash"
+args = {command = "echo value=0 > app.py"}
+[[provider.script]]
+tool = "finish"
+args = {outcome = "completed", summary = "premature"}
+[[provider.script]]
+tool = "bash"
+args = {command = "echo value=1 > app.py"}
+[[provider.script]]
+tool = "finish"
+args = {outcome = "completed", summary = "repaired"}
+"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args([
+            "run",
+            "--host",
+            "--discover-checks",
+            "--tools",
+            "bash",
+            "--task",
+            "Preserve behavior",
+            "--provider",
+        ])
+        .arg(provider)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let transcript: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let turns = &transcript["turns"];
+    let first = &turns[1]["calls"][0]["result"]["data"];
+    let last = &turns[3]["calls"][0]["result"]["data"];
+    assert_eq!(first["decision"], "refused", "{transcript}");
+    assert_eq!(
+        first["checks"]["test:test_app.Case.test_value"]["source"],
+        "regression"
+    );
+    assert_eq!(last["decision"], "accepted");
+    assert_eq!(first["evidence"]["baseline"], last["evidence"]["baseline"]);
+}

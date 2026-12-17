@@ -20,7 +20,7 @@ use super::message::Message;
 
 /// Rows a single wheel notch scrolls (010). Three is the conventional terminal step — one row per
 /// notch feels broken, and a full page overshoots.
-const WHEEL_ROWS: u16 = 3;
+const WHEEL_ROWS: i16 = 3;
 
 /// The concrete terminal the TUI draws on.
 pub type Tui = Terminal<CrosstermBackend<Stdout>>;
@@ -151,11 +151,19 @@ pub fn message_from_event(ev: CtEvent) -> Option<Message> {
         CtEvent::Key(k) if k.kind != KeyEventKind::Release => Some(Message::Key(k)),
         CtEvent::Resize(cols, rows) => Some(Message::Resize(cols, rows)),
         CtEvent::Paste(s) => Some(Message::Paste(s)),
-        // Wheel scrolls the chat; left-button press/drag/release drive chat text selection.
+        // Keep wheel coordinates for hit testing; left-button press/drag/release drive chat text selection.
         // Moves (hover) and other buttons stay ignored so idle hover never triggers redraws.
         CtEvent::Mouse(m) => match m.kind {
-            MouseEventKind::ScrollUp => Some(Message::ScrollUp(WHEEL_ROWS)),
-            MouseEventKind::ScrollDown => Some(Message::ScrollDown(WHEEL_ROWS)),
+            MouseEventKind::ScrollUp => Some(Message::Wheel {
+                col: m.column,
+                row: m.row,
+                delta: -WHEEL_ROWS,
+            }),
+            MouseEventKind::ScrollDown => Some(Message::Wheel {
+                col: m.column,
+                row: m.row,
+                delta: WHEEL_ROWS,
+            }),
             MouseEventKind::Down(MouseButton::Left) => Some(Message::MouseDown(m.column, m.row)),
             MouseEventKind::Drag(MouseButton::Left) => Some(Message::MouseDrag(m.column, m.row)),
             MouseEventKind::Up(MouseButton::Left) => Some(Message::MouseUp(m.column, m.row)),
@@ -204,12 +212,12 @@ mod tests {
             })
         };
         assert!(matches!(
-            message_from_event(ev(MouseEventKind::ScrollUp, 0, 0)),
-            Some(Message::ScrollUp(n)) if n == WHEEL_ROWS
+            message_from_event(ev(MouseEventKind::ScrollUp, 7, 4)),
+            Some(Message::Wheel { col:7,row:4,delta }) if delta == -WHEEL_ROWS
         ));
         assert!(matches!(
-            message_from_event(ev(MouseEventKind::ScrollDown, 0, 0)),
-            Some(Message::ScrollDown(n)) if n == WHEEL_ROWS
+            message_from_event(ev(MouseEventKind::ScrollDown, 7, 4)),
+            Some(Message::Wheel { col:7,row:4,delta }) if delta == WHEEL_ROWS
         ));
         assert!(matches!(
             message_from_event(ev(MouseEventKind::Down(MouseButton::Left), 4, 7)),

@@ -28,6 +28,12 @@ pub enum Message {
     ScrollDown(u16),
     /// Left mouse button pressed at terminal `(col, row)`.
     MouseDown(u16, u16),
+    /// Wheel position and signed row delta (negative scrolls up).
+    Wheel {
+        col: u16,
+        row: u16,
+        delta: i16,
+    },
     /// Left mouse button dragged to terminal `(col, row)`.
     MouseDrag(u16, u16),
     /// Left mouse button released at terminal `(col, row)`.

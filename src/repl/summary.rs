@@ -216,7 +216,7 @@ fn diff_counts(diff: &str) -> (usize, usize) {
     (added, removed)
 }
 
-fn parse_diff_trailer_totals(line: &str) -> Option<(usize, usize)> {
+pub(crate) fn parse_diff_trailer_totals(line: &str) -> Option<(usize, usize)> {
     let inner = line.strip_prefix("[...")?.strip_suffix(" total]")?;
     let (_, tail) = inner.rsplit_once("; ")?;
     let (plus, minus) = tail.split_once(' ')?;

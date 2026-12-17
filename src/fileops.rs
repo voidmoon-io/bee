@@ -36,11 +36,19 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "tui")]
+pub mod review;
+
 /// One worker request, tagged by `op`. Shared by the tools (which serialize it onto the worker's
 /// stdin) and the worker (which parses it back).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FileRequest {
+    #[cfg(feature = "tui")]
+    Review {
+        request: Box<FileRequest>,
+        approval: Option<review::Approval>,
+    },
     Read(ReadRequest),
     Edit(EditRequest),
     Write(WriteRequest),
@@ -419,6 +427,15 @@ pub fn run(input: &mut impl Read, out: &mut impl Write, err: &mut impl Write) ->
         return 2;
     }
     match serde_json::from_str(&raw) {
+        #[cfg(feature = "tui")]
+        Ok(FileRequest::Review { request, approval }) => match review::run(&request, approval, out)
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(err, "review: {e}");
+                1
+            }
+        },
         Ok(FileRequest::Read(req)) => run_read(&req, out, err),
         Ok(FileRequest::Edit(req)) => run_edit(&req, out, err),
         Ok(FileRequest::Write(req)) => run_write(&req, out, err),

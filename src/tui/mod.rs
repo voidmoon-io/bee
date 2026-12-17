@@ -8,6 +8,7 @@
 //! a terminal that cannot host it is refused ([`frontend::check`]), never given something else.
 
 pub mod app;
+mod changes;
 pub mod chat;
 pub mod comb;
 pub mod effects;
@@ -16,18 +17,24 @@ pub mod effects;
 pub mod events;
 pub mod frontend;
 pub mod input;
+mod interaction;
 pub mod layout_store;
 pub mod markdown;
 pub mod message;
+#[cfg(feature = "ghostty")]
+mod output;
 pub mod overlay;
 pub mod palette;
 pub mod panels;
 pub mod question;
+mod scrollbox;
 pub mod selection;
 pub mod telemetry;
 pub mod term;
 pub mod theme_bridge;
 pub mod view;
+#[cfg(all(feature = "ghostty", target_os = "linux"))]
+pub mod workspace;
 
 use std::collections::VecDeque;
 use std::io;
@@ -108,6 +115,7 @@ pub async fn run(
         .with_visual(config.visual)
         .with_model(model.id().to_string())
         .with_shared_state(calls, verbosity);
+    app.snapshots = config.snapshots.clone();
     let hist_path = crate::repl::history_path();
     if let Some(p) = &hist_path {
         app.input.load_history(p);
@@ -125,13 +133,38 @@ pub async fn run(
     let workdir = std::env::current_dir().ok();
     let ui_prefs = layout_store::load(workdir.as_deref());
     app.apply_ui_prefs(ui_prefs);
+    if config.review_edits {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        sandbox.set_edit_review(Some(tx));
+        app.edits = Some(rx);
+    }
     refresh_durable_size(&mut app, config).await;
     // Active model override when the operator switches profiles via `/model <alias>`.
     let mut active_model_override: Option<Arc<dyn Model>> = None;
 
+    #[cfg(not(all(feature = "ghostty", target_os = "linux")))]
     let mut events = EventStream::new();
     // A wakeup that came due, to run as the next turn (`crate::wakeup`).
     let mut woken: Option<String> = None;
+    // A supervisor closes the frontend like an input EOF, even if a modal owns
+    // the keyboard. This lets the normal ledger and sandbox shutdown paths run.
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    let mut events = {
+        let stop = if std::env::var_os("BEE_WORKSPACE_PANE").is_some() {
+            Some(tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            )?)
+        } else {
+            None
+        };
+        Box::pin(EventStream::new().take_until(async move {
+            if let Some(mut signal) = stop {
+                signal.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }))
+    };
     // An unfinished durable submission resumes before any new input is taken.
     if resume_durable {
         let active_model: &dyn Model = active_model_override.as_deref().unwrap_or(model);
@@ -160,6 +193,31 @@ pub async fn run(
 
     // The Elm loop: draw, then wait for the next thing that changes the model.
     while !app.should_quit {
+        if let Some(review) = &mut app.review {
+            let enabled = registry.contains("bash") && !registry.is_codemode_only("bash");
+            review.workspace(sandbox, enabled);
+            #[cfg(all(feature = "ghostty", target_os = "linux"))]
+            if let Some(command) = review.test_requested.take() {
+                if !enabled {
+                    review.notice = "Tests require the bash tool".into();
+                } else if let Err(e) = app.output.run_tests(sandbox, &command) {
+                    review.notice = format!("Cannot start tests · {e}");
+                } else {
+                    review.tests = true;
+                    review.fullscreen = false;
+                }
+            }
+        }
+        #[cfg(all(feature = "ghostty", target_os = "linux"))]
+        if std::mem::take(&mut app.output.requested) {
+            if !registry.contains("bash") || registry.is_codemode_only("bash") {
+                app.system_line("Interactive shells require the bash tool");
+            } else if let Err(e) = app.output.start(sandbox) {
+                app.system_line(format!("Cannot open shell · {e}"));
+            } else {
+                app.set_focus(app::Focus::Output);
+            }
+        }
         while let Ok(ev) = session_rx.try_recv() {
             update(&mut app, Message::session(ev));
         }
@@ -463,6 +521,9 @@ pub async fn run(
         }
     }
 
+    #[cfg(feature = "ghostty")]
+    drop(std::mem::take(&mut app.output));
+    sandbox.set_edit_review(None);
     // Normal exit (quit / Ctrl-C / Ctrl-D / closed input): restore explicitly, then disarm the guard
     // so its Drop doesn't restore a second time (contracts/modes-and-cli.md: normal-quit row).
     term::restore();
@@ -482,7 +543,7 @@ pub async fn run(
 async fn check_wakeups(
     app: &mut App,
     terminal: &mut Tui,
-    events: &mut EventStream,
+    events: &mut (impl futures_util::Stream<Item = io::Result<crossterm::event::Event>> + Unpin),
     checks: impl std::future::Future<Output = Vec<String>>,
     sink: &SessionSink,
     rx: &mut UnboundedReceiver<SessionEvent>,
@@ -693,6 +754,17 @@ fn handle_tui_submission(
 ) -> CommandAction {
     let trimmed = text.trim();
     if let Some(cmd) = parse_meta_command(trimmed) {
+        let review_turn = match &cmd {
+            crate::repl::MetaCommand::Diff(arg) => config.snapshots.as_ref().and_then(|store| {
+                let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                let n = match arg {
+                    Some(raw) => raw.trim().parse().ok()?,
+                    None => store.turns().last()?.turn,
+                };
+                store.turns().iter().any(|t| t.turn == n).then_some(n)
+            }),
+            _ => None,
+        };
         let action = execute_meta_command(
             cmd,
             conversation,
@@ -705,6 +777,9 @@ fn handle_tui_submission(
         );
         while let Ok(ev) = rx.try_recv() {
             update(app, Message::session(ev));
+        }
+        if let Some(n) = review_turn {
+            app.open_changes(None, Some(n));
         }
         action
     } else {
@@ -726,6 +801,15 @@ fn handle_tui_submission(
 /// The panel-TTL wake from 008 sits below all three: it is not a render state, just the coarse poll
 /// that expires timed panels, and it exists only while a panel actually carries a TTL.
 fn tick_interval(app: &App) -> Option<Duration> {
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    if app.output.live() {
+        return Some(Duration::from_millis(33));
+    }
+    if app.pointer_enabled() {
+        if let Some(review) = &app.review {
+            return review.loading().then_some(Duration::from_millis(40));
+        }
+    }
     let ordinary = if app.effects.is_running() {
         Some(Duration::from_millis(16))
     } else if app.overlay_active() {
@@ -776,7 +860,7 @@ fn drain_intents(app: &mut App, terminal: &mut Tui) -> bool {
 async fn run_turn(
     app: &mut App,
     terminal: &mut Tui,
-    events: &mut EventStream,
+    events: &mut (impl futures_util::Stream<Item = io::Result<crossterm::event::Event>> + Unpin),
     text: &str,
     model: &dyn Model,
     conversation: &mut Conversation,
@@ -926,7 +1010,10 @@ async fn run_turn(
                             }
                         }
                     }
-                    Some(Err(_)) | None => return Ok(turn_result.unwrap_or_else(ExchangeResult::cancelled)),
+                    Some(Err(_)) | None => {
+                        app.should_quit=true;
+                        return Ok(turn_result.unwrap_or_else(ExchangeResult::cancelled))
+                    },
                 },
                 _ = tokio::time::sleep(period) => app.periodic_redraws += 1,
             }

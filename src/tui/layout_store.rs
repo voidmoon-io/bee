@@ -15,6 +15,8 @@ pub struct UiLayoutPrefs {
     pub theme: Option<String>,
     #[serde(default)]
     pub dock_zoom: bool,
+    pub dock_width: Option<u16>,
+    pub output_height: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -47,6 +49,8 @@ pub fn load(workdir: Option<&Path>) -> UiLayoutPrefs {
             if proj.theme.is_some() {
                 prefs.theme = proj.theme;
             }
+            prefs.dock_width = proj.dock_width.or(prefs.dock_width);
+            prefs.output_height = proj.output_height.or(prefs.output_height);
             if proj.dock_zoom {
                 prefs.dock_zoom = true;
             }
@@ -89,6 +93,8 @@ mod tests {
         let prefs = UiLayoutPrefs {
             theme: Some("tokyo-night".into()),
             dock_zoom: true,
+            dock_width: Some(32),
+            output_height: Some(8),
             pinned: vec!["session".into(), "trace".into()],
             order: vec!["session".into(), "trace".into(), "tests".into()],
         };

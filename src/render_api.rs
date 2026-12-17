@@ -1,7 +1,7 @@
 //! Visual output validation, independent of the interpreter and renderer.
 //!
 //! The builder vocabulary is available to both bounded runtimes: TypeScript through PsychoScript
-//! (`src/script/visual.ts`, the default) and the deprecated Monty Python fallback
+//! (`crates/script/src/visual.ts`, the default) and the deprecated Monty Python fallback
 //! (`src/python/visual.py`). Both produce the same pure-serde [`RenderOutcome`]; every cap, fit
 //! check, and visual-gate tier is applied here, after the script and before any session event.
 use crate::render_spec::{EffectSpec, PanelOp, RenderSpec};

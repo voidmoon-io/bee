@@ -9,7 +9,7 @@ chart.bar("lib.rs", 120);
 render(chart);
 ```
 
-The [drawing API supplied to the model](../src/python/visual-api.txt) lists the available widgets and effects. The TypeScript prelude is [`src/script/visual.ts`](../src/script/visual.ts); the legacy Python prelude is [`src/python/visual.py`](../src/python/visual.py). Runnable examples live in [visual examples](../specs/003-visual-render/examples) and [effect examples](../specs/009-tachyonfx-effects/examples).
+The [drawing API supplied to the model](../src/python/visual-api.txt) lists the available widgets and effects. The TypeScript prelude is [`crates/script/src/visual.ts`](../crates/script/src/visual.ts); the legacy Python prelude is [`src/python/visual.py`](../src/python/visual.py). Runnable examples live in [visual examples](../specs/003-visual-render/examples) and [effect examples](../specs/009-tachyonfx-effects/examples).
 
 ## Choosing a language
 

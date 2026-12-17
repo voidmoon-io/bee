@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/comb",
     "crates/comb-cli",
+    "crates/script",
     "crates/data",
     "crates/userspace",
 ]
@@ -319,7 +320,7 @@ bstr = "1"
 # (`bee python-worker`) is the deprecated fallback, compiled only with `legacy-python`.
 # `ratatui` with no default features gives headless Buffer/widgets/layout without crossterm or any
 # terminal backend (research D2/D3).
-psychoscript = { version = "=0.8.0", default-features = false, features = ["compiler"] }
+bee-script = { path = "crates/script" }
 bashkit = { version = "0.24.0", default-features = false, features = ["jq"], optional = true }
 monty = { version = "=1.7.0", optional = true }
 monty-types = { version = "=1.7.0", optional = true }

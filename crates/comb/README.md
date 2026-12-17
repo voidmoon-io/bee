@@ -132,6 +132,17 @@ the [comb skill](../../.opencode/skills/comb/SKILL.md) to run the same command a
 process with Bee's VM limits, and prints its return value as JSON. Errors go to stderr with a
 nonzero exit.
 
+Try the [local replay example](../../examples/comb_script.py) from the checkout root with Python 3.
+It starts a loopback server on a free port, records a GET to `/before`, looks up its exchange ID
+offline, then replays it as `/after` in a new live session. It prints the diff and removes the
+temporary project on exit. The current session’s target scope applies even when the exchange
+was recorded under a different policy.
+
+```sh
+cargo build -p comb-cli
+python3 examples/comb_script.py
+```
+
 **Offline** (no `--policy`): only `http_history`, against the read-only store, with the same
 filters and all-session default as `comb history`. A result over 24 KiB fails the script.
 

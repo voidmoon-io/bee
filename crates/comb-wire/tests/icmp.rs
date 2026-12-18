@@ -217,7 +217,9 @@ fn ndp_option_lengths_are_in_eight_byte_units() {
         pad: Hex::default(),
     };
     pkt.set("ndp_ns.options", Value::Options(odd)).unwrap();
-    assert!(matches!(r.build(&pkt), Err(BuildError::BadValue { .. })));
+    let err = r.build(&pkt).unwrap_err();
+    assert!(matches!(err, BuildError::BadValue { .. }));
+    assert!(err.to_string().contains("8-byte units"));
 }
 
 #[test]
@@ -371,4 +373,63 @@ fn addr_pair() -> Vec<u8> {
     a.extend([0u8; 15]);
     a.push(2);
     a
+}
+
+#[test]
+fn multipart_errors_bound_only_the_declared_quote() {
+    let r = Registry::standard();
+    for (first, header, kind, words, inner) in [
+        ("icmp", "03040000 002005dc", "icmp_unreach", 32, ECHO4),
+        ("icmp", "0b000000 00200000", "icmp_error", 32, ECHO4),
+        ("icmp", "0c000000 11200000", "icmp_param", 32, ECHO4),
+        ("icmpv6", "01000000 10000000", "icmpv6_error", 16, ECHO6),
+        ("icmpv6", "03000000 10000000", "icmpv6_error", 16, ECHO6),
+    ] {
+        let mut frame = hex(header);
+        frame.extend(hex(inner));
+        frame.resize(8 + 128, 0);
+        let extension = hex("20000000 00040101");
+        frame.extend(&extension);
+        for slice_by in [SliceBy::Captured, SliceBy::Declared] {
+            let pkt = r.dissect(
+                first,
+                &frame,
+                &DissectOptions {
+                    slice_by,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(uint(&pkt, &format!("{kind}.length")), words);
+            assert_eq!(
+                pkt.layers[1].trailer,
+                (slice_by == SliceBy::Declared).then(|| Hex(extension.clone()))
+            );
+            assert_eq!(r.build(&pkt).unwrap(), frame);
+        }
+    }
+    let source = dissect("icmp", &hex("04000000 00200000"));
+    assert_eq!(uint(&source, "icmp_source_quench.unused"), 0x00200000);
+}
+
+#[test]
+fn quoted_icmpv6_cannot_borrow_a_checksum_context() {
+    let r = Registry::standard();
+    let mut frame = hex(PTB);
+    frame.truncate(48);
+    frame.extend(hex(ECHO6));
+    for slice_by in [SliceBy::Captured, SliceBy::Declared] {
+        let mut pkt = r.dissect(
+            "ipv6",
+            &frame,
+            &DissectOptions {
+                slice_by,
+                ..Default::default()
+            },
+        );
+        let path = "icmpv6[1].checksum";
+        assert_eq!(pkt.field(path).unwrap().state, FieldState::PreserveStale);
+        assert_eq!(r.build(&pkt).unwrap(), frame);
+        pkt.auto(path).unwrap();
+        assert!(r.build(&pkt).unwrap_err().to_string().contains("pin"));
+    }
 }

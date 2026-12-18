@@ -389,7 +389,9 @@ fn declared_payload_end(desc: &LayerDesc, fields: &[Field], hdr_len: usize) -> O
         // A boundary beyond usize is beyond the capture too, so it is no boundary at all.
         return usize::try_from(end).ok().filter(|&e| e >= hdr_len);
     }
-    None
+    // ICMP extensions follow an optional, explicitly sized quotation.
+    crate::layers::icmp::quote_bytes(&desc.name, uint_of(fields, "length"))
+        .and_then(|n| hdr_len.checked_add(n))
 }
 
 pub(crate) fn scope_len(scope: Scope, hdr_len: usize, payload_len: usize) -> usize {

@@ -19,6 +19,7 @@ pub fn all() -> Vec<LayerDesc> {
         icmp_echo(),
         icmp_unreach(),
         icmp_error(),
+        icmp_source_quench(),
         icmp_redirect(),
         icmp_param(),
         icmp_timestamp(),
@@ -68,7 +69,7 @@ pub fn icmp() -> LayerDesc {
             (0, "icmp_echo"),
             (8, "icmp_echo"),
             (3, "icmp_unreach"),
-            (4, "icmp_error"),
+            (4, "icmp_source_quench"),
             (11, "icmp_error"),
             (5, "icmp_redirect"),
             (12, "icmp_param"),
@@ -91,11 +92,7 @@ pub fn icmp_unreach() -> LayerDesc {
         doc: "ICMP destination unreachable, quoting the invoking IPv4 packet.".into(),
         fields: vec![
             uint("unused", 8, "Unused; must be zero."),
-            uint(
-                "length",
-                8,
-                "RFC 4884: quoted datagram length in 32-bit words, or 0.",
-            ),
+            quote_length_v4(),
             uint(
                 "next_mtu",
                 16,
@@ -109,12 +106,21 @@ pub fn icmp_unreach() -> LayerDesc {
 pub fn icmp_error() -> LayerDesc {
     LayerDesc {
         name: "icmp_error".into(),
-        doc: "ICMP time exceeded or source quench, quoting the invoking IPv4 packet.".into(),
-        fields: vec![uint(
-            "unused",
-            32,
-            "Unused; must be zero (RFC 4884 length in bits 8-15).",
-        )],
+        doc: "ICMP time exceeded, quoting the invoking IPv4 packet.".into(),
+        fields: vec![
+            uint("reserved", 8, "Reserved."),
+            quote_length_v4(),
+            uint("unused", 16, "Unused."),
+        ],
+        next: Some(quote("ipv4")),
+    }
+}
+
+pub fn icmp_source_quench() -> LayerDesc {
+    LayerDesc {
+        name: "icmp_source_quench".into(),
+        doc: "ICMP source quench (deprecated).".into(),
+        fields: vec![uint("unused", 32, "Unused.")],
         next: Some(quote("ipv4")),
     }
 }
@@ -138,7 +144,8 @@ pub fn icmp_param() -> LayerDesc {
                 8,
                 "Byte offset of the problem in the quoted packet.",
             ),
-            uint("unused", 24, "Unused; must be zero."),
+            quote_length_v4(),
+            uint("unused", 16, "Unused; must be zero."),
         ],
         next: Some(quote("ipv4")),
     }
@@ -215,11 +222,14 @@ pub fn icmpv6_error() -> LayerDesc {
     LayerDesc {
         name: "icmpv6_error".into(),
         doc: "ICMPv6 destination unreachable or time exceeded, quoting the invoking packet.".into(),
-        fields: vec![uint(
-            "unused",
-            32,
-            "Unused; must be zero (RFC 4884 length in bits 0-7).",
-        )],
+        fields: vec![
+            uint(
+                "length",
+                8,
+                "RFC 4884: quoted datagram length in 64-bit words, or 0.",
+            ),
+            uint("unused", 24, "Unused; must be zero."),
+        ],
         next: Some(quote("ipv6")),
     }
 }
@@ -439,4 +449,26 @@ fn quote(layer: &str) -> Dispatch {
         require_zero: Vec::new(),
         partial: Partial::Quoted,
     }
+}
+
+fn quote_length_v4() -> FieldDesc {
+    uint(
+        "length",
+        8,
+        "RFC 4884: quoted datagram length in 32-bit words, or 0.",
+    )
+}
+
+/// RFC 4884 §§4.1–4.5. Zero means no explicit boundary. The quote may
+/// include padding, so its length cannot be inferred from the inner packet.
+pub(crate) fn quote_bytes(kind: &str, words: u64) -> Option<usize> {
+    let unit = match kind {
+        "icmp_unreach" | "icmp_error" | "icmp_param" => 4,
+        "icmpv6_error" => 8,
+        _ => return None,
+    };
+    usize::try_from(words)
+        .ok()?
+        .checked_mul(unit)
+        .filter(|&n| n != 0)
 }

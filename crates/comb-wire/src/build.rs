@@ -446,8 +446,8 @@ fn encode_options(list: &OptionList, format: &OptionFormat) -> Result<Vec<u8>, S
                     Some(l) => *l,
                     None => format.len_for(data.0.len()).ok_or_else(|| {
                         format!(
-                            "option {i} has {} bytes of data, too many for a one-byte length",
-                            data.0.len()
+                            "option {i} has {} bytes of data, which cannot be encoded in a one-byte length in {}-byte units; pin len instead",
+                            data.0.len(), format.len_unit
                         )
                     })?,
                 };

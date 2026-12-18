@@ -329,6 +329,11 @@ impl Wakeups {
         self.lock().wakeups.clone()
     }
 
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    pub(crate) fn active_count(&self) -> usize {
+        self.lock().active().count()
+    }
+
     /// A line for each wakeup still waiting, with the start of its note.
     pub fn waiting(&self) -> Vec<String> {
         let now = timer::now_unix();

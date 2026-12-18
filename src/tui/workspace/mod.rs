@@ -1,6 +1,11 @@
 //! Operator-only workspace supervisor. Each leaf hosts a real Bee REPL on a
 //! private PTY. No model traffic, policy decisions or tool state are shared.
 mod layout;
+mod status;
+mod store;
+pub(super) use status::Reporter;
+pub use store::bind_session;
+pub(super) use store::Pane;
 mod view;
 
 use super::{output::pty::Tab, palette::fuzzy_score, term};
@@ -16,6 +21,7 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf, time::Duratio
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Split(bool),
+    Overview,
     Next,
     Move(i32, i32),
     Zoom,
@@ -40,6 +46,7 @@ const ACTIONS: &[(Action, &str, &str)] = &[
         "Split horizontally · new agent below",
         "Alt H",
     ),
+    (Overview, "Agent overview", "Alt O"),
     (Next, "Focus next pane", "Alt N"),
     (Move(-1, 0), "Focus left", "Alt ←"),
     (Move(1, 0), "Focus right", "Alt →"),
@@ -87,6 +94,7 @@ const ACTIONS: &[(Action, &str, &str)] = &[
 ];
 
 enum Modal {
+    Overview(usize),
     Palette(String, usize),
     Name(String),
     Choose(bool, usize),
@@ -104,6 +112,9 @@ fn matches(query: &str) -> Vec<(Action, &'static str, &'static str)> {
 struct Workspace {
     args: Vec<OsString>,
     agents: BTreeMap<u8, Tab>,
+    monitors: BTreeMap<u8, status::Monitor>,
+    store: Option<store::Store>,
+    panes: BTreeMap<u8, String>,
     stopping: Vec<(std::time::Instant, Tab)>,
     layout: Layout,
     presets: Presets,
@@ -130,6 +141,9 @@ impl Workspace {
         Self {
             args,
             agents: BTreeMap::new(),
+            monitors: BTreeMap::new(),
+            store: None,
+            panes: BTreeMap::new(),
             stopping: vec![],
             layout: Layout::default(),
             presets,
@@ -151,9 +165,42 @@ impl Workspace {
         if a.width < 40 || a.height < 10 {
             return Err(io::Error::other("Enlarge the terminal to at least 40 × 11"));
         }
-        self.agents
-            .insert(id, Tab::agent(&self.args, a.width, a.height)?);
+        let pane = self
+            .store
+            .as_ref()
+            .map(|s| s.prepare(self.panes.get(&id)))
+            .transpose()?;
+        let monitor = status::Monitor::new()?;
+        let tab = Tab::agent(&self.args, pane.as_ref(), &monitor.name, a.width, a.height)?;
+        if let Some(p) = pane {
+            self.panes.insert(id, p.token);
+        }
+        self.monitors.insert(id, monitor);
+        self.agents.insert(id, tab);
         Ok(())
+    }
+    fn checkpoint(&mut self) -> io::Result<()> {
+        if let Some(s) = &mut self.store {
+            s.save(&self.layout, &self.panes)?;
+        }
+        Ok(())
+    }
+    fn label(&self, id: u8) -> &str {
+        match self.agents.get(&id) {
+            Some(t) if t.done => {
+                if t.result.is_some_and(|s| s.success()) {
+                    "exited"
+                } else {
+                    "failed"
+                }
+            }
+            Some(_) => self
+                .monitors
+                .get(&id)
+                .map_or("starting", |m| m.label.as_str()),
+            None if self.panes.contains_key(&id) => "stopped",
+            None => "empty",
+        }
     }
     fn store(&mut self, name: String, delete: bool) -> io::Result<()> {
         let path = self
@@ -178,26 +225,38 @@ impl Workspace {
             .ok_or_else(|| io::Error::other("Layout not found"))?
             .clone();
         let ids = layout.ids();
-        if ids.len() < self.agents.values().filter(|a| !a.done).count() {
+        let occupied = self
+            .layout
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.panes.contains_key(id) || self.agents.get(id).is_some_and(|t| !t.done)
+            })
+            .collect::<Vec<_>>();
+        if ids.len() < occupied.len() {
             return Err(io::Error::other(
                 "Close extra agents before loading this smaller layout",
             ));
         }
-        // Keep live processes at matching IDs, then fill free slots deterministically.
-        let mut free = ids
-            .iter()
-            .copied()
-            .filter(|id| !self.agents.get(id).is_some_and(|t| !t.done))
-            .collect::<Vec<_>>()
-            .into_iter();
-        let agents = std::mem::take(&mut self.agents);
-        for (id, agent) in agents.into_iter().filter(|(_, t)| !t.done) {
+        let mut free = ids.iter().copied().filter(|id| !occupied.contains(id));
+        let mut agents = std::mem::take(&mut self.agents);
+        let mut monitors = std::mem::take(&mut self.monitors);
+        let mut panes = std::mem::take(&mut self.panes);
+        for &id in &occupied {
             let target = if ids.contains(&id) {
                 id
             } else {
                 free.next().expect("checked capacity")
             };
-            self.agents.insert(target, agent);
+            if let Some(t) = agents.remove(&id) {
+                self.agents.insert(target, t);
+            }
+            if let Some(m) = monitors.remove(&id) {
+                self.monitors.insert(target, m);
+            }
+            if let Some(p) = panes.remove(&id) {
+                self.panes.insert(target, p);
+            }
         }
         self.layout = layout;
         self.notice = format!("Loaded {name} · Enter starts an empty pane");
@@ -223,6 +282,8 @@ impl Workspace {
         if self.layout.ids().len() == 1 {
             self.quit = true;
         } else {
+            self.monitors.remove(&self.layout.focus);
+            self.panes.remove(&self.layout.focus);
             self.layout.close();
         }
     }
@@ -239,6 +300,15 @@ impl Workspace {
                     self.layout = old;
                     return Err(e);
                 }
+            }
+            Overview => {
+                self.modal = Some(Modal::Overview(
+                    self.layout
+                        .ids()
+                        .iter()
+                        .position(|id| *id == self.layout.focus)
+                        .unwrap_or(0),
+                ))
             }
             Next => self.layout.cycle(),
             Move(x, y) => self.layout.move_focus(self.body, x, y),
@@ -277,6 +347,14 @@ impl Workspace {
             return Ok(());
         }
         match &mut modal {
+            Modal::Overview(index) => match key.code {
+                Up | Down => step(index, self.layout.ids().len(), key.code == Down),
+                Enter => {
+                    self.layout.focus = self.layout.ids()[*index];
+                    return Ok(());
+                }
+                _ => {}
+            },
             Modal::Palette(q, index) => {
                 let items = matches(q);
                 match key.code {
@@ -360,6 +438,7 @@ impl Workspace {
         }
         if key.modifiers.contains(KeyModifiers::ALT) {
             let a = match key.code {
+                Char('o') => Overview,
                 Char('v') => Split(true),
                 Char('h') => Split(false),
                 Char('n') => Next,
@@ -484,6 +563,9 @@ impl Workspace {
     }
     fn pump(&mut self) -> bool {
         let mut dirty = false;
+        for m in self.monitors.values_mut() {
+            dirty |= m.poll();
+        }
         let single = self.layout.ids().len() == 1;
         for (&id, tab) in self.agents.iter_mut().filter(|(_, t)| !t.done) {
             tab.done = match tab.pump() {
@@ -510,13 +592,21 @@ fn step(index: &mut usize, len: usize, forward: bool) {
 
 /// Start the workspace with the operator's original CLI flags. Only the
 /// workspace switch is consumed. Startup validation runs in each new REPL.
-pub async fn run() -> io::Result<()> {
+pub async fn run(name: Option<String>, isolated: bool) -> io::Result<()> {
     let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let index = args
         .iter()
-        .position(|a| a == "--workspace")
+        .position(|a| a == "--workspace" || a.as_encoded_bytes().starts_with(b"--workspace="))
         .ok_or_else(|| io::Error::other("missing workspace flag"))?;
     args.remove(index);
+    if isolated {
+        if name.is_none() {
+            return Err(io::Error::other(
+                "--workspace-worktrees requires --workspace=NAME",
+            ));
+        }
+        args.retain(|a| a != "--workspace-worktrees");
+    }
     if args.first().is_none_or(|a| a != "repl") {
         return Err(io::Error::other("workspace requires bee repl"));
     }
@@ -524,11 +614,32 @@ pub async fn run() -> io::Result<()> {
         args,
         super::layout_store::user_ui_path().map(|p| p.with_file_name("workspaces.json")),
     );
+    ws.store = name
+        .as_deref()
+        .map(|n| store::Store::open(n, isolated))
+        .transpose()?;
     let mut terminal = term::init();
     let _restore = term::RestoreGuard::terminal();
     let size = terminal.size()?;
     ws.body = Rect::new(0, 0, size.width, size.height.saturating_sub(1));
-    ws.start()?;
+    if let Some(saved) = ws.store.as_ref().and_then(|s| s.saved.clone()) {
+        ws.layout = saved.layout;
+        ws.panes = saved.panes;
+        let focus = ws.layout.focus;
+        for id in ws.panes.keys().copied().collect::<Vec<_>>() {
+            ws.layout.focus = id;
+            if let Err(error) = ws.start() {
+                ws.notice = format!(
+                    "Agent {id} · {}",
+                    crate::safe_text::safe_line(&error.to_string())
+                );
+            }
+        }
+        ws.layout.focus = focus;
+    } else {
+        ws.start()?;
+        ws.checkpoint()?;
+    }
     let mut events = EventStream::new();
     let mut dirty = true;
     while !ws.quit {
@@ -552,6 +663,7 @@ pub async fn run() -> io::Result<()> {
                     }
                 }
                 if let Err(e)=ws.event(ev){ws.notice=crate::safe_text::safe_line(&e.to_string()).into_owned();}
+                ws.checkpoint()?;
                 dirty=true;
             }
             _=tokio::time::sleep(Duration::from_millis(20)),if !ws.stopping.is_empty() || ws.agents.values().any(|t|!t.done)=>{}
@@ -573,6 +685,30 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
     fn press(ws: &mut Workspace, code: KeyCode) {
         ws.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+    #[test]
+    fn workspace_layout_remaps_persistent_panes_and_overview_focus() {
+        let mut ws = Workspace::new(vec![], None);
+        ws.layout.split(true);
+        ws.layout.split(false);
+        ws.layout.focus = 2;
+        ws.layout.close();
+        ws.panes = BTreeMap::from([(1, "pane-a".into()), (3, "pane-b".into())]);
+        ws.presets.insert("small".into(), Layout::default());
+        assert!(ws.restore("small").is_err());
+        let mut target = Layout::default();
+        target.split(false);
+        ws.presets.insert("two".into(), target);
+        ws.restore("two").unwrap();
+        assert_eq!(ws.panes[&1], "pane-a");
+        assert_eq!(ws.panes[&2], "pane-b");
+        ws.action(Overview).unwrap();
+        press(&mut ws, KeyCode::Up);
+        press(&mut ws, KeyCode::Enter);
+        assert_eq!(ws.layout.focus, 1);
+        ws.close();
+        assert_eq!(ws.panes.len(), 1);
+        assert_eq!(ws.panes[&2], "pane-b");
     }
     #[test]
     fn palette_save_restore_and_delete_never_autostart_agents() {

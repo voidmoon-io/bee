@@ -304,14 +304,22 @@ pub fn load(path: &Path) -> io::Result<Presets> {
     Ok(presets)
 }
 pub fn save(path: &Path, presets: &Presets) -> io::Result<()> {
+    write_json(path, presets)
+}
+pub(super) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create_new(&tmp)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| {
-        file.write_all(&serde_json::to_vec_pretty(presets)?)?;
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

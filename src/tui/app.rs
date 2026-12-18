@@ -174,6 +174,8 @@ pub struct DockHit {
 
 /// The full-screen application model.
 pub struct App {
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    pub(super) reporter: Option<super::workspace::Reporter>,
     pub chat: Vec<ChatMessage>,
     /// Model-owned panels rendered beside chat (US2). Empty in a US1 session.
     pub panels: PanelRegistry,
@@ -346,6 +348,8 @@ impl App {
             input: InputState::default(),
             focus: Focus::Input,
             edits: None,
+            #[cfg(all(feature = "ghostty", target_os = "linux"))]
+            reporter: None,
             review: None,
             snapshots: None,
             regions: Regions::default(),
@@ -885,6 +889,10 @@ impl App {
         self.exchange_running = false;
         self.cancel_requested = false;
         self.mascot_pending_tools = 0;
+        #[cfg(all(feature = "ghostty", target_os = "linux"))]
+        if let Some(reporter) = &mut self.reporter {
+            reporter.blocked = !matches!(&outcome, ExchangeOutcome::Responded);
+        }
         let mood = match outcome {
             ExchangeOutcome::ApiError(_)
             | ExchangeOutcome::Terminated(_)

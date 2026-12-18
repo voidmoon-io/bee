@@ -341,6 +341,9 @@ impl Packet {
                 (name, idx)
             }
         };
+        if layer.is_empty() || layer.contains('[') || layer.contains(']') {
+            return Err(PathError::Syntax(path.to_string()));
+        }
         let li = self
             .layers
             .iter()

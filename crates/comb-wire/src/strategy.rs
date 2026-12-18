@@ -277,7 +277,7 @@ fn length_lies(ctx: &Ctx<'_>, rng: &mut Rng) -> Vec<Draft> {
         let max = crate::bits::mask(bits);
         // A lie has to differ from the truth, and from the other lies. Without the correct
         // value there is nothing to be one more or less than.
-        let correct = correct_value(ctx.reg, ctx.pkt, li, fi).ok();
+        let correct = correct_value(ctx.reg, ctx.pkt, crate::Fixup::default(), li, fi).ok();
         let mut taken: Vec<u64> = correct.into_iter().collect();
         let mut pins: Vec<(Option<u64>, Option<i64>, String)> = Vec::new();
         let mut add = |taken: &mut Vec<u64>, v: u64, delta: Option<i64>, reason: String| {
@@ -340,7 +340,7 @@ fn checksums(ctx: &Ctx<'_>) -> Vec<(usize, usize, u64)> {
     computed_fields(ctx, true)
         .into_iter()
         .filter_map(|(li, fi)| {
-            correct_value(ctx.reg, ctx.pkt, li, fi)
+            correct_value(ctx.reg, ctx.pkt, crate::Fixup::default(), li, fi)
                 .ok()
                 .map(|v| (li, fi, v))
         })
@@ -467,7 +467,10 @@ fn option_fields(ctx: &Ctx<'_>) -> Vec<(usize, usize, OptionFormat, OptionList)>
 fn storms(ctx: &Ctx<'_>) -> Vec<(usize, usize, Option<usize>)> {
     let mut out = Vec::new();
     for (li, fi, format, list) in option_fields(ctx) {
-        out.push((li, fi, None));
+        // A format with no single-byte option (NDP) has nothing to pad with.
+        if pad_item(&format).is_some() {
+            out.push((li, fi, None));
+        }
         for (i, item) in list.items.iter().enumerate() {
             if !format.single_byte.contains(&item.kind) {
                 out.push((li, fi, Some(i)));
@@ -509,6 +512,7 @@ fn longest(
                 .reg
                 .set(&mut pkt, path, Value::Options(list.clone()))
                 .is_ok()
+                && crate::mutate::wire_size(&pkt) <= crate::mutate::MAX_FRAME_LEN
                 && ctx.reg.build(&pkt).is_ok()
             {
                 return Some(list);

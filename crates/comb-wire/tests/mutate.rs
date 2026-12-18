@@ -510,6 +510,20 @@ fn bad_paths_say_what_is_wrong() {
             },
             "not a layer path",
         ),
+        (
+            Op::Set {
+                path: "ipv4].ttl".into(),
+                value: Value::Uint(1),
+            },
+            "not a field path",
+        ),
+        (
+            Op::Set {
+                path: ".ttl".into(),
+                value: Value::Uint(1),
+            },
+            "not a field path",
+        ),
     ] {
         let err = mutate(&base, vec![op]).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");
@@ -954,6 +968,313 @@ fn every_lie_changes_the_frame() {
             }
         }
     }
+}
+
+/// Apply `ops` to a seed and build it, under `fixup`.
+fn mutate_seed(seed: Seed, fixup: Fixup, ops: Vec<Op>) -> Result<Vec<u8>, CaseError> {
+    let mut case = Case::new(vec![seed]).send(0, ops.into_iter().map(OpEntry::new).collect(), 0);
+    case.fixup = fixup;
+    Ok(case.render(&reg())?.remove(0).bytes)
+}
+
+#[test]
+fn no_sequence_of_edits_outgrows_a_frame() {
+    let over = comb_wire::MAX_FRAME_LEN + 1024;
+    // One value too large.
+    let err = mutate(
+        &frame("udp4"),
+        vec![Op::Set {
+            path: "raw.data".into(),
+            value: Value::Bytes(vec![0; over]),
+        }],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("the limit is"), "{err}");
+    let err = mutate(
+        &frame("tcp_syn"),
+        vec![Op::SetOption {
+            path: "tcp.options".into(),
+            index: 0,
+            kind: None,
+            len: None,
+            data: Some(Hex(vec![0; over])),
+        }],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("the limit is"), "{err}");
+
+    // Many values that each fit: the packet as a whole is what's bounded, at the op that
+    // crosses the line.
+    let chunk = |path: &str| Op::Extend {
+        path: path.into(),
+        bytes: Hex(vec![0; 100 * 1024]),
+    };
+    let err = mutate(
+        &frame("udp4"),
+        vec![chunk("ethernet"), chunk("ipv4"), chunk("udp")],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.starts_with("step 0, op 2"), "{err}");
+    assert!(err.contains("the packet would be"), "{err}");
+
+    // The same through nested layers, each small.
+    let dst = comb_wire::layer_from_bytes(&reg(), "ipv6_dst", &[0, 0, 1, 4, 0, 0, 0, 0]).unwrap();
+    let mut ops = vec![
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: dst,
+        },
+        Op::Repeat {
+            path: "ipv6_dst".into(),
+            times: 16,
+            index: None,
+        },
+    ];
+    for i in 0..16 {
+        ops.push(Op::Repeat {
+            path: format!("ipv6_dst[{i}].options"),
+            times: 4000,
+            index: Some(0),
+        });
+    }
+    let err = mutate(&frame("udp6"), ops).unwrap_err().to_string();
+    assert!(err.contains("the packet would be"), "{err}");
+
+    // A seed too large to be a frame.
+    let err = mutate(&vec![0; over], vec![]).unwrap_err();
+    assert!(matches!(err, CaseError::Limit(_)), "{err}");
+}
+
+#[test]
+fn a_spliced_layer_is_held_to_its_descriptor() {
+    let base = frame("udp4");
+    let mut inner = dissect(&base).layers[1].clone();
+    assert_eq!(inner.kind, "ipv4");
+    // Hand-written wrong: a checksum that claims to be an ordinary field, and an ordinary
+    // field that claims to be computed.
+    for f in &mut inner.fields {
+        match f.name.as_str() {
+            "checksum" => {
+                f.value = Value::Uint(0);
+                f.state = comb_wire::FieldState::Plain;
+            }
+            "ttl" => f.state = comb_wire::FieldState::Auto,
+            _ => {}
+        }
+    }
+    let splice = Op::Splice {
+        after: "ipv4".into(),
+        layer: inner.clone(),
+    };
+    // The given checksum is a pin: it survives the usual fixup and is repaired by the full one.
+    let seed = || Seed::new("ethernet", &base);
+    let pinned =
+        dissect(&mutate_seed(seed(), Fixup::RecomputeUnlessPinned, vec![splice.clone()]).unwrap());
+    assert_eq!(kinds(&pinned)[1..3], ["ipv4", "ipv4"]);
+    assert_eq!(uint(&pinned, "ipv4[1].checksum"), 0);
+    let healed = dissect(&mutate_seed(seed(), Fixup::RecomputeAll, vec![splice.clone()]).unwrap());
+    assert!(healed.anomalies().is_empty(), "{:?}", healed.anomalies());
+    // And it can be made auto, as any computed field can.
+    let auto = dissect(
+        &mutate(
+            &base,
+            vec![
+                splice,
+                Op::Auto {
+                    path: "ipv4[1].checksum".into(),
+                },
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(auto.anomalies().is_empty(), "{:?}", auto.anomalies());
+
+    // A value of the wrong kind, or too wide, is refused.
+    for bad in [Value::Bytes(vec![1]), Value::Uint(256)] {
+        let mut layer = inner.clone();
+        layer
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "ttl")
+            .unwrap()
+            .value = bad;
+        let err = mutate(
+            &base,
+            vec![Op::Splice {
+                after: "ipv4".into(),
+                layer,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("the spliced `ipv4.ttl`"), "{err}");
+    }
+}
+
+#[test]
+fn splice_and_drop_keep_the_next_header_of_an_empty_payload() {
+    // IPv6 with next header 59 (no next header) and nothing after it.
+    let base = mutate(
+        &frame("udp6"),
+        vec![
+            Op::DropLayer { path: "raw".into() },
+            Op::DropLayer { path: "udp".into() },
+            Op::Set {
+                path: "ipv6.next_header".into(),
+                value: Value::Uint(59),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(kinds(&dissect(&base)), ["ethernet", "ipv6"]);
+    let dst = comb_wire::layer_from_bytes(&reg(), "ipv6_dst", &[0, 0, 1, 4, 0, 0, 0, 0]).unwrap();
+    let splice = Op::Splice {
+        after: "ipv6".into(),
+        layer: dst,
+    };
+    let out = dissect(&mutate(&base, vec![splice.clone()]).unwrap());
+    assert_eq!(kinds(&out), ["ethernet", "ipv6", "ipv6_dst"]);
+    assert_eq!(uint(&out, "ipv6_dst.next_header"), 59);
+    assert!(out.anomalies().is_empty(), "{:?}", out.anomalies());
+    let back = mutate(
+        &base,
+        vec![
+            splice,
+            Op::DropLayer {
+                path: "ipv6_dst".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(back, base);
+}
+
+/// `frame` with Ethernet padding, read by its declared lengths so the padding is a trailer.
+fn padded(name: &str) -> Seed {
+    let mut f = frame(name);
+    f.extend_from_slice(&[0; 8]);
+    Seed {
+        slice_by: comb_wire::SliceBy::Declared,
+        ..Seed::new("ethernet", &f)
+    }
+}
+
+#[test]
+fn repeating_a_layer_leaves_its_trailer_at_the_end() {
+    let seed = padded("udp4");
+    let pkt = seed.dissect(&reg());
+    assert!(pkt.layers.iter().any(|l| l.trailer.is_some()));
+    let out = mutate_seed(
+        seed.clone(),
+        Fixup::default(),
+        vec![Op::Repeat {
+            path: "ipv4".into(),
+            times: 3,
+            index: None,
+        }],
+    )
+    .unwrap();
+    // Two more 20-byte headers, and the padding once, still last.
+    assert_eq!(out.len(), seed.frame.0.len() + 40);
+    assert!(out.ends_with(&[0; 8]));
+    let again = reg().dissect("ethernet", &out, &seed.opts());
+    assert!(again.anomalies().is_empty(), "{:?}", again.anomalies());
+    assert_eq!(
+        again.layers.iter().filter(|l| l.trailer.is_some()).count(),
+        1
+    );
+}
+
+#[test]
+fn strategies_hold_on_padded_frames_read_by_declared_length() {
+    let r = reg();
+    for (name, _) in corpus::corpus() {
+        let seed = padded(&name);
+        for s in STRATEGIES {
+            let planned = plan(&r, s.name, &seed).unwrap().count;
+            let e = expand(&r, s.name, &seed, 7, 10_000).unwrap();
+            assert!(e.skipped.is_empty(), "{name} {}: {:?}", s.name, e.skipped);
+            assert_eq!(e.cases.len(), planned, "{name} {}", s.name);
+            for case in &e.cases {
+                case.verify(&r).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn option_storm_pads_only_where_the_format_has_padding() {
+    let r = reg();
+    let seed = Seed::new("ethernet", &frame("ndp_ra"));
+    let e = expand(&r, "option_storm", &seed, 1, 100).unwrap();
+    assert!(!e.cases.is_empty() && e.skipped.is_empty());
+    for case in &e.cases {
+        let steps = serde_json::to_string(&case.steps).unwrap();
+        assert!(!steps.contains("padding options"), "{steps}");
+        // Every option in the storm is a whole NDP option, as the seed's are.
+        let p = dissect(&case.frames[0].0);
+        assert!(
+            !has(&p, |a| matches!(a, Anomaly::OptionTruncated { .. })),
+            "{:?}",
+            p.anomalies()
+        );
+    }
+}
+
+#[test]
+fn pin_by_delta_follows_the_fixup_policy() {
+    // With nothing recomputed, a length the fragment flag made uncomputable is left alone,
+    // and doesn't stop the checksum being worked out.
+    let base = frame("udp4");
+    let right = uint(&dissect(&base), "ipv4.checksum");
+    let out = mutate_seed(
+        Seed::new("ethernet", &base),
+        Fixup::None,
+        vec![
+            Op::Set {
+                path: "ipv4.mf".into(),
+                value: Value::Uint(1),
+            },
+            Op::Pin {
+                path: "ipv4.checksum".into(),
+                value: None,
+                delta: Some(1),
+            },
+        ],
+    )
+    .unwrap();
+    let p = dissect(&out);
+    assert_eq!(uint(&p, "ipv4.mf"), 1);
+    assert_ne!(uint(&p, "ipv4.checksum"), right);
+    assert!(has(&p, |a| matches!(a, Anomaly::BadChecksum { .. })));
+}
+
+#[test]
+fn truncate_keeps_a_deep_tree_deep() {
+    let dst = comb_wire::layer_from_bytes(&reg(), "ipv6_dst", &[0, 0, 1, 4, 0, 0, 0, 0]).unwrap();
+    let out = mutate(
+        &frame("udp6"),
+        vec![
+            Op::Splice {
+                after: "ipv6".into(),
+                layer: dst,
+            },
+            Op::Repeat {
+                path: "ipv6_dst".into(),
+                times: 40,
+                index: None,
+            },
+            Op::Truncate {
+                path: "udp".into(),
+                keep: 4,
+            },
+            Op::Set {
+                path: "ipv6_dst[39].hdr_ext_len".into(),
+                value: Value::Uint(0),
+            },
+        ],
+    );
+    assert!(out.is_ok(), "{:?}", out.err().map(|e| e.to_string()));
 }
 
 #[test]

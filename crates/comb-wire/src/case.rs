@@ -250,6 +250,14 @@ impl Case {
                 send.ops.len()
             )));
         }
+        if seed.frame.0.len() > mutate::MAX_FRAME_LEN {
+            return Err(CaseError::Limit(format!(
+                "seed {} is {} bytes; at most {}",
+                send.seed,
+                seed.frame.0.len(),
+                mutate::MAX_FRAME_LEN
+            )));
+        }
         let opts = seed.opts();
         let mut pkt = seed.dissect(reg);
         for (oi, entry) in send.ops.iter().enumerate() {

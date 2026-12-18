@@ -273,8 +273,38 @@ pub fn apply(
     fixup: Fixup,
     opts: &DissectOptions,
 ) -> Result<(), OpError> {
+    apply_op(reg, pkt, op, fixup, opts)?;
+    // Each operator bounds what it adds; this bounds what they add up to, so no sequence of
+    // them grows a packet past what a frame may be.
+    let size = wire_size(pkt);
+    if size > MAX_FRAME_LEN {
+        return Err(invalid(
+            op.path(),
+            format!("the packet would be {size} bytes; the limit is {MAX_FRAME_LEN}"),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_op(
+    reg: &Registry,
+    pkt: &mut Packet,
+    op: &Op,
+    fixup: Fixup,
+    opts: &DissectOptions,
+) -> Result<(), OpError> {
     match op {
-        Op::Set { path, value } => reg.set(pkt, path, value.clone())?,
+        Op::Set { path, value } => {
+            fits(
+                path,
+                match value {
+                    Value::Bytes(b) => b.len(),
+                    Value::Options(o) => o.wire_len(),
+                    Value::Uint(_) => 0,
+                },
+            )?;
+            reg.set(pkt, path, value.clone())?
+        }
         Op::Pin { path, value, delta } => {
             let (li, fi) = pkt.resolve(path)?;
             if computed(reg, &pkt.layers[li], fi).is_none() {
@@ -283,7 +313,8 @@ pub fn apply(
             let v = match (value, delta) {
                 (Some(v), None) => *v,
                 (None, Some(d)) => {
-                    let correct = correct_value(reg, pkt, li, fi).map_err(|m| invalid(path, m))?;
+                    let correct =
+                        correct_value(reg, pkt, fixup, li, fi).map_err(|m| invalid(path, m))?;
                     let bits = pkt.layers[li].fields[fi].bit_len;
                     (correct as i128 + *d as i128).rem_euclid(1i128 << bits) as u64
                 }
@@ -398,7 +429,12 @@ pub fn apply(
                 }
                 let end = start + *keep;
                 let first = pkt.layers[0].kind.clone();
-                *pkt = reg.dissect(&first, &frame[..end], opts);
+                // The tree may be deeper than a seed is dissected to; cutting it keeps the depth.
+                let opts = DissectOptions {
+                    max_layers: opts.max_layers.max(MAX_TREE_LAYERS),
+                    ..*opts
+                };
+                *pkt = reg.dissect(&first, &frame[..end], &opts);
             }
         }
         Op::Repeat { path, times, index } => {
@@ -424,6 +460,9 @@ pub fn apply(
                     if *times > 1 {
                         let mut copy = pkt.layers[li].clone();
                         copy.anomalies.clear();
+                        // The copies go inside the first one. Its trailer stays where it was,
+                        // after everything; a copy of it would land in the middle of a payload.
+                        copy.trailer = None;
                         for _ in 1..*times {
                             pkt.layers.insert(li + 1, copy.clone());
                         }
@@ -494,6 +533,7 @@ pub fn apply(
                 item.kind = *k;
             }
             if let Some(d) = data {
+                fits(path, d.0.len())?;
                 item.data = Some(d.clone());
             }
             if let Some(l) = len {
@@ -508,9 +548,9 @@ pub fn apply(
                 return Err(invalid(path, "is the only layer"));
             }
             let dropped = pkt.layers.remove(li);
-            if li > 0 && li < pkt.layers.len() && !relink(reg, pkt, li - 1) {
-                // The layer before can't name what now follows it. What the dropped layer said
-                // came next is still true, so it takes that over.
+            if li > 0 && !relink(reg, pkt, li - 1) {
+                // The layer before can't name what now follows it (or nothing does). What the
+                // dropped layer said came next is still true, so it takes that over.
                 inherit(reg, pkt, li - 1, &dropped);
             }
         }
@@ -544,6 +584,7 @@ pub fn apply(
                 ));
             }
             let mut layer = layer.clone();
+            normalize(desc, &mut layer).map_err(|m| invalid(after, m))?;
             measure(desc, &mut layer);
             fits(
                 after,
@@ -553,9 +594,9 @@ pub fn apply(
             let before = pkt.layers[li].clone();
             pkt.layers.insert(li + 1, layer);
             relink(reg, pkt, li);
-            if li + 2 < pkt.layers.len() && !relink(reg, pkt, li + 1) {
-                // The new layer can't name what follows it. The layer before could say what
-                // that was, so the new layer says the same.
+            if !relink(reg, pkt, li + 1) {
+                // The new layer can't name what follows it (or nothing does). The layer before
+                // said what came next, and that is still true, so the new layer says the same.
                 inherit(reg, pkt, li + 1, &before);
             }
         }
@@ -592,6 +633,14 @@ pub(crate) fn build(
     fixup: Fixup,
     path: &str,
 ) -> Result<Vec<u8>, OpError> {
+    // Checked before building: the build copies the payload once per layer.
+    let size = wire_size(pkt);
+    if size > MAX_FRAME_LEN {
+        return Err(OpError::Build {
+            path: path.to_string(),
+            msg: format!("the frame would be {size} bytes; the limit is {MAX_FRAME_LEN}"),
+        });
+    }
     let frame = reg.build(&fixup.prepare(pkt)).map_err(|e| OpError::Build {
         path: path.to_string(),
         msg: e.to_string(),
@@ -606,6 +655,23 @@ pub(crate) fn build(
         });
     }
     Ok(frame)
+}
+
+/// Bytes `pkt` takes on the wire, going by its values rather than their recorded sizes.
+pub(crate) fn wire_size(pkt: &Packet) -> usize {
+    let mut bits = 0usize;
+    let mut bytes = 0usize;
+    for layer in &pkt.layers {
+        for f in &layer.fields {
+            match &f.value {
+                Value::Uint(_) => bits = bits.saturating_add(f.bit_len as usize),
+                Value::Bytes(b) => bytes = bytes.saturating_add(b.len()),
+                Value::Options(o) => bytes = bytes.saturating_add(o.wire_len()),
+            }
+        }
+        bytes = bytes.saturating_add(layer.trailer.as_ref().map_or(0, |t| t.0.len()));
+    }
+    bytes.saturating_add(bits / 8)
 }
 
 /// Bytes the headers of `layers` take on the wire.
@@ -628,14 +694,17 @@ fn options(pkt: &Packet, path: &str) -> Result<crate::value::OptionList, OpError
     }
 }
 
-/// What fixup would write into computed field `fi` of layer `li`.
+/// What fixup would write into computed field `fi` of layer `li`, with every other field
+/// treated as `fixup` says: under `Fixup::None` no other field is recomputed, so one that can't
+/// be doesn't get in the way.
 pub(crate) fn correct_value(
     reg: &Registry,
     pkt: &Packet,
+    fixup: Fixup,
     li: usize,
     fi: usize,
 ) -> Result<u64, String> {
-    let mut probe = pkt.clone();
+    let mut probe = fixup.prepare(pkt);
     let f = &mut probe.layers[li].fields[fi];
     f.state = FieldState::Auto;
     let bits = f.bit_len;
@@ -768,6 +837,43 @@ pub fn layer_from_bytes(reg: &Registry, kind: &str, bytes: &[u8]) -> Option<Laye
     layer.anomalies.clear();
     layer.trailer = None;
     Some(layer)
+}
+
+/// Make a hand-written layer's fields agree with its descriptor: each value is the kind the
+/// field takes and fits it, a computed field that isn't `auto` or `stale` is pinned (it holds a
+/// given value, as after `set`), and any other field is plain.
+fn normalize(desc: &crate::desc::LayerDesc, layer: &mut Layer) -> Result<(), String> {
+    for (fd, f) in desc.fields.iter().zip(&mut layer.fields) {
+        match (&fd.kind, &f.value) {
+            (FieldKind::Uint { bits }, Value::Uint(v)) => {
+                if *v > mask(*bits) {
+                    return Err(format!(
+                        "the spliced `{}.{}` holds {v}, more than {bits} bits can",
+                        layer.kind, fd.name
+                    ));
+                }
+            }
+            (FieldKind::Bytes { .. }, Value::Bytes(_))
+            | (FieldKind::Options { .. }, Value::Options(_)) => {}
+            _ => {
+                return Err(format!(
+                    "the spliced `{}.{}` holds the wrong kind of value",
+                    layer.kind, fd.name
+                ))
+            }
+        }
+        f.state = match (fd.computed.is_some(), f.state) {
+            (false, _) => FieldState::Plain,
+            (true, FieldState::Plain) => FieldState::Pinned,
+            (true, s) => s,
+        };
+        if f.state != FieldState::Pinned {
+            f.expected = None;
+        }
+        f.bit_offset = None;
+    }
+    layer.anomalies.clear();
+    Ok(())
 }
 
 /// Set each field's `bit_len` from its descriptor and value, so a hand-written layer measures

@@ -45,7 +45,7 @@ impl Registry {
                     index,
                     kind: layer.kind.clone(),
                 })?;
-            payload = build_layer(desc, layer, index, &payload)?;
+            payload = build_layer(desc, layer, index, &payload, &pkt.layers[..index])?;
         }
         Ok(payload)
     }
@@ -56,6 +56,7 @@ fn build_layer(
     layer: &Layer,
     index: usize,
     payload: &[u8],
+    outer: &[Layer],
 ) -> Result<Vec<u8>, BuildError> {
     let names = |fs: &mut dyn Iterator<Item = &String>| fs.cloned().collect::<Vec<_>>();
     if layer.fields.len() != desc.fields.len()
@@ -134,20 +135,31 @@ fn build_layer(
             if layer.fields[i].state != FieldState::Auto || !pass.covers(rel) {
                 continue;
             }
-            let Some(v) = relation_value(rel, &header, offsets[i], *bits, payload) else {
-                return Err(bad(
-                    &fd.name,
-                    format!(
-                        "the {} length cannot be written in {bits} bits with this unit and \
-                         bias; pin a value instead",
-                        match rel {
-                            Relation::Length { scope, .. } =>
-                                scope_len(*scope, hdr_len, payload.len()),
-                            Relation::Checksum { .. } => 0,
+            let pseudo = pseudo_from(outer);
+            let v =
+                match relation_value(rel, &header, offsets[i], *bits, payload, pseudo) {
+                    Ok(v) => v,
+                    Err(NoValue::NoContext) => return Err(bad(
+                        &fd.name,
+                        "needs an enclosing ipv4 or ipv6 layer for its pseudo-header, and that \
+                         layer must not be a fragment with more to come; pin a value instead"
+                            .into(),
+                    )),
+                    Err(NoValue::Unrepresentable) => {
+                        let msg = match rel {
+                        Relation::Length { scope, .. } => format!(
+                            "the {} length cannot be written in {bits} bits with this unit and \
+                             bias; pin a value instead",
+                            scope_len(*scope, hdr_len, payload.len())
+                        ),
+                        Relation::Checksum { .. } => {
+                            "is too long for its pseudo-header's length field; pin a value instead"
+                                .into()
                         }
-                    ),
-                ));
-            };
+                    };
+                        return Err(bad(&fd.name, msg));
+                    }
+                };
             write_bits(&mut header, offsets[i], *bits, v);
         }
     }
@@ -174,39 +186,123 @@ impl Pass {
     }
 }
 
-/// The correct value of a computed field, given its layer's header bytes (with that field at
-/// `field_bit` for `bits` bits) and payload. Shared by dissect (to detect lies) and build (to fill
-/// in `Auto` fields), so the two always agree.
+/// Why a computed field has no correct value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoValue {
+    /// No value is correct: a length that is negative after the bias, not a whole number of
+    /// units, or too wide for the field. Such a field can only be pinned.
+    Unrepresentable,
+    /// The value depends on an enclosing layer that isn't there (a TCP checksum with no IP layer
+    /// around it).
+    NoContext,
+}
+
+/// The addresses a pseudo-header checksum covers, from the nearest enclosing IP layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pseudo<'a> {
+    src: &'a [u8],
+    dst: &'a [u8],
+    v6: bool,
+}
+
+/// The pseudo-header source for a layer whose enclosing layers are `outer` (outermost first).
 ///
-/// `None` when no value is correct: the length is negative after the bias, is not a whole number
-/// of units, or does not fit in `bits`. Such a field can only be pinned.
+/// `None` when there is no enclosing IP layer, or when it is an IPv4 fragment with more to come:
+/// the checksum then covers bytes from later fragments, so it can't be checked from this one.
+pub(crate) fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
+    let ip = outer
+        .iter()
+        .rev()
+        .find(|l| l.kind == "ipv4" || l.kind == "ipv6")?;
+    let field = |name: &str| ip.fields.iter().find(|f| f.name == name).map(|f| &f.value);
+    let bytes = |name: &str| field(name).and_then(|v| v.as_bytes());
+    if field("mf").and_then(|v| v.as_uint()).unwrap_or(0) != 0 {
+        return None;
+    }
+    Some(Pseudo {
+        src: bytes("src")?,
+        dst: bytes("dst")?,
+        v6: ip.kind == "ipv6",
+    })
+}
+
+impl Pseudo<'_> {
+    pub(crate) fn is_v4(&self) -> bool {
+        !self.v6
+    }
+
+    /// RFC 793/768 (IPv4) or RFC 8200 §8.1 (IPv6) pseudo-header. `None` when the addresses have
+    /// the wrong size or `len` doesn't fit the length field.
+    fn bytes(&self, proto: u8, len: usize) -> Option<Vec<u8>> {
+        let width = if self.v6 { 16 } else { 4 };
+        if self.src.len() != width || self.dst.len() != width {
+            return None;
+        }
+        let mut out = Vec::with_capacity(2 * width + 8);
+        out.extend_from_slice(self.src);
+        out.extend_from_slice(self.dst);
+        if self.v6 {
+            out.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
+            out.extend_from_slice(&[0, 0, 0, proto]);
+        } else {
+            out.extend_from_slice(&[0, proto]);
+            out.extend_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
+        }
+        Some(out)
+    }
+}
+
+/// The correct value of a computed field, given its layer's header bytes (with that field at
+/// `field_bit` for `bits` bits), its payload and, for pseudo-header checksums, the enclosing IP
+/// layer. Shared by dissect (to detect lies) and build (to fill in `Auto` fields), so the two
+/// always agree.
 pub(crate) fn relation_value(
     rel: &Relation,
     header: &[u8],
     field_bit: usize,
     bits: u32,
     payload: &[u8],
-) -> Option<u64> {
+    pseudo: Option<Pseudo<'_>>,
+) -> Result<u64, NoValue> {
     match rel {
         Relation::Length { scope, unit, bias } => {
             let len = scope_len(*scope, header.len(), payload.len()) as i128 + i128::from(*bias);
             let unit = i128::from((*unit).max(1));
             if len < 0 || len % unit != 0 {
-                return None;
+                return Err(NoValue::Unrepresentable);
             }
-            u64::try_from(len / unit).ok().filter(|&v| v <= mask(bits))
+            u64::try_from(len / unit)
+                .ok()
+                .filter(|&v| v <= mask(bits))
+                .ok_or(NoValue::Unrepresentable)
         }
-        Relation::Checksum {
-            algo: ChecksumAlgo::Internet,
-            scope,
-        } => {
+        Relation::Checksum { algo, scope } => {
             let mut h = header.to_vec();
             write_bits(&mut h, field_bit, bits, 0);
-            Some(u64::from(match scope {
-                Scope::Layer => internet_checksum(&[&h]),
-                Scope::Payload => internet_checksum(&[payload]),
-                Scope::LayerAndPayload => internet_checksum(&[&h, payload]),
-            }))
+            let covered: Vec<&[u8]> = match scope {
+                Scope::Layer => vec![&h],
+                Scope::Payload => vec![payload],
+                Scope::LayerAndPayload => vec![&h, payload],
+            };
+            match algo {
+                ChecksumAlgo::Internet => Ok(u64::from(internet_checksum(&covered))),
+                ChecksumAlgo::InternetPseudo {
+                    proto,
+                    zero_means_unset,
+                } => {
+                    let p = pseudo.ok_or(NoValue::NoContext)?;
+                    let len = scope_len(*scope, header.len(), payload.len());
+                    let ph = p.bytes(*proto, len).ok_or(NoValue::Unrepresentable)?;
+                    let mut parts: Vec<&[u8]> = vec![&ph];
+                    parts.extend(covered);
+                    let sum = internet_checksum(&parts);
+                    Ok(u64::from(if sum == 0 && *zero_means_unset {
+                        0xffff
+                    } else {
+                        sum
+                    }))
+                }
+            }
         }
     }
 }

@@ -4,7 +4,7 @@
 use serde_json::{json, Map, Value as Json};
 
 use crate::bits::mask;
-use crate::desc::{FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
+use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 
 impl LayerDesc {
     /// A JSON Schema (draft 2020-12) for an object of this layer's field values, each in its
@@ -85,9 +85,13 @@ fn describe(rel: &Relation) -> String {
             }
             d
         }
-        Relation::Checksum { algo, scope: s } => {
-            format!("{algo:?} checksum of {}", scope(s)).to_lowercase()
-        }
+        Relation::Checksum { algo, scope: s } => match algo {
+            ChecksumAlgo::Internet => format!("internet checksum of {}", scope(s)),
+            ChecksumAlgo::InternetPseudo { .. } => format!(
+                "internet checksum of the enclosing IP layer's pseudo-header and {}",
+                scope(s)
+            ),
+        },
     }
 }
 

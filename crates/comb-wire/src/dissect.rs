@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bits::read_bits;
-use crate::build::relation_value;
-use crate::desc::{FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
+use crate::build::{pseudo_from, relation_value, NoValue};
+use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 use crate::registry::{Registry, RAW_LAYER};
 use crate::tree::{Anomaly, Field, FieldState, Layer, Packet};
 use crate::value::{Hex, OptionItem, OptionList, Value};
@@ -68,7 +68,7 @@ impl Registry {
                 layers.push(l);
                 break;
             }
-            match dissect_layer(desc, frame, pos, end, opts.slice_by) {
+            match dissect_layer(desc, frame, pos, end, opts.slice_by, &layers) {
                 Ok(p) => {
                     pos = p.hdr_end;
                     end = p.payload_end;
@@ -112,6 +112,7 @@ fn dissect_layer(
     start: usize,
     end: usize,
     slice_by: SliceBy,
+    outer: &[Layer],
 ) -> Result<Parsed, Anomaly> {
     let data = &frame[start..end];
     let mut fields: Vec<Field> = Vec::with_capacity(desc.fields.len());
@@ -213,30 +214,49 @@ fn dissect_layer(
 
     // Check every computed field against the bytes it covers. A disagreement is kept, pinned, so
     // the tree rebuilds byte-for-byte.
+    let pseudo = pseudo_from(outer);
     for (fd, f) in desc.fields.iter().zip(fields.iter_mut()) {
         let Some(rel) = &fd.computed else { continue };
         let found = f.value.as_uint().unwrap_or(0);
         let rel_bit = (f.bit_offset.unwrap_or(0) - start as u64 * 8) as usize;
-        let expected = relation_value(rel, header, rel_bit, f.bit_len, payload);
-        if expected == Some(found) {
-            continue;
-        }
+        let expected = match relation_value(rel, header, rel_bit, f.bit_len, payload, pseudo) {
+            Ok(v) if v == found => continue,
+            Ok(v) => Some(v),
+            Err(NoValue::Unrepresentable) => None,
+            Err(NoValue::NoContext) => {
+                // The correct value can't be known here: keep what was there, claiming nothing.
+                f.state = FieldState::PreserveStale;
+                continue;
+            }
+        };
         // Pinned keeps the bytes exact. `expected` stays empty when no value would be correct.
         f.state = FieldState::Pinned;
         f.expected = expected.map(Value::Uint);
-        anomalies.push(match rel {
-            Relation::Length { scope, unit, bias } => Anomaly::LengthMismatch {
+        match rel {
+            Relation::Length { scope, unit, bias } => anomalies.push(Anomaly::LengthMismatch {
                 field: fd.name.clone(),
                 declared: clamp(i128::from(found) * i128::from(*unit) - i128::from(*bias)),
                 actual: scope_len(*scope, hdr_len, payload.len()) as i64,
-            },
-            Relation::Checksum { .. } => Anomaly::BadChecksum {
-                field: fd.name.clone(),
-                found,
-                // Checksums always have a correct value.
-                expected: expected.unwrap_or(0),
-            },
-        });
+            }),
+            // UDP over IPv4: zero means the sender didn't compute a checksum. Not a lie.
+            Relation::Checksum {
+                algo:
+                    ChecksumAlgo::InternetPseudo {
+                        zero_means_unset: true,
+                        ..
+                    },
+                ..
+            } if found == 0 && pseudo.is_some_and(|p| p.is_v4()) => {}
+            Relation::Checksum { .. } => {
+                if let Some(expected) = expected {
+                    anomalies.push(Anomaly::BadChecksum {
+                        field: fd.name.clone(),
+                        found,
+                        expected,
+                    });
+                }
+            }
+        }
     }
 
     let next = desc.next.as_ref().map(|d| {

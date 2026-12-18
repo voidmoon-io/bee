@@ -1,0 +1,92 @@
+name: Fuzz comb-wire
+
+# Coverage-guided fuzzing of the comb-wire codec (MOON-409). The targets live in their own nightly
+# workspace under crates/comb-wire/fuzz; see its README.
+#   pull requests touching comb-wire: 60 s per target, a smoke test
+#   nightly:                          30 min per target, with the corpus kept between runs
+#   manual:                           1 to 20700 seconds
+
+on:
+  pull_request:
+    paths:
+      - "crates/comb-wire/**"
+      - "test/tear/wire-corpus.ts"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target (1 to 20700)
+        type: string
+        default: "1800"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 360 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [dissect_any, build_from_dissected, mutate_then_dissect]
+    defaults:
+      run:
+        working-directory: crates/comb-wire/fuzz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Restore corpus
+        id: corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: crates/comb-wire/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seeds are up to date with the Tear corpus
+        run: |
+          cargo +nightly test --locked --lib
+          mv seeds "$RUNNER_TEMP/checked-in-seeds"
+          cargo +nightly run --locked --bin seed
+          diff -qr "$RUNNER_TEMP/checked-in-seeds" seeds || {
+            echo "::error::Regenerate seeds from an empty seeds directory with cargo +nightly run --bin seed"
+            exit 1
+          }
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '1800' }}
+        run: |
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{0,4}$ ]] || (( SECONDS_PER_TARGET > 20700 )); then
+            echo "::error::Expected 1 to 20700 seconds per target"
+            exit 1
+          fi
+          mkdir -p corpus/${{ matrix.target }}
+          # The prebuilt cargo-fuzz may default to static musl, incompatible with ASan.
+          host=$(rustc +nightly -vV | sed -n "s/^host: //p")
+          cargo +nightly fuzz run --target "$host" ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -timeout=10
+      - name: Save nightly corpus
+        if: github.event_name == 'schedule'
+        uses: actions/cache/save@v4
+        with:
+          path: crates/comb-wire/fuzz/corpus/${{ matrix.target }}
+          key: ${{ steps.corpus.outputs.cache-primary-key }}
+      - name: Upload crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: crates/comb-wire/fuzz/artifacts/

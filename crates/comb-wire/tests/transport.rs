@@ -3,8 +3,8 @@
 //! implementation, not from this crate.
 
 use comb_wire::{
-    Anomaly, BuildError, Dispatch, DispatchEntry, DissectOptions, FieldDesc, FieldKind, FieldState,
-    Hex, LayerDesc, LenSpec, OptionItem, OptionList, Packet, Registry, SliceBy, Value,
+    Anomaly, BuildError, DissectOptions, FieldState, Hex, OptionItem, OptionList, Packet, Registry,
+    SliceBy, Value,
 };
 use proptest::prelude::*;
 
@@ -358,48 +358,10 @@ fn malformed_source_routes_name_no_destination() {
     }
 }
 
-/// A stand-in for the IPv6 layer (MOON-405), just enough for the pseudo-header.
-fn with_ipv6_stub() -> Registry {
-    let mut r = Registry::standard();
-    let bytes = |name: &str, n: usize| FieldDesc {
-        name: name.into(),
-        kind: FieldKind::Bytes {
-            len: LenSpec::Fixed(n),
-        },
-        computed: None,
-        doc: String::new(),
-    };
-    r.register(LayerDesc {
-        name: "ipv6".into(),
-        doc: String::new(),
-        fields: vec![
-            FieldDesc {
-                name: "next".into(),
-                kind: FieldKind::Uint { bits: 8 },
-                computed: None,
-                doc: String::new(),
-            },
-            bytes("src", 16),
-            bytes("dst", 16),
-        ],
-        next: Some(Dispatch {
-            field: "next".into(),
-            table: vec![DispatchEntry {
-                value: 17,
-                layer: "udp".into(),
-            }],
-            default: None,
-            require_zero: Vec::new(),
-        }),
-    })
-    .unwrap();
-    r
-}
-
 #[test]
 fn ipv6_pseudo_header_and_mandatory_udp_checksum() {
-    let r = with_ipv6_stub();
-    let mut frame = vec![17];
+    let r = Registry::standard();
+    let mut frame = hex("6000 0000 0012 1140");
     frame.extend([0u8; 15].iter().chain(&[1]));
     frame.extend([0u8; 15].iter().chain(&[2]));
     frame.extend(hex("14e900350012bce868656c6c6f2077697265"));
@@ -409,7 +371,7 @@ fn ipv6_pseudo_header_and_mandatory_udp_checksum() {
     assert_eq!(uint(&pkt, "udp.checksum"), 0xbce8);
 
     // Over IPv6 a zero UDP checksum is a lie, not "none".
-    let udp_csum = 1 + 32 + 6;
+    let udp_csum = 40 + 6;
     frame[udp_csum..udp_csum + 2].copy_from_slice(&[0, 0]);
     let pkt = r.dissect("ipv6", &frame, &DissectOptions::default());
     assert!(matches!(

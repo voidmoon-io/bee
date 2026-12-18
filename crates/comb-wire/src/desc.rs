@@ -86,13 +86,14 @@ pub enum LenSpec {
     /// Always this many bytes.
     Fixed(usize),
     /// `value(field) * unit - minus` bytes, where `field` is an earlier uint field of the same
-    /// layer. IPv4 options are `from_field { field: "ihl", unit: 4, minus: 20 }`. When the declared
-    /// length is more than was captured, the field takes what was captured and the layer records a
-    /// `length_mismatch`; when it is negative, the field is empty.
+    /// layer. `minus` may be negative. IPv4 options are `from_field { field: "ihl", unit: 4,
+    /// minus: 20 }`; IPv6 hop-by-hop options are `{ field: "hdr_ext_len", unit: 8, minus: -6 }`.
+    /// When the declared length is more than was captured, the field takes what was captured and
+    /// the layer records a `length_mismatch`; when it is negative, the field is empty.
     FromField {
         field: String,
         unit: u32,
-        minus: u32,
+        minus: i64,
     },
     /// Everything left in the layer's extent. Only the last field may use it.
     Rest,

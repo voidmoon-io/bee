@@ -1,4 +1,4 @@
-//! Built-in layer descriptors (MOON-403, MOON-404, MOON-407). Each one is only data: dissect, build, schema
+//! Built-in layer descriptors (MOON-403, MOON-404, MOON-405, MOON-407). Each one is only data: dissect, build, schema
 //! and round-trip tests all come from the shared engine.
 //!
 //! Dispatch tables name layers that are not built in yet (`ipv6`, `icmp`, `tcp`, `udp`, …). Until
@@ -34,13 +34,33 @@ pub mod ip_proto {
     pub const GRE: u64 = 47;
     pub const ICMPV6: u64 = 58;
     pub const SCTP: u64 = 132;
+    /// IPv6 extension headers (RFC 8200 §4).
+    pub const HOPOPTS: u64 = 0;
+    pub const ROUTING: u64 = 43;
+    pub const FRAGMENT: u64 = 44;
+    pub const ESP: u64 = 50;
+    pub const AH: u64 = 51;
+    pub const NO_NEXT: u64 = 59;
+    pub const DSTOPTS: u64 = 60;
 }
 
 impl Registry {
     /// A registry with every built-in layer.
     pub fn standard() -> Self {
         let mut r = Registry::new();
-        for desc in [ethernet(), dot1q(), arp(), ipv4(), udp(), tcp()] {
+        for desc in [
+            ethernet(),
+            dot1q(),
+            arp(),
+            ipv4(),
+            ipv6(),
+            ipv6_hop(),
+            ipv6_route(),
+            ipv6_frag(),
+            ipv6_dst(),
+            udp(),
+            tcp(),
+        ] {
             r.register(desc).expect("built-in layers are valid");
         }
         r
@@ -219,6 +239,188 @@ pub fn ipv4() -> LayerDesc {
             default: None,
             require_zero: vec!["frag_offset".into()],
         }),
+    }
+}
+
+/// IPv6 (RFC 8200) fixed header. `payload_len` is computed. Extension headers are their own
+/// layers (`ipv6_hop`, `ipv6_route`, `ipv6_frag`, `ipv6_dst`), chained by `next_header`.
+pub fn ipv6() -> LayerDesc {
+    LayerDesc {
+        name: "ipv6".into(),
+        doc: "IPv6 fixed header.".into(),
+        fields: vec![
+            uint("version", 4, "IP version; 6."),
+            uint("dscp", 6, "Differentiated services code point."),
+            uint("ecn", 2, "Explicit congestion notification."),
+            uint("flow_label", 20, "Flow label."),
+            computed(
+                "payload_len",
+                16,
+                Relation::Length {
+                    scope: Scope::Payload,
+                    unit: 1,
+                    bias: 0,
+                },
+                "Length of everything after this header, extension headers included. 0 with a \
+                 jumbo payload option means the length is in that option.",
+            ),
+            uint("next_header", 8, NEXT_HEADER_DOC),
+            uint("hop_limit", 8, "Hop limit."),
+            bytes("src", 16, "Source address."),
+            bytes(
+                "dst",
+                16,
+                "Destination address (the next hop when a routing header is present).",
+            ),
+        ],
+        next: Some(ipv6_next(&[])),
+    }
+}
+
+/// Hop-by-hop options (RFC 8200 §4.3). Must directly follow the fixed header.
+pub fn ipv6_hop() -> LayerDesc {
+    options_header(
+        "ipv6_hop",
+        "IPv6 hop-by-hop options header, processed by routers configured to examine it.",
+        "Hop-by-hop options: 0 Pad1, 1 PadN, 5 router alert, 194 jumbo payload, 109 IOAM.",
+    )
+}
+
+/// Destination options (RFC 8200 §4.6).
+pub fn ipv6_dst() -> LayerDesc {
+    options_header(
+        "ipv6_dst",
+        "IPv6 destination options header.",
+        "Destination options: 0 Pad1, 1 PadN, 201 home address, 4 tunnel encapsulation limit.",
+    )
+}
+
+/// Routing header (RFC 8200 §4.4). Type-specific data is opaque bytes. With segments left, the
+/// last address of a type 0 or 2 header, or segment 0 of a type 4 (SRH) header, is the final
+/// destination used in transport pseudo-headers.
+pub fn ipv6_route() -> LayerDesc {
+    LayerDesc {
+        name: "ipv6_route".into(),
+        doc: "IPv6 routing header.".into(),
+        fields: vec![
+            uint("next_header", 8, NEXT_HEADER_DOC),
+            ext_len(),
+            uint(
+                "routing_type",
+                8,
+                "0 source route (deprecated), 2 Mobile IPv6, 3 RPL, 4 segment routing.",
+            ),
+            uint("segments_left", 8, "Route segments still to visit."),
+            FieldDesc {
+                name: "data".into(),
+                kind: FieldKind::Bytes {
+                    len: LenSpec::FromField {
+                        field: "hdr_ext_len".into(),
+                        unit: 8,
+                        minus: -4,
+                    },
+                },
+                computed: None,
+                doc: "Type-specific data. Type 0/2: 4 reserved bytes, then addresses. Type 4: \
+                      last entry, flags, tag, then the segment list (and TLVs)."
+                    .into(),
+            },
+        ],
+        next: Some(ipv6_next(&[])),
+    }
+}
+
+/// Fragment header (RFC 8200 §4.5). A non-first fragment's payload stays `raw`.
+pub fn ipv6_frag() -> LayerDesc {
+    LayerDesc {
+        name: "ipv6_frag".into(),
+        doc: "IPv6 fragment header.".into(),
+        fields: vec![
+            uint("next_header", 8, NEXT_HEADER_DOC),
+            uint("reserved", 8, "Reserved; must be zero."),
+            uint("frag_offset", 13, "Fragment offset in 8-byte units."),
+            uint("res", 2, "Reserved; must be zero."),
+            uint("m", 1, "More fragments follow."),
+            uint(
+                "ident",
+                32,
+                "Identification, shared by the fragments of one packet.",
+            ),
+        ],
+        next: Some(ipv6_next(&["frag_offset"])),
+    }
+}
+
+const NEXT_HEADER_DOC: &str = "Next header: 0 hop-by-hop, 43 routing, 44 fragment, 60 destination \
+                               options, 6 TCP, 17 UDP, 58 ICMPv6, 59 none.";
+
+/// `hdr_ext_len`: header length in 8-byte units, not counting the first 8 bytes.
+fn ext_len() -> FieldDesc {
+    computed(
+        "hdr_ext_len",
+        8,
+        Relation::Length {
+            scope: Scope::Layer,
+            unit: 8,
+            bias: -8,
+        },
+        "Header length in 8-byte units, not counting the first 8 bytes.",
+    )
+}
+
+fn options_header(name: &str, doc: &str, options_doc: &str) -> LayerDesc {
+    LayerDesc {
+        name: name.into(),
+        doc: doc.into(),
+        fields: vec![
+            uint("next_header", 8, NEXT_HEADER_DOC),
+            ext_len(),
+            FieldDesc {
+                name: "options".into(),
+                kind: FieldKind::Options {
+                    len: LenSpec::FromField {
+                        field: "hdr_ext_len".into(),
+                        unit: 8,
+                        minus: -6,
+                    },
+                    format: OptionFormat {
+                        single_byte: vec![0],
+                        end: None,
+                        len_includes_header: false,
+                    },
+                },
+                computed: None,
+                doc: format!(
+                    "{options_doc} Lengths count data bytes only. The header must stay a \
+                     multiple of 8 bytes, so pad with Pad1/PadN or pin hdr_ext_len."
+                ),
+            },
+        ],
+        next: Some(ipv6_next(&[])),
+    }
+}
+
+/// Dispatch on `next_header`, shared by the fixed header and every extension header.
+fn ipv6_next(require_zero: &[&str]) -> Dispatch {
+    Dispatch {
+        field: "next_header".into(),
+        table: vec![
+            entry(ip_proto::HOPOPTS, "ipv6_hop"),
+            entry(ip_proto::ROUTING, "ipv6_route"),
+            entry(ip_proto::FRAGMENT, "ipv6_frag"),
+            entry(ip_proto::DSTOPTS, "ipv6_dst"),
+            entry(ip_proto::ICMPV6, "icmpv6"),
+            entry(ip_proto::TCP, "tcp"),
+            entry(ip_proto::UDP, "udp"),
+            entry(ip_proto::IPIP, "ipv4"),
+            entry(ip_proto::IPV6, "ipv6"),
+            entry(ip_proto::GRE, "gre"),
+            entry(ip_proto::SCTP, "sctp"),
+            entry(ip_proto::AH, "ah"),
+            entry(ip_proto::ESP, "esp"),
+        ],
+        default: None,
+        require_zero: require_zero.iter().map(|f| (*f).into()).collect(),
     }
 }
 

@@ -225,30 +225,74 @@ pub(crate) struct Pseudo<'a> {
 pub(crate) fn context(outer: &[Layer]) -> Ctx<'_> {
     Ctx {
         pseudo: pseudo_from(outer),
-        fragment: outer
-            .iter()
-            .any(|l| l.kind == "ipv4" && field_uint(l, "mf") != 0),
+        fragment: outer.iter().any(|l| {
+            (l.kind == "ipv4" && field_uint(l, "mf") != 0)
+                || (l.kind == "ipv6_frag" && field_uint(l, "m") != 0)
+        }),
     }
 }
 
-/// Addresses from the nearest enclosing `ipv4` or `ipv6` layer. An unfinished IPv4 source route
-/// puts the final destination in the option, not in `dst` (RFC 9293 §3.1).
+/// Addresses from the nearest enclosing `ipv4` or `ipv6` layer. The destination is the final one
+/// (RFC 9293 §3.1, RFC 8200 §8.1): from an unfinished IPv4 source route option, or from an IPv6
+/// routing header with segments left, rather than the next hop in `dst`.
 fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
-    let ip = outer
+    let mut home_src = None;
+    let mut route_dst: Option<&[u8]> = None;
+    for l in outer.iter().rev() {
+        match l.kind.as_str() {
+            "ipv6_dst" if home_src.is_none() => {
+                home_src = ipv6_home_address(l);
+            }
+            "ipv6_route" if route_dst.is_none() && field_uint(l, "segments_left") != 0 => {
+                route_dst = field_bytes(l, "data")
+                    .and_then(|d| ipv6_route_final(field_uint(l, "routing_type"), d));
+            }
+            "ipv4" => {
+                return Some(Pseudo {
+                    src: field_bytes(l, "src")?,
+                    dst: ipv4_source_route_final(l).or_else(|| field_bytes(l, "dst"))?,
+                    v6: false,
+                })
+            }
+            "ipv6" => {
+                return Some(Pseudo {
+                    src: home_src.or_else(|| field_bytes(l, "src"))?,
+                    dst: route_dst.or_else(|| field_bytes(l, "dst"))?,
+                    v6: true,
+                })
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Mobile IPv6 computes upper-layer checksums before replacing the home address with
+/// the care-of address (RFC 6275 §11.3.1). Ignore malformed Home Address options.
+fn ipv6_home_address(layer: &Layer) -> Option<&[u8]> {
+    let options = layer
+        .fields
         .iter()
-        .rev()
-        .find(|l| l.kind == "ipv4" || l.kind == "ipv6")?;
-    let v6 = ip.kind == "ipv6";
-    let dst = if v6 {
-        None
-    } else {
-        ipv4_source_route_final(ip)
-    };
-    Some(Pseudo {
-        src: field_bytes(ip, "src")?,
-        dst: dst.or_else(|| field_bytes(ip, "dst"))?,
-        v6,
-    })
+        .find(|f| f.name == "options")?
+        .value
+        .as_options()?;
+    let home = options.items.iter().find(|item| item.kind == 201)?;
+    let addr = &home.data.as_ref()?.0;
+    (home.len.unwrap_or(16) == 16 && addr.len() == 16).then_some(addr)
+}
+
+/// Where an IPv6 routing header with segments left will finally deliver, from its type-specific
+/// data. `None` for types whose layout isn't known; `dst` is used then.
+fn ipv6_route_final(routing_type: u64, data: &[u8]) -> Option<&[u8]> {
+    match routing_type {
+        // Type 0 (deprecated) and type 2 (Mobile IPv6): 4 reserved bytes, then addresses; the
+        // last one is the final destination.
+        0 | 2 if data.len() >= 20 && (data.len() - 4) % 16 == 0 => Some(&data[data.len() - 16..]),
+        // Type 4, segment routing (RFC 8754): last entry, flags, tag, then the segment list in
+        // reverse order, so segment 0 is the final destination.
+        4 if data.len() >= 20 => Some(&data[4..20]),
+        _ => None,
+    }
 }
 
 /// The final destination of an unfinished loose or strict source route (option 131 or 137): the

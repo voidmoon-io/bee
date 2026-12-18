@@ -66,16 +66,41 @@ pub struct OptionFormat {
     /// A kind that ends the list. The bytes after it are padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u8>,
-    /// Whether the length byte counts the kind and length bytes too (IPv4, TCP) or only the data
-    /// (IPv6).
+    /// Whether the length byte counts the kind and length bytes too (IPv4, TCP, NDP) or only the
+    /// data (IPv6 extension headers).
     pub len_includes_header: bool,
+    /// Bytes per unit of the length byte: 1 for IPv4, TCP and IPv6 options; 8 for NDP options.
+    #[serde(default = "one_u8")]
+    pub len_unit: u8,
+}
+
+fn one_u8() -> u8 {
+    1
 }
 
 impl OptionFormat {
-    /// The length byte an option with `data_len` bytes of data should carry, if it fits.
+    fn header(&self) -> usize {
+        if self.len_includes_header {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// The length byte an option with `data_len` bytes of data should carry, if one can say it.
     pub(crate) fn len_for(&self, data_len: usize) -> Option<u8> {
-        let header = if self.len_includes_header { 2 } else { 0 };
-        u8::try_from(data_len + header).ok()
+        let total = data_len + self.header();
+        let unit = usize::from(self.len_unit.max(1));
+        if total % unit != 0 {
+            return None;
+        }
+        u8::try_from(total / unit).ok()
+    }
+
+    /// How many data bytes a length byte of `len` declares. `None` when it is too short to cover
+    /// the kind and length bytes themselves.
+    pub(crate) fn data_len(&self, len: u8) -> Option<usize> {
+        (usize::from(len) * usize::from(self.len_unit.max(1))).checked_sub(self.header())
     }
 }
 
@@ -153,6 +178,9 @@ pub enum ChecksumAlgo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dispatch {
+    /// The uint field whose value selects the next layer. Empty only with an empty `table`: the
+    /// next layer is then always `default` (an ICMP error's quoted packet).
+    #[serde(default)]
     pub field: String,
     pub table: Vec<DispatchEntry>,
     /// The layer used when no entry matches. `None` means `raw`.
@@ -162,6 +190,30 @@ pub struct Dispatch {
     /// lists `frag_offset`, because a later fragment carries no next-layer header.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub require_zero: Vec<String>,
+    /// Whether the payload handed to the next layer can be only part of what that layer
+    /// describes. Then inner lengths and checksums that cover a payload can't be judged: dissect
+    /// keeps them as sent (`preserve_stale`) and build asks for a pin.
+    #[serde(default, skip_serializing_if = "Partial::is_complete")]
+    pub partial: Partial,
+}
+
+/// How complete a layer's payload is. See [`Dispatch::partial`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Partial {
+    /// The payload is everything the inner layers describe.
+    #[default]
+    Complete,
+    /// Always a possibly truncated quotation: the invoking packet in an ICMP error.
+    Quoted,
+    /// Partial when any of these uint fields is nonzero: a fragment's more-fragments flag.
+    WhenNonzero(Vec<String>),
+}
+
+impl Partial {
+    pub fn is_complete(&self) -> bool {
+        *self == Partial::Complete
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +304,9 @@ impl LayerDesc {
                         ));
                     }
                     if let FieldKind::Options { format, .. } = &f.kind {
+                        if format.len_unit == 0 {
+                            return Err(field_err(&f.name, "len_unit must be > 0".into()));
+                        }
                         if let Some(end) = format.end {
                             if !format.single_byte.contains(&end) {
                                 return Err(field_err(
@@ -342,7 +397,20 @@ impl LayerDesc {
         }
 
         if let Some(d) = &self.next {
-            for name in std::iter::once(&d.field).chain(&d.require_zero) {
+            let partial_fields: &[String] = match &d.partial {
+                Partial::WhenNonzero(fields) => fields,
+                _ => &[],
+            };
+            if d.field.is_empty() && !d.table.is_empty() {
+                return Err(layer_err(
+                    "a dispatch table needs a field to match on".into(),
+                ));
+            }
+            for name in std::iter::once(&d.field)
+                .filter(|f| !f.is_empty())
+                .chain(&d.require_zero)
+                .chain(partial_fields)
+            {
                 match self.field(name) {
                     Some(f) if matches!(f.kind, FieldKind::Uint { .. }) => {}
                     _ => {

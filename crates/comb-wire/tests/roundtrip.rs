@@ -4,7 +4,8 @@
 
 use comb_wire::{
     Anomaly, ChecksumAlgo, DescError, Dispatch, DispatchEntry, DissectOptions, FieldDesc,
-    FieldKind, FieldState, LayerDesc, LenSpec, Packet, Registry, Relation, Scope, SliceBy, Value,
+    FieldKind, FieldState, LayerDesc, LenSpec, Packet, Partial, Registry, Relation, Scope, SliceBy,
+    Value,
 };
 use proptest::prelude::*;
 
@@ -78,6 +79,7 @@ fn toy() -> LayerDesc {
             ],
             default: None,
             require_zero: Vec::new(),
+            partial: Partial::Complete,
         }),
     }
 }

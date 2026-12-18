@@ -1,14 +1,16 @@
-//! Built-in layer descriptors (MOON-403, MOON-404, MOON-405, MOON-407). Each one is only data: dissect, build, schema
-//! and round-trip tests all come from the shared engine.
+//! Built-in layer descriptors (MOON-403..407; ICMP in [`icmp`]). Each one is only data: dissect, build, schema and
+//! round-trip tests all come from the shared engine.
 //!
-//! Dispatch tables name layers that are not built in yet (`ipv6`, `icmp`, `tcp`, `udp`, …). Until
+//! Dispatch tables name layers that are not built in yet (`gre`, `sctp`, `ah`, `esp`, …). Until
 //! they are registered, those payloads dissect as `raw`.
 
 use crate::desc::{
     ChecksumAlgo, Dispatch, DispatchEntry, FieldDesc, FieldKind, LayerDesc, LenSpec, OptionFormat,
-    Relation, Scope,
+    Partial, Relation, Scope,
 };
 use crate::registry::Registry;
+
+pub mod icmp;
 
 /// EtherType values Wire dispatches on.
 pub mod ethertype {
@@ -60,7 +62,10 @@ impl Registry {
             ipv6_dst(),
             udp(),
             tcp(),
-        ] {
+        ]
+        .into_iter()
+        .chain(icmp::all())
+        {
             r.register(desc).expect("built-in layers are valid");
         }
         r
@@ -215,6 +220,7 @@ pub fn ipv4() -> LayerDesc {
                         single_byte: vec![0, 1],
                         end: Some(0),
                         len_includes_header: true,
+                        len_unit: 1,
                     },
                 },
                 computed: None,
@@ -238,6 +244,7 @@ pub fn ipv4() -> LayerDesc {
             ],
             default: None,
             require_zero: vec!["frag_offset".into()],
+            partial: Partial::WhenNonzero(vec!["mf".into()]),
         }),
     }
 }
@@ -273,7 +280,7 @@ pub fn ipv6() -> LayerDesc {
                 "Destination address (the next hop when a routing header is present).",
             ),
         ],
-        next: Some(ipv6_next(&[])),
+        next: Some(ipv6_next(&[], Partial::Complete)),
     }
 }
 
@@ -326,7 +333,7 @@ pub fn ipv6_route() -> LayerDesc {
                     .into(),
             },
         ],
-        next: Some(ipv6_next(&[])),
+        next: Some(ipv6_next(&[], Partial::Complete)),
     }
 }
 
@@ -347,7 +354,10 @@ pub fn ipv6_frag() -> LayerDesc {
                 "Identification, shared by the fragments of one packet.",
             ),
         ],
-        next: Some(ipv6_next(&["frag_offset"])),
+        next: Some(ipv6_next(
+            &["frag_offset"],
+            Partial::WhenNonzero(vec!["m".into()]),
+        )),
     }
 }
 
@@ -387,6 +397,7 @@ fn options_header(name: &str, doc: &str, options_doc: &str) -> LayerDesc {
                         single_byte: vec![0],
                         end: None,
                         len_includes_header: false,
+                        len_unit: 1,
                     },
                 },
                 computed: None,
@@ -396,12 +407,12 @@ fn options_header(name: &str, doc: &str, options_doc: &str) -> LayerDesc {
                 ),
             },
         ],
-        next: Some(ipv6_next(&[])),
+        next: Some(ipv6_next(&[], Partial::Complete)),
     }
 }
 
 /// Dispatch on `next_header`, shared by the fixed header and every extension header.
-fn ipv6_next(require_zero: &[&str]) -> Dispatch {
+fn ipv6_next(require_zero: &[&str], partial: Partial) -> Dispatch {
     Dispatch {
         field: "next_header".into(),
         table: vec![
@@ -421,6 +432,7 @@ fn ipv6_next(require_zero: &[&str]) -> Dispatch {
         ],
         default: None,
         require_zero: require_zero.iter().map(|f| (*f).into()).collect(),
+        partial,
     }
 }
 
@@ -522,6 +534,7 @@ pub fn tcp() -> LayerDesc {
                         single_byte: vec![0, 1],
                         end: Some(0),
                         len_includes_header: true,
+                        len_unit: 1,
                     },
                 },
                 computed: None,
@@ -549,6 +562,7 @@ fn ethertype_dispatch() -> Dispatch {
         ],
         default: None,
         require_zero: Vec::new(),
+        partial: Partial::Complete,
     }
 }
 

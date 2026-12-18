@@ -31,6 +31,7 @@ fn ipv6_style() -> Registry {
             single_byte: vec![0],
             end: None,
             len_includes_header: false,
+            len_unit: 1,
         },
         LenSpec::Rest,
     )
@@ -117,6 +118,7 @@ fn len_without_data_is_two_bytes() {
             single_byte: vec![0, 1],
             end: Some(0),
             len_includes_header: true,
+            len_unit: 1,
         },
         LenSpec::Rest,
     );
@@ -144,6 +146,7 @@ fn registry_set_checks_fixed_options_length() {
             single_byte: vec![1],
             end: None,
             len_includes_header: true,
+            len_unit: 1,
         },
         LenSpec::Fixed(4),
     );
@@ -195,4 +198,63 @@ fn bad_ihl_blames_each_field_once() {
         })
         .collect();
     assert_eq!(fields, ["options", "ihl"]);
+}
+
+#[test]
+fn new_descriptor_rules_are_validated() {
+    use comb_wire::{Dispatch, DispatchEntry, Partial};
+    let base = |format: OptionFormat, next: Option<Dispatch>| LayerDesc {
+        name: "x".into(),
+        doc: String::new(),
+        next,
+        fields: vec![FieldDesc {
+            name: "list".into(),
+            kind: FieldKind::Options {
+                len: LenSpec::Rest,
+                format,
+            },
+            computed: None,
+            doc: String::new(),
+        }],
+    };
+    let fmt = |len_unit| OptionFormat {
+        single_byte: vec![],
+        end: None,
+        len_includes_header: true,
+        len_unit,
+    };
+    assert!(base(fmt(0), None).validate().is_err(), "len_unit 0");
+    assert!(base(fmt(8), None).validate().is_ok());
+
+    let dispatch = |field: &str, table: Vec<DispatchEntry>, partial| Dispatch {
+        field: field.into(),
+        table,
+        default: Some("raw".into()),
+        require_zero: vec![],
+        partial,
+    };
+    let entry = DispatchEntry {
+        value: 1,
+        layer: "y".into(),
+    };
+    // A fieldless dispatch must have an empty table.
+    assert!(base(fmt(1), Some(dispatch("", vec![], Partial::Quoted)))
+        .validate()
+        .is_ok());
+    assert!(
+        base(fmt(1), Some(dispatch("", vec![entry], Partial::Complete)))
+            .validate()
+            .is_err()
+    );
+    // Partial fields must be uint fields of the layer.
+    assert!(base(
+        fmt(1),
+        Some(dispatch(
+            "",
+            vec![],
+            Partial::WhenNonzero(vec!["list".into()])
+        ))
+    )
+    .validate()
+    .is_err());
 }

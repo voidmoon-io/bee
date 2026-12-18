@@ -1166,6 +1166,7 @@ dependencies = [
  "bee-script",
  "clap",
  "comb",
+ "comb-wire",
  "libc",
  "serde_json",
  "tempfile",

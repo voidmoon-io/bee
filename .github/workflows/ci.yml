@@ -119,9 +119,19 @@ jobs:
         run: mbx settings set linker.default mold@3.0.0
       - name: build (workspace)
         run: mbx build --workspace --locked
+      - name: Allow unprivileged user namespaces
+        # The Wire lab tests (crates/comb-cli/tests/wire_lab.rs) build a lab in a user and network
+        # namespace of their own. Ubuntu runners restrict that through AppArmor by default.
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: test (workspace, default features)
         # No ANTHROPIC_API_KEY is set, so the live-provider smoke test self-skips (it only runs when
         # the key is present). Everything else is offline (MockModel + host sandbox).
+        # WIRE_LAB_REQUIRED makes the Wire lab tests fail, not skip, if they cannot build a lab.
+        env:
+          WIRE_LAB_REQUIRED: "1"
         run: mbx nextest run --workspace --locked
       - name: test (headless)
         run: mbx nextest run --no-default-features --locked

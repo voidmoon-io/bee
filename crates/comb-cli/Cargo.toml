@@ -26,6 +26,8 @@ libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+comb-wire = { path = "../comb-wire" }
+tokio = { workspace = true, features = ["macros", "rt", "time", "process", "io-util"] }
 
 [lints]
 workspace = true

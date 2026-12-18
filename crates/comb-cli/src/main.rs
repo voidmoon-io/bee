@@ -92,12 +92,30 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// The process that owns a Wire lab's namespaces. Spawned by a lab; not run by hand.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    LabHolder {
+        #[arg(long)]
+        profile: String,
+    },
+    /// The Wire worker. Spawned by a lab, inside its namespaces; not run by hand.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    WireWorker {
+        #[arg(long)]
+        session: String,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Worker { session } => comb::worker::run(&session),
+        #[cfg(target_os = "linux")]
+        Cmd::LabHolder { profile } => comb::wire::lab::holder_main(&profile),
+        #[cfg(target_os = "linux")]
+        Cmd::WireWorker { session } => comb::wire::worker::run(&session),
         Cmd::Script {
             project,
             policy,

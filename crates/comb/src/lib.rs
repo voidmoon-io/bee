@@ -26,4 +26,6 @@ pub mod query;
 pub mod sidecar;
 pub mod slice;
 pub mod store;
+#[cfg(target_os = "linux")]
+pub mod wire;
 pub mod worker;

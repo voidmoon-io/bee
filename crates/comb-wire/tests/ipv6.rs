@@ -256,3 +256,45 @@ proptest! {
         prop_assert_eq!(r.build(&back).unwrap(), f);
     }
 }
+
+#[test]
+fn forty_destination_options_headers() {
+    // Each: next 60 (another one), hdr_ext_len 0, PadN with 4 bytes. The last points at UDP.
+    let mut ext = Vec::new();
+    for i in 0..40 {
+        ext.extend([if i == 39 { 17 } else { 60 }, 0, 1, 4, 0, 0, 0, 0]);
+    }
+    let f = frame(60, 2, &ext);
+    let r = Registry::standard();
+
+    // The default depth limit (32) stops early and keeps the rest as raw, still byte-exact.
+    let pkt = r.dissect("ipv6", &f, &DissectOptions::default());
+    assert_eq!(pkt.layers.len(), 32);
+    assert!(matches!(
+        pkt.layers[31].anomalies[..],
+        [Anomaly::DepthLimit { max: 32 }]
+    ));
+    assert_eq!(r.build(&pkt).unwrap(), f);
+
+    // With room for the whole chain, UDP is reached and its checksum still holds.
+    let deep = DissectOptions {
+        max_layers: 64,
+        ..DissectOptions::default()
+    };
+    let pkt = r.dissect("ipv6", &f, &deep);
+    assert_eq!(pkt.layers.len(), 1 + 40 + 2);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_eq!(uint(&pkt, "udp.checksum"), 0xbce8);
+    assert_eq!(r.build(&pkt).unwrap(), f);
+}
+
+#[test]
+fn srh_with_more_segments_left_than_segments() {
+    // segments_left 9 with two segments: still uses segment 0 as the final destination, and the
+    // frame round-trips.
+    let f = frame(43, 3, &srh(9));
+    let pkt = dissect(&f);
+    assert_eq!(uint(&pkt, "ipv6_route.segments_left"), 9);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_exact(&pkt, &f);
+}

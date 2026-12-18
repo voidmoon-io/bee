@@ -1,0 +1,692 @@
+//! Structure-aware mutation operators (MOON-408).
+//!
+//! Each operator is a typed edit addressed by path, so a model can read, write and replay it. A
+//! field path is `layer.field` or `layer[n].field`, as in [`Packet::field`]. A layer path is `layer`
+//! or `layer[n]`. Operators edit a dissected [`Packet`]. The few that work on wire bytes
+//! (`truncate` on a layer, `slice`) build the packet first, with the case's fixup policy, and
+//! dissect the result again.
+
+use serde::{Deserialize, Serialize};
+
+use crate::bits::{mask, read_bits};
+use crate::case::Fixup;
+use crate::desc::{FieldKind, Relation};
+use crate::dissect::DissectOptions;
+use crate::registry::{Registry, RAW_LAYER};
+use crate::tree::{Field, FieldState, Layer, Packet, PathError};
+use crate::value::{Hex, OptionItem, Value};
+
+/// Most layers an edited packet may hold.
+pub const MAX_TREE_LAYERS: usize = 256;
+/// Most copies a `repeat` may make.
+pub const MAX_REPEAT: usize = 4096;
+/// Longest frame an operator may produce.
+pub const MAX_FRAME_LEN: usize = 256 * 1024;
+
+/// One mutation operator. In JSON: `{"op": "pin", "path": "ipv4.total_len", "delta": 16}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Op {
+    /// Write a value. On a computed field this pins it.
+    Set { path: String, value: Value },
+    /// Pin a computed uint field: to `value`, or to `delta` away from what fixup would compute.
+    Pin {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta: Option<i64>,
+    },
+    /// Return a computed field to being filled in at build time.
+    Auto { path: String },
+    /// Keep a computed field's current value even if what it covers changes, without calling it a
+    /// lie (`preserve_stale`).
+    Stale { path: String },
+    /// XOR a uint field with `mask`, or byte `at` of a bytes field with `mask` (at most `0xff`).
+    FlipBits {
+        path: String,
+        mask: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
+    },
+    /// Set a uint field to an edge value for its width.
+    Boundary { path: String, edge: Edge },
+    /// Append bytes: to a bytes field, or with a layer path, to that layer's trailer (bytes after
+    /// its declared end).
+    Extend { path: String, bytes: Hex },
+    /// Keep the first `keep` bytes: of a bytes field, or with a layer path, of that layer on the
+    /// wire. The frame is cut there and dissected again, so lengths that covered the lost bytes
+    /// become lies.
+    Truncate { path: String, keep: usize },
+    /// Make `times` copies in all: of the layer at a layer path (relinking next-layer fields), or
+    /// of option `index` of an options field.
+    Repeat {
+        path: String,
+        times: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    /// Rebuild an options field from its items in this order. Indices may repeat or be left out.
+    Reorder { path: String, order: Vec<usize> },
+    /// Edit option `index` of an options field. `len` pins its length byte.
+    SetOption {
+        path: String,
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        len: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Hex>,
+    },
+    /// Remove a layer, relinking the one before it to the one after.
+    DropLayer { path: String },
+    /// Insert a whole layer (from another case, or written by hand) after the layer at `after`,
+    /// relinking both neighbours.
+    Splice { after: String, layer: Layer },
+    /// Replace everything after the layer at `path` with `len` bytes of its built payload,
+    /// starting at `start`: one fragment's worth.
+    Slice {
+        path: String,
+        start: usize,
+        len: usize,
+    },
+}
+
+/// Edge values for a uint field of width `w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Zero,
+    One,
+    /// All ones.
+    Max,
+    MaxMinusOne,
+    /// Only the top bit: the sign bit if read as signed.
+    Msb,
+    MsbMinusOne,
+    MsbPlusOne,
+}
+
+impl Edge {
+    pub const ALL: [Edge; 7] = [
+        Edge::Zero,
+        Edge::One,
+        Edge::Max,
+        Edge::MaxMinusOne,
+        Edge::Msb,
+        Edge::MsbMinusOne,
+        Edge::MsbPlusOne,
+    ];
+
+    /// This edge for a field of `bits` bits.
+    pub fn value(self, bits: u32) -> u64 {
+        let max = mask(bits);
+        let msb = 1u64 << (bits.clamp(1, 64) - 1);
+        match self {
+            Edge::Zero => 0,
+            Edge::One => 1 & max,
+            Edge::Max => max,
+            Edge::MaxMinusOne => max.saturating_sub(1),
+            Edge::Msb => msb,
+            Edge::MsbMinusOne => msb - 1,
+            Edge::MsbPlusOne => (msb + 1) & max,
+        }
+    }
+}
+
+impl Op {
+    /// The operator's name, as in its JSON `op` key.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Set { .. } => "set",
+            Op::Pin { .. } => "pin",
+            Op::Auto { .. } => "auto",
+            Op::Stale { .. } => "stale",
+            Op::FlipBits { .. } => "flip_bits",
+            Op::Boundary { .. } => "boundary",
+            Op::Extend { .. } => "extend",
+            Op::Truncate { .. } => "truncate",
+            Op::Repeat { .. } => "repeat",
+            Op::Reorder { .. } => "reorder",
+            Op::SetOption { .. } => "set_option",
+            Op::DropLayer { .. } => "drop_layer",
+            Op::Splice { .. } => "splice",
+            Op::Slice { .. } => "slice",
+        }
+    }
+
+    /// The path the operator edits.
+    pub fn path(&self) -> &str {
+        match self {
+            Op::Set { path, .. }
+            | Op::Pin { path, .. }
+            | Op::Auto { path }
+            | Op::Stale { path }
+            | Op::FlipBits { path, .. }
+            | Op::Boundary { path, .. }
+            | Op::Extend { path, .. }
+            | Op::Truncate { path, .. }
+            | Op::Repeat { path, .. }
+            | Op::Reorder { path, .. }
+            | Op::SetOption { path, .. }
+            | Op::DropLayer { path }
+            | Op::Slice { path, .. } => path,
+            Op::Splice { after, .. } => after,
+        }
+    }
+}
+
+/// An operator with why it was applied and where it came from.
+///
+/// In JSON the operator's own keys sit beside `reason` and `from`:
+/// `{"op": "repeat", "path": "ipv6_dst", "times": 8, "reason": "...", "from": "chain_depth"}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpEntry {
+    pub op: Op,
+    /// Why, in words a person or model can check.
+    pub reason: Option<String>,
+    /// The strategy or parent case it came from.
+    pub from: Option<String>,
+}
+
+impl OpEntry {
+    pub fn new(op: Op) -> Self {
+        Self {
+            op,
+            reason: None,
+            from: None,
+        }
+    }
+
+    pub fn because(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    pub fn from(mut self, from: impl Into<String>) -> Self {
+        self.from = Some(from.into());
+        self
+    }
+}
+
+impl Serialize for OpEntry {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let serde_json::Value::Object(mut map) =
+            serde_json::to_value(&self.op).map_err(S::Error::custom)?
+        else {
+            return Err(S::Error::custom("an operator serializes as an object"));
+        };
+        if let Some(r) = &self.reason {
+            map.insert("reason".into(), r.clone().into());
+        }
+        if let Some(f) = &self.from {
+            map.insert("from".into(), f.clone().into());
+        }
+        map.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for OpEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        let text = |v: Option<serde_json::Value>, key: &str| -> Result<Option<String>, D::Error> {
+            match v {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s)),
+                Some(_) => Err(D::Error::custom(format!("`{key}` must be a string"))),
+            }
+        };
+        let reason = text(map.remove("reason"), "reason")?;
+        let from = text(map.remove("from"), "from")?;
+        let op = Op::deserialize(serde_json::Value::Object(map)).map_err(D::Error::custom)?;
+        Ok(Self { op, reason, from })
+    }
+}
+
+/// Why an operator could not be applied. Every message names what to fix.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpError {
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error("`{path}`: {msg}")]
+    Invalid { path: String, msg: String },
+    #[error("building the frame for `{path}` failed: {msg}")]
+    Build { path: String, msg: String },
+}
+
+fn invalid(path: &str, msg: impl Into<String>) -> OpError {
+    OpError::Invalid {
+        path: path.to_string(),
+        msg: msg.into(),
+    }
+}
+
+/// Apply one operator to `pkt`. `fixup` and `opts` are used by the operators that build and
+/// dissect again.
+pub fn apply(
+    reg: &Registry,
+    pkt: &mut Packet,
+    op: &Op,
+    fixup: Fixup,
+    opts: &DissectOptions,
+) -> Result<(), OpError> {
+    match op {
+        Op::Set { path, value } => reg.set(pkt, path, value.clone())?,
+        Op::Pin { path, value, delta } => {
+            let (li, fi) = pkt.resolve(path)?;
+            if computed(reg, &pkt.layers[li], fi).is_none() {
+                return Err(PathError::NotComputed(path.clone()).into());
+            }
+            let v = match (value, delta) {
+                (Some(v), None) => *v,
+                (None, Some(d)) => {
+                    let correct = correct_value(reg, pkt, li, fi).map_err(|m| invalid(path, m))?;
+                    let bits = pkt.layers[li].fields[fi].bit_len;
+                    (correct as i128 + *d as i128).rem_euclid(1i128 << bits) as u64
+                }
+                _ => return Err(invalid(path, "give exactly one of `value` and `delta`")),
+            };
+            reg.set(pkt, path, Value::Uint(v))?;
+        }
+        Op::Auto { path } => pkt.auto(path)?,
+        Op::Stale { path } => {
+            let (li, fi) = pkt.resolve(path)?;
+            let f = &mut pkt.layers[li].fields[fi];
+            if f.state == FieldState::Plain {
+                return Err(PathError::NotComputed(path.clone()).into());
+            }
+            f.state = FieldState::PreserveStale;
+            f.expected = None;
+        }
+        Op::FlipBits { path, mask: m, at } => {
+            let f = pkt.field(path)?;
+            let value = match (&f.value, at) {
+                (Value::Uint(v), None) => {
+                    if *m > mask(f.bit_len) {
+                        return Err(invalid(
+                            path,
+                            format!("mask {m:#x} is wider than {} bits", f.bit_len),
+                        ));
+                    }
+                    Value::Uint(v ^ m)
+                }
+                (Value::Bytes(b), Some(at)) => {
+                    let mut b = b.clone();
+                    let byte = b.get_mut(*at).ok_or_else(|| {
+                        invalid(
+                            path,
+                            format!("byte {at} is past the field's {} bytes", f.bit_len / 8),
+                        )
+                    })?;
+                    *byte ^= u8::try_from(*m)
+                        .map_err(|_| invalid(path, "a bytes field takes a mask of at most 0xff"))?;
+                    Value::Bytes(b)
+                }
+                (Value::Uint(_), Some(_)) => {
+                    return Err(invalid(path, "`at` is only for bytes fields"))
+                }
+                (Value::Bytes(_), None) => {
+                    return Err(invalid(path, "a bytes field needs `at`, the byte to flip"))
+                }
+                (Value::Options(_), _) => {
+                    return Err(invalid(path, "use set_option to edit an options field"))
+                }
+            };
+            reg.set(pkt, path, value)?;
+        }
+        Op::Boundary { path, edge } => {
+            let f = pkt.field(path)?;
+            if !matches!(f.value, Value::Uint(_)) {
+                return Err(invalid(path, "boundary is for uint fields"));
+            }
+            let v = edge.value(f.bit_len);
+            reg.set(pkt, path, Value::Uint(v))?;
+        }
+        Op::Extend { path, bytes } => {
+            if path.contains('.') {
+                let f = pkt.field(path)?;
+                let Value::Bytes(b) = &f.value else {
+                    return Err(invalid(path, "extend takes a bytes field or a layer"));
+                };
+                let mut b = b.clone();
+                b.extend_from_slice(&bytes.0);
+                reg.set(pkt, path, Value::Bytes(b))?;
+            } else {
+                let li = pkt.layer_index(path)?;
+                pkt.layers[li]
+                    .trailer
+                    .get_or_insert_with(Hex::default)
+                    .0
+                    .extend_from_slice(&bytes.0);
+            }
+        }
+        Op::Truncate { path, keep } => {
+            if path.contains('.') {
+                let f = pkt.field(path)?;
+                let Value::Bytes(b) = &f.value else {
+                    return Err(invalid(path, "truncate takes a bytes field or a layer"));
+                };
+                if *keep >= b.len() {
+                    return Err(invalid(
+                        path,
+                        format!("has {} bytes; nothing to cut", b.len()),
+                    ));
+                }
+                let b = b[..*keep].to_vec();
+                reg.set(pkt, path, Value::Bytes(b))?;
+            } else {
+                let li = pkt.layer_index(path)?;
+                let frame = build(reg, pkt, fixup, path)?;
+                let start = header_bytes(&pkt.layers[..li]);
+                let end = start + keep;
+                if end >= frame.len() {
+                    return Err(invalid(
+                        path,
+                        format!(
+                            "the frame has {} bytes from this layer on; nothing to cut",
+                            frame.len() - start
+                        ),
+                    ));
+                }
+                let first = pkt.layers[0].kind.clone();
+                *pkt = reg.dissect(&first, &frame[..end], opts);
+            }
+        }
+        Op::Repeat { path, times, index } => {
+            if *times == 0 || *times > MAX_REPEAT {
+                return Err(invalid(path, format!("times must be 1..={MAX_REPEAT}")));
+            }
+            match index {
+                None => {
+                    let li = pkt.layer_index(path)?;
+                    if pkt.layers.len() + times - 1 > MAX_TREE_LAYERS {
+                        return Err(invalid(
+                            path,
+                            format!("a packet may hold at most {MAX_TREE_LAYERS} layers"),
+                        ));
+                    }
+                    let mut copy = pkt.layers[li].clone();
+                    copy.anomalies.clear();
+                    for _ in 1..*times {
+                        pkt.layers.insert(li + 1, copy.clone());
+                    }
+                    for i in li..li + times {
+                        relink(reg, pkt, i);
+                    }
+                }
+                Some(i) => {
+                    let mut list = options(pkt, path)?;
+                    let item = list
+                        .items
+                        .get(*i)
+                        .cloned()
+                        .ok_or_else(|| invalid(path, format!("has no option {i}")))?;
+                    for _ in 1..*times {
+                        list.items.insert(i + 1, item.clone());
+                    }
+                    reg.set(pkt, path, Value::Options(list))?;
+                }
+            }
+        }
+        Op::Reorder { path, order } => {
+            let mut list = options(pkt, path)?;
+            if order.len() > MAX_REPEAT {
+                return Err(invalid(
+                    path,
+                    format!("order may list at most {MAX_REPEAT} items"),
+                ));
+            }
+            let items = order
+                .iter()
+                .map(|&i| {
+                    list.items
+                        .get(i)
+                        .cloned()
+                        .ok_or_else(|| invalid(path, format!("has no option {i}")))
+                })
+                .collect::<Result<Vec<OptionItem>, _>>()?;
+            list.items = items;
+            reg.set(pkt, path, Value::Options(list))?;
+        }
+        Op::SetOption {
+            path,
+            index,
+            kind,
+            len,
+            data,
+        } => {
+            let mut list = options(pkt, path)?;
+            let item = list
+                .items
+                .get_mut(*index)
+                .ok_or_else(|| invalid(path, format!("has no option {index}")))?;
+            if let Some(k) = kind {
+                item.kind = *k;
+            }
+            if let Some(d) = data {
+                item.data = Some(d.clone());
+            }
+            if let Some(l) = len {
+                item.len = Some(*l);
+            }
+            reg.set(pkt, path, Value::Options(list))?;
+        }
+        Op::DropLayer { path } => {
+            let li = pkt.layer_index(path)?;
+            if pkt.layers.len() == 1 {
+                return Err(invalid(path, "is the only layer"));
+            }
+            pkt.layers.remove(li);
+            if li > 0 {
+                relink(reg, pkt, li - 1);
+            }
+        }
+        Op::Splice { after, layer } => {
+            let li = pkt.layer_index(after)?;
+            let Some(desc) = reg.get(&layer.kind) else {
+                return Err(invalid(
+                    after,
+                    format!("`{}` is not a registered layer", layer.kind),
+                ));
+            };
+            if desc.fields.len() != layer.fields.len()
+                || desc
+                    .fields
+                    .iter()
+                    .zip(&layer.fields)
+                    .any(|(d, f)| d.name != f.name)
+            {
+                return Err(invalid(
+                    after,
+                    format!(
+                        "the spliced `{}` layer's fields don't match its descriptor",
+                        layer.kind
+                    ),
+                ));
+            }
+            if pkt.layers.len() >= MAX_TREE_LAYERS {
+                return Err(invalid(
+                    after,
+                    format!("a packet may hold at most {MAX_TREE_LAYERS} layers"),
+                ));
+            }
+            let mut layer = layer.clone();
+            measure(desc, &mut layer);
+            pkt.layers.insert(li + 1, layer);
+            relink(reg, pkt, li);
+            relink(reg, pkt, li + 1);
+        }
+        Op::Slice { path, start, len } => {
+            let li = pkt.layer_index(path)?;
+            let frame = build(reg, pkt, fixup, path)?;
+            let from = header_bytes(&pkt.layers[..=li]);
+            let trailers: usize = pkt.layers[..=li]
+                .iter()
+                .map(|l| l.trailer.as_ref().map_or(0, |t| t.0.len()))
+                .sum();
+            let payload = &frame[from..frame.len() - trailers];
+            let end = start
+                .checked_add(*len)
+                .filter(|&e| e <= payload.len())
+                .ok_or_else(|| invalid(path, format!("the payload has {} bytes", payload.len())))?;
+            let data = payload[*start..end].to_vec();
+            pkt.layers.truncate(li + 1);
+            pkt.layers.push(raw_layer(data));
+        }
+    }
+    Ok(())
+}
+
+/// Build `pkt` as the case's fixup policy says.
+pub(crate) fn build(
+    reg: &Registry,
+    pkt: &Packet,
+    fixup: Fixup,
+    path: &str,
+) -> Result<Vec<u8>, OpError> {
+    let frame = reg.build(&fixup.prepare(pkt)).map_err(|e| OpError::Build {
+        path: path.to_string(),
+        msg: e.to_string(),
+    })?;
+    if frame.len() > MAX_FRAME_LEN {
+        return Err(OpError::Build {
+            path: path.to_string(),
+            msg: format!(
+                "the frame would be {} bytes; the limit is {MAX_FRAME_LEN}",
+                frame.len()
+            ),
+        });
+    }
+    Ok(frame)
+}
+
+/// Bytes the headers of `layers` take on the wire.
+fn header_bytes(layers: &[Layer]) -> usize {
+    layers
+        .iter()
+        .flat_map(|l| &l.fields)
+        .map(|f| f.bit_len as usize)
+        .sum::<usize>()
+        / 8
+}
+
+fn computed<'a>(reg: &'a Registry, layer: &Layer, fi: usize) -> Option<&'a Relation> {
+    reg.get(&layer.kind)?.fields.get(fi)?.computed.as_ref()
+}
+
+fn options(pkt: &Packet, path: &str) -> Result<crate::value::OptionList, OpError> {
+    match &pkt.field(path)?.value {
+        Value::Options(o) => Ok(o.clone()),
+        _ => Err(invalid(path, "is not an options field")),
+    }
+}
+
+/// What fixup would write into computed field `fi` of layer `li`.
+pub(crate) fn correct_value(
+    reg: &Registry,
+    pkt: &Packet,
+    li: usize,
+    fi: usize,
+) -> Result<u64, String> {
+    let mut probe = pkt.clone();
+    let f = &mut probe.layers[li].fields[fi];
+    f.state = FieldState::Auto;
+    let bits = f.bit_len;
+    let frame = reg.build(&probe).map_err(|e| e.to_string())?;
+    let at = header_bytes(&probe.layers[..li]) * 8
+        + probe.layers[li].fields[..fi]
+            .iter()
+            .map(|f| f.bit_len as usize)
+            .sum::<usize>();
+    read_bits(&frame, at, bits).ok_or_else(|| "the field is past the built frame".to_string())
+}
+
+/// After layers move, point layer `i`'s next-layer field at the layer that now follows it.
+/// Leaves it alone when the following layer isn't in its dispatch table (`raw`, or a layer it
+/// can't name).
+fn relink(reg: &Registry, pkt: &mut Packet, i: usize) {
+    let Some(next_kind) = pkt.layers.get(i + 1).map(|l| l.kind.clone()) else {
+        return;
+    };
+    let Some(dispatch) = reg.get(&pkt.layers[i].kind).and_then(|d| d.next.as_ref()) else {
+        return;
+    };
+    if dispatch.field.is_empty() {
+        return;
+    }
+    let Some(f) = pkt.layers[i]
+        .fields
+        .iter_mut()
+        .find(|f| f.name == dispatch.field)
+    else {
+        return;
+    };
+    let current = f.value.as_uint();
+    let already = dispatch
+        .table
+        .iter()
+        .any(|e| Some(e.value) == current && e.layer == next_kind);
+    if already {
+        return;
+    }
+    if let Some(e) = dispatch.table.iter().find(|e| e.layer == next_kind) {
+        f.value = Value::Uint(e.value);
+    }
+}
+
+/// A `raw` layer holding `data`.
+pub(crate) fn raw_layer(data: Vec<u8>) -> Layer {
+    Layer {
+        kind: RAW_LAYER.to_string(),
+        fields: vec![Field {
+            name: "data".into(),
+            bit_len: (data.len() * 8) as u32,
+            value: Value::Bytes(data),
+            state: FieldState::Plain,
+            bit_offset: None,
+            expected: None,
+        }],
+        trailer: None,
+        anomalies: Vec::new(),
+    }
+}
+
+/// A fresh `kind` layer dissected from `bytes` (its header and nothing after), with every
+/// computed field auto. For building layers to splice in.
+pub fn layer_from_bytes(reg: &Registry, kind: &str, bytes: &[u8]) -> Option<Layer> {
+    let opts = DissectOptions {
+        max_layers: 2,
+        ..DissectOptions::default()
+    };
+    let mut layer = reg.dissect(kind, bytes, &opts).layers.into_iter().next()?;
+    if layer.kind != kind {
+        return None;
+    }
+    let desc = reg.get(kind)?;
+    for (fd, f) in desc.fields.iter().zip(&mut layer.fields) {
+        if fd.computed.is_some() {
+            f.state = FieldState::Auto;
+            f.expected = None;
+        }
+        f.bit_offset = None;
+    }
+    layer.anomalies.clear();
+    layer.trailer = None;
+    Some(layer)
+}
+
+/// Set each field's `bit_len` from its descriptor and value, so a hand-written layer measures
+/// the same as a dissected one.
+fn measure(desc: &crate::desc::LayerDesc, layer: &mut Layer) {
+    for (fd, f) in desc.fields.iter().zip(&mut layer.fields) {
+        f.bit_len = match (&fd.kind, &f.value) {
+            (FieldKind::Uint { bits }, _) => *bits,
+            (_, Value::Bytes(b)) => (b.len() * 8) as u32,
+            (_, Value::Options(o)) => (o.wire_len() * 8) as u32,
+            (_, Value::Uint(_)) => f.bit_len,
+        };
+    }
+}

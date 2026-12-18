@@ -25,25 +25,53 @@
 //!
 //! Algorithms for computed fields are a closed set of named built-ins ([`ChecksumAlgo`]). Layer
 //! definitions never carry code.
+//!
+//! ## Mutation (MOON-408)
+//!
+//! Fuzzing is done with typed, path-addressed operators ([`Op`]), not opaque bit flips. The
+//! operators are `set`, `pin`, `auto`, `stale`, `flip_bits`, `boundary`, `extend`, `truncate`,
+//! `repeat`, `reorder`, `set_option`, `drop_layer`, `splice` and `slice`.
+//!
+//! - **Case:** a [`Case`] is seed frames plus steps, each step sending one frame built by a list
+//!   of operators. It also records the fixup policy ([`Fixup`]) and lineage. It is JSON, and
+//!   replays byte for byte on its own.
+//! - **Strategies:** named recipes such as `length_lies`, `option_storm`, `ext_chain` and
+//!   `frag_overlap` ([`STRATEGIES`]). Each expands a seed into Cases that use the same operators
+//!   and carry a `reason` for each. The same mutation seed gives the same Cases, and [`plan`] gives
+//!   the count before anything is expanded.
+//! - **Grouping:** [`group_outcomes`] folds results into groups by (response, anomaly set), so a
+//!   model reads groups and outliers.
 
 #![forbid(unsafe_code)]
 
 mod bits;
 mod build;
+mod case;
 mod desc;
 mod dissect;
+mod group;
 pub mod layers;
+mod mutate;
 mod registry;
 mod schema;
+mod strategy;
 mod tree;
 mod value;
 
 pub use build::BuildError;
+pub use case::{
+    Case, CaseError, Fixup, Frame, Lineage, Seed, Send, Step, CASE_SCHEMA, MAX_OPS, MAX_STEPS,
+};
 pub use desc::{
     ChecksumAlgo, DescError, Dispatch, DispatchEntry, FieldDesc, FieldKind, LayerDesc, LenSpec,
     OptionFormat, Partial, Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
 };
 pub use dissect::{DissectOptions, SliceBy, DEFAULT_MAX_LAYERS};
+pub use group::{group_outcomes, Group, Outcome};
+pub use mutate::{
+    apply, layer_from_bytes, Edge, Op, OpEntry, OpError, MAX_FRAME_LEN, MAX_REPEAT, MAX_TREE_LAYERS,
+};
 pub use registry::{Registry, RAW_LAYER};
+pub use strategy::{expand, plan, Expansion, Plan, StrategyError, StrategyInfo, STRATEGIES};
 pub use tree::{Anomaly, Field, FieldState, Layer, Packet, PathError};
 pub use value::{Hex, OptionItem, OptionList, Value};

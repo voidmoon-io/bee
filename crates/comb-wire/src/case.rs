@@ -1,0 +1,331 @@
+//! The Case: Wire's unit of fuzzing work (MOON-408).
+//!
+//! A Case holds:
+//! - seed frames;
+//! - steps that each send one frame, built from a seed by an ordered list of operators;
+//! - the fixup policy;
+//! - lineage;
+//! - optionally the frames it produced.
+//!
+//! It serializes as JSON. Replaying it needs nothing else, and gives the same bytes every time.
+//!
+//! ```json
+//! {
+//!   "schema": "wire.case.v1",
+//!   "id": "case:length_lies:2f1c…",
+//!   "seeds": [{"first": "ethernet", "frame": "ffff…"}],
+//!   "steps": [{"send": {"ops": [{"op": "pin", "path": "ipv4.total_len", "delta": 1,
+//!                               "reason": "claim one byte more than was sent"}]}}],
+//!   "lineage": {"strategy": "length_lies", "mutation_seed": 7, "variant": 3}
+//! }
+//! ```
+//!
+//! Steps are a tagged list, so later step kinds fit beside `send`. Planned ones are `guest`,
+//! socket and firewall actions run by the lab's guest agent, and `expect`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dissect::{DissectOptions, SliceBy};
+use crate::mutate::{self, OpEntry, OpError};
+use crate::registry::Registry;
+use crate::tree::{FieldState, Packet};
+use crate::value::Hex;
+
+/// The schema tag every Case carries.
+pub const CASE_SCHEMA: &str = "wire.case.v1";
+/// Most steps in one Case.
+pub const MAX_STEPS: usize = 1024;
+/// Most operators in one step.
+pub const MAX_OPS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub schema: String,
+    /// `case:<strategy or manual>:<hash>`, derived from everything else by [`Case::seal`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub seeds: Vec<Seed>,
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub fixup: Fixup,
+    #[serde(default)]
+    pub lineage: Lineage,
+    /// The frames the steps produce, recorded by [`Case::seal`] and checked by [`Case::verify`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Hex>,
+}
+
+/// A frame to start from, and how to dissect it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seed {
+    /// The outermost layer (`ethernet`, or `ipv4` for a bare IP packet).
+    pub first: String,
+    pub frame: Hex,
+    #[serde(default, skip_serializing_if = "is_captured")]
+    pub slice_by: SliceBy,
+    /// Where the frame came from (`pcap:tcp#0`, a corpus name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+fn is_captured(s: &SliceBy) -> bool {
+    *s == SliceBy::Captured
+}
+
+impl Seed {
+    pub fn new(first: &str, frame: &[u8]) -> Self {
+        Self {
+            first: first.to_string(),
+            frame: Hex(frame.to_vec()),
+            slice_by: SliceBy::Captured,
+            name: None,
+        }
+    }
+
+    pub fn opts(&self) -> DissectOptions {
+        DissectOptions {
+            slice_by: self.slice_by,
+            ..DissectOptions::default()
+        }
+    }
+
+    pub fn dissect(&self, reg: &Registry) -> Packet {
+        reg.dissect(&self.first, &self.frame.0, &self.opts())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// Build one frame from a seed and send it.
+    Send(Send),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Send {
+    /// Which of the case's seeds to start from.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<OpEntry>,
+    /// Microseconds to wait after the previous step.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delay_us: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Which computed fields are filled in when a frame is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fixup {
+    /// Every `auto` field is recomputed; pinned and stale ones are written as they are.
+    #[default]
+    RecomputeUnlessPinned,
+    /// Every computed field is recomputed, pins included: the repaired version of a case.
+    RecomputeAll,
+    /// Nothing is recomputed. Computed fields keep whatever value they hold.
+    None,
+}
+
+impl Fixup {
+    /// `pkt` with field states set for this policy.
+    pub(crate) fn prepare(self, pkt: &Packet) -> Packet {
+        let mut pkt = pkt.clone();
+        for f in pkt.layers.iter_mut().flat_map(|l| &mut l.fields) {
+            f.state = match (self, f.state) {
+                (_, FieldState::Plain) => FieldState::Plain,
+                (Fixup::RecomputeUnlessPinned, s) => s,
+                (Fixup::RecomputeAll, _) => FieldState::Auto,
+                (Fixup::None, _) => FieldState::PreserveStale,
+            };
+        }
+        pkt
+    }
+}
+
+/// Where a Case came from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lineage {
+    /// The case this one was derived from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The strategy that wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_seed: Option<u64>,
+    /// Which of the strategy's planned cases this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<usize>,
+}
+
+/// One frame of a rendered Case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    pub delay_us: u64,
+}
+
+/// Why a Case could not be rendered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CaseError {
+    #[error("schema is `{0}`; expected `{CASE_SCHEMA}`")]
+    Schema(String),
+    #[error("{0}")]
+    Limit(String),
+    #[error("step {step}: seed {seed} does not exist")]
+    NoSeed { step: usize, seed: usize },
+    #[error("step {step}, op {op} (`{name}` {path}): {error}")]
+    Op {
+        step: usize,
+        op: usize,
+        name: &'static str,
+        path: String,
+        error: OpError,
+    },
+    #[error("replay differs from the recorded frames at frame {0}")]
+    Mismatch(usize),
+}
+
+impl Case {
+    /// An empty case over `seeds`.
+    pub fn new(seeds: Vec<Seed>) -> Self {
+        Self {
+            schema: CASE_SCHEMA.to_string(),
+            id: String::new(),
+            seeds,
+            steps: Vec::new(),
+            fixup: Fixup::default(),
+            lineage: Lineage::default(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// Add a step that sends seed `seed` after these operators.
+    pub fn send(mut self, seed: usize, ops: Vec<OpEntry>, delay_us: u64) -> Self {
+        self.steps.push(Step::Send(Send {
+            seed,
+            ops,
+            delay_us,
+        }));
+        self
+    }
+
+    /// The packet each `send` step builds, before fixup.
+    pub fn packets(&self, reg: &Registry) -> Result<Vec<Packet>, CaseError> {
+        if self.schema != CASE_SCHEMA {
+            return Err(CaseError::Schema(self.schema.clone()));
+        }
+        if self.steps.len() > MAX_STEPS {
+            return Err(CaseError::Limit(format!(
+                "{} steps; at most {MAX_STEPS}",
+                self.steps.len()
+            )));
+        }
+        let mut out = Vec::new();
+        for (si, step) in self.steps.iter().enumerate() {
+            let Step::Send(send) = step;
+            let seed = self.seeds.get(send.seed).ok_or(CaseError::NoSeed {
+                step: si,
+                seed: send.seed,
+            })?;
+            if send.ops.len() > MAX_OPS {
+                return Err(CaseError::Limit(format!(
+                    "step {si} has {} ops; at most {MAX_OPS}",
+                    send.ops.len()
+                )));
+            }
+            let opts = seed.opts();
+            let mut pkt = seed.dissect(reg);
+            for (oi, entry) in send.ops.iter().enumerate() {
+                mutate::apply(reg, &mut pkt, &entry.op, self.fixup, &opts).map_err(|error| {
+                    CaseError::Op {
+                        step: si,
+                        op: oi,
+                        name: entry.op.name(),
+                        path: entry.op.path().to_string(),
+                        error,
+                    }
+                })?;
+            }
+            out.push(pkt);
+        }
+        Ok(out)
+    }
+
+    /// Build every frame the case sends, in order.
+    pub fn render(&self, reg: &Registry) -> Result<Vec<Frame>, CaseError> {
+        let packets = self.packets(reg)?;
+        packets
+            .iter()
+            .zip(&self.steps)
+            .enumerate()
+            .map(|(si, (pkt, step))| {
+                let Step::Send(send) = step;
+                let bytes = mutate::build(reg, pkt, self.fixup, "frame").map_err(|error| {
+                    CaseError::Op {
+                        step: si,
+                        op: send.ops.len(),
+                        name: "build",
+                        path: String::new(),
+                        error,
+                    }
+                })?;
+                Ok(Frame {
+                    bytes,
+                    delay_us: send.delay_us,
+                })
+            })
+            .collect()
+    }
+
+    /// Render the case, record its frames, and set its id. Returns the frames.
+    pub fn seal(&mut self, reg: &Registry) -> Result<Vec<Frame>, CaseError> {
+        let frames = self.render(reg)?;
+        self.frames = frames.iter().map(|f| Hex(f.bytes.clone())).collect();
+        self.id = self.compute_id();
+        Ok(frames)
+    }
+
+    /// Render the case and check it matches the recorded frames.
+    pub fn verify(&self, reg: &Registry) -> Result<(), CaseError> {
+        let frames = self.render(reg)?;
+        if let Some(i) = (0..frames.len().max(self.frames.len()))
+            .find(|&i| frames.get(i).map(|f| &f.bytes) != self.frames.get(i).map(|h| &h.0))
+        {
+            return Err(CaseError::Mismatch(i));
+        }
+        Ok(())
+    }
+
+    /// `case:<strategy or manual>:<16 hex digits>`, a hash of the case without its id and frames.
+    pub fn compute_id(&self) -> String {
+        let mut bare = self.clone();
+        bare.id.clear();
+        bare.frames.clear();
+        let json = serde_json::to_string(&bare).expect("a case always serializes");
+        let label = self.lineage.strategy.as_deref().unwrap_or("manual");
+        format!("case:{label}:{:016x}", fnv1a(json.as_bytes()))
+    }
+}
+
+/// 64-bit FNV-1a: stable across platforms and releases, which `DefaultHasher` is not.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}

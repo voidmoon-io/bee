@@ -786,9 +786,11 @@ fn check_any(frame: &[u8]) -> Result<(), TestCaseError> {
 /// Frames etherparse rejects that comb-wire dissects without any anomaly, on purpose.
 #[derive(Debug)]
 enum Rejection {
-    /// A malformed IP Authentication Header (protocol 51). comb-wire has no AH layer yet, so the
-    /// bytes are `raw`, which never has anomalies of its own.
-    NoAuthLayer,
+    /// Something malformed in or under a protocol comb-wire has no layer for yet: AH (51),
+    /// IGMP (2) or MACsec. Its bytes are `raw`, which never has anomalies of its own.
+    NoLayer,
+    /// ICMPv4 inside IPv6 or ICMPv6 inside IPv4, too short for etherparse to read.
+    IcmpWrongFamily,
     /// A hop-by-hop header that doesn't directly follow the IPv6 header. RFC 8200 §4.1 puts it
     /// first, and Linux drops it anywhere else. comb-wire decodes extension headers in whatever
     /// order they arrive, because an out-of-order chain is a test case worth crafting. Flagging
@@ -797,14 +799,48 @@ enum Rejection {
 }
 
 impl Rejection {
-    fn classify(e: &err::packet::SliceError, _frame: &[u8], _pkt: &Packet) -> Option<Self> {
+    fn classify(e: &err::packet::SliceError, _frame: &[u8], pkt: &Packet) -> Option<Self> {
         use err::ipv6_exts::HeaderError as Ext;
         use err::packet::SliceError as E;
+        // Whatever etherparse found wrong inside a protocol comb-wire keeps as `raw`, comb-wire
+        // never looked at.
+        if let Some(why) = undecoded(pkt) {
+            return Some(why);
+        }
         match e {
-            E::Ipv4Exts(_) | E::Ipv6Exts(Ext::IpAuth(_)) => Some(Self::NoAuthLayer),
+            E::Ipv4Exts(_) | E::Ipv6Exts(Ext::IpAuth(_)) | E::Macsec(_) => Some(Self::NoLayer),
             E::Ipv6Exts(Ext::HopByHopNotAtStart) => Some(Self::HopByHopNotFirst),
             _ => None,
         }
+    }
+}
+
+/// Why the packet ends in `raw`, when that is because the layer before it names a protocol
+/// comb-wire deliberately doesn't decode.
+fn undecoded(pkt: &Packet) -> Option<Rejection> {
+    let [.., before, last] = pkt.layers.as_slice() else {
+        return None;
+    };
+    if last.kind != "raw" {
+        return None;
+    }
+    let value = |name: &str| {
+        before
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .and_then(|f| f.value.as_uint())
+    };
+    let v4 = before.kind == "ipv4";
+    let v6 = before.kind.starts_with("ipv6");
+    match (value("ethertype"), value("proto").or(value("next_header"))) {
+        // MACsec.
+        (Some(0x88e5), _) => Some(Rejection::NoLayer),
+        // AH and IGMP.
+        (_, Some(51 | 2)) if v4 || v6 => Some(Rejection::NoLayer),
+        (_, Some(1)) if v6 => Some(Rejection::IcmpWrongFamily),
+        (_, Some(58)) if v4 => Some(Rejection::IcmpWrongFamily),
+        _ => None,
     }
 }
 
@@ -823,6 +859,10 @@ enum Disagreement {
     /// declared length, takes the 0 at its word and keeps the rest as the IPv6 layer's trailer.
     /// Sliced by the captured length, the same frame reports a `LengthMismatch` on `payload_len`.
     ZeroPayloadLen,
+    /// Headers after an IPv6 fragment header with a nonzero offset. Those bytes are the middle
+    /// of a datagram, not a header (RFC 8200 §4.5), so comb-wire keeps them as `raw`. etherparse
+    /// goes on reading extension headers out of them.
+    InsideLaterFragment,
 }
 
 impl Disagreement {
@@ -841,6 +881,11 @@ impl Disagreement {
             .iter()
             .rev()
             .find(|l| l.kind == "ipv4" || l.kind == "ipv6");
+        let later_fragment =
+            i > 0 && pkt.layers[i - 1].kind == "ipv6_frag" && uint(pkt, i - 1, "frag_offset") != 0;
+        if later_fragment {
+            return Some(Self::InsideLaterFragment);
+        }
         match (t.spans[i].kind, parent.map(|l| l.kind.as_str())) {
             (k @ ("ah" | "igmp" | "macsec"), _) => Some(Self::NotImplemented(k)),
             ("icmp", Some("ipv6")) | ("icmpv6", Some("ipv4")) => Some(Self::IcmpWrongFamily),
@@ -889,6 +934,66 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
             Some((key.to_string(), bytes))
         })
         .collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let text: String = text.split_whitespace().collect();
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Found by `corrupted_corpus_frames_agree_or_explain`, in CI and in long runs: corpus frames
+/// corrupted so a header names AH, IGMP or MACsec, with bytes after it that etherparse can't
+/// read as one. comb-wire keeps those bytes as `raw` and has nothing to say about them.
+#[test]
+fn rejections_inside_undecoded_protocols_are_explained() {
+    for text in [
+        // `srh_udp6`, routing header's next header 51 (AH).
+        "33330000000100112233445586dd60000000003a2b40000000000000000000000000000000010000
+         00000000000000000000000000033304040101000000000000000000000000000000000000020000
+         000000000000000000000000000314e900350012bce868656c6c6f2077697265",
+        // `hop_frag_udp6`, hop-by-hop header's next header 2 (IGMP).
+        "33330000000100112233445586dd6000000000220040000000000000000000000000000000010000
+         00000000000000000000000000020200010400000000110000001234567814e900350012bce86865
+         6c6c6f2077697265",
+        // A VLAN frame with the EtherType changed to 0x88e5 (MACsec).
+        "ffffffffffff00112233445588e500648100a0c808004500002612344000401114910a0000010a00
+         000214e900350012a8e868656c6c6f2077697265",
+    ] {
+        let frame = unhex(text);
+        let e = SlicedPacket::from_ethernet(&frame).unwrap_err();
+        let pkt = dissect(&frame);
+        assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+        assert!(
+            matches!(
+                Rejection::classify(&e, &frame, &pkt),
+                Some(Rejection::NoLayer)
+            ),
+            "{e:?}"
+        );
+        check_any(&frame).unwrap();
+    }
+}
+
+/// Found by a long run of `corrupted_corpus_frames_agree_or_explain`: `hop_frag_udp6` with the
+/// IPv6 next header changed to 44, so the hop-by-hop bytes read as a fragment header with a
+/// nonzero offset whose own next header is 44 again.
+#[test]
+fn headers_inside_a_later_fragment_are_explained() {
+    let frame = unhex(
+        "33330000000100112233445586dd6000000000222c40000000000000000000000000000000010000
+         00000000000000000000000000022c00010400000000110000001234567814e900350012bce86865
+         6c6c6f2077697265",
+    );
+    let p = SlicedPacket::from_ethernet(&frame).unwrap();
+    let pkt = dissect(&frame);
+    assert!(agree(&frame, &p, &pkt).is_err());
+    assert!(matches!(
+        Disagreement::classify(&frame, &p, &pkt),
+        Some(Disagreement::InsideLaterFragment)
+    ));
 }
 
 #[test]

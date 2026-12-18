@@ -124,6 +124,7 @@ pub fn arp() -> LayerDesc {
             },
         },
         computed: None,
+        expect: None,
         doc: doc.into(),
     };
     LayerDesc {
@@ -159,7 +160,10 @@ pub fn ipv4() -> LayerDesc {
         name: "ipv4".into(),
         doc: "IPv4 header with options.".into(),
         fields: vec![
-            uint("version", 4, "IP version; 4."),
+            FieldDesc {
+                expect: Some(4),
+                ..uint("version", 4, "IP version; 4.")
+            },
             computed(
                 "ihl",
                 4,
@@ -224,6 +228,7 @@ pub fn ipv4() -> LayerDesc {
                     },
                 },
                 computed: None,
+                expect: None,
                 doc: "IP options: 0 end of list, 1 no-op, 7 record route, 68 timestamp, \
                       130 security, 131/137 source route, 148 router alert. The header must \
                       stay a multiple of 4 bytes, so pad the list or pin ihl."
@@ -256,7 +261,10 @@ pub fn ipv6() -> LayerDesc {
         name: "ipv6".into(),
         doc: "IPv6 fixed header.".into(),
         fields: vec![
-            uint("version", 4, "IP version; 6."),
+            FieldDesc {
+                expect: Some(6),
+                ..uint("version", 4, "IP version; 6.")
+            },
             uint("dscp", 6, "Differentiated services code point."),
             uint("ecn", 2, "Explicit congestion notification."),
             uint("flow_label", 20, "Flow label."),
@@ -328,6 +336,7 @@ pub fn ipv6_route() -> LayerDesc {
                     },
                 },
                 computed: None,
+                expect: None,
                 doc: "Type-specific data. Type 0/2: 4 reserved bytes, then addresses. Type 4: \
                       last entry, flags, tag, then the segment list (and TLVs)."
                     .into(),
@@ -401,6 +410,7 @@ fn options_header(name: &str, doc: &str, options_doc: &str) -> LayerDesc {
                     },
                 },
                 computed: None,
+                expect: None,
                 doc: format!(
                     "{options_doc} Lengths count data bytes only. The header must stay a \
                      multiple of 8 bytes, so pad with Pad1/PadN or pin hdr_ext_len."
@@ -538,6 +548,7 @@ pub fn tcp() -> LayerDesc {
                     },
                 },
                 computed: None,
+                expect: None,
                 doc: "TCP options: 0 end of list, 1 no-op, 2 MSS, 3 window scale, \
                       4 SACK permitted, 5 SACK, 8 timestamps, 19 MD5, 29 TCP-AO, 30 MPTCP, \
                       34 Fast Open. The header must stay a multiple of 4 bytes, so pad the \
@@ -578,6 +589,7 @@ fn uint(name: &str, bits: u32, doc: &str) -> FieldDesc {
         name: name.into(),
         kind: FieldKind::Uint { bits },
         computed: None,
+        expect: None,
         doc: doc.into(),
     }
 }
@@ -585,6 +597,7 @@ fn uint(name: &str, bits: u32, doc: &str) -> FieldDesc {
 fn computed(name: &str, bits: u32, rel: Relation, doc: &str) -> FieldDesc {
     FieldDesc {
         computed: Some(rel),
+        expect: None,
         ..uint(name, bits, doc)
     }
 }
@@ -596,6 +609,7 @@ fn bytes(name: &str, len: usize, doc: &str) -> FieldDesc {
             len: LenSpec::Fixed(len),
         },
         computed: None,
+        expect: None,
         doc: doc.into(),
     }
 }

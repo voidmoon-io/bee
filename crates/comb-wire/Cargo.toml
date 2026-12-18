@@ -16,6 +16,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Differential parsing only (tests/differential.rs, MOON-409): never a runtime dependency.
+etherparse = "0.21"
 
 [lints]
 workspace = true

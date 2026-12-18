@@ -277,6 +277,7 @@ pub fn mld() -> LayerDesc {
                 name: "v2".into(),
                 kind: FieldKind::Bytes { len: LenSpec::Rest },
                 computed: None,
+                expect: None,
                 doc: "MLDv2 query only: S/QRV, QQIC, number of sources, sources.".into(),
             },
         ],
@@ -295,6 +296,7 @@ pub fn mldv2_report() -> LayerDesc {
                 name: "records".into(),
                 kind: FieldKind::Bytes { len: LenSpec::Rest },
                 computed: None,
+                expect: None,
                 doc: "Multicast address records.".into(),
             },
         ],
@@ -410,6 +412,7 @@ fn ndp_options() -> FieldDesc {
             },
         },
         computed: None,
+        expect: None,
         doc: "NDP options: 1 source link-layer address, 2 target link-layer address, 3 prefix \
               information, 4 redirected header, 5 MTU, 25 RDNSS, 31 DNSSL. Lengths are in \
               8-byte units including kind and length, so each option's kind + length + data \

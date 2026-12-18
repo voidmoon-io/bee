@@ -83,6 +83,12 @@ pub enum Anomaly {
         needed: usize,
         available: usize,
     },
+    /// A field the protocol fixes to one value (an IP version) holds another.
+    UnexpectedValue {
+        field: String,
+        found: u64,
+        expected: u64,
+    },
     /// Layer nesting hit the limit; the remaining bytes were kept as `raw`.
     DepthLimit { max: usize },
     /// Option `index` of an options field needs more bytes than the field has left. It was kept
@@ -310,6 +316,7 @@ fn anomaly_kind(a: &Anomaly) -> &'static str {
         Anomaly::LengthMismatch { .. } => "length_mismatch",
         Anomaly::BadChecksum { .. } => "bad_checksum",
         Anomaly::Truncated { .. } => "truncated",
+        Anomaly::UnexpectedValue { .. } => "unexpected_value",
         Anomaly::DepthLimit { .. } => "depth_limit",
         Anomaly::OptionTruncated { .. } => "option_truncated",
     }

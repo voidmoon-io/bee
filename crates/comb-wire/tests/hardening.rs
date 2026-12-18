@@ -18,12 +18,14 @@ fn layer(bits: u32, computed: Option<Relation>, len: LenSpec) -> LayerDesc {
                 doc: String::new(),
                 kind: FieldKind::Uint { bits },
                 computed,
+                expect: None,
             },
             FieldDesc {
                 name: "b".into(),
                 doc: String::new(),
                 kind: FieldKind::Bytes { len },
                 computed: None,
+                expect: None,
             },
         ],
     }
@@ -152,4 +154,18 @@ fn registry_set_keeps_fixed_lengths() {
     ));
     r.set(&mut pkt, "x.b", Value::Bytes(vec![7])).unwrap();
     assert_eq!(r.build(&pkt).unwrap(), [0, 7]);
+}
+
+#[test]
+fn expected_values_must_fit_a_uint() {
+    let mut d = layer(8, None, LenSpec::Fixed(1));
+    d.fields[0].expect = Some(255);
+    d.validate().unwrap();
+    d.fields[0].expect = Some(256);
+    let err = d.validate().unwrap_err();
+    assert!(err.to_string().contains("wider than 8 bits"), "{err}");
+    let mut d = layer(8, None, LenSpec::Fixed(1));
+    d.fields[1].expect = Some(0);
+    let err = d.validate().unwrap_err();
+    assert!(err.to_string().contains("only uint"), "{err}");
 }

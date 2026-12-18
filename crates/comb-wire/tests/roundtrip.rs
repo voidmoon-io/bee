@@ -17,6 +17,7 @@ fn toy() -> LayerDesc {
         name: name.into(),
         kind: FieldKind::Uint { bits },
         computed,
+        expect: None,
         doc: String::new(),
     };
     LayerDesc {
@@ -62,6 +63,7 @@ fn toy() -> LayerDesc {
                     },
                 },
                 computed: None,
+                expect: None,
                 doc: String::new(),
             },
         ],

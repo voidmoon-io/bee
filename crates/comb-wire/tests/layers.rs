@@ -401,3 +401,76 @@ proptest! {
         prop_assert_eq!(&again.field("ipv4.options").unwrap().value, &Value::Options(list));
     }
 }
+
+#[test]
+fn a_named_layer_with_no_bytes_left_is_reported() {
+    // An EtherType naming IPv4, then nothing.
+    let f = hex("ffffffffffff 001122334455 0800");
+    let pkt = dissect("ethernet", &f);
+    assert_eq!(kinds(&pkt), ["ethernet", "raw"]);
+    assert!(matches!(
+        pkt.layers[1].anomalies[..],
+        [Anomaly::Truncated { ref layer, available: 0, .. }] if layer == "ipv4"
+    ));
+    assert_exact(&pkt, &f);
+
+    // A tiny first fragment (RFC 1858): MF set, offset 0, protocol UDP, and no UDP header. The
+    // IPv4 checksum is right, so the missing header is the only thing to report.
+    let mut f = hex(ETH_IPV4);
+    f.extend(hex("4500 0014 0001 2000 4011 0000 0a000001 0a000002"));
+    let mut pkt = dissect("ethernet", &f);
+    pkt.auto("ipv4.checksum").unwrap();
+    let f = Registry::standard().build(&pkt).unwrap();
+    let pkt = dissect("ethernet", &f);
+    assert_eq!(kinds(&pkt), ["ethernet", "ipv4", "raw"]);
+    let anomalies = pkt.anomalies();
+    assert!(
+        matches!(anomalies[..], [(_, Anomaly::Truncated { layer, .. })] if layer == "udp"),
+        "{anomalies:?}"
+    );
+    assert_exact(&pkt, &f);
+
+    // A bad checksum on the layer before doesn't hide it.
+    let mut bad = f.clone();
+    bad[24] ^= 0xff;
+    let anomalies = dissect("ethernet", &bad).anomalies().len();
+    assert_eq!(anomalies, 2);
+
+    // Nothing is reported where nothing was asked for: a TCP segment with no data.
+    let mut f = hex(ETH_IPV4);
+    f.extend(hex("4500 0028 0001 0000 4006 0000 0a000001 0a000002"));
+    f.extend(hex("0001 0002 00000000 00000000 5002 ffff 0000 0000"));
+    let mut pkt = dissect("ethernet", &f);
+    pkt.auto("ipv4.checksum").unwrap();
+    pkt.auto("tcp.checksum").unwrap();
+    let f = Registry::standard().build(&pkt).unwrap();
+    let pkt = dissect("ethernet", &f);
+    assert_eq!(kinds(&pkt), ["ethernet", "ipv4", "tcp"]);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+}
+
+#[test]
+fn a_wrong_ip_version_is_reported_and_kept() {
+    let mut f = hex(ETH_IPV4);
+    f.extend(ipv4_example());
+    f[14] = 0x55; // version 5, IHL 5
+    let pkt = dissect("ethernet", &f);
+    assert!(pkt.anomalies().iter().any(|(l, a)| l == "ipv4"
+        && matches!(a, Anomaly::UnexpectedValue { field, found: 5, expected: 4 } if field == "version")));
+    assert_exact(&pkt, &f);
+
+    let mut f = hex("33330000000100112233445586dd");
+    f.extend(hex("9000000000003b40"));
+    f.extend([0u8; 32]);
+    let pkt = dissect("ethernet", &f);
+    let anomalies: Vec<String> = pkt
+        .anomalies()
+        .iter()
+        .map(|(l, a)| format!("{l}: {a:?}"))
+        .collect();
+    assert_eq!(
+        anomalies,
+        [r#"ipv6: UnexpectedValue { field: "version", found: 9, expected: 6 }"#]
+    );
+    assert_exact(&pkt, &f);
+}

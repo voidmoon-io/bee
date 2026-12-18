@@ -17,6 +17,7 @@ fn registry(format: OptionFormat, len: LenSpec) -> Registry {
             name: "list".into(),
             kind: FieldKind::Options { len, format },
             computed: None,
+            expect: None,
             doc: String::new(),
         }],
     })
@@ -214,6 +215,7 @@ fn new_descriptor_rules_are_validated() {
                 format,
             },
             computed: None,
+            expect: None,
             doc: String::new(),
         }],
     };

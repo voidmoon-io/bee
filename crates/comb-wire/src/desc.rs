@@ -39,6 +39,10 @@ pub struct FieldDesc {
     /// field is filled in at build time unless pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computed: Option<Relation>,
+    /// The one value the protocol allows here (an IP version). Any other value dissects as it is,
+    /// with an `UnexpectedValue` anomaly. Only for `uint` fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc: String,
 }
@@ -282,6 +286,23 @@ impl LayerDesc {
             }
             if seen.contains(&f.name.as_str()) {
                 return Err(field_err(&f.name, "declared twice".into()));
+            }
+            if let Some(want) = f.expect {
+                match f.kind {
+                    FieldKind::Uint { bits } if bits >= 64 || want >> bits == 0 => {}
+                    FieldKind::Uint { bits } => {
+                        return Err(field_err(
+                            &f.name,
+                            format!("expects {want}, wider than {bits} bits"),
+                        ));
+                    }
+                    _ => {
+                        return Err(field_err(
+                            &f.name,
+                            "only uint fields can expect a value".into(),
+                        ))
+                    }
+                }
             }
             if variable_after_rest {
                 return Err(field_err(&f.name, "follows a `rest` field".into()));

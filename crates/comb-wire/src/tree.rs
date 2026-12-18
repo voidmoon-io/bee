@@ -106,6 +106,8 @@ pub enum Anomaly {
 pub enum PathError {
     #[error("`{0}` is not a field path; expected `layer.field` or `layer[n].field`")]
     Syntax(String),
+    #[error("`{0}` is not a layer path; expected `layer` or `layer[n]`")]
+    LayerSyntax(String),
     #[error("no layer `{layer}` (occurrence {index}) in this packet")]
     NoLayer { layer: String, index: usize },
     #[error("layer `{layer}` has no field `{field}`")]
@@ -256,6 +258,17 @@ impl Packet {
             .collect()
     }
 
+    /// The path of layer `i`: its kind, with `[n]` when the kind occurs more than once.
+    pub fn layer_path(&self, i: usize) -> String {
+        let kind = &self.layers[i].kind;
+        if self.layers.iter().filter(|l| &l.kind == kind).count() == 1 {
+            kind.clone()
+        } else {
+            let nth = self.layers[..i].iter().filter(|l| &l.kind == kind).count();
+            format!("{kind}[{nth}]")
+        }
+    }
+
     /// Path prefix of each layer: its kind, with `[n]` when the kind occurs more than once.
     fn layer_paths(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.layers.len());
@@ -268,6 +281,46 @@ impl Packet {
                 out.push(format!("{}[{nth}]", l.kind));
             }
         }
+        out
+    }
+
+    /// The index of the layer at `path` (`ipv6_dst` or `ipv6_dst[1]`).
+    pub fn layer_index(&self, path: &str) -> Result<usize, PathError> {
+        let (layer, index) = match path.split_once('[') {
+            None => (path, 0usize),
+            Some((name, rest)) => {
+                let idx = rest
+                    .strip_suffix(']')
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| PathError::LayerSyntax(path.to_string()))?;
+                (name, idx)
+            }
+        };
+        if layer.is_empty() || layer.contains('.') || layer.contains('[') || layer.contains(']') {
+            return Err(PathError::LayerSyntax(path.to_string()));
+        }
+        self.layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.kind == layer)
+            .nth(index)
+            .map(|(i, _)| i)
+            .ok_or_else(|| PathError::NoLayer {
+                layer: layer.to_string(),
+                index,
+            })
+    }
+
+    /// Each anomaly as `layer:kind` (`ipv4:length_mismatch`), sorted and without repeats: a
+    /// compact signature for grouping outcomes.
+    pub fn anomaly_set(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .anomalies()
+            .into_iter()
+            .map(|(layer, a)| format!("{layer}:{}", a.kind()))
+            .collect();
+        out.sort();
+        out.dedup();
         out
     }
 
@@ -288,6 +341,9 @@ impl Packet {
                 (name, idx)
             }
         };
+        if layer.is_empty() || layer.contains('[') || layer.contains(']') {
+            return Err(PathError::Syntax(path.to_string()));
+        }
         let li = self
             .layers
             .iter()
@@ -308,6 +364,13 @@ impl Packet {
                 field: field.to_string(),
             })?;
         Ok((li, fi))
+    }
+}
+
+impl Anomaly {
+    /// The anomaly's kind, as in its JSON `kind` key.
+    pub fn kind(&self) -> &'static str {
+        anomaly_kind(self)
     }
 }
 

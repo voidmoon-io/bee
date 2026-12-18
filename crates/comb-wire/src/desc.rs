@@ -50,6 +50,33 @@ pub enum FieldKind {
     Uint { bits: u32 },
     /// A byte string. It must start on a byte boundary.
     Bytes { len: LenSpec },
+    /// A kind-length-value options list (IPv4, TCP, IPv6 hop-by-hop). It must start on a byte
+    /// boundary; `len` sizes the whole list.
+    Options { len: LenSpec, format: OptionFormat },
+}
+
+/// How an options list is laid out. Kind and length are one byte each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionFormat {
+    /// Kinds that are a single byte with no length or data: IPv4/TCP `EOL` (0) and `NOP` (1),
+    /// IPv6 `Pad1` (0).
+    #[serde(default)]
+    pub single_byte: Vec<u8>,
+    /// A kind that ends the list. The bytes after it are padding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u8>,
+    /// Whether the length byte counts the kind and length bytes too (IPv4, TCP) or only the data
+    /// (IPv6).
+    pub len_includes_header: bool,
+}
+
+impl OptionFormat {
+    /// The length byte an option with `data_len` bytes of data should carry, if it fits.
+    pub(crate) fn len_for(&self, data_len: usize) -> Option<u8> {
+        let header = if self.len_includes_header { 2 } else { 0 };
+        u8::try_from(data_len + header).ok()
+    }
 }
 
 /// How many bytes a [`FieldKind::Bytes`] field takes.
@@ -122,6 +149,10 @@ pub struct Dispatch {
     /// The layer used when no entry matches. `None` means `raw`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Uint fields that must all be zero to dispatch at all; otherwise the payload is `raw`. IPv4
+    /// lists `frag_offset`, because a later fragment carries no next-layer header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_zero: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,12 +235,22 @@ impl LayerDesc {
                     }
                     bit += u64::from(*bits);
                 }
-                FieldKind::Bytes { len } => {
+                FieldKind::Bytes { len } | FieldKind::Options { len, .. } => {
                     if bit % 8 != 0 {
                         return Err(field_err(
                             &f.name,
                             format!("bytes field starts at bit {bit}, not on a byte boundary"),
                         ));
+                    }
+                    if let FieldKind::Options { format, .. } = &f.kind {
+                        if let Some(end) = format.end {
+                            if !format.single_byte.contains(&end) {
+                                return Err(field_err(
+                                    &f.name,
+                                    format!("end kind {end} must also be single_byte"),
+                                ));
+                            }
+                        }
                     }
                     match len {
                         LenSpec::Fixed(n) if *n > MAX_FIXED_LEN => {
@@ -295,13 +336,14 @@ impl LayerDesc {
         }
 
         if let Some(d) = &self.next {
-            match self.field(&d.field) {
-                Some(f) if matches!(f.kind, FieldKind::Uint { .. }) => {}
-                _ => {
-                    return Err(layer_err(format!(
-                        "dispatch field `{}` is not a uint field of this layer",
-                        d.field
-                    )))
+            for name in std::iter::once(&d.field).chain(&d.require_zero) {
+                match self.field(name) {
+                    Some(f) if matches!(f.kind, FieldKind::Uint { .. }) => {}
+                    _ => {
+                        return Err(layer_err(format!(
+                            "dispatch field `{name}` is not a uint field of this layer"
+                        )))
+                    }
                 }
             }
             for e in &d.table {

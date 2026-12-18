@@ -5,11 +5,11 @@
 //! length. `Pinned` and `PreserveStale` fields are written exactly as given.
 
 use crate::bits::{internet_checksum, mask, write_bits};
-use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, Relation, Scope};
+use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 use crate::dissect::scope_len;
 use crate::registry::Registry;
 use crate::tree::{FieldState, Layer, Packet};
-use crate::value::Value;
+use crate::value::{OptionList, Value};
 
 /// A tree that cannot be built. Every message names the layer and field to fix.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,9 +96,18 @@ fn build_layer(
                 write_bits(&mut header, bit, *bits, if auto { 0 } else { v });
                 bit += *bits as usize;
             }
-            FieldKind::Bytes { len } => {
-                let Value::Bytes(b) = &f.value else {
-                    return Err(bad(&f.name, "expected a bytes value".into()));
+            FieldKind::Bytes { len } | FieldKind::Options { len, .. } => {
+                let encoded;
+                let b: &[u8] = match (&fd.kind, &f.value) {
+                    (FieldKind::Bytes { .. }, Value::Bytes(b)) => b,
+                    (FieldKind::Options { format, .. }, Value::Options(o)) => {
+                        encoded = encode_options(o, format).map_err(|m| bad(&f.name, m))?;
+                        &encoded
+                    }
+                    (FieldKind::Bytes { .. }, _) => {
+                        return Err(bad(&f.name, "expected a hex value".into()))
+                    }
+                    _ => return Err(bad(&f.name, "expected an options value".into())),
                 };
                 if let LenSpec::Fixed(n) = len {
                     if b.len() != *n {
@@ -200,4 +209,31 @@ pub(crate) fn relation_value(
             }))
         }
     }
+}
+
+/// Options list → bytes. An item without `len` gets the length its data needs.
+fn encode_options(list: &OptionList, format: &OptionFormat) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(list.wire_len());
+    for (i, item) in list.items.iter().enumerate() {
+        out.push(item.kind);
+        match (&item.len, &item.data) {
+            (None, None) => {}
+            (Some(len), None) => out.push(*len),
+            (len, Some(data)) => {
+                let len = match len {
+                    Some(l) => *l,
+                    None => format.len_for(data.0.len()).ok_or_else(|| {
+                        format!(
+                            "option {i} has {} bytes of data, too many for a one-byte length",
+                            data.0.len()
+                        )
+                    })?,
+                };
+                out.push(len);
+                out.extend_from_slice(&data.0);
+            }
+        }
+    }
+    out.extend_from_slice(&list.pad.0);
+    Ok(out)
 }

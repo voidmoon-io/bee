@@ -2,29 +2,94 @@
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
-/// A field's value: an unsigned integer (up to 64 bits) or a byte string.
+/// A field's value: an unsigned integer (up to 64 bits), a byte string, or an options list.
 ///
-/// In JSON it is `{"uint": 64}` or `{"hex": "0a0b"}`, so a model never has to guess which one a
-/// field holds.
+/// In JSON it is `{"uint": 64}`, `{"hex": "0a0b"}` or `{"options": {...}}`, so a model never has to
+/// guess which one a field holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Uint(u64),
     Bytes(Vec<u8>),
+    Options(OptionList),
 }
 
 impl Value {
     pub fn as_uint(&self) -> Option<u64> {
         match self {
             Value::Uint(v) => Some(*v),
-            Value::Bytes(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(b) => Some(b),
-            Value::Uint(_) => None,
+            _ => None,
         }
+    }
+
+    pub fn as_options(&self) -> Option<&OptionList> {
+        match self {
+            Value::Options(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The name of this value's type, as in its JSON key.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Value::Uint(_) => "uint",
+            Value::Bytes(_) => "hex",
+            Value::Options(_) => "options",
+        }
+    }
+}
+
+/// A kind-length-value options list: IPv4 and TCP options, IPv6 hop-by-hop and destination
+/// options.
+///
+/// Every byte of the field is in `items` or `pad`, so a list rebuilds byte-for-byte whatever its
+/// lengths claim.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionList {
+    pub items: Vec<OptionItem>,
+    /// Bytes after an end-of-list option (normally zero padding).
+    #[serde(default, skip_serializing_if = "Hex::is_empty")]
+    pub pad: Hex,
+}
+
+/// One option. Its wire form depends on which parts are present:
+///
+/// - only `kind`: the one-byte form (`NOP`, `EOL`, IPv6 `Pad1`);
+/// - `kind` and `data`: kind, length, data, with the length filled in at build time;
+/// - `kind`, `len` and `data`: the same, with `len` pinned to a deliberate value;
+/// - `kind` and `len` without `data`: just those two bytes (a length too short to hold itself).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionItem {
+    pub kind: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Hex>,
+}
+
+impl OptionItem {
+    /// Bytes this option takes on the wire.
+    pub fn wire_len(&self) -> usize {
+        match (&self.len, &self.data) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (_, Some(d)) => 2 + d.0.len(),
+        }
+    }
+}
+
+impl OptionList {
+    /// Bytes this list takes on the wire.
+    pub fn wire_len(&self) -> usize {
+        self.items.iter().map(OptionItem::wire_len).sum::<usize>() + self.pad.0.len()
     }
 }
 
@@ -33,6 +98,7 @@ impl Value {
 enum ValueRepr {
     Uint(u64),
     Hex(Hex),
+    Options(OptionList),
 }
 
 impl Serialize for Value {
@@ -40,6 +106,7 @@ impl Serialize for Value {
         match self {
             Value::Uint(v) => ValueRepr::Uint(*v),
             Value::Bytes(b) => ValueRepr::Hex(Hex(b.clone())),
+            Value::Options(o) => ValueRepr::Options(o.clone()),
         }
         .serialize(s)
     }
@@ -50,6 +117,7 @@ impl<'de> Deserialize<'de> for Value {
         Ok(match ValueRepr::deserialize(d)? {
             ValueRepr::Uint(v) => Value::Uint(v),
             ValueRepr::Hex(h) => Value::Bytes(h.0),
+            ValueRepr::Options(o) => Value::Options(o),
         })
     }
 }
@@ -57,6 +125,12 @@ impl<'de> Deserialize<'de> for Value {
 /// Bytes that serialize as a lower-case hex string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hex(pub Vec<u8>);
+
+impl Hex {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 impl Serialize for Hex {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {

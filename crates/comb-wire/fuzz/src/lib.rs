@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! byte 0      entry layer: index into `entries()` (0 is ethernet), modulo its length
-//! byte 1      flags: bit 0 slices by declared length; bit 1 caps max_layers at 1 + (byte >> 2) % 8
+//! byte 1      flags: bit 0 slices by declared length; bit 1 caps max_layers at byte >> 2
 //! byte 2      edit count, modulo 5 (only mutate_then_dissect applies edits)
 //! 10 × count  edits: u16 LE field selector (high bit: return to auto), u64 LE value
 //! rest        the frame
@@ -45,7 +45,7 @@ pub fn parse<'a>(data: &'a [u8], r: &Registry) -> Option<Case<'a>> {
         opts.slice_by = SliceBy::Declared;
     }
     if flags & 2 != 0 {
-        opts.max_layers = 1 + usize::from(flags >> 2) % 8;
+        opts.max_layers = usize::from(flags >> 2);
     }
     let count = usize::from(count % 5);
     if rest.len() < count * 10 {
@@ -80,7 +80,7 @@ pub fn parse<'a>(data: &'a [u8], r: &Registry) -> Option<Case<'a>> {
 pub struct UintField {
     pub path: String,
     pub bits: u32,
-    pub value: u64,
+    pub offset: usize,
     pub state: FieldState,
 }
 
@@ -95,21 +95,17 @@ pub fn uint_fields(pkt: &Packet) -> Vec<UintField> {
             format!("{}[{nth}]", l.kind)
         };
         for f in &l.fields {
-            if let Value::Uint(v) = f.value {
+            if let Value::Uint(_) = f.value {
                 out.push(UintField {
                     path: format!("{prefix}.{}", f.name),
                     bits: f.bit_len,
-                    value: v,
+                    offset: f.bit_offset.expect("dissected field has an offset") as usize,
                     state: f.state,
                 });
             }
         }
     }
     out
-}
-
-pub fn kinds(pkt: &Packet) -> Vec<&str> {
-    pkt.layers.iter().map(|l| l.kind.as_str()).collect()
 }
 
 /// Where every field sits: layer kind, field name, bit offset and width. Two dissections with the
@@ -167,5 +163,33 @@ pub fn mask(value: u64, bits: u32) -> u64 {
         value
     } else {
         value & ((1u64 << bits) - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_can_select_every_layer_and_depth_in_both_views() {
+        let registry = Registry::standard();
+        let names = entries(&registry);
+        assert_eq!(&names[..3], ["ethernet", "ipv4", "ipv6"]);
+        assert_eq!(names.len(), registry.layers().count());
+        for (i, name) in names.iter().enumerate() {
+            let input = [u8::try_from(i).expect("entry selector overflow"), 0, 0];
+            let case = parse(&input, &registry).unwrap();
+            assert_eq!(&case.first, name);
+            assert!(registry.get(name).is_some());
+            assert_eq!(case.opts, DissectOptions::default());
+        }
+        for depth in 0..=63u8 {
+            for (flag, view) in [(0, SliceBy::Captured), (1, SliceBy::Declared)] {
+                let input = [0, (depth << 2) | 2 | flag, 0];
+                let case = parse(&input, &registry).unwrap();
+                assert_eq!(case.opts.max_layers, usize::from(depth));
+                assert_eq!(case.opts.slice_by, view);
+            }
+        }
     }
 }

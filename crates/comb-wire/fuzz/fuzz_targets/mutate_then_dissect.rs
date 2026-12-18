@@ -1,14 +1,12 @@
-//! Dissect, apply up to four field edits (set a uint or return it to auto), build, and dissect the
-//! result. Edits may be refused; whatever builds must round-trip, and a set field reads back as
-//! written when every field still sits where it did (one edit can resize a header and move the
-//! next one, so the same layer kinds alone isn't enough).
+//! Check uint edits on the wire even if they change dispatch or declared boundaries.
+//! Also check the reparsed value whenever the edited field still spans the same bits.
 #![no_main]
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use comb_wire::{DissectOptions, Registry, SliceBy, Value};
-use comb_wire_fuzz::{assert_round_trip, layout, mask, parse, uint_fields, Edit};
+use comb_wire::{FieldState, Registry, Value};
+use comb_wire_fuzz::{assert_round_trip, mask, parse, uint_fields, Edit};
 use libfuzzer_sys::fuzz_target;
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::standard);
@@ -16,32 +14,43 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::standard);
 fuzz_target!(|data: &[u8]| {
     let r = &*REGISTRY;
     let Some(case) = parse(data, r) else { return };
-    let opts = DissectOptions {
-        slice_by: SliceBy::Captured,
-        ..case.opts
-    };
+    let opts = case.opts;
     let mut pkt = r.dissect(&case.first, case.frame, &opts);
-    let before = pkt.clone();
     let fields = uint_fields(&pkt);
     if fields.is_empty() {
         return;
     }
 
     // The last value written to each path, if the last edit to it was a set.
-    let mut written: HashMap<String, u64> = HashMap::new();
+    let mut written: HashMap<&str, (&comb_wire_fuzz::UintField, u64)> = HashMap::new();
     for edit in &case.edits {
         match *edit {
             Edit::Set { field, value } => {
                 let f = &fields[usize::from(field) % fields.len()];
                 let v = mask(value, f.bits);
-                if r.set(&mut pkt, &f.path, Value::Uint(v)).is_ok() {
-                    written.insert(f.path.clone(), v);
-                }
+                r.set(&mut pkt, &f.path, Value::Uint(v))
+                    .expect("masked uint fits");
+                let edited = pkt.field(&f.path).unwrap();
+                assert_eq!(edited.value, Value::Uint(v));
+                assert_eq!(
+                    edited.state,
+                    if f.state == FieldState::Plain {
+                        FieldState::Plain
+                    } else {
+                        FieldState::Pinned
+                    }
+                );
+                written.insert(&f.path, (f, v));
             }
             Edit::Auto { field } => {
                 let f = &fields[usize::from(field) % fields.len()];
-                if pkt.auto(&f.path).is_ok() {
-                    written.remove(&f.path);
+                let result = pkt.auto(&f.path);
+                if f.state == FieldState::Plain {
+                    assert!(result.is_err());
+                } else {
+                    result.expect("computed field accepts auto");
+                    assert_eq!(pkt.field(&f.path).unwrap().state, FieldState::Auto);
+                    written.remove(f.path.as_str());
                 }
             }
         }
@@ -50,16 +59,19 @@ fuzz_target!(|data: &[u8]| {
     let Ok(built) = r.build(&pkt) else { return };
     assert_round_trip(r, &case.first, &built, &opts);
 
+    // Uint edits never resize the build tree. Even if dispatch changes on reparse,
+    // the edited bits must be present at their original absolute offset.
+    assert_eq!(built.len(), case.frame.len());
     let after = r.dissect(&case.first, &built, &opts);
-    if layout(&after) != layout(&before) {
-        return;
-    }
-    let now = uint_fields(&after);
-    for (path, v) in &written {
-        let got = now.iter().find(|f| &f.path == path).map(|f| f.value);
-        assert!(
-            got == Some(*v),
-            "{path} = {v} read back as {got:?}\n{after:#?}"
-        );
+    for (path, (f, v)) in written {
+        let bits = (f.offset..f.offset + f.bits as usize).fold(0u64, |acc, i| {
+            (acc << 1) | u64::from((built[i / 8] >> (7 - i % 8)) & 1)
+        });
+        assert_eq!(bits, v, "{path} on wire");
+        if let Ok(got) = after.field(path) {
+            if got.bit_offset == Some(f.offset as u64) && got.bit_len == f.bits {
+                assert_eq!(got.value, Value::Uint(v), "{path} on reparse");
+            }
+        }
     }
 });

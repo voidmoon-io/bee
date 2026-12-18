@@ -252,7 +252,8 @@ fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
 }
 
 /// The final destination of an unfinished loose or strict source route (option 131 or 137): the
-/// last address in the list, while the pointer hasn't run past the option's end.
+/// last address in the list, while the pointer hasn't run past the option's end. A malformed
+/// route (a wrong length byte, a pointer before the first address) names no destination.
 fn ipv4_source_route_final(ip: &Layer) -> Option<&[u8]> {
     let opts = ip
         .fields
@@ -265,8 +266,13 @@ fn ipv4_source_route_final(ip: &Layer) -> Option<&[u8]> {
     // byte, so the first address is at 4.
     let (&pointer, addrs) = route.data.as_ref()?.0.split_first()?;
     let option_len = addrs.len() + 3;
-    let unfinished = usize::from(pointer) <= option_len;
-    (unfinished && addrs.len() >= 4 && addrs.len() % 4 == 0).then(|| &addrs[addrs.len() - 4..])
+    // A length byte that disagrees with the bytes present means the list was cut short or
+    // padded: its last four bytes aren't known to be the final address.
+    let whole = route.len.is_none_or(|l| usize::from(l) == option_len);
+    // RFC 791: the smallest legal pointer is 4.
+    let unfinished = pointer >= 4 && usize::from(pointer) <= option_len;
+    (whole && unfinished && addrs.len() >= 4 && addrs.len() % 4 == 0)
+        .then(|| &addrs[addrs.len() - 4..])
 }
 
 fn field_uint(l: &Layer, name: &str) -> u64 {

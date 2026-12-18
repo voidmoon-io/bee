@@ -280,6 +280,11 @@ fn udp_length_in_a_first_fragment_is_not_a_lie() {
 /// The UDP_HELLO datagram sent to next hop 10.0.0.3 with a loose source route whose last
 /// address, 10.0.0.2, is the final destination. `pointer` 4 means unfinished, 8 finished.
 fn source_routed(pointer: u8) -> Vec<u8> {
+    source_routed_with(pointer, None)
+}
+
+/// The same, with the route option's length byte given: `None` is the correct one.
+fn source_routed_with(pointer: u8, len: Option<u8>) -> Vec<u8> {
     let r = Registry::standard();
     let mut pkt = dissect("ipv4", &hex(UDP_HELLO));
     pkt.set("ipv4.dst", Value::Bytes(vec![10, 0, 0, 3]))
@@ -288,7 +293,7 @@ fn source_routed(pointer: u8) -> Vec<u8> {
         items: vec![
             OptionItem {
                 kind: 131,
-                len: None,
+                len,
                 data: Some(Hex(vec![pointer, 10, 0, 0, 2])),
             },
             OptionItem {
@@ -323,6 +328,34 @@ fn source_routes_use_the_final_destination() {
     let pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
     assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
     assert_ne!(uint(&pkt, "udp.checksum"), 0xa8e8);
+}
+
+#[test]
+fn malformed_source_routes_name_no_destination() {
+    let r = Registry::standard();
+    // A length byte claiming two addresses where one is present, and a pointer before the
+    // first address: the checksum is for the destination field, 10.0.0.3.
+    for frame in [source_routed_with(4, Some(11)), source_routed(3)] {
+        let mut pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+        assert_ne!(uint(&pkt, "udp.checksum"), 0xa8e8);
+        assert!(
+            !pkt.anomalies()
+                .iter()
+                .any(|(_, a)| matches!(a, Anomaly::BadChecksum { .. })),
+            "{:?}",
+            pkt.anomalies()
+        );
+        // A checksum for 10.0.0.2, right for a well-formed route, is wrong here.
+        pkt.set("udp.checksum", Value::Uint(0xa8e8)).unwrap();
+        let pkt = r.dissect("ipv4", &r.build(&pkt).unwrap(), &DissectOptions::default());
+        assert!(
+            pkt.anomalies()
+                .iter()
+                .any(|(_, a)| matches!(a, Anomaly::BadChecksum { .. })),
+            "{:?}",
+            pkt.anomalies()
+        );
+    }
 }
 
 /// A stand-in for the IPv6 layer (MOON-405), just enough for the pseudo-header.

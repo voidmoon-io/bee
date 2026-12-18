@@ -296,7 +296,7 @@ impl Packet {
                 (name, idx)
             }
         };
-        if layer.is_empty() || layer.contains('.') {
+        if layer.is_empty() || layer.contains('.') || layer.contains('[') || layer.contains(']') {
             return Err(PathError::LayerSyntax(path.to_string()));
         }
         self.layers

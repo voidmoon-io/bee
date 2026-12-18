@@ -5,8 +5,10 @@ use std::path::Path;
 use proptest::prelude::*;
 
 use comb_wire::{
-    expand, group_outcomes, plan, Anomaly, Case, CaseError, DissectOptions, Edge, Fixup, Hex, Op,
-    OpEntry, OptionItem, Outcome, Packet, Registry, Seed, StrategyError, Value, STRATEGIES,
+    expand, group_outcomes, layer_from_bytes, plan, Anomaly, Case, CaseError, DissectOptions, Edge,
+    Fixup, Hex, Lineage, Op, OpEntry, OptionItem, Outcome, Packet, Registry, Seed, Send, Step,
+    StrategyError, Value, MAX_FRAME_LEN, MAX_OPS, MAX_REPEAT, MAX_STEPS, MAX_TREE_LAYERS,
+    STRATEGIES,
 };
 
 #[path = "support/corpus.rs"]
@@ -240,6 +242,20 @@ fn edges_for_each_width() {
     assert_eq!(Edge::MaxMinusOne.value(13), 0x1ffe);
     assert_eq!(Edge::Max.value(64), u64::MAX);
     assert_eq!(Edge::Msb.value(64), 1 << 63);
+    for bits in 1..=64 {
+        let max = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        for e in Edge::ALL {
+            let v = e.value(bits);
+            assert!(v <= max, "{e:?} at {bits} bits gave {v}");
+        }
+        assert_eq!(Edge::Max.value(bits), max);
+        assert_eq!(Edge::Zero.value(bits), 0);
+        assert_eq!(Edge::Msb.value(bits), 1u64 << (bits - 1));
+    }
     for e in Edge::ALL {
         assert!(e.value(1) <= 1, "{e:?}");
     }
@@ -306,6 +322,27 @@ fn repeat_a_layer_relinks_and_nests() {
     assert_eq!(uint(&out, "ipv4[0].proto"), 4);
     assert_eq!(uint(&out, "ipv4[2].proto"), 17);
     assert!(out.anomalies().is_empty(), "{:?}", out.anomalies());
+}
+
+#[test]
+fn repeating_a_layer_once_is_a_no_op() {
+    let base = frame("udp4");
+    let out = mutate(
+        &base,
+        vec![
+            Op::Set {
+                path: "ipv4.proto".into(),
+                value: Value::Uint(6),
+            },
+            Op::Repeat {
+                path: "ipv4".into(),
+                times: 1,
+                index: None,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(uint(&dissect(&out), "ipv4.proto"), 6);
 }
 
 #[test]
@@ -467,11 +504,180 @@ fn bad_paths_say_what_is_wrong() {
             },
             "exactly 4 bytes",
         ),
+        (
+            Op::DropLayer {
+                path: "ipv4]".into(),
+            },
+            "not a layer path",
+        ),
     ] {
         let err = mutate(&base, vec![op]).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");
         assert!(err.starts_with("step 0, op 0"), "{err}");
     }
+}
+
+#[test]
+fn slice_rejects_overflowing_and_out_of_range_spans() {
+    let base = frame("udp4");
+    for op in [
+        Op::Slice {
+            path: "ipv4".into(),
+            start: 0,
+            len: usize::MAX,
+        },
+        Op::Slice {
+            path: "ipv4".into(),
+            start: usize::MAX,
+            len: 1,
+        },
+        Op::Slice {
+            path: "ipv4".into(),
+            start: 10_000,
+            len: 0,
+        },
+    ] {
+        let err = mutate(&base, vec![op]).unwrap_err().to_string();
+        assert!(err.contains("payload has"), "{err}");
+    }
+}
+
+#[test]
+fn repeat_and_reorder_limits_are_enforced_before_copying() {
+    let base = frame("udp4");
+    let err = mutate(
+        &base,
+        vec![Op::Repeat {
+            path: "ipv4".into(),
+            times: MAX_REPEAT + 1,
+            index: None,
+        }],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("times must"), "{err}");
+    let err = mutate(
+        &base,
+        vec![Op::Repeat {
+            path: "ipv4".into(),
+            times: MAX_TREE_LAYERS,
+            index: None,
+        }],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("at most 256 layers"), "{err}");
+    let err = mutate(
+        &frame("tcp_syn"),
+        vec![Op::Reorder {
+            path: "tcp.options".into(),
+            order: vec![0; MAX_REPEAT + 1],
+        }],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("at most"), "{err}");
+    let err = mutate(
+        &base,
+        vec![Op::Extend {
+            path: "raw.data".into(),
+            bytes: Hex(vec![0; MAX_FRAME_LEN]),
+        }],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("limit"), "{err}");
+}
+
+#[test]
+fn case_steps_and_ops_limits_cover_rendering() {
+    let base = frame("udp4");
+    let mut case = Case::new(vec![Seed::new("ethernet", &base)]);
+    case.steps = vec![Step::Send(Send::default()); MAX_STEPS + 1];
+    assert!(matches!(case.render(&reg()), Err(CaseError::Limit(_))));
+    let mut case = Case::new(vec![Seed::new("ethernet", &base)]);
+    case.steps = vec![Step::Send(Send {
+        ops: vec![
+            OpEntry::new(Op::Auto {
+                path: String::new()
+            });
+            MAX_OPS + 1
+        ],
+        ..Default::default()
+    })];
+    assert!(matches!(case.render(&reg()), Err(CaseError::Limit(_))));
+}
+
+#[test]
+fn case_json_rejects_unknown_fields_anywhere() {
+    let json = serde_json::to_string(&sample_case()).unwrap();
+    for from_to in [
+        (
+            r#""schema":"#.to_string(),
+            r#""bogus":1,"schema":"#.to_string(),
+        ),
+        (r#""delta"#.to_string(), r#""bogus":1,"delta"#.to_string()),
+        (
+            r#""first":"ethernet""#.to_string(),
+            r#""first":"ethernet","bogus":1"#.to_string(),
+        ),
+        (r#""ops":"#.to_string(), r#""bogus":1,"ops":"#.to_string()),
+        (
+            r#""lineage":{}"#.to_string(),
+            r#""lineage":{"bogus":1}"#.to_string(),
+        ),
+        (
+            r#""fixup":"recompute_unless_pinned""#.to_string(),
+            r#""fixup":"recompute_unless_pinned","bogus":1"#.to_string(),
+        ),
+    ] {
+        let broken = json.replace(&from_to.0, &from_to.1);
+        assert_ne!(broken, json, "missing fragment {}", from_to.0);
+        let err = serde_json::from_str::<Case>(&broken)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bogus"), "{err}");
+    }
+    let bad = json.replace(
+        r#""fixup":"recompute_unless_pinned""#,
+        r#""fixup":"recompute_sometimes""#,
+    );
+    assert!(serde_json::from_str::<Case>(&bad).is_err());
+}
+
+#[test]
+fn lineage_round_trips_and_changes_the_id() {
+    let r = reg();
+    let mut case = sample_case();
+    case.lineage = Lineage {
+        parent: Some("corpus:udp4".into()),
+        strategy: Some("length_lies".into()),
+        mutation_seed: Some(0xdead_beef),
+        variant: Some(3),
+    };
+    case.seal(&r).unwrap();
+    assert!(case.id.starts_with("case:length_lies:"), "{}", case.id);
+    let json = serde_json::to_string(&case).unwrap();
+    let back: Case = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.lineage, case.lineage);
+    assert_eq!(back, case);
+    assert_eq!(back.compute_id(), case.id);
+    let mut other = case.clone();
+    other.lineage.variant = Some(4);
+    assert_ne!(other.compute_id(), case.id);
+}
+
+#[test]
+fn verify_catches_extra_or_missing_frames() {
+    let r = reg();
+    let mut case = sample_case();
+    case.seal(&r).unwrap();
+    let mut extra = case.clone();
+    extra.frames.push(Hex(vec![]));
+    assert_eq!(extra.verify(&r), Err(CaseError::Mismatch(1)));
+    let mut missing = case;
+    missing.frames.clear();
+    assert_eq!(missing.verify(&r), Err(CaseError::Mismatch(0)));
 }
 
 // ---- the Case format ---------------------------------------------------------------------------
@@ -1013,6 +1219,117 @@ fn frag_overlap_splits_into_fragments() {
     let second = dissect(&exp.cases[0].frames[1].0);
     assert_eq!(uint(&second, "ipv6_frag.frag_offset"), 1);
     assert_eq!(uint(&second, "ipv6_frag.m"), 0);
+}
+
+#[test]
+fn wrong_field_strategy_keeps_steering_fields() {
+    let r = reg();
+    for name in ["udp4", "tcp_syn", "hop_frag_udp6"] {
+        let seed = Seed::new("ethernet", &frame(name));
+        let exp = expand(&r, "checksum_valid_but_wrong_field", &seed, 3, usize::MAX).unwrap();
+        for case in &exp.cases {
+            let comb_wire::Step::Send(send) = &case.steps[0];
+            let path = send.ops[0].op.path();
+            let field = path.split_once('.').map_or(path, |(_, f)| f);
+            assert!(
+                !["proto", "frag_offset", "mf", "m", "next_header", "type"].contains(&field),
+                "{name}: steering field {path}"
+            );
+        }
+    }
+}
+
+fn ipv6_ext_seed(ops: Vec<Op>) -> Seed {
+    let r = reg();
+    let mut case = Case::new(vec![Seed::new("ethernet", &frame("udp6"))]).send(
+        0,
+        ops.into_iter().map(OpEntry::new).collect(),
+        0,
+    );
+    let bytes = case.seal(&r).unwrap().remove(0).bytes;
+    Seed::new("ethernet", &bytes)
+}
+
+#[test]
+fn frag_overlap_anchors_after_per_fragment_ipv6_headers() {
+    let r = reg();
+    let ext = |kind: &str, bytes: &[u8]| {
+        layer_from_bytes(&r, kind, bytes).unwrap_or_else(|| panic!("{kind} does not dissect"))
+    };
+    let hop = || ext("ipv6_hop", &[0, 0, 1, 4, 0, 0, 0, 0]);
+    let dst = || ext("ipv6_dst", &[0, 0, 1, 4, 0, 0, 0, 0]);
+    let route = || ext("ipv6_route", &[0, 0, 253, 0, 0, 0, 0, 0]);
+    let grow = || Op::Extend {
+        path: "raw.data".into(),
+        bytes: Hex(vec![0xaa; 12]),
+    };
+
+    // With a Routing header, the Per-Fragment headers include everything up to and including
+    // it, so Destination Options before it are not part of the fragmentable payload.
+    let seed = ipv6_ext_seed(vec![
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: route(),
+        },
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: dst(),
+        },
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: hop(),
+        },
+        grow(),
+    ]);
+    let seed_frame = seed.frame.0.clone();
+    let exp = expand(&r, "frag_overlap", &seed, 9, usize::MAX).unwrap();
+    assert_eq!(exp.cases.len(), 5);
+    let first = exp.cases[0].frames[0].0.clone();
+    let p = dissect(&first);
+    assert_eq!(
+        kinds(&p)[..6],
+        [
+            "ethernet",
+            "ipv6",
+            "ipv6_hop",
+            "ipv6_dst",
+            "ipv6_route",
+            "ipv6_frag"
+        ]
+    );
+    assert_eq!(uint(&p, "ipv6.next_header"), 0);
+    assert_eq!(uint(&p, "ipv6_hop.next_header"), 60);
+    assert_eq!(uint(&p, "ipv6_dst.next_header"), 43);
+    assert_eq!(uint(&p, "ipv6_route.next_header"), 44);
+    assert_eq!(uint(&p, "ipv6_frag.next_header"), 17);
+    assert_eq!(uint(&p, "ipv6_frag.frag_offset"), 0);
+    assert_eq!(uint(&p, "ipv6_frag.m"), 1);
+    // The tiny first fragment carries the first 8 bytes after the Per-Fragment headers:
+    // the UDP header, not the Destination Options header.
+    let start = 14 + 40 + 8 + 8 + 8; // ethernet + ipv6 + hop + dst + route
+    assert_eq!(&first[start + 8..], &seed_frame[start..start + 8]);
+
+    // Without a Routing header, only Hop-by-Hop is per-fragment; Destination Options is
+    // fragmentable.
+    let seed = ipv6_ext_seed(vec![
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: dst(),
+        },
+        Op::Splice {
+            after: "ipv6".into(),
+            layer: hop(),
+        },
+        grow(),
+    ]);
+    let exp = expand(&r, "frag_overlap", &seed, 9, usize::MAX).unwrap();
+    let first = exp.cases[0].frames[0].0.clone();
+    let p = dissect(&first);
+    assert_eq!(
+        kinds(&p)[..5],
+        ["ethernet", "ipv6", "ipv6_hop", "ipv6_frag", "ipv6_dst"]
+    );
+    assert_eq!(uint(&p, "ipv6_frag.next_header"), 60);
 }
 
 #[test]

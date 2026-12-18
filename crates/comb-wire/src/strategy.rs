@@ -791,10 +791,39 @@ const FRAG_SPLITS: [(&str, &[FragSpec]); 5] = [
     ),
 ];
 
+/// The last Per-Fragment header of an IPv6 packet, which the Fragment header must follow
+/// (RFC 8200 section 4.5): up to and including the Routing header if one is present, otherwise
+/// the Hop-by-Hop Options header if it immediately follows the IPv6 header, otherwise the IPv6
+/// header itself. Destination Options before a Routing header are per-fragment; those after a
+/// Routing header are not.
+fn ipv6_per_fragment_end(pkt: &Packet, li: usize) -> usize {
+    let mut route = None;
+    let mut j = li + 1;
+    while let Some(l) = pkt.layers.get(j) {
+        match l.kind.as_str() {
+            "ipv6_hop" | "ipv6_dst" => {}
+            "ipv6_route" => route = Some(j),
+            _ => break,
+        }
+        j += 1;
+    }
+    if let Some(route) = route {
+        return route;
+    }
+    let mut anchor = li;
+    while pkt
+        .layers
+        .get(anchor + 1)
+        .is_some_and(|l| l.kind == "ipv6_hop")
+    {
+        anchor += 1;
+    }
+    anchor
+}
+
 /// `(IP layer, anchor, payload bytes after the anchor)` for the first `ipv4` and the first
 /// `ipv6` layer with at least 24 bytes to split. For IPv6 the anchor is the last layer of the
-/// unfragmentable part (the IPv6 header, then any hop-by-hop and routing headers), which the
-/// fragment header goes after. For IPv4 it is the IPv4 header.
+/// Per-Fragment headers, which the fragment header goes after. For IPv4 it is the IPv4 header.
 fn frag_targets(ctx: &Ctx<'_>) -> Vec<(usize, usize, usize)> {
     let Ok(frame) = ctx.reg.build(ctx.pkt) else {
         return Vec::new();
@@ -809,14 +838,7 @@ fn frag_targets(ctx: &Ctx<'_>) -> Vec<(usize, usize, usize)> {
             if ext_header(ctx.reg, "ipv6_frag").is_none() {
                 continue;
             }
-            while ctx
-                .pkt
-                .layers
-                .get(anchor + 1)
-                .is_some_and(|l| l.kind == "ipv6_hop" || l.kind == "ipv6_route")
-            {
-                anchor += 1;
-            }
+            anchor = ipv6_per_fragment_end(ctx.pkt, li);
         }
         let header: usize = ctx.pkt.layers[..=anchor]
             .iter()

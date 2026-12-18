@@ -225,8 +225,7 @@ impl Case {
         self
     }
 
-    /// The packet each `send` step builds, before fixup.
-    pub fn packets(&self, reg: &Registry) -> Result<Vec<Packet>, CaseError> {
+    fn validate(&self) -> Result<(), CaseError> {
         if self.schema != CASE_SCHEMA {
             return Err(CaseError::Schema(self.schema.clone()));
         }
@@ -236,61 +235,68 @@ impl Case {
                 self.steps.len()
             )));
         }
-        let mut out = Vec::new();
-        for (si, step) in self.steps.iter().enumerate() {
-            let Step::Send(send) = step;
-            let seed = self.seeds.get(send.seed).ok_or(CaseError::NoSeed {
-                step: si,
-                seed: send.seed,
-            })?;
-            if send.ops.len() > MAX_OPS {
-                return Err(CaseError::Limit(format!(
-                    "step {si} has {} ops; at most {MAX_OPS}",
-                    send.ops.len()
-                )));
-            }
-            let opts = seed.opts();
-            let mut pkt = seed.dissect(reg);
-            for (oi, entry) in send.ops.iter().enumerate() {
-                mutate::apply(reg, &mut pkt, &entry.op, self.fixup, &opts).map_err(|error| {
-                    CaseError::Op {
-                        step: si,
-                        op: oi,
-                        name: entry.op.name(),
-                        path: entry.op.path().to_string(),
-                        error,
-                    }
-                })?;
-            }
-            out.push(pkt);
+        Ok(())
+    }
+
+    fn packet_for(&self, reg: &Registry, si: usize, step: &Step) -> Result<Packet, CaseError> {
+        let Step::Send(send) = step;
+        let seed = self.seeds.get(send.seed).ok_or(CaseError::NoSeed {
+            step: si,
+            seed: send.seed,
+        })?;
+        if send.ops.len() > MAX_OPS {
+            return Err(CaseError::Limit(format!(
+                "step {si} has {} ops; at most {MAX_OPS}",
+                send.ops.len()
+            )));
         }
-        Ok(out)
+        let opts = seed.opts();
+        let mut pkt = seed.dissect(reg);
+        for (oi, entry) in send.ops.iter().enumerate() {
+            mutate::apply(reg, &mut pkt, &entry.op, self.fixup, &opts).map_err(|error| {
+                CaseError::Op {
+                    step: si,
+                    op: oi,
+                    name: entry.op.name(),
+                    path: entry.op.path().to_string(),
+                    error,
+                }
+            })?;
+        }
+        Ok(pkt)
+    }
+
+    /// The packet each `send` step builds, before fixup.
+    pub fn packets(&self, reg: &Registry) -> Result<Vec<Packet>, CaseError> {
+        self.validate()?;
+        self.steps
+            .iter()
+            .enumerate()
+            .map(|(si, step)| self.packet_for(reg, si, step))
+            .collect()
     }
 
     /// Build every frame the case sends, in order.
     pub fn render(&self, reg: &Registry) -> Result<Vec<Frame>, CaseError> {
-        let packets = self.packets(reg)?;
-        packets
-            .iter()
-            .zip(&self.steps)
-            .enumerate()
-            .map(|(si, (pkt, step))| {
-                let Step::Send(send) = step;
-                let bytes = mutate::build(reg, pkt, self.fixup, "frame").map_err(|error| {
-                    CaseError::Op {
-                        step: si,
-                        op: send.ops.len(),
-                        name: "build",
-                        path: String::new(),
-                        error,
-                    }
+        self.validate()?;
+        let mut out = Vec::with_capacity(self.steps.len());
+        for (si, step) in self.steps.iter().enumerate() {
+            let Step::Send(send) = step;
+            let pkt = self.packet_for(reg, si, step)?;
+            let bytes =
+                mutate::build(reg, &pkt, self.fixup, "frame").map_err(|error| CaseError::Op {
+                    step: si,
+                    op: send.ops.len(),
+                    name: "build",
+                    path: String::new(),
+                    error,
                 })?;
-                Ok(Frame {
-                    bytes,
-                    delay_us: send.delay_us,
-                })
-            })
-            .collect()
+            out.push(Frame {
+                bytes,
+                delay_us: send.delay_us,
+            });
+        }
+        Ok(out)
     }
 
     /// Render the case, record its frames, and set its id. Returns the frames.

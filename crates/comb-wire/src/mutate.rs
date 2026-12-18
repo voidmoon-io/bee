@@ -384,19 +384,19 @@ pub fn apply(
                 let li = pkt.layer_index(path)?;
                 let frame = build(reg, pkt, fixup, path)?;
                 let start = header_bytes(&pkt.layers[..li]);
-                let end = start
-                    .checked_add(*keep)
-                    .filter(|&e| e < frame.len())
-                    .unwrap_or(frame.len());
-                if end == frame.len() {
+                let remaining = frame
+                    .len()
+                    .checked_sub(start)
+                    .ok_or_else(|| invalid(path, "the layer starts past the built frame"))?;
+                if *keep >= remaining {
                     return Err(invalid(
                         path,
                         format!(
-                            "the frame has {} bytes from this layer on; nothing to cut",
-                            frame.len() - start
+                            "the frame has {remaining} bytes from this layer on; nothing to cut"
                         ),
                     ));
                 }
+                let end = start + *keep;
                 let first = pkt.layers[0].kind.clone();
                 *pkt = reg.dissect(&first, &frame[..end], opts);
             }
@@ -408,23 +408,28 @@ pub fn apply(
             match index {
                 None => {
                     let li = pkt.layer_index(path)?;
-                    if pkt.layers.len() + times - 1 > MAX_TREE_LAYERS {
-                        return Err(invalid(
-                            path,
-                            format!("a packet may hold at most {MAX_TREE_LAYERS} layers"),
-                        ));
-                    }
-                    fits(
-                        path,
-                        header_bytes(&pkt.layers[li..=li]).saturating_mul(*times),
-                    )?;
-                    let mut copy = pkt.layers[li].clone();
-                    copy.anomalies.clear();
-                    for _ in 1..*times {
-                        pkt.layers.insert(li + 1, copy.clone());
-                    }
-                    for i in li..li + times {
-                        relink(reg, pkt, i);
+                    pkt.layers
+                        .len()
+                        .checked_add(*times - 1)
+                        .filter(|&n| n <= MAX_TREE_LAYERS)
+                        .ok_or_else(|| {
+                            invalid(
+                                path,
+                                format!("a packet may hold at most {MAX_TREE_LAYERS} layers"),
+                            )
+                        })?;
+                    let per = header_bytes(&pkt.layers[li..=li])
+                        .saturating_add(pkt.layers[li].trailer.as_ref().map_or(0, |t| t.0.len()));
+                    fits(path, per.saturating_mul(*times))?;
+                    if *times > 1 {
+                        let mut copy = pkt.layers[li].clone();
+                        copy.anomalies.clear();
+                        for _ in 1..*times {
+                            pkt.layers.insert(li + 1, copy.clone());
+                        }
+                        for i in li..li + *times {
+                            relink(reg, pkt, i);
+                        }
                     }
                 }
                 Some(i) => {
@@ -540,6 +545,11 @@ pub fn apply(
             }
             let mut layer = layer.clone();
             measure(desc, &mut layer);
+            fits(
+                after,
+                header_bytes(std::slice::from_ref(&layer))
+                    .saturating_add(layer.trailer.as_ref().map_or(0, |t| t.0.len())),
+            )?;
             let before = pkt.layers[li].clone();
             pkt.layers.insert(li + 1, layer);
             relink(reg, pkt, li);
@@ -553,11 +563,16 @@ pub fn apply(
             let li = pkt.layer_index(path)?;
             let frame = build(reg, pkt, fixup, path)?;
             let from = header_bytes(&pkt.layers[..=li]);
-            let trailers: usize = pkt.layers[..=li]
-                .iter()
-                .map(|l| l.trailer.as_ref().map_or(0, |t| t.0.len()))
-                .sum();
-            let payload = &frame[from..frame.len() - trailers];
+            let trailers: usize = pkt.layers[..=li].iter().fold(0usize, |n, l| {
+                n.saturating_add(l.trailer.as_ref().map_or(0, |t| t.0.len()))
+            });
+            let to = frame
+                .len()
+                .checked_sub(trailers)
+                .ok_or_else(|| invalid(path, "the frame is shorter than its trailers"))?;
+            let payload = frame
+                .get(from..to)
+                .ok_or_else(|| invalid(path, "the layer's payload is outside the built frame"))?;
             let end = start
                 .checked_add(*len)
                 .filter(|&e| e <= payload.len())
@@ -598,8 +613,7 @@ fn header_bytes(layers: &[Layer]) -> usize {
     layers
         .iter()
         .flat_map(|l| &l.fields)
-        .map(|f| f.bit_len as usize)
-        .sum::<usize>()
+        .fold(0usize, |n, f| n.saturating_add(f.bit_len as usize))
         / 8
 }
 
@@ -626,11 +640,13 @@ pub(crate) fn correct_value(
     f.state = FieldState::Auto;
     let bits = f.bit_len;
     let frame = reg.build(&probe).map_err(|e| e.to_string())?;
-    let at = header_bytes(&probe.layers[..li]) * 8
-        + probe.layers[li].fields[..fi]
-            .iter()
-            .map(|f| f.bit_len as usize)
-            .sum::<usize>();
+    let at = header_bytes(&probe.layers[..li])
+        .saturating_mul(8)
+        .saturating_add(
+            probe.layers[li].fields[..fi]
+                .iter()
+                .fold(0usize, |n, f| n.saturating_add(f.bit_len as usize)),
+        );
     read_bits(&frame, at, bits).ok_or_else(|| "the field is past the built frame".to_string())
 }
 

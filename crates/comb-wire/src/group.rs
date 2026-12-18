@@ -18,6 +18,7 @@ pub struct Outcome {
 
 /// Cases that drew the same response from frames with the same anomalies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Group {
     pub response: String,
     pub anomalies: Vec<String>,

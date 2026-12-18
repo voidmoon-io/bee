@@ -1,7 +1,8 @@
 {
   "private": true,
   "scripts": {
-    "test": "tear test --runs 30"
+    "test": "tear test --runs 30",
+    "test:wire": "tear test wire.tear.ts --runs 200"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.4.0",

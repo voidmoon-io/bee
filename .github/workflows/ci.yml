@@ -185,9 +185,11 @@ jobs:
           # Ask Cargo for the same binary used by the durable integration tests.
           binary=$(cargo build --offline --locked --features durable-sessions,repro --bin bee --message-format=json \
             | jq -er 'select(.reason == "compiler-artifact" and .target.name == "bee" and .executable != null) | .executable')
+          wire=$(cargo build --offline --locked -p comb-wire --example wire_cli --message-format=json \
+            | jq -er 'select(.reason == "compiler-artifact" and .target.name == "wire_cli" and .executable != null) | .executable')
           cd test/tear
           bun install --frozen-lockfile
-          BEE_TEST_BIN="$binary" bun run test
+          BEE_TEST_BIN="$binary" WIRE_TEST_BIN="$wire" bun run test
 
   enforce-check:
     name: enforce and concurrency type-check

@@ -544,6 +544,212 @@ fn the_id_follows_the_content() {
     assert_eq!(a, sample_case().compute_id());
 }
 
+/// The `udp6` frame with a next header no layer is registered for, so the payload is `raw`.
+fn unknown_next6() -> Vec<u8> {
+    mutate(
+        &frame("udp6"),
+        vec![Op::Set {
+            path: "ipv6.next_header".into(),
+            value: Value::Uint(89),
+        }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn truncate_refuses_a_keep_past_any_frame() {
+    for keep in [usize::MAX, usize::MAX - 3, 1 << 40] {
+        let err = mutate(
+            &frame("udp4"),
+            vec![Op::Truncate {
+                path: "udp".into(),
+                keep,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("nothing to cut"), "{err}");
+    }
+}
+
+#[test]
+fn splice_and_drop_keep_a_next_header_no_layer_names() {
+    let base = unknown_next6();
+    assert_eq!(kinds(&dissect(&base))[1..], ["ipv6", "raw"]);
+    let dst = comb_wire::layer_from_bytes(&reg(), "ipv6_dst", &[0, 0, 1, 4, 0, 0, 0, 0]).unwrap();
+    let splice = Op::Splice {
+        after: "ipv6".into(),
+        layer: dst,
+    };
+    let out = dissect(&mutate(&base, vec![splice.clone()]).unwrap());
+    assert_eq!(kinds(&out)[1..], ["ipv6", "ipv6_dst", "raw"]);
+    assert_eq!(uint(&out, "ipv6.next_header"), 60);
+    assert_eq!(uint(&out, "ipv6_dst.next_header"), 89);
+    assert!(out.anomalies().is_empty(), "{:?}", out.anomalies());
+
+    // Dropping it again gives the seed back.
+    let back = mutate(
+        &base,
+        vec![
+            splice,
+            Op::DropLayer {
+                path: "ipv6_dst".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(back, base);
+
+    // Every chain ends by naming the seed's protocol, and the payload stays a payload.
+    let seed = Seed::new("ethernet", &base);
+    let e = expand(&reg(), "ext_chain", &seed, 1, 100).unwrap();
+    assert_eq!((e.cases.len(), e.skipped.len()), (6, 0));
+    for case in &e.cases {
+        let p = dissect(&case.frames[0].0);
+        let k = kinds(&p);
+        assert_eq!(k.last(), Some(&"raw"), "{k:?}");
+        let last = &p.layers[p.layers.len() - 2];
+        let next = last
+            .fields
+            .iter()
+            .find(|f| f.name == "next_header")
+            .unwrap();
+        assert_eq!(next.value.as_uint(), Some(89), "{k:?}");
+    }
+}
+
+#[test]
+fn recompute_all_renders_frames_with_values_nothing_can_compute() {
+    let r = reg();
+    for name in [
+        "icmp_unreach",
+        "icmpv6_ptb",
+        "quoted_echo6",
+        "hop_frag_udp6",
+    ] {
+        let base = frame(name);
+        let mut case = Case::new(vec![Seed::new("ethernet", &base)]).send(0, vec![], 0);
+        case.fixup = Fixup::RecomputeAll;
+        let frames = case.render(&r).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(frames[0].bytes, base, "{name}");
+    }
+    // And for everything a strategy makes from them.
+    for seed in seeds() {
+        for s in STRATEGIES {
+            for mut case in expand(&r, s.name, &seed, 1, 10_000).unwrap().cases {
+                case.fixup = Fixup::RecomputeAll;
+                case.render(&r)
+                    .unwrap_or_else(|e| panic!("{:?} {}: {e}", seed.name, s.name));
+            }
+        }
+    }
+}
+
+#[test]
+fn edits_that_would_outgrow_a_frame_are_refused_before_they_are_made() {
+    let base = frame("tcp_syn");
+    let big = Op::SetOption {
+        path: "tcp.options".into(),
+        index: 0,
+        kind: None,
+        len: None,
+        data: Some(Hex(vec![0; 100 * 1024])),
+    };
+    let grow = [
+        Op::Reorder {
+            path: "tcp.options".into(),
+            order: vec![0; 4096],
+        },
+        Op::Repeat {
+            path: "tcp.options".into(),
+            times: 4096,
+            index: Some(0),
+        },
+        Op::Repeat {
+            path: "tcp".into(),
+            times: 4,
+            index: None,
+        },
+    ];
+    for op in grow {
+        let err = mutate(&base, vec![big.clone(), op]).unwrap_err();
+        assert!(err.to_string().contains("the limit is"), "{err}");
+    }
+    for path in ["raw.data", "udp"] {
+        let chunk = Op::Extend {
+            path: path.into(),
+            bytes: Hex(vec![0; 200 * 1024]),
+        };
+        let err = mutate(&frame("udp4"), vec![chunk.clone(), chunk]).unwrap_err();
+        assert!(err.to_string().contains("the limit is"), "{path}: {err}");
+    }
+}
+
+#[test]
+fn strategies_work_with_a_registry_missing_layers() {
+    let mut r = Registry::new();
+    for desc in [
+        comb_wire::layers::ethernet(),
+        comb_wire::layers::ipv6(),
+        comb_wire::layers::udp(),
+    ] {
+        r.register(desc).unwrap();
+    }
+    let seed = Seed::new("ethernet", &frame("udp6"));
+    for s in STRATEGIES {
+        let planned = plan(&r, s.name, &seed).unwrap().count;
+        let e = expand(&r, s.name, &seed, 1, 10_000).unwrap();
+        assert_eq!(e.cases.len() + e.skipped.len(), planned, "{}", s.name);
+    }
+    assert_eq!(plan(&r, "ext_chain", &seed).unwrap().count, 0);
+    assert_eq!(plan(&r, "frag_overlap", &seed).unwrap().count, 0);
+}
+
+#[test]
+fn the_id_does_not_depend_on_key_order() {
+    let mut case = sample_case();
+    case.seal(&reg()).unwrap();
+    // The same case with every object's keys reversed is the same case.
+    fn reversed(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value as J;
+        match v {
+            J::Array(a) => J::Array(a.into_iter().map(reversed).collect()),
+            J::Object(m) => {
+                let mut entries: Vec<_> = m.into_iter().collect();
+                entries.reverse();
+                J::Object(entries.into_iter().map(|(k, v)| (k, reversed(v))).collect())
+            }
+            other => other,
+        }
+    }
+    let flipped = reversed(serde_json::to_value(&case).unwrap());
+    let again: Case = serde_json::from_value(flipped).unwrap();
+    assert_eq!(again, case);
+    assert_eq!(again.compute_id(), case.id);
+    // Pinned so a change to how ids are made is a deliberate one.
+    let mut bare = Case::new(vec![Seed::new("ethernet", &[0xab; 14])]).send(0, vec![], 7);
+    bare.seal(&reg()).unwrap();
+    assert_eq!(bare.id, "case:manual:385cc0e28ff47b1d");
+}
+
+#[test]
+fn every_lie_changes_the_frame() {
+    let r = reg();
+    for seed in seeds() {
+        for strategy in ["length_lies", "tlv_len_lies", "checksum_lies"] {
+            for case in expand(&r, strategy, &seed, 1, 10_000).unwrap().cases {
+                assert_ne!(
+                    case.frames[0].0,
+                    seed.frame.0,
+                    "{:?} {strategy} variant {:?}: {}",
+                    seed.name,
+                    case.lineage.variant,
+                    serde_json::to_string(&case.steps).unwrap()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn fixup_policies() {
     let r = reg();

@@ -351,11 +351,14 @@ pub fn apply(
                 let Value::Bytes(b) = &f.value else {
                     return Err(invalid(path, "extend takes a bytes field or a layer"));
                 };
+                fits(path, b.len().saturating_add(bytes.0.len()))?;
                 let mut b = b.clone();
                 b.extend_from_slice(&bytes.0);
                 reg.set(pkt, path, Value::Bytes(b))?;
             } else {
                 let li = pkt.layer_index(path)?;
+                let had = pkt.layers[li].trailer.as_ref().map_or(0, |t| t.0.len());
+                fits(path, had.saturating_add(bytes.0.len()))?;
                 pkt.layers[li]
                     .trailer
                     .get_or_insert_with(Hex::default)
@@ -381,8 +384,11 @@ pub fn apply(
                 let li = pkt.layer_index(path)?;
                 let frame = build(reg, pkt, fixup, path)?;
                 let start = header_bytes(&pkt.layers[..li]);
-                let end = start + keep;
-                if end >= frame.len() {
+                let end = start
+                    .checked_add(*keep)
+                    .filter(|&e| e < frame.len())
+                    .unwrap_or(frame.len());
+                if end == frame.len() {
                     return Err(invalid(
                         path,
                         format!(
@@ -408,6 +414,10 @@ pub fn apply(
                             format!("a packet may hold at most {MAX_TREE_LAYERS} layers"),
                         ));
                     }
+                    fits(
+                        path,
+                        header_bytes(&pkt.layers[li..=li]).saturating_mul(*times),
+                    )?;
                     let mut copy = pkt.layers[li].clone();
                     copy.anomalies.clear();
                     for _ in 1..*times {
@@ -424,6 +434,11 @@ pub fn apply(
                         .get(*i)
                         .cloned()
                         .ok_or_else(|| invalid(path, format!("has no option {i}")))?;
+                    fits(
+                        path,
+                        list.wire_len()
+                            .saturating_add(item.wire_len().saturating_mul(times - 1)),
+                    )?;
                     for _ in 1..*times {
                         list.items.insert(i + 1, item.clone());
                     }
@@ -439,14 +454,21 @@ pub fn apply(
                     format!("order may list at most {MAX_REPEAT} items"),
                 ));
             }
+            let item = |i: usize| {
+                list.items
+                    .get(i)
+                    .ok_or_else(|| invalid(path, format!("has no option {i}")))
+            };
+            // Measured before anything is copied: a short list of indices can name one large
+            // option many times.
+            let mut total = list.pad.0.len();
+            for &i in order {
+                total = total.saturating_add(item(i)?.wire_len());
+            }
+            fits(path, total)?;
             let items = order
                 .iter()
-                .map(|&i| {
-                    list.items
-                        .get(i)
-                        .cloned()
-                        .ok_or_else(|| invalid(path, format!("has no option {i}")))
-                })
+                .map(|&i| item(i).cloned())
                 .collect::<Result<Vec<OptionItem>, _>>()?;
             list.items = items;
             reg.set(pkt, path, Value::Options(list))?;
@@ -472,6 +494,7 @@ pub fn apply(
             if let Some(l) = len {
                 item.len = Some(*l);
             }
+            fits(path, list.wire_len())?;
             reg.set(pkt, path, Value::Options(list))?;
         }
         Op::DropLayer { path } => {
@@ -479,9 +502,11 @@ pub fn apply(
             if pkt.layers.len() == 1 {
                 return Err(invalid(path, "is the only layer"));
             }
-            pkt.layers.remove(li);
-            if li > 0 {
-                relink(reg, pkt, li - 1);
+            let dropped = pkt.layers.remove(li);
+            if li > 0 && li < pkt.layers.len() && !relink(reg, pkt, li - 1) {
+                // The layer before can't name what now follows it. What the dropped layer said
+                // came next is still true, so it takes that over.
+                inherit(reg, pkt, li - 1, &dropped);
             }
         }
         Op::Splice { after, layer } => {
@@ -515,9 +540,14 @@ pub fn apply(
             }
             let mut layer = layer.clone();
             measure(desc, &mut layer);
+            let before = pkt.layers[li].clone();
             pkt.layers.insert(li + 1, layer);
             relink(reg, pkt, li);
-            relink(reg, pkt, li + 1);
+            if li + 2 < pkt.layers.len() && !relink(reg, pkt, li + 1) {
+                // The new layer can't name what follows it. The layer before could say what
+                // that was, so the new layer says the same.
+                inherit(reg, pkt, li + 1, &before);
+            }
         }
         Op::Slice { path, start, len } => {
             let li = pkt.layer_index(path)?;
@@ -606,23 +636,23 @@ pub(crate) fn correct_value(
 
 /// After layers move, point layer `i`'s next-layer field at the layer that now follows it.
 /// Leaves it alone when the following layer isn't in its dispatch table (`raw`, or a layer it
-/// can't name).
-fn relink(reg: &Registry, pkt: &mut Packet, i: usize) {
+/// can't name). Returns whether the field now names the following layer.
+fn relink(reg: &Registry, pkt: &mut Packet, i: usize) -> bool {
     let Some(next_kind) = pkt.layers.get(i + 1).map(|l| l.kind.clone()) else {
-        return;
+        return false;
     };
     let Some(dispatch) = reg.get(&pkt.layers[i].kind).and_then(|d| d.next.as_ref()) else {
-        return;
+        return false;
     };
     if dispatch.field.is_empty() {
-        return;
+        return false;
     }
     let Some(f) = pkt.layers[i]
         .fields
         .iter_mut()
         .find(|f| f.name == dispatch.field)
     else {
-        return;
+        return false;
     };
     let current = f.value.as_uint();
     let already = dispatch
@@ -630,11 +660,57 @@ fn relink(reg: &Registry, pkt: &mut Packet, i: usize) {
         .iter()
         .any(|e| Some(e.value) == current && e.layer == next_kind);
     if already {
+        return true;
+    }
+    match dispatch.table.iter().find(|e| e.layer == next_kind) {
+        Some(e) => {
+            f.value = Value::Uint(e.value);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Copy `from`'s next-layer value into layer `i`'s next-layer field, when both count in the
+/// same numbers (their dispatch tables share an entry, as IPv6 and its extension headers do)
+/// and the value fits.
+fn inherit(reg: &Registry, pkt: &mut Packet, i: usize, from: &Layer) {
+    let next = |kind: &str| reg.get(kind).and_then(|d| d.next.as_ref());
+    let (Some(to_d), Some(from_d)) = (next(&pkt.layers[i].kind), next(&from.kind)) else {
         return;
+    };
+    let shared = to_d.table.iter().any(|a| {
+        from_d
+            .table
+            .iter()
+            .any(|b| a.value == b.value && a.layer == b.layer)
+    });
+    let value = from
+        .fields
+        .iter()
+        .find(|f| f.name == from_d.field)
+        .and_then(|f| f.value.as_uint());
+    let (true, Some(value)) = (shared, value) else {
+        return;
+    };
+    if let Some(f) = pkt.layers[i]
+        .fields
+        .iter_mut()
+        .find(|f| f.name == to_d.field && value <= mask(f.bit_len))
+    {
+        f.value = Value::Uint(value);
     }
-    if let Some(e) = dispatch.table.iter().find(|e| e.layer == next_kind) {
-        f.value = Value::Uint(e.value);
+}
+
+/// Refuse an edit that would leave a field or trailer larger than a frame may be.
+fn fits(path: &str, bytes: usize) -> Result<(), OpError> {
+    if bytes > MAX_FRAME_LEN {
+        return Err(invalid(
+            path,
+            format!("would be {bytes} bytes; the limit is {MAX_FRAME_LEN}"),
+        ));
     }
+    Ok(())
 }
 
 /// A `raw` layer holding `data`.

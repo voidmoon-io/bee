@@ -132,6 +132,8 @@ pub enum Fixup {
     #[default]
     RecomputeUnlessPinned,
     /// Every computed field is recomputed, pins included: the repaired version of a case.
+    /// Stale fields are written as they are: stale marks a value this frame can't compute, such
+    /// as a length inside an ICMP error's cut-short quotation.
     RecomputeAll,
     /// Nothing is recomputed. Computed fields keep whatever value they hold.
     None,
@@ -145,6 +147,7 @@ impl Fixup {
             f.state = match (self, f.state) {
                 (_, FieldState::Plain) => FieldState::Plain,
                 (Fixup::RecomputeUnlessPinned, s) => s,
+                (Fixup::RecomputeAll, FieldState::PreserveStale) => FieldState::PreserveStale,
                 (Fixup::RecomputeAll, _) => FieldState::Auto,
                 (Fixup::None, _) => FieldState::PreserveStale,
             };
@@ -314,9 +317,44 @@ impl Case {
         let mut bare = self.clone();
         bare.id.clear();
         bare.frames.clear();
-        let json = serde_json::to_string(&bare).expect("a case always serializes");
+        let value = serde_json::to_value(&bare).expect("a case always serializes");
+        let mut json = String::new();
+        canonical(&value, &mut json);
         let label = self.lineage.strategy.as_deref().unwrap_or("manual");
         format!("case:{label}:{:016x}", fnv1a(json.as_bytes()))
+    }
+}
+
+/// `v` as JSON with every object's keys sorted. serde_json's own key order depends on a cargo
+/// feature (`preserve_order`) that any crate in the build can turn on, so an id can't hash that.
+fn canonical(v: &serde_json::Value, out: &mut String) {
+    use serde_json::Value as J;
+    match v {
+        J::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        J::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (i, (k, item)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&J::String(k.clone()).to_string());
+                out.push(':');
+                canonical(item, out);
+            }
+            out.push('}');
+        }
+        scalar => out.push_str(&scalar.to_string()),
     }
 }
 

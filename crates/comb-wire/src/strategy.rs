@@ -103,32 +103,20 @@ pub fn plan(reg: &Registry, strategy: &str, seed: &Seed) -> Result<Plan, Strateg
     let pkt = seed.dissect(reg);
     let ctx = Ctx { reg, pkt: &pkt };
     let basis = match strategy {
-        "length_lies" => vec![
-            ("length fields".into(), computed_fields(&ctx, false).len()),
-            ("values each".into(), 5),
-        ],
-        "checksum_lies" => vec![
-            ("checksum fields".into(), checksums(&ctx).len()),
-            ("values each".into(), 4),
-        ],
+        // The count doesn't depend on the random values, only on how many there are.
+        "length_lies" => vec![(
+            "length values".into(),
+            length_lies(&ctx, &mut Rng::new(0)).len(),
+        )],
+        "checksum_lies" => vec![("checksum values".into(), checksum_lies(&ctx).len())],
         "checksum_valid_but_wrong_field" => vec![("field values".into(), wrong_fields(&ctx).len())],
         "option_storm" => vec![("storms".into(), storms(&ctx).len())],
-        "tlv_len_lies" => vec![
-            ("options with data".into(), tlv_items(&ctx).len()),
-            ("lengths each".into(), 5),
-        ],
+        "tlv_len_lies" => vec![("option lengths".into(), tlv_len_lies(&ctx).len())],
         "chain_depth" => vec![
             ("self-nesting layers".into(), nesting_layers(&ctx).len()),
             ("depths each".into(), DEPTHS.len()),
         ],
-        "ext_chain" => vec![(
-            "chains".into(),
-            if ext_anchor(&ctx).is_some() {
-                EXT_CHAINS.len()
-            } else {
-                0
-            },
-        )],
+        "ext_chain" => vec![("chains".into(), ext_chain(&ctx).len())],
         "frag_overlap" => vec![
             ("IP layers".into(), frag_targets(&ctx).len()),
             ("splits each".into(), FRAG_SPLITS.len()),
@@ -286,22 +274,53 @@ fn length_lies(ctx: &Ctx<'_>, rng: &mut Rng) -> Vec<Draft> {
     for (li, fi) in computed_fields(ctx, false) {
         let path = ctx.field_path(li, fi);
         let bits = ctx.pkt.layers[li].fields[fi].bit_len;
-        let random = rng.next() & crate::bits::mask(bits);
-        let pins = [
-            (
-                Some(0),
-                None,
-                "claim the covered bytes are empty".to_string(),
-            ),
-            (None, Some(-1), "claim one unit less than was sent".into()),
-            (None, Some(1), "claim one unit more than was sent".into()),
-            (
-                Some(crate::bits::mask(bits)),
-                None,
-                format!("claim the largest length {bits} bits can say"),
-            ),
-            (Some(random), None, "a random length".into()),
-        ];
+        let max = crate::bits::mask(bits);
+        // A lie has to differ from the truth, and from the other lies. Without the correct
+        // value there is nothing to be one more or less than.
+        let correct = correct_value(ctx.reg, ctx.pkt, li, fi).ok();
+        let mut taken: Vec<u64> = correct.into_iter().collect();
+        let mut pins: Vec<(Option<u64>, Option<i64>, String)> = Vec::new();
+        let mut add = |taken: &mut Vec<u64>, v: u64, delta: Option<i64>, reason: String| {
+            if !taken.contains(&v) {
+                taken.push(v);
+                pins.push((delta.is_none().then_some(v), delta, reason));
+            }
+        };
+        add(
+            &mut taken,
+            0,
+            None,
+            "claim the covered bytes are empty".into(),
+        );
+        if let Some(c) = correct {
+            add(
+                &mut taken,
+                c.wrapping_sub(1) & max,
+                Some(-1),
+                "claim one unit less than was sent".into(),
+            );
+            add(
+                &mut taken,
+                c.wrapping_add(1) & max,
+                Some(1),
+                "claim one unit more than was sent".into(),
+            );
+        }
+        add(
+            &mut taken,
+            max,
+            None,
+            format!("claim the largest length {bits} bits can say"),
+        );
+        // The random value steps past any value already used, so there is always one (unless
+        // the field is too narrow to have a value left) and the count doesn't depend on it.
+        let mut random = rng.next() & max;
+        if (taken.len() as u64) <= max {
+            while taken.contains(&random) {
+                random = random.wrapping_add(1) & max;
+            }
+            add(&mut taken, random, None, "a random length".into());
+        }
         for (value, delta, reason) in pins {
             out.push(one(vec![op(
                 Op::Pin {
@@ -339,16 +358,22 @@ fn checksum_lies(ctx: &Ctx<'_>) -> Vec<Draft> {
         } else {
             correct.swap_bytes() >> (64 - bits)
         };
-        let pins = [
-            (Some(0), None, "zero: for UDP over IPv4, \"no checksum\""),
-            (Some(max), None, "all ones: the other ones'-complement zero"),
-            (None, Some(1), "off by one"),
-            (
-                Some(swapped),
-                None,
-                "the right value in the wrong byte order",
-            ),
+        let candidates = [
+            (0, None, "zero: for UDP over IPv4, \"no checksum\""),
+            (max, None, "all ones: the other ones'-complement zero"),
+            (correct.wrapping_add(1) & max, Some(1), "off by one"),
+            (swapped, None, "the right value in the wrong byte order"),
         ];
+        // A lie has to differ from the truth (a checksum like 0xa8a8 reads the same in either
+        // byte order) and from the other lies.
+        let mut taken = vec![correct];
+        let mut pins = Vec::new();
+        for (v, delta, reason) in candidates {
+            if !taken.contains(&v) {
+                taken.push(v);
+                pins.push((delta.is_none().then_some(v), delta, reason));
+            }
+        }
         for (value, delta, reason) in pins {
             out.push(one(vec![op(
                 Op::Pin {
@@ -571,42 +596,47 @@ fn option_storm(ctx: &Ctx<'_>) -> Vec<Draft> {
         .collect()
 }
 
-/// Options with data: `(layer, field, index, correct length byte)`.
-fn tlv_items(ctx: &Ctx<'_>) -> Vec<(usize, usize, usize, Option<u8>)> {
-    let mut out = Vec::new();
-    for (li, fi, format, list) in option_fields(ctx) {
-        for (i, item) in list.items.iter().enumerate() {
-            if let Some(data) = &item.data {
-                out.push((li, fi, i, format.len_for(data.0.len())));
-            }
-        }
-    }
-    out
-}
-
 fn tlv_len_lies(ctx: &Ctx<'_>) -> Vec<Draft> {
     let mut out = Vec::new();
-    for (li, fi, index, correct) in tlv_items(ctx) {
+    for (li, fi, format, list) in option_fields(ctx) {
         let path = ctx.field_path(li, fi);
-        let c = correct.unwrap_or(2);
-        let lens = [
-            (0, "a length of zero, too short to cover itself".to_string()),
-            (1, "a length of one, too short to cover itself".into()),
-            (c.wrapping_sub(1), format!("one less than the correct {c}")),
-            (c.wrapping_add(1), format!("one more than the correct {c}")),
-            (255, "the largest length byte".into()),
-        ];
-        for (len, reason) in lens {
-            out.push(one(vec![op(
-                Op::SetOption {
-                    path: path.clone(),
-                    index,
-                    kind: None,
-                    len: Some(len),
-                    data: None,
-                },
-                reason,
-            )]));
+        for (index, item) in list.items.iter().enumerate() {
+            let Some(data) = &item.data else { continue };
+            // The length this option carries now. A lie has to differ from it.
+            let current = item.len.or_else(|| format.len_for(data.0.len()));
+            let mut lens: Vec<(u8, String)> = Vec::new();
+            let mut add = |len: u8, reason: String| {
+                if Some(len) != current && lens.iter().all(|(l, _)| *l != len) {
+                    lens.push((len, reason));
+                }
+            };
+            for len in [0u8, 1] {
+                add(
+                    len,
+                    if format.data_len(len).is_none() {
+                        format!("a length of {len}, too short to cover itself")
+                    } else {
+                        format!("a length of {len}, the shortest that covers itself")
+                    },
+                );
+            }
+            if let Some(c) = current {
+                add(c.wrapping_sub(1), format!("one less than the current {c}"));
+                add(c.wrapping_add(1), format!("one more than the current {c}"));
+            }
+            add(255, "the largest length byte".into());
+            for (len, reason) in lens {
+                out.push(one(vec![op(
+                    Op::SetOption {
+                        path: path.clone(),
+                        index,
+                        kind: None,
+                        len: Some(len),
+                        data: None,
+                    },
+                    reason,
+                )]));
+            }
         }
     }
     out
@@ -691,13 +721,13 @@ fn ext_anchor(ctx: &Ctx<'_>) -> Option<usize> {
 
 /// A minimal extension header of `kind`: eight bytes, PadN where it takes options, routing type
 /// 253 (RFC 3692 experimental) with no segments left.
-fn ext_header(reg: &Registry, kind: &str) -> Layer {
+fn ext_header(reg: &Registry, kind: &str) -> Option<Layer> {
     let bytes: [u8; 8] = match kind {
         "ipv6_hop" | "ipv6_dst" => [0, 0, 1, 4, 0, 0, 0, 0],
         "ipv6_route" => [0, 0, 253, 0, 0, 0, 0, 0],
         _ => [0, 0, 0, 0, 0x57, 0x49, 0x52, 0x45],
     };
-    layer_from_bytes(reg, kind, &bytes).expect("built-in extension headers dissect")
+    layer_from_bytes(reg, kind, &bytes)
 }
 
 fn ext_chain(ctx: &Ctx<'_>) -> Vec<Draft> {
@@ -707,21 +737,23 @@ fn ext_chain(ctx: &Ctx<'_>) -> Vec<Draft> {
     let after = ctx.pkt.layer_path(anchor);
     EXT_CHAINS
         .iter()
-        .map(|(name, kinds)| {
-            // Splicing each right after the IPv6 header, last first, leaves them in order.
-            one(kinds
+        .filter_map(|(name, kinds)| {
+            // Splicing each right after the IPv6 header, last first, leaves them in order. A
+            // chain with a header this registry doesn't have is left out.
+            kinds
                 .iter()
                 .rev()
                 .map(|k| {
-                    op(
+                    Some(op(
                         Op::Splice {
                             after: after.clone(),
-                            layer: ext_header(ctx.reg, k),
+                            layer: ext_header(ctx.reg, k)?,
                         },
                         format!("{name}: insert {k}"),
-                    )
+                    ))
                 })
-                .collect())
+                .collect::<Option<Vec<_>>>()
+                .map(one)
         })
         .collect()
 }
@@ -774,6 +806,9 @@ fn frag_targets(ctx: &Ctx<'_>) -> Vec<(usize, usize, usize)> {
         };
         let mut anchor = li;
         if kind == "ipv6" {
+            if ext_header(ctx.reg, "ipv6_frag").is_none() {
+                continue;
+            }
             while ctx
                 .pkt
                 .layers
@@ -805,6 +840,12 @@ fn frag_overlap(ctx: &Ctx<'_>, rng: &mut Rng) -> Vec<Draft> {
     let mut out = Vec::new();
     for (li, anchor, payload) in frag_targets(ctx) {
         let v6 = ctx.pkt.layers[li].kind == "ipv6";
+        // `frag_targets` leaves IPv6 out when the registry has no fragment header.
+        let frag_header = if v6 {
+            ext_header(ctx.reg, "ipv6_frag")
+        } else {
+            None
+        };
         let id = rng.next();
         // The new IPv6 fragment header is addressed by its index among the packet's fragment
         // headers.
@@ -829,11 +870,11 @@ fn frag_overlap(ctx: &Ctx<'_>, rng: &mut Rng) -> Vec<Draft> {
                 let from = if start * 8 < payload { start * 8 } else { 8 };
                 let len = units.map_or(payload - from, |u| (u * 8).min(payload - from));
                 let mut ops = Vec::new();
-                if v6 {
+                if let Some(layer) = &frag_header {
                     ops.push(op(
                         Op::Splice {
                             after: after.clone(),
-                            layer: ext_header(ctx.reg, "ipv6_frag"),
+                            layer: layer.clone(),
                         },
                         "add a fragment header",
                     ));

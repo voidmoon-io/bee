@@ -310,3 +310,65 @@ proptest! {
         prop_assert_eq!(r.build(&back).unwrap(), f);
     }
 }
+
+#[test]
+fn router_advertisement_with_a_zero_length_option() {
+    // The MTU option's length byte set to 0: flagged, and the frame still round-trips.
+    let r = Registry::standard();
+    let mut f = hex(RA);
+    let mtu_len = f.len() - 7;
+    assert_eq!(f[mtu_len - 1], 5, "MTU option kind");
+    f[mtu_len] = 0;
+    let pkt = r.dissect("ipv6", &f, &DissectOptions::default());
+    assert!(pkt.anomalies().iter().any(|(_, a)| matches!(
+        a,
+        Anomaly::LengthMismatch { field, declared: 0, .. } if field == "options[1].len"
+    )));
+    assert_eq!(r.build(&pkt).unwrap(), f);
+}
+
+#[test]
+fn error_quoting_a_truncated_extension_header_chain() {
+    // Time exceeded quoting an IPv6 packet whose hop-by-hop header claims 16 bytes but is cut at
+    // 6: the quote ends inside the chain.
+    let r = Registry::standard();
+    let mut quote = hex("6000000000201140");
+    quote[6] = 0; // next header: hop-by-hop
+    quote.extend(addr_pair());
+    quote.extend(hex("1101 050200000100")[..6].iter());
+    let mut f = hex("6000000000003a40");
+    f.extend(addr_pair());
+    f.extend(hex("03000000 00000000"));
+    f.extend(&quote);
+    let len = ((f.len() - 40) as u16).to_be_bytes();
+    f[4..6].copy_from_slice(&len);
+    let mut pkt = r.dissect("ipv6", &f, &DissectOptions::default());
+    pkt.auto("icmpv6.checksum").unwrap();
+    let f = r.build(&pkt).unwrap();
+
+    let pkt = r.dissect("ipv6", &f, &DissectOptions::default());
+    assert_eq!(
+        kinds(&pkt),
+        ["ipv6", "icmpv6", "icmpv6_error", "ipv6", "ipv6_hop"]
+    );
+    // The truncated hop-by-hop header's options are cut short; that is reported, the quoted
+    // payload length is not judged, and the bytes survive.
+    assert!(
+        pkt.anomalies().iter().all(|(l, _)| l == "ipv6_hop"),
+        "{:?}",
+        pkt.anomalies()
+    );
+    assert_eq!(
+        pkt.field("ipv6[1].payload_len").unwrap().state,
+        FieldState::PreserveStale
+    );
+    assert_eq!(r.build(&pkt).unwrap(), f);
+}
+
+fn addr_pair() -> Vec<u8> {
+    let mut a = vec![0u8; 15];
+    a.push(1);
+    a.extend([0u8; 15]);
+    a.push(2);
+    a
+}

@@ -105,6 +105,12 @@ pub enum PathError {
     TooWide { path: String, bits: u32, value: u64 },
     #[error("`{0}` is not a computed field, so it cannot be auto")]
     NotComputed(String),
+    #[error("`{path}` is exactly {len} bytes; {found} does not fit")]
+    WrongLength {
+        path: String,
+        len: usize,
+        found: usize,
+    },
 }
 
 impl Packet {
@@ -115,6 +121,12 @@ impl Packet {
     }
 
     /// Set a field's value. On a computed field this pins it.
+    ///
+    /// This checks only what the tree itself knows (type, uint width). [`Registry::set`] also
+    /// checks the layer's descriptor, such as fixed byte lengths, so an edit can't leave a tree
+    /// that fails to build.
+    ///
+    /// [`Registry::set`]: crate::Registry::set
     pub fn set(&mut self, path: &str, value: Value) -> Result<(), PathError> {
         let (li, fi) = self.resolve(path)?;
         let f = &mut self.layers[li].fields[fi];
@@ -228,7 +240,7 @@ impl Packet {
         out
     }
 
-    fn resolve(&self, path: &str) -> Result<(usize, usize), PathError> {
+    pub(crate) fn resolve(&self, path: &str) -> Result<(usize, usize), PathError> {
         let (layer_part, field) = path
             .split_once('.')
             .ok_or_else(|| PathError::Syntax(path.to_string()))?;

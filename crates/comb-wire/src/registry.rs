@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::desc::{DescError, FieldDesc, FieldKind, LayerDesc, LenSpec};
+use crate::tree::{Packet, PathError};
+use crate::value::Value;
 
 /// The always-present fallback layer: one `data` field holding every remaining byte.
 pub const RAW_LAYER: &str = "raw";
@@ -66,5 +68,32 @@ fn raw_desc() -> LayerDesc {
             doc: String::new(),
         }],
         next: None,
+    }
+}
+
+impl Registry {
+    /// [`Packet::set`], also checked against the layer's descriptor: a fixed-length bytes field
+    /// keeps its length. Prefer this for edits that come from a model.
+    pub fn set(&self, pkt: &mut Packet, path: &str, value: Value) -> Result<(), PathError> {
+        let (li, fi) = pkt.resolve(path)?;
+        let fixed = self
+            .get(&pkt.layers[li].kind)
+            .and_then(|d| d.fields.get(fi))
+            .and_then(|fd| match &fd.kind {
+                FieldKind::Bytes {
+                    len: LenSpec::Fixed(n),
+                } => Some(*n),
+                _ => None,
+            });
+        if let (Some(len), Value::Bytes(b)) = (fixed, &value) {
+            if b.len() != len {
+                return Err(PathError::WrongLength {
+                    path: path.to_string(),
+                    len,
+                    found: b.len(),
+                });
+            }
+        }
+        pkt.set(path, value)
     }
 }

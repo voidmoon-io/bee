@@ -27,7 +27,7 @@ Wire is driven by a model through tools, so its authority has to be bounded the 
 
 All raw sockets belong to **`bee wire-worker`**, which runs in its own kernel scope (the **wire scope**) beside the tool scope. This mirrors how `bee proxy-worker` runs in the proxy scope.
 
-- Tool children keep today's seccomp filter. They never get `AF_PACKET`, `SOCK_RAW` or `CAP_NET_RAW`.
+- Tool children never get `AF_PACKET`, `SOCK_RAW` or `CAP_NET_RAW`. **Today's seccomp filter does not guarantee this on its own.** It denies those sockets only in network-enforced mode (`SeccompFilter::for_policy(network_enforced)`, where `network_enforced` means the policy grants TCP ports). The base filter allows them, so what stops a child today is that it lacks `CAP_NET_RAW` in the host namespace. Before Wire ships, the base filter must deny `socket(AF_PACKET, *)` and `socket(AF_INET | AF_INET6, SOCK_RAW)` unconditionally, with tests for both policy modes. Wire must not rely on the capability alone.
 - The model reaches raw I/O only through the `net_*` tools and codemode (PsychoScript, and Monty under `legacy-python`). These send typed requests over the worker's control channel. Each request is scope-checked twice, by the harness and by the worker, before anything is built or sent.
 - The worker gets its own seccomp profile. It allows `socket(AF_PACKET, SOCK_RAW | SOCK_DGRAM)` and `socket(AF_INET | AF_INET6, SOCK_RAW)`, and nothing else beyond what the proxy worker already has. It still denies `io_uring` and keeps `no_new_privs`.
 
@@ -39,14 +39,25 @@ The primary containment is **topological**, not a filter.
 - The wire worker joins that namespace in `pre_exec`. It cannot see or bind host interfaces, because they don't exist in its namespace. A frame it writes can reach only lab endpoints.
 - The lab namespace is **never bridged, routed or NATed** to the host or external networks. A lab profile that asks for that is refused when it is compiled.
 
-This makes "raw frames reach only the lab" a property of the kernel's namespace boundary. It holds even if the worker is compromised and even on hosts without BPF-LSM.
+This makes "raw frames reach only the lab" a property of the kernel's namespace boundary. It holds even if the worker is compromised and even on hosts without BPF-LSM, **provided the startup invariants below hold before the worker reads its first request**.
+
+A network namespace isolates network resources: interfaces, routes, sockets, and the `/proc/sys/net` files that belong to the namespace. It does not isolate the filesystem or other kernel state. So the worker, in `pre_exec` and before it accepts a request, must:
+
+1. **Enter the namespace or fail closed.** If `setns` into the lab's user and net namespaces fails, the worker exits. There is no fallback to the host namespace. After entry it compares its netns inode with the one bee recorded when it created the lab, and refuses to start on a mismatch.
+2. **Inherit no descriptors** except its control channel. Everything else is `O_CLOEXEC` or closed explicitly. In particular it must not inherit a socket, netlink handle or namespace fd from the host namespace, because a host-namespace socket keeps host reachability after `setns`.
+3. **Drop capabilities to the minimum.** Inside the lab user namespace it keeps `CAP_NET_RAW`, plus `CAP_NET_ADMIN` only when the lab profile needs to set offloads on lab interfaces. It holds nothing in the host user namespace. `no_new_privs` is set.
+4. **Write nothing outside its run directory.** The same Landlock filesystem model as tool children applies. `/proc/sys` is read-only, and in particular the worker cannot write `/proc/sys/net` sysctls. Lab sysctls are set by bee when it creates the lab, from the lab profile.
+5. **Apply its seccomp profile last**, after the steps above, so that a request can't run before the filter does.
 
 ### 3. BPF-LSM adds defense in depth, keyed by interface
 
 Where bee runs under enforcement, the wire scope also gets LSM rules:
 
 - **`socket_create`** (new hook): the wire scope may create only the families and types in Decision 1. Every other scope keeps the current behaviour.
-- **`socket_bind` / `socket_sendmsg`**: decode `sockaddr_ll` and allow only interface indexes in a new per-scope `WIRE_IFACE` map, the lab interfaces from Decision 2. Unknown families still fail closed.
+- **`socket_bind` / `socket_sendmsg`**: the rule depends on the address family.
+  - **`AF_PACKET`:** decode `sockaddr_ll` and allow only interface indexes in a new per-scope `WIRE_IFACE` map, the lab interfaces from Decision 2.
+  - **Raw `AF_INET` / `AF_INET6`:** these carry IP addresses, not interfaces. For the wire scope they are checked against the lab's address ranges in a per-scope `WIRE_NET` map, not against the session's `NET_ALLOW` egress allowlist. The worker also binds each raw IP socket to a lab interface with `SO_BINDTODEVICE`, and `socket_setsockopt` refuses any other device.
+  - **Addressless sends** on a connected or bound socket: `socket_sendmsg` without an address is allowed only if the socket's earlier bind or connect passed the checks above. Unknown families still fail closed.
 - Denials feed the session's audit ring like every other denial.
 
 ### 4. `[policy.wire]` is the scope, and it is lab-first

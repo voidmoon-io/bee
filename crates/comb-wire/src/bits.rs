@@ -45,18 +45,19 @@ pub(crate) fn write_bits(buf: &mut Vec<u8>, bit_off: usize, bits: u32, value: u6
 /// RFC 1071 Internet checksum (ones'-complement of the ones'-complement sum of 16-bit words; an
 /// odd trailing byte is padded with zero).
 pub(crate) fn internet_checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum: u32 = 0;
+    // u64 cannot overflow: it would take 2^48 words, far beyond any frame.
+    let mut sum: u64 = 0;
     let mut carry: Option<u8> = None;
     for part in parts {
         for &b in *part {
             match carry.take() {
-                Some(hi) => sum += u32::from(u16::from_be_bytes([hi, b])),
+                Some(hi) => sum += u64::from(u16::from_be_bytes([hi, b])),
                 None => carry = Some(b),
             }
         }
     }
     if let Some(hi) = carry {
-        sum += u32::from(u16::from_be_bytes([hi, 0]));
+        sum += u64::from(u16::from_be_bytes([hi, 0]));
     }
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);

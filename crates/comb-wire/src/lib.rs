@@ -40,7 +40,7 @@ mod value;
 pub use build::BuildError;
 pub use desc::{
     ChecksumAlgo, DescError, Dispatch, DispatchEntry, FieldDesc, FieldKind, LayerDesc, LenSpec,
-    Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_NAME_LEN,
+    Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
 };
 pub use dissect::{DissectOptions, SliceBy, DEFAULT_MAX_LAYERS};
 pub use registry::{Registry, RAW_LAYER};

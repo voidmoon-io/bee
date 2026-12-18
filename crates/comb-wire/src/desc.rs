@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FIELDS_PER_LAYER: usize = 256;
 /// Longest layer or field name.
 pub const MAX_NAME_LEN: usize = 32;
+/// Longest fixed-length bytes field. Real headers are far smaller; the bound keeps offset
+/// arithmetic and schema sizes well away from overflow.
+pub const MAX_FIXED_LEN: usize = 65_535;
 
 /// One protocol layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +212,12 @@ impl LayerDesc {
                         ));
                     }
                     match len {
+                        LenSpec::Fixed(n) if *n > MAX_FIXED_LEN => {
+                            return Err(field_err(
+                                &f.name,
+                                format!("fixed length {n} is over {MAX_FIXED_LEN} bytes"),
+                            ))
+                        }
                         LenSpec::Fixed(_) => {}
                         LenSpec::Rest => {
                             if i + 1 != self.fields.len() {

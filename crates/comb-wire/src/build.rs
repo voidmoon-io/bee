@@ -125,7 +125,20 @@ fn build_layer(
             if layer.fields[i].state != FieldState::Auto || !pass.covers(rel) {
                 continue;
             }
-            let v = relation_value(rel, &header, offsets[i], *bits, payload);
+            let Some(v) = relation_value(rel, &header, offsets[i], *bits, payload) else {
+                return Err(bad(
+                    &fd.name,
+                    format!(
+                        "the {} length cannot be written in {bits} bits with this unit and \
+                         bias; pin a value instead",
+                        match rel {
+                            Relation::Length { scope, .. } =>
+                                scope_len(*scope, hdr_len, payload.len()),
+                            Relation::Checksum { .. } => 0,
+                        }
+                    ),
+                ));
+            };
             write_bits(&mut header, offsets[i], *bits, v);
         }
     }
@@ -155,18 +168,24 @@ impl Pass {
 /// The correct value of a computed field, given its layer's header bytes (with that field at
 /// `field_bit` for `bits` bits) and payload. Shared by dissect (to detect lies) and build (to fill
 /// in `Auto` fields), so the two always agree.
+///
+/// `None` when no value is correct: the length is negative after the bias, is not a whole number
+/// of units, or does not fit in `bits`. Such a field can only be pinned.
 pub(crate) fn relation_value(
     rel: &Relation,
     header: &[u8],
     field_bit: usize,
     bits: u32,
     payload: &[u8],
-) -> u64 {
+) -> Option<u64> {
     match rel {
         Relation::Length { scope, unit, bias } => {
-            let len = scope_len(*scope, header.len(), payload.len()) as i128;
-            let v = ((len + i128::from(*bias)).max(0) / i128::from((*unit).max(1))) as u64;
-            v & mask(bits)
+            let len = scope_len(*scope, header.len(), payload.len()) as i128 + i128::from(*bias);
+            let unit = i128::from((*unit).max(1));
+            if len < 0 || len % unit != 0 {
+                return None;
+            }
+            u64::try_from(len / unit).ok().filter(|&v| v <= mask(bits))
         }
         Relation::Checksum {
             algo: ChecksumAlgo::Internet,
@@ -174,11 +193,11 @@ pub(crate) fn relation_value(
         } => {
             let mut h = header.to_vec();
             write_bits(&mut h, field_bit, bits, 0);
-            u64::from(match scope {
+            Some(u64::from(match scope {
                 Scope::Layer => internet_checksum(&[&h]),
                 Scope::Payload => internet_checksum(&[payload]),
                 Scope::LayerAndPayload => internet_checksum(&[&h, payload]),
-            })
+            }))
         }
     }
 }

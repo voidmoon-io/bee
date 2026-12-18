@@ -30,6 +30,8 @@ pub enum SliceBy {
 #[serde(default, deny_unknown_fields)]
 pub struct DissectOptions {
     pub slice_by: SliceBy,
+    /// Most layers in the result, counting the `raw` layer that holds whatever is left at the
+    /// limit. So `max_layers: 1` always gives a single `raw` layer with a `depth_limit` anomaly.
     pub max_layers: usize,
 }
 
@@ -147,7 +149,7 @@ fn dissect_layer(
                 let n = match len {
                     LenSpec::Fixed(n) => {
                         if *n > avail {
-                            return Err(truncated(off + n));
+                            return Err(truncated(off.saturating_add(*n)));
                         }
                         *n
                     }
@@ -208,11 +210,12 @@ fn dissect_layer(
         let found = f.value.as_uint().unwrap_or(0);
         let rel_bit = (f.bit_offset.unwrap_or(0) - start as u64 * 8) as usize;
         let expected = relation_value(rel, header, rel_bit, f.bit_len, payload);
-        if found == expected {
+        if expected == Some(found) {
             continue;
         }
+        // Pinned keeps the bytes exact. `expected` stays empty when no value would be correct.
         f.state = FieldState::Pinned;
-        f.expected = Some(Value::Uint(expected));
+        f.expected = expected.map(Value::Uint);
         anomalies.push(match rel {
             Relation::Length { scope, unit, bias } => Anomaly::LengthMismatch {
                 field: fd.name.clone(),
@@ -222,7 +225,8 @@ fn dissect_layer(
             Relation::Checksum { .. } => Anomaly::BadChecksum {
                 field: fd.name.clone(),
                 found,
-                expected,
+                // Checksums always have a correct value.
+                expected: expected.unwrap_or(0),
             },
         });
     }
@@ -264,7 +268,8 @@ fn declared_payload_end(desc: &LayerDesc, fields: &[Field], hdr_len: usize) -> O
             Scope::Payload => hdr_len as i128 + covered,
             Scope::Layer => continue,
         };
-        return (end >= hdr_len as i128).then_some(end as usize);
+        // A boundary beyond usize is beyond the capture too, so it is no boundary at all.
+        return usize::try_from(end).ok().filter(|&e| e >= hdr_len);
     }
     None
 }

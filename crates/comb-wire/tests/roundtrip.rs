@@ -255,7 +255,7 @@ fn hlen_larger_than_capture_takes_what_is_there() {
     );
     assert!(pkt.anomalies().iter().any(|(_, a)| matches!(
         a,
-        Anomaly::LengthMismatch { field, declared: 52, actual: 4 } if field == "hlen"
+        Anomaly::LengthMismatch { field, declared: 52, actual: 4 } if field == "opts"
     )));
     assert_eq!(r.build(&pkt).unwrap(), bytes);
 }

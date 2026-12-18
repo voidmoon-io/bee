@@ -157,16 +157,18 @@ fn dissect_layer(
                     LenSpec::FromField { field, unit, minus } => {
                         let v = uint_of(&fields, field);
                         let declared = i128::from(v) * i128::from(*unit) - i128::from(*minus);
+                        // Named for the field being sized (its length in bytes), not the length
+                        // field, which may get its own anomaly as a computed field.
                         if declared < 0 {
                             anomalies.push(Anomaly::LengthMismatch {
-                                field: field.clone(),
+                                field: fd.name.clone(),
                                 declared: clamp(declared),
                                 actual: 0,
                             });
                             0
                         } else if declared > avail as i128 {
                             anomalies.push(Anomaly::LengthMismatch {
-                                field: field.clone(),
+                                field: fd.name.clone(),
                                 declared: clamp(declared),
                                 actual: avail as i64,
                             });

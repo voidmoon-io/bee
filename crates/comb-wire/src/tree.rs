@@ -192,6 +192,7 @@ impl Packet {
     pub fn summary(&self) -> Vec<String> {
         const MAX_FIELDS: usize = 8;
         const MAX_HEX: usize = 16;
+        const MAX_LIST: usize = 8;
         self.layers
             .iter()
             .zip(self.layer_paths())
@@ -209,9 +210,17 @@ impl Packet {
                         }
                         Value::Bytes(b) => s.push_str(&format!("<{} bytes>", b.len())),
                         Value::Options(o) => {
-                            let kinds: Vec<String> =
-                                o.items.iter().map(|i| i.kind.to_string()).collect();
-                            s.push_str(&format!("[{}]", kinds.join(",")));
+                            let kinds: Vec<String> = o
+                                .items
+                                .iter()
+                                .take(MAX_LIST)
+                                .map(|i| i.kind.to_string())
+                                .collect();
+                            s.push_str(&format!("[{}", kinds.join(",")));
+                            if o.items.len() > MAX_LIST {
+                                s.push_str(&format!(",…+{}", o.items.len() - MAX_LIST));
+                            }
+                            s.push(']');
                         }
                     }
                     if f.state == FieldState::Pinned {
@@ -225,8 +234,16 @@ impl Packet {
                     s.push_str(&format!(" trailer=<{} bytes>", t.0.len()));
                 }
                 if !l.anomalies.is_empty() {
-                    let kinds: Vec<&str> = l.anomalies.iter().map(anomaly_kind).collect();
+                    let kinds: Vec<&str> = l
+                        .anomalies
+                        .iter()
+                        .take(MAX_LIST)
+                        .map(anomaly_kind)
+                        .collect();
                     s.push_str(&format!(" !{}", kinds.join(",")));
+                    if l.anomalies.len() > MAX_LIST {
+                        s.push_str(&format!(",…+{}", l.anomalies.len() - MAX_LIST));
+                    }
                 }
                 s
             })

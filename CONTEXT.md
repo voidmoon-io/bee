@@ -56,6 +56,30 @@ _Avoid_: Proxy sandbox, sidecar container
 The session's HTTP(S) interception proxy as a whole — the confined `bee proxy-worker` and the harness side that drives it and owns the exchange store.
 _Avoid_: MITM, Burp, proxy server
 
+**Wire**:
+Comb below HTTP: the I/O-free `comb-wire` codec that dissects frames into a field tree addressed by path and builds them back, including with computed fields pinned to wrong values; the confined `bee wire-worker` that sends and captures raw frames; and the `net_*` tools over both (ADR 0005).
+_Avoid_: Packet fuzzer, scapy, raw socket tool
+
+**Wire scope**:
+The kernel scope `bee wire-worker` runs in. It is joined to the session's lab network namespace, so the only interfaces it can see are lab interfaces, and it is the only scope allowed raw and packet sockets. Its limits come from `[policy.wire]`, which is distinct from `[policy.network]`, the IP egress allowlist.
+_Avoid_: Net scope, raw scope
+
+**Lab**:
+The disposable targets Wire may send to: netns targets and QEMU VMs behind veth and tap interfaces, inside an unprivileged user + network namespace that is never bridged or routed to the host. Each comes from a named lab profile the policy lists; the model cannot define one. Only QEMU labs are kernel oracles — a netns lab shares the host kernel.
+_Avoid_: Testbed, sandbox network, target network
+
+**Case**:
+Wire's unit of replayable work: seed frames, the field-path operations applied to them with each one's reason and parent, the fixup policy, guest actions, and the resulting frame sequence and timing. A Case by itself reproduces its frames byte-for-byte.
+_Avoid_: Test case, payload, packet, input
+
+**Case outcome**:
+What one Case did to its lab target — `ok`, `anomalous_response`, `degraded`, `warn`, `crash` or `hang` — with its evidence. Decided by bee's crash detector, never by a person and never by the model.
+_Avoid_: Verdict (that is a person's adjudication of a finding), result, status
+
+**Crash report**:
+A kernel or target crash that reproduced reliably in a QEMU lab, deduplicated by signature and minimized to the smallest Case that still triggers it. It is evidence, not a finding, until the model records a finding that cites it.
+_Avoid_: Finding, bug, crash (alone)
+
 **Operator**:
 The one seam where autonomous and interactive Bee differ: it decides consent requests and receives session output. The **Interactive** operator asks a person through the TUI (`bee repl`); the **Autonomous** operator never waits for one, granting within the ceiling and refusing beyond it, and records every decision.
 _Avoid_: Mode, frontend, approver

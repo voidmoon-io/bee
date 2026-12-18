@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bits::read_bits;
-use crate::build::{context, relation_value, NoValue};
+use crate::build::{relation_value, Ctx, NoValue};
 use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 use crate::registry::{Registry, RAW_LAYER};
 use crate::tree::{Anomaly, Field, FieldState, Layer, Packet};
@@ -68,7 +68,9 @@ impl Registry {
                 layers.push(l);
                 break;
             }
-            match dissect_layer(desc, frame, pos, end, opts.slice_by, &layers) {
+            let parsed =
+                dissect_layer(desc, frame, pos, end, opts.slice_by, &self.context(&layers));
+            match parsed {
                 Ok(p) => {
                     pos = p.hdr_end;
                     end = p.payload_end;
@@ -112,7 +114,7 @@ fn dissect_layer(
     start: usize,
     end: usize,
     slice_by: SliceBy,
-    outer: &[Layer],
+    ctx: &Ctx<'_>,
 ) -> Result<Parsed, Anomaly> {
     let data = &frame[start..end];
     let mut fields: Vec<Field> = Vec::with_capacity(desc.fields.len());
@@ -214,12 +216,11 @@ fn dissect_layer(
 
     // Check every computed field against the bytes it covers. A disagreement is kept, pinned, so
     // the tree rebuilds byte-for-byte.
-    let ctx = context(outer);
     for (fd, f) in desc.fields.iter().zip(fields.iter_mut()) {
         let Some(rel) = &fd.computed else { continue };
         let found = f.value.as_uint().unwrap_or(0);
         let rel_bit = (f.bit_offset.unwrap_or(0) - start as u64 * 8) as usize;
-        let expected = match relation_value(rel, header, rel_bit, f.bit_len, payload, &ctx) {
+        let expected = match relation_value(rel, header, rel_bit, f.bit_len, payload, ctx) {
             Ok(v) if v == found => continue,
             Ok(v) => Some(v),
             Err(NoValue::Unrepresentable) => None,
@@ -326,8 +327,7 @@ fn parse_options(
             i += 1;
             break;
         };
-        let header = if format.len_includes_header { 2 } else { 0 };
-        let Some(data_len) = usize::from(len).checked_sub(header) else {
+        let Some(data_len) = format.data_len(len) else {
             // Too short to cover its own kind and length bytes.
             anomalies.push(Anomaly::LengthMismatch {
                 field: format!("{field}[{index}].len"),
@@ -389,7 +389,9 @@ fn declared_payload_end(desc: &LayerDesc, fields: &[Field], hdr_len: usize) -> O
         // A boundary beyond usize is beyond the capture too, so it is no boundary at all.
         return usize::try_from(end).ok().filter(|&e| e >= hdr_len);
     }
-    None
+    // ICMP extensions follow an optional, explicitly sized quotation.
+    crate::layers::icmp::quote_bytes(&desc.name, uint_of(fields, "length"))
+        .and_then(|n| hdr_len.checked_add(n))
 }
 
 pub(crate) fn scope_len(scope: Scope, hdr_len: usize, payload_len: usize) -> usize {

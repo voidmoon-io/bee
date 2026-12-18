@@ -5,7 +5,9 @@
 //! length. `Pinned` and `PreserveStale` fields are written exactly as given.
 
 use crate::bits::{internet_checksum, mask, write_bits};
-use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
+use crate::desc::{
+    ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Partial, Relation, Scope,
+};
 use crate::dissect::scope_len;
 use crate::registry::Registry;
 use crate::tree::{FieldState, Layer, Packet};
@@ -45,7 +47,8 @@ impl Registry {
                     index,
                     kind: layer.kind.clone(),
                 })?;
-            payload = build_layer(desc, layer, index, &payload, &pkt.layers[..index])?;
+            let ctx = self.context(&pkt.layers[..index]);
+            payload = build_layer(desc, layer, index, &payload, &ctx)?;
         }
         Ok(payload)
     }
@@ -56,7 +59,7 @@ fn build_layer(
     layer: &Layer,
     index: usize,
     payload: &[u8],
-    outer: &[Layer],
+    ctx: &Ctx<'_>,
 ) -> Result<Vec<u8>, BuildError> {
     let names = |fs: &mut dyn Iterator<Item = &String>| fs.cloned().collect::<Vec<_>>();
     if layer.fields.len() != desc.fields.len()
@@ -127,7 +130,6 @@ fn build_layer(
     let hdr_len = bit / 8;
     header.resize(hdr_len, 0);
 
-    let ctx = context(outer);
     for pass in [Pass::Lengths, Pass::Checksums] {
         for (i, fd) in desc.fields.iter().enumerate() {
             let (Some(rel), FieldKind::Uint { bits }) = (&fd.computed, &fd.kind) else {
@@ -137,7 +139,7 @@ fn build_layer(
                 continue;
             }
             let v =
-                relation_value(rel, &header, offsets[i], *bits, payload, &ctx).map_err(|why| {
+                relation_value(rel, &header, offsets[i], *bits, payload, ctx).map_err(|why| {
                     bad(
                         &fd.name,
                         no_value_message(why, rel, *bits, hdr_len, payload),
@@ -163,8 +165,8 @@ fn no_value_message(
 ) -> String {
     match (why, rel) {
         (NoValue::NoContext, _) => "depends on bytes this frame doesn't have (the rest of a \
-                                    fragmented datagram, or an enclosing ipv4/ipv6 layer for \
-                                    its pseudo-header); pin a value instead"
+                                    fragmented or quoted datagram, or an enclosing ipv4/ipv6 \
+                                    layer for its pseudo-header); pin a value instead"
             .into(),
         (NoValue::Unrepresentable, Relation::Length { scope, .. }) => format!(
             "the {} length cannot be written in {bits} bits with this unit and bias; pin a value \
@@ -208,9 +210,9 @@ pub(crate) enum NoValue {
 pub(crate) struct Ctx<'a> {
     /// Addresses for a pseudo-header checksum, from the nearest enclosing IP layer.
     pub(crate) pseudo: Option<Pseudo<'a>>,
-    /// Some enclosing layer is a fragment with more to come, so this layer's payload is
-    /// incomplete and nothing that covers it can be checked.
-    pub(crate) fragment: bool,
+    /// Some enclosing layer hands on only part of a payload (a fragment with more to come, an
+    /// ICMP error's quotation), so nothing here that covers a payload can be checked.
+    pub(crate) partial: bool,
 }
 
 /// The addresses a pseudo-header checksum covers.
@@ -221,14 +223,25 @@ pub(crate) struct Pseudo<'a> {
     v6: bool,
 }
 
-/// The context for a layer whose enclosing layers are `outer` (outermost first).
-pub(crate) fn context(outer: &[Layer]) -> Ctx<'_> {
-    Ctx {
-        pseudo: pseudo_from(outer),
-        fragment: outer.iter().any(|l| {
-            (l.kind == "ipv4" && field_uint(l, "mf") != 0)
-                || (l.kind == "ipv6_frag" && field_uint(l, "m") != 0)
-        }),
+impl Registry {
+    /// The context for a layer whose enclosing layers are `outer` (outermost first).
+    pub(crate) fn context<'a>(&self, outer: &'a [Layer]) -> Ctx<'a> {
+        Ctx {
+            pseudo: pseudo_from(outer),
+            partial: outer.iter().any(|l| {
+                let partial = self
+                    .get(&l.kind)
+                    .and_then(|d| d.next.as_ref())
+                    .map(|d| &d.partial);
+                match partial {
+                    None | Some(Partial::Complete) => false,
+                    Some(Partial::Quoted) => true,
+                    Some(Partial::WhenNonzero(fields)) => {
+                        fields.iter().any(|f| field_uint(l, f) != 0)
+                    }
+                }
+            }),
+        }
     }
 }
 
@@ -374,7 +387,7 @@ pub(crate) fn relation_value(
     let scope = match rel {
         Relation::Length { scope, .. } | Relation::Checksum { scope, .. } => *scope,
     };
-    if ctx.fragment && scope != Scope::Layer {
+    if ctx.partial && scope != Scope::Layer {
         return Err(NoValue::NoContext);
     }
     match rel {
@@ -433,8 +446,8 @@ fn encode_options(list: &OptionList, format: &OptionFormat) -> Result<Vec<u8>, S
                     Some(l) => *l,
                     None => format.len_for(data.0.len()).ok_or_else(|| {
                         format!(
-                            "option {i} has {} bytes of data, too many for a one-byte length",
-                            data.0.len()
+                            "option {i} has {} bytes of data, which cannot be encoded in a one-byte length in {}-byte units; pin len instead",
+                            data.0.len(), format.len_unit
                         )
                     })?,
                 };

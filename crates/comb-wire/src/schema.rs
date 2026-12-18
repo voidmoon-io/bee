@@ -23,6 +23,15 @@ impl LayerDesc {
                     describe(rel)
                 ));
             }
+            if let Some(want) = f.expect {
+                if !desc.is_empty() {
+                    desc.push(' ');
+                }
+                desc.push_str(&format!(
+                    "Expected value: {want}; any other value dissects with an \
+                     `UnexpectedValue` anomaly."
+                ));
+            }
             let schema = match &f.kind {
                 FieldKind::Uint { bits } => json!({
                     "type": "object",

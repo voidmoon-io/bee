@@ -104,11 +104,13 @@ fn theirs(frame: &[u8], p: &SlicedPacket<'_>) -> Theirs {
             spans.push(span(frame, "tcp", t.header_slice()));
             payload = Some((offset(frame, t.payload()), t.payload().len()));
         }
+        // etherparse's ICMP header includes the type-specific word (and timestamps). comb-wire
+        // puts that part in the next layer, so compare the 4-byte common header.
         Some(TransportSlice::Icmpv4(i)) => {
-            spans.push(span(frame, "icmp", &i.slice()[..i.header_len()]));
+            spans.push(span(frame, "icmp", &i.slice()[..4]));
         }
         Some(TransportSlice::Icmpv6(i)) => {
-            spans.push(span(frame, "icmpv6", &i.slice()[..i.header_len()]));
+            spans.push(span(frame, "icmpv6", &i.slice()[..4]));
         }
         Some(TransportSlice::Igmp(i)) => spans.push(span(frame, "igmp", i.slice())),
         None => {}
@@ -148,7 +150,6 @@ fn bytes<'p>(pkt: &'p Packet, i: usize, name: &str) -> &'p [u8] {
 /// description of the first disagreement.
 fn agree(frame: &[u8], p: &SlicedPacket<'_>, pkt: &Packet) -> Result<(), String> {
     let t = theirs(frame, p);
-    let mut ours = Vec::new();
     let mut i = 0;
     for want in &t.spans {
         let Some(l) = pkt.layers.get(i) else {
@@ -158,16 +159,12 @@ fn agree(frame: &[u8], p: &SlicedPacket<'_>, pkt: &Packet) -> Result<(), String>
             return Err(format!("layer {i}: we have {}, they have {want:?}", l.kind));
         }
         let (start, end) = our_span(pkt, i).ok_or("a layer with no fields")?;
-        // etherparse's ICMP header includes the type-specific word (and timestamps), which
-        // comb-wire puts in the next layer (icmp_echo, icmp_unreach, ...). Compare the start only.
-        let icmp = matches!(want.kind, "icmp" | "icmpv6");
-        if start != want.start || (!icmp && end != want.end) {
+        if start != want.start || end != want.end {
             return Err(format!(
                 "{} spans {start}..{end}, they say {}..{}",
                 l.kind, want.start, want.end
             ));
         }
-        ours.push((l.kind.as_str(), start, end));
         compare_fields(p, pkt, i)?;
         i += 1;
     }
@@ -192,6 +189,55 @@ fn agree(frame: &[u8], p: &SlicedPacket<'_>, pkt: &Packet) -> Result<(), String>
     Ok(())
 }
 
+fn ext_kind(ext: &Ipv6ExtensionSlice<'_>) -> &'static str {
+    match ext {
+        Ipv6ExtensionSlice::HopByHop(_) => "ipv6_hop",
+        Ipv6ExtensionSlice::Routing(_) => "ipv6_route",
+        Ipv6ExtensionSlice::Fragment(_) => "ipv6_frag",
+        Ipv6ExtensionSlice::DestinationOptions(_) => "ipv6_dst",
+        Ipv6ExtensionSlice::Authentication(_) => "ah",
+    }
+}
+
+fn ipv6_ext<'a>(p: &SlicedPacket<'a>, kind: &str, nth: usize) -> Option<Ipv6ExtensionSlice<'a>> {
+    let Some(NetSlice::Ipv6(ip)) = &p.net else {
+        return None;
+    };
+    let mut seen = 0usize;
+    for ext in ip.extensions().clone() {
+        if ext_kind(&ext) == kind {
+            if seen == nth {
+                return Some(ext);
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// Re-encode an options value with the given header-length convention, for wire comparison.
+fn options_wire(value: &Value, len_includes_header: bool) -> Option<Vec<u8>> {
+    let Value::Options(list) = value else {
+        return None;
+    };
+    let header = if len_includes_header { 2 } else { 0 };
+    let mut out = Vec::new();
+    for item in &list.items {
+        out.push(item.kind);
+        match (&item.data, item.len) {
+            (None, None) => {}
+            (None, Some(len)) => out.push(len),
+            (Some(data), len) => {
+                let len = len.unwrap_or((data.0.len() + header) as u8);
+                out.push(len);
+                out.extend_from_slice(&data.0);
+            }
+        }
+    }
+    out.extend_from_slice(&list.pad.0);
+    Some(out)
+}
+
 fn compare_fields(p: &SlicedPacket<'_>, pkt: &Packet, i: usize) -> Result<(), String> {
     let kind = pkt.layers[i].kind.as_str();
     let mut pairs: Vec<(&str, u64, u64)> = Vec::new();
@@ -213,9 +259,80 @@ fn compare_fields(p: &SlicedPacket<'_>, pkt: &Packet, i: usize) -> Result<(), St
                 e.ether_type().0.into(),
             ));
         }
+        ("dot1q", ..) => {
+            let nth = pkt.layers[..i].iter().filter(|l| l.kind == "dot1q").count();
+            let mut seen = 0usize;
+            let mut vlan = None;
+            for ext in &p.link_exts {
+                if let LinkExtSlice::Vlan(v) = ext {
+                    if seen == nth {
+                        vlan = Some(v);
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            let Some(v) = vlan else {
+                return Err(format!("dot1q[{nth}]: no etherparse VLAN tag"));
+            };
+            pairs.extend([
+                (
+                    "pcp",
+                    uint(pkt, i, "pcp"),
+                    v.priority_code_point().value().into(),
+                ),
+                (
+                    "dei",
+                    uint(pkt, i, "dei"),
+                    u64::from(v.drop_eligible_indicator()),
+                ),
+                (
+                    "vid",
+                    uint(pkt, i, "vid"),
+                    v.vlan_identifier().value().into(),
+                ),
+                (
+                    "ethertype",
+                    uint(pkt, i, "ethertype"),
+                    v.ether_type().0.into(),
+                ),
+            ]);
+        }
+        ("arp", Some(NetSlice::Arp(a)), _) => {
+            pairs.extend([
+                ("htype", uint(pkt, i, "htype"), a.hw_addr_type().0.into()),
+                ("ptype", uint(pkt, i, "ptype"), a.proto_addr_type().0.into()),
+                ("hlen", uint(pkt, i, "hlen"), a.hw_addr_size().into()),
+                ("plen", uint(pkt, i, "plen"), a.proto_addr_size().into()),
+                ("oper", uint(pkt, i, "oper"), a.operation().0.into()),
+            ]);
+            raw.extend([
+                (
+                    "sha",
+                    bytes(pkt, i, "sha").to_vec(),
+                    a.sender_hw_addr().to_vec(),
+                ),
+                (
+                    "spa",
+                    bytes(pkt, i, "spa").to_vec(),
+                    a.sender_protocol_addr().to_vec(),
+                ),
+                (
+                    "tha",
+                    bytes(pkt, i, "tha").to_vec(),
+                    a.target_hw_addr().to_vec(),
+                ),
+                (
+                    "tpa",
+                    bytes(pkt, i, "tpa").to_vec(),
+                    a.target_protocol_addr().to_vec(),
+                ),
+            ]);
+        }
         ("ipv4", Some(NetSlice::Ipv4(ip)), _) => {
             let h = ip.header();
             pairs.extend([
+                ("version", uint(pkt, i, "version"), h.version().into()),
                 ("ihl", uint(pkt, i, "ihl"), h.ihl().into()),
                 ("dscp", uint(pkt, i, "dscp"), h.dcp().value().into()),
                 ("ecn", uint(pkt, i, "ecn"), h.ecn().value().into()),
@@ -242,11 +359,20 @@ fn compare_fields(p: &SlicedPacket<'_>, pkt: &Packet, i: usize) -> Result<(), St
                 bytes(pkt, i, "dst").to_vec(),
                 h.destination().to_vec(),
             ));
+            let options = pkt.layers[i]
+                .fields
+                .iter()
+                .find(|f| f.name == "options")
+                .map(|f| &f.value)
+                .ok_or("ipv4 has no options field")?;
+            let options = options_wire(options, true).ok_or("ipv4.options is not options")?;
+            raw.push(("options", options, h.options().to_vec()));
         }
         ("ipv6", Some(NetSlice::Ipv6(ip)), _) => {
             let h = ip.header();
             let tc = u64::from(h.traffic_class());
             pairs.extend([
+                ("version", uint(pkt, i, "version"), h.version().into()),
                 ("dscp", uint(pkt, i, "dscp"), tc >> 2),
                 ("ecn", uint(pkt, i, "ecn"), tc & 3),
                 (
@@ -272,6 +398,79 @@ fn compare_fields(p: &SlicedPacket<'_>, pkt: &Packet, i: usize) -> Result<(), St
                 bytes(pkt, i, "dst").to_vec(),
                 h.destination().to_vec(),
             ));
+        }
+        ("ipv6_hop" | "ipv6_route" | "ipv6_dst", Some(NetSlice::Ipv6(_)), _) => {
+            let nth = pkt.layers[..i].iter().filter(|l| l.kind == kind).count();
+            let Some(ext) = ipv6_ext(p, kind, nth) else {
+                return Err(format!("{kind}[{nth}]: no etherparse extension header"));
+            };
+            let raw_header = match ext {
+                Ipv6ExtensionSlice::HopByHop(h)
+                | Ipv6ExtensionSlice::Routing(h)
+                | Ipv6ExtensionSlice::DestinationOptions(h) => h,
+                _ => return Err(format!("{kind}[{nth}]: wrong etherparse extension kind")),
+            };
+            pairs.extend([
+                (
+                    "next_header",
+                    uint(pkt, i, "next_header"),
+                    raw_header.next_header().0.into(),
+                ),
+                (
+                    "hdr_ext_len",
+                    uint(pkt, i, "hdr_ext_len"),
+                    (raw_header.slice().len() / 8 - 1) as u64,
+                ),
+            ]);
+            if kind == "ipv6_route" {
+                let payload = raw_header.payload();
+                pairs.extend([
+                    (
+                        "routing_type",
+                        uint(pkt, i, "routing_type"),
+                        payload[0].into(),
+                    ),
+                    (
+                        "segments_left",
+                        uint(pkt, i, "segments_left"),
+                        payload[1].into(),
+                    ),
+                ]);
+                raw.push((
+                    "data",
+                    bytes(pkt, i, "data").to_vec(),
+                    payload[2..].to_vec(),
+                ));
+            } else {
+                let options = pkt.layers[i]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "options")
+                    .map(|f| &f.value)
+                    .ok_or("ipv6 options header has no options field")?;
+                let options = options_wire(options, false).ok_or("ipv6 options is not options")?;
+                raw.push(("options", options, raw_header.payload().to_vec()));
+            }
+        }
+        ("ipv6_frag", Some(NetSlice::Ipv6(_)), _) => {
+            let nth = pkt.layers[..i].iter().filter(|l| l.kind == kind).count();
+            let Some(Ipv6ExtensionSlice::Fragment(h)) = ipv6_ext(p, kind, nth) else {
+                return Err(format!("ipv6_frag[{nth}]: no etherparse fragment header"));
+            };
+            pairs.extend([
+                (
+                    "next_header",
+                    uint(pkt, i, "next_header"),
+                    h.next_header().0.into(),
+                ),
+                (
+                    "frag_offset",
+                    uint(pkt, i, "frag_offset"),
+                    h.fragment_offset().value().into(),
+                ),
+                ("m", uint(pkt, i, "m"), u64::from(h.more_fragments())),
+                ("ident", uint(pkt, i, "ident"), h.identification().into()),
+            ]);
         }
         ("udp", _, Some(TransportSlice::Udp(u))) => pairs.extend([
             ("src_port", uint(pkt, i, "src_port"), u.source_port().into()),
@@ -315,6 +514,14 @@ fn compare_fields(p: &SlicedPacket<'_>, pkt: &Packet, i: usize) -> Result<(), St
                     t.urgent_pointer().into(),
                 ),
             ]);
+            let options = pkt.layers[i]
+                .fields
+                .iter()
+                .find(|f| f.name == "options")
+                .map(|f| &f.value)
+                .ok_or("tcp has no options field")?;
+            let options = options_wire(options, true).ok_or("tcp.options is not options")?;
+            raw.push(("options", options, t.options().to_vec()));
         }
         ("icmp", _, Some(TransportSlice::Icmpv4(c))) => pairs.extend([
             ("type", uint(pkt, i, "type"), c.type_u8().into()),
@@ -531,6 +738,25 @@ proptest! {
         }
         check_any(&frame)?;
     }
+
+    /// The same contract on random corruptions of the Tear corpus frames.
+    #[test]
+    fn corrupted_corpus_frames_agree_or_explain(
+        which in any::<usize>(),
+        flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+        cut in proptest::option::of(any::<prop::sample::Index>()),
+    ) {
+        let frames = corpus();
+        let mut frame = frames[which % frames.len()].1.clone();
+        for (at, b) in flips {
+            let at = at.index(frame.len());
+            frame[at] = b;
+        }
+        if let Some(c) = cut {
+            frame.truncate(c.index(frame.len() + 1));
+        }
+        check_any(&frame)?;
+    }
 }
 
 /// The differential contract for an arbitrary frame.
@@ -560,8 +786,6 @@ fn check_any(frame: &[u8]) -> Result<(), TestCaseError> {
 /// Frames etherparse rejects that comb-wire dissects without any anomaly, on purpose.
 #[derive(Debug)]
 enum Rejection {
-    /// An empty frame. There is nothing to dissect and nothing to report.
-    Empty,
     /// A malformed IP Authentication Header (protocol 51). comb-wire has no AH layer yet, so the
     /// bytes are `raw`, which never has anomalies of its own.
     NoAuthLayer,
@@ -573,11 +797,10 @@ enum Rejection {
 }
 
 impl Rejection {
-    fn classify(e: &err::packet::SliceError, frame: &[u8], _pkt: &Packet) -> Option<Self> {
+    fn classify(e: &err::packet::SliceError, _frame: &[u8], _pkt: &Packet) -> Option<Self> {
         use err::ipv6_exts::HeaderError as Ext;
         use err::packet::SliceError as E;
         match e {
-            _ if frame.is_empty() => Some(Self::Empty),
             E::Ipv4Exts(_) | E::Ipv6Exts(Ext::IpAuth(_)) => Some(Self::NoAuthLayer),
             E::Ipv6Exts(Ext::HopByHopNotAtStart) => Some(Self::HopByHopNotFirst),
             _ => None,
@@ -595,10 +818,10 @@ enum Disagreement {
     /// combination: IPv6 uses 58 for ICMP (RFC 8200 §4), and Linux has no handler for the other
     /// family's ICMP. etherparse decodes it anyway; comb-wire keeps the bytes as `raw`.
     IcmpWrongFamily,
-    /// An IPv6 payload length of 0 without a Jumbo Payload option. etherparse takes the rest of
-    /// the capture as the payload. comb-wire, slicing by declared length, takes the 0 at its word
-    /// and keeps the rest as the IPv6 layer's trailer. Sliced by the captured length, the same
-    /// frame reports a `LengthMismatch` on `payload_len`.
+    /// An IPv6 payload length of 0 (including a Jumbogram, which comb-wire does not implement
+    /// yet). etherparse takes the rest of the capture as the payload. comb-wire, slicing by
+    /// declared length, takes the 0 at its word and keeps the rest as the IPv6 layer's trailer.
+    /// Sliced by the captured length, the same frame reports a `LengthMismatch` on `payload_len`.
     ZeroPayloadLen,
 }
 
@@ -623,12 +846,21 @@ impl Disagreement {
             ("icmp", Some("ipv6")) | ("icmpv6", Some("ipv4")) => Some(Self::IcmpWrongFamily),
             (_, Some("ipv6")) => {
                 let ip = pkt.layers[..i].iter().rposition(|l| l.kind == "ipv6")?;
+                // Only the layer immediately after the IPv6 header is explained by its zero
+                // payload length; a mismatch deeper in the stack is a real discrepancy.
+                if i != ip + 1 {
+                    return None;
+                }
                 let captured =
                     Registry::standard().dissect("ethernet", frame, &DissectOptions::default());
                 let flagged = captured.anomalies().iter().any(|(_, a)| {
                     matches!(a, Anomaly::LengthMismatch { field, declared: 0, .. } if field == "payload_len")
                 });
-                (uint(pkt, ip, "payload_len") == 0 && pkt.layers[ip].trailer.is_some() && flagged)
+                let empty_raw = our_span(pkt, i).is_some_and(|(s, e)| s == e);
+                (uint(pkt, ip, "payload_len") == 0
+                    && pkt.layers[ip].trailer.is_some()
+                    && flagged
+                    && empty_raw)
                     .then_some(Self::ZeroPayloadLen)
             }
             _ => None,

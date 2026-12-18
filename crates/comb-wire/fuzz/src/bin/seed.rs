@@ -23,18 +23,26 @@ fn main() {
 
     // Only the `corpus` object: later tables in the file share its `key: "…",` shape.
     let block = corpus
-        .split_once("export const corpus")
+        .split_once("export const corpus = {")
         .and_then(|(_, rest)| rest.split_once("\n};"))
         .expect("an `export const corpus = { … };` block")
         .0;
     let mut written = 0;
-    for line in block.lines() {
-        let Some((key, rest)) = line.trim().split_once(": \"") else {
+    for line in block.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("//") {
             continue;
-        };
-        let Some(hex) = rest.strip_suffix("\",") else {
-            continue;
-        };
+        }
+        let (key, rest) = line.split_once(':').expect("expected a named hex frame");
+        assert!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid seed name: {key}"
+        );
+        let hex = rest
+            .trim()
+            .trim_end_matches(',')
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("expected a complete hex string");
         let frame = decode(hex);
         let mut cases = vec![("eth".to_string(), index("ethernet"), frame.clone())];
         // Skip any VLAN tags to find the EtherType.

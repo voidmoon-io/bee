@@ -4,7 +4,7 @@ name: Fuzz comb-wire
 # workspace under crates/comb-wire/fuzz; see its README.
 #   pull requests touching comb-wire: 60 s per target, a smoke test
 #   nightly:                          30 min per target, with the corpus kept between runs
-#   manual:                           any budget
+#   manual:                           1 to 20700 seconds
 
 on:
   pull_request:
@@ -17,14 +17,15 @@ on:
   workflow_dispatch:
     inputs:
       seconds:
-        description: Seconds per target
+        description: Seconds per target (1 to 20700)
+        type: string
         default: "1800"
 
 permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.ref }}
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -34,7 +35,7 @@ jobs:
   fuzz:
     name: fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 360 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,23 +50,38 @@ jobs:
         with:
           tool: cargo-fuzz
       - name: Restore corpus
-        uses: actions/cache@v4
+        id: corpus
+        uses: actions/cache/restore@v4
         with:
           path: crates/comb-wire/fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Seeds are up to date with the Tear corpus
         run: |
-          cargo run --bin seed
-          git diff --exit-code -- seeds || { echo "::error::run 'cargo +nightly run --bin seed' in crates/comb-wire/fuzz"; exit 1; }
-          test -z "$(git status --porcelain -- seeds)" || { git status --short -- seeds; exit 1; }
+          cargo +nightly test --locked --lib
+          mv seeds "$RUNNER_TEMP/checked-in-seeds"
+          cargo +nightly run --locked --bin seed
+          diff -qr "$RUNNER_TEMP/checked-in-seeds" seeds || {
+            echo "::error::Regenerate seeds from an empty seeds directory with cargo +nightly run --bin seed"
+            exit 1
+          }
       - name: Fuzz
         env:
           SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '1800' }}
         run: |
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{0,4}$ ]] || (( SECONDS_PER_TARGET > 20700 )); then
+            echo "::error::Expected 1 to 20700 seconds per target"
+            exit 1
+          fi
           mkdir -p corpus/${{ matrix.target }}
-          cargo fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
+          cargo +nightly fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
             -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -timeout=10
+      - name: Save nightly corpus
+        if: github.event_name == 'schedule'
+        uses: actions/cache/save@v4
+        with:
+          path: crates/comb-wire/fuzz/corpus/${{ matrix.target }}
+          key: ${{ steps.corpus.outputs.cache-primary-key }}
       - name: Upload crash
         if: failure()
         uses: actions/upload-artifact@v4

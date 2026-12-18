@@ -5,12 +5,12 @@
 // Set WIRE_TEST_BIN to an absolute path to test another build.
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { resolve } from "node:path";
-import { corpus } from "./wire-corpus";
+import { corpus, stacks } from "./wire-corpus";
 
 const binary =
   process.env.WIRE_TEST_BIN ?? resolve(import.meta.dir, "../../target/debug/examples/wire_cli");
 
-type Field = { path: string; bits: number; value: number; state: string };
+type Field = { path: string; bits: number; offset: number; expected: number | null; value: number; state: string };
 type View = {
   hex: string;
   edit_error: string | null;
@@ -22,15 +22,21 @@ type View = {
   anomalies: string[];
 };
 type Action =
-  | { op: "load"; frame: string }
+  | { op: "load"; frame: keyof typeof corpus }
   | { op: "set"; path: string; value: number }
   | { op: "auto"; path: string }
   | { op: "truncate"; keep: number };
-type Reply = {
-  error: string | null;
-  before: { kinds: string[]; pinned: string[] };
-  after: { kinds: string[]; field: Field | null };
-};
+type Reply = { before: View | null; after: View };
+
+// Read the original bit range even if changing a discriminator changed the stack.
+function readBits(hex: string, field: Field): number {
+  const bytes = Buffer.from(hex, "hex");
+  let value = 0;
+  for (let i = field.offset; i < field.offset + field.bits; i++) {
+    value = value * 2 + ((bytes[i >> 3] >> (7 - (i & 7))) & 1);
+  }
+  return value;
+}
 
 function wireCli(hex: string, edit?: unknown): View {
   const out = Bun.spawnSync([binary], {
@@ -54,20 +60,10 @@ const wire = host<App, Action, Reply, View | null>({
     else if (a.op === "set") view = wireCli(before!.hex, { set: { path: a.path, value: { uint: a.value } } });
     else view = wireCli(before!.hex, { auto: { path: a.path } });
     app.view = view;
-    const path = a.op === "set" || a.op === "auto" ? a.path : null;
-    return {
-      error: view.edit_error,
-      before: {
-        kinds: before?.kinds ?? [],
-        pinned: (before?.fields ?? []).filter(f => f.state === "pinned").map(f => f.path),
-      },
-      after: { kinds: view.kinds, field: view.fields.find(f => f.path === path) ?? null },
-    };
+    return { before, after: view };
   },
   observe: app => app.view,
 });
-
-const sameKinds = (a: string[], b: string[]) => a.length === b.length && a.every((k, i) => k === b[i]);
 
 export default test<Action, null, { wire: typeof wire }>({
   id: "wire-codec",
@@ -75,7 +71,7 @@ export default test<Action, null, { wire: typeof wire }>({
   hosts: { wire },
   state: () => null,
   choices(w): Choice<Action>[] {
-    const loads = Object.keys(corpus).map(frame => choice<Action>({ op: "load", frame }));
+    const loads = (Object.keys(corpus) as (keyof typeof corpus)[]).map(frame => choice<Action>({ op: "load", frame }));
     const view = w.snapshots.wire;
     if (!view) return loads;
     const edits = view.fields.flatMap(f => {
@@ -96,24 +92,39 @@ export default test<Action, null, { wire: typeof wire }>({
     w.hosts.wire.send(a);
   },
   reply(_w, sent, reply) {
-    const r = reply as Reply;
+    const { before, after } = reply as Reply;
     const a = sent.action as Action;
-    if (r.error !== null) {
-      // A refused edit is fine; it must say why.
-      assert(r.error.length > 0, "edit-error-explains");
+    if (a.op === "load" || a.op === "truncate") {
+      const input = a.op === "load" ? corpus[a.frame] : before!.hex.slice(0, a.keep * 2);
+      assert(after.hex === input && after.edit_error === null, "input-exact");
+      if (a.op === "load") {
+        assert(after.kinds.join(">") === stacks[a.frame], "seed-dispatch", a.frame);
+        const anomaly = a.frame === "ndp_zero" ? "LengthMismatch" :
+          a.frame === "ipv4_options" ? "BadChecksum" : null;
+        assert(anomaly === null ? after.anomalies.length === 0 :
+          after.anomalies.length === 1 && after.anomalies[0].includes(anomaly), "seed-anomalies", a.frame);
+        if (a.frame === "quoted_echo6") {
+          assert(after.fields.find(f => f.path === "icmpv6[1].checksum")?.state === "preserve_stale",
+            "quoted-checksum");
+        }
+      }
       return;
     }
-    const unchanged = sameKinds(r.before.kinds, r.after.kinds);
-    if (a.op === "set" && unchanged && r.after.field) {
-      assert(r.after.field.value === a.value, "edit-sticks",
-        `${a.path} = ${a.value}, read back ${r.after.field.value}`);
+    const field = before!.fields.find(f => f.path === a.path)!;
+    const expected = a.op === "set" ? a.value : field.state === "auto" ? field.value : field.expected;
+    // A new more-fragments flag can invalidate an inner automatic checksum or length.
+    const fragment = a.op === "set" && a.value === 1 && /\.(mf|m)$/.test(a.path);
+    if (after.edit_error !== null) {
+      assert((expected === null || fragment) && after.edit_error.includes("pin a value"),
+        "unexpected-refusal", after.edit_error);
+      assert(after.hex === before!.hex, "refusal-atomic");
+      return;
     }
-    if (a.op === "auto" && unchanged && r.after.field) {
-      const otherLies = r.before.pinned.filter(p => p !== a.path);
-      if (otherLies.length === 0) {
-        assert(r.after.field.state !== "pinned", "auto-heals",
-          `${a.path} is still a lie after auto: ${JSON.stringify(r.after.field)}`);
-      }
+    assert(expected !== null, "missing-context-needs-pin", a.path);
+    assert(after.hex.length === before!.hex.length, "edit-size");
+    assert(readBits(after.hex, field) === expected, "edit-sticks", a.path);
+    if (a.op === "auto" && after.kinds.join(">") === before!.kinds.join(">")) {
+      assert(after.fields.find(f => f.path === a.path)?.state === "auto", "auto-heals", a.path);
     }
   },
   check(w) {

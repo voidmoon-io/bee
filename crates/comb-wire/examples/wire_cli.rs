@@ -100,6 +100,8 @@ fn fields(pkt: &Packet) -> Vec<Json> {
             out.push(json!({
                 "path": format!("{prefix}.{}", f.name),
                 "bits": f.bit_len,
+                "offset": f.bit_offset,
+                "expected": f.expected.as_ref().and_then(Value::as_uint),
                 "value": v,
                 "state": match f.state {
                     FieldState::Plain => "plain",

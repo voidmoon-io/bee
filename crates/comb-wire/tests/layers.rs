@@ -36,8 +36,10 @@ const ETH_IPV4: &str = "ffffffffffff 001122334455 0800";
 /// The worked example from the IPv4 header checksum article: checksum 0xb861 over a UDP header.
 const IPV4_EXAMPLE: &str = "4500 0073 0000 4000 4011 b861 c0a8 0001 c0a8 00c7";
 
+/// That header with a 95-byte UDP datagram (8-byte header, no checksum, zero data).
 fn ipv4_example() -> Vec<u8> {
     let mut f = hex(IPV4_EXAMPLE);
+    f.extend(hex("04d2 0035 005f 0000"));
     f.resize(0x73, 0);
     f
 }
@@ -80,7 +82,7 @@ fn arp_with_lying_address_lengths_still_round_trips() {
 fn known_ipv4_header_checksum() {
     let frame = ipv4_example();
     let pkt = dissect("ipv4", &frame);
-    assert_eq!(kinds(&pkt), ["ipv4", "raw"], "udp is not built in yet");
+    assert_eq!(kinds(&pkt), ["ipv4", "udp", "raw"]);
     assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
     let csum = pkt.field("ipv4.checksum").unwrap();
     assert_eq!(
@@ -214,7 +216,10 @@ fn qinq_vlan_stack() {
     let mut frame = hex("ffffffffffff 001122334455 88a8 0064 8100 a0c8 0800");
     frame.extend(ipv4_example());
     let pkt = dissect("ethernet", &frame);
-    assert_eq!(kinds(&pkt), ["ethernet", "dot1q", "dot1q", "ipv4", "raw"]);
+    assert_eq!(
+        kinds(&pkt),
+        ["ethernet", "dot1q", "dot1q", "ipv4", "udp", "raw"]
+    );
     assert_eq!(uint(&pkt, "dot1q[0].vid"), 100);
     assert_eq!(uint(&pkt, "dot1q[1].vid"), 200);
     assert_eq!(uint(&pkt, "dot1q[1].pcp"), 5);
@@ -224,8 +229,7 @@ fn qinq_vlan_stack() {
 #[test]
 fn only_first_fragments_dispatch() {
     // IP-in-IP: proto 4, so a first fragment's payload is another ipv4 layer.
-    let mut inner = hex(IPV4_EXAMPLE);
-    inner.resize(0x73, 0);
+    let inner = ipv4_example();
     let outer = |frag: &str| {
         let mut f = hex(&format!(
             "4500 0087 0001 {frag} 4004 0000 0a000001 0a000002"
@@ -234,7 +238,7 @@ fn only_first_fragments_dispatch() {
         f
     };
     let first = dissect("ipv4", &outer("2000"));
-    assert_eq!(kinds(&first), ["ipv4", "ipv4", "raw"]);
+    assert_eq!(kinds(&first), ["ipv4", "ipv4", "udp", "raw"]);
     let later = dissect("ipv4", &outer("0010"));
     assert_eq!(kinds(&later), ["ipv4", "raw"]);
 }

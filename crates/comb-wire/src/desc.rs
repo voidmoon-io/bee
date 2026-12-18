@@ -135,9 +135,17 @@ pub enum Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChecksumAlgo {
-    /// RFC 1071 16-bit ones'-complement sum. Pseudo-header variants (UDP, TCP) arrive with those
-    /// layers in P1, since they need the enclosing IP layer.
+    /// RFC 1071 16-bit ones'-complement sum.
     Internet,
+    /// RFC 1071 over the IP pseudo-header, then the scope (TCP, UDP). The pseudo-header is built
+    /// from the `src` and `dst` of the nearest enclosing `ipv4` or `ipv6` layer, the protocol
+    /// number `proto`, and the scope's length. Without such a layer the correct value is unknown.
+    InternetPseudo {
+        proto: u8,
+        /// The UDP rule: a computed 0 is sent as `0xffff`, and over IPv4 a 0 means "no checksum".
+        #[serde(default)]
+        zero_means_unset: bool,
+    },
 }
 
 /// Next-layer selection by the value of one of this layer's uint fields.
@@ -299,10 +307,7 @@ impl LayerDesc {
                     Relation::Length { unit, .. } if *unit == 0 => {
                         return Err(field_err(&f.name, "length unit must be > 0".into()))
                     }
-                    Relation::Checksum {
-                        algo: ChecksumAlgo::Internet,
-                        ..
-                    } if bits != 16 => {
+                    Relation::Checksum { .. } if bits != 16 => {
                         return Err(field_err(
                             &f.name,
                             format!("an internet checksum is 16 bits, not {bits}"),

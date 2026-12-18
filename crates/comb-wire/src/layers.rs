@@ -1,4 +1,4 @@
-//! Built-in layer descriptors (MOON-403, MOON-404). Each one is only data: dissect, build, schema
+//! Built-in layer descriptors (MOON-403, MOON-404, MOON-407). Each one is only data: dissect, build, schema
 //! and round-trip tests all come from the shared engine.
 //!
 //! Dispatch tables name layers that are not built in yet (`ipv6`, `icmp`, `tcp`, `udp`, …). Until
@@ -40,7 +40,7 @@ impl Registry {
     /// A registry with every built-in layer.
     pub fn standard() -> Self {
         let mut r = Registry::new();
-        for desc in [ethernet(), dot1q(), arp(), ipv4()] {
+        for desc in [ethernet(), dot1q(), arp(), ipv4(), udp(), tcp()] {
             r.register(desc).expect("built-in layers are valid");
         }
         r
@@ -219,6 +219,118 @@ pub fn ipv4() -> LayerDesc {
             default: None,
             require_zero: vec!["frag_offset".into()],
         }),
+    }
+}
+
+/// UDP (RFC 768). `len` and `checksum` are computed. The checksum covers the enclosing IP layer's
+/// pseudo-header; over IPv4 a zero checksum means "none" and is not an anomaly.
+pub fn udp() -> LayerDesc {
+    LayerDesc {
+        name: "udp".into(),
+        doc: "UDP header.".into(),
+        fields: vec![
+            uint("src_port", 16, "Source port."),
+            uint("dst_port", 16, "Destination port."),
+            computed(
+                "len",
+                16,
+                Relation::Length {
+                    scope: Scope::LayerAndPayload,
+                    unit: 1,
+                    bias: 0,
+                },
+                "Header plus payload length in bytes.",
+            ),
+            computed(
+                "checksum",
+                16,
+                Relation::Checksum {
+                    algo: ChecksumAlgo::InternetPseudo {
+                        proto: ip_proto::UDP as u8,
+                        zero_means_unset: true,
+                    },
+                    scope: Scope::LayerAndPayload,
+                },
+                "Checksum over the IP pseudo-header, header and payload. Pin 0 to send none \
+                 (IPv4 only).",
+            ),
+        ],
+        next: None,
+    }
+}
+
+/// TCP (RFC 9293), with the AccECN `ae` bit (RFC 9768) and an options list. `doff` and
+/// `checksum` are computed. Names follow Linux's `struct tcphdr`.
+pub fn tcp() -> LayerDesc {
+    LayerDesc {
+        name: "tcp".into(),
+        doc: "TCP header with options.".into(),
+        fields: vec![
+            uint("src_port", 16, "Source port."),
+            uint("dst_port", 16, "Destination port."),
+            uint("seq", 32, "Sequence number."),
+            uint(
+                "ack_seq",
+                32,
+                "Acknowledgment number (meaningful when ack is set).",
+            ),
+            computed(
+                "doff",
+                4,
+                Relation::Length {
+                    scope: Scope::Layer,
+                    unit: 4,
+                    bias: 0,
+                },
+                "Data offset: header length in 32-bit words; sizes the options.",
+            ),
+            uint("reserved", 3, "Reserved bits; must be zero."),
+            uint("ae", 1, "Accurate ECN (formerly NS)."),
+            uint("cwr", 1, "Congestion window reduced."),
+            uint("ece", 1, "ECN echo."),
+            uint("urg", 1, "Urgent pointer is significant."),
+            uint("ack", 1, "Acknowledgment number is significant."),
+            uint("psh", 1, "Push."),
+            uint("rst", 1, "Reset."),
+            uint("syn", 1, "Synchronize sequence numbers."),
+            uint("fin", 1, "No more data from sender."),
+            uint("window", 16, "Receive window."),
+            computed(
+                "checksum",
+                16,
+                Relation::Checksum {
+                    algo: ChecksumAlgo::InternetPseudo {
+                        proto: ip_proto::TCP as u8,
+                        zero_means_unset: false,
+                    },
+                    scope: Scope::LayerAndPayload,
+                },
+                "Checksum over the IP pseudo-header, header and payload.",
+            ),
+            uint("urg_ptr", 16, "Urgent pointer, an offset from seq."),
+            FieldDesc {
+                name: "options".into(),
+                kind: FieldKind::Options {
+                    len: LenSpec::FromField {
+                        field: "doff".into(),
+                        unit: 4,
+                        minus: 20,
+                    },
+                    format: OptionFormat {
+                        single_byte: vec![0, 1],
+                        end: Some(0),
+                        len_includes_header: true,
+                    },
+                },
+                computed: None,
+                doc: "TCP options: 0 end of list, 1 no-op, 2 MSS, 3 window scale, \
+                      4 SACK permitted, 5 SACK, 8 timestamps, 19 MD5, 29 TCP-AO, 30 MPTCP, \
+                      34 Fast Open. The header must stay a multiple of 4 bytes, so pad the \
+                      list or pin doff."
+                    .into(),
+            },
+        ],
+        next: None,
     }
 }
 

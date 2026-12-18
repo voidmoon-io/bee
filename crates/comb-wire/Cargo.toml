@@ -1,0 +1,21 @@
+[package]
+name = "comb-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "I/O-free protocol codec for Wire: descriptor-driven dissect/build over a path-addressed field tree, with computed fields that can be pinned to lies."
+
+# No tokio, hyper, rusqlite or capture I/O here (ADR 0005, MOON-402): this crate only turns bytes
+# into field trees and back, so it can be fuzzed and used offline on its own.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

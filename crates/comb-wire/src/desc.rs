@@ -1,0 +1,323 @@
+//! Layer descriptors: one declarative definition per protocol layer.
+//!
+//! Built-in layers and (later, MOON-419) agent-written TOML layers both become a [`LayerDesc`], and
+//! everything else — dissect, build, relation checks, JSON Schema — is driven from it.
+
+use serde::{Deserialize, Serialize};
+
+/// Most fields one layer may declare.
+pub const MAX_FIELDS_PER_LAYER: usize = 256;
+/// Longest layer or field name.
+pub const MAX_NAME_LEN: usize = 32;
+
+/// One protocol layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerDesc {
+    /// The layer's name, used as the first segment of field paths (`ipv4.ttl`).
+    pub name: String,
+    /// One line describing the layer, for models and humans.
+    #[serde(default)]
+    pub doc: String,
+    /// Fields in wire order.
+    pub fields: Vec<FieldDesc>,
+    /// How the next layer is chosen. Without it, whatever follows is `raw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Dispatch>,
+}
+
+/// One field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldDesc {
+    pub name: String,
+    pub kind: FieldKind,
+    /// Set when the field's correct value follows from other bytes (a length, a checksum). Such a
+    /// field is filled in at build time unless pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed: Option<Relation>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FieldKind {
+    /// An unsigned big-endian integer of 1..=64 bits, at any bit offset.
+    Uint { bits: u32 },
+    /// A byte string. It must start on a byte boundary.
+    Bytes { len: LenSpec },
+}
+
+/// How many bytes a [`FieldKind::Bytes`] field takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LenSpec {
+    /// Always this many bytes.
+    Fixed(usize),
+    /// `value(field) * unit - minus` bytes, where `field` is an earlier uint field of the same
+    /// layer. IPv4 options are `from_field { field: "ihl", unit: 4, minus: 20 }`. When the declared
+    /// length is more than was captured, the field takes what was captured and the layer records a
+    /// `length_mismatch`; when it is negative, the field is empty.
+    FromField {
+        field: String,
+        unit: u32,
+        minus: u32,
+    },
+    /// Everything left in the layer's extent. Only the last field may use it.
+    Rest,
+}
+
+/// How a computed field's correct value is derived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "relation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Relation {
+    /// `(byte length of scope + bias) / unit`. IPv4 `ihl` is `{scope: layer, unit: 4}`; IPv4
+    /// `total_len` is `{scope: layer_and_payload, unit: 1}`.
+    Length {
+        scope: Scope,
+        #[serde(default = "one")]
+        unit: u32,
+        #[serde(default)]
+        bias: i64,
+    },
+    /// A checksum over `scope`, computed with this field zeroed.
+    Checksum { algo: ChecksumAlgo, scope: Scope },
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// Which bytes a relation covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// This layer's header (all of its fields).
+    Layer,
+    /// Everything after this layer's header, up to its declared end (not its trailer).
+    Payload,
+    /// Header and payload.
+    LayerAndPayload,
+}
+
+/// The closed set of checksum algorithms. Layer definitions name one; they never carry code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksumAlgo {
+    /// RFC 1071 16-bit ones'-complement sum. Pseudo-header variants (UDP, TCP) arrive with those
+    /// layers in P1, since they need the enclosing IP layer.
+    Internet,
+}
+
+/// Next-layer selection by the value of one of this layer's uint fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dispatch {
+    pub field: String,
+    pub table: Vec<DispatchEntry>,
+    /// The layer used when no entry matches. `None` means `raw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchEntry {
+    pub value: u64,
+    pub layer: String,
+}
+
+/// Why a descriptor was refused. Every message names the layer and, where there is one, the field.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DescError {
+    #[error("layer `{layer}`: {msg}")]
+    Layer { layer: String, msg: String },
+    #[error("layer `{layer}`, field `{field}`: {msg}")]
+    Field {
+        layer: String,
+        field: String,
+        msg: String,
+    },
+}
+
+impl LayerDesc {
+    /// The field named `name`.
+    pub fn field(&self, name: &str) -> Option<&FieldDesc> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Check the descriptor is well-formed. Registration calls this, so dissect and build can rely
+    /// on it.
+    pub fn validate(&self) -> Result<(), DescError> {
+        let layer_err = |msg: String| DescError::Layer {
+            layer: self.name.clone(),
+            msg,
+        };
+        let field_err = |field: &str, msg: String| DescError::Field {
+            layer: self.name.clone(),
+            field: field.to_string(),
+            msg,
+        };
+
+        if !valid_name(&self.name) {
+            return Err(layer_err(format!(
+                "name must be 1..={MAX_NAME_LEN} chars of a-z, 0-9 and _, starting with a letter"
+            )));
+        }
+        if self.fields.is_empty() {
+            return Err(layer_err("must declare at least one field".into()));
+        }
+        if self.fields.len() > MAX_FIELDS_PER_LAYER {
+            return Err(layer_err(format!(
+                "declares {} fields; at most {MAX_FIELDS_PER_LAYER}",
+                self.fields.len()
+            )));
+        }
+
+        let mut bit: u64 = 0;
+        let mut seen: Vec<&str> = Vec::new();
+        let mut variable_after_rest = false;
+        for (i, f) in self.fields.iter().enumerate() {
+            if !valid_name(&f.name) {
+                return Err(field_err(
+                    &f.name,
+                    format!("name must be 1..={MAX_NAME_LEN} chars of a-z, 0-9 and _"),
+                ));
+            }
+            if seen.contains(&f.name.as_str()) {
+                return Err(field_err(&f.name, "declared twice".into()));
+            }
+            if variable_after_rest {
+                return Err(field_err(&f.name, "follows a `rest` field".into()));
+            }
+            match &f.kind {
+                FieldKind::Uint { bits } => {
+                    if !(1..=64).contains(bits) {
+                        return Err(field_err(
+                            &f.name,
+                            format!("uint width {bits} is not 1..=64"),
+                        ));
+                    }
+                    bit += u64::from(*bits);
+                }
+                FieldKind::Bytes { len } => {
+                    if bit % 8 != 0 {
+                        return Err(field_err(
+                            &f.name,
+                            format!("bytes field starts at bit {bit}, not on a byte boundary"),
+                        ));
+                    }
+                    match len {
+                        LenSpec::Fixed(_) => {}
+                        LenSpec::Rest => {
+                            if i + 1 != self.fields.len() {
+                                variable_after_rest = true;
+                            }
+                        }
+                        LenSpec::FromField { field, unit, .. } => {
+                            if *unit == 0 {
+                                return Err(field_err(&f.name, "length unit must be > 0".into()));
+                            }
+                            match self.fields[..i].iter().find(|g| &g.name == field) {
+                                Some(g) if matches!(g.kind, FieldKind::Uint { .. }) => {}
+                                Some(_) => {
+                                    return Err(field_err(
+                                        &f.name,
+                                        format!("length field `{field}` is not a uint"),
+                                    ))
+                                }
+                                None => {
+                                    return Err(field_err(
+                                        &f.name,
+                                        format!("length field `{field}` is not an earlier field"),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rel) = &f.computed {
+                let FieldKind::Uint { bits } = f.kind else {
+                    return Err(field_err(
+                        &f.name,
+                        "only uint fields can be computed".into(),
+                    ));
+                };
+                match rel {
+                    Relation::Length { unit, .. } if *unit == 0 => {
+                        return Err(field_err(&f.name, "length unit must be > 0".into()))
+                    }
+                    Relation::Checksum {
+                        algo: ChecksumAlgo::Internet,
+                        ..
+                    } if bits != 16 => {
+                        return Err(field_err(
+                            &f.name,
+                            format!("an internet checksum is 16 bits, not {bits}"),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            seen.push(&f.name);
+        }
+        if variable_after_rest {
+            return Err(layer_err("only the last field may be `rest`".into()));
+        }
+        if bit % 8 != 0 {
+            return Err(layer_err(format!(
+                "fields total {bit} bits, which does not end on a byte boundary"
+            )));
+        }
+
+        // Two checksums in one layer would each cover the other's placeholder, and dissect and
+        // build could disagree on the order. Until a layer needs that, one per layer.
+        let checksums = self
+            .fields
+            .iter()
+            .filter(|f| matches!(f.computed, Some(Relation::Checksum { .. })))
+            .count();
+        if checksums > 1 {
+            return Err(layer_err(format!(
+                "declares {checksums} checksum fields; at most one per layer"
+            )));
+        }
+
+        if let Some(d) = &self.next {
+            match self.field(&d.field) {
+                Some(f) if matches!(f.kind, FieldKind::Uint { .. }) => {}
+                _ => {
+                    return Err(layer_err(format!(
+                        "dispatch field `{}` is not a uint field of this layer",
+                        d.field
+                    )))
+                }
+            }
+            for e in &d.table {
+                if !valid_name(&e.layer) {
+                    return Err(layer_err(format!(
+                        "dispatch names invalid layer `{}`",
+                        e.layer
+                    )));
+                }
+            }
+            if let Some(def) = &d.default {
+                if !valid_name(def) {
+                    return Err(layer_err(format!("dispatch default `{def}` is invalid")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_NAME_LEN
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}

@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/comb",
     "crates/comb-cli",
+    "crates/comb-wire",
     "crates/script",
     "crates/data",
     "crates/userspace",

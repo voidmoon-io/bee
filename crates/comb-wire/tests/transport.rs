@@ -4,7 +4,7 @@
 
 use comb_wire::{
     Anomaly, BuildError, Dispatch, DispatchEntry, DissectOptions, FieldDesc, FieldKind, FieldState,
-    Hex, LayerDesc, LenSpec, OptionItem, Packet, Registry, SliceBy, Value,
+    Hex, LayerDesc, LenSpec, OptionItem, OptionList, Packet, Registry, SliceBy, Value,
 };
 use proptest::prelude::*;
 
@@ -229,6 +229,102 @@ fn sack_with_a_length_that_is_not_two_plus_eight_n() {
     assert_eq!(&built[46..48], &[5, 7]);
 }
 
+#[test]
+fn a_fragment_hides_the_payload_from_every_inner_layer() {
+    // Outer IPv4 first fragment (MF) carrying 32 bytes of a 38-byte inner IPv4/UDP datagram.
+    let r = Registry::standard();
+    let inner = hex(UDP_HELLO);
+    let mut frame = hex("4500 0034 0001 2000 4004 0000 0a000009 0a00000a");
+    frame.extend(&inner[..32]);
+    let mut pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+    pkt.auto("ipv4[0].checksum").unwrap();
+    let frame = r.build(&pkt).unwrap();
+    let pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+    assert_eq!(kinds(&pkt), ["ipv4", "ipv4", "udp", "raw"]);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    for path in ["ipv4[1].total_len", "udp.len", "udp.checksum"] {
+        assert_eq!(
+            pkt.field(path).unwrap().state,
+            FieldState::PreserveStale,
+            "{path}"
+        );
+    }
+    // The inner header checksum covers only the header, so it is still checked.
+    assert_eq!(
+        pkt.field("ipv4[1].checksum").unwrap().state,
+        FieldState::Auto
+    );
+    assert_exact(&r, &pkt, &frame);
+}
+
+#[test]
+fn udp_length_in_a_first_fragment_is_not_a_lie() {
+    // 16 of 18 UDP bytes, MF set.
+    let mut frame = hex(UDP_HELLO);
+    frame.truncate(36);
+    frame[6] = 0x20;
+    let mut pkt = dissect("ipv4", &frame);
+    pkt.auto("ipv4.checksum").unwrap();
+    pkt.auto("ipv4.total_len").unwrap();
+    let r = Registry::standard();
+    let frame = r.build(&pkt).unwrap();
+    let pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_eq!(
+        pkt.field("udp.len").unwrap().state,
+        FieldState::PreserveStale
+    );
+    assert_eq!(uint(&pkt, "udp.len"), 18);
+}
+
+/// The UDP_HELLO datagram sent to next hop 10.0.0.3 with a loose source route whose last
+/// address, 10.0.0.2, is the final destination. `pointer` 4 means unfinished, 8 finished.
+fn source_routed(pointer: u8) -> Vec<u8> {
+    let r = Registry::standard();
+    let mut pkt = dissect("ipv4", &hex(UDP_HELLO));
+    pkt.set("ipv4.dst", Value::Bytes(vec![10, 0, 0, 3]))
+        .unwrap();
+    let lsrr = OptionList {
+        items: vec![
+            OptionItem {
+                kind: 131,
+                len: None,
+                data: Some(Hex(vec![pointer, 10, 0, 0, 2])),
+            },
+            OptionItem {
+                kind: 0,
+                len: None,
+                data: None,
+            },
+        ],
+        pad: Hex::default(),
+    };
+    pkt.set("ipv4.options", Value::Options(lsrr)).unwrap();
+    for f in ["ipv4.ihl", "ipv4.total_len", "ipv4.checksum"] {
+        pkt.auto(f).unwrap();
+    }
+    r.build(&pkt).unwrap()
+}
+
+#[test]
+fn source_routes_use_the_final_destination() {
+    let r = Registry::standard();
+    let frame = source_routed(4);
+    let pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_eq!(
+        uint(&pkt, "udp.checksum"),
+        0xa8e8,
+        "same as sending to 10.0.0.2"
+    );
+
+    // A finished route: the destination field already holds the final destination.
+    let frame = source_routed(8);
+    let pkt = r.dissect("ipv4", &frame, &DissectOptions::default());
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_ne!(uint(&pkt, "udp.checksum"), 0xa8e8);
+}
+
 /// A stand-in for the IPv6 layer (MOON-405), just enough for the pseudo-header.
 fn with_ipv6_stub() -> Registry {
     let mut r = Registry::standard();
@@ -316,6 +412,7 @@ proptest! {
     fn any_transport_segment_round_trips(
         proto in prop_oneof![Just(6u8), Just(17u8)],
         mf in any::<bool>(),
+        total_len in prop_oneof![Just(None), any::<u16>().prop_map(Some)],
         body in proptest::collection::vec(any::<u8>(), 0..120),
         slice_by in prop_oneof![Just(SliceBy::Captured), Just(SliceBy::Declared)],
     ) {
@@ -326,6 +423,9 @@ proptest! {
             frame[6] = 0x20;
         }
         frame.extend(body);
+        // By default total_len matches the frame; otherwise it lies, either way.
+        let total = total_len.unwrap_or(frame.len() as u16);
+        frame[2..4].copy_from_slice(&total.to_be_bytes());
         let r = Registry::standard();
         let opts = DissectOptions { slice_by, ..DissectOptions::default() };
         let pkt = r.dissect("ipv4", &frame, &opts);

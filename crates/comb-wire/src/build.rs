@@ -127,6 +127,7 @@ fn build_layer(
     let hdr_len = bit / 8;
     header.resize(hdr_len, 0);
 
+    let ctx = context(outer);
     for pass in [Pass::Lengths, Pass::Checksums] {
         for (i, fd) in desc.fields.iter().enumerate() {
             let (Some(rel), FieldKind::Uint { bits }) = (&fd.computed, &fd.kind) else {
@@ -135,31 +136,13 @@ fn build_layer(
             if layer.fields[i].state != FieldState::Auto || !pass.covers(rel) {
                 continue;
             }
-            let pseudo = pseudo_from(outer);
             let v =
-                match relation_value(rel, &header, offsets[i], *bits, payload, pseudo) {
-                    Ok(v) => v,
-                    Err(NoValue::NoContext) => return Err(bad(
+                relation_value(rel, &header, offsets[i], *bits, payload, &ctx).map_err(|why| {
+                    bad(
                         &fd.name,
-                        "needs an enclosing ipv4 or ipv6 layer for its pseudo-header, and that \
-                         layer must not be a fragment with more to come; pin a value instead"
-                            .into(),
-                    )),
-                    Err(NoValue::Unrepresentable) => {
-                        let msg = match rel {
-                        Relation::Length { scope, .. } => format!(
-                            "the {} length cannot be written in {bits} bits with this unit and \
-                             bias; pin a value instead",
-                            scope_len(*scope, hdr_len, payload.len())
-                        ),
-                        Relation::Checksum { .. } => {
-                            "is too long for its pseudo-header's length field; pin a value instead"
-                                .into()
-                        }
-                    };
-                        return Err(bad(&fd.name, msg));
-                    }
-                };
+                        no_value_message(why, rel, *bits, hdr_len, payload),
+                    )
+                })?;
             write_bits(&mut header, offsets[i], *bits, v);
         }
     }
@@ -169,6 +152,29 @@ fn build_layer(
     out.extend_from_slice(payload);
     out.extend_from_slice(trailer);
     Ok(out)
+}
+
+fn no_value_message(
+    why: NoValue,
+    rel: &Relation,
+    bits: u32,
+    hdr_len: usize,
+    payload: &[u8],
+) -> String {
+    match (why, rel) {
+        (NoValue::NoContext, _) => "depends on bytes this frame doesn't have (the rest of a \
+                                    fragmented datagram, or an enclosing ipv4/ipv6 layer for \
+                                    its pseudo-header); pin a value instead"
+            .into(),
+        (NoValue::Unrepresentable, Relation::Length { scope, .. }) => format!(
+            "the {} length cannot be written in {bits} bits with this unit and bias; pin a value \
+             instead",
+            scope_len(*scope, hdr_len, payload.len())
+        ),
+        (NoValue::Unrepresentable, Relation::Checksum { .. }) => {
+            "is too long for its pseudo-header's length field; pin a value instead".into()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -192,12 +198,22 @@ pub(crate) enum NoValue {
     /// No value is correct: a length that is negative after the bias, not a whole number of
     /// units, or too wide for the field. Such a field can only be pinned.
     Unrepresentable,
-    /// The value depends on an enclosing layer that isn't there (a TCP checksum with no IP layer
-    /// around it).
+    /// The value depends on bytes this frame doesn't have: the rest of a fragmented datagram, or
+    /// an enclosing IP layer for a pseudo-header.
     NoContext,
 }
 
-/// The addresses a pseudo-header checksum covers, from the nearest enclosing IP layer.
+/// What a layer's computed fields may depend on beyond its own bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Ctx<'a> {
+    /// Addresses for a pseudo-header checksum, from the nearest enclosing IP layer.
+    pub(crate) pseudo: Option<Pseudo<'a>>,
+    /// Some enclosing layer is a fragment with more to come, so this layer's payload is
+    /// incomplete and nothing that covers it can be checked.
+    pub(crate) fragment: bool,
+}
+
+/// The addresses a pseudo-header checksum covers.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pseudo<'a> {
     src: &'a [u8],
@@ -205,25 +221,67 @@ pub(crate) struct Pseudo<'a> {
     v6: bool,
 }
 
-/// The pseudo-header source for a layer whose enclosing layers are `outer` (outermost first).
-///
-/// `None` when there is no enclosing IP layer, or when it is an IPv4 fragment with more to come:
-/// the checksum then covers bytes from later fragments, so it can't be checked from this one.
-pub(crate) fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
+/// The context for a layer whose enclosing layers are `outer` (outermost first).
+pub(crate) fn context(outer: &[Layer]) -> Ctx<'_> {
+    Ctx {
+        pseudo: pseudo_from(outer),
+        fragment: outer
+            .iter()
+            .any(|l| l.kind == "ipv4" && field_uint(l, "mf") != 0),
+    }
+}
+
+/// Addresses from the nearest enclosing `ipv4` or `ipv6` layer. An unfinished IPv4 source route
+/// puts the final destination in the option, not in `dst` (RFC 9293 §3.1).
+fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
     let ip = outer
         .iter()
         .rev()
         .find(|l| l.kind == "ipv4" || l.kind == "ipv6")?;
-    let field = |name: &str| ip.fields.iter().find(|f| f.name == name).map(|f| &f.value);
-    let bytes = |name: &str| field(name).and_then(|v| v.as_bytes());
-    if field("mf").and_then(|v| v.as_uint()).unwrap_or(0) != 0 {
-        return None;
-    }
+    let v6 = ip.kind == "ipv6";
+    let dst = if v6 {
+        None
+    } else {
+        ipv4_source_route_final(ip)
+    };
     Some(Pseudo {
-        src: bytes("src")?,
-        dst: bytes("dst")?,
-        v6: ip.kind == "ipv6",
+        src: field_bytes(ip, "src")?,
+        dst: dst.or_else(|| field_bytes(ip, "dst"))?,
+        v6,
     })
+}
+
+/// The final destination of an unfinished loose or strict source route (option 131 or 137): the
+/// last address in the list, while the pointer hasn't run past the option's end.
+fn ipv4_source_route_final(ip: &Layer) -> Option<&[u8]> {
+    let opts = ip
+        .fields
+        .iter()
+        .find(|f| f.name == "options")?
+        .value
+        .as_options()?;
+    let route = opts.items.iter().find(|i| i.kind == 131 || i.kind == 137)?;
+    // The data is the pointer byte, then addresses. The pointer counts from the option's first
+    // byte, so the first address is at 4.
+    let (&pointer, addrs) = route.data.as_ref()?.0.split_first()?;
+    let option_len = addrs.len() + 3;
+    let unfinished = usize::from(pointer) <= option_len;
+    (unfinished && addrs.len() >= 4 && addrs.len() % 4 == 0).then(|| &addrs[addrs.len() - 4..])
+}
+
+fn field_uint(l: &Layer, name: &str) -> u64 {
+    l.fields
+        .iter()
+        .find(|f| f.name == name)
+        .and_then(|f| f.value.as_uint())
+        .unwrap_or(0)
+}
+
+fn field_bytes<'a>(l: &'a Layer, name: &str) -> Option<&'a [u8]> {
+    l.fields
+        .iter()
+        .find(|f| f.name == name)
+        .and_then(|f| f.value.as_bytes())
 }
 
 impl Pseudo<'_> {
@@ -253,8 +311,7 @@ impl Pseudo<'_> {
 }
 
 /// The correct value of a computed field, given its layer's header bytes (with that field at
-/// `field_bit` for `bits` bits), its payload and, for pseudo-header checksums, the enclosing IP
-/// layer. Shared by dissect (to detect lies) and build (to fill in `Auto` fields), so the two
+/// `field_bit` for `bits` bits), its payload, and what it may depend on from enclosing layers. Shared by dissect (to detect lies) and build (to fill in `Auto` fields), so the two
 /// always agree.
 pub(crate) fn relation_value(
     rel: &Relation,
@@ -262,8 +319,14 @@ pub(crate) fn relation_value(
     field_bit: usize,
     bits: u32,
     payload: &[u8],
-    pseudo: Option<Pseudo<'_>>,
+    ctx: &Ctx<'_>,
 ) -> Result<u64, NoValue> {
+    let scope = match rel {
+        Relation::Length { scope, .. } | Relation::Checksum { scope, .. } => *scope,
+    };
+    if ctx.fragment && scope != Scope::Layer {
+        return Err(NoValue::NoContext);
+    }
     match rel {
         Relation::Length { scope, unit, bias } => {
             let len = scope_len(*scope, header.len(), payload.len()) as i128 + i128::from(*bias);
@@ -290,7 +353,7 @@ pub(crate) fn relation_value(
                     proto,
                     zero_means_unset,
                 } => {
-                    let p = pseudo.ok_or(NoValue::NoContext)?;
+                    let p = ctx.pseudo.ok_or(NoValue::NoContext)?;
                     let len = scope_len(*scope, header.len(), payload.len());
                     let ph = p.bytes(*proto, len).ok_or(NoValue::Unrepresentable)?;
                     let mut parts: Vec<&[u8]> = vec![&ph];

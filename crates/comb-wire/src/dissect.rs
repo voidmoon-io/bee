@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bits::read_bits;
-use crate::build::{pseudo_from, relation_value, NoValue};
+use crate::build::{context, relation_value, NoValue};
 use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 use crate::registry::{Registry, RAW_LAYER};
 use crate::tree::{Anomaly, Field, FieldState, Layer, Packet};
@@ -214,12 +214,12 @@ fn dissect_layer(
 
     // Check every computed field against the bytes it covers. A disagreement is kept, pinned, so
     // the tree rebuilds byte-for-byte.
-    let pseudo = pseudo_from(outer);
+    let ctx = context(outer);
     for (fd, f) in desc.fields.iter().zip(fields.iter_mut()) {
         let Some(rel) = &fd.computed else { continue };
         let found = f.value.as_uint().unwrap_or(0);
         let rel_bit = (f.bit_offset.unwrap_or(0) - start as u64 * 8) as usize;
-        let expected = match relation_value(rel, header, rel_bit, f.bit_len, payload, pseudo) {
+        let expected = match relation_value(rel, header, rel_bit, f.bit_len, payload, &ctx) {
             Ok(v) if v == found => continue,
             Ok(v) => Some(v),
             Err(NoValue::Unrepresentable) => None,
@@ -246,7 +246,7 @@ fn dissect_layer(
                         ..
                     },
                 ..
-            } if found == 0 && pseudo.is_some_and(|p| p.is_v4()) => {}
+            } if found == 0 && ctx.pseudo.is_some_and(|p| p.is_v4()) => {}
             Relation::Checksum { .. } => {
                 if let Some(expected) = expected {
                     anomalies.push(Anomaly::BadChecksum {

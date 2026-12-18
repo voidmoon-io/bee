@@ -298,3 +298,82 @@ fn srh_with_more_segments_left_than_segments() {
     assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
     assert_exact(&pkt, &f);
 }
+
+#[test]
+fn home_address_option_supplies_the_pseudo_header_source() {
+    // PadN aligns the Home Address option at 8n+6. The care-of address on the wire
+    // is ::3, but the UDP checksum was computed with the home address ::1.
+    let mut ext = hex("1102 01020000 c910");
+    ext.extend(addr(1));
+    let mut f = frame(60, 2, &ext);
+    f[23] = 3;
+    let pkt = dissect(&f);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_exact(&pkt, &f);
+}
+
+#[test]
+fn mobile_ipv6_addresses_stay_with_their_enclosing_packet() {
+    // Outer destination options and type 2 route must not override the inner addresses.
+    let mut ext = hex("2b02 01020000 c910");
+    ext.extend(addr(7));
+    ext.extend(hex("2902 0201 00000000"));
+    ext.extend(addr(8));
+    ext.extend(&frame(17, 2, &[])[..40]);
+    let f = frame(60, 3, &ext);
+    let pkt = dissect(&f);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    assert_exact(&pkt, &f);
+}
+
+#[test]
+fn type_zero_and_type_two_routes_use_the_last_address() {
+    for mut ext in [hex("1104 0002 00000000"), hex("1102 0201 00000000")] {
+        if ext[2] == 0 {
+            ext.extend(addr(4));
+        }
+        ext.extend(addr(2));
+        let f = frame(43, 3, &ext);
+        let pkt = dissect(&f);
+        assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+        assert_exact(&pkt, &f);
+    }
+}
+
+#[test]
+fn declared_boundary_cuts_a_routing_header_before_the_trailer() {
+    let mut ext = hex("2b00 010400000000");
+    ext.extend(srh(1));
+    let mut f = frame(60, 3, &ext);
+    f[4..6].copy_from_slice(&21u16.to_be_bytes());
+    let pkt = Registry::standard().dissect(
+        "ipv6",
+        &f,
+        &DissectOptions {
+            slice_by: SliceBy::Declared,
+            ..DissectOptions::default()
+        },
+    );
+    assert_eq!(kinds(&pkt), ["ipv6", "ipv6_dst", "ipv6_route"]);
+    assert_eq!(
+        pkt.field("ipv6_route.hdr_ext_len").unwrap().state,
+        FieldState::Pinned
+    );
+    assert_eq!(pkt.layers[0].trailer.as_ref().unwrap().0, f[61..]);
+    assert_exact(&pkt, &f);
+}
+
+#[test]
+fn outer_first_fragment_keeps_inner_routed_udp_stale() {
+    let mut ext = hex("2900 0001 0000002a");
+    ext.extend(&frame(43, 3, &srh(1))[..80]);
+    let mut f = frame(44, 2, &ext);
+    f.truncate(40 + 8 + 80 + 16);
+    f[4..6].copy_from_slice(&104u16.to_be_bytes());
+    let pkt = dissect(&f);
+    assert!(pkt.anomalies().is_empty(), "{:?}", pkt.anomalies());
+    for path in ["udp.len", "udp.checksum"] {
+        assert_eq!(pkt.field(path).unwrap().state, FieldState::PreserveStale);
+    }
+    assert_exact(&pkt, &f);
+}

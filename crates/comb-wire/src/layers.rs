@@ -281,7 +281,7 @@ pub fn ipv6() -> LayerDesc {
 pub fn ipv6_hop() -> LayerDesc {
     options_header(
         "ipv6_hop",
-        "IPv6 hop-by-hop options header, processed by every router on the path.",
+        "IPv6 hop-by-hop options header, processed by routers configured to examine it.",
         "Hop-by-hop options: 0 Pad1, 1 PadN, 5 router alert, 194 jumbo payload, 109 IOAM.",
     )
 }

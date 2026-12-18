@@ -236,9 +236,13 @@ pub(crate) fn context(outer: &[Layer]) -> Ctx<'_> {
 /// (RFC 9293 §3.1, RFC 8200 §8.1): from an unfinished IPv4 source route option, or from an IPv6
 /// routing header with segments left, rather than the next hop in `dst`.
 fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
+    let mut home_src = None;
     let mut route_dst: Option<&[u8]> = None;
     for l in outer.iter().rev() {
         match l.kind.as_str() {
+            "ipv6_dst" if home_src.is_none() => {
+                home_src = ipv6_home_address(l);
+            }
             "ipv6_route" if route_dst.is_none() && field_uint(l, "segments_left") != 0 => {
                 route_dst = field_bytes(l, "data")
                     .and_then(|d| ipv6_route_final(field_uint(l, "routing_type"), d));
@@ -252,7 +256,7 @@ fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
             }
             "ipv6" => {
                 return Some(Pseudo {
-                    src: field_bytes(l, "src")?,
+                    src: home_src.or_else(|| field_bytes(l, "src"))?,
                     dst: route_dst.or_else(|| field_bytes(l, "dst"))?,
                     v6: true,
                 })
@@ -261,6 +265,20 @@ fn pseudo_from(outer: &[Layer]) -> Option<Pseudo<'_>> {
         }
     }
     None
+}
+
+/// Mobile IPv6 computes upper-layer checksums before replacing the home address with
+/// the care-of address (RFC 6275 §11.3.1). Ignore malformed Home Address options.
+fn ipv6_home_address(layer: &Layer) -> Option<&[u8]> {
+    let options = layer
+        .fields
+        .iter()
+        .find(|f| f.name == "options")?
+        .value
+        .as_options()?;
+    let home = options.items.iter().find(|item| item.kind == 201)?;
+    let addr = &home.data.as_ref()?.0;
+    (home.len.unwrap_or(16) == 16 && addr.len() == 16).then_some(addr)
 }
 
 /// Where an IPv6 routing header with segments left will finally deliver, from its type-specific

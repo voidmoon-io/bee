@@ -1176,6 +1176,7 @@ dependencies = [
 name = "comb-wire"
 version = "0.2.0"
 dependencies = [
+ "etherparse",
  "proptest",
  "serde",
  "serde_json",
@@ -1881,6 +1882,15 @@ name = "esaxx-rs"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
+
+[[package]]
+name = "etherparse"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+dependencies = [
+ "arrayvec",
+]
 
 [[package]]
 name = "fallible-iterator"

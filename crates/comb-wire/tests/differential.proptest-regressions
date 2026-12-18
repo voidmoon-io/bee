@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 73fe8b7e7298d4aa687395152f79df7f04f93a6fbde2b69f4b8564334ed5ec8a # shrinks to vlan = None, net = V4 { ttl: 0, src: [0, 0, 0, 0], dst: [0, 0, 0, 0] }, t = Udp { src: 0, dst: 0 }, payload = [], flips = [(Index(0), 0)], cut = Some(Index(0))
+cc 87ca5b7b75a890def67ab4c495c2a41857d75589ec6c9cdb44f9596a4e618d15 # shrinks to vlan = None, net = V6 { hop: 0, src: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], dst: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, t = IcmpEcho { id: 0, seq: 0, reply: false }, payload = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flips = [(Index(2718467547704565502), 0)], cut = None

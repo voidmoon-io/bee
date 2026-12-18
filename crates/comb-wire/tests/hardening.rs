@@ -18,12 +18,14 @@ fn layer(bits: u32, computed: Option<Relation>, len: LenSpec) -> LayerDesc {
                 doc: String::new(),
                 kind: FieldKind::Uint { bits },
                 computed,
+                expect: None,
             },
             FieldDesc {
                 name: "b".into(),
                 doc: String::new(),
                 kind: FieldKind::Bytes { len },
                 computed: None,
+                expect: None,
             },
         ],
     }
@@ -152,4 +154,40 @@ fn registry_set_keeps_fixed_lengths() {
     ));
     r.set(&mut pkt, "x.b", Value::Bytes(vec![7])).unwrap();
     assert_eq!(r.build(&pkt).unwrap(), [0, 7]);
+}
+
+#[test]
+fn expected_values_must_fit_a_uint() {
+    let mut d = layer(8, None, LenSpec::Fixed(1));
+    d.fields[0].expect = Some(255);
+    d.validate().unwrap();
+    let json = serde_json::to_value(&d).unwrap();
+    assert_eq!(json["fields"][0]["expect"], 255);
+    assert_eq!(
+        serde_json::from_value::<LayerDesc>(json).unwrap(),
+        d,
+        "expect survives descriptor JSON"
+    );
+    assert!(d.json_schema()["properties"]["n"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("Expected value: 255"));
+    d.fields[0].expect = Some(256);
+    let err = d.validate().unwrap_err();
+    assert!(err.to_string().contains("wider than 8 bits"), "{err}");
+    let mut d = layer(8, None, LenSpec::Fixed(1));
+    d.fields[1].expect = Some(0);
+    let err = d.validate().unwrap_err();
+    assert!(err.to_string().contains("only uint"), "{err}");
+
+    // A 64-bit uint can expect any u64, including the top bit.
+    let mut wide = layer(64, None, LenSpec::Fixed(0));
+    wide.fields[0].expect = Some(u64::MAX);
+    wide.validate().unwrap();
+
+    // Zero-width is still rejected by the uint-width rule.
+    let mut zero = layer(0, None, LenSpec::Fixed(0));
+    zero.fields[0].expect = Some(0);
+    let err = zero.validate().unwrap_err();
+    assert!(err.to_string().contains("not 1..=64"), "{err}");
 }

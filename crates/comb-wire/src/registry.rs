@@ -65,6 +65,7 @@ fn raw_desc() -> LayerDesc {
             name: "data".into(),
             kind: FieldKind::Bytes { len: LenSpec::Rest },
             computed: None,
+            expect: None,
             doc: String::new(),
         }],
         next: None,

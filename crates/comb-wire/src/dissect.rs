@@ -60,7 +60,29 @@ impl Registry {
         let mut end = frame.len();
         let mut kind = first.to_string();
 
-        while pos < end {
+        loop {
+            // Out of bytes. A layer that was asked for (as `first`, or by the layer before it) is
+            // still dissected, so its absence shows up as a `Truncated` anomaly rather than
+            // nothing: an EtherType naming IPv4 with nothing after it, or a first fragment that
+            // stops right after the IP header, is worth seeing. When the layer before already
+            // reports a length that cut it short, that says it, so stop quietly.
+            let cut_short = |l: &Layer| {
+                l.anomalies.iter().any(|a| {
+                    matches!(
+                        a,
+                        Anomaly::LengthMismatch { .. }
+                            | Anomaly::OptionTruncated { .. }
+                            | Anomaly::Truncated { .. }
+                    )
+                })
+            };
+            if pos >= end
+                && (kind == RAW_LAYER
+                    || self.get(&kind).is_none()
+                    || layers.last().is_some_and(cut_short))
+            {
+                break;
+            }
             let desc = self.get(&kind).unwrap_or_else(|| self.raw());
             if layers.len() + 1 >= max && desc.name != RAW_LAYER {
                 let mut l = raw_layer(frame, pos, end);
@@ -213,6 +235,19 @@ fn dissect_layer(
     let header = &data[..hdr_len];
     let payload = &data[hdr_len..payload_end];
     let trailer = (payload_end < data.len()).then(|| Hex(data[payload_end..].to_vec()));
+
+    for (fd, f) in desc.fields.iter().zip(fields.iter()) {
+        let (Some(expected), Some(found)) = (fd.expect, f.value.as_uint()) else {
+            continue;
+        };
+        if found != expected {
+            anomalies.push(Anomaly::UnexpectedValue {
+                field: fd.name.clone(),
+                found,
+                expected,
+            });
+        }
+    }
 
     // Check every computed field against the bytes it covers. A disagreement is kept, pinned, so
     // the tree rebuilds byte-for-byte.

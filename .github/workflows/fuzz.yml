@@ -1,0 +1,74 @@
+name: Fuzz comb-wire
+
+# Coverage-guided fuzzing of the comb-wire codec (MOON-409). The targets live in their own nightly
+# workspace under crates/comb-wire/fuzz; see its README.
+#   pull requests touching comb-wire: 60 s per target, a smoke test
+#   nightly:                          30 min per target, with the corpus kept between runs
+#   manual:                           any budget
+
+on:
+  pull_request:
+    paths:
+      - "crates/comb-wire/**"
+      - "test/tear/wire-corpus.ts"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "1800"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [dissect_any, build_from_dissected, mutate_then_dissect]
+    defaults:
+      run:
+        working-directory: crates/comb-wire/fuzz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: crates/comb-wire/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seeds are up to date with the Tear corpus
+        run: |
+          cargo run --bin seed
+          git diff --exit-code -- seeds || { echo "::error::run 'cargo +nightly run --bin seed' in crates/comb-wire/fuzz"; exit 1; }
+          test -z "$(git status --porcelain -- seeds)" || { git status --short -- seeds; exit 1; }
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '1800' }}
+        run: |
+          mkdir -p corpus/${{ matrix.target }}
+          cargo fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -timeout=10
+      - name: Upload crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: crates/comb-wire/fuzz/artifacts/

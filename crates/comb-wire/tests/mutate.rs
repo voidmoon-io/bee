@@ -1222,6 +1222,30 @@ fn option_storm_pads_only_where_the_format_has_padding() {
 }
 
 #[test]
+fn option_storm_stops_at_the_frame_limit() {
+    // Padding after the packet leaves room for 12 more bytes, less than either header can hold.
+    let r = reg();
+    let mut f = frame("tcp_syn");
+    f.resize(comb_wire::MAX_FRAME_LEN - 12, 0);
+    let seed = Seed {
+        slice_by: comb_wire::SliceBy::Declared,
+        ..Seed::new("ethernet", &f)
+    };
+    let e = expand(&r, "option_storm", &seed, 0, usize::MAX).unwrap();
+    // Every storm is still made, each as long as the frame allows and no longer.
+    assert!(e.skipped.is_empty(), "{:?}", e.skipped);
+    assert_eq!(e.cases.len(), 6);
+    for case in &e.cases {
+        case.verify(&r).unwrap();
+        let len = case.frames[0].0.len();
+        assert!(
+            (f.len() + 4..=comb_wire::MAX_FRAME_LEN).contains(&len),
+            "{len}"
+        );
+    }
+}
+
+#[test]
 fn pin_by_delta_follows_the_fixup_policy() {
     // With nothing recomputed, a length the fragment flag made uncomputable is left alone,
     // and doesn't stop the checksum being worked out.

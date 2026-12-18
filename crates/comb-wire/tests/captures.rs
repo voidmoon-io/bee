@@ -2,7 +2,7 @@
 //! kernel traffic between two network namespaces) dissects with no anomalies and rebuilds byte for
 //! byte in both views, and together the captures reach every layer they are meant to cover.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use comb_wire::{DissectOptions, Registry, SliceBy};
@@ -50,10 +50,14 @@ fn captured_frames_are_clean_and_round_trip() {
 fn captures_cover_the_layers_they_were_made_for() {
     let r = Registry::standard();
     let mut seen = BTreeSet::new();
-    for (_, frames) in captures() {
+    let mut per_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (file, frames) in captures() {
+        let kinds = per_file.entry(file).or_default();
         for frame in &frames {
             let pkt = r.dissect("ethernet", frame, &DissectOptions::default());
-            seen.extend(pkt.layers.iter().map(|l| l.kind.clone()));
+            let layers: Vec<String> = pkt.layers.into_iter().map(|l| l.kind).collect();
+            kinds.extend(layers.iter().cloned());
+            seen.extend(layers);
         }
     }
     let missing: Vec<&str> = [
@@ -85,4 +89,40 @@ fn captures_cover_the_layers_they_were_made_for() {
         missing.is_empty(),
         "never reached: {missing:?} (saw {seen:?})"
     );
+    // Each file covers the traffic its row in testdata/pcap/README.md promises, so one capture
+    // losing its frames can't be hidden by another file.
+    for (file, required) in [
+        (
+            "link-up",
+            &["ipv6_hop", "mldv2_report", "ndp_rs", "ndp_ns"][..],
+        ),
+        ("icmp4", &["arp", "icmp", "icmp_echo"]),
+        ("icmp6", &["ndp_ns", "ndp_na", "icmpv6_echo"]),
+        ("tcp", &["tcp"]),
+        (
+            "udp",
+            &[
+                "udp",
+                "icmp_unreach",
+                "icmpv6_error",
+                "ipv6_dst",
+                "ipv6_hop",
+            ],
+        ),
+        ("fragments", &["ipv6_frag", "icmp_echo", "icmpv6_echo"]),
+        ("vlan", &["dot1q", "arp", "icmp_echo", "mldv2_report"]),
+    ] {
+        let kinds = per_file
+            .get(file)
+            .unwrap_or_else(|| panic!("missing capture {file}"));
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|k| !kinds.contains(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{file}: never reached {missing:?} (saw {kinds:?})"
+        );
+    }
 }

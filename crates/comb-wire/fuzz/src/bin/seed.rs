@@ -7,14 +7,14 @@
 //! ```
 //!
 //! Each frame is written as it is (from ethernet), and, when it carries IPv4 or IPv6, again from the
-//! IP header, plus once with the declared-length flag set. Capture frames with the same layer stack
-//! and length as an earlier one are skipped.
+//! IP header, plus once with the declared-length flag set. Capture frames with the same layer stack,
+//! length, and header shape as an earlier one are skipped.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use comb_wire::{DissectOptions, Registry};
+use comb_wire::{DissectOptions, Packet, Registry, Value};
 use comb_wire_fuzz::entries;
 
 #[path = "../../../tests/support/pcap.rs"]
@@ -53,15 +53,15 @@ fn main() {
     }
     assert!(written > 0, "no frames found in wire-corpus.ts");
     // Captures repeat themselves (a TCP stream is mostly ACKs), so keep the first frame of each
-    // layer stack and length.
+    // layer stack, length, and header shape. Shape includes flags, option layouts and small header
+    // fields, so a SYN-ACK or FIN isn't dropped just because it's the same size as an ACK.
     let registry = Registry::standard();
     let mut shapes = BTreeSet::new();
     let mut captured = 0;
     for (file, frames) in pcap::read_dir(Path::new("../testdata/pcap")) {
         for (i, frame) in frames.iter().enumerate() {
             let pkt = registry.dissect("ethernet", frame, &DissectOptions::default());
-            let kinds: Vec<String> = pkt.layers.into_iter().map(|l| l.kind).collect();
-            if shapes.insert((kinds, frame.len())) {
+            if shapes.insert((shape(&pkt), frame.len())) {
                 captured += write(out, &format!("pcap-{file}-{i:03}"), frame, &index);
             }
         }
@@ -69,6 +69,54 @@ fn main() {
     assert!(captured > 0, "no frames found in testdata/pcap");
     written += captured;
     println!("wrote {written} seeds");
+}
+
+/// A parser-relevant view of one packet: layer kinds, field widths, option kinds and lengths, and
+/// header fields that distinguish variants (TCP flags, ICMP types, fragment offsets, ...).
+/// Volatile per-packet values such as sequence numbers, ports, checksums, IDs and flow labels are
+/// left out so repeated frames of a stream collapse.
+fn shape(pkt: &Packet) -> Vec<(String, Vec<String>)> {
+    pkt.layers
+        .iter()
+        .map(|layer| {
+            let fields = layer
+                .fields
+                .iter()
+                .map(|f| {
+                    let value = match &f.value {
+                        Value::Uint(v)
+                            if !matches!(
+                                f.name.as_str(),
+                                "src_port"
+                                    | "dst_port"
+                                    | "seq"
+                                    | "ack_seq"
+                                    | "window"
+                                    | "urg_ptr"
+                                    | "checksum"
+                                    | "id"
+                                    | "ident"
+                                    | "flow_label"
+                            ) =>
+                        {
+                            format!("={v}")
+                        }
+                        Value::Options(o) => format!(
+                            "[{}]",
+                            o.items
+                                .iter()
+                                .map(|i| format!("{:02x}:{}", i.kind, i.wire_len()))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ),
+                        _ => String::new(),
+                    };
+                    format!("{}:{}:{value}", f.name, f.bit_len)
+                })
+                .collect();
+            (layer.kind.clone(), fields)
+        })
+        .collect()
 }
 
 /// Write the seeds for one frame: from ethernet and, for IP frames, from the IP header, each in

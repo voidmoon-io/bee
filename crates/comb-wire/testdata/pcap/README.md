@@ -23,9 +23,9 @@ plays the peer. `sniff.py` records with an `AF_PACKET` socket and writes classic
 AppArmor profile on Ubuntu refuses signals from confined callers, which is why it isn't used.
 Checksum offload is turned off, so every checksum in the files is computed and correct.
 
-Addresses are fixed (`02:00:00:00:00:01`/`:02`, `10.9.0.0/24`, `10.10.0.0/24`, `fd00:9::/64`), and
-timestamps start at zero, so the files hold nothing about the machine that made them. Sequence
-numbers, IP IDs and flow labels come from the kernel and change on every run. After regenerating,
+Addresses, ICMP payloads and IPv4 timestamp options are fixed, and pcap timestamps are relative to
+the first frame, so the files hold nothing about the machine that made them. Sequence numbers, IP
+IDs, flow labels and NDP nonces come from the kernel and change on every run. After regenerating,
 run the tests, then regenerate the fuzz seeds (see `fuzz/README.md`).
 
 ## Licensing

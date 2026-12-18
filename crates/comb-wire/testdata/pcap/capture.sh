@@ -5,11 +5,13 @@
 #
 # Runs unprivileged: `unshare -rn` gives a private network namespace with no route to any real
 # network, and a second namespace holds the peer, joined to ours by a veth pair. Every address is
-# fixed (02:00:00:00:00:0x, 10.9.0.0/24, fd00:9::/64), so the files contain nothing about the
-# machine that made them. Timestamps start at zero. Sequence numbers, IP IDs and flow labels are the
-# kernel's own and change on every run.
+# fixed (02:00:00:00:00:0x, 10.9.0.0/24, 10.10.0.0/24, fd00:9::/64), payloads and IPv4 timestamp
+# options are fixed, and pcap timestamps start at zero, so the files contain nothing about the
+# machine that made them. Sequence numbers, IP IDs, flow labels and NDP nonces are the kernel's own
+# and change on every run.
 #
-# Needs: bash, unshare, nsenter, ip, ethtool, ping, python3. sniff.py does the capturing.
+# Needs: bash, unshare, nsenter, ip, ethtool, python3. sniff.py does the capturing and ping.py
+# sends the probes, with fixed payloads so the captures carry no wall-clock timestamps.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,15 +21,26 @@ if [[ ${1:-} != --inside ]]; then
 fi
 
 work=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
+cleanup() {
+  trap - EXIT INT TERM
+  kill $(jobs -p) 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 A=02:00:00:00:00:01
 B=02:00:00:00:00:02
 
 ip link set lo up
-unshare --net sleep infinity &
+unshare --net sh -c 'touch "$1"; exec sleep infinity' sh "$work/peer-ready" &
 peer=$!
-sleep 0.2
+until [[ -e "$work/peer-ready" ]]; do
+  kill -0 "$peer" 2>/dev/null || { echo "capture.sh: peer namespace exited" >&2; exit 1; }
+  sleep 0.05
+done
 on_peer() { nsenter --target "$peer" --net "$@"; }
 
 ip link add name wa address $A type veth peer name wb address $B
@@ -35,8 +48,10 @@ ip link set wb netns "$peer"
 on_peer ip link set lo up
 
 # Checksums are computed in software, so the capture holds the bytes that go on a real wire.
-ethtool -K wa tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
-on_peer ethtool -K wb tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+ethtool -K wa tx off rx off tso off gso off gro off >/dev/null 2>&1 \
+  || echo "capture.sh: warning: could not turn off offloads on wa" >&2
+on_peer ethtool -K wb tx off rx off tso off gso off gro off >/dev/null 2>&1 \
+  || echo "capture.sh: warning: could not turn off offloads on wb" >&2
 
 ip addr add 10.9.0.1/24 dev wa
 ip addr add fd00:9::1/64 dev wa nodad
@@ -48,16 +63,17 @@ capture() {
   local name=$1 log="$work/$1.log"
   shift
   rm -f "$work/stop"
-  python3 -I "$here/sniff.py" wa "$here/$name.pcap" "$work/stop" >"$log" &
+  python3 -I "$here/sniff.py" wa "$work/$name.pcap" "$work/stop" >"$log" &
   local t=$!
   until grep -q listening "$log"; do
-    kill -0 $t 2>/dev/null || exit 1
+    kill -0 "$t" 2>/dev/null || { cat "$log" >&2; exit 1; }
     sleep 0.05
   done
   "$@"
   sleep 0.5
   touch "$work/stop"
-  wait $t
+  wait "$t"
+  mv "$work/$name.pcap" "$here/$name.pcap"
   echo "$name: $(tail -n 1 "$log")"
 }
 
@@ -93,8 +109,108 @@ for fam, addr in [(socket.AF_INET, "10.9.0.2"), (socket.AF_INET6, "fd00:9::2")]:
 print("ready", flush=True)
 threading.Event().wait()
 EOF
-on_peer python3 -I "$work/echo.py" >"$work/echo.out" &
-until grep -q ready "$work/echo.out"; do sleep 0.05; done
+cat >"$work/ping.py" <<'EOF'
+# A tiny ICMP echo client. Unlike iputils ping it sends a fixed payload and fixed IPv4 timestamp
+# options, so the captures don't record the wall-clock time they were made.
+import socket, struct, sys, time
+
+args = sys.argv[1:]
+ipv6 = False
+count, interval, timeout, size, choice, dest = 1, 0.2, 1.0, 56, None, None
+i = 0
+while i < len(args):
+    a = args[i]; i += 1
+    if a == "-6": ipv6 = True
+    elif a == "-c": count = int(args[i]); i += 1
+    elif a == "-i": interval = float(args[i]); i += 1
+    elif a == "-W": timeout = float(args[i]); i += 1
+    elif a == "-s": size = int(args[i]); i += 1
+    elif a == "-R": choice = "rr"
+    elif a == "-T": choice = args[i]; i += 1
+    elif a.startswith("-"): raise SystemExit(f"ping.py: unknown option {a}")
+    else: dest = a
+if dest is None: raise SystemExit("ping.py: no destination")
+scope = 0
+if "%" in dest:
+    dest, iface = dest.split("%", 1)
+    scope = socket.if_nametoindex(iface)
+
+def checksum(data):
+    if len(data) % 2: data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16: total = (total & 0xffff) + (total >> 16)
+    return ~total & 0xffff
+
+pattern = bytes(range(256))
+payload = (pattern * ((size + 255) // 256))[:size]
+ident = 0x1234
+
+def options():
+    if choice is None: return None
+    if choice == "rr":
+        # Record route; the kernel fills in the pointer and addresses.
+        return bytes([1, 7, 39, 4]) + bytes(36)
+    if choice == "tsonly":
+        # A full timestamp option (pointer past the last slot), so the kernel keeps these fixed
+        # values instead of writing the wall clock.
+        stamps = b"".join(struct.pack("!I", n) for n in range(1, 10))
+        return bytes([68, 40, 41, 0]) + stamps
+    if choice == "tsandaddr":
+        slots = b"".join(
+            socket.inet_aton(addr) + struct.pack("!I", ts)
+            for addr, ts in [("10.9.0.1", 1), ("10.9.0.2", 2), ("10.9.0.1", 3), ("10.9.0.2", 4)]
+        )
+        return bytes([68, 36, 37, 1]) + slots
+    raise SystemExit(f"ping.py: unknown option -T {choice}")
+
+opts = options()
+if ipv6:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+else:
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    if opts is not None:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, opts)
+
+for seq in range(1, count + 1):
+    if ipv6:
+        # Raw ICMPv6 sockets get their checksum filled in by the kernel.
+        msg = struct.pack("!BBHHH", 128, 0, 0, ident, seq) + payload
+        s.sendto(msg, (dest, 0, 0, scope))
+    else:
+        head = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
+        msg = struct.pack("!BBHHH", 8, 0, checksum(head + payload), ident, seq) + payload
+        s.sendto(msg, (dest, 0))
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SystemExit(f"ping.py: no reply from {dest} seq {seq}")
+        s.settimeout(left)
+        try:
+            data, _ = s.recvfrom(65535)
+        except socket.timeout:
+            raise SystemExit(f"ping.py: no reply from {dest} seq {seq}")
+        if ipv6:
+            icmp = data[40:] if len(data) >= 40 and data[0] >> 4 == 6 else data
+            if len(icmp) >= 8 and icmp[0] == 129:
+                got = struct.unpack("!HH", icmp[4:8])
+                if got == (ident, seq): break
+        else:
+            if len(data) < 20 or data[0] >> 4 != 4: continue
+            icmp = data[(data[0] & 15) * 4:]
+            if len(icmp) >= 8 and icmp[0] == 0:
+                got = struct.unpack("!HH", icmp[4:8])
+                if got == (ident, seq): break
+    if seq != count:
+        time.sleep(interval)
+EOF
+# Run directly rather than through on_peer, so $! is the python process itself and cleanup kills it.
+nsenter --target "$peer" --net python3 -I "$work/echo.py" >"$work/echo.out" &
+echo_pid=$!
+until grep -q ready "$work/echo.out"; do
+  kill -0 "$echo_pid" 2>/dev/null || { cat "$work/echo.out" >&2; exit 1; }
+  sleep 0.05
+done
 
 forget() {
   ip neigh flush dev wa
@@ -102,12 +218,13 @@ forget() {
 }
 
 # ARP, then echo requests and replies, plain and with IPv4 options (record route, timestamps).
+ping() { python3 -I "$work/ping.py" "$@"; }
 icmp4() {
   forget
   ping -c 2 -i 0.2 -W 1 10.9.0.2 >/dev/null
-  ping -c 1 -W 1 -R 10.9.0.2 >/dev/null || true
-  ping -c 1 -W 1 -T tsonly 10.9.0.2 >/dev/null || true
-  ping -c 1 -W 1 -T tsandaddr 10.9.0.2 >/dev/null || true
+  ping -c 1 -W 1 -R 10.9.0.2 >/dev/null
+  ping -c 1 -W 1 -T tsonly 10.9.0.2 >/dev/null
+  ping -c 1 -W 1 -T tsandaddr 10.9.0.2 >/dev/null
 }
 capture icmp4 icmp4
 

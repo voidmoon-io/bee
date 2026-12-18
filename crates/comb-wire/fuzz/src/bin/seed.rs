@@ -126,9 +126,10 @@ fn write(out: &Path, key: &str, frame: &[u8], index: &impl Fn(&str) -> u8) -> us
     let mut cases = vec![("eth".to_string(), index("ethernet"), frame.to_vec())];
     // Skip any VLAN tags to find the EtherType.
     let mut at = 12;
-    while frame.get(at..at + 2) == Some(&[0x81, 0x00])
-        || frame.get(at..at + 2) == Some(&[0x88, 0xa8])
-    {
+    while matches!(
+        frame.get(at..at + 2),
+        Some([0x81, 0x00] | [0x88, 0xa8] | [0x91, 0x00])
+    ) {
         at += 4;
     }
     match frame.get(at..at + 2) {

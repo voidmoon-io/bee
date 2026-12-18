@@ -44,11 +44,11 @@ pub fn frames(file: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     while at < file.len() {
         let record = file.get(at..at + 16).ok_or("truncated record header")?;
         let caplen = word(record, 8) as usize;
-        let data = file
-            .get(at + 16..at + 16 + caplen)
-            .ok_or("truncated record")?;
+        // A capture length near the address space must be an error, not a wrapped index.
+        let end = (at + 16).checked_add(caplen).ok_or("truncated record")?;
+        let data = file.get(at + 16..end).ok_or("truncated record")?;
         out.push(data.to_vec());
-        at += 16 + caplen;
+        at = end;
     }
     Ok(out)
 }

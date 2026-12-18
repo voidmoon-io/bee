@@ -45,8 +45,10 @@ impl Workspace {
         for (&id, &rect) in &areas.panes {
             let inner = content(rect);
             let active = id == focused;
+            let label = self.label(id).to_owned();
             let agent = self.agents.get_mut(&id);
             let state = match agent.as_ref() {
+                None if self.panes.contains_key(&id) => "stopped · Enter to retry".to_owned(),
                 None => "empty · Enter to start".to_owned(),
                 Some(a) if a.done => format!(
                     "{} · Enter to restart",
@@ -54,8 +56,7 @@ impl Workspace {
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "disconnected".into())
                 ),
-                _ if active => "focused".to_owned(),
-                _ => String::new(),
+                _ => label,
             };
             if inner.y > rect.y {
                 let label = if active {
@@ -80,7 +81,15 @@ impl Workspace {
                 agent.draw(frame, inner, active && self.modal.is_none());
             } else {
                 frame.render_widget(
-                    Line::styled("Enter to start a new agent", dim_style()).centered(),
+                    Line::styled(
+                        if self.panes.contains_key(&id) {
+                            "Enter to retry this agent"
+                        } else {
+                            "Enter to start a new agent"
+                        },
+                        dim_style(),
+                    )
+                    .centered(),
                     Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1),
                 );
             }
@@ -96,6 +105,22 @@ impl Workspace {
             Span::styled(" F10 ", badge_style(Role::Info)),
             Span::styled(" workspace  ", role_style_bold(Role::Text)),
         ];
+        let attention = self
+            .layout
+            .ids()
+            .into_iter()
+            .filter(|&id| {
+                id != focused
+                    && self.agents.get(&id).is_some_and(|a| !a.done)
+                    && self.monitors.get(&id).is_some_and(|m| m.needs_input)
+            })
+            .collect::<Vec<_>>();
+        if !attention.is_empty() {
+            footer.push(Span::styled(
+                format!("Alt O · Needs input {attention:?}  "),
+                role_style_bold(Role::Accent),
+            ));
+        }
         if self.notice.is_empty() {
             footer.push(Span::styled(
                 format!(
@@ -105,7 +130,7 @@ impl Workspace {
                 role_style(Role::Accent),
             ));
             footer.push(Span::styled(
-                "Alt V/H split   Alt ←↑↓→ focus   Alt Z zoom   Alt S/L layouts",
+                "Alt O overview   Alt V/H split   Alt ←↑↓→ focus   Alt Z zoom   Alt S/L layouts",
                 dim_style(),
             ));
         } else {
@@ -123,6 +148,16 @@ impl Workspace {
     fn popup(&self, frame: &mut Frame<'_>, modal: &Modal) {
         let mut items = Vec::new();
         let (title, prompt, index) = match modal {
+            Modal::Overview(i) => {
+                for id in self.layout.ids() {
+                    items.push((format!("Agent {id}"), self.label(id).to_owned()));
+                }
+                (
+                    " Agent overview ",
+                    "↑ ↓ choose · Enter focus".to_owned(),
+                    *i,
+                )
+            }
             Modal::Palette(query, i) => {
                 items = matches(query)
                     .into_iter()

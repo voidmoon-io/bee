@@ -128,9 +128,13 @@ pub struct ReplArgs {
     /// Require review before edit_file, write_file and ensure_line write. Does not cover shell commands.
     #[arg(long)]
     pub review_edits: bool,
-    /// Open a multi-agent workspace with independent Bee sessions (Linux, ghostty feature).
-    #[arg(long, conflicts_with_all=["session_dir","resume","fork","save"])]
-    pub workspace: bool,
+    /// Open a multi-agent workspace. Use --workspace=NAME to save and reopen its sessions
+    /// in this directory (Linux, ghostty feature).
+    #[arg(long, require_equals=true, value_name="NAME", conflicts_with_all=["session_dir","resume","fork","save"])]
+    pub workspace: Option<Option<String>>,
+    /// Start each named workspace pane in a separate detached Git worktree.
+    #[arg(long, requires = "workspace")]
+    pub workspace_worktrees: bool,
 }
 
 impl ReplArgs {
@@ -204,14 +208,36 @@ async fn repl(args: ReplArgs) -> ExitCode {
         eprintln!("{CMD}: --no-tui: the inline REPL was removed; {ALTERNATIVES}");
         return ExitCode::from(EX_USAGE);
     }
-    if args.workspace {
+    if args.workspace.is_some() {
         #[cfg(all(feature = "ghostty", target_os = "linux"))]
         {
             if let Err(why) = check_terminal() {
                 eprintln!("{CMD}: {why}");
                 return ExitCode::from(EX_USAGE);
             }
-            return match bee::tui::workspace::run().await {
+            if args.workspace_worktrees
+                && [
+                    &args.provider,
+                    &args.config,
+                    &args.policy,
+                    &args.ceiling_policy,
+                    &args.mcp_config,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|p| p.is_relative())
+            {
+                eprintln!(
+                    "{CMD}: use absolute paths for configuration files with --workspace-worktrees"
+                );
+                return ExitCode::from(EX_USAGE);
+            }
+            return match bee::tui::workspace::run(
+                args.workspace.flatten(),
+                args.workspace_worktrees,
+            )
+            .await
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{CMD}: {e}");
@@ -857,10 +883,21 @@ fn finalize_history(
         registry.schemas().into_iter().map(|s| s.name),
     );
     match mode {
-        HistoryLoadMode::Fresh => Ok(SessionStore::default_location().map(|store| {
-            let id = generate_session_id("repl");
-            SessionHistoryHandle::fresh(store, id, cwd, &ctx)
-        })),
+        HistoryLoadMode::Fresh => SessionStore::default_location()
+            .map(|store| {
+                let id = generate_session_id("repl");
+                let handle = SessionHistoryHandle::fresh(store, id, cwd, &ctx);
+                #[cfg(all(feature = "ghostty", target_os = "linux"))]
+                if let Ok(token) = std::env::var("BEE_NEW_WORKSPACE_PANE") {
+                    handle
+                        .save_messages(&[], None, &ctx)
+                        .map_err(|e| e.to_string())?;
+                    bee::tui::workspace::bind_session(&token, &handle.id())
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(handle)
+            })
+            .transpose(),
         HistoryLoadMode::Resume(_) => {
             let (store, rec) = preloaded.expect("resumed session was preloaded");
             let notice = format!(
@@ -904,6 +941,25 @@ mod tests {
     struct Wrapper {
         #[command(flatten)]
         args: ReplArgs,
+    }
+
+    #[test]
+    fn workspace_cli_distinguishes_layout_only_and_persistent_sessions() {
+        let parse = |args: &[&str]| Wrapper::try_parse_from(args);
+        assert_eq!(
+            parse(&["repl", "--workspace", "--host"])
+                .unwrap()
+                .args
+                .workspace,
+            Some(None)
+        );
+        let named = parse(&["repl", "--workspace=release", "--workspace-worktrees"])
+            .unwrap()
+            .args;
+        assert_eq!(named.workspace, Some(Some("release".into())));
+        assert!(named.workspace_worktrees);
+        assert!(parse(&["repl", "--workspace=release", "--resume"]).is_err());
+        assert!(parse(&["repl", "--workspace-worktrees"]).is_err());
     }
 
     #[test]

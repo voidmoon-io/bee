@@ -70,6 +70,15 @@ const CONSENT_TOO_LATE: &str = "consent already timed out — answer dropped";
 /// often even with no effects running, because the spinner has to move.
 const SPINNER_TICK: Duration = Duration::from_millis(120);
 
+fn draw_session(app: &mut App, frame: &mut ratatui::Frame<'_>) {
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    if let Some(mut reporter) = app.reporter.take() {
+        reporter.update(app);
+        app.reporter = Some(reporter);
+    }
+    view::view(app, frame);
+}
+
 /// Run the full-screen TUI front-end to completion (008-grid-tui, US1 T018).
 ///
 /// Owns the session's conversation core — a [`Conversation`], a steering queue, and a metrics
@@ -115,6 +124,10 @@ pub async fn run(
         .with_visual(config.visual)
         .with_model(model.id().to_string())
         .with_shared_state(calls, verbosity);
+    #[cfg(all(feature = "ghostty", target_os = "linux"))]
+    {
+        app.reporter = workspace::Reporter::connect(config.wakeups.clone());
+    }
     app.snapshots = config.snapshots.clone();
     let hist_path = crate::repl::history_path();
     if let Some(p) = &hist_path {
@@ -231,7 +244,7 @@ pub async fn run(
         crate::viz::viewport::set(view::viewport_for(&app));
         app.tick_clock(now);
         refresh_http_pane(&mut app, config);
-        terminal.draw(|f| view::view(&mut app, f))?;
+        terminal.draw(|f| draw_session(&mut app, f))?;
 
         // A submitted line runs through the shared slash-command router first; anything else starts
         // a model turn driven to completion while still pumping the UI.
@@ -584,7 +597,7 @@ async fn check_wakeups(
         }
         app.advance_overlay(std::time::Instant::now());
         app.tick_clock(std::time::Instant::now());
-        terminal.draw(|f| view::view(app, f))?;
+        terminal.draw(|f| draw_session(app, f))?;
     }
 }
 
@@ -914,7 +927,7 @@ async fn run_turn(
             crate::viz::viewport::set(view::viewport_for(app));
             app.tick_clock(now);
             refresh_http_pane(app, config);
-            terminal.draw(|f| view::view(app, f))?;
+            terminal.draw(|f| draw_session(app, f))?;
             let period = tick_interval(app).unwrap_or(SPINNER_TICK).min(SPINNER_TICK);
             // Durable quit waits for committed cancellation and cleanup before dropping the exchange.
             if app.should_quit {
@@ -1021,7 +1034,7 @@ async fn run_turn(
             // Once the turn has ended and its trailing events are drained, one final redraw + return.
             if let Some(res) = turn_result.take() {
                 refresh_http_pane(app, config);
-                terminal.draw(|f| view::view(app, f))?;
+                terminal.draw(|f| draw_session(app, f))?;
                 return Ok(res);
             }
         }
@@ -1144,7 +1157,7 @@ pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentRecei
             settle_consent(app, &mut asking);
             // A quit here refuses the question; the session itself starts, and quits from there.
             app.should_quit = false;
-            let _ = terminal.draw(|f| view::view(app, f));
+            let _ = terminal.draw(|f| draw_session(app, f));
         }
         tokio::select! {
             out = &mut fut => break out,
@@ -1154,6 +1167,8 @@ pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentRecei
                     let guard = term::RestoreGuard::terminal();
                     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
                     let mut app = App::new(cols, rows);
+                    #[cfg(all(feature="ghostty",target_os="linux"))]
+                    {app.reporter=workspace::Reporter::connect(None);}
                     app.system_line("starting the session — a skill asks for capabilities");
                     (terminal, guard, app, EventStream::new())
                 });

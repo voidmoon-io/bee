@@ -149,13 +149,30 @@ impl Tab {
     }
     /// Workspace panes run sibling Bee frontends, never a shell or a tool-supplied
     /// command. Each frontend constructs its own session and enforcement scope.
-    pub fn agent(args: &[std::ffi::OsString], width: u16, height: u16) -> io::Result<Self> {
+    pub fn agent(
+        args: &[std::ffi::OsString],
+        pane: Option<&crate::tui::workspace::Pane>,
+        status: &str,
+        width: u16,
+        height: u16,
+    ) -> io::Result<Self> {
         let (master, slave) = pair()?;
         resize(&master, width, height)?;
         let screen = Screen::new().map_err(io::Error::other)?;
         let encoder = Encoder::new().map_err(io::Error::other)?;
         let mut cmd = tokio::process::Command::new("/proc/self/exe");
-        cmd.args(args)
+        cmd.args(args).env_remove("BEE_NEW_WORKSPACE_PANE");
+        if let Some(p) = pane {
+            if let Some(dir) = &p.cwd {
+                cmd.current_dir(dir);
+            }
+            if let Some(id) = &p.resume {
+                cmd.arg("--resume").arg(id);
+            } else {
+                cmd.env("BEE_NEW_WORKSPACE_PANE", &p.token);
+            }
+        }
+        cmd.env("BEE_PANE_STATUS", status)
             .env("BEE_WORKSPACE_PANE", "1")
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone()?)

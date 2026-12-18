@@ -327,6 +327,7 @@ command palette. The first click in another pane focuses it.
 
 | Action | Shortcut |
 | --- | --- |
+| Overview of all agents, including hidden panes | Alt+O |
 | Split to the right or below | Alt+V or Alt+H |
 | Focus a neighbor or cycle panes | Alt+Arrow or Alt+N |
 | Grow or shrink the focused pane | Alt+= or Alt+−, or drag a divider |
@@ -345,6 +346,37 @@ commands or starts agents. Use **F10** to delete a layout.
 
 Workspace mode is incompatible with `--session-dir`, `--resume`, `--fork`,
 and `--save`.
+
+#### Keep a workspace across restarts
+
+Run `bee repl --workspace=release` with your usual provider and policy flags.
+Split panes, work in each one, then quit with **Alt+Q** and confirm with **y**.
+Run the same command in the same directory to reopen the workspace. Bee
+restores the layout, focus, and each pane’s ordinary session history. Only
+one copy of a named workspace can be open at a time. Bare `--workspace`
+still starts fresh.
+
+**Alt+O** shows each agent’s current activity and active wakeup count.
+Use ↑/↓ and Enter to focus an agent. Answer approvals in that agent’s pane.
+Closing a pane with **Alt+W** removes it from a multi-pane workspace.
+Quitting the workspace keeps the panes.
+
+Quitting stops agents and terminals. Bee saves completed exchanges.
+Unfinished work, shell processes, approval requests, and grants do not
+carry over. On reopen, each agent uses the current configuration and
+policy. [Wakeups](#wakeups) that came due while closed can trigger a turn
+on resume. Workspace metadata lives under `$XDG_STATE_HOME/bee/workspaces`
+(default `~/.local/state/bee/workspaces`). It contains no launch arguments.
+
+For a trusted Git repository, add `--workspace-worktrees` when creating
+and reopening a named workspace. Each new agent starts at the root of a
+separate detached Git worktree at HEAD. Uncommitted changes and untracked
+project configuration in the original checkout are absent. Use absolute
+paths for explicit configuration, provider, and policy files. Run
+`git worktree list` to locate the checkouts. Bee keeps them after closing
+panes so you can recover edits. Commit or copy your work before removing
+unused checkouts with `git worktree remove`. Worktrees separate edits and
+share Git metadata. Each agent’s sandbox policy still controls access.
 
 ### Workspace and terminal tabs
 

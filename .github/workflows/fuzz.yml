@@ -74,7 +74,9 @@ jobs:
             exit 1
           fi
           mkdir -p corpus/${{ matrix.target }}
-          cargo +nightly fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
+          # The prebuilt cargo-fuzz may default to static musl, incompatible with ASan.
+          host=$(rustc +nightly -vV | sed -n "s/^host: //p")
+          cargo +nightly fuzz run --target "$host" ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
             -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -timeout=10
       - name: Save nightly corpus
         if: github.event_name == 'schedule'

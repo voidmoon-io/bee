@@ -82,15 +82,24 @@ impl Registry {
             .and_then(|fd| match &fd.kind {
                 FieldKind::Bytes {
                     len: LenSpec::Fixed(n),
+                }
+                | FieldKind::Options {
+                    len: LenSpec::Fixed(n),
+                    ..
                 } => Some(*n),
                 _ => None,
             });
-        if let (Some(len), Value::Bytes(b)) = (fixed, &value) {
-            if b.len() != len {
+        let found = match &value {
+            Value::Bytes(b) => Some(b.len()),
+            Value::Options(o) => Some(o.wire_len()),
+            Value::Uint(_) => None,
+        };
+        if let (Some(len), Some(found)) = (fixed, found) {
+            if found != len {
                 return Err(PathError::WrongLength {
                     path: path.to_string(),
                     len,
-                    found: b.len(),
+                    found,
                 });
             }
         }

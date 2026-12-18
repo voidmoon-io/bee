@@ -4,7 +4,7 @@
 use serde_json::{json, Map, Value as Json};
 
 use crate::bits::mask;
-use crate::desc::{FieldKind, LayerDesc, LenSpec, Relation, Scope};
+use crate::desc::{FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 
 impl LayerDesc {
     /// A JSON Schema (draft 2020-12) for an object of this layer's field values, each in its
@@ -45,6 +45,7 @@ impl LayerDesc {
                         "additionalProperties": false,
                     })
                 }
+                FieldKind::Options { format, .. } => options_schema(format),
             };
             let mut schema = schema;
             if !desc.is_empty() {
@@ -88,4 +89,52 @@ fn describe(rel: &Relation) -> String {
             format!("{algo:?} checksum of {}", scope(s)).to_lowercase()
         }
     }
+}
+
+fn options_schema(format: &OptionFormat) -> Json {
+    let hex = json!({ "type": "string", "pattern": "^([0-9a-fA-F]{2})*$" });
+    let byte = json!({ "type": "integer", "minimum": 0, "maximum": 255 });
+    let len_counts = if format.len_includes_header {
+        "kind, length and data bytes"
+    } else {
+        "data bytes only"
+    };
+    let mut desc = format!(
+        "Options in wire order. An item with only `kind` is the one-byte form. Give `data` for a \
+         kind-length-data option; its length ({len_counts}) is filled in unless you set `len` to \
+         pin a deliberate value."
+    );
+    if !format.single_byte.is_empty() {
+        desc.push_str(&format!(" One-byte kinds: {:?}.", format.single_byte));
+    }
+    if let Some(end) = format.end {
+        desc.push_str(&format!(
+            " Kind {end} ends the list; `pad` holds the bytes after it."
+        ));
+    }
+    json!({
+        "type": "object",
+        "properties": {
+            "options": {
+                "type": "object",
+                "description": desc,
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": { "kind": byte, "len": byte, "data": hex },
+                            "required": ["kind"],
+                            "additionalProperties": false,
+                        }
+                    },
+                    "pad": hex,
+                },
+                "required": ["items"],
+                "additionalProperties": false,
+            }
+        },
+        "required": ["options"],
+        "additionalProperties": false,
+    })
 }

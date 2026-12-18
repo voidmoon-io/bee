@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bits::read_bits;
 use crate::build::relation_value;
-use crate::desc::{FieldKind, LayerDesc, LenSpec, Relation, Scope};
+use crate::desc::{FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
 use crate::registry::{Registry, RAW_LAYER};
 use crate::tree::{Anomaly, Field, FieldState, Layer, Packet};
-use crate::value::{Hex, Value};
+use crate::value::{Hex, OptionItem, OptionList, Value};
 
 /// Default limit on layer nesting.
 pub const DEFAULT_MAX_LAYERS: usize = 32;
@@ -143,7 +143,7 @@ fn dissect_layer(
                 });
                 bit += *bits as usize;
             }
-            FieldKind::Bytes { len } => {
+            FieldKind::Bytes { len } | FieldKind::Options { len, .. } => {
                 let off = bit / 8;
                 let avail = data.len().saturating_sub(off);
                 let n = match len {
@@ -176,11 +176,17 @@ fn dissect_layer(
                         }
                     }
                 };
-                let bytes = data[off..off + n].to_vec();
+                let bytes = &data[off..off + n];
+                let value = match &fd.kind {
+                    FieldKind::Options { format, .. } => {
+                        Value::Options(parse_options(bytes, format, &fd.name, &mut anomalies))
+                    }
+                    _ => Value::Bytes(bytes.to_vec()),
+                };
                 fields.push(Field {
                     name: fd.name.clone(),
                     bit_len: (n * 8) as u32,
-                    value: Value::Bytes(bytes),
+                    value,
                     state: FieldState::Plain,
                     bit_offset: Some(abs_bit),
                     expected: None,
@@ -232,6 +238,9 @@ fn dissect_layer(
     }
 
     let next = desc.next.as_ref().map(|d| {
+        if d.require_zero.iter().any(|f| uint_of(&fields, f) != 0) {
+            return RAW_LAYER.to_string();
+        }
         let v = uint_of(&fields, &d.field);
         d.table
             .iter()
@@ -252,6 +261,93 @@ fn dissect_layer(
         payload_end: start + payload_end,
         next,
     })
+}
+
+/// Split an options field into items. Every byte lands in an item or in `pad`, so the list
+/// rebuilds exactly. A length that lies is pinned on its item, with an anomaly.
+fn parse_options(
+    b: &[u8],
+    format: &OptionFormat,
+    field: &str,
+    anomalies: &mut Vec<Anomaly>,
+) -> OptionList {
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let kind = b[i];
+        let index = items.len();
+        if format.single_byte.contains(&kind) {
+            items.push(OptionItem {
+                kind,
+                len: None,
+                data: None,
+            });
+            i += 1;
+            if format.end == Some(kind) {
+                break;
+            }
+            continue;
+        }
+        let Some(&len) = b.get(i + 1) else {
+            // A kind with no room for its length byte: kept as the one-byte form.
+            anomalies.push(Anomaly::OptionTruncated {
+                field: field.to_string(),
+                index,
+                needed: 2,
+                available: 1,
+            });
+            items.push(OptionItem {
+                kind,
+                len: None,
+                data: None,
+            });
+            i += 1;
+            break;
+        };
+        let header = if format.len_includes_header { 2 } else { 0 };
+        let Some(data_len) = usize::from(len).checked_sub(header) else {
+            // Too short to cover its own kind and length bytes.
+            anomalies.push(Anomaly::LengthMismatch {
+                field: format!("{field}[{index}].len"),
+                declared: i64::from(len),
+                actual: 2,
+            });
+            items.push(OptionItem {
+                kind,
+                len: Some(len),
+                data: None,
+            });
+            i += 2;
+            continue;
+        };
+        let start = i + 2;
+        let avail = b.len() - start;
+        if data_len > avail {
+            anomalies.push(Anomaly::OptionTruncated {
+                field: field.to_string(),
+                index,
+                needed: 2 + data_len,
+                available: 2 + avail,
+            });
+            items.push(OptionItem {
+                kind,
+                len: Some(len),
+                data: Some(Hex(b[start..].to_vec())),
+            });
+            i = b.len();
+            break;
+        }
+        items.push(OptionItem {
+            kind,
+            len: None,
+            data: Some(Hex(b[start..start + data_len].to_vec())),
+        });
+        i = start + data_len;
+    }
+    OptionList {
+        items,
+        pad: Hex(b[i..].to_vec()),
+    }
 }
 
 /// Where the first payload-scoped length field says this layer ends, if that is a usable

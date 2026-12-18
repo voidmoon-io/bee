@@ -32,6 +32,7 @@ mod bits;
 mod build;
 mod desc;
 mod dissect;
+pub mod layers;
 mod registry;
 mod schema;
 mod tree;
@@ -40,9 +41,9 @@ mod value;
 pub use build::BuildError;
 pub use desc::{
     ChecksumAlgo, DescError, Dispatch, DispatchEntry, FieldDesc, FieldKind, LayerDesc, LenSpec,
-    Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
+    OptionFormat, Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
 };
 pub use dissect::{DissectOptions, SliceBy, DEFAULT_MAX_LAYERS};
 pub use registry::{Registry, RAW_LAYER};
 pub use tree::{Anomaly, Field, FieldState, Layer, Packet, PathError};
-pub use value::{Hex, Value};
+pub use value::{Hex, OptionItem, OptionList, Value};

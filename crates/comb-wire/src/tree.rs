@@ -85,6 +85,14 @@ pub enum Anomaly {
     },
     /// Layer nesting hit the limit; the remaining bytes were kept as `raw`.
     DepthLimit { max: usize },
+    /// Option `index` of an options field needs more bytes than the field has left. It was kept
+    /// with what there was.
+    OptionTruncated {
+        field: String,
+        index: usize,
+        needed: usize,
+        available: usize,
+    },
 }
 
 /// A field path that does not resolve, or an edit that does not fit.
@@ -141,16 +149,11 @@ impl Packet {
                 }
             }
             (Value::Bytes(_), Value::Bytes(b)) => f.bit_len = (b.len() * 8) as u32,
-            (Value::Uint(_), Value::Bytes(_)) => {
+            (Value::Options(_), Value::Options(o)) => f.bit_len = (o.wire_len() * 8) as u32,
+            (old, _) => {
                 return Err(PathError::WrongType {
                     path: path.to_string(),
-                    expected: "uint",
-                })
-            }
-            (Value::Bytes(_), Value::Uint(_)) => {
-                return Err(PathError::WrongType {
-                    path: path.to_string(),
-                    expected: "bytes",
+                    expected: old.type_name(),
                 })
             }
         }
@@ -205,6 +208,11 @@ impl Packet {
                             s.push_str(&encode_hex(b));
                         }
                         Value::Bytes(b) => s.push_str(&format!("<{} bytes>", b.len())),
+                        Value::Options(o) => {
+                            let kinds: Vec<String> =
+                                o.items.iter().map(|i| i.kind.to_string()).collect();
+                            s.push_str(&format!("[{}]", kinds.join(",")));
+                        }
                     }
                     if f.state == FieldState::Pinned {
                         s.push_str("(pinned)");
@@ -286,5 +294,6 @@ fn anomaly_kind(a: &Anomaly) -> &'static str {
         Anomaly::BadChecksum { .. } => "bad_checksum",
         Anomaly::Truncated { .. } => "truncated",
         Anomaly::DepthLimit { .. } => "depth_limit",
+        Anomaly::OptionTruncated { .. } => "option_truncated",
     }
 }

@@ -77,6 +77,7 @@ fn toy() -> LayerDesc {
                 },
             ],
             default: None,
+            require_zero: Vec::new(),
         }),
     }
 }

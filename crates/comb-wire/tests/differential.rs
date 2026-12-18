@@ -1016,6 +1016,28 @@ fn corpus_frames_agree() {
     }
 }
 
+#[path = "support/pcap.rs"]
+mod pcap;
+
+/// Real kernel traffic (`testdata/pcap/`): etherparse accepts every frame and agrees exactly.
+#[test]
+fn captured_frames_agree() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/pcap");
+    let mut n = 0;
+    for (file, frames) in pcap::read_dir(&dir) {
+        for (i, frame) in frames.iter().enumerate() {
+            let pkt = dissect(frame);
+            let theirs = SlicedPacket::from_ethernet(frame)
+                .unwrap_or_else(|e| panic!("{file} #{i}: etherparse rejects ({e:?})"));
+            if let Err(e) = agree(frame, &theirs, &pkt) {
+                panic!("{file} #{i}: {e}\n{pkt:#?}");
+            }
+            n += 1;
+        }
+    }
+    assert!(n >= 100, "only {n} captured frames");
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

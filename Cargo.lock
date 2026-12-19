@@ -1134,6 +1134,7 @@ version = "0.2.0"
 dependencies = [
  "bee-core",
  "brotli-decompressor",
+ "comb-wire",
  "flate2",
  "http-body-util",
  "httparse",

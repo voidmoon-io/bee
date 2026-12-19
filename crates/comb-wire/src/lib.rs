@@ -39,6 +39,8 @@
 //!   `frag_overlap` ([`STRATEGIES`]). Each expands a seed into Cases that use the same operators
 //!   and carry a `reason` for each. The same mutation seed gives the same Cases, and [`plan`] gives
 //!   the count before anything is expanded.
+//! - **Answers:** [`answers`] says whether a captured frame is a reply to a sent one or an ICMP
+//!   error quoting it, and [`signature`] names a frame for grouping (`icmp:3/3`, `tcp:SA`).
 //! - **Grouping:** [`group_outcomes`] folds results into groups by (response, anomaly set), so a
 //!   model reads groups and outliers.
 
@@ -49,6 +51,7 @@ mod build;
 mod case;
 mod desc;
 mod dissect;
+mod flow;
 mod group;
 pub mod layers;
 mod mutate;
@@ -67,11 +70,14 @@ pub use desc::{
     OptionFormat, Partial, Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
 };
 pub use dissect::{DissectOptions, SliceBy, DEFAULT_MAX_LAYERS};
+pub use flow::{answers, signature, Answer};
 pub use group::{group_outcomes, Group, Outcome};
 pub use mutate::{
     apply, layer_from_bytes, Edge, Op, OpEntry, OpError, MAX_FRAME_LEN, MAX_REPEAT, MAX_TREE_LAYERS,
 };
 pub use registry::{Registry, RAW_LAYER};
-pub use strategy::{expand, plan, Expansion, Plan, StrategyError, StrategyInfo, STRATEGIES};
+pub use strategy::{
+    expand, plan, strategy_info, Expansion, Plan, StrategyError, StrategyInfo, STRATEGIES,
+};
 pub use tree::{Anomaly, Field, FieldState, Layer, Packet, PathError};
 pub use value::{Hex, OptionItem, OptionList, Value};

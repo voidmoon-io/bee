@@ -15,6 +15,8 @@ vm-test = []
 
 [dependencies]
 bee-core = { workspace = true }
+# The codec only: Wire's case runner dissects what a lab sends back (crates/comb/src/wire/run.rs).
+comb-wire = { path = "../comb-wire" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

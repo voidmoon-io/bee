@@ -7,7 +7,12 @@
 //!   the lab's namespace before it starts, so the interfaces of the host do not exist for it, and
 //!   it serves [`control`] requests on stdio.
 //!
-//! Nothing here builds or reads packets. Frames are bytes, made and dissected by `comb-wire`.
+//! - [`run::run_case`], [`run::run_cases`], and [`run::run_strategy`] send `comb-wire` Cases and
+//!   strategies through a lab under frame-count, pacing, and host-kernel limits, returning the log
+//!   of every frame sent and captured with answers matched and batch outcomes folded into groups.
+//!
+//! The lab and the worker neither build nor read packets: to them a frame is bytes. Only the
+//! runner dissects, and it does so with `comb-wire`.
 //!
 //! The lab kind in this module shares the host's kernel. A frame that crashes the target's
 //! network stack crashes the host, so [`profile::LabProfile::shares_host_kernel`] is there for
@@ -18,5 +23,6 @@ pub mod lab;
 mod netlink;
 mod packet;
 pub mod profile;
+pub mod run;
 mod sys;
 pub mod worker;

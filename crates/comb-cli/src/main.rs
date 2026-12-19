@@ -92,12 +92,40 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// The process that owns a Wire lab's namespaces. Spawned by a lab; not run by hand.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    LabHolder {
+        #[arg(long)]
+        profile: String,
+    },
+    /// The Wire worker. Spawned by a lab, inside its namespaces; not run by hand.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    WireWorker {
+        #[arg(long)]
+        session: String,
+        /// The inode of the lab's network namespace, which the worker must find itself in.
+        #[arg(long)]
+        netns_ino: u64,
+        /// The lab interface the worker's socket is bound to.
+        #[arg(long)]
+        iface: String,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Worker { session } => comb::worker::run(&session),
+        #[cfg(target_os = "linux")]
+        Cmd::LabHolder { profile } => comb::wire::lab::holder_main(&profile),
+        #[cfg(target_os = "linux")]
+        Cmd::WireWorker {
+            session,
+            netns_ino,
+            iface,
+        } => comb::wire::worker::run(&session, netns_ino, &iface),
         Cmd::Script {
             project,
             policy,

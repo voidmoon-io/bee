@@ -371,21 +371,25 @@ pub enum CodecError {
     EmptyFrame,
     #[error("control frame segment of {got} bytes exceeds the {max}-byte limit")]
     SegmentTooLarge { got: u64, max: u64 },
+    #[error("control frame of {got} segments exceeds the limit of {max}")]
+    TooManySegments { got: usize, max: usize },
+    #[error("control frame segments total {got} bytes, over the {max}-byte limit")]
+    SegmentsTooLarge { got: u64, max: u64 },
     #[error("malformed control frame: {0}")]
     Malformed(String),
 }
 
 #[derive(Serialize)]
-struct EnvelopeOut<'a, T: Serialize> {
-    msg: &'a T,
-    segments: Vec<u64>,
+pub(crate) struct EnvelopeOut<'a, T: Serialize> {
+    pub(crate) msg: &'a T,
+    pub(crate) segments: Vec<u64>,
 }
 
 #[derive(Deserialize)]
-struct EnvelopeIn<T> {
-    msg: T,
+pub(crate) struct EnvelopeIn<T> {
+    pub(crate) msg: T,
     #[serde(default)]
-    segments: Vec<u64>,
+    pub(crate) segments: Vec<u64>,
 }
 
 /// Writes frames. One writer per direction; callers serialise access, so a frame is never split.
@@ -424,16 +428,37 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 }
 
-/// Reads frames, enforcing both size limits before allocating.
+/// Reads frames, enforcing every size limit before allocating.
 pub struct FrameReader<R> {
     inner: R,
     max_segment: u64,
+    max_segments: usize,
+    max_total: u64,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// `max_segment` is the largest binary segment accepted.
     pub fn new(inner: R, max_segment: u64) -> Self {
-        FrameReader { inner, max_segment }
+        FrameReader {
+            inner,
+            max_segment,
+            max_segments: usize::MAX,
+            max_total: u64::MAX,
+        }
+    }
+
+    /// Also cap how many segments one frame may carry and how many bytes they may total. A
+    /// reader without these accepts as many segments as a JSON part can declare.
+    pub fn with_frame_limits(mut self, max_segments: usize, max_total: u64) -> Self {
+        self.max_segments = max_segments;
+        self.max_total = max_total;
+        self
+    }
+
+    /// Change the limits [`FrameReader::with_frame_limits`] sets, for the frames after this.
+    pub fn set_frame_limits(&mut self, max_segments: usize, max_total: u64) {
+        self.max_segments = max_segments;
+        self.max_total = max_total;
     }
 
     pub fn set_max_segment(&mut self, max: u64) {
@@ -444,12 +469,12 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub async fn read<T: DeserializeOwned>(
         &mut self,
     ) -> Result<Option<(T, Vec<Vec<u8>>)>, CodecError> {
+        // Only an end before the first byte is clean. One inside the length is a cut-off frame.
         let mut len = [0u8; 4];
-        match self.inner.read_exact(&mut len).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+        if self.inner.read(&mut len[..1]).await? == 0 {
+            return Ok(None);
         }
+        self.inner.read_exact(&mut len[1..]).await?;
         let len = u32::from_be_bytes(len) as usize;
         if len == 0 {
             return Err(CodecError::EmptyFrame);
@@ -461,20 +486,52 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         self.inner.read_exact(&mut json).await?;
         let env: EnvelopeIn<T> =
             serde_json::from_slice(&json).map_err(|e| CodecError::Malformed(e.to_string()))?;
+        check_segments(
+            &env.segments,
+            self.max_segment,
+            self.max_segments,
+            self.max_total,
+        )?;
         let mut segs = Vec::with_capacity(env.segments.len());
         for &n in &env.segments {
-            if n > self.max_segment {
-                return Err(CodecError::SegmentTooLarge {
-                    got: n,
-                    max: self.max_segment,
-                });
-            }
             let mut buf = vec![0u8; n as usize];
             self.inner.read_exact(&mut buf).await?;
             segs.push(buf);
         }
         Ok(Some((env.msg, segs)))
     }
+}
+
+/// Refuse a frame whose declared segments break a limit. Runs before any segment is allocated.
+pub(crate) fn check_segments(
+    segments: &[u64],
+    max_segment: u64,
+    max_segments: usize,
+    max_total: u64,
+) -> Result<(), CodecError> {
+    if segments.len() > max_segments {
+        return Err(CodecError::TooManySegments {
+            got: segments.len(),
+            max: max_segments,
+        });
+    }
+    let mut total = 0u64;
+    for &n in segments {
+        if n > max_segment {
+            return Err(CodecError::SegmentTooLarge {
+                got: n,
+                max: max_segment,
+            });
+        }
+        total = total.saturating_add(n);
+    }
+    if total > max_total {
+        return Err(CodecError::SegmentsTooLarge {
+            got: total,
+            max: max_total,
+        });
+    }
+    Ok(())
 }
 
 /// Current wall-clock time, RFC 3339 — the timestamp format of every frame.
@@ -760,6 +817,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_many_segments_are_refused_before_any_is_read() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut w = FrameWriter::new(a);
+        let mut r = FrameReader::new(b, 8).with_frame_limits(2, 10);
+        w.write(&ToWorker::Shutdown, &[b"1", b"2", b"3"])
+            .await
+            .unwrap();
+        assert!(matches!(
+            r.read::<ToWorker>().await,
+            Err(CodecError::TooManySegments { got: 3, max: 2 })
+        ));
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut w = FrameWriter::new(a);
+        let mut r = FrameReader::new(b, 8).with_frame_limits(2, 10);
+        w.write(&ToWorker::Shutdown, &[b"123456", b"12345"])
+            .await
+            .unwrap();
+        assert!(matches!(
+            r.read::<ToWorker>().await,
+            Err(CodecError::SegmentsTooLarge { got: 11, max: 10 })
+        ));
+    }
+
+    #[tokio::test]
     async fn a_malformed_frame_closes_the_channel() {
         // Zero length.
         let (mut a, b) = tokio::io::duplex(64);
@@ -775,6 +857,14 @@ mod tests {
         assert!(matches!(
             FrameReader::new(b, 8).read::<ToWorker>().await,
             Err(CodecError::Malformed(_))
+        ));
+        // Cut off inside the length.
+        let (mut a, b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            FrameReader::new(b, 8).read::<ToWorker>().await,
+            Err(CodecError::Io(_))
         ));
         // Truncated mid-frame is an error, not a clean end.
         let (mut a, b) = tokio::io::duplex(64);

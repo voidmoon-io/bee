@@ -7,6 +7,10 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
+/// `prctl` and `syscall` are variadic, and read each argument as a long.
+const NONE: libc::c_ulong = 0;
+const ONE: libc::c_ulong = 1;
+
 pub(super) fn check(rc: libc::c_int) -> io::Result<()> {
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -66,25 +70,26 @@ fn write_file(path: &CStr, data: &[u8]) -> io::Result<()> {
 /// Move the calling process into a new user namespace, as its root, and a new network namespace
 /// owned by it. Between fork and exec.
 pub(super) fn new_lab_namespaces() -> io::Result<()> {
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    // SAFETY: `getgid` has no preconditions and cannot fail.
-    let gid = unsafe { libc::getgid() };
+    // The effective ids: they are what the kernel checks a one-line id map against.
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` has no preconditions and cannot fail.
+    let gid = unsafe { libc::getegid() };
     // SAFETY: `PR_GET_DUMPABLE` takes no pointers.
-    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, NONE, NONE, NONE, NONE) };
     // SAFETY: `unshare` takes flags only. The child is single-threaded here, as a new user
     // namespace requires.
     check(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) })?;
     // A process that is not dumpable cannot open its own id maps.
     // SAFETY: `PR_SET_DUMPABLE` takes no pointers.
-    check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) })?;
+    check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, ONE, NONE, NONE, NONE) })?;
     let mut buf = [0u8; 16];
     write_file(c"/proc/self/setgroups", b"deny")?;
     write_file(c"/proc/self/uid_map", id_map(uid, &mut buf))?;
     write_file(c"/proc/self/gid_map", id_map(gid, &mut buf))?;
     if dumpable == 0 {
         // SAFETY: `PR_SET_DUMPABLE` takes no pointers.
-        check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
+        check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, NONE, NONE, NONE, NONE) })?;
     }
     Ok(())
 }
@@ -147,7 +152,14 @@ pub(super) fn if_index(name: &str) -> io::Result<u32> {
 pub(super) fn close_inherited() -> io::Result<()> {
     // SAFETY: `close_range` takes three integers. Nothing in this process owns a descriptor above
     // 2 yet: the caller runs this before it opens anything.
-    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_ulong,
+            libc::c_ulong::from(u32::MAX),
+            NONE,
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -172,18 +184,40 @@ struct CapData {
     inheritable: u32,
 }
 
-/// Give up every capability except `keep` (a capability below 32), for good: the bounding set is
-/// emptied of the others and no later exec can add any.
-pub(super) fn keep_only_capability(keep: u32) -> io::Result<()> {
+/// How many threads this process has.
+pub(super) fn threads() -> io::Result<usize> {
+    Ok(std::fs::read_dir("/proc/self/task")?.count())
+}
+
+/// Stop other processes of this user from reading this one's memory and descriptors, or
+/// attaching to it.
+pub(super) fn hide_from_peers() -> io::Result<()> {
+    // SAFETY: `PR_SET_DUMPABLE` takes no pointers.
+    check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, NONE, NONE, NONE, NONE) })
+}
+
+/// Give up every capability except `keep` (a capability below 32, or none), for good: the
+/// bounding set is emptied of the others and no later exec can add any.
+///
+/// The kernel keeps capabilities per thread, so this refuses to run in a process that has more
+/// than one: the other threads would keep everything.
+pub(super) fn keep_only_capability(keep: Option<u32>) -> io::Result<()> {
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let threads = threads()?;
+    if threads != 1 {
+        return Err(io::Error::other(format!(
+            "{threads} threads are running, and only this one would lose its capabilities"
+        )));
+    }
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes no pointers.
-    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
+    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ONE, NONE, NONE, NONE) })?;
     for cap in 0..64u32 {
-        if cap == keep {
+        if Some(cap) == keep {
             continue;
         }
+        let number = libc::c_ulong::from(cap);
         // SAFETY: `PR_CAPBSET_DROP` takes a capability number and no pointers.
-        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } < 0 {
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, number, NONE, NONE, NONE) } < 0 {
             let err = io::Error::last_os_error();
             // The first number past the kernel's last capability.
             if err.raw_os_error() == Some(libc::EINVAL) {
@@ -196,13 +230,14 @@ pub(super) fn keep_only_capability(keep: u32) -> io::Result<()> {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
+    let kept = keep.map_or(0, |cap| 1 << cap);
     let mut data = [CapData {
         effective: 0,
         permitted: 0,
         inheritable: 0,
     }; 2];
-    data[0].effective = 1 << keep;
-    data[0].permitted = 1 << keep;
+    data[0].effective = kept;
+    data[0].permitted = kept;
     // SAFETY: `header` and `data` are the structures `capset` reads for version 3: one header
     // and two data records, both alive for the call.
     let rc = unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) };

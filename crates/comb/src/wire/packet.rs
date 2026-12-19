@@ -5,7 +5,7 @@
 //! tag and kept it as metadata, and this module does not put it back.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use super::sys::check;
@@ -65,16 +65,37 @@ impl PacketSocket {
     }
 
     /// The next frame on the interface, or `None` if there is none within `timeout`.
-    pub(super) fn recv(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<Captured>> {
-        let mut poll = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+    ///
+    /// `harness` is the descriptor the worker's requests arrive on. If its other end closes while
+    /// this waits, the harness is gone and the call fails, so a worker never outlives it by the
+    /// length of an exchange.
+    pub(super) fn recv(
+        &self,
+        buf: &mut [u8],
+        timeout: Duration,
+        harness: BorrowedFd<'_>,
+    ) -> io::Result<Option<Captured>> {
+        const BROKEN: libc::c_short = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+        let mut polled = [
+            libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            // No events asked for: a hangup is reported regardless.
+            libc::pollfd {
+                fd: harness.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let wait = libc::timespec {
+            tv_sec: timeout.as_secs().min(i32::MAX as u64) as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
         };
-        // Round up, so a wait shorter than a millisecond is still a wait.
-        let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: `poll` is one `pollfd` and the count passed is 1.
-        let ready = unsafe { libc::poll(&mut poll, 1, ms) };
+        // SAFETY: `polled` is two `pollfd`s and the count passed is 2, `wait` is a `timespec`
+        // alive for the call, and a null signal mask leaves the mask as it is.
+        let ready = unsafe { libc::ppoll(polled.as_mut_ptr(), 2, &wait, std::ptr::null()) };
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -82,7 +103,16 @@ impl PacketSocket {
             }
             return Err(err);
         }
-        if ready == 0 {
+        if polled[1].revents & BROKEN != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the harness closed its end",
+            ));
+        }
+        if polled[0].revents & libc::POLLIN == 0 {
+            if polled[0].revents & BROKEN != 0 {
+                return Err(io::Error::other("the packet socket failed"));
+            }
             return Ok(None);
         }
         let mut from = libc::sockaddr_ll {

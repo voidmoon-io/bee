@@ -149,7 +149,8 @@ async fn arp_and_pings_are_answered_by_the_target() {
     ];
     let got = lab.exchange(&frames, WINDOW).await.unwrap();
     assert!(got.sent.iter().all(|s| s.error.is_none()), "{:?}", got.sent);
-    assert!(got.sent[1].at_us >= got.sent[0].at_us + 20_000);
+    // Times count from the start of the exchange, and so does the schedule.
+    assert!(got.sent[1].at_us >= 20_000, "{:?}", got.sent);
     let echo = replies(&got, 0x0800, 34, 0);
     assert_eq!(echo.len(), 2, "{:?}", got.received);
     assert_eq!(echo[0][40..42], [0, 1]);
@@ -228,25 +229,73 @@ async fn ending_a_lab_leaves_nothing_behind() {
     panic!("the lab's processes outlived it");
 }
 
-#[tokio::test]
-async fn the_worker_keeps_one_capability() {
-    let Some(lab) = start().await else { return };
-    let (_, Some(worker)) = lab.pids() else {
-        panic!("a running lab has a worker");
-    };
-    let status = std::fs::read_to_string(format!("/proc/{worker}/status")).unwrap();
+/// The thread or process with this status file holds exactly the capabilities `caps`, in every
+/// set that can grant one, and can gain no more.
+fn assert_confined(status: &std::path::Path, caps: &str) {
+    let status = std::fs::read_to_string(status).unwrap();
     let field = |name: &str| {
         let line = status.lines().find(|l| l.starts_with(name)).unwrap();
         line.split_whitespace().nth(1).unwrap().to_string()
     };
-    // CAP_NET_RAW (bit 13) and nothing else, now or after any exec.
     for set in ["CapPrm:", "CapEff:", "CapBnd:"] {
-        assert_eq!(field(set), "0000000000002000", "{set}");
+        assert_eq!(field(set), caps, "{set}");
     }
     assert_eq!(field("CapInh:"), "0000000000000000");
     assert_eq!(field("CapAmb:"), "0000000000000000");
     assert_eq!(field("NoNewPrivs:"), "1");
+}
+
+#[tokio::test]
+async fn the_worker_and_the_holder_keep_no_more_than_they_need() {
+    let Some(lab) = start().await else { return };
+    let (_, Some(worker)) = lab.pids() else {
+        panic!("a running lab has a worker");
+    };
+    // Every thread, since the kernel keeps capabilities per thread. There is exactly one.
+    let tasks: Vec<_> = std::fs::read_dir(format!("/proc/{worker}/task"))
+        .unwrap()
+        .map(|t| t.unwrap().path())
+        .collect();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    // CAP_NET_RAW (bit 13) and nothing else, now or after any exec.
+    assert_confined(&tasks[0].join("status"), "0000000000002000");
+
+    // The holder has finished building the lab and keeps nothing at all.
+    let (Some(holder), _) = lab.pids() else {
+        panic!("a running lab has a holder");
+    };
+    assert_confined(
+        &std::path::PathBuf::from(format!("/proc/{holder}/status")),
+        "0000000000000000",
+    );
     lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_abandoned_exchange_ends_the_lab() {
+    let Some(mut lab) = start().await else { return };
+    let (Some(holder), Some(worker)) = lab.pids() else {
+        panic!("a running lab has two processes");
+    };
+    let frame = arp_request();
+    let frames = [Frame {
+        bytes: &frame,
+        delay_us: 0,
+    }];
+    // Given up on while the worker is still capturing.
+    let long = lab.exchange(&frames, Duration::from_secs(5));
+    assert!(tokio::time::timeout(Duration::from_millis(50), long)
+        .await
+        .is_err());
+    // The answer to that request is still on its way, so the next one cannot be matched to its
+    // own and is refused.
+    let err = lab.exchange(&frames, WINDOW).await.unwrap_err();
+    assert!(matches!(err, LabError::Worker(_)), "{err}");
+    // Ending the lab does not wait for the worker to finish what was abandoned.
+    let began = std::time::Instant::now();
+    lab.shutdown().await;
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert!(gone(holder) && gone(worker));
 }
 
 #[tokio::test]

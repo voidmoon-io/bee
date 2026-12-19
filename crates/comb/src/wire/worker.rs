@@ -4,38 +4,40 @@
 //! closes every descriptor it inherited, checks that it is in the namespace the harness names,
 //! gives up every capability except `CAP_NET_RAW`, and opens its socket on the lab interface. If
 //! any of that fails it exits: there is no mode in which it runs in the host's network.
+//!
+//! It is one thread from start to finish and uses no async runtime. The kernel keeps
+//! capabilities per thread, so a second thread started before the drop would keep them all.
 
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite};
-
 use super::control::{
-    FromWire, Received, Sent, ToWire, MAX_CAPTURED, MAX_CAPTURED_BYTES, MAX_FRAME, MAX_SEND,
-    MAX_WAIT_MS, PROTOCOL_VERSION,
+    read_frame, write_frame, FromWire, Received, Sent, ToWire, MAX_CAPTURED, MAX_CAPTURED_BYTES,
+    MAX_FRAME, MAX_SEND, MAX_SEND_BYTES, MAX_WAIT_MS, PROTOCOL_VERSION,
 };
 use super::packet::PacketSocket;
 use super::sys;
-use crate::control::{FrameReader, FrameWriter};
+
+/// Longest the worker spends discarding stale frames before an exchange.
+const DRAIN: Duration = Duration::from_millis(50);
 
 /// `comb wire-worker --session <id>`.
 pub fn run(session: &str) -> ExitCode {
-    // First, before a runtime or anything else opens a descriptor of its own.
+    // First, before anything else opens a descriptor of its own.
     if let Err(e) = sys::close_inherited() {
         eprintln!("wire worker: close inherited descriptors: {e}");
         return ExitCode::from(1);
     }
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("wire worker: runtime: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    match rt.block_on(serve(tokio::io::stdin(), tokio::io::stdout(), session)) {
+    let stdin = io::stdin();
+    let harness = stdin.as_fd();
+    match serve(
+        &mut stdin.lock(),
+        &mut io::stdout().lock(),
+        harness,
+        session,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wire worker: {e}");
@@ -44,25 +46,33 @@ pub fn run(session: &str) -> ExitCode {
     }
 }
 
-async fn serve<R, W>(ctl_in: R, ctl_out: W, session: &str) -> Result<(), String>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut reader = FrameReader::new(ctl_in, MAX_FRAME as u64);
-    let mut writer = FrameWriter::new(ctl_out);
-    let init = reader.read::<ToWire>().await.map_err(|e| e.to_string())?;
+/// A request and the frames that came with it.
+type Request = (ToWire, Vec<Vec<u8>>);
+
+fn next(ctl_in: &mut impl Read) -> Result<Option<Request>, String> {
+    read_frame(ctl_in, MAX_SEND, MAX_SEND_BYTES).map_err(|e| e.to_string())
+}
+
+fn serve(
+    ctl_in: &mut impl Read,
+    ctl_out: &mut impl Write,
+    harness: BorrowedFd<'_>,
+    session: &str,
+) -> Result<(), String> {
     let Some((
         ToWire::Init {
             session_id,
             netns_ino,
             iface,
         },
-        _,
-    )) = init
+        segments,
+    )) = next(ctl_in)?
     else {
         return Err("the first message was not init".into());
     };
+    if !segments.is_empty() {
+        return Err("init carried frames".into());
+    }
     if session_id != session {
         return Err("init names another session".into());
     }
@@ -73,7 +83,7 @@ where
                 req_id: None,
                 message: message.clone(),
             };
-            let _ = writer.write(&refusal, &[]).await;
+            let _ = write_frame(ctl_out, &refusal, &[]);
             return Err(message);
         }
     };
@@ -81,10 +91,12 @@ where
         version: PROTOCOL_VERSION,
         interfaces,
     };
-    writer.write(&hello, &[]).await.map_err(|e| e.to_string())?;
+    write_frame(ctl_out, &hello, &[]).map_err(|e| e.to_string())?;
     loop {
-        match reader.read::<ToWire>().await.map_err(|e| e.to_string())? {
-            None | Some((ToWire::Shutdown, _)) => return Ok(()),
+        match next(ctl_in)? {
+            None => return Ok(()),
+            Some((ToWire::Shutdown, segments)) if segments.is_empty() => return Ok(()),
+            Some((ToWire::Shutdown, _)) => return Err("shutdown carried frames".into()),
             Some((ToWire::Init { .. }, _)) => return Err("a second init".into()),
             Some((
                 ToWire::Exchange {
@@ -94,7 +106,7 @@ where
                 },
                 frames,
             )) => {
-                let written = match exchange(&socket, &delays_us, window_ms, &frames) {
+                let written = match exchange(&socket, harness, &delays_us, window_ms, &frames) {
                     Ok(done) => {
                         let reply = FromWire::Exchanged {
                             req_id,
@@ -103,20 +115,30 @@ where
                             dropped: done.dropped,
                         };
                         let frames: Vec<&[u8]> = done.frames.iter().map(Vec::as_slice).collect();
-                        writer.write(&reply, &frames).await
+                        write_frame(ctl_out, &reply, &frames)
                     }
-                    Err(message) => {
+                    Err(Failed::Refused(message)) => {
                         let reply = FromWire::Error {
                             req_id: Some(req_id),
                             message,
                         };
-                        writer.write(&reply, &[]).await
+                        write_frame(ctl_out, &reply, &[])
                     }
+                    // The socket or the harness is gone, so there is nothing left to serve.
+                    Err(Failed::Broken(message)) => return Err(message),
                 };
                 written.map_err(|e| e.to_string())?;
             }
         }
     }
+}
+
+/// Why an exchange produced no result.
+enum Failed {
+    /// The request was not acceptable. Nothing was sent, and the worker carries on.
+    Refused(String),
+    /// The worker cannot go on.
+    Broken(String),
 }
 
 /// The startup checks, in the order ADR 0005 gives them. Returns the socket and what the worker
@@ -128,7 +150,7 @@ fn confine(netns_ino: u64, iface: &str) -> Result<(PacketSocket, Vec<String>), S
             "the worker is in network namespace {here}, not the lab's ({netns_ino})"
         ));
     }
-    sys::keep_only_capability(sys::CAP_NET_RAW).map_err(|e| {
+    sys::keep_only_capability(Some(sys::CAP_NET_RAW)).map_err(|e| {
         format!(
             "drop capabilities: {e} (the worker must start as root of the lab's user namespace)"
         )
@@ -151,20 +173,18 @@ impl Exchanged {
     fn capture(
         &mut self,
         socket: &PacketSocket,
+        harness: BorrowedFd<'_>,
         buf: &mut [u8],
         start: Instant,
         deadline: Instant,
         bytes: &mut usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
             }
-            let Some(got) = socket
-                .recv(buf, left)
-                .map_err(|e| format!("capture: {e}"))?
-            else {
+            let Some(got) = socket.recv(buf, left, harness).map_err(broken)? else {
                 continue;
             };
             if got.outgoing {
@@ -184,34 +204,46 @@ impl Exchanged {
     }
 }
 
+fn broken(e: io::Error) -> Failed {
+    Failed::Broken(format!("capture: {e}"))
+}
+
 fn exchange(
     socket: &PacketSocket,
+    harness: BorrowedFd<'_>,
     delays_us: &[u32],
     window_ms: u32,
     frames: &[Vec<u8>],
-) -> Result<Exchanged, String> {
+) -> Result<Exchanged, Failed> {
     if frames.len() != delays_us.len() {
-        return Err(format!(
+        return Err(Failed::Refused(format!(
             "{} frames but {} delays",
             frames.len(),
             delays_us.len()
-        ));
+        )));
     }
     if frames.len() > MAX_SEND {
-        return Err(format!("{} frames; the limit is {MAX_SEND}", frames.len()));
+        return Err(Failed::Refused(format!(
+            "{} frames; the limit is {MAX_SEND}",
+            frames.len()
+        )));
     }
     let delay_us: u64 = delays_us.iter().map(|d| u64::from(*d)).sum();
     if window_ms > MAX_WAIT_MS || delay_us > u64::from(MAX_WAIT_MS) * 1000 {
-        return Err(format!(
+        return Err(Failed::Refused(format!(
             "the delays and the window may each be at most {MAX_WAIT_MS} ms"
-        ));
+        )));
     }
     let mut buf = vec![0u8; MAX_FRAME];
-    // What arrived since the last exchange belongs to no exchange.
-    while socket
-        .recv(&mut buf, Duration::ZERO)
-        .map_err(|e| format!("capture: {e}"))?
-        .is_some()
+    // What arrived since the last exchange belongs to no exchange. A target that never stops
+    // talking would keep this going for ever, so it gives up after a while and the exchange
+    // starts with whatever is still queued.
+    let patience = Instant::now() + DRAIN;
+    while Instant::now() < patience
+        && socket
+            .recv(&mut buf, Duration::ZERO, harness)
+            .map_err(broken)?
+            .is_some()
     {}
     let mut out = Exchanged {
         sent: Vec::with_capacity(frames.len()),
@@ -222,9 +254,11 @@ fn exchange(
     let mut bytes = 0;
     let start = Instant::now();
     let mut due = start;
+    // Frame `i` is due the sum of the first `i + 1` delays after the start, so a late send does
+    // not push the ones after it back.
     for (frame, delay) in frames.iter().zip(delays_us) {
         due += Duration::from_micros(u64::from(*delay));
-        out.capture(socket, &mut buf, start, due, &mut bytes)?;
+        out.capture(socket, harness, &mut buf, start, due, &mut bytes)?;
         let error = socket.send(frame).err().map(|e| e.to_string());
         out.sent.push(Sent {
             at_us: start.elapsed().as_micros() as u64,
@@ -232,6 +266,6 @@ fn exchange(
         });
     }
     let end = Instant::now() + Duration::from_millis(u64::from(window_ms));
-    out.capture(socket, &mut buf, start, end, &mut bytes)?;
+    out.capture(socket, harness, &mut buf, start, end, &mut bytes)?;
     Ok(out)
 }

@@ -14,10 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
-use super::control::{FromWire, Sent, ToWire, MAX_FRAME, MAX_SEND, MAX_WAIT_MS, PROTOCOL_VERSION};
+use super::control::{
+    FromWire, Sent, ToWire, MAX_CAPTURED, MAX_CAPTURED_BYTES, MAX_FRAME, MAX_SEND, MAX_SEND_BYTES,
+    MAX_WAIT_MS, PROTOCOL_VERSION,
+};
 use super::netlink::{offloads_off, Netlink};
 use super::profile::LabProfile;
 use super::sys;
@@ -34,7 +37,17 @@ struct Ready {
 }
 
 /// `comb lab-holder --profile <name>`. Expects to start in a new user and network namespace.
+///
+/// Once the lab is built the holder only waits, so it gives up every capability first. When the
+/// harness has opened the lab's namespaces it says so with a byte on stdin, and from then on
+/// nothing else running as this user can read the holder's descriptors or attach to it: one of
+/// them is the target's namespace.
 pub fn holder_main(profile: &str) -> ExitCode {
+    // First, before anything else opens a descriptor of its own.
+    if let Err(e) = sys::close_inherited() {
+        eprintln!("lab holder: close inherited descriptors: {e}");
+        return ExitCode::from(1);
+    }
     let Some(profile) = LabProfile::named(profile) else {
         eprintln!("lab holder: no lab profile named {profile}");
         return ExitCode::from(2);
@@ -47,6 +60,10 @@ pub fn holder_main(profile: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Err(e) = sys::keep_only_capability(None) {
+        eprintln!("lab holder: drop capabilities: {e}");
+        return ExitCode::from(1);
+    }
     let line = serde_json::to_string(&ready).unwrap_or_default();
     let mut out = io::stdout().lock();
     if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
@@ -55,8 +72,22 @@ pub fn holder_main(profile: &str) -> ExitCode {
     drop(out);
     let mut sink = [0u8; 64];
     let mut stdin = io::stdin().lock();
-    while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
-    ExitCode::SUCCESS
+    let mut hidden = false;
+    loop {
+        match stdin.read(&mut sink) {
+            Ok(0) => return ExitCode::SUCCESS,
+            Ok(_) if hidden => {}
+            Ok(_) => {
+                if let Err(e) = sys::hide_from_peers() {
+                    eprintln!("lab holder: {e}");
+                    return ExitCode::from(1);
+                }
+                hidden = true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ExitCode::from(1),
+        }
+    }
 }
 
 fn sysctl(path: &str, value: &str) -> Result<(), String> {
@@ -117,8 +148,9 @@ pub enum LabError {
     /// This machine does not let an unprivileged process create the namespaces a lab needs.
     #[error(
         "this host does not allow unprivileged user namespaces ({0}); check the sysctls \
-         kernel.unprivileged_userns_clone, user.max_user_namespaces and \
-         kernel.apparmor_restrict_unprivileged_userns"
+         kernel.unprivileged_userns_clone, user.max_user_namespaces, \
+         kernel.apparmor_restrict_unprivileged_userns and \
+         kernel.unprivileged_userns_apparmor_policy"
     )]
     Unsupported(io::Error),
     #[error("no lab profile named {0}")]
@@ -203,13 +235,19 @@ pub struct Lab {
     reader: FrameReader<ChildStdout>,
     notes: Notes,
     next_req: u64,
+    /// False from the moment a request is written until its answer has been read whole, and for
+    /// good after anything goes wrong in between: the two ends no longer agree on where a frame
+    /// starts.
+    in_step: bool,
 }
 
 impl Lab {
     /// Start the lab `profile` names and a worker inside it.
     ///
     /// `command` builds the command that runs this program's `lab-holder` or `wire-worker`
-    /// subcommand with the arguments it is given, so an embedder can add its own confinement.
+    /// subcommand with the arguments it is given. A `pre_exec` hook it adds runs before the child
+    /// enters the lab's namespaces, so confinement that would stop that entry (a seccomp filter,
+    /// a read-only `/proc`) cannot be added there.
     pub async fn start(
         profile: &str,
         session: &str,
@@ -239,7 +277,7 @@ impl Lab {
             })?;
         let notes = Notes::default();
         notes.follow(holder.stderr.take());
-        let hold = holder.stdin.take();
+        let mut hold = holder.stdin.take();
         let stdout = holder
             .stdout
             .take()
@@ -275,6 +313,17 @@ impl Lab {
             ));
         }
 
+        // The holder may now close itself off: nothing needs to open its namespaces again.
+        if let Some(hold) = hold.as_mut() {
+            let told = async {
+                hold.write_all(b"\n").await?;
+                hold.flush().await
+            };
+            if !matches!(tokio::time::timeout(GRACE, told).await, Ok(Ok(()))) {
+                return Err(LabError::Holder(notes.explain("stopped listening").await));
+            }
+        }
+
         let mut cmd = command(&["wire-worker", "--session", session]).map_err(LabError::Spawn)?;
         let (user_fd, net_fd) = (user_ns.as_raw_fd(), net_ns.as_raw_fd());
         // SAFETY: the hook makes only async-signal-safe system calls and does not allocate. The
@@ -307,9 +356,11 @@ impl Lab {
             hold,
             worker,
             writer: FrameWriter::new(stdin),
-            reader: FrameReader::new(stdout, MAX_FRAME as u64),
+            reader: FrameReader::new(stdout, MAX_FRAME as u64)
+                .with_frame_limits(MAX_CAPTURED, MAX_CAPTURED_BYTES as u64),
             notes: worker_notes,
             next_req: 1,
+            in_step: true,
             profile,
         };
         let init = ToWire::Init {
@@ -324,8 +375,8 @@ impl Lab {
                     version,
                     interfaces,
                 },
-                _,
-            ) => {
+                segments,
+            ) if segments.is_empty() => {
                 if version != PROTOCOL_VERSION {
                     return Err(LabError::Worker(format!(
                         "speaks protocol {version}, not {PROTOCOL_VERSION}"
@@ -340,10 +391,9 @@ impl Lab {
                 }
             }
             (FromWire::Error { message, .. }, _) => return Err(LabError::Worker(message)),
-            (FromWire::Exchanged { .. }, _) => {
-                return Err(LabError::Worker("answered before hello".into()))
-            }
+            _ => return Err(LabError::Worker("did not answer with hello".into())),
         }
+        lab.in_step = true;
         Ok(lab)
     }
 
@@ -357,10 +407,13 @@ impl Lab {
         (self.holder.id(), self.worker.id())
     }
 
+    /// Write a request. Until its answer is read the lab is out of step.
     async fn write(&mut self, msg: &ToWire, frames: &[&[u8]]) -> Result<(), LabError> {
-        match self.writer.write(msg, frames).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(LabError::Worker(self.notes.explain(&e.to_string()).await)),
+        self.in_step = false;
+        match tokio::time::timeout(GRACE, self.writer.write(msg, frames)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(LabError::Worker(self.notes.explain(&e.to_string()).await)),
+            Err(_) => Err(LabError::Worker("stopped reading requests".into())),
         }
     }
 
@@ -376,7 +429,9 @@ impl Lab {
     /// Send `frames` in order and capture what arrives until `window` after the last one.
     ///
     /// A frame the kernel refuses is reported in its [`Sent`] entry and the rest are still sent.
-    /// After an `Err` the lab is no longer usable.
+    /// A request over a limit is refused with [`LabError::Limit`] and changes nothing. After any
+    /// other `Err` from the worker's side of the exchange, or if a call is dropped before it
+    /// returns, the lab refuses further exchanges.
     pub async fn exchange(
         &mut self,
         frames: &[Frame<'_>],
@@ -394,6 +449,12 @@ impl Lab {
                 long.bytes.len()
             )));
         }
+        let total: usize = frames.iter().map(|f| f.bytes.len()).sum();
+        if total > MAX_SEND_BYTES {
+            return Err(LabError::Limit(format!(
+                "{total} bytes of frames; the limit is {MAX_SEND_BYTES}"
+            )));
+        }
         let delay = Duration::from_micros(frames.iter().map(|f| u64::from(f.delay_us)).sum());
         let limit = Duration::from_millis(u64::from(MAX_WAIT_MS));
         if window > limit || delay > limit {
@@ -401,12 +462,19 @@ impl Lab {
                 "the delays and the window may each be at most {MAX_WAIT_MS} ms"
             )));
         }
+        if !self.in_step {
+            return Err(LabError::Worker(
+                "an earlier exchange failed or was abandoned, so this lab is no longer usable"
+                    .into(),
+            ));
+        }
         let req_id = self.next_req;
         self.next_req += 1;
         let request = ToWire::Exchange {
             req_id,
             delays_us: frames.iter().map(|f| f.delay_us).collect(),
-            window_ms: window.as_millis() as u32,
+            // Rounded up, so a window shorter than a millisecond is still a window.
+            window_ms: window.as_micros().div_ceil(1000) as u32,
         };
         let bytes: Vec<&[u8]> = frames.iter().map(|f| f.bytes).collect();
         self.write(&request, &bytes).await?;
@@ -419,19 +487,33 @@ impl Lab {
                     dropped,
                 },
                 segments,
-            ) if got == req_id && received.len() == segments.len() => Ok(Exchange {
-                sent,
-                received: received
-                    .into_iter()
-                    .zip(segments)
-                    .map(|(r, bytes)| Captured {
-                        at_us: r.at_us,
-                        wire_len: r.wire_len,
-                        bytes,
-                    })
-                    .collect(),
-                dropped,
-            }),
+            ) if got == req_id && received.len() == segments.len() => {
+                self.in_step = true;
+                Ok(Exchange {
+                    sent,
+                    received: received
+                        .into_iter()
+                        .zip(segments)
+                        .map(|(r, bytes)| Captured {
+                            at_us: r.at_us,
+                            wire_len: r.wire_len,
+                            bytes,
+                        })
+                        .collect(),
+                    dropped,
+                })
+            }
+            // The worker refused the request and is waiting for the next one.
+            (
+                FromWire::Error {
+                    req_id: Some(got),
+                    message,
+                },
+                segments,
+            ) if got == req_id && segments.is_empty() => {
+                self.in_step = true;
+                Err(LabError::Worker(message))
+            }
             (FromWire::Error { message, .. }, _) => Err(LabError::Worker(message)),
             _ => Err(LabError::Worker("an answer to another request".into())),
         }
@@ -439,10 +521,12 @@ impl Lab {
 
     /// End the worker and then the lab, and wait until both processes are gone.
     pub async fn shutdown(mut self) {
-        let _ = self.writer.write(&ToWire::Shutdown, &[]).await;
-        if tokio::time::timeout(GRACE, self.worker.wait())
-            .await
-            .is_err()
+        // A worker that is out of step may be stuck writing an answer nobody will read.
+        let asked = self.in_step && self.write(&ToWire::Shutdown, &[]).await.is_ok();
+        if !asked
+            || tokio::time::timeout(GRACE, self.worker.wait())
+                .await
+                .is_err()
         {
             let _ = self.worker.kill().await;
         }

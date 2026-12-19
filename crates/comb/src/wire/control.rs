@@ -1,7 +1,16 @@
 //! Messages between a harness and its wire worker. They travel in the same frames as the proxy
 //! worker's ([`crate::control`]): a JSON message followed by binary segments, here the frames.
+//!
+//! The worker reads and writes them with the blocking functions here, because it must stay a
+//! single thread: a capability is dropped per thread, and an async runtime reads stdin on a
+//! thread of its own.
 
+use std::io::{self, Read, Write};
+
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::control::{check_segments, CodecError, EnvelopeIn, EnvelopeOut, MAX_JSON};
 
 /// Bumped on any change to the messages. A harness refuses a worker that reports another.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -10,6 +19,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_SEND: usize = 1024;
 /// Largest frame accepted for sending or kept from a capture.
 pub const MAX_FRAME: usize = 256 * 1024;
+/// Most bytes one exchange may send, over all its frames.
+pub const MAX_SEND_BYTES: usize = 16 * 1024 * 1024;
 /// Longest wait after the last send, and longest total of the delays before sends.
 pub const MAX_WAIT_MS: u32 = 10_000;
 /// Most frames one exchange returns. Later ones are counted in `dropped`.
@@ -28,8 +39,9 @@ pub enum ToWire {
         netns_ino: u64,
         iface: String,
     },
-    /// Send the frames in the segments, in order, waiting `delays_us[i]` before frame `i`, and
-    /// capture everything that arrives until `window_ms` after the last send.
+    /// Send the frames in the segments, in order, and capture everything that arrives until
+    /// `window_ms` after the last send. Frame `i` is due the sum of `delays_us[..=i]` after the
+    /// exchange begins, so a late send does not push the ones after it back.
     #[serde(rename = "exchange")]
     Exchange {
         req_id: u64,
@@ -82,9 +94,98 @@ pub struct Received {
     pub wire_len: u32,
 }
 
+fn invalid(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// The next frame from a blocking reader, or `None` at a clean end of stream between frames. The
+/// segment limits are checked before any segment is allocated.
+pub(super) fn read_frame<T: DeserializeOwned>(
+    from: &mut impl Read,
+    max_segments: usize,
+    max_total: usize,
+) -> io::Result<Option<(T, Vec<Vec<u8>>)>> {
+    let mut len = [0u8; 4];
+    match from.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 {
+        return Err(invalid(CodecError::EmptyFrame));
+    }
+    if len > MAX_JSON {
+        return Err(invalid(CodecError::JsonTooLarge(len)));
+    }
+    let mut json = vec![0u8; len];
+    from.read_exact(&mut json)?;
+    let env: EnvelopeIn<T> = serde_json::from_slice(&json).map_err(invalid)?;
+    check_segments(
+        &env.segments,
+        MAX_FRAME as u64,
+        max_segments,
+        max_total as u64,
+    )
+    .map_err(invalid)?;
+    let mut segments = Vec::with_capacity(env.segments.len());
+    for &n in &env.segments {
+        let mut buf = vec![0u8; n as usize];
+        from.read_exact(&mut buf)?;
+        segments.push(buf);
+    }
+    Ok(Some((env.msg, segments)))
+}
+
+/// Write one frame to a blocking writer and flush it.
+pub(super) fn write_frame<T: Serialize>(
+    to: &mut impl Write,
+    msg: &T,
+    segments: &[&[u8]],
+) -> io::Result<()> {
+    let env = EnvelopeOut {
+        msg,
+        segments: segments.iter().map(|s| s.len() as u64).collect(),
+    };
+    let json = serde_json::to_vec(&env).map_err(invalid)?;
+    if json.len() > MAX_JSON {
+        return Err(invalid(CodecError::JsonTooLarge(json.len())));
+    }
+    to.write_all(&(json.len() as u32).to_be_bytes())?;
+    to.write_all(&json)?;
+    for s in segments {
+        to.write_all(s)?;
+    }
+    to.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocking_frames_round_trip_and_keep_their_limits() {
+        let msg = ToWire::Exchange {
+            req_id: 1,
+            delays_us: vec![0, 0],
+            window_ms: 5,
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg, &[b"ab", b"cde"]).unwrap();
+        let (got, segments) = read_frame::<ToWire>(&mut wire.as_slice(), 2, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, msg);
+        assert_eq!(segments, [b"ab".to_vec(), b"cde".to_vec()]);
+        // One segment too many, then one byte too many.
+        assert!(read_frame::<ToWire>(&mut wire.as_slice(), 1, 5).is_err());
+        assert!(read_frame::<ToWire>(&mut wire.as_slice(), 2, 4).is_err());
+        // An end between frames is clean. An end inside one is not.
+        assert!(read_frame::<ToWire>(&mut [].as_slice(), 2, 5)
+            .unwrap()
+            .is_none());
+        assert!(read_frame::<ToWire>(&mut &wire[..wire.len() - 1], 2, 5).is_err());
+    }
 
     #[test]
     fn messages_round_trip_by_name() {

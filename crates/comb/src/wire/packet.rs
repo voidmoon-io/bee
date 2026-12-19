@@ -66,9 +66,9 @@ impl PacketSocket {
 
     /// The next frame on the interface, or `None` if there is none within `timeout`.
     ///
-    /// `harness` is the descriptor the worker's requests arrive on. If its other end closes while
-    /// this waits, the harness is gone and the call fails, so a worker never outlives it by the
-    /// length of an exchange.
+    /// `harness` is the pipe the worker's answers go out on. If its reader closes it while this
+    /// waits, the harness is gone and the call fails, so a worker never outlives it by the length
+    /// of an exchange.
     pub(super) fn recv(
         &self,
         buf: &mut [u8],
@@ -82,7 +82,7 @@ impl PacketSocket {
                 events: libc::POLLIN,
                 revents: 0,
             },
-            // No events asked for: a hangup is reported regardless.
+            // No events asked for: a broken pipe is reported regardless.
             libc::pollfd {
                 fd: harness.as_raw_fd(),
                 events: 0,

@@ -31,14 +31,10 @@ pub const MAX_CAPTURED_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ToWire {
-    /// First message. The worker checks that it is in the namespace with this inode and opens
-    /// its socket on `iface`.
+    /// First message. The worker is confined before it reads this, from what its command line
+    /// says, so the message only has to name the session.
     #[serde(rename = "init")]
-    Init {
-        session_id: String,
-        netns_ino: u64,
-        iface: String,
-    },
+    Init { session_id: String },
     /// Send the frames in the segments, in order, and capture everything that arrives until
     /// `window_ms` after the last send. Frame `i` is due the sum of `delays_us[..=i]` after the
     /// exchange begins, so a late send does not push the ones after it back.
@@ -105,12 +101,17 @@ pub(super) fn read_frame<T: DeserializeOwned>(
     max_segments: usize,
     max_total: usize,
 ) -> io::Result<Option<(T, Vec<Vec<u8>>)>> {
+    // Only an end before the first byte is clean. One inside the length is a cut-off frame.
     let mut len = [0u8; 4];
-    match from.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    loop {
+        match from.read(&mut len[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    from.read_exact(&mut len[1..])?;
     let len = u32::from_be_bytes(len) as usize;
     if len == 0 {
         return Err(invalid(CodecError::EmptyFrame));
@@ -185,6 +186,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(read_frame::<ToWire>(&mut &wire[..wire.len() - 1], 2, 5).is_err());
+        assert!(read_frame::<ToWire>(&mut &wire[..2], 2, 5).is_err());
     }
 
     #[test]

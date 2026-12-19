@@ -264,6 +264,8 @@ async fn the_worker_and_the_holder_keep_no_more_than_they_need() {
     let (Some(holder), _) = lab.pids() else {
         panic!("a running lab has a holder");
     };
+    let tasks = std::fs::read_dir(format!("/proc/{holder}/task")).unwrap();
+    assert_eq!(tasks.count(), 1);
     assert_confined(
         &std::path::PathBuf::from(format!("/proc/{holder}/status")),
         "0000000000000000",
@@ -307,7 +309,16 @@ async fn unknown_profiles_are_refused() {
 #[tokio::test]
 async fn a_worker_outside_the_lab_refuses_to_start() {
     // Started here, in this process's namespaces, and told the lab is somewhere else.
-    let mut cmd = tokio::process::Command::from(comb(&["wire-worker", "--session", "s1"]).unwrap());
+    let args = [
+        "wire-worker",
+        "--session",
+        "s1",
+        "--netns-ino",
+        "1",
+        "--iface",
+        "lo",
+    ];
+    let mut cmd = tokio::process::Command::from(comb(&args).unwrap());
     let mut worker = cmd
         .env_clear()
         .stdin(Stdio::piped())
@@ -317,12 +328,11 @@ async fn a_worker_outside_the_lab_refuses_to_start() {
         .unwrap();
     let mut writer = FrameWriter::new(worker.stdin.take().unwrap());
     let mut reader = FrameReader::new(worker.stdout.take().unwrap(), 1024);
+    // It refuses before it reads anything, so whether this arrives does not matter.
     let init = ToWire::Init {
         session_id: "s1".into(),
-        netns_ino: 1,
-        iface: "lo".into(),
     };
-    writer.write(&init, &[]).await.unwrap();
+    let _ = writer.write(&init, &[]).await;
     let (refusal, _) = reader.read::<FromWire>().await.unwrap().unwrap();
     let FromWire::Error { message, .. } = refusal else {
         panic!("{refusal:?}");

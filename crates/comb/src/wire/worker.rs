@@ -1,9 +1,10 @@
 //! `comb wire-worker`: the one process that holds a raw socket.
 //!
-//! Its parent moves it into the lab's namespaces before it starts. Before it answers anything it
-//! closes every descriptor it inherited, checks that it is in the namespace the harness names,
-//! gives up every capability except `CAP_NET_RAW`, and opens its socket on the lab interface. If
-//! any of that fails it exits: there is no mode in which it runs in the host's network.
+//! Its parent moves it into the lab's namespaces before it starts. Before it reads anything from
+//! its parent it closes every descriptor it inherited, checks that it is in the namespace its
+//! command line names, gives up every capability except `CAP_NET_RAW`, and opens its socket on
+//! the lab interface. If any of that fails it exits: there is no mode in which it runs in the
+//! host's network.
 //!
 //! It is one thread from start to finish and uses no async runtime. The kernel keeps
 //! capabilities per thread, so a second thread started before the drop would keep them all.
@@ -23,21 +24,39 @@ use super::sys;
 /// Longest the worker spends discarding stale frames before an exchange.
 const DRAIN: Duration = Duration::from_millis(50);
 
-/// `comb wire-worker --session <id>`.
-pub fn run(session: &str) -> ExitCode {
+/// `comb wire-worker --session <id> --netns-ino <inode> --iface <name>`.
+pub fn run(session: &str, netns_ino: u64, iface: &str) -> ExitCode {
     // First, before anything else opens a descriptor of its own.
     if let Err(e) = sys::close_inherited() {
         eprintln!("wire worker: close inherited descriptors: {e}");
         return ExitCode::from(1);
     }
-    let stdin = io::stdin();
-    let harness = stdin.as_fd();
-    match serve(
-        &mut stdin.lock(),
-        &mut io::stdout().lock(),
+    let stdout = io::stdout();
+    // The harness reads this pipe. When it goes away the pipe breaks, whatever stdin holds.
+    let harness = stdout.as_fd();
+    let mut ctl_out = stdout.lock();
+    // Confined before a byte from the harness is read.
+    let (socket, interfaces) = match confine(netns_ino, iface) {
+        Ok(ready) => ready,
+        Err(message) => {
+            eprintln!("wire worker: {message}");
+            let refusal = FromWire::Error {
+                req_id: None,
+                message,
+            };
+            let _ = write_frame(&mut ctl_out, &refusal, &[]);
+            return ExitCode::from(1);
+        }
+    };
+    let served = serve(
+        &mut io::stdin().lock(),
+        &mut ctl_out,
         harness,
         session,
-    ) {
+        &socket,
+        interfaces,
+    );
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wire worker: {e}");
@@ -58,35 +77,17 @@ fn serve(
     ctl_out: &mut impl Write,
     harness: BorrowedFd<'_>,
     session: &str,
+    socket: &PacketSocket,
+    interfaces: Vec<String>,
 ) -> Result<(), String> {
-    let Some((
-        ToWire::Init {
-            session_id,
-            netns_ino,
-            iface,
-        },
-        segments,
-    )) = next(ctl_in)?
-    else {
+    // Init carries no frames, so none are read.
+    let init = read_frame::<ToWire>(ctl_in, 0, 0).map_err(|e| e.to_string())?;
+    let Some((ToWire::Init { session_id }, _)) = init else {
         return Err("the first message was not init".into());
     };
-    if !segments.is_empty() {
-        return Err("init carried frames".into());
-    }
     if session_id != session {
         return Err("init names another session".into());
     }
-    let (socket, interfaces) = match confine(netns_ino, &iface) {
-        Ok(ready) => ready,
-        Err(message) => {
-            let refusal = FromWire::Error {
-                req_id: None,
-                message: message.clone(),
-            };
-            let _ = write_frame(ctl_out, &refusal, &[]);
-            return Err(message);
-        }
-    };
     let hello = FromWire::Hello {
         version: PROTOCOL_VERSION,
         interfaces,
@@ -106,7 +107,7 @@ fn serve(
                 },
                 frames,
             )) => {
-                let written = match exchange(&socket, harness, &delays_us, window_ms, &frames) {
+                let written = match exchange(socket, harness, &delays_us, window_ms, &frames) {
                     Ok(done) => {
                         let reply = FromWire::Exchanged {
                             req_id,
@@ -157,6 +158,7 @@ fn confine(netns_ino: u64, iface: &str) -> Result<(PacketSocket, Vec<String>), S
     })?;
     let index = sys::if_index(iface).map_err(|e| format!("interface {iface}: {e}"))?;
     let socket = PacketSocket::open(index).map_err(|e| format!("open a packet socket: {e}"))?;
+    sys::hide_from_peers().map_err(|e| format!("close off from other processes: {e}"))?;
     let interfaces = sys::interfaces().map_err(|e| format!("list interfaces: {e}"))?;
     Ok((socket, interfaces))
 }

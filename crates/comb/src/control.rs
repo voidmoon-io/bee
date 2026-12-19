@@ -455,6 +455,12 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         self
     }
 
+    /// Change the limits [`FrameReader::with_frame_limits`] sets, for the frames after this.
+    pub fn set_frame_limits(&mut self, max_segments: usize, max_total: u64) {
+        self.max_segments = max_segments;
+        self.max_total = max_total;
+    }
+
     pub fn set_max_segment(&mut self, max: u64) {
         self.max_segment = max;
     }
@@ -463,12 +469,12 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub async fn read<T: DeserializeOwned>(
         &mut self,
     ) -> Result<Option<(T, Vec<Vec<u8>>)>, CodecError> {
+        // Only an end before the first byte is clean. One inside the length is a cut-off frame.
         let mut len = [0u8; 4];
-        match self.inner.read_exact(&mut len).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+        if self.inner.read(&mut len[..1]).await? == 0 {
+            return Ok(None);
         }
+        self.inner.read_exact(&mut len[1..]).await?;
         let len = u32::from_be_bytes(len) as usize;
         if len == 0 {
             return Err(CodecError::EmptyFrame);
@@ -851,6 +857,14 @@ mod tests {
         assert!(matches!(
             FrameReader::new(b, 8).read::<ToWorker>().await,
             Err(CodecError::Malformed(_))
+        ));
+        // Cut off inside the length.
+        let (mut a, b) = tokio::io::duplex(64);
+        a.write_all(&[0, 0]).await.unwrap();
+        drop(a);
+        assert!(matches!(
+            FrameReader::new(b, 8).read::<ToWorker>().await,
+            Err(CodecError::Io(_))
         ));
         // Truncated mid-frame is an error, not a clean end.
         let (mut a, b) = tokio::io::duplex(64);

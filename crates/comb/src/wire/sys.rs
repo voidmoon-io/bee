@@ -189,8 +189,10 @@ pub(super) fn threads() -> io::Result<usize> {
     Ok(std::fs::read_dir("/proc/self/task")?.count())
 }
 
-/// Stop other processes of this user from reading this one's memory and descriptors, or
-/// attaching to it.
+/// Stop a process that has no rights over this one's user namespace from reading its memory and
+/// descriptors, or attaching to it, even when both run as the same user. In a lab that is the
+/// confined worker looking at the holder. It does not stop the user's processes outside the lab:
+/// they own the lab's user namespace, and the kernel lets an owner in regardless.
 pub(super) fn hide_from_peers() -> io::Result<()> {
     // SAFETY: `PR_SET_DUMPABLE` takes no pointers.
     check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, NONE, NONE, NONE, NONE) })
@@ -203,6 +205,9 @@ pub(super) fn hide_from_peers() -> io::Result<()> {
 /// than one: the other threads would keep everything.
 pub(super) fn keep_only_capability(keep: Option<u32>) -> io::Result<()> {
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    if keep.is_some_and(|cap| cap >= 32) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let threads = threads()?;
     if threads != 1 {
         return Err(io::Error::other(format!(

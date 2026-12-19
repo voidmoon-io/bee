@@ -105,6 +105,12 @@ enum Cmd {
     WireWorker {
         #[arg(long)]
         session: String,
+        /// The inode of the lab's network namespace, which the worker must find itself in.
+        #[arg(long)]
+        netns_ino: u64,
+        /// The lab interface the worker's socket is bound to.
+        #[arg(long)]
+        iface: String,
     },
 }
 
@@ -115,7 +121,11 @@ fn main() -> ExitCode {
         #[cfg(target_os = "linux")]
         Cmd::LabHolder { profile } => comb::wire::lab::holder_main(&profile),
         #[cfg(target_os = "linux")]
-        Cmd::WireWorker { session } => comb::wire::worker::run(&session),
+        Cmd::WireWorker {
+            session,
+            netns_ino,
+            iface,
+        } => comb::wire::worker::run(&session, netns_ino, &iface),
         Cmd::Script {
             project,
             policy,

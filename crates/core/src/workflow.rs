@@ -166,11 +166,24 @@ pub enum StageKind {
     Agent,
 }
 
+/// Opt-in allowlist for data framed into an agent task. The assigned foreach
+/// item remains visible. Omitted fields within the table grant nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PromptInputs {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub trigger: bool,
+}
+
 /// One stage in a [`WorkflowSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageSpec {
     pub kind: StageKind,
+    /// Absent retains the original full-context behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_inputs: Option<PromptInputs>,
     /// Path to this stage's policy TOML (resolved relative to the workflow file directory).
     /// Statically verified `stage_policy ⊆ parent` before any scope or LLM call exists.
     #[serde(default)]
@@ -612,6 +625,30 @@ fn validate_stage(
     spec: &WorkflowSpec,
 ) -> Result<(), WorkflowSpecError> {
     let all_stages = &spec.stages;
+    if let Some(scope) = &stage.prompt_inputs {
+        if stage.kind != StageKind::Agent {
+            return Err(WorkflowSpecError::StageInvalid {
+                stage: id.to_string(),
+                detail: "prompt_inputs is only valid for agent stages".into(),
+            });
+        }
+        for key in &scope.inputs {
+            if !spec.inputs.contains_key(key) {
+                return Err(WorkflowSpecError::StageInvalid {
+                    stage: id.to_string(),
+                    detail: format!("unknown prompt input '{key}'"),
+                });
+            }
+        }
+        for key in &scope.outputs {
+            if key == id || !all_stages.contains_key(key) || !can_reach(key, id, all_stages) {
+                return Err(WorkflowSpecError::StageInvalid {
+                    stage: id.to_string(),
+                    detail: format!("prompt output '{key}' must be upstream"),
+                });
+            }
+        }
+    }
     // Workflows never auto-adjudicate findings.
     for tool in &stage.tools {
         if FORBIDDEN_WORKFLOW_TOOLS.contains(&tool.as_str()) {
@@ -1071,6 +1108,46 @@ fn can_reach(from: &str, target: &str, stages: &BTreeMap<String, StageSpec>) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prompt_inputs_reject_unknown_names_and_non_upstream_stages() {
+        let raw = r#"
+version = 1
+name = "inputs"
+entry = "a"
+[stages.a]
+kind = "agent"
+task = "read"
+prompt_inputs = {}
+[[stages.a.transitions]]
+when = "completed"
+to = "b"
+[stages.b]
+kind = "deterministic"
+script = "return {};"
+"#;
+        let spec = WorkflowSpec::from_toml(raw).unwrap();
+        spec.validate_structure().unwrap();
+        for scope in [
+            r#"{ inputs = ["missing"] }"#,
+            r#"{ outputs = ["a"] }"#,
+            r#"{ outputs = ["b"] }"#,
+            r#"{ outputs = ["missing"] }"#,
+        ] {
+            let bad = raw.replace("prompt_inputs = {}", &format!("prompt_inputs = {scope}"));
+            assert!(WorkflowSpec::from_toml(&bad)
+                .unwrap()
+                .validate_structure()
+                .is_err());
+        }
+        let mut bad = spec;
+        bad.stages.get_mut("b").unwrap().prompt_inputs = Some(Default::default());
+        assert!(bad.validate_structure().is_err());
+        assert!(WorkflowSpec::from_toml(
+            &raw.replace("prompt_inputs = {}", "prompt_inputs = { typo = true }")
+        )
+        .is_err());
+    }
 
     #[test]
     fn valid_mixed_workflow_passes_structure_check() {

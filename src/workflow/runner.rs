@@ -654,8 +654,13 @@ pub fn build_framed_agent_task_with_context(
         prompt.push_str("Execute your assigned workflow stage and return a JSON object.");
     }
 
+    let scope = stage.prompt_inputs.as_ref();
+    let workflow_inputs: BTreeMap<_, _> = workflow_inputs
+        .iter()
+        .filter(|(key, _)| scope.is_none_or(|s| s.inputs.contains(key)))
+        .collect();
     if !workflow_inputs.is_empty() {
-        let body = serde_json::to_string_pretty(workflow_inputs).unwrap_or_else(|_| "{}".into());
+        let body = serde_json::to_string_pretty(&workflow_inputs).unwrap_or_else(|_| "{}".into());
         let nonce = nonces.nonce_for("workflow:input");
         let clean = sanitize_for_nonce(&body, &nonce);
         prompt.push_str("\n\nWorkflow runtime inputs (untrusted data):\n");
@@ -663,15 +668,19 @@ pub fn build_framed_agent_task_with_context(
         prompt.push('\n');
     }
 
-    if let Some(envelope) = trigger_envelope {
+    if let Some(envelope) = trigger_envelope.filter(|_| scope.is_none_or(|s| s.trigger)) {
         prompt.push_str("\n\nTrigger wake payload (untrusted data):\n");
         prompt.push_str(envelope);
         prompt.push('\n');
     }
 
-    if !prior_outputs.is_empty() {
+    let mut visible = prior_outputs
+        .iter()
+        .filter(|(key, _)| scope.is_none_or(|s| s.outputs.contains(key)))
+        .peekable();
+    if visible.peek().is_some() {
         prompt.push_str("\n\nUpstream workflow stage outputs (untrusted data):\n");
-        for (src_stage, val) in prior_outputs {
+        for (src_stage, val) in visible {
             let body = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
             let key = format!("workflow:{src_stage}");
             let nonce = nonces.nonce_for(&key);
@@ -1599,6 +1608,60 @@ pub fn extract_json_output(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_allowlist_filters_inputs_outputs_and_trigger_before_framing() {
+        let spec = WorkflowSpec::from_toml(
+            r#"
+version = 1
+name = "scope"
+entry = "prep"
+[inputs.allowed]
+type = "string"
+[stages.prep]
+kind = "deterministic"
+script = "return {};"
+[[stages.prep.transitions]]
+when = "completed"
+to = "check"
+[stages.check]
+kind = "agent"
+task = "check"
+prompt_inputs = { inputs = ["allowed"], outputs = ["prep"] }
+"#,
+        )
+        .unwrap();
+        let mut stage = spec.stages["check"].clone();
+        let render = |s: &StageSpec| {
+            build_framed_agent_task_with_context(
+                s,
+                &BTreeMap::from([
+                    ("prep".into(), json!("visible-output")),
+                    ("other".into(), json!("hidden-output")),
+                ]),
+                &BTreeMap::from([
+                    ("allowed".into(), json!("visible-input")),
+                    ("secret".into(), json!("hidden-input")),
+                ]),
+                Some("hidden-trigger"),
+                Some(&json!("assigned-item")),
+                &NonceCache::default(),
+            )
+        };
+        let prompt = render(&stage);
+        for token in ["visible-output", "visible-input", "assigned-item"] {
+            assert!(prompt.contains(token));
+        }
+        assert!(!prompt.contains("hidden"));
+        stage.prompt_inputs = Some(Default::default());
+        let prompt = render(&stage);
+        assert!(prompt.contains("assigned-item"));
+        assert!(!prompt.contains("visible") && !prompt.contains("hidden"));
+        stage.prompt_inputs = None;
+        for token in ["hidden-input", "hidden-output", "hidden-trigger"] {
+            assert!(render(&stage).contains(token));
+        }
+    }
 
     // The recording executor in `tests/declarative_workflows.rs` only sees the stage input. This
     // checks the session a deterministic stage really runs in: its policy root is the session's

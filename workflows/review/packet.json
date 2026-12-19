@@ -1,0 +1,5 @@
+{
+  "id": "d",
+  "claim": "The export contained a personal email address.",
+  "evidence": "The synthetic audit record lists only the export timestamp and row count. No exported fields or values were recorded."
+}

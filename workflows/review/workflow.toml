@@ -1,0 +1,74 @@
+version = 1
+name = "review"
+description = "Compare two Bee finding views and report new observations for human review."
+entry = "compare"
+timeout_secs = 60
+max_concurrent = 2
+
+[inputs.baseline]
+type = "object"
+required = true
+
+[inputs.current]
+type = "object"
+required = true
+
+[inputs.changed_paths]
+type = "array"
+description = "Exact repo-relative paths. Omit for a full comparison."
+
+[inputs.coverage_complete]
+type = "boolean"
+description = "Caller attests that upstream collection completed for this scope."
+default = false
+
+[inputs.gate]
+type = "boolean"
+default = false
+
+[stages.compare]
+kind = "deterministic"
+script_file = "compare.ts"
+output_schema = { type = "object", required = ["rows", "complete"], properties = { rows = "array", complete = "boolean" } }
+
+[[stages.compare.transitions]]
+when = "completed"
+to = "triage"
+
+[stages.triage]
+kind = "deterministic"
+foreach = "compare.rows"
+max_concurrent = 2
+script = """
+const row = inputs.item;
+const action = row.verdict ? "adjudicated" :
+    !row.is_new ? "known" :
+    row.impact === "proven" ? "review" : "needs_evidence";
+return { id: row.id, action };
+"""
+output_schema = { type = "object", required = ["id", "action"], properties = { id = "string", action = "string" } }
+
+[[stages.triage.transitions]]
+when = "completed"
+to = "report"
+
+[stages.report]
+kind = "deterministic"
+script_file = "report.ts"
+output_schema = { type = "object", required = ["decision", "markdown"], properties = { decision = "string", markdown = "string" } }
+
+[[stages.report.transitions]]
+when = "completed"
+field = "decision"
+eq = "incomplete"
+to = "blocked"
+
+[[stages.report.transitions]]
+when = "completed"
+field = "decision"
+eq = "gate_failed"
+to = "failed"
+
+[[stages.report.transitions]]
+when = "completed"
+to = "done"

@@ -1,5 +1,7 @@
-//! Pacing for model-originated traffic (019 T054, research R15): a token bucket at `limits.rps` and
-//! a semaphore at `limits.concurrency`.
+//! Pacing for everything the session sends a target (019 T054, research R15): a token bucket at
+//! `limits.rps` and a semaphore at `limits.concurrency`, shared by model-originated sends, fuzz
+//! variants, requests forwarded from other tools (plain HTTP and inspected HTTPS) and the opening
+//! of opaque tunnels to a target. Egress tunnels are not paced: they are not test traffic.
 //!
 //! Enforced in the **worker**, so a harness bug — or a harness that sends faster — cannot exceed the
 //! policy (proxy-control invariant 4).
@@ -43,6 +45,14 @@ impl Pacer {
             .acquire_owned()
             .await
             .expect("pacer semaphore is never closed");
+        self.token().await;
+        permit
+    }
+
+    /// Wait for a token only, holding no concurrency slot: for an opaque tunnel, whose open is the
+    /// one request-like event the proxy sees, and which may stay open for as long as its client
+    /// likes.
+    pub async fn token(&self) {
         loop {
             let wait = {
                 let mut b = self.bucket.lock().await;
@@ -60,7 +70,7 @@ impl Pacer {
                 }
             };
             match wait {
-                None => return permit,
+                None => return,
                 Some(d) => tokio::time::sleep(d).await,
             }
         }
@@ -102,5 +112,24 @@ mod tests {
             .await
             .expect("admitted once a slot frees")
             .unwrap();
+    }
+
+    // A token holds no slot: tunnel opens are rate-limited but never wait on requests in flight.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_is_rate_limited_and_takes_no_slot() {
+        let p = Pacer::new(2, 1);
+        let _slot = p.acquire().await;
+        let start = Instant::now();
+        p.token().await;
+        assert!(
+            start.elapsed() < Duration::from_millis(10),
+            "one token left in the burst"
+        );
+        p.token().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(490) && elapsed <= Duration::from_millis(600),
+            "{elapsed:?}"
+        );
     }
 }

@@ -14,6 +14,11 @@
 //! an inspected tunnel — each of which is also bounded, so a client that stalls any of them holds
 //! a task and a socket for seconds, not for ever.
 //!
+//! The opening of an opaque tunnel to a target takes a token from the session's pacer before the
+//! upstream connect; what then flows inside it is encrypted end to end, so it is neither paced
+//! per request nor marked (`X-Bee-Session`). Put a target in `inspect` for both. Egress tunnels
+//! are not paced.
+//!
 //! Hosts in `inspect` are decrypted instead (US4, [`super::mitm`]) — until that lands they tunnel
 //! like any other in-scope host, which only ever shows *less*.
 
@@ -31,6 +36,7 @@ use super::listen::{empty, refusal_response, text, ProxyBody};
 use super::scope::{split_authority, Refusal};
 use super::{Revoked, Worker};
 use crate::control::{now_rfc3339, FromWorker, ProxyEventKind, TunnelRecord, WireCtx};
+use bee_core::compiler::Role;
 
 /// Largest ClientHello the worker buffers before deciding.
 const MAX_CLIENT_HELLO: usize = 16 * 1024;
@@ -63,10 +69,13 @@ pub async fn handle(
         );
     };
     let scope = worker.scope();
-    if let Err(r) = scope.check_target(&host, port) {
-        worker.refuse(&r, Some(&ctx.call_id));
-        return refusal_response(&r);
-    }
+    let role = match scope.check_target(&host, port) {
+        Ok(role) => role,
+        Err(r) => {
+            worker.refuse(&r, Some(&ctx.call_id));
+            return refusal_response(&r);
+        }
+    };
     let addr = match scope.resolve_checked(&host, port, worker.as_ref()).await {
         Ok(a) => a,
         Err(r) => {
@@ -254,13 +263,28 @@ pub async fn handle(
             worker.refuse(&r, Some(&ctx.call_id));
             "credential_revoked".to_string()
         };
+        // An opaque tunnel to a target carries requests the proxy cannot see, pace or mark; its
+        // open is paced, so a tool that opens a connection per request is held to `limits.rps`.
+        // Egress is not test traffic and is not paced.
+        let paced = match role {
+            Role::Target => tokio::select! {
+                biased;
+                _ = revoked.wait() => false,
+                _ = worker.pacer.token() => true,
+            },
+            Role::Egress => true,
+        };
         let connect_timeout = worker.connect_timeout();
-        let connected = tokio::select! {
-            biased;
-            _ = revoked.wait() => None,
-            c = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)) => {
-                Some(c)
+        let connected = if paced {
+            tokio::select! {
+                biased;
+                _ = revoked.wait() => None,
+                c = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)) => {
+                    Some(c)
+                }
             }
+        } else {
+            None
         };
         match connected {
             None => outcome = ended("tunnel refused while connecting"),

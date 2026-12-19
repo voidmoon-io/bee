@@ -1,7 +1,8 @@
 //! `http_send` (019 T055/T056, contracts/http-tools.md#http_send).
 //!
 //! Two shapes, exactly one per call:
-//! - `raw` — bytes sent **byte for byte** (FR-018); bee adds nothing;
+//! - `raw` — bytes sent **byte for byte** (FR-018), apart from the `X-Bee-Session` traffic marker
+//!   the worker inserts after the request line;
 //! - `request` — method, URL, an ordered list of header pairs (duplicates and casing preserved) and
 //!   a body, serialised to raw bytes **here, in the harness**, so the worker has one send path.
 //!   `Host` and `Content-Length` are added only when absent.
@@ -31,8 +32,9 @@ pub(super) fn def() -> ToolDef {
         name: "http_send",
         description: "Send one HTTP/1.1 request to an in-scope target through the session's \
                           interception proxy, and record it. Give either `request` (method, url, \
-                          ordered header pairs, body) or `raw` (exact bytes, sent unmodified). \
-                          Returns an exchange id, status, timing and a short preview; use \
+                          ordered header pairs, body) or `raw` (exact bytes, sent unmodified \
+                          apart from an `X-Bee-Session` header the proxy adds to every \
+                          request). Returns an exchange id, status, timing and a short preview; use \
                           `http_get` to read more of it. Out-of-scope and egress-only hosts are \
                           refused.",
         parameters: json!({

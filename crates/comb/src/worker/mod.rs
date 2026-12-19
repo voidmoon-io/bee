@@ -4,7 +4,10 @@
 //! control channel is stdio. The worker:
 //! - serves the session proxy on fd 3 ([`listen`]): per-call credentials, CONNECT tunnels with the
 //!   SNI check ([`connect`]), plain-HTTP forwarding ([`forward`]);
-//! - sends model-originated requests byte-exact through [`raw`], paced by [`pace`];
+//! - sends model-originated requests byte-exact through [`raw`] (apart from the traffic marker);
+//! - marks every request to a target it can see into with `X-Bee-Session` ([`marker`]), and paces
+//!   all traffic to a target — sends, fuzz variants, forwarded requests, opaque tunnel opens —
+//!   through one session pacer ([`pace`]);
 //! - checks host names, roles and DNS drift in user space ([`scope`]), on top of the kernel's
 //!   address rules for its scope;
 //! - reports every exchange, tunnel and refusal to the harness, which owns the store.
@@ -15,6 +18,7 @@
 pub mod connect;
 pub mod forward;
 pub mod listen;
+pub mod marker;
 pub mod mitm;
 pub mod pace;
 pub mod raw;
@@ -94,6 +98,8 @@ pub struct Worker {
     next_req: AtomicU64,
     pub pacer: pace::Pacer,
     pub limits: HttpLimits,
+    /// The `X-Bee-Session` value set on every request to a target ([`marker`]).
+    pub marker: hyper::header::HeaderValue,
     /// The session CA, when `inspect` is non-empty (US4). Its key never leaves this process.
     ca: Option<mitm::SessionCa>,
     /// Fuzz runs in flight (US6).
@@ -111,6 +117,7 @@ impl Worker {
         hold_seq: u32,
     ) -> Self {
         let limits = scope.limits;
+        let marker = marker::value(&session_id);
         Worker {
             ca,
             fuzz: Mutex::new(HashMap::new()),
@@ -123,6 +130,7 @@ impl Worker {
             next_req: AtomicU64::new(1),
             pacer: pace::Pacer::new(limits.rps, limits.concurrency),
             limits,
+            marker,
         }
     }
 
@@ -507,9 +515,11 @@ async fn control_loop<R: AsyncRead + Unpin>(
     }
 }
 
-/// A model-originated request: re-check scope (proxy-control invariant 2 — the harness may have
-/// checked too), pace, resolve with the drift check, then send byte-exact. Shared by `send` and every
-/// fuzz variant. Returns how it ended, for a fuzz run's counts.
+/// A model-originated request: set the traffic marker, re-check scope (proxy-control invariant 2 —
+/// the harness may have checked too), pace, resolve with the drift check, then send byte-exact
+/// apart from the one marker line ([`marker::mark_raw`]). The record holds the bytes as sent,
+/// marker included. Shared by `send` and every fuzz variant. Returns how it ended, for a fuzz
+/// run's counts.
 #[allow(clippy::too_many_arguments)]
 async fn send_one(
     worker: &Worker,
@@ -523,6 +533,7 @@ async fn send_one(
     tags: Vec<String>,
     bytes: Vec<u8>,
 ) -> SendEnd {
+    let bytes = marker::mark_raw(&bytes, &worker.marker);
     let (method, target) = raw::request_line(&bytes);
     let (req_head, req_body) = raw::split_head(&bytes);
     let mut rec = ExchangeRecord {

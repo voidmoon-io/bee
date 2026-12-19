@@ -465,7 +465,9 @@ impl Interceptor {
             .await;
     }
 
-    /// Send `bytes` byte-exact to `raw` through the worker, and record the exchange.
+    /// Send `bytes` byte-exact to `raw` through the worker, and record the exchange. The worker
+    /// inserts one `X-Bee-Session` line after the request line (replacing any already there); the
+    /// record holds the bytes as sent.
     #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &self,

@@ -883,10 +883,20 @@ name, CONNECT host = SNI, `Host` header, HTTP method allowlist, role, and pacing
 layer enforces each rule. A session whose kernel would not block refuses to start unless you pass
 `--http-scope-advisory`.
 
+Every request the proxy can see into carries `X-Bee-Session: <session id>`, so a target's owner can
+recognise bee's traffic, match it to your exchange store and block it. That covers plain HTTP,
+inspected HTTPS, and `http_send`/`http_replay`/`http_fuzz`. The worker sets it and replaces any
+value already present, again after an intercept rule edits a request. Raw sends are byte-exact
+apart from that one line, inserted after the request line. All of that traffic shares one pacer,
+`[policy.http.limits]` `rps` and `concurrency`. A forwarded request keeps its concurrency slot only
+until its response headers arrive. A target that is not in `inspect` is an opaque tunnel: only its
+opening is paced, and what flows inside is neither marked nor paced per request. Egress tunnels are
+neither marked nor paced.
+
 | Tool | What it does |
 |---|---|
 | `http_scope` | What may be tested, what is only reachable, and which layer enforces each rule. Read-only. |
-| `http_send` | One request, structured or **byte-exact raw**; returns an exchange id and a bounded preview. |
+| `http_send` | One request, structured or **byte-exact raw** (plus the traffic marker); returns an exchange id and a bounded preview. |
 | `http_get` | One bounded view of an exchange: headers, decoded byte range, grep, JSON pointer, raw head. |
 | `http_history` | Typed filters over recorded traffic, as compact rows. |
 | `http_replay` | Re-send with edits and get a **measured** diff (a noise probe suppresses volatile values). |

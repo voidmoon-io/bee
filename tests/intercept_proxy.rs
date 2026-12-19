@@ -1462,3 +1462,117 @@ async fn a_worker_of_another_protocol_version_is_refused() {
         "{e}"
     );
 }
+
+// ── traffic marker and pacing ────────────────────────────────────────────────────────────────────
+
+/// The `X-Bee-Session` lines in `text`, lower-cased: forwarding preserves the client's header-name
+/// case, so a client that sent `x-bee-session` sees its casing kept with bee's value.
+fn marker_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::to_ascii_lowercase)
+        .filter(|l| l.starts_with("x-bee-session"))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_request_to_a_target_carries_the_session_marker_once() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(&format!("targets = [\"127.0.0.1:{}\"]", http.port()), &[]),
+        names_resolver(&[]),
+    )
+    .await;
+    let want = format!("x-bee-session: test-{}", std::process::id());
+
+    // Forwarded plain HTTP: a value the client sets is replaced, never passed along.
+    let tok = p.cred("toolu_mark").await;
+    let resp = through(
+        p.addr(),
+        format!(
+            "GET http://127.0.0.1:{port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             x-bee-session: someone-else\r\nConnection: close\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic("toolu_mark", &tok),
+            port = http.port()
+        ),
+    )
+    .await;
+    assert_eq!(status(&resp), 200, "{resp}");
+    assert_eq!(marker_lines(&resp), vec![want.clone()], "{resp}");
+
+    // A model-originated send: the same, and the record holds the request as it was sent.
+    let sent = p
+        .icpt
+        .send(
+            RawTarget {
+                scheme: "http".into(),
+                host: "127.0.0.1".into(),
+                port: http.port(),
+            },
+            format!(
+                "GET /echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bee-Session: replayed\r\n\
+                 Connection: close\r\n\r\n",
+                http.port()
+            )
+            .into_bytes(),
+            WireCtx {
+                call_id: "toolu_mark2".into(),
+                turn: 1,
+                origin: "tool".into(),
+            },
+            OriginKind::Tool,
+            None,
+            vec![],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.record.status, Some(200));
+    let ex = p
+        .icpt
+        .with_store(|s| s.get_exchange(&sent.exchange_id))
+        .unwrap()
+        .expect("recorded");
+    let blob = ex.resp_body.expect("a response body");
+    let upstream_saw = p
+        .icpt
+        .with_store(|s| s.read_blob(&blob))
+        .unwrap()
+        .expect("its blob");
+    let upstream_saw = String::from_utf8_lossy(&upstream_saw);
+    assert_eq!(
+        marker_lines(&upstream_saw),
+        vec![want.clone()],
+        "{upstream_saw}"
+    );
+    assert_eq!(
+        marker_lines(&String::from_utf8_lossy(&ex.req_head)),
+        vec![want]
+    );
+}
+
+#[tokio::test]
+async fn forwarded_requests_are_paced_at_the_policy_rate() {
+    let (http, _, _fx) = vuln_target::start_with(false);
+    let p = Proxy::start(
+        scope(
+            &format!(
+                "targets = [\"127.0.0.1:{}\"]\n[policy.http.limits]\nrps = 2",
+                http.port()
+            ),
+            &[],
+        ),
+        names_resolver(&[]),
+    )
+    .await;
+    let tok = p.cred("toolu_pace").await;
+    let url = format!("http://127.0.0.1:{}/echo", http.port());
+    let start = std::time::Instant::now();
+    // A burst of 2, then 3 more at 2/s: at least 1.5s, where unpaced they take milliseconds.
+    for _ in 0..5 {
+        let resp = through(p.addr(), get(&url, Some(&basic("toolu_pace", &tok)))).await;
+        assert_eq!(status(&resp), 200, "{resp}");
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(1400), "{elapsed:?}");
+}

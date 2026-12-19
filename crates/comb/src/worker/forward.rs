@@ -3,8 +3,9 @@
 //! An absolute-form request (`GET http://host:port/path`) from a tool child is scope-checked — only a
 //! **target** may be forwarded; an egress host is reachable as a CONNECT tunnel and nothing else —
 //! resolved with the drift check, and sent upstream over a fresh hyper client connection (no pool)
-//! that preserves header case. `Proxy-Authorization` and `Proxy-Connection` are stripped. The
-//! response streams back to the client while its first `max_body_bytes` are teed into the exchange
+//! that preserves header case. `Proxy-Authorization` and `Proxy-Connection` are stripped, and the
+//! traffic marker (`X-Bee-Session`, [`super::marker`]) is set — again after an intercept rule
+//! rewrites the request, so no rule removes it. The response streams back to the client while its first `max_body_bytes` are teed into the exchange
 //! record, which is emitted when the body ends (or the client gives up).
 //!
 //! Upstream waits are bounded by `[policy.http.limits]`: `connect_timeout_s` for the connect and
@@ -16,6 +17,12 @@
 //! each time cannot hold a request open for hours. A `504` from either wait is recorded as a
 //! request that was sent: the upstream may have acted on it. A response body that is streaming has
 //! no deadline at all.
+//!
+//! Forwarded requests share the session's pacer with model-originated sends: each waits for a
+//! token and a concurrency slot (`limits.rps`, `limits.concurrency`) after any hold, before the
+//! upstream connect, and keeps its slot until the response headers arrive. The slot is not held
+//! while a response body streams, so a long-poll or server-sent-events response cannot take a
+//! slot for good. A held request takes no slot while it waits for its decision.
 //!
 //! A request is forwarded only while the credential it came in on is live. That is checked when
 //! the headers arrive, and again — because the call can end in between — while the request body
@@ -363,6 +370,7 @@ async fn relay(
             parts.headers.insert(hyper::header::HOST, v);
         }
     }
+    super::marker::mark_headers(&mut parts.headers, &worker.marker);
     let mut req_head = head_of_request(&parts);
     let method = parts.method.to_string();
     let (scheme, tls) = match &upstream {
@@ -560,6 +568,8 @@ async fn relay(
                 )
             }
         };
+        // A rule may have edited or removed the marker: set it again.
+        let h = super::marker::mark_raw(&h, &worker.marker);
         // A rewritten request is checked again: a rule cannot move traffic out of scope.
         let mut whole = h.clone();
         whole.extend_from_slice(&b);
@@ -692,6 +702,13 @@ async fn relay(
     // The call may have ended since its headers were authenticated — while its body came in, or
     // while it was held. Nothing is opened upstream for a call that is over, and a connect that
     // is under way stops when the call does.
+    // Paced like every other request to a target. The wait ends with the call, like the others.
+    let pacer = draft.worker.clone();
+    let slot = tokio::select! {
+        biased;
+        _ = revoked.wait() => return draft.refuse_revoked("while waiting for the session's pacing"),
+        p = pacer.pacer.acquire() => p,
+    };
     if revoked.is_revoked() {
         return draft.refuse_revoked("before the upstream was connected to");
     }
@@ -782,6 +799,8 @@ async fn relay(
         }
     };
     let mut draft = unanswered.take();
+    // Response headers are in: free the slot, so a streaming body does not hold it.
+    drop(slot);
     draft.rec.timing.ttfb_ms = Some(t0.elapsed().as_millis() as u64);
     draft.rec.status = Some(resp.status().as_u16());
     draft.resp_head = head_of_response(&resp);

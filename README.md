@@ -739,6 +739,18 @@ turn and USD budgets, and atomic checkpoints for crash/`--resume`:
 ./target/debug/bee workflow run workflows/my-flow.toml --resume <run-id>
 ```
 
+The [review workflow proof of concept](workflows/review/README.md) compares two finding views,
+triages new IDs and produces a Markdown summary with an optional CI gate. The combined
+workflow can check tracked Rust files for maintenance markers, run a security pattern scan,
+scan Cargo lockfiles with OSV-Scanner and review approved evidence packets.
+
+Use `prompt_inputs = {}` on an agent stage to expose only its assigned foreach
+item as dynamic task data. To add named runtime inputs, upstream stage outputs or
+the trigger, set e.g. `prompt_inputs = { inputs = ["topic"], outputs = ["summary"], trigger = true }`.
+Omitting the table retains full prompt context. Output selection includes the entire
+named output. This controls prompt framing only. Tools, project guidance, transcripts
+and checkpoint access require their own controls.
+
 Static validation proves DAG/FSM soundness, script syntax, tool/feature availability, forbidden
 finding-adjudication exclusion, and `stage_policy ⊆ parent` for every stage before any kernel scope
 or LLM client exists.

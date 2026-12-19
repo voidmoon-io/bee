@@ -1,0 +1,15 @@
+{
+  "baseline": {"findings": [
+    {"id": "a", "path": "src/lib.rs"},
+    {"id": "b", "path": "src/lib.rs", "verdict": {"state": "false_positive"}}
+  ]},
+  "current": {"findings": [
+    {"id": "a", "path": "src/lib.rs"},
+    {"id": "b", "path": "src/lib.rs"},
+    {"id": "c", "path": "src/lib.rs", "impact": "proven"},
+    {"id": "d", "path": "src/lib.rs"},
+    {"id": "e", "path": "src/other.rs"}
+  ]},
+  "changed_paths": ["src/lib.rs"],
+  "coverage_complete": true
+}

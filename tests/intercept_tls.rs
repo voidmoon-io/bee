@@ -159,6 +159,52 @@ async fn an_inspected_host_is_decrypted_and_recorded() {
     );
 }
 
+/// Inside an inspected tunnel the worker sees each request, so it marks each one, replacing any
+/// value the client set.
+#[tokio::test]
+async fn a_request_decrypted_on_an_inspected_tunnel_carries_the_session_marker() {
+    let (_, https, _fx) = vuln_target::start_with(true);
+    let https = https.unwrap();
+    let mut s = Session::start(
+        scope(
+            &format!(
+                "targets = [\"app.test:{}\"]\ninspect = [\"app.test\"]\ninsecure_upstream = [\"app.test\"]",
+                https.port()
+            ),
+            &[("app.test", "127.0.0.1")],
+        ),
+        &[("app.test", "127.0.0.1")],
+        &[],
+    )
+    .await;
+    let pem = s.icpt.ca_cert_pem().unwrap();
+    let mut tls = tls_through(
+        &mut s,
+        &format!("app.test:{}", https.port()),
+        "app.test",
+        roots_from_pem(&pem),
+    )
+    .await
+    .unwrap();
+    tls.write_all(
+        b"GET /echo HTTP/1.1\r\nHost: app.test\r\nX-Bee-Session: spoofed\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut buf)).await;
+    let resp = String::from_utf8_lossy(&buf);
+    let marks: Vec<&str> = resp
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().starts_with("x-bee-session"))
+        .collect();
+    assert_eq!(
+        marks,
+        vec![format!("X-Bee-Session: {}", s.icpt.session_id()).as_str()],
+        "{resp}"
+    );
+}
+
 #[tokio::test]
 async fn without_insecure_upstream_a_self_signed_upstream_fails_verification() {
     let (_, https, _fx) = vuln_target::start_with(true);

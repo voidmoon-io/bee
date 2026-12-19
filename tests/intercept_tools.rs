@@ -66,6 +66,8 @@ async fn a_structured_post_returns_a_bounded_summary() {
     );
 }
 
+/// Byte for byte, apart from the one traffic-marker line the worker inserts after the request line
+/// (with the request line's own line ending).
 #[tokio::test]
 async fn raw_bytes_arrive_byte_for_byte() {
     let (http, _, _fx) = vuln_target::start_with(false);
@@ -73,6 +75,11 @@ async fn raw_bytes_arrive_byte_for_byte() {
     let raw = format!(
         "GET /echo HTTP/1.1\nHost: 127.0.0.1:{}\nX-Dup: 1\nx-DUP: 2\nWeIrD-CaSe:  spaced\n\n",
         http.port()
+    );
+    let sent = raw.replacen(
+        "HTTP/1.1\n",
+        &format!("HTTP/1.1\nX-Bee-Session: {}\n", s.icpt.session_id()),
+        1,
     );
     let (r, _) = s
         .call(
@@ -88,7 +95,7 @@ async fn raw_bytes_arrive_byte_for_byte() {
             json!({ "id": id, "view": { "range": { "start": 0, "len": 4096 } } }),
         )
         .await;
-    assert_eq!(Session::json(&g)["content"], raw, "{}", g.content);
+    assert_eq!(Session::json(&g)["content"], sent, "{}", g.content);
     // And the request head the store recorded is the same bytes.
     let (h, _) = s
         .call(
@@ -96,7 +103,7 @@ async fn raw_bytes_arrive_byte_for_byte() {
             json!({ "id": id, "part": "request", "view": { "raw_head": true } }),
         )
         .await;
-    assert_eq!(Session::json(&h)["content"], raw);
+    assert_eq!(Session::json(&h)["content"], sent);
 }
 
 #[tokio::test]

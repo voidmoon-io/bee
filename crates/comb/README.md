@@ -25,6 +25,18 @@ inspect = ["app.example.com"]                         # TLS-decrypted (needs the
 ```
 
 The pacing limits (`rps`, `concurrency`, `max_requests_per_run`, store cap) are the same keys bee reads.
+`rps` and `concurrency` pace every request to a target through one session-wide token bucket. That
+covers sends, replays and fuzz variants, plus requests forwarded from other tools over plain HTTP
+or an inspected tunnel. A forwarded request holds a concurrency slot until its response headers
+arrive, so a streaming response does not keep one. For a target outside `inspect`, only the tunnel
+opening is paced. Egress is not paced.
+
+Every request to a target that comb can see into carries `X-Bee-Session: <session id>` (the
+`--session` value, or the generated one shown in `ready`). That lets the target's owner recognise
+the test, tie it to your store, and block it. The worker sets the header and replaces any existing
+value, including one in a replayed exchange or one an intercept rule wrote. Raw sends are
+byte-exact apart from that one line after the request line. Opaque tunnels and egress cannot be
+marked. The header is a courtesy to the target's owner, not an authenticator.
 So are the two upstream timeouts for forwarded traffic: `connect_timeout_s` (default 15, at most
 300) and `response_timeout_s` (default 60, at most 3600) — how long a request may go with neither
 upload progress nor response headers. Raise the latter for long-poll endpoints; a streaming response

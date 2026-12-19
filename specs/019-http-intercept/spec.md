@@ -425,7 +425,9 @@ requests refused; export and re-import the archive in a third-party tool.
 **Agent tools**
 
 - **FR-018**: The model MUST be able to send a request as structured fields or as exact raw bytes;
-  raw requests MUST be sent byte-for-byte.
+  raw requests MUST be sent byte-for-byte, except for the traffic marker: the worker inserts one
+  `X-Bee-Session` header line after the request line and drops any other line with that name. The
+  record holds the bytes as sent.
 - **FR-019**: The model MUST be able to replay a recorded exchange with a list of edits and receive a
   bounded difference against the original, with volatile values identified as such.
 - **FR-020**: The model MUST be able to request a bounded site map of hosts, paths, methods,

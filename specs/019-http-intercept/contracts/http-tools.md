@@ -37,7 +37,8 @@ enforced_by: [{layer: "kernel", addr, port}…, {layer: "proxy", host}] }`, plus
 }
 ```
 - `headers` is an ordered list of pairs; duplicates and casing are preserved.
-- `raw.bytes` is sent byte-for-byte (FR-018); bee adds nothing.
+- `raw.bytes` is sent byte-for-byte (FR-018), except for one `X-Bee-Session: <session id>` line,
+  inserted after the request line, that replaces any line already carrying that name.
 - `follow_redirects` (max 5) scope-checks every hop; an out-of-scope hop stops and is reported (FR-023).
 
 **Result**:

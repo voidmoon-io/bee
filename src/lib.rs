@@ -22,6 +22,9 @@
 // wants none of them compiles none of them.
 #[cfg(feature = "astgrep")]
 pub mod astgrep;
+// Built-in source audit report/SARIF rendering (`bee audit`, specs/029).
+#[cfg(feature = "findings")]
+pub mod audit;
 pub mod batch;
 pub mod binary;
 pub mod breaker;

@@ -104,6 +104,7 @@ produce this warning. `bee check` checks kernel support, not policy rules.
 | `bee metrics` | Report recorded LLM usage, cost, latency, and per-episode step classes & cache re-read share (`bee metrics steps`). |
 | `bee credits` | Show prepaid API credit balances, burn pace, and spend-down recommendations across configured providers. |
 | `bee findings` | List and human-adjudicate findings in the project finding ledger (`--features findings`). |
+| `bee audit` | Run the built-in source audit workflow (pin → collect → triage → prove → cold review → report) and write `audit-report.md`, `audit-report.json`, and `audit.sarif` (`--features findings`; full workflow needs `--features sec`, HTTP proofs need `intercept`). `bee audit report` renders reports from the ledger only. |
 | `bee http` | Export recorded Interceptor exchanges as HAR 1.2 with credentials stripped (`--features intercept`). |
 | `bee mcp` | Operator-side OAuth 2.1 `login`, `logout`, and `status` for remote MCP servers (`--features mcp`). |
 | `bee check` / `validate` / `exec` | Diagnostics: verify backend gates, compile/attenuation-check policies/triggers/workflows, or run a single host command in a scope. |
@@ -853,6 +854,22 @@ rules = "/etc/bee/opengrep-rules"               # `auto` is refused: a scanning 
 bundle_version = "codeql-bundle-v2.26.1"        # verified before analysis begins
 ```
 
+**Built-in audit workflow (`bee audit`).** `workflows/audit.toml` is embedded into the binary and
+runs one resumable source audit: pins `HEAD`, collects metadata-only lexical leads in fixed batches
+of four, triages them with agents that must cite `source_read` receipts, proves supported leads via
+operator-configured `repro_run` profiles and/or scoped `http_impact` checks, cold-reviews recorded
+findings from the ledger and receipts, and folds coverage plus findings into Markdown, JSON, and
+SARIF 2.1.0 reports under `.bee/audit/` (override with `--report-dir`). It never writes human
+verdicts, never executes generated code, and never commits or opens a PR.
+
+```bash
+cargo build --features sec,intercept            # full workflow (intercept optional for HTTP proofs)
+./target/debug/bee audit --provider provider.toml --threat-model "payments API"
+./target/debug/bee audit --provider provider.toml --policy policy.toml \
+    --target-host app.test --report-dir audit-out
+./target/debug/bee audit report --out audit-out # re-render from .bee/findings only
+```
+
 **Findings outlive the session.** They land in `.bee/findings/ledger.jsonl` — append-only, meant to
 be committed and reviewed in a pull request. Re-running merges rather than duplicating, and identity
 excludes the line number so code movement does not mint a duplicate. **Verdicts** are CLI-only and
@@ -980,6 +997,7 @@ detection, cgroup resource limits) and never silently downgrade.
 * [`docs/durable-sessions-plan.md`](docs/durable-sessions-plan.md) — durable SQLite session architecture and recovery
 * [`docs/native-research-tooling.md`](docs/native-research-tooling.md) — receipts, findings, source pinning, and repro probes
 * [`docs/reconnaissance-workflows.md`](docs/reconnaissance-workflows.md) — staged web reconnaissance design
+* [`specs/029-source-audit-workflow/spec.md`](specs/029-source-audit-workflow/spec.md) — built-in source audit workflow and report/SARIF design
 * [`docs/adr/`](docs/adr/) — architecture decision records
 * [`xtask/README.md`](xtask/README.md) — visual regression snapshots, widget gallery, TUI screens, and demo reel generator (`cargo xtask viz-reel`)
 

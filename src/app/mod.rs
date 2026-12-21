@@ -9,6 +9,9 @@
 // `bee acp` — bee as an Agent Client Protocol agent (026-acp).
 #[cfg(feature = "acp")]
 pub mod acp;
+// `bee audit` — built-in source audit workflow and report/SARIF generation (029).
+#[cfg(feature = "findings")]
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod credits;

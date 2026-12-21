@@ -83,6 +83,12 @@ enum Cmd {
     /// tool surface: a verdict is only worth anything because a person formed it (016 FR-020).
     #[cfg(feature = "findings")]
     Findings(app::findings::FindingsArgs),
+    /// Run the built-in source audit workflow (pin → collect → triage → prove → cold review)
+    /// and write `audit-report.md`, `audit-report.json`, and `audit.sarif`.
+    ///
+    /// `bee audit report` renders the same reports from the existing finding ledger only.
+    #[cfg(feature = "findings")]
+    Audit(Box<app::audit::AuditArgs>),
     /// Inspect, diff, roll back, and promote reversible runtime harness-state revisions (MOON-353).
     #[command(subcommand_required = true)]
     Harness(app::harness::HarnessArgs),
@@ -293,6 +299,7 @@ fn main() -> ExitCode {
         Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),
+        Cmd::Audit(args) => app::audit::main(*args),
         Cmd::Harness(args) => app::harness::main(args),
         #[cfg(feature = "intercept")]
         Cmd::Http(args) => app::http::main(args),

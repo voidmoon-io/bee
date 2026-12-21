@@ -299,6 +299,7 @@ fn main() -> ExitCode {
         Cmd::Credits(args) => app::credits::main(args),
         #[cfg(feature = "findings")]
         Cmd::Findings(args) => app::findings::main(args),
+        #[cfg(feature = "findings")]
         Cmd::Audit(args) => app::audit::main(*args),
         Cmd::Harness(args) => app::harness::main(args),
         #[cfg(feature = "intercept")]

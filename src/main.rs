@@ -114,6 +114,9 @@ enum Cmd {
     /// and review agent-written candidates.
     #[command(subcommand_required = true)]
     Plugin(app::plugin::PluginArgs),
+    /// Operator-side bootstrapper for SHA-256-pinned Blood CLI tools (bgrep, bfd, bdu, bjq, bawk).
+    #[command(subcommand_required = true)]
+    Tools(app::tools::ToolsArgs),
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
@@ -311,6 +314,7 @@ fn main() -> ExitCode {
         Cmd::Auth(args) => app::auth::main(args),
         Cmd::Feedback(args) => app::feedback::main(args),
         Cmd::Plugin(args) => app::plugin::main(args),
+        Cmd::Tools(args) => app::tools::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Refine(args) => app::refine::main(*args),

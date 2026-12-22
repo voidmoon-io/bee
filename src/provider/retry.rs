@@ -22,12 +22,13 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, ModelError>>,
 {
+    let deadline = deadline.map(tokio::time::Instant::from_std);
     for attempt in 0..=max_retries {
         let reply = if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err("episode deadline exceeded".into());
             }
-            tokio::time::timeout_at(deadline.into(), send())
+            tokio::time::timeout_at(deadline, send())
                 .await
                 .map_err(|_| "episode deadline exceeded".to_string())?
         } else {
@@ -55,8 +56,8 @@ where
                 let delay = retry_after
                     .unwrap_or_else(|| Duration::from_millis(200 * 2u64.pow(attempt.min(6))));
                 if let Some(deadline) = deadline {
-                    if delay >= deadline.saturating_duration_since(Instant::now()) {
-                        tokio::time::sleep_until(deadline.into()).await;
+                    if delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
+                        tokio::time::sleep_until(deadline).await;
                         return Err("episode deadline exceeded".into());
                     }
                 }
@@ -231,5 +232,34 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err(), "provider authentication failed");
         assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cumulative_backoffs_respect_deadline_on_virtual_clock() {
+        let calls = Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let result: Result<(), _> = request(
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    Err(ModelError::Transient {
+                        status: 503,
+                        retry_after: Some(Duration::from_millis(600)),
+                    })
+                }
+            },
+            5,
+            Some(Instant::now() + Duration::from_secs(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "episode deadline exceeded");
+        // Attempt 1 sleeps 600ms (400ms left); attempt 2 sees 600ms >= 400ms and stops at ~1.0s.
+        assert_eq!(calls.get(), 2);
+        assert!(
+            start.elapsed() >= Duration::from_secs(1)
+                && start.elapsed() < Duration::from_millis(1_100),
+            "expected ~1s elapsed on virtual clock, got {:?}",
+            start.elapsed()
+        );
     }
 }

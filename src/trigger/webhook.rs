@@ -39,7 +39,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes};
@@ -1253,31 +1253,12 @@ pub struct WebhookServer {
     state: Arc<WebhookServerState>,
 }
 
-/// One reading of both clocks: the monotonic one that ages the limiters and the replay memory,
-/// and the wall clock that signed timestamps are compared with.
-#[derive(Debug, Clone, Copy)]
-struct Moment {
-    instant: Instant,
-    unix: i64,
-}
-
-type Clock = Arc<dyn Fn() -> Moment + Send + Sync>;
-
-fn system_clock() -> Moment {
-    Moment {
-        instant: Instant::now(),
-        unix: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
-    }
-}
-
 struct WebhookServerState {
     config: ResolvedWebhookConfig,
     event_route_counts: Arc<HashMap<String, usize>>,
     event_tx: mpsc::Sender<IncomingWebhookEvent>,
     /// The system clocks, except in tests.
-    clock: Clock,
+    clock: crate::clock::SharedClock,
 }
 
 impl WebhookServer {
@@ -1303,7 +1284,7 @@ impl WebhookServer {
                 config,
                 event_route_counts,
                 event_tx,
-                clock: Arc::new(system_clock),
+                clock: crate::clock::SystemClock::shared(),
             }),
         })
     }
@@ -1422,7 +1403,7 @@ impl WebhookServer {
                                 // counted; TCP health checks do that.)
                                 let clean = matches!(ended, Ok(Ok(())));
                                 if !clean && !request_seen.load(Ordering::SeqCst) {
-                                    let now = (state.clock)().instant;
+                                    let now = state.clock.now_instant();
                                     state.config.failed_auth.record_failure(peer_key, now);
                                 }
                             });
@@ -1494,7 +1475,7 @@ where
     let failed = |status: StatusCode, error: &str| {
         config
             .failed_auth
-            .record_failure(peer_key, (state.clock)().instant);
+            .record_failure(peer_key, state.clock.now_instant());
         json_response(status, json!({"error": error}))
     };
 
@@ -1502,7 +1483,7 @@ where
     //    from the per-source rate limit, which only authenticated requests are charged to.
     if config
         .failed_auth
-        .is_blocked(peer_key, (state.clock)().instant)
+        .is_blocked(peer_key, state.clock.now_instant())
     {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1545,13 +1526,13 @@ where
     // The time of this request, on both clocks, taken once the body is in: reading it can take
     // up to the body timeout, and everything below (timestamp tolerance, replay memory, rate
     // limit) must be judged at the time it happens.
-    let now = (state.clock)();
+    let now = state.clock.now();
 
     // 5. Constant-time authentication verification (HMAC-SHA256 or Bearer). An unknown source is
     //    answered exactly like a wrong credential, after the same work.
     let source = config.sources.get(source_name);
     let outcome = match source {
-        Some(source) => source.auth.verify(&parts.headers, &body_bytes, now.unix),
+        Some(source) => source.auth.verify(&parts.headers, &body_bytes, now.unix_secs),
         None => {
             decoy_mac(&body_bytes);
             decoy_bearer_digest();
@@ -2235,33 +2216,10 @@ mod tests {
 
     // ---- handle_request with an injected clock ------------------------------------------
 
-    /// A clock the test moves by hand.
-    #[derive(Clone)]
-    struct TestClock(Arc<Mutex<Moment>>);
-
-    impl TestClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(Moment {
-                instant: Instant::now(),
-                unix: 1_700_000_000,
-            })))
-        }
-
-        fn now(&self) -> Moment {
-            *self.0.lock().unwrap()
-        }
-
-        fn advance(&self, secs: u64) {
-            let mut moment = self.0.lock().unwrap();
-            moment.instant += Duration::from_secs(secs);
-            moment.unix += secs as i64;
-        }
-    }
-
-    /// A request body that takes `read_secs` of the test clock's time to arrive.
+    /// A request body that takes `read_secs` of the manual clock's time to arrive.
     struct SlowBody {
         data: Option<Bytes>,
-        clock: TestClock,
+        clock: crate::clock::ManualClock,
         read_secs: u64,
     }
 
@@ -2275,7 +2233,7 @@ mod tests {
         ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
             let this = self.get_mut();
             std::task::Poll::Ready(this.data.take().map(|data| {
-                this.clock.advance(this.read_secs);
+                this.clock.advance_secs(this.read_secs);
                 Ok(hyper::body::Frame::data(data))
             }))
         }
@@ -2283,20 +2241,19 @@ mod tests {
 
     struct Harness {
         state: Arc<WebhookServerState>,
-        clock: TestClock,
+        clock: crate::clock::ManualClock,
         events: mpsc::Receiver<IncomingWebhookEvent>,
     }
 
     fn harness(toml_text: &str, queue: usize) -> Harness {
-        let clock = TestClock::new();
+        let clock = crate::clock::ManualClock::at_unix_secs(1_700_000_000);
         let (event_tx, events) = mpsc::channel(queue);
-        let reader = clock.clone();
         Harness {
             state: Arc::new(WebhookServerState {
                 config: resolve(toml_text).unwrap(),
                 event_route_counts: Arc::new(HashMap::new()),
                 event_tx,
-                clock: Arc::new(move || reader.now()),
+                clock: clock.shared(),
             }),
             clock,
             events,
@@ -2357,10 +2314,10 @@ mod tests {
         // The body takes 10 s to arrive; the delivery is accepted when it has.
         assert_eq!(h.post("s", &headers, body, 10).await, StatusCode::ACCEPTED);
         // 6 s after it was accepted (16 s after its headers arrived) it is still remembered.
-        h.clock.advance(6);
+        h.clock.advance_secs(6);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
         // And forgotten once the window has passed since it was accepted.
-        h.clock.advance(9);
+        h.clock.advance_secs(9);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
     }
 
@@ -2383,7 +2340,7 @@ mod tests {
         );
         let body = r#"{"n":1}"#;
         // Inside the tolerance when the headers arrive, outside it when the body has.
-        let stamp = h.clock.now().unix - 55;
+        let stamp = crate::clock::Clock::now_unix_secs(&h.clock) - 55;
         let headers = [
             ("x-ts", stamp.to_string()),
             ("x-sig", sign(&format!("{stamp}.{body}"))),
@@ -2413,7 +2370,7 @@ mod tests {
         );
         let body = r#"{"n":1}"#;
         // Stamped at the far edge of the tolerance: acceptable from now for 2 * 900 seconds.
-        let stamp = h.clock.now().unix + 900;
+        let stamp = crate::clock::Clock::now_unix_secs(&h.clock) + 900;
         let headers = [
             ("x-ts", stamp.to_string()),
             ("x-sig", sign(&format!("{stamp}.{body}"))),
@@ -2421,10 +2378,10 @@ mod tests {
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
 
         // At the last second its timestamp is acceptable it must still be a known replay.
-        h.clock.advance(1800);
+        h.clock.advance_secs(1800);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
         // One second later the timestamp itself refuses it.
-        h.clock.advance(1);
+        h.clock.advance_secs(1);
         assert_eq!(
             h.post("s", &headers, body, 0).await,
             StatusCode::UNAUTHORIZED
@@ -2512,7 +2469,7 @@ mod tests {
                 StatusCode::TOO_MANY_REQUESTS
             );
         }
-        h.clock.advance(60);
+        h.clock.advance_secs(60);
         assert_eq!(
             h.post("s", &headers_3, &body_3, 0).await,
             StatusCode::ACCEPTED,

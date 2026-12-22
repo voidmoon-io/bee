@@ -136,12 +136,7 @@ impl Store {
         let adds_probe = old
             .as_ref()
             .is_some_and(|old| record.probes.len() > old.probes.len());
-        let wall_ms: u64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let wall_ms = self.clock.now_unix_ms();
         if adds_probe
             && (matches!(operation.phase, Phase::Cancelling { .. })
                 || wall_ms.max(snapshot.observed_ms()) >= operation.spec.deadline_ms)

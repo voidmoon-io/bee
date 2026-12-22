@@ -30,6 +30,7 @@ pub mod binary;
 pub mod breaker;
 // One tool call, start to finish — the only copy of the call protocol (024 FR-017).
 pub mod call;
+pub mod clock;
 #[cfg(feature = "concurrent")]
 pub mod concurrent;
 pub mod config;

@@ -135,16 +135,55 @@ pub struct ExecIdentity {
     pub dev: u32,
 }
 
+/// How a compiled executable rule is matched in the kernel (017).
+///
+/// Encoding path-vs-inode matching as a sum type makes "pinned without an identity" and
+/// "unpinned with a dangling identity" unrepresentable at compile time, removing redundant
+/// runtime checks from every enforcement backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecMatch {
+    /// Match by resolved path.
+    Path,
+    /// Match by pinned `(ino, dev)` identity (TOCTOU-hard); the path rides along for audit only.
+    Pinned(ExecIdentity),
+}
+
 /// A compiled executable rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledExec {
     pub path: Vec<u8>,
-    /// Pin the resolved inode (TOCTOU-hard) rather than match by path.
-    pub pin_inode: bool,
-    /// The identity the pin resolved to, `Some` **iff** `pin_inode` — the compiler establishes that
-    /// invariant, and a backend is entitled to treat a pin with no identity as a bug rather than as
-    /// a rule to install loosely.
-    pub identity: Option<ExecIdentity>,
+    pub match_by: ExecMatch,
+}
+
+impl CompiledExec {
+    /// An unpinned executable rule matched by its resolved path.
+    pub fn by_path(path: Vec<u8>) -> Self {
+        Self {
+            path,
+            match_by: ExecMatch::Path,
+        }
+    }
+
+    /// An inode-pinned executable rule carrying its verified `(ino, dev)` identity.
+    pub fn pinned(path: Vec<u8>, identity: ExecIdentity) -> Self {
+        Self {
+            path,
+            match_by: ExecMatch::Pinned(identity),
+        }
+    }
+
+    /// True when this rule is inode-pinned rather than path-matched.
+    pub fn is_pinned(&self) -> bool {
+        matches!(self.match_by, ExecMatch::Pinned(_))
+    }
+
+    /// The pinned `(ino, dev)` identity when inode-pinned, or `None` for a path rule.
+    pub fn identity(&self) -> Option<ExecIdentity> {
+        match self.match_by {
+            ExecMatch::Path => None,
+            ExecMatch::Pinned(id) => Some(id),
+        }
+    }
 }
 
 /// A compiled network egress rule (one per resolved IP).
@@ -211,15 +250,14 @@ impl Policy {
             // Resolved here rather than at install time so a pin that names nothing identifiable is
             // a compile-time refusal — the operator learns it when they write the policy, not when
             // the kernel silently has one fewer rule than they think.
-            let identity = if pin {
-                Some(r.resolve_exec_identity(&path)?)
+            let match_by = if pin {
+                ExecMatch::Pinned(r.resolve_exec_identity(&path)?)
             } else {
-                None
+                ExecMatch::Path
             };
             exec.push(CompiledExec {
                 path: path.into_os_string().into_encoded_bytes(),
-                pin_inode: pin,
-                identity,
+                match_by,
             });
         }
 
@@ -428,11 +466,9 @@ impl Policy {
         let proxy_scope = CompiledPolicy {
             mode: self.mode,
             fs: proxy_scope_fs(r, worker_exe),
-            exec: vec![CompiledExec {
-                path: worker_exe.as_os_str().as_encoded_bytes().to_vec(),
-                pin_inode: false,
-                identity: None,
-            }],
+            exec: vec![CompiledExec::by_path(
+                worker_exe.as_os_str().as_encoded_bytes().to_vec(),
+            )],
             net,
             exfiltration_enabled: false,
             sensitive: Vec::new(),
@@ -508,11 +544,9 @@ impl Policy {
         Ok(Some(CompiledPolicy {
             mode: self.mode,
             fs: proxy_scope_fs(r, worker_exe),
-            exec: vec![CompiledExec {
-                path: worker_exe.as_os_str().as_encoded_bytes().to_vec(),
-                pin_inode: false,
-                identity: None,
-            }],
+            exec: vec![CompiledExec::by_path(
+                worker_exe.as_os_str().as_encoded_bytes().to_vec(),
+            )],
             net,
             exfiltration_enabled: false,
             sensitive: Vec::new(),
@@ -624,11 +658,7 @@ pub fn with_harness_exec(
 ) -> CompiledPolicy {
     let path = harness_exe.as_os_str().as_encoded_bytes();
     if !tool.exec.is_empty() && !tool.exec.iter().any(|e| e.path == path) {
-        tool.exec.push(CompiledExec {
-            path: path.to_vec(),
-            pin_inode: false,
-            identity: None,
-        });
+        tool.exec.push(CompiledExec::by_path(path.to_vec()));
     }
     tool
 }
@@ -1141,11 +1171,7 @@ mod harness_exec_tests {
     use super::*;
 
     fn exec(path: &str) -> CompiledExec {
-        CompiledExec {
-            path: path.as_bytes().to_vec(),
-            pin_inode: false,
-            identity: None,
-        }
+        CompiledExec::by_path(path.as_bytes().to_vec())
     }
 
     #[test]

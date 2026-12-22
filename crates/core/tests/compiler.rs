@@ -145,13 +145,13 @@ allow = ["cargo", "!rustc", "/opt/tool"]
         .iter()
         .find(|e| e.path == b"/usr/bin/cargo")
         .unwrap();
-    assert!(!cargo.pin_inode);
+    assert!(!cargo.is_pinned());
     let rustc = set
         .exec
         .iter()
         .find(|e| e.path == b"/usr/bin/rustc")
         .unwrap();
-    assert!(rustc.pin_inode, "leading ! pins the inode");
+    assert!(rustc.is_pinned(), "leading ! pins the inode");
     assert!(set.exec.iter().any(|e| e.path == b"/opt/tool"));
 }
 

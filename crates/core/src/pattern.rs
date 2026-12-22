@@ -60,12 +60,12 @@ impl From<HostPattern> for String {
 }
 
 impl HostPattern {
-    /// Whether `host` matches this pattern.
+    /// Whether `host` matches this pattern (zero heap allocations).
     pub fn matches(&self, host: &str) -> bool {
-        let h = normalize_host(host);
+        let h = host.trim().trim_end_matches('.');
         match self {
-            HostPattern::Exact(e) => &h == e,
-            HostPattern::Wildcard(suffix) => is_strict_subdomain(&h, suffix),
+            HostPattern::Exact(e) => h.eq_ignore_ascii_case(e),
+            HostPattern::Wildcard(suffix) => is_strict_subdomain_ignore_ascii_case(h, suffix),
         }
     }
 
@@ -96,6 +96,19 @@ impl HostPattern {
 fn is_strict_subdomain(h: &str, suffix: &str) -> bool {
     h.strip_suffix(suffix)
         .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+}
+
+/// ASCII case-insensitive counterpart to [`is_strict_subdomain`] that performs zero heap
+/// allocations on the hot request-matching path.
+fn is_strict_subdomain_ignore_ascii_case(h: &str, suffix: &str) -> bool {
+    let hb = h.as_bytes();
+    let sb = suffix.as_bytes();
+    // Require at least `<1-byte label>.<suffix>`.
+    if hb.len() < sb.len() + 2 {
+        return false;
+    }
+    let split = hb.len() - sb.len();
+    hb[split - 1] == b'.' && hb[split..].eq_ignore_ascii_case(sb)
 }
 
 impl std::fmt::Display for HostPattern {

@@ -124,7 +124,7 @@ pub fn detect_multicall(path: &Path) -> Option<MulticallInfo> {
 pub fn exec_path_warnings(policy: &bee_core::CompiledPolicy) -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
 
-    policy.exec.iter().filter(|rule| !rule.pin_inode).filter_map(|rule| {
+    policy.exec.iter().filter(|rule| !rule.is_pinned()).filter_map(|rule| {
         let path = Path::new(std::ffi::OsStr::from_bytes(&rule.path));
         match path.canonicalize() {
             Ok(target) if target != path => Some(format!(
@@ -391,7 +391,7 @@ allow_multicall = true
             .compile(&resolver)
             .expect("explicit allow_multicall = true compiles");
         assert_eq!(compiled.exec.len(), 1);
-        assert!(compiled.exec[0].pin_inode);
+        assert!(compiled.exec[0].is_pinned());
 
         // Attenuation: a child cannot enable allow_multicall if its parent did not grant it.
         assert!(policy.derive(&resolver, opted_in.clone()).is_err());

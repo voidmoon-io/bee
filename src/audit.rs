@@ -492,17 +492,27 @@ pub fn to_sarif(report: &AuditReport) -> Value {
     })
 }
 
-/// Write `audit-report.json`, `audit-report.md`, and `audit.sarif` into `dir`.
+/// Write `audit-report.json`, `audit-report.md`, and `audit.sarif` into `dir` using
+/// descriptor-anchored atomic I/O (`O_NOFOLLOW`, owner-only `0700`/`0600` modes, refusing
+/// symlinks, FIFOs, and hardlinks).
 pub fn write_report(dir: &Path, report: &AuditReport) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(report)
         .map_err(|e| std::io::Error::other(format!("report json: {e}")))?;
     let sarif = serde_json::to_string_pretty(&to_sarif(report))
         .map_err(|e| std::io::Error::other(format!("sarif json: {e}")))?;
-    std::fs::write(dir.join("audit-report.json"), json)?;
-    std::fs::write(dir.join("audit-report.md"), render_markdown(report))?;
-    std::fs::write(dir.join("audit.sarif"), sarif)?;
+    let markdown = render_markdown(report);
+    let dir_fd = crate::dirfd::ensure_dir_path(dir, 0o700)?;
+    crate::dirfd::write_file_atomic(&dir_fd, c"audit-report.json", json.as_bytes(), 0o600)?;
+    crate::dirfd::write_file_atomic(&dir_fd, c"audit-report.md", markdown.as_bytes(), 0o600)?;
+    crate::dirfd::write_file_atomic(&dir_fd, c"audit.sarif", sarif.as_bytes(), 0o600)?;
     Ok(())
+}
+
+/// Write `workflow.json` into `dir` using descriptor-anchored atomic I/O (`O_NOFOLLOW`,
+/// owner-only `0700`/`0600` modes, refusing symlinks, FIFOs, and hardlinks).
+pub fn write_workflow_report(dir: &Path, json: &[u8]) -> std::io::Result<()> {
+    let dir_fd = crate::dirfd::ensure_dir_path(dir, 0o700)?;
+    crate::dirfd::write_file_atomic(&dir_fd, c"workflow.json", json, 0o600)
 }
 
 #[cfg(test)]

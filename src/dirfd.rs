@@ -5,11 +5,15 @@
 //! accidentally omit symlink protection or leak descriptors across `exec`. Advisory lock helpers
 //! retry transparently on `EINTR`.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open `name` relative to `dir`, unconditionally enforcing `O_NOFOLLOW | O_CLOEXEC`.
 pub(crate) fn openat(
@@ -182,6 +186,207 @@ pub(crate) fn flock_unlock(file: impl AsFd) {
     let _ = flock_retry(file, libc::LOCK_UN);
 }
 
+/// Walk `path` component-by-component from `/` (if absolute) or `.` (if relative), creating
+/// missing directories with `mode` and refusing `..` traversal or any symlink component.
+///
+/// Returns an open directory descriptor pinned to the final directory inode.
+pub(crate) fn ensure_dir_path(path: &Path, mode: libc::mode_t) -> io::Result<File> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path cannot be empty",
+        ));
+    }
+    let mut dir = File::open(if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    })?;
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => CString::new(name.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory component contains NUL byte",
+                )
+            })?,
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory path cannot contain parent traversal",
+                ));
+            }
+        };
+        match ensure_dir(&dir, &name, mode) {
+            Ok(child) => dir = child,
+            Err(err) if is_symlink_open_err(&dir, &name, &err) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink directory component '{}'",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(dir)
+}
+
+fn validate_single_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "entry name must be a single path component",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `name` inside `dir` with permissions `mode`.
+///
+/// Refuses to overwrite an existing symlink, non-regular file (FIFO, socket, device, directory),
+/// or hardlinked file (`nlink != 1`). Writes to a unique `O_CREAT | O_EXCL | O_NOFOLLOW |
+/// O_CLOEXEC | O_NONBLOCK` temporary file in `dir`, fsyncs it, atomically renames it into place
+/// via [`renameat`], and fsyncs `dir`.
+pub(crate) fn write_file_atomic(
+    dir: &File,
+    name: &CStr,
+    bytes: &[u8],
+    mode: libc::c_uint,
+) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    validate_single_name(name)?;
+
+    match fstatat_nofollow(dir, name) {
+        Ok(st) => {
+            if is_symlink_stat(&st) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite symlink '{}'", name.to_string_lossy()),
+                ));
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular file '{}'",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+            if st.st_nlink != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite hardlinked file '{}'",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let pid = std::process::id();
+    let stem = name.to_string_lossy();
+    let mut temp = None;
+    for _ in 0..32 {
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = CString::new(format!(".{stem}.{pid}.{seq}.tmp")).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary filename contains NUL byte",
+            )
+        })?;
+        match openat(
+            dir,
+            &tmp_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+            mode,
+        ) {
+            Ok(file) => {
+                temp = Some((tmp_name, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp_name, mut tmp_file)) = temp else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "atomic write temporary filenames exhausted",
+        ));
+    };
+
+    let result = (|| {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        renameat(dir, &tmp_name, dir, name)?;
+        dir.sync_all()
+    })();
+    if result.is_err() {
+        let _ = unlinkat(dir, &tmp_name, 0);
+    }
+    result
+}
+
+/// Read a regular, single-link file `name` inside `dir`, capped at `max_bytes`.
+///
+/// Opens with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, rejecting symlinks, FIFOs,
+/// directories, devices, hardlinked files (`nlink != 1`), and files larger than `max_bytes`.
+pub(crate) fn read_regular_bounded(dir: &File, name: &CStr, max_bytes: u64) -> io::Result<Vec<u8>> {
+    validate_single_name(name)?;
+    let file = match openat(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+        Ok(file) => file,
+        Err(err) if is_symlink_open_err(dir, name, &err) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to read symlink '{}'", name.to_string_lossy()),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read non-regular or hardlinked file '{}'",
+                name.to_string_lossy()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' exceeds {max_bytes}-byte limit",
+                name.to_string_lossy()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' exceeds {max_bytes}-byte limit",
+                name.to_string_lossy()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +508,103 @@ mod tests {
         flock_unlock(&fd2);
         flock_exclusive(&fd1).expect("exclusive lock fd1");
         flock_unlock(&fd1);
+    }
+
+    #[test]
+    fn ensure_dir_path_refuses_symlinks_and_parent_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).expect("mkdir outside");
+        let sym = tmp.path().join("sym");
+        symlink(&outside, &sym).expect("symlink");
+
+        let err = ensure_dir_path(&sym.join("nested"), 0o700)
+            .expect_err("symlinked ancestor must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("nested").exists());
+
+        let err = ensure_dir_path(&tmp.path().join("a/../b"), 0o700)
+            .expect_err("parent traversal must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let created = tmp.path().join("nested").join("leaf");
+        let fd = ensure_dir_path(&created, 0o700).expect("ensure nested dir");
+        assert!(fd.metadata().expect("meta").is_dir());
+    }
+
+    #[test]
+    fn write_file_atomic_and_read_regular_bounded_refuse_symlinks_hardlinks_fifos_and_oversize() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ensure_dir_path(tmp.path(), 0o700).expect("dir");
+
+        // Regular atomic write + bounded read round-trip.
+        write_file_atomic(&dir, c"ok.txt", b"hello", 0o600).expect("write ok");
+        assert_eq!(
+            std::fs::metadata(tmp.path().join("ok.txt"))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        assert_eq!(read_regular_bounded(&dir, c"ok.txt", 16).unwrap(), b"hello");
+
+        // Oversized read rejected with InvalidData.
+        let err = read_regular_bounded(&dir, c"ok.txt", 4).expect_err("oversize must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Symlink refused on both read and write without touching target.
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"KEEP").expect("write secret");
+        symlink(&secret, tmp.path().join("sym.txt")).expect("symlink");
+        assert_eq!(
+            write_file_atomic(&dir, c"sym.txt", b"overwrite", 0o600)
+                .expect_err("symlink write")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_regular_bounded(&dir, c"sym.txt", 64)
+                .expect_err("symlink read")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"KEEP");
+
+        // Hardlink refused on both read and write.
+        std::fs::hard_link(&secret, tmp.path().join("hl.txt")).expect("hardlink");
+        assert_eq!(
+            write_file_atomic(&dir, c"hl.txt", b"overwrite", 0o600)
+                .expect_err("hardlink write")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_regular_bounded(&dir, c"hl.txt", 64)
+                .expect_err("hardlink read")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"KEEP");
+
+        // FIFO refused immediately without blocking on both read and write.
+        let fifo_path = tmp.path().join("pipe.fifo");
+        let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: `fifo_cstr` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            write_file_atomic(&dir, c"pipe.fifo", b"x", 0o600)
+                .expect_err("fifo write")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_regular_bounded(&dir, c"pipe.fifo", 64)
+                .expect_err("fifo read")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

@@ -35,7 +35,7 @@ kind = "deterministic"
 tools = ["bash"]
 timeout_secs = 30
 script = '''
-const r = await tools.bash({ timeout_secs: 20, command: "git rev-parse --verify HEAD && pwd" });
+const r = await tools.bash({ timeout_secs: 20, command: "git -c core.fsmonitor=false -c core.pager=cat rev-parse --verify HEAD && pwd" });
 if (r.is_error) throw new Error("Source pin failed: " + r.content);
 const lines = r.content.trim().split("\n");
 const commit = (lines[0] || "").trim();
@@ -54,13 +54,25 @@ kind = "deterministic"
 tools = ["bash"]
 timeout_secs = 90
 script = '''
-const result = await tools.bash({ timeout_secs: 75, command: `python3 -I - <<'PY'
-import hashlib, json, pathlib, re, subprocess
+const commit = (inputs.outputs.pin && inputs.outputs.pin.commit) || "";
+if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("Invalid pinned commit");
+const result = await tools.bash({ timeout_secs: 75, command: `python3 -I - ${commit} <<'PY'
+import hashlib, json, posixpath, re, subprocess, sys
 
-root = pathlib.Path.cwd()
-raw = subprocess.check_output(["git", "ls-files", "-z"]).decode()
-paths = sorted(p for p in raw.split(chr(0)) if p)
-if not paths:
+commit = sys.argv[1] if len(sys.argv) > 1 else ""
+if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    raise SystemExit("Invalid pinned commit")
+
+MAX_FILE_BYTES = 1024 * 1024
+MAX_FILES = 10000
+BATCH_MAX_BYTES = 8 * 1024 * 1024
+BATCH_MAX_ITEMS = 64
+
+raw = subprocess.check_output(
+    ["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "ls-tree", "-r", "-l", "-z", "--full-tree", commit]
+)
+entries = [e for e in raw.split(bytes([0])) if e]
+if not entries:
     raise SystemExit("No tracked files")
 
 EXTENSIONS = {"rs", "py", "go", "js", "jsx", "ts", "tsx", "java", "rb", "sh", "yml", "yaml"}
@@ -83,23 +95,48 @@ RULES = [
      re.compile(r"""^\\s*uses:\\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@(?!([0-9a-f]{40}))""")),
 ]
 
+TAB = bytes([9])
+NL_B = bytes([10])
+NL_S = chr(10)
+
+candidates = []
+for entry in entries:
+    if TAB not in entry:
+        continue
+    meta, path_b = entry.split(TAB, 1)
+    parts = meta.split()
+    if len(parts) != 4:
+        continue
+    mode, otype, oid_b, size_b = parts
+    # Only scan regular file blobs from the pinned commit (never symlinks 120000 or submodules 160000).
+    if mode not in (b"100644", b"100755") or otype != b"blob":
+        continue
+    try:
+        size = int(size_b)
+        rel = path_b.decode("utf-8")
+        oid = oid_b.decode("ascii")
+    except (ValueError, UnicodeDecodeError):
+        continue
+    if size > MAX_FILE_BYTES or not rel or rel.startswith("/") or ".." in rel.split("/"):
+        continue
+    if TEST_PATH.search(rel):
+        continue
+    _, ext = posixpath.splitext(rel)
+    if ext.lstrip(".").lower() not in EXTENSIONS:
+        continue
+    candidates.append((rel, oid, size))
+
+candidates.sort(key=lambda x: x[0])
+candidates = candidates[:MAX_FILES]
+
 leads = []
 files_scanned = 0
 seen_counts = {}
-for rel in paths:
-    if TEST_PATH.search(rel):
-        continue
-    p = root / rel
-    if p.is_symlink() or not p.is_file():
-        continue
-    ext = p.suffix.lstrip(".").lower()
-    if ext not in EXTENSIONS:
-        continue
+
+def scan_blob(rel, data):
+    global files_scanned
     files_scanned += 1
-    try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        continue
+    text = data.decode("utf-8", errors="replace")
     for lineno, line in enumerate(text.splitlines(), 1):
         if len(line) > 4000:
             line = line[:4000]
@@ -116,6 +153,38 @@ for rel in paths:
                 "id": lid, "path": rel, "line": lineno, "rule": rule,
                 "class": cls, "title": title, "severity": severity,
             })
+
+def flush_batch(batch):
+    if not batch:
+        return
+    stdin_bytes = "".join(oid + NL_S for _, oid, _ in batch).encode("ascii")
+    out = subprocess.check_output(
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "cat-file", "--batch"],
+        input=stdin_bytes,
+    )
+    pos = 0
+    for rel, _, _ in batch:
+        nl = out.index(NL_B, pos)
+        header = out[pos:nl].split()
+        pos = nl + 1
+        if len(header) != 3 or header[1] != b"blob":
+            continue
+        blob_size = int(header[2])
+        data = out[pos:pos + blob_size]
+        pos += blob_size + 1
+        if blob_size <= MAX_FILE_BYTES:
+            scan_blob(rel, data)
+
+batch = []
+batch_bytes = 0
+for item in candidates:
+    if batch and (len(batch) >= BATCH_MAX_ITEMS or batch_bytes + item[2] > BATCH_MAX_BYTES):
+        flush_batch(batch)
+        batch = []
+        batch_bytes = 0
+    batch.append(item)
+    batch_bytes += item[2]
+flush_batch(batch)
 
 leads.sort(key=lambda x: (x["path"], x["line"], x["rule"], x["id"]))
 truncated = len(leads) > 40

@@ -378,7 +378,6 @@ fn project_approval_failure(dir: &Path, expected_fingerprint: &str) -> Option<&'
 }
 
 fn lock_approvals(user: &Path) -> Result<std::fs::File, String> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let lock_path = user.join(format!(".{APPROVALS}.lock"));
     let lock = std::fs::OpenOptions::new()
@@ -391,13 +390,10 @@ fn lock_approvals(user: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        // SAFETY: `lock` owns its descriptor until dropped after the rename completes.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if crate::dirfd::try_flock_exclusive(&lock)
+            .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?
+        {
             return Ok(lock);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(format!("cannot lock {}: {err}", lock_path.display()));
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for {}", lock_path.display()));

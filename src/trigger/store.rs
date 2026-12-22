@@ -524,25 +524,13 @@ fn open_and_flock(path: &Path, exclusive: bool, label: &str) -> Result<File, Str
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::io::AsRawFd;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        let operation = if exclusive {
-            libc::LOCK_EX
+        let locked = if exclusive {
+            crate::dirfd::flock_exclusive(&file)
         } else {
-            libc::LOCK_SH
+            crate::dirfd::flock_shared(&file)
         };
-        loop {
-            // SAFETY: `file` is open for the duration of the loop and `operation` is `LOCK_EX` or `LOCK_SH`.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("cannot lock {label} '{}': {err}", path.display()));
-        }
+        locked.map_err(|err| format!("cannot lock {label} '{}': {err}", path.display()))?;
     }
     #[cfg(not(unix))]
     let _ = exclusive;

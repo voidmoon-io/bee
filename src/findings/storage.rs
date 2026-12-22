@@ -1,9 +1,9 @@
 //! Descriptor-relative ledger storage. Repository-controlled paths never follow symlinks.
 
+use crate::dirfd;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path};
@@ -15,25 +15,8 @@ pub(crate) struct Storage {
     _lock: File,
 }
 
-fn open_at(dir: &File, name: &CStr, flags: i32, mode: u32) -> io::Result<File> {
-    // SAFETY: live directory descriptor, valid C string, and a supplied mode for O_CREAT.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor owned here.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
 fn regular(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
-    let file = open_at(dir, name, flags | libc::O_NONBLOCK, 0o600)?;
+    let file = dirfd::openat(dir, name, flags | libc::O_NONBLOCK, 0o600)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::Error::new(
@@ -62,32 +45,14 @@ impl Storage {
                     ))
                 }
             };
-            match open_at(&dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-                Ok(next) => dir = next,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    // SAFETY: valid parent descriptor and child component.
-                    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                        let e = io::Error::last_os_error();
-                        if e.kind() != io::ErrorKind::AlreadyExists {
-                            return Err(e);
-                        }
-                    }
-                    dir = open_at(&dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-                }
-                Err(e) => return Err(e),
-            }
+            dir = dirfd::ensure_dir(&dir, &name, 0o700)?;
         }
         let lock = regular(&dir, c"ledger.lock", libc::O_CREAT | libc::O_RDWR)?;
         // A bounded wait avoids hanging forever behind an abandoned/uncooperative process.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            // SAFETY: lock owns its descriptor for the entire transaction.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if dirfd::try_flock_exclusive(&lock)? {
                 break;
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::WouldBlock {
-                return Err(e);
             }
             if std::time::Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -146,25 +111,11 @@ impl Storage {
         let result = (|| {
             temp.write_all(bytes)?;
             temp.sync_all()?;
-            // SAFETY: both names are relative to the directory descriptor held under the lock.
-            if unsafe {
-                libc::renameat(
-                    self.dir.as_raw_fd(),
-                    temp_name.as_ptr(),
-                    self.dir.as_raw_fd(),
-                    name.as_ptr(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            dirfd::renameat(&self.dir, &temp_name, &self.dir, name)?;
             self.dir.sync_all()
         })();
         if result.is_err() {
-            // SAFETY: only remove the temporary created by this operation.
-            unsafe {
-                libc::unlinkat(self.dir.as_raw_fd(), temp_name.as_ptr(), 0);
-            }
+            let _ = dirfd::unlinkat(&self.dir, &temp_name, 0);
         }
         result
     }
@@ -278,25 +229,10 @@ impl Storage {
         let result = (|| {
             file.write_all(bytes)?;
             // Replaces the directory entry itself, never follows an existing cache symlink.
-            // SAFETY: both paths are relative to the live directory descriptor.
-            if unsafe {
-                libc::renameat(
-                    self.dir.as_raw_fd(),
-                    name.as_ptr(),
-                    self.dir.as_raw_fd(),
-                    c"view.json".as_ptr(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            dirfd::renameat(&self.dir, &name, &self.dir, c"view.json")
         })();
         if result.is_err() {
-            // SAFETY: remove only the exclusive temporary owned by this operation.
-            unsafe {
-                libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0);
-            }
+            let _ = dirfd::unlinkat(&self.dir, &name, 0);
         }
         result
     }

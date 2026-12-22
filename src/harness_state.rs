@@ -1363,13 +1363,7 @@ struct LockGuard {
 
 #[cfg(unix)]
 fn flock_exclusive(file: &File) -> Result<(), HarnessStateError> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `file` holds a valid open descriptor for the duration of the lock guard.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(HarnessStateError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(())
+    crate::dirfd::flock_exclusive(file).map_err(HarnessStateError::Io)
 }
 
 #[cfg(not(unix))]

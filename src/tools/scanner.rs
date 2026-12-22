@@ -469,7 +469,6 @@ impl ScanWorkspace {
         #[cfg(unix)]
         {
             use std::ffi::CString;
-            use std::os::fd::AsRawFd;
             let scan_dir = open_or_create_scan_dir(base).map_err(|e| {
                 format!(
                     "cannot prepare scan directory {} safely: {e}",
@@ -480,15 +479,12 @@ impl ScanWorkspace {
                 CString::new(stem.as_bytes()).map_err(|e| format!("invalid scan stem: {e}"))?;
             let report_cstr = CString::new(report_name.as_bytes())
                 .map_err(|e| format!("invalid scan report name: {e}"))?;
-            // SAFETY: `scan_dir` is a live directory descriptor and `stem_cstr` is a single
-            // NUL-terminated component; `mkdirat` never follows symlinks and fails on `EEXIST`.
-            if unsafe { libc::mkdirat(scan_dir.as_raw_fd(), stem_cstr.as_ptr(), 0o700) } != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(format!(
+            crate::dirfd::mkdirat(&scan_dir, &stem_cstr, 0o700).map_err(|err| {
+                format!(
                     "cannot create the scan directory {}: {err}",
                     scratch_path.display()
-                ));
-            }
+                )
+            })?;
             Ok(ScanWorkspace {
                 scan_dir,
                 stem_cstr,
@@ -529,24 +525,8 @@ impl ScanWorkspace {
     fn report_is_regular_file(&self) -> bool {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: `scan_dir` is a live directory descriptor, `report_cstr` is a valid C string,
-            // and `st` is writable. `AT_SYMLINK_NOFOLLOW` refuses symlinks.
-            if unsafe {
-                libc::fstatat(
-                    self.scan_dir.as_raw_fd(),
-                    self.report_cstr.as_ptr(),
-                    st.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return false;
-            }
-            // SAFETY: `fstatat` returned 0, so `st` is initialized.
-            let mode = unsafe { st.assume_init().st_mode };
-            (mode & libc::S_IFMT) == libc::S_IFREG
+            crate::dirfd::fstatat_nofollow(&self.scan_dir, &self.report_cstr)
+                .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
         }
         #[cfg(not(unix))]
         {
@@ -564,8 +544,8 @@ impl ScanWorkspace {
         self.scratch_removed = true;
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            remove_dir_all_nofollow(self.scan_dir.as_raw_fd(), &self.stem_cstr, 0);
+            use std::os::fd::AsFd;
+            remove_dir_all_nofollow(self.scan_dir.as_fd(), &self.stem_cstr, 0);
         }
         #[cfg(not(unix))]
         {
@@ -580,12 +560,7 @@ impl ScanWorkspace {
         self.report_removed = true;
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            // SAFETY: `scan_dir` is a live directory descriptor and `report_cstr` is a valid
-            // single filename component; `unlinkat` unlinks the entry without following symlinks.
-            unsafe {
-                libc::unlinkat(self.scan_dir.as_raw_fd(), self.report_cstr.as_ptr(), 0);
-            }
+            let _ = crate::dirfd::unlinkat(&self.scan_dir, &self.report_cstr, 0);
         }
         #[cfg(not(unix))]
         {
@@ -602,27 +577,8 @@ impl Drop for ScanWorkspace {
 }
 
 #[cfg(unix)]
-fn open_dir_nofollow(dir: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<std::fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    // SAFETY: `dir` is a live directory descriptor and `name` is a valid C string.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `openat` returned a newly opened descriptor owned here.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
 fn open_or_create_scan_dir(base: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
-    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
@@ -638,41 +594,26 @@ fn open_or_create_scan_dir(base: &std::path::Path) -> std::io::Result<std::fs::F
                 ));
             }
         };
-        match open_dir_nofollow(&dir, &name) {
-            Ok(next) => dir = next,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // SAFETY: `dir` is a live directory descriptor and `name` is a valid C string.
-                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(err);
-                    }
-                }
-                dir = open_dir_nofollow(&dir, &name)?;
-            }
-            Err(e) => return Err(e),
-        }
+        dir = crate::dirfd::ensure_dir(&dir, &name, 0o700)?;
     }
     Ok(dir)
 }
 
 #[cfg(unix)]
-fn remove_dir_all_nofollow(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr, depth: usize) {
+fn remove_dir_all_nofollow(
+    parent_fd: std::os::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    depth: usize,
+) {
+    use std::os::fd::{BorrowedFd, IntoRawFd};
     const MAX_DEPTH: usize = 128;
     if depth >= MAX_DEPTH {
         return;
     }
-    // SAFETY: `parent_fd` is a live directory descriptor and `name` is a valid C string.
-    let fd = unsafe {
-        libc::openat(
-            parent_fd,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
+    let Ok(dir_file) = crate::dirfd::open_dir(parent_fd, name) else {
         return;
-    }
+    };
+    let fd = dir_file.into_raw_fd();
     // Ensure a read-only directory created by a scanner inside its own scratch dir can still be
     // emptied cleanly.
     // SAFETY: `fd` is a live directory descriptor we just opened with `O_NOFOLLOW`.
@@ -689,7 +630,9 @@ fn remove_dir_all_nofollow(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr,
         return;
     }
     // SAFETY: `dirp` is a valid open DIR stream; `dirfd` returns its underlying descriptor.
-    let child_fd = unsafe { libc::dirfd(dirp) };
+    let child_raw_fd = unsafe { libc::dirfd(dirp) };
+    // SAFETY: `child_raw_fd` remains open and valid until `closedir(dirp)` below.
+    let child_fd = unsafe { BorrowedFd::borrow_raw(child_raw_fd) };
     loop {
         // SAFETY: `dirp` is exclusively owned by this function.
         let entry = unsafe { libc::readdir(dirp) };
@@ -703,27 +646,11 @@ fn remove_dir_all_nofollow(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr,
         if entry_name == c"." || entry_name == c".." {
             continue;
         }
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `child_fd` is live, `entry_name` is valid, and `st` is writable.
-        if unsafe {
-            libc::fstatat(
-                child_fd,
-                entry_name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        {
-            // SAFETY: `fstatat` returned 0, so `st` is initialized.
-            let mode = unsafe { st.assume_init().st_mode };
-            if (mode & libc::S_IFMT) == libc::S_IFDIR {
+        if let Ok(st) = crate::dirfd::fstatat_nofollow(child_fd, entry_name) {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 remove_dir_all_nofollow(child_fd, entry_name, depth + 1);
             } else {
-                // SAFETY: `child_fd` is live and `entry_name` is a non-directory entry (file,
-                // symlink, FIFO, etc.); `unlinkat` removes the entry itself without following it.
-                unsafe {
-                    libc::unlinkat(child_fd, entry_name.as_ptr(), 0);
-                }
+                let _ = crate::dirfd::unlinkat(child_fd, entry_name, 0);
             }
         }
     }
@@ -731,10 +658,7 @@ fn remove_dir_all_nofollow(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr,
     unsafe {
         libc::closedir(dirp);
     }
-    // SAFETY: `parent_fd` is still live and `name` is now an empty directory.
-    unsafe {
-        libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR);
-    }
+    let _ = crate::dirfd::unlinkat(parent_fd, name, libc::AT_REMOVEDIR);
 }
 
 /// The worker's header line plus its findings.

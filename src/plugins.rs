@@ -230,30 +230,8 @@ pub(super) fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, String> {
 }
 
 #[cfg(unix)]
-fn is_symlink_at(dir_fd: libc::c_int, cname: &std::ffi::CStr) -> bool {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `dir_fd` is a live directory descriptor, `cname` is NUL-terminated, and `st` is
-    // writable storage for `fstatat`.
-    if unsafe {
-        libc::fstatat(
-            dir_fd,
-            cname.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return false;
-    }
-    // SAFETY: `fstatat` succeeded and initialized `st`.
-    let st = unsafe { st.assume_init() };
-    (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
-}
-
-#[cfg(unix)]
 pub(super) fn open_rel_nofollow(root: &std::fs::File, rel: &Path) -> Result<std::fs::File, String> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
     let parts: Vec<&std::ffi::OsStr> = rel
@@ -271,30 +249,29 @@ pub(super) fn open_rel_nofollow(root: &std::fs::File, rel: &Path) -> Result<std:
         let last = idx + 1 == parts.len();
         let cname = CString::new(part.as_bytes())
             .map_err(|_| "path contains an interior NUL byte".to_string())?;
-        let dir_fd = owned_dir.as_ref().unwrap_or(root).as_raw_fd();
-        let flags = if last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        let dir = owned_dir.as_ref().unwrap_or(root);
+        let opened = if last {
+            crate::dirfd::openat(dir, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0)
         } else {
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            crate::dirfd::open_dir(dir, &cname)
         };
-        // SAFETY: `dir_fd` is a live directory descriptor and `cname` is NUL-terminated.
-        let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), flags, 0) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            let is_symlink = err.raw_os_error() == Some(libc::ELOOP)
-                || (!last
-                    && err.raw_os_error() == Some(libc::ENOTDIR)
-                    && is_symlink_at(dir_fd, &cname));
-            return Err(if is_symlink {
-                "is a symlink; plugin files must be regular files".into()
-            } else if !last && err.raw_os_error() == Some(libc::ENOTDIR) {
-                "is not a regular file".into()
-            } else {
-                format!("cannot read: {err}")
-            });
-        }
-        // SAFETY: `openat` returned a fresh file descriptor owned here.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) => {
+                let is_symlink = if last {
+                    err.raw_os_error() == Some(libc::ELOOP)
+                } else {
+                    crate::dirfd::is_symlink_open_err(dir, &cname, &err)
+                };
+                return Err(if is_symlink {
+                    "is a symlink; plugin files must be regular files".into()
+                } else if !last && err.raw_os_error() == Some(libc::ENOTDIR) {
+                    "is not a regular file".into()
+                } else {
+                    format!("cannot read: {err}")
+                });
+            }
+        };
         if last {
             let meta = file.metadata().map_err(|e| format!("cannot read: {e}"))?;
             if !meta.is_file() {

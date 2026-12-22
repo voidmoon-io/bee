@@ -4,9 +4,10 @@
 //! so multi-hour workflows resume cleanly at the exact next stage across crashes or restarts.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
+use std::ffi::CString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bee_core::workflow::{StageKind, StageStatus};
 use serde::{Deserialize, Serialize};
@@ -14,9 +15,12 @@ use serde_json::Value;
 use thiserror::Error;
 use time::OffsetDateTime;
 
+use crate::dirfd;
 use crate::session::history::validate_session_id;
 
 pub const CHECKPOINT_VERSION: u32 = 1;
+/// Upper bound on a single persisted workflow checkpoint file (32 MiB).
+pub const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CheckpointError {
@@ -219,16 +223,22 @@ impl WorkflowCheckpoint {
     }
 }
 
-/// Filesystem-backed atomic checkpoint store (`<root>/<run_id>.json`).
+/// Filesystem-backed atomic checkpoint store (`<root>/<run_id>.json`), anchored to an open
+/// directory descriptor so symlinked roots/leaves, FIFOs, hardlinks, and predictable temporary
+/// filename hijacks are refused.
 #[derive(Debug, Clone)]
 pub struct WorkflowStore {
     root: PathBuf,
+    dir: Arc<File>,
 }
 
 impl WorkflowStore {
     pub fn open(root: PathBuf) -> Result<Self, CheckpointError> {
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        let dir = dirfd::ensure_dir_path(&root, 0o700)?;
+        Ok(Self {
+            root,
+            dir: Arc::new(dir),
+        })
     }
 
     /// Default checkpoint directory: `$XDG_STATE_HOME/bee/workflows` or
@@ -253,19 +263,34 @@ impl WorkflowStore {
         Ok(self.root.join(format!("{run_id}.json")))
     }
 
+    fn entry_name(run_id: &str) -> Result<CString, CheckpointError> {
+        validate_session_id(run_id)
+            .map_err(|e| CheckpointError::InvalidRunId(run_id.to_string(), e.to_string()))?;
+        CString::new(format!("{run_id}.json")).map_err(|_| {
+            CheckpointError::InvalidRunId(
+                run_id.to_string(),
+                "run id contains NUL byte".to_string(),
+            )
+        })
+    }
+
     pub fn load(&self, run_id: &str) -> Result<WorkflowCheckpoint, CheckpointError> {
-        let path = self.path_for(run_id)?;
-        if !path.exists() {
-            return Err(CheckpointError::NotFound(run_id.to_string()));
-        }
-        let bytes = fs::read(&path)?;
+        let name = Self::entry_name(run_id)?;
+        let bytes = match dirfd::read_regular_bounded(&self.dir, &name, MAX_CHECKPOINT_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CheckpointError::NotFound(run_id.to_string()));
+            }
+            Err(err) => return Err(CheckpointError::Io(err)),
+        };
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub fn save(&self, checkpoint: &WorkflowCheckpoint) -> Result<(), CheckpointError> {
-        let path = self.path_for(&checkpoint.run_id)?;
+        let name = Self::entry_name(&checkpoint.run_id)?;
         let bytes = serde_json::to_vec_pretty(checkpoint)?;
-        atomic_write(&path, &bytes)
+        dirfd::write_file_atomic(&self.dir, &name, &bytes, 0o600)?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -273,23 +298,106 @@ impl WorkflowStore {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "checkpoint".to_string());
-    let tmp = parent.join(format!(".{stem}.tmp-{}", std::process::id()));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 fn rfc3339_now() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn workflow_store_refuses_symlinks_hardlinks_and_predictable_tmp_hijack() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir(&outside_dir).unwrap();
+        let outside_secret = dir.path().join("secret.txt");
+        fs::write(&outside_secret, "DO_NOT_OVERWRITE").unwrap();
+
+        // 1. Symlinked store root must be refused.
+        let root_link = dir.path().join("store-link");
+        symlink(&outside_dir, &root_link).unwrap();
+        assert!(
+            WorkflowStore::open(root_link).is_err(),
+            "symlinked checkpoint root must be refused"
+        );
+
+        let store_dir = dir.path().join("store");
+        let store = WorkflowStore::open(store_dir.clone()).unwrap();
+        assert_eq!(
+            fs::metadata(&store_dir).unwrap().permissions().mode() & 0o077,
+            0,
+            "checkpoint store directory must be owner-only (0700)"
+        );
+
+        // 2. Pre-planted symlink at predictable tmp name `.run1.json.tmp-<pid>` must NOT be
+        //    followed or overwrite the target file.
+        let predicted_tmp = store_dir.join(format!(".run1.json.tmp-{}", std::process::id()));
+        symlink(&outside_secret, &predicted_tmp).unwrap();
+        let cp = WorkflowCheckpoint::new("run1".into(), "wf".into(), "start".into());
+        store
+            .save(&cp)
+            .expect("save should use unique O_EXCL temp name");
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_OVERWRITE",
+            "predictable tmp symlink must not be followed"
+        );
+        assert_eq!(
+            fs::metadata(store_dir.join("run1.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0,
+            "checkpoint file must be owner-only (0600)"
+        );
+
+        // 3. Symlinked checkpoint file must be refused on both load and save.
+        symlink(&outside_secret, store_dir.join("sym-run.json")).unwrap();
+        let sym_cp = WorkflowCheckpoint::new("sym-run".into(), "wf".into(), "start".into());
+        assert!(
+            store.load("sym-run").is_err(),
+            "load must refuse symlink checkpoint"
+        );
+        assert!(
+            store.save(&sym_cp).is_err(),
+            "save must refuse symlink checkpoint"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_OVERWRITE"
+        );
+
+        // 4. Dangling symlink must return Io error, not NotFound.
+        symlink(
+            dir.path().join("nonexistent-target"),
+            store_dir.join("dangling.json"),
+        )
+        .unwrap();
+        assert!(
+            matches!(store.load("dangling"), Err(CheckpointError::Io(_))),
+            "dangling symlink must fail as Io error, not NotFound"
+        );
+
+        // 5. Hardlinked checkpoint file must be refused on both load and save.
+        fs::hard_link(&outside_secret, store_dir.join("hl-run.json")).unwrap();
+        let hl_cp = WorkflowCheckpoint::new("hl-run".into(), "wf".into(), "start".into());
+        assert!(
+            store.load("hl-run").is_err(),
+            "load must refuse hardlinked checkpoint"
+        );
+        assert!(
+            store.save(&hl_cp).is_err(),
+            "save must refuse hardlinked checkpoint"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_OVERWRITE"
+        );
+    }
 }

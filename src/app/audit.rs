@@ -18,8 +18,8 @@ use clap::{Args, Subcommand};
 use serde_json::Value;
 
 use bee::audit::{
-    fold_ledger_report, report_from_view, write_report, AuditCoverage, AuditReport,
-    DEFAULT_REPORT_DIR, EMBEDDED_WORKFLOW,
+    fold_ledger_report, report_from_view, write_report, write_workflow_report, AuditCoverage,
+    AuditReport, DEFAULT_REPORT_DIR, EMBEDDED_WORKFLOW,
 };
 use bee::findings::{fold, Ledger};
 use bee::safe_text::safe_line;
@@ -159,7 +159,10 @@ fn report_cmd(args: AuditReportArgs) -> ExitCode {
         .out
         .unwrap_or_else(|| PathBuf::from(DEFAULT_REPORT_DIR));
     if let Err(e) = write_report(&out_dir, &report) {
-        eprintln!("{CMD}: cannot write report to {}: {e}", out_dir.display());
+        eprintln!(
+            "{CMD}: cannot write report to {}: {e}",
+            safe_line(&out_dir.display().to_string())
+        );
         return ExitCode::from(EX_IOERR);
     }
     print_summary(&report, &out_dir, args.json);
@@ -182,9 +185,18 @@ fn print_summary(report: &AuditReport, out_dir: &std::path::Path, json: bool) {
         report.counts.source_supported,
         report.counts.asserted
     );
-    println!("report: {}", out_dir.join("audit-report.md").display());
-    println!("json: {}", out_dir.join("audit-report.json").display());
-    println!("sarif: {}", out_dir.join("audit.sarif").display());
+    println!(
+        "report: {}",
+        safe_line(&out_dir.join("audit-report.md").display().to_string())
+    );
+    println!(
+        "json: {}",
+        safe_line(&out_dir.join("audit-report.json").display().to_string())
+    );
+    println!(
+        "sarif: {}",
+        safe_line(&out_dir.join("audit.sarif").display().to_string())
+    );
 }
 
 async fn run_audit(args: AuditRunArgs) -> ExitCode {
@@ -468,15 +480,19 @@ async fn run_audit(args: AuditRunArgs) -> ExitCode {
         Some(p) => workdir.join(p),
         None => workdir.join(DEFAULT_REPORT_DIR),
     };
-    if let Err(e) = std::fs::create_dir_all(&report_dir) {
+    let workflow_json = match serde_json::to_string_pretty(&report) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{CMD}: workflow json error: {e}");
+            return ExitCode::from(EX_SOFTWARE);
+        }
+    };
+    if let Err(e) = write_workflow_report(&report_dir, workflow_json.as_bytes()) {
         eprintln!(
-            "{CMD}: cannot create report dir {}: {e}",
-            report_dir.display()
+            "{CMD}: cannot write workflow report to {}: {e}",
+            safe_line(&report_dir.display().to_string())
         );
         return ExitCode::from(EX_IOERR);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&report) {
-        let _ = std::fs::write(report_dir.join("workflow.json"), json);
     }
 
     let final_out = report.outputs.get("report");
@@ -517,7 +533,7 @@ async fn run_audit(args: AuditRunArgs) -> ExitCode {
     if let Err(e) = write_report(&report_dir, &audit_report) {
         eprintln!(
             "{CMD}: cannot write report to {}: {e}",
-            report_dir.display()
+            safe_line(&report_dir.display().to_string())
         );
         return ExitCode::from(EX_IOERR);
     }

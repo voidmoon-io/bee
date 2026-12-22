@@ -427,7 +427,7 @@ fn open_skill_md_at(
     expected_identity: Option<SkillFileIdentity>,
 ) -> std::io::Result<(String, Option<SkillFileIdentity>)> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
@@ -456,21 +456,17 @@ fn open_skill_md_at(
     // SAFETY: `raw_dir_fd` is a newly opened, valid file descriptor owned exclusively here.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
 
-    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    // SAFETY: `dir_fd` is a valid open directory descriptor and `c"SKILL.md"` is NUL-terminated.
-    let raw_file_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c"SKILL.md".as_ptr(), file_flags) };
-    if raw_file_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing symlinked SKILL.md in {}", dir.display()),
-            ));
-        }
-        return Err(err);
-    }
-    // SAFETY: `raw_file_fd` is a newly opened, valid file descriptor owned exclusively here.
-    let file = unsafe { std::fs::File::from_raw_fd(raw_file_fd) };
+    let file =
+        match crate::dirfd::openat(&dir_fd, c"SKILL.md", libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlinked SKILL.md in {}", dir.display()),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
 
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {

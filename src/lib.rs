@@ -35,6 +35,9 @@ pub mod concurrent;
 pub mod config;
 pub mod credits;
 pub mod delegate;
+// Shared Unix descriptor-relative (`*at`) and `flock` wrappers.
+#[cfg(unix)]
+pub(crate) mod dirfd;
 // Context budget and compaction for long runs (025-long-run-resilience).
 pub mod context;
 // The shared in-scope file worker behind `read_file` and `edit_file`.

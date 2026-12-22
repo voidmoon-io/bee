@@ -1,12 +1,12 @@
 //! Descriptor-relative extraction of verified Git objects. Runs only in the scoped source worker.
 
 use super::{commit_id, err, object, SourcePin};
+use crate::dirfd;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
@@ -19,29 +19,9 @@ pub struct Materialization {
     pub manifest_sha256: String,
 }
 
-fn open_at(parent: &File, name: &CStr, flags: i32, mode: u32) -> Result<File, String> {
-    // SAFETY: parent descriptor and nul-terminated name remain live during openat.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    // SAFETY: openat returned a newly owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
 fn directory(parent: &File, name: &CStr) -> Result<File, String> {
-    // SAFETY: valid parent descriptor and child name; existing entries are always refused.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+    dirfd::mkdirat(parent, name, 0o700).map_err(err)?;
+    dirfd::open_dir(parent, name).map_err(err)
 }
 
 struct Budget {
@@ -107,12 +87,13 @@ fn extract(
             if budget.bytes > 64 * 1024 * 1024 {
                 return Err("snapshot exceeds 64 MiB object budget".into());
             }
-            let mut file = open_at(
+            let mut file = dirfd::openat(
                 dir,
                 &c_name,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
                 if mode == "exe" { 0o700 } else { 0o600 },
-            )?;
+            )
+            .map_err(err)?;
             file.write_all(&blob.data).map_err(err)?;
             budget.files += 1;
             // JSON lines preserve path/mode/content identity without ambiguity.
@@ -141,12 +122,8 @@ pub(super) fn materialize(pin: SourcePin, destination: &Path) -> Result<Material
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                parent = open_at(
-                    &parent,
-                    &CString::new(name.as_bytes()).map_err(err)?,
-                    libc::O_RDONLY | libc::O_DIRECTORY,
-                    0,
-                )?;
+                parent = dirfd::open_dir(&parent, &CString::new(name.as_bytes()).map_err(err)?)
+                    .map_err(err)?;
             }
             _ => return Err("snapshot destination is not normalized".into()),
         }

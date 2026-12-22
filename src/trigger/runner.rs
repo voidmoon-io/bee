@@ -465,11 +465,7 @@ impl Drop for TickLock {
     /// the next tick would wrongly find it busy.
     fn drop(&mut self) {
         #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: `file` is an open descriptor owned by this guard.
-            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
+        crate::dirfd::flock_unlock(&self.file);
         #[cfg(not(unix))]
         let _ = &self.file;
     }
@@ -508,25 +504,11 @@ pub fn try_lock_tick_at(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::io::AsRawFd;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        loop {
-            // SAFETY: `file` is an open descriptor owned by this function.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => return Ok(None),
-                _ => {
-                    return Err(format!(
-                        "cannot lock trigger state '{}': {err}",
-                        path.display()
-                    ))
-                }
-            }
+        if !crate::dirfd::try_flock_exclusive(&file)
+            .map_err(|err| format!("cannot lock trigger state '{}': {err}", path.display()))?
+        {
+            return Ok(None);
         }
     }
     // A wake marker left by the previous holder outlives it: carry it over until a tick has

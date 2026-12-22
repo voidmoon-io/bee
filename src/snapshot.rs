@@ -1244,8 +1244,8 @@ fn unique_temp_filename() -> Result<String, SnapshotError> {
 #[cfg(unix)]
 mod unix_fs {
     use super::*;
-    use std::ffi::{CStr, CString};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use crate::dirfd::{self, fstatat_nofollow, is_symlink_open_err, is_symlink_stat};
+    use std::ffi::CString;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     pub(super) fn open_root_dir(canonical_root: &Path) -> Result<fs::File, SnapshotError> {
@@ -1269,65 +1269,8 @@ mod unix_fs {
         })
     }
 
-    fn openat_raw(
-        dir: &fs::File,
-        name: &CStr,
-        flags: libc::c_int,
-        mode: libc::c_uint,
-    ) -> io::Result<fs::File> {
-        // SAFETY: `dir` owns a live directory descriptor, `name` is a valid NUL-terminated C
-        // string, and `mode` is supplied for any `O_CREAT` call.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a fresh file descriptor owned exclusively here.
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
-    }
-
-    fn fstatat_nofollow(dir: &fs::File, name: &CStr) -> io::Result<libc::stat> {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `dir` is a live directory descriptor, `name` is NUL-terminated, and `st` is
-        // valid writable storage for `libc::stat`.
-        let rc = unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fstatat` succeeded and initialized `st`.
-        Ok(unsafe { st.assume_init() })
-    }
-
-    fn is_symlink_stat(st: &libc::stat) -> bool {
-        (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
-    }
-
     fn is_reg_stat(st: &libc::stat) -> bool {
         (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-    }
-
-    fn is_symlink_open_err(dir: &fs::File, name: &CStr, err: &io::Error) -> bool {
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return true;
-        }
-        // Linux returns ENOTDIR (not ELOOP) when O_DIRECTORY | O_NOFOLLOW encounters a symlink.
-        if err.raw_os_error() == Some(libc::ENOTDIR) {
-            return fstatat_nofollow(dir, name).is_ok_and(|st| is_symlink_stat(&st));
-        }
-        false
     }
 
     pub(super) fn open_dir_component(
@@ -1336,7 +1279,7 @@ mod unix_fs {
         display: &str,
     ) -> Result<Option<fs::File>, SnapshotError> {
         let c_name = component_cstr(name, display)?;
-        match openat_raw(parent, &c_name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        match dirfd::open_dir(parent, &c_name) {
             Ok(dir) => Ok(Some(dir)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) if is_symlink_open_err(parent, &c_name, &e) => {
@@ -1353,30 +1296,13 @@ mod unix_fs {
         display: &str,
     ) -> Result<fs::File, SnapshotError> {
         let c_name = component_cstr(name, display)?;
-        match openat_raw(parent, &c_name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-            Ok(dir) => Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // SAFETY: `parent` is a live directory descriptor and `c_name` is NUL-terminated.
-                let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), mode) };
-                if rc != 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(SnapshotError::Io(err));
-                    }
-                }
-                match openat_raw(parent, &c_name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-                    Ok(dir) => Ok(dir),
-                    Err(err) if is_symlink_open_err(parent, &c_name, &err) => {
-                        Err(SnapshotError::SymlinkEscape(display.to_string()))
-                    }
-                    Err(err) => Err(SnapshotError::Io(err)),
-                }
+        dirfd::ensure_dir(parent, &c_name, mode).map_err(|err| {
+            if is_symlink_open_err(parent, &c_name, &err) {
+                SnapshotError::SymlinkEscape(display.to_string())
+            } else {
+                SnapshotError::Io(err)
             }
-            Err(e) if is_symlink_open_err(parent, &c_name, &e) => {
-                Err(SnapshotError::SymlinkEscape(display.to_string()))
-            }
-            Err(e) => Err(SnapshotError::Io(e)),
-        }
+        })
     }
 
     pub(super) fn open_store_subdir(
@@ -1439,7 +1365,7 @@ mod unix_fs {
         display: &str,
     ) -> Result<Option<fs::File>, SnapshotError> {
         let c_name = component_cstr(name, display)?;
-        let file = match openat_raw(dir, &c_name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+        let file = match dirfd::openat(dir, &c_name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) if is_symlink_open_err(dir, &c_name, &e) => {
@@ -1555,7 +1481,7 @@ mod unix_fs {
         for _ in 0..8 {
             let tmp_str = unique_temp_filename()?;
             let c_tmp = component_cstr(&tmp_str, display)?;
-            match openat_raw(
+            match dirfd::openat(
                 parent,
                 &c_tmp,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
@@ -1595,28 +1521,12 @@ mod unix_fs {
                 }
             }
 
-            // SAFETY: `parent` is a live directory descriptor and both names are valid
-            // NUL-terminated relative filenames within `parent`.
-            let rc = unsafe {
-                libc::renameat(
-                    parent.as_raw_fd(),
-                    c_tmp.as_ptr(),
-                    parent.as_raw_fd(),
-                    c_name.as_ptr(),
-                )
-            };
-            if rc != 0 {
-                return Err(SnapshotError::Io(io::Error::last_os_error()));
-            }
+            dirfd::renameat(parent, &c_tmp, parent, &c_name)?;
             Ok(())
         })();
 
         if result.is_err() {
-            // SAFETY: best-effort cleanup of the unique temporary file created above inside
-            // `parent`.
-            unsafe {
-                libc::unlinkat(parent.as_raw_fd(), c_tmp.as_ptr(), 0);
-            }
+            let _ = dirfd::unlinkat(parent, &c_tmp, 0);
         }
         result
     }
@@ -1652,25 +1562,16 @@ mod unix_fs {
             Ok(_) => {}
         }
 
-        // SAFETY: `cur` is a verified parent directory descriptor and `c_leaf` is a validated
-        // regular file name within `cur`.
-        let rc = unsafe { libc::unlinkat(cur.as_raw_fd(), c_leaf.as_ptr(), 0) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                return Err(SnapshotError::Io(err));
-            }
+        match dirfd::unlinkat(&cur, &c_leaf, 0) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(SnapshotError::Io(err)),
         }
         drop(cur);
 
         // Prune now-empty ancestor directories strictly via their parent directory descriptors.
         while let Some((grandparent, c_dir)) = chain.pop() {
-            // SAFETY: `grandparent` is a verified ancestor directory descriptor and `c_dir` is the
-            // child directory name just emptied.
-            let rc = unsafe {
-                libc::unlinkat(grandparent.as_raw_fd(), c_dir.as_ptr(), libc::AT_REMOVEDIR)
-            };
-            if rc != 0 {
+            if dirfd::unlinkat(&grandparent, &c_dir, libc::AT_REMOVEDIR).is_err() {
                 break;
             }
         }

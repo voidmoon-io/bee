@@ -22,10 +22,11 @@
 //! the credential file and in this process's memory, and every type here that holds one redacts it
 //! from `Debug`.
 
+use crate::dirfd;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -177,27 +178,16 @@ fn io_err(kind: io::ErrorKind, msg: impl Into<String>) -> io::Error {
 }
 
 fn openat(dir: &File, name: &CString, flags: i32, mode: libc::c_uint) -> io::Result<File> {
-    // SAFETY: a live directory descriptor, a valid C string, and a mode for O_CREAT.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode,
-        )
-    };
-    if fd < 0 {
-        let e = io::Error::last_os_error();
+    dirfd::openat(dir, name, flags, mode).map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {
-            return Err(io_err(
+            io_err(
                 io::ErrorKind::InvalidInput,
                 format!("refusing to follow a symlink at {}", name.to_string_lossy()),
-            ));
+            )
+        } else {
+            e
         }
-        return Err(e);
-    }
-    // SAFETY: openat returned a new descriptor owned here.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    })
 }
 
 fn euid() -> u32 {
@@ -277,16 +267,8 @@ impl AuthStore {
                 return Err(io::Error::last_os_error());
             }
         }
-        loop {
-            // SAFETY: live descriptor; LOCK_EX blocks until the advisory lock is acquired.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(ServerLock { _file: file });
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
+        dirfd::flock_exclusive(&file)?;
+        Ok(ServerLock { _file: file })
     }
 
     /// Open the credential directory itself without following a symlink at it, creating it (0700)
@@ -316,12 +298,10 @@ impl AuthStore {
                 if !create {
                     return Ok(None);
                 }
-                // SAFETY: a live parent descriptor and a valid child name.
-                if unsafe { libc::mkdirat(parent_dir.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(e);
-                    }
+                match dirfd::mkdirat(&parent_dir, &leaf, 0o700) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
                 }
                 openat(&parent_dir, &leaf, flags, 0)?
             }
@@ -423,19 +403,7 @@ impl AuthStore {
         let dir = self
             .open_dir(true)?
             .ok_or_else(|| io_err(io::ErrorKind::NotFound, "credential directory missing"))?;
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: a live directory descriptor, a valid name, and a stat buffer to fill.
-        let rc = unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc == 0 {
-            // SAFETY: fstatat succeeded, so the buffer is initialised.
-            let st = unsafe { st.assume_init() };
+        if let Ok(st) = dirfd::fstatat_nofollow(&dir, &name) {
             if st.st_mode & libc::S_IFMT != libc::S_IFREG {
                 return Err(io_err(
                     io::ErrorKind::InvalidInput,
@@ -480,25 +448,11 @@ impl AuthStore {
             }
             file.write_all(&bytes)?;
             file.sync_all()?;
-            // SAFETY: both names are relative to the same live directory descriptor.
-            if unsafe {
-                libc::renameat(
-                    dir.as_raw_fd(),
-                    temp_name.as_ptr(),
-                    dir.as_raw_fd(),
-                    name.as_ptr(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            dirfd::renameat(&dir, &temp_name, &dir, &name)?;
             dir.sync_all()
         })();
         if result.is_err() {
-            // SAFETY: removes only the exclusive temporary this call created.
-            unsafe {
-                libc::unlinkat(dir.as_raw_fd(), temp_name.as_ptr(), 0);
-            }
+            let _ = dirfd::unlinkat(&dir, &temp_name, 0);
         }
         result
     }
@@ -509,13 +463,10 @@ impl AuthStore {
         let Some(dir) = self.open_dir(false)? else {
             return Ok(false);
         };
-        // SAFETY: a live directory descriptor and a valid name; unlinkat never follows a symlink.
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::NotFound {
-                return Ok(false);
-            }
-            return Err(e);
+        match dirfd::unlinkat(&dir, &name, 0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         }
         dir.sync_all()?;
         Ok(true)

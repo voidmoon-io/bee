@@ -17,17 +17,17 @@ use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::siem_config::{
-    parse_http_endpoint_host_port, LogParserKind, SiemBackendConfig, SiemSourceConfig,
-};
+use crate::siem_config::{LogParserKind, SiemBackendConfig, SiemSourceConfig};
 
 use super::control::ResolvedAuth;
 use super::regex_dialect::{rust_regex_to_re2_full_match, rust_regex_to_re2_search};
 use super::{
-    parse_cidr, parse_finite_f64, parse_in_values, regex_matches_empty, yaml_quote, AlertRecord,
+    build_siem_http_client, parse_cidr, parse_finite_f64, parse_in_values,
+    read_bounded_response_body, regex_matches_empty, same_http_origin, yaml_quote, AlertRecord,
     BackendCapabilities, CouldNotRunKind, DeployedRule, DetectionRule, ExportedRule,
     FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow,
     QueryWindow, RuleExportRequest, RuleExpr, TelemetryBackend, TelemetryError,
+    MAX_SIEM_RESPONSE_BYTES,
 };
 
 /// Maximum error body snippet included in a `Failed` diagnostic (bytes).
@@ -74,13 +74,9 @@ impl LokiBackend {
     ) -> Result<Self, String> {
         let name = name.into();
         config.validate(&name)?;
-        // Never follow redirects: prevents credential forwarding or egress drift outside the
-        // configured backend host.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("failed to build Loki HTTP client: {e}"))?;
+        // Never honor ambient proxies or follow redirects: prevents credential forwarding or
+        // egress drift outside the configured backend host.
+        let client = build_siem_http_client(config.timeout_secs, "Loki")?;
         let endpoint = config.endpoint.trim().trim_end_matches('/').to_string();
         let alertmanager_url = config
             .alertmanager_url
@@ -221,13 +217,7 @@ impl TelemetryBackend for LokiBackend {
         })?;
 
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            if e.is_timeout() {
-                TelemetryError::timed_out(format!("reading Loki response timed out: {e}"))
-            } else {
-                TelemetryError::unreachable(format!("reading Loki response failed: {e}"))
-            }
-        })?;
+        let body_bytes = read_bounded_response_body(resp, MAX_SIEM_RESPONSE_BYTES, "Loki").await?;
 
         if !status.is_success() {
             return Err(map_http_status("Loki", status.as_u16(), &body_bytes));
@@ -277,13 +267,8 @@ impl TelemetryBackend for LokiBackend {
             }
         })?;
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            if e.is_timeout() {
-                TelemetryError::timed_out(format!("reading Loki Ruler response timed out: {e}"))
-            } else {
-                TelemetryError::unreachable(format!("reading Loki Ruler response failed: {e}"))
-            }
-        })?;
+        let body_bytes =
+            read_bounded_response_body(resp, MAX_SIEM_RESPONSE_BYTES, "Loki Ruler").await?;
         if status.as_u16() == 404 {
             let txt = String::from_utf8_lossy(&body_bytes).to_ascii_lowercase();
             if txt.contains("no rule groups") {
@@ -344,11 +329,10 @@ impl TelemetryBackend for LokiBackend {
         };
 
         let url = format!("{am_url}/api/v2/alerts");
-        // Only attach backend auth credentials if Alertmanager shares the same host:port as Loki
-        // (prevents forwarding Loki tokens to an unrelated host).
-        let same_origin = parse_http_endpoint_host_port(&self.endpoint).ok()
-            == parse_http_endpoint_host_port(am_url).ok();
-        let req = if same_origin {
+        // Only attach backend auth credentials if Alertmanager shares the exact same HTTP(S)
+        // origin (scheme, host, and port) as Loki, preventing credential forwarding to an
+        // unrelated host or scheme downgrade from HTTPS to cleartext HTTP.
+        let req = if same_http_origin(&self.endpoint, am_url) {
             self.apply_auth(self.client.get(&url))
         } else {
             self.client.get(&url)
@@ -362,13 +346,8 @@ impl TelemetryBackend for LokiBackend {
             }
         })?;
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            if e.is_timeout() {
-                TelemetryError::timed_out(format!("reading Alertmanager response timed out: {e}"))
-            } else {
-                TelemetryError::unreachable(format!("reading Alertmanager response failed: {e}"))
-            }
-        })?;
+        let body_bytes =
+            read_bounded_response_body(resp, MAX_SIEM_RESPONSE_BYTES, "Alertmanager").await?;
         if !status.is_success() {
             return Err(map_http_status(
                 "Alertmanager",

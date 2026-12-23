@@ -155,3 +155,107 @@ pub async fn execute_checked(
     let native = query.to_native();
     TelemetryOutcome::from(backend.query(&native, &query.window, query.limit).await)
 }
+
+/// Hard upper bound on a single HTTP response body buffered from a SIEM backend (16 MiB, matching
+/// [`control::MAX_CONTROL_LINE_BYTES`]).
+pub const MAX_SIEM_RESPONSE_BYTES: usize = control::MAX_CONTROL_LINE_BYTES;
+
+/// Upper bound on TCP + TLS connect time for SIEM backend HTTP clients.
+const SIEM_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Build a hardened HTTP client for a SIEM telemetry backend.
+///
+/// Always disables ambient proxy environment variables (`.no_proxy()`), disables HTTP redirects
+/// (`.redirect(Policy::none())`), and bounds both connection setup and overall request duration so
+/// backend credentials can never be diverted to an ambient proxy or redirect target.
+pub(crate) fn build_siem_http_client(
+    timeout_secs: u64,
+    backend_label: &str,
+) -> Result<reqwest::Client, String> {
+    let total = timeout_secs.max(1);
+    let connect = total.min(SIEM_CONNECT_TIMEOUT_SECS);
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(connect))
+        .timeout(Duration::from_secs(total))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build {backend_label} HTTP client: {e}"))
+}
+
+/// Whether two HTTP(S) endpoint URLs share the exact same `(scheme, host, port)` origin.
+///
+/// Fails closed (`false`) on any parse failure, non-HTTP(S) scheme, or scheme mismatch (preventing
+/// HTTPS credentials from being downgraded onto a cleartext HTTP endpoint on the same host:port).
+pub(crate) fn same_http_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    matches!(ua.scheme(), "http" | "https") && crate::mcp::policy::same_origin(&ua, &ub)
+}
+
+/// Read an HTTP response body from a SIEM backend up to `max_bytes`, rejecting oversized responses
+/// fail-closed both from `Content-Length` headers and during chunked streaming.
+pub(crate) async fn read_bounded_response_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, TelemetryError> {
+    if let Some(declared) = resp.content_length() {
+        if declared > max_bytes as u64 {
+            return Err(TelemetryError::failed(format!(
+                "{label} response ({declared} bytes) exceeds maximum response size ({max_bytes} bytes)"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            TelemetryError::timed_out(format!("reading {label} response timed out: {e}"))
+        } else {
+            TelemetryError::unreachable(format!("reading {label} response failed: {e}"))
+        }
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(TelemetryError::failed(format!(
+                "{label} response exceeds maximum response size ({max_bytes} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_http_origin;
+
+    #[test]
+    fn same_http_origin_requires_matching_scheme_host_and_port_and_fails_closed() {
+        assert!(same_http_origin(
+            "https://loki.example:443/loki",
+            "https://LOKI.EXAMPLE./alerts"
+        ));
+        assert!(same_http_origin(
+            "http://127.0.0.1:3100",
+            "http://127.0.0.1:3100/api"
+        ));
+        assert!(
+            !same_http_origin("https://127.0.0.1:3100", "http://127.0.0.1:3100"),
+            "scheme downgrade must not match"
+        );
+        assert!(
+            !same_http_origin("http://127.0.0.1:3100", "http://127.0.0.1:9093"),
+            "port mismatch must not match"
+        );
+        assert!(
+            !same_http_origin("not-a-url", "not-a-url"),
+            "unparseable URLs must fail closed"
+        );
+    }
+}

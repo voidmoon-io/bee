@@ -67,8 +67,8 @@ where
     };
     let init = match serde_json::from_str::<ToWorker>(&first_line) {
         Ok(ToWorker::Init { backends }) => backends,
-        Ok(other) => {
-            let msg = format!("expected init frame first, got {other:?}");
+        Ok(_) => {
+            let msg = "expected init frame first".to_string();
             write_frame(
                 &mut writer,
                 &FromWorker::InitError {
@@ -79,7 +79,13 @@ where
             return Err(msg);
         }
         Err(e) => {
-            let msg = format!("malformed init frame: {e}");
+            // serde_json's error text can quote raw tokens from the input; the init frame carries
+            // plaintext SIEM credentials, so report only line and column.
+            let msg = format!(
+                "malformed init frame at line {} column {}",
+                e.line(),
+                e.column()
+            );
             write_frame(
                 &mut writer,
                 &FromWorker::InitError {
@@ -126,7 +132,12 @@ where
         let req: ToWorker = match serde_json::from_str(&line) {
             Ok(req) => req,
             Err(e) => {
-                return Err(format!("malformed control frame: {e}"));
+                // Report only line/column so malformed control frames cannot echo raw input.
+                return Err(format!(
+                    "malformed control frame at line {} column {}",
+                    e.line(),
+                    e.column()
+                ));
             }
         };
         match req {

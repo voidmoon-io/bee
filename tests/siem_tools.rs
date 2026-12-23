@@ -803,3 +803,162 @@ fn metrics_steps_classifies_all_siem_tools_as_analysis() {
         assert_eq!(classify(name), StepClass::Analysis, "tool {name}");
     }
 }
+
+#[tokio::test]
+async fn sqlite_observation_store_rejects_symlinks_hardlinks_fifos_and_oversized_blobs() {
+    use bee::siem::{JoinMeta, Observation, QueryWindow, TypedQuery};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Symlinked store root directory must be refused without touching the target directory.
+    let outside_dir = tmp.path().join("outside-dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    let linked_root = tmp.path().join("linked-siem");
+    symlink(&outside_dir, &linked_root).unwrap();
+    assert!(
+        SqliteObservationStore::open(&linked_root).is_err(),
+        "symlinked observation store root must be refused"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside_dir).unwrap().count(),
+        0,
+        "symlink target directory must remain untouched"
+    );
+
+    // 2. Symlinked index.sqlite inside store root must be refused without touching victim file.
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, b"UNTOUCHED").unwrap();
+    let db_link_root = tmp.path().join("db-link-siem");
+    std::fs::create_dir(&db_link_root).unwrap();
+    symlink(&victim, db_link_root.join("index.sqlite")).unwrap();
+    assert!(
+        SqliteObservationStore::open(&db_link_root).is_err(),
+        "symlinked index.sqlite must be refused"
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+    // 3. Valid store: test blob read/write hardening against symlinks, hardlinks, FIFOs, oversize.
+    let store_root = tmp.path().join("real-siem");
+    let store = SqliteObservationStore::open(&store_root).unwrap();
+
+    let make_obs = |id: &str, msg: &str| Observation {
+        id: ObservationId::new(id).unwrap(),
+        session_id: "sess-harden".into(),
+        engagement_id: None,
+        call_id: "call-1".into(),
+        action_receipt_id: None,
+        backend: "loki".into(),
+        source: "app".into(),
+        query: TypedQuery {
+            source: "app".into(),
+            backend: "loki".into(),
+            window: QueryWindow::from_rfc3339("2026-04-12T10:00:00Z", "2026-04-12T10:10:00Z")
+                .unwrap(),
+            filters: vec![],
+            limit: 10,
+        },
+        rows: vec![QueryRow {
+            timestamp: "2026-04-12T10:05:00Z".into(),
+            source: "app".into(),
+            raw_line: msg.into(),
+            fields: BTreeMap::new(),
+        }],
+        truncated: false,
+        bytes_scanned: 64,
+        join: JoinMeta::default(),
+        links: vec![],
+        created_at: "2026-04-12T10:06:00Z".into(),
+    };
+
+    let obs = make_obs("O0000001-1", "hello-blob");
+    store.put_observation(obs.clone()).await.unwrap();
+    assert!(store.get_observation(&obs.id).await.unwrap().is_some());
+
+    // Locate the written blob path under blobs/<aa>/<sha>.
+    let blobs_root = store_root.join("blobs");
+    let bucket_entry = std::fs::read_dir(&blobs_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let blob_entry = std::fs::read_dir(bucket_entry.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let blob_path = blob_entry.path();
+    let original_bytes = std::fs::read(&blob_path).unwrap();
+
+    // 3a. Replace blob with a symlink to an external file holding identical bytes (so even a
+    //     digest check would pass if symlink were followed).
+    let ext_copy = tmp.path().join("external-copy.json");
+    std::fs::write(&ext_copy, &original_bytes).unwrap();
+    std::fs::remove_file(&blob_path).unwrap();
+    symlink(&ext_copy, &blob_path).unwrap();
+    assert!(
+        store.get_observation(&obs.id).await.is_err(),
+        "symlinked observation blob must be refused even when digest matches"
+    );
+
+    // 3b. Replace blob with a hardlink (nlink == 2) to the external file.
+    std::fs::remove_file(&blob_path).unwrap();
+    std::fs::hard_link(&ext_copy, &blob_path).unwrap();
+    assert!(
+        store.get_observation(&obs.id).await.is_err(),
+        "hardlinked observation blob must be refused"
+    );
+
+    // 3c. Replace blob with a FIFO — must fail immediately without hanging.
+    std::fs::remove_file(&blob_path).unwrap();
+    let fifo_cstr = CString::new(blob_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo_cstr` is a valid NUL-terminated path passed to `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+    let fifo_res = tokio::time::timeout(Duration::from_secs(2), store.get_observation(&obs.id))
+        .await
+        .expect("reading a FIFO observation blob must not hang");
+    assert!(fifo_res.is_err(), "FIFO observation blob must be refused");
+
+    // 3d. Replace blob with an oversized file (> 16 MiB).
+    std::fs::remove_file(&blob_path).unwrap();
+    {
+        let f = std::fs::File::create(&blob_path).unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+    }
+    let big_res = store.get_observation(&obs.id).await;
+    assert!(
+        big_res.is_err(),
+        "oversized observation blob must be refused"
+    );
+
+    // Restore original blob and remove external file before next check.
+    std::fs::write(&blob_path, &original_bytes).unwrap();
+
+    // 4. Symlinked blob bucket directory must be refused on put_observation.
+    let obs2 = make_obs("O0000001-2", "second-blob-for-bucket-escape");
+    let rows_bytes = serde_json::to_vec(&obs2.rows).unwrap();
+    let sha2 = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&rows_bytes))
+    };
+    let bucket2 = &sha2[..2];
+    let bucket2_path = blobs_root.join(bucket2);
+    if bucket2_path.exists() {
+        std::fs::remove_dir_all(&bucket2_path).unwrap();
+    }
+    let escape_dir = tmp.path().join("escape-bucket");
+    std::fs::create_dir(&escape_dir).unwrap();
+    symlink(&escape_dir, &bucket2_path).unwrap();
+    assert!(
+        store.put_observation(obs2).await.is_err(),
+        "put_observation must refuse a symlinked blob bucket directory"
+    );
+    assert_eq!(
+        std::fs::read_dir(&escape_dir).unwrap().count(),
+        0,
+        "symlinked bucket target must remain untouched"
+    );
+}

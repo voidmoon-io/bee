@@ -339,7 +339,7 @@ impl HooksConfig {
                 rules.push(compile_deny_rule(rule).map_err(|e| format!("hooks.deny[{i}]: {e}"))?);
             }
             out.push(Box::new(DenyRulesHook {
-                rules: Arc::new(rules),
+                rules: Arc::from(rules),
             }));
         }
         for (i, cmd) in self.commands.iter().enumerate() {
@@ -388,7 +388,7 @@ fn compile_deny_rule(rule: &DenyHookRule) -> Result<CompiledDenyRule, String> {
 
 /// Narrowing-only hook built from `[[hooks.deny]]`: can only return `Continue` or `Deny`.
 struct DenyRulesHook {
-    rules: Arc<Vec<CompiledDenyRule>>,
+    rules: Arc<[CompiledDenyRule]>,
 }
 
 #[async_trait::async_trait]

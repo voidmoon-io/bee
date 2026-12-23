@@ -490,10 +490,8 @@ pub fn procs_path_c(cgroup: &Path) -> io::Result<std::ffi::CString> {
 }
 
 /// Join the *current* process to a cgroup by writing `0` to `cgroup.procs`, using only raw
-/// open/write/close syscalls so it is safe to call from a `pre_exec` hook (between fork and exec).
-///
-/// # Safety
-/// Must be called in a context where issuing raw syscalls is sound (e.g. a `pre_exec` child).
+/// open/write/close syscalls so it is async-signal-safe and may be called from a `pre_exec` hook
+/// (between fork and exec).
 pub fn raw_join_self(procs_path: &std::ffi::CStr) -> io::Result<()> {
     // SAFETY: `open` is async-signal-safe and `procs_path` is a valid NUL-terminated path.
     let fd = unsafe { libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };

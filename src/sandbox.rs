@@ -1465,7 +1465,11 @@ impl Sandbox {
                 return Err(reason);
             }
         }
-        match &*self.cleanup_error().lock().expect("cleanup state") {
+        let guard = self
+            .cleanup_error()
+            .lock()
+            .map_err(|_| "cleanup state lock poisoned".to_string())?;
+        match &*guard {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }

@@ -761,7 +761,10 @@ fn set_config(
         return Err(format!("'{MODEL_CONFIG_ID}' takes a model id"));
     };
     let busy = || "a prompt is running in this session; change the model once it ends".to_string();
-    let running = slot.running.lock().expect("running");
+    let running = slot
+        .running
+        .lock()
+        .map_err(|_| "session running lock poisoned".to_string())?;
     if running.is_some() {
         return Err(busy());
     }

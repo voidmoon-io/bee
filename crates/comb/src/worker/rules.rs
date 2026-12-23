@@ -163,7 +163,10 @@ impl Rules {
             Some(r) => Some(regex::Regex::new(r).map_err(|e| e.to_string())?),
             None => None,
         };
-        let mut rules = self.rules.lock().expect("rules lock");
+        let mut rules = self
+            .rules
+            .lock()
+            .map_err(|_| "rules lock poisoned".to_string())?;
         if rules.iter().any(|r| r.spec.id == spec.id) {
             return Err(format!("rule {} already exists", spec.id));
         }
@@ -251,7 +254,11 @@ impl Rules {
     /// Deliver the model's decision. `Err` if there is no such held request (already decided, or
     /// auto-forwarded at its deadline), or if it was held by an earlier worker of this session.
     pub fn release(&self, hold_id: &str, decision: HoldDecision) -> Result<(), String> {
-        let tx = self.holds.lock().expect("holds lock").remove(hold_id);
+        let tx = self
+            .holds
+            .lock()
+            .map_err(|_| "holds lock poisoned".to_string())?
+            .remove(hold_id);
         let Some(tx) = tx else {
             return Err(match hold_number(hold_id) {
                 // Hold numbers start at 1: `H0` was never handed out by any worker.

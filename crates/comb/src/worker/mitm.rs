@@ -8,7 +8,7 @@
 //! recorded on every exchange.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -57,10 +57,16 @@ impl SessionCa {
         &self.cert_pem
     }
 
+    fn lock_leaves(&self) -> Result<MutexGuard<'_, HashMap<String, Arc<CertifiedKey>>>, String> {
+        self.leaves
+            .lock()
+            .map_err(|_| "leaf cache mutex poisoned".to_string())
+    }
+
     /// A leaf for `host` (DNS name or IP literal), minted once and cached.
     pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, String> {
         let key = bee_core::pattern::normalize_host(host);
-        if let Some(l) = self.leaves.lock().expect("leaf cache").get(&key) {
+        if let Some(l) = self.lock_leaves()?.get(&key) {
             return Ok(l.clone());
         }
         let leaf_key = KeyPair::generate().map_err(|e| format!("leaf key: {e}"))?;
@@ -90,10 +96,7 @@ impl SessionCa {
             vec![CertificateDer::from(cert.der().to_vec())],
             signing,
         ));
-        self.leaves
-            .lock()
-            .expect("leaf cache")
-            .insert(key, certified.clone());
+        self.lock_leaves()?.insert(key, certified.clone());
         Ok(certified)
     }
 

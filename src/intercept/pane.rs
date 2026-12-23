@@ -125,7 +125,10 @@ impl crate::repl::HttpPane for PaneSource {
             }
             None => "http pane filter cleared".to_string(),
         };
-        *self.filter.lock().expect("pane filter lock") = q.map(str::to_string);
+        *self
+            .filter
+            .lock()
+            .map_err(|_| "pane filter lock poisoned".to_string())? = q.map(str::to_string);
         // Force the next refresh to redraw.
         self.seen.store(u64::MAX, Ordering::Relaxed);
         Ok(msg)

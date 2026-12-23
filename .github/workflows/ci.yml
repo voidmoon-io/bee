@@ -93,7 +93,7 @@ jobs:
       - name: clippy (acp)
         run: mbx clippy --features acp,mcp,test-support --locked --all-targets -- -D warnings
       - name: clippy (production anti-slop lints)
-        run: mbx clippy --workspace --lib --bins --features full --locked -- -W clippy::unwrap_used -W clippy::redundant_clone -W clippy::panic_in_result_fn -D warnings
+        run: mbx clippy --workspace --lib --bins --features full --locked -- -W clippy::unwrap_used -W clippy::unwrap_in_result -W clippy::redundant_clone -W clippy::panic_in_result_fn -D warnings
       - name: rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: -D warnings

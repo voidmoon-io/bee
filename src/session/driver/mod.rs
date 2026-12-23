@@ -390,25 +390,22 @@ impl Session {
         }
         Ok(Some(report))
     }
+    fn current_submission(&self) -> Result<String, DriverError> {
+        self.current
+            .lock()
+            .map_err(|_| DriverError::Refused("session state lock poisoned".into()))?
+            .clone()
+            .ok_or_else(|| DriverError::Refused("no active submission".into()))
+    }
     pub fn steer(&self, text: String) -> Result<(), DriverError> {
         if text.len() > 16 * 1024 {
             return Err(DriverError::Refused("steering input exceeds 16 KiB".into()));
         }
-        let parent = self
-            .current
-            .lock()
-            .expect("current submission")
-            .clone()
-            .ok_or_else(|| DriverError::Refused("no active submission".into()))?;
+        let parent = self.current_submission()?;
         self.send(Input::Steering { parent, text })
     }
     pub fn cancel(&self) -> Result<(), DriverError> {
-        let parent = self
-            .current
-            .lock()
-            .expect("current submission")
-            .clone()
-            .ok_or_else(|| DriverError::Refused("no active submission".into()))?;
+        let parent = self.current_submission()?;
         self.send(Input::Cancel { parent })
     }
     fn send(&self, input: Input) -> Result<(), DriverError> {

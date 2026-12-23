@@ -215,7 +215,7 @@ impl ChatMessage {
         self.markdown_source()?;
         let stale = !matches!(&self.cache, Some((w, _)) if *w == width);
         if stale {
-            let source = self.markdown_source().expect("checked above");
+            let source = self.markdown_source()?;
             let lines = super::markdown::render(source, width);
             self.cache = Some((width, lines));
         }

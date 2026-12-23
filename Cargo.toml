@@ -81,6 +81,14 @@ exit = "warn"
 fallible_impl_from = "warn"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
+missing_safety_doc = "warn"
+unnecessary_safety_doc = "warn"
+mem_forget = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+empty_drop = "warn"
+lossy_float_literal = "warn"
+fn_to_numeric_cast_any = "warn"
 
 [profile.dev]
 # Keep file:line backtraces in workspace crates while dropping variable/type DWARF;

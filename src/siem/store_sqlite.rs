@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -198,6 +198,13 @@ impl SqliteObservationStore {
         &self.inner.root
     }
 
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.inner
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Io("sqlite observation store lock poisoned".into()))
+    }
+
     fn put_sync(&self, obs: Observation) -> Result<ObservationId, StoreError> {
         let rows_bytes = serde_json::to_vec(&obs.rows)
             .map_err(|e| StoreError::Corrupt(format!("serialize observation rows: {e}")))?;
@@ -209,7 +216,7 @@ impl SqliteObservationStore {
             .map_err(|e| StoreError::Corrupt(format!("serialize links: {e}")))?;
         let join_kind_str = join_kind_to_str(obs.join.kind);
 
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         let existing: Option<(String, String, String, u64)> = retry_busy(|| {
             conn.query_row(
                 "SELECT session_id, query_json, rows_blob_sha256, bytes_scanned \
@@ -280,7 +287,7 @@ impl SqliteObservationStore {
 
     fn get_sync(&self, id: &ObservationId) -> Result<Option<Observation>, StoreError> {
         let row_meta = {
-            let conn = self.inner.conn.lock().expect("sqlite observation store");
+            let conn = self.lock_conn()?;
             retry_busy(|| {
                 conn.query_row(
                     "SELECT id, session_id, engagement_id, call_id, action_receipt_id,
@@ -347,7 +354,7 @@ impl SqliteObservationStore {
     }
 
     fn list_sync(&self, filter: &ObservationFilter) -> Result<Vec<ObservationSummary>, StoreError> {
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, engagement_id, call_id, action_receipt_id,
@@ -445,7 +452,7 @@ impl SqliteObservationStore {
     }
 
     fn record_refusal_sync(&self, r: SiemRefusal) -> Result<(), StoreError> {
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         retry_busy(|| {
             conn.execute(
                 "INSERT OR IGNORE INTO refusals (
@@ -468,7 +475,7 @@ impl SqliteObservationStore {
     }
 
     fn list_refusals_sync(&self, session_id: Option<&str>) -> Result<Vec<SiemRefusal>, StoreError> {
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, call_id, backend, source, limit_name, detail, created_at
@@ -505,7 +512,7 @@ impl SqliteObservationStore {
             .map_err(|e| StoreError::Corrupt(format!("serialize control_observation_ids: {e}")))?;
         let report_json = serde_json::to_string(&r.report)
             .map_err(|e| StoreError::Corrupt(format!("serialize rule test report: {e}")))?;
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         retry_busy(|| {
             conn.execute(
                 "INSERT OR IGNORE INTO rule_tests (
@@ -538,7 +545,7 @@ impl SqliteObservationStore {
         session_id: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<RuleTestRecord>, StoreError> {
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, engagement_id, call_id, rule_id, source,
@@ -618,7 +625,7 @@ impl SqliteObservationStore {
             .map_err(|e| StoreError::Corrupt(format!("serialize mitre_techniques: {e}")))?;
         let assessment_json = serde_json::to_string(&r.assessment)
             .map_err(|e| StoreError::Corrupt(format!("serialize coverage assessment: {e}")))?;
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         retry_busy(|| {
             conn.execute(
                 "INSERT OR IGNORE INTO coverage_records (
@@ -646,7 +653,7 @@ impl SqliteObservationStore {
         session_id: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<CoverageRecord>, StoreError> {
-        let conn = self.inner.conn.lock().expect("sqlite observation store");
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, engagement_id, call_id,

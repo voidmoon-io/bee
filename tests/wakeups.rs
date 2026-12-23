@@ -274,6 +274,9 @@ async fn a_url_is_watched_by_its_status_alone() {
     let addr = listener.local_addr().unwrap();
     let answer = up.clone();
     std::thread::spawn(move || {
+        // Hold accepted sockets open for the life of the test so the client sees an
+        // unfinished body rather than EOF.
+        let mut held = Vec::new();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let _ = stream.read(&mut [0u8; 4096]);
@@ -283,7 +286,7 @@ async fn a_url_is_watched_by_its_status_alone() {
             };
             // A body that never comes: a check that waited for it would time out.
             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 9999\r\n\r\n");
-            std::mem::forget(stream);
+            held.push(stream);
         }
     });
     let mut s = session(Vec::new());

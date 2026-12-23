@@ -417,7 +417,7 @@ impl EvidenceStore {
             // The ID is the digest of the bytes, so a committed ID pins exactly what was observed.
             let known = committed
                 .lock()
-                .expect("committed receipts lock")
+                .map_err(|_| io::Error::other("committed receipts lock poisoned"))?
                 .contains(id);
             if !known || receipt.schema_version != 2 {
                 return Err(io::Error::new(
@@ -467,5 +467,6 @@ fn filename(id: &str) -> io::Result<CString> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid receipt id"))?;
-    Ok(CString::new(format!("{digest}.json")).expect("hex filename"))
+    CString::new(format!("{digest}.json"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid receipt filename"))
 }

@@ -132,6 +132,8 @@ pub struct AgentStageInput {
     pub context: crate::context::ContextConfig,
     /// Merged workflow + stage `[stuck]` overrides (MOON-380).
     pub stuck: crate::stuck::StuckConfig,
+    /// `[security]` for the stage session: where its finding ledger lives (see `stage_security`).
+    pub security: crate::security::SecurityConfig,
 }
 
 /// Result returned by an [`AgentStageExecutor`].
@@ -333,7 +335,7 @@ impl AgentStageExecutor for LiveAgentExecutor {
             mcp: mcp.clone(),
             skills: input.skill_roots.clone(),
             ceiling_policy_path: None,
-            security: Default::default(),
+            security: input.security.clone(),
             context: input.context,
             stuck: input.stuck,
             lease_turns: None,
@@ -362,7 +364,7 @@ impl AgentStageExecutor for LiveAgentExecutor {
             project_guidance: input.project_guidance,
             strip_env,
             mcp,
-            security: Default::default(),
+            security: input.security,
             siem: self.siem.clone(),
             http_scope_advisory: self.http_scope_advisory,
             siem_scope_advisory: self.siem_scope_advisory,
@@ -753,7 +755,15 @@ pub async fn run_workflow(
     };
 
     // 3. Shared workflow-wide atomic Budget & SpendCap.
-    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(spec.timeout_secs))
+        .ok_or_else(|| WorkflowRunError::Stage {
+            stage: spec.entry.clone(),
+            detail: format!(
+                "timeout_secs {} is too large to schedule",
+                spec.timeout_secs
+            ),
+        })?;
     let shared_budget = Budget::new(spec.max_turns, deadline);
     let shared_spend = spec.max_spend_usd.map(SpendCap::new);
     let nonces = Arc::new(NonceCache::default());
@@ -792,13 +802,25 @@ pub async fn run_workflow(
                 detail: "unknown stage id in checkpoint".into(),
             })?;
 
-        let effective_policy =
-            derive_stage_policy(stage, &opts.workflow_dir, opts.parent_policy.as_ref()).map_err(
-                |detail| WorkflowRunError::Stage {
-                    stage: stage_id.clone(),
-                    detail,
-                },
-            )?;
+        let effective_policy = derive_stage_policy(
+            stage,
+            &opts.workflow_dir,
+            opts.parent_policy.as_ref(),
+            || {
+                resolve_stage_dirs(
+                    spec,
+                    stage,
+                    &opts.workflow_dir,
+                    opts.workdir.as_deref(),
+                    opts.parent_policy.is_some(),
+                )
+                .map(|dirs| dirs.policy_root)
+            },
+        )
+        .map_err(|detail| WorkflowRunError::Stage {
+            stage: stage_id.clone(),
+            detail,
+        })?;
         if opts.enforcement != crate::session::Enforcement::Host && effective_policy.is_none() {
             return Err(WorkflowRunError::Stage {
                 stage: stage_id.clone(),
@@ -1150,6 +1172,7 @@ async fn run_single_stage(
                     finish,
                     context,
                     stuck,
+                    security: stage_security(opts),
                 })
                 .await
                 .map_err(|detail| WorkflowRunError::Stage {
@@ -1453,10 +1476,14 @@ fn resolve_stage_transcript_path(
     })
 }
 
+/// The stage's effective policy. `policy_root` is asked for only when there is a parent to
+/// attenuate against: the stage's session compiles its policy rooted there, so that is where the
+/// parent's and the stage's path rules are compared.
 fn derive_stage_policy(
     stage: &StageSpec,
     workflow_dir: &Path,
     parent: Option<&Policy>,
+    policy_root: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Option<Policy>, String> {
     let Some(policy_rel) = &stage.policy else {
         return Ok(parent.cloned());
@@ -1470,7 +1497,7 @@ fn derive_stage_policy(
         Policy::from_path(&path).map_err(|e| format!("policy '{}': {e}", path.display()))?;
     match parent {
         Some(p) => p
-            .derive(child)
+            .derive(&crate::grants::resolver_at(Some(&policy_root()?))?, child)
             .map(Some)
             .map_err(|e| format!("attenuation violation: {e}")),
         None => Ok(Some(child)),
@@ -1562,7 +1589,7 @@ async fn build_deterministic_session(
         project_guidance: false,
         strip_env,
         mcp,
-        security: Default::default(),
+        security: stage_security(opts),
         siem: opts.siem.clone(),
         http_scope_advisory: opts.http_scope_advisory,
         siem_scope_advisory: opts.siem_scope_advisory,
@@ -1579,7 +1606,23 @@ async fn build_deterministic_session(
     Ok(built)
 }
 
-/// Extract a JSON object/array from an assistant reply (supports raw JSON or ```json ... ``` fenced blocks).
+/// `[security]` for a stage session. The finding ledger defaults to `.bee/findings` under the
+/// process cwd; with an operator `--workdir` elsewhere, that is a different project from the one
+/// the stages run in and `bee audit` reports from. So the stages then record under the operator's
+/// project root, whose `.bee` the stage policy protects.
+fn stage_security(opts: &WorkflowRunOptions) -> crate::security::SecurityConfig {
+    let mut security = crate::security::SecurityConfig::default();
+    let (Some(workdir), Ok(cwd)) = (&opts.workdir, std::env::current_dir()) else {
+        return security;
+    };
+    let root = resolve_rel(&cwd, workdir);
+    let root = root.canonicalize().unwrap_or(root);
+    if cwd.canonicalize().is_ok_and(|c| c != root) {
+        security.findings_dir = Some(root.join(".bee/findings"));
+    }
+    security
+}
+
 pub fn extract_json_output(text: &str) -> Value {
     let trimmed = text.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -1692,6 +1735,59 @@ prompt_inputs = { inputs = ["allowed"], outputs = ["prep"] }
         .unwrap();
         assert_eq!(built.sandbox.policy_root(), Some(policy_root.as_path()));
         assert_eq!(built.sandbox.cwd(), Some(workdir.as_path()));
+        built.shutdown().await.unwrap();
+    }
+
+    // F4: `--workdir` names the project, so its stages record findings there and not under the
+    // process cwd, where `bee audit` would then fold a different (empty) ledger.
+    #[test]
+    fn stage_security_puts_the_ledger_under_an_operator_workdir_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let elsewhere = WorkflowRunOptions {
+            workdir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert_eq!(
+            stage_security(&elsewhere).findings_dir,
+            Some(root.join(".bee/findings"))
+        );
+        // No `--workdir`, or one that is the cwd: the default cwd-relative ledger is the project's.
+        assert_eq!(
+            stage_security(&WorkflowRunOptions::default()).findings_dir,
+            None
+        );
+        let here = WorkflowRunOptions {
+            workdir: Some(PathBuf::from(".")),
+            ..Default::default()
+        };
+        assert_eq!(stage_security(&here).findings_dir, None);
+    }
+
+    // The same, end to end: the ledger the stage session's tools hold is the one under the
+    // operator's workdir (`<workdir>/.bee/findings`), which is where `bee audit` folds its report.
+    #[cfg(feature = "findings")]
+    #[tokio::test]
+    async fn a_stage_session_under_an_operator_workdir_holds_that_projects_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let spec = WorkflowSpec::from_toml(
+            "version = 1\nname = \"det-ledger\"\nentry = \"a\"\n\
+             [stages.a]\nkind = \"deterministic\"\ntool = \"read_file\"\n",
+        )
+        .unwrap();
+        let opts = WorkflowRunOptions {
+            workdir: Some(root.clone()),
+            ..Default::default()
+        };
+        let mut built =
+            build_deterministic_session(&spec, "a", &spec.stages["a"], None, &root, &root, &opts)
+                .await
+                .unwrap();
+        assert_eq!(
+            built.registry.deps().ledger.as_ref().map(|l| l.dir()),
+            Some(root.join(".bee/findings").as_path())
+        );
         built.shutdown().await.unwrap();
     }
 

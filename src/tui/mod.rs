@@ -893,8 +893,8 @@ async fn run_turn(
     // A cancelled turn leaves the conversation as it found it, so no half-finished tool call reaches
     // the next request.
     let before = conversation.messages.len();
-    // The reply to the question on screen, if one is.
-    let mut asking: Option<oneshot::Sender<Decision>> = None;
+    // The consent question on screen, if one is, and those waiting their turn behind it.
+    let mut asking = ConsentQueue::default();
     let mut question_queue = question::QuestionQueue::new();
     let finished: Option<ExchangeResult> = {
         let exchange = run_exchange(
@@ -918,7 +918,7 @@ async fn run_turn(
         let mut cancel_sent = false;
 
         loop {
-            settle_consent(app, &mut asking);
+            asking.settle(app);
             question_queue.settle(app);
             let now = std::time::Instant::now();
             app.panels.prune(now);
@@ -969,10 +969,7 @@ async fn run_turn(
                     turn_result = Some(result);
                 }
                 Some(ev) = rx.recv() => update(app, Message::session(ev)),
-                Some(ask) = next_ask(consent) => {
-                    app.ask_consent(ask.request.render_lines());
-                    asking = Some(ask.reply);
-                }
+                Some(ask) = next_ask(consent) => asking.push(app, ask),
                 Some(ask) = question::next_question(questions) => {
                     question_queue.push(app, ask);
                 }
@@ -1121,19 +1118,58 @@ fn route_mid_turn(text: String, durable: bool) -> MidTurn {
     }
 }
 
-/// Send the operator's answer to the question it answers, and take a question off screen once the
-/// operator has stopped waiting for it (024 T059). An answer with nowhere to go is reported, never
-/// applied.
-fn settle_consent(app: &mut App, asking: &mut Option<oneshot::Sender<Decision>>) {
-    if let Some(decision) = app.take_consent_answer() {
-        let sent = asking.take().map(|reply| reply.send(decision).is_ok());
-        if sent != Some(true) {
-            app.system_line(CONSENT_TOO_LATE);
+/// The consent question on screen and the ones waiting behind it, first come first served.
+///
+/// Asks can overlap — parallel subagents escalate through the same operator — and the modal holds
+/// one. A later ask must never replace the one on screen: the operator's `y`, already on its way,
+/// would land on a request they have not read, and the request they did read would be refused by
+/// its dropped reply. So a later ask waits, unseen, until the one before it is settled.
+#[derive(Default)]
+struct ConsentQueue {
+    /// The reply to the question on screen, if one is.
+    asking: Option<oneshot::Sender<Decision>>,
+    queued: VecDeque<ConsentAsk>,
+}
+
+impl ConsentQueue {
+    /// Take a new ask: on screen now if nothing is, behind the others otherwise.
+    fn push(&mut self, app: &mut App, ask: ConsentAsk) {
+        if self.asking.is_none() {
+            app.ask_consent(ask.request.render_lines());
+            self.asking = Some(ask.reply);
+        } else {
+            self.queued.push_back(ask);
         }
     }
-    if asking.as_ref().is_some_and(|r| r.is_closed()) {
-        asking.take();
-        app.close_consent();
+
+    /// Whether a question is on screen.
+    fn is_asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
+    /// Send the operator's answer to the question it answers, take a question off screen once the
+    /// operator has stopped waiting for it (024 T059), and then show the next one still waited
+    /// for. An answer with nowhere to go is reported, never applied.
+    fn settle(&mut self, app: &mut App) {
+        if let Some(decision) = app.take_consent_answer() {
+            let sent = self.asking.take().map(|reply| reply.send(decision).is_ok());
+            if sent != Some(true) {
+                app.system_line(CONSENT_TOO_LATE);
+            }
+        }
+        if self.asking.as_ref().is_some_and(|r| r.is_closed()) {
+            self.asking.take();
+            app.close_consent();
+        }
+        if self.asking.is_none() {
+            while let Some(next) = self.queued.pop_front() {
+                if !next.reply.is_closed() {
+                    app.ask_consent(next.request.render_lines());
+                    self.asking = Some(next.reply);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -1151,10 +1187,10 @@ async fn next_ask(rx: &mut Option<ConsentReceiver>) -> Option<ConsentAsk> {
 pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentReceiver) -> F::Output {
     tokio::pin!(fut);
     let mut screen: Option<(Tui, term::RestoreGuard, App, EventStream)> = None;
-    let mut asking: Option<oneshot::Sender<Decision>> = None;
+    let mut asking = ConsentQueue::default();
     let output = loop {
         if let Some((terminal, _, app, _)) = screen.as_mut() {
-            settle_consent(app, &mut asking);
+            asking.settle(app);
             // A quit here refuses the question; the session itself starts, and quits from there.
             app.should_quit = false;
             let _ = terminal.draw(|f| draw_session(app, f));
@@ -1172,8 +1208,7 @@ pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentRecei
                     app.system_line("starting the session — a skill asks for capabilities");
                     (terminal, guard, app, EventStream::new())
                 });
-                app.ask_consent(ask.request.render_lines());
-                asking = Some(ask.reply);
+                asking.push(app, ask);
             }
             Some(ev) = async { screen.as_mut().expect("guarded").3.next().await },
                 if screen.is_some() =>
@@ -1185,7 +1220,7 @@ pub async fn serve_startup<F: std::future::Future>(fut: F, rx: &mut ConsentRecei
                 }
             }
             // Wake to notice a question the operator stopped waiting for.
-            _ = tokio::time::sleep(SPINNER_TICK), if asking.is_some() => {}
+            _ = tokio::time::sleep(SPINNER_TICK), if asking.is_asking() => {}
         }
     };
     if let Some((_, mut guard, _, events)) = screen.take() {
@@ -1213,41 +1248,121 @@ fn refresh_http_pane(app: &mut App, config: &ReplConfig) {
 #[cfg(test)]
 mod consent_tests {
     use super::*;
+    use crate::operator::ConsentRequest;
+
+    /// An ask for one tool, and the end its answer arrives on.
+    fn ask(tool: &str) -> (ConsentAsk, oneshot::Receiver<Decision>) {
+        let (reply, rx) = oneshot::channel();
+        let request = ConsentRequest {
+            origin: crate::grants::GrantOrigin::Explicit,
+            tools: vec![tool.into()],
+            filesystem: Default::default(),
+            exec: Vec::new(),
+            net: Vec::new(),
+            http_targets: Vec::new(),
+            http_methods: Vec::new(),
+            turn: 1,
+        };
+        (ConsentAsk { request, reply }, rx)
+    }
+
+    /// What the modal on screen asks for.
+    fn on_screen(app: &App) -> String {
+        app.consent.as_ref().expect("a question").lines.join("\n")
+    }
 
     #[test]
     fn an_answer_reaches_the_question_it_answers() {
         let mut app = App::new(120, 40);
-        let (reply, mut rx) = oneshot::channel();
-        let mut asking = Some(reply);
-        app.ask_consent(vec!["x".into()]);
+        let mut asking = ConsentQueue::default();
+        let (first, mut rx) = ask("bash");
+        asking.push(&mut app, first);
         app.consent_answer = Some(Decision::Granted);
         app.consent = None;
-        settle_consent(&mut app, &mut asking);
+        asking.settle(&mut app);
         assert_eq!(rx.try_recv(), Ok(Decision::Granted));
-        assert!(asking.is_none());
+        assert!(!asking.is_asking());
     }
 
     #[test]
     fn a_question_nobody_waits_for_leaves_the_screen() {
         let mut app = App::new(120, 40);
-        let (reply, rx) = oneshot::channel::<Decision>();
-        let mut asking = Some(reply);
-        app.ask_consent(vec!["x".into()]);
+        let mut asking = ConsentQueue::default();
+        let (first, rx) = ask("bash");
+        asking.push(&mut app, first);
         drop(rx); // the operator's timeout fired
-        settle_consent(&mut app, &mut asking);
-        assert!(app.consent.is_none() && asking.is_none());
+        asking.settle(&mut app);
+        assert!(app.consent.is_none() && !asking.is_asking());
     }
 
     #[test]
     fn a_late_answer_is_reported_and_dropped() {
         let mut app = App::new(120, 40);
-        let (reply, rx) = oneshot::channel::<Decision>();
+        let mut asking = ConsentQueue::default();
+        let (first, rx) = ask("bash");
+        asking.push(&mut app, first);
         drop(rx);
-        let mut asking = Some(reply);
         app.consent_answer = Some(Decision::Granted);
         let before = app.chat.len();
-        settle_consent(&mut app, &mut asking);
+        asking.settle(&mut app);
         assert_eq!(app.chat.len(), before + 1, "the operator is told");
+    }
+
+    /// Two asks overlap (parallel subagents). The second must not take the first one's place on
+    /// screen, or the answer meant for the first: it waits, and is asked on its own.
+    #[test]
+    fn a_second_ask_waits_behind_the_first_and_never_takes_its_answer() {
+        let mut app = App::new(120, 40);
+        let mut asking = ConsentQueue::default();
+        let (first, mut first_rx) = ask("read_docs");
+        let (second, mut second_rx) = ask("write_ssh_keys");
+        asking.push(&mut app, first);
+        asking.push(&mut app, second);
+        asking.settle(&mut app);
+        assert!(on_screen(&app).contains("read_docs"), "the first stays up");
+        assert!(!on_screen(&app).contains("write_ssh_keys"));
+        assert!(first_rx.try_recv().is_err(), "nothing answered yet");
+
+        // The operator reads the first and grants it.
+        app.consent_read();
+        update(&mut app, Message::char('y'));
+        asking.settle(&mut app);
+        assert_eq!(first_rx.try_recv(), Ok(Decision::Granted));
+        assert_eq!(
+            second_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty),
+            "the second is still pending, neither granted nor refused"
+        );
+
+        // Only now is the second on screen — as a new question that a key in flight cannot grant.
+        assert!(on_screen(&app).contains("write_ssh_keys"));
+        update(&mut app, Message::char('y'));
+        asking.settle(&mut app);
+        assert_eq!(
+            second_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        update(&mut app, Message::char('n'));
+        asking.settle(&mut app);
+        assert_eq!(second_rx.try_recv(), Ok(Decision::Denied));
+        assert!(app.consent.is_none() && !asking.is_asking());
+    }
+
+    #[test]
+    fn a_queued_ask_nobody_waits_for_any_more_is_never_shown() {
+        let mut app = App::new(120, 40);
+        let mut asking = ConsentQueue::default();
+        let (first, first_rx) = ask("one");
+        let (second, second_rx) = ask("two");
+        let (third, mut third_rx) = ask("three");
+        asking.push(&mut app, first);
+        asking.push(&mut app, second);
+        asking.push(&mut app, third);
+        drop(second_rx); // timed out while it waited its turn
+        drop(first_rx);
+        asking.settle(&mut app);
+        assert!(on_screen(&app).contains("three"));
+        assert!(third_rx.try_recv().is_err(), "still pending");
     }
 }
 

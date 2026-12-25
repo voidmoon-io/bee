@@ -48,14 +48,10 @@ pub fn read_exchange(
     };
     let evicted = meta.as_ref().is_some_and(|m| m.evicted);
     let stored_truncated = meta.as_ref().is_some_and(|m| m.truncated);
-    let encoding = match part {
-        // A request head's headers read the same way a response head's do.
-        Part::Request => crate::store::content_encoding(&head),
-        Part::Response => meta
-            .as_ref()
-            .map(|m| m.encoding.clone())
-            .unwrap_or_else(|| "identity".into()),
-    };
+    // From this exchange's own head, for either part (a request head's headers read the same way
+    // a response head's do) — never from the blob's row: a blob is shared by every exchange with
+    // the same bytes, and records only the encoding of the first.
+    let encoding = crate::store::content_encoding(&head);
 
     let needs_body = !matches!(view, View::Headers | View::RawHead);
     let (decoded, decoded_truncated) = if needs_body && !evicted {
@@ -116,10 +112,7 @@ pub fn response_text(icpt: &Interceptor, id: &str) -> Result<ResponseText, OpErr
     };
     let evicted = meta.as_ref().is_some_and(|m| m.evicted);
     let stored_truncated = meta.as_ref().is_some_and(|m| m.truncated);
-    let encoding = meta
-        .as_ref()
-        .map(|m| m.encoding.clone())
-        .unwrap_or_else(|| "identity".into());
+    let encoding = crate::store::content_encoding(&e.resp_head);
     let (body, decoded_truncated) = match (&e.resp_body, evicted) {
         (Some(sha), false) => {
             let raw = icpt

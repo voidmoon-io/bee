@@ -297,8 +297,8 @@ impl TokenShare {
             cache_read_tokens: read,
             cache_write_tokens: write,
             total_input_tokens: total,
-            reread_share: (total > 0).then(|| read as f64 / total as f64),
-            input_tokens_per_step: (steps > 0).then(|| total as f64 / steps as f64),
+            reread_share: (total > 0).then_some(read as f64 / total as f64),
+            input_tokens_per_step: (steps > 0).then_some(total as f64 / steps as f64),
         }
     }
 }

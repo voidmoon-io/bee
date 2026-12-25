@@ -21,6 +21,10 @@ pub const TERMINAL_DONE: &str = "done";
 pub const TERMINAL_FAILED: &str = "failed";
 pub const TERMINAL_BLOCKED: &str = "blocked";
 
+/// Upper bound on a workflow's or stage's `timeout_secs` (30 days). A workflow file can be
+/// repository-supplied, and an unbounded value overflows the runner's `Instant + Duration`.
+pub const MAX_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// Tools that are strictly forbidden in any automated workflow stage (human adjudication only).
 pub const FORBIDDEN_WORKFLOW_TOOLS: &[&str] = &[
     "adjudicate",
@@ -398,6 +402,11 @@ impl WorkflowSpec {
                 "timeout_secs must be >= 1".into(),
             ));
         }
+        if self.timeout_secs > MAX_TIMEOUT_SECS {
+            return Err(WorkflowSpecError::InvalidBudget(format!(
+                "timeout_secs must be <= {MAX_TIMEOUT_SECS}"
+            )));
+        }
         if self.max_concurrent == 0 {
             return Err(WorkflowSpecError::InvalidBudget(
                 "max_concurrent must be >= 1".into(),
@@ -648,6 +657,12 @@ fn validate_stage(
                 });
             }
         }
+    }
+    if stage.timeout_secs.is_some_and(|t| t > MAX_TIMEOUT_SECS) {
+        return Err(WorkflowSpecError::StageInvalid {
+            stage: id.to_string(),
+            detail: format!("timeout_secs must be <= {MAX_TIMEOUT_SECS}"),
+        });
     }
     // Workflows never auto-adjudicate findings.
     for tool in &stage.tools {
@@ -1147,6 +1162,47 @@ script = "return {};"
             &raw.replace("prompt_inputs = {}", "prompt_inputs = { typo = true }")
         )
         .is_err());
+    }
+
+    /// An oversized `timeout_secs` (workflow or stage) is refused before the runner adds it to an
+    /// `Instant`, which would panic on overflow.
+    #[test]
+    fn oversized_timeouts_are_rejected() {
+        let raw = r#"
+name = "timeouts"
+entry = "a"
+timeout_secs = 60
+[stages.a]
+kind = "deterministic"
+script = "return {};"
+timeout_secs = 30
+"#;
+        WorkflowSpec::from_toml(raw)
+            .unwrap()
+            .validate_structure()
+            .unwrap();
+        let at_cap = raw.replace(
+            "timeout_secs = 60",
+            &format!("timeout_secs = {MAX_TIMEOUT_SECS}"),
+        );
+        WorkflowSpec::from_toml(&at_cap)
+            .unwrap()
+            .validate_structure()
+            .unwrap();
+        for bad in [
+            raw.replace("timeout_secs = 60", "timeout_secs = 9223372036854775807"),
+            raw.replace("timeout_secs = 30", "timeout_secs = 9223372036854775807"),
+            raw.replace(
+                "timeout_secs = 30",
+                &format!("timeout_secs = {}", MAX_TIMEOUT_SECS + 1),
+            ),
+        ] {
+            let err = WorkflowSpec::from_toml(&bad)
+                .unwrap()
+                .validate_structure()
+                .unwrap_err();
+            assert!(err.to_string().contains("timeout_secs must be <="), "{err}");
+        }
     }
 
     #[test]

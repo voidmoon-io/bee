@@ -12,6 +12,10 @@ use bee_core::policy::{HostPort, HttpPolicy};
 use bee_core::{Access, Policy};
 use proptest::prelude::*;
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn hp(host: &str, port: u16) -> HostPort {
     HostPort {
         host: host.into(),
@@ -65,7 +69,7 @@ proptest! {
             policy(&parent_net, None, &[])
         };
         let held = |s: &&str| parent_net.contains(s);
-        match parent.derive_harness(request(&asked, &[]), HARNESS_STORES) {
+        match parent.derive_harness(&R, request(&asked, &[]), HARNESS_STORES) {
             Ok(child) => {
                 prop_assert!(asked.iter().all(held), "accepted {asked:?} under {parent_net:?}");
                 prop_assert!(child.network.allow.is_empty(), "kernel rules: {:?}", child.network.allow);
@@ -90,7 +94,7 @@ proptest! {
 fn a_provider_host_the_parent_does_not_name_is_refused_naming_it() {
     let parent = policy(&["api.anthropic.com:443"], None, &[]);
     let err = parent
-        .derive_harness(request(&["evil.test:443"], &[]), HARNESS_STORES)
+        .derive_harness(&R, request(&["evil.test:443"], &[]), HARNESS_STORES)
         .unwrap_err();
     assert!(err.to_string().contains("evil.test:443"), "{err}");
 }
@@ -101,7 +105,7 @@ fn an_address_rule_does_not_hold_a_name() {
     // as names: the kernel never sees one, so an address cannot vouch for it.
     let parent = policy(&["160.79.104.10:443"], None, &[]);
     assert!(parent
-        .derive_harness(request(&["api.anthropic.com:443"], &[]), HARNESS_STORES)
+        .derive_harness(&R, request(&["api.anthropic.com:443"], &[]), HARNESS_STORES)
         .is_err());
 }
 
@@ -115,6 +119,7 @@ fn harness_stores_are_denied_unless_both_name_them() {
     );
     let child = parent
         .derive_harness(
+            &R,
             request(
                 &["api.anthropic.com:443"],
                 &[("~/.claude", Access::Write), ("~/.codex", Access::Write)],
@@ -136,7 +141,7 @@ fn harness_stores_are_denied_unless_both_name_them() {
 #[test]
 fn the_global_protected_defaults_are_unchanged_for_ordinary_children() {
     let parent = policy(&["api.anthropic.com:443"], None, &[("~", Access::Write)]);
-    let child = parent.derive(request(&[], &[])).unwrap();
+    let child = parent.derive(&R, request(&[], &[])).unwrap();
     for store in HARNESS_STORES {
         assert_eq!(child.filesystem.get(*store), None, "{store}");
     }
@@ -148,7 +153,7 @@ fn the_global_protected_defaults_are_unchanged_for_ordinary_children() {
 fn only_the_stores_passed_are_denied() {
     let parent = policy(&["api.anthropic.com:443"], None, &[("~", Access::Write)]);
     let child = parent
-        .derive_harness(request(&["api.anthropic.com:443"], &[]), &["~/.codex"])
+        .derive_harness(&R, request(&["api.anthropic.com:443"], &[]), &["~/.codex"])
         .unwrap();
     assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
     assert_eq!(child.filesystem.get("~/.claude"), None);
@@ -159,6 +164,7 @@ fn unnormalized_and_subpath_requests_cannot_escape_harness_store_denials() {
     let parent = policy(&["api.anthropic.com:443"], None, &[("~", Access::Write)]);
     let child = parent
         .derive_harness(
+            &R,
             request(
                 &["api.anthropic.com:443"],
                 &[
@@ -200,6 +206,7 @@ fn canonical_harness_store_aliases_match_when_both_parent_and_agent_name_them() 
     );
     let child = parent
         .derive_harness(
+            &R,
             request(
                 &["api.anthropic.com:443"],
                 &[("~/./.claude", Access::Write)],
@@ -209,5 +216,59 @@ fn canonical_harness_store_aliases_match_when_both_parent_and_agent_name_them() 
         .unwrap();
     assert_eq!(child.filesystem.get("~/.claude"), Some(&Access::Write));
     assert!(!child.filesystem.contains_key("~/./.claude"));
+    assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
+}
+
+#[test]
+fn an_absolute_spelling_cannot_escape_a_harness_store_denial() {
+    // `R` resolves `~` to `/home/agent`: a request that names a file in another harness's store by
+    // its absolute path is beneath the store, and goes with it.
+    let parent = policy(&["api.anthropic.com:443"], None, &[("/", Access::Read)]);
+    let child = parent
+        .derive_harness(
+            &R,
+            request(
+                &["api.anthropic.com:443"],
+                &[
+                    ("/home/agent/.codex/auth.json", Access::Read),
+                    ("/home/agent/.claude.json", Access::Read),
+                ],
+            ),
+            HARNESS_STORES,
+        )
+        .unwrap();
+    assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
+    assert_eq!(child.filesystem.get("~/.claude.json"), Some(&Access::Deny));
+    for escaped in ["/home/agent/.codex/auth.json", "/home/agent/.claude.json"] {
+        assert!(
+            !child.filesystem.contains_key(escaped),
+            "'{escaped}' must not survive in the derived harness policy: {:?}",
+            child.filesystem
+        );
+    }
+}
+
+#[test]
+fn a_store_named_by_both_in_different_spellings_is_jointly_named() {
+    let parent = policy(
+        &["api.anthropic.com:443"],
+        None,
+        &[("~", Access::Write), ("~/.claude", Access::Write)],
+    );
+    let child = parent
+        .derive_harness(
+            &R,
+            request(
+                &["api.anthropic.com:443"],
+                &[("/home/agent/.claude", Access::Write)],
+            ),
+            HARNESS_STORES,
+        )
+        .unwrap();
+    assert_eq!(
+        child.filesystem.get("/home/agent/.claude"),
+        Some(&Access::Write)
+    );
+    assert!(!child.filesystem.contains_key("~/.claude"));
     assert_eq!(child.filesystem.get("~/.codex"), Some(&Access::Deny));
 }

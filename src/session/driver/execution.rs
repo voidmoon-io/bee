@@ -92,7 +92,13 @@ impl Driver {
             }
         }
         let mut active_policy = hooks
-            .map(|h| crate::grants::ActivePolicy::new(h.base.clone(), h.ceiling.clone()))
+            .map(|h| {
+                crate::grants::ActivePolicy::rooted(
+                    h.base.clone(),
+                    h.ceiling.clone(),
+                    &crate::grants::scope_resolver(sandbox)?,
+                )
+            })
             .transpose()
             .map_err(DriverError::Refused)?;
         if let (Some(h), Some(active)) = (hooks, active_policy.as_ref()) {

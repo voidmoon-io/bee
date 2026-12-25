@@ -589,11 +589,21 @@ fn rig_document(a: &Attachment) -> DocumentContent {
     }
 }
 
+/// The most bytes of an attachment's description an omission note keeps.
+const MAX_OMITTED_DESCRIPTION: usize = 240;
+
+/// The note that stands in for an attachment the model cannot take. The description carries the
+/// attachment's name, which a tool child or an MCP server chose (a resource `uri`), so it is made
+/// one bounded line: it cannot start a line of its own or run on inside bee's note.
 fn degraded_attachment_note(a: &Attachment, model_id: &str) -> String {
+    let description = a.short_description();
+    let clean = bee_core::safe_text::safe_line(&description);
+    let cut = clean.floor_char_boundary(MAX_OMITTED_DESCRIPTION);
+    let ellipsis = if cut < clean.len() { "…" } else { "" };
     format!(
-        "[bee: attachment omitted — {} not supported by {model_id}: {}]",
+        "[bee: attachment omitted — {} not supported by {model_id}: {}{ellipsis}]",
         a.kind.mime_type(),
-        a.short_description()
+        &clean[..cut]
     )
 }
 
@@ -871,8 +881,6 @@ fn to_completion_request(
                     crate::provider::Provenance::Harness => String::new(),
                     _ => nonces.nonce_for(call_id),
                 };
-                let mut framed =
-                    framing::frame_tool_result(name, content, *is_error, provenance, &nonce);
                 let mut inline_images: Vec<ToolResultContent> = Vec::new();
                 let mut sibling_media: Vec<UserContent> = Vec::new();
                 let mut omitted: Vec<String> = Vec::new();
@@ -888,10 +896,18 @@ fn to_completion_request(
                         sibling_media.push(UserContent::Document(rig_document(att)));
                     }
                 }
-                if !omitted.is_empty() {
-                    framed.push('\n');
-                    framed.push_str(&omitted.join("\n"));
-                }
+                // The omission notes name attachments the tool chose, so they are part of what
+                // the tool returned: they go inside the result's envelope, never after it.
+                let framed = if omitted.is_empty() {
+                    framing::frame_tool_result(name, content, *is_error, provenance, &nonce)
+                } else {
+                    let mut body = content.clone();
+                    if !body.is_empty() && !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    body.push_str(&omitted.join("\n"));
+                    framing::frame_tool_result(name, &body, *is_error, provenance, &nonce)
+                };
                 let mut result_content = vec![ToolResultContent::text(framed)];
                 result_content.extend(inline_images);
                 let result = UserContent::ToolResult(RigToolResult {

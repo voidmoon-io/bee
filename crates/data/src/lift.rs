@@ -1,11 +1,12 @@
 //! Structured and unstructured-to-structured lifters producing canonical `serde_json::Value`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::limits::{check_input_bytes, check_value_bounds, infer_scalar, DataError, DataLimits};
@@ -238,8 +239,209 @@ fn lift_jsonl(input: &str, limits: &DataLimits) -> Result<Value, DataError> {
     Ok(Value::Array(rows))
 }
 
+/// Running totals for [`check_yaml_expansion`], shared by every nested [`YamlCounter`].
+struct YamlBudget {
+    nodes: Cell<usize>,
+    bytes: Cell<usize>,
+    max_nodes: usize,
+    max_bytes: usize,
+    exceeded: Cell<Option<&'static str>>,
+}
+
+impl YamlBudget {
+    fn node<E: de::Error>(&self) -> Result<(), E> {
+        let seen = self.nodes.get().saturating_add(1);
+        self.nodes.set(seen);
+        if seen > self.max_nodes {
+            self.exceeded.set(Some("max_nodes"));
+            return Err(E::custom("yaml node budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn text<E: de::Error>(&self, len: usize) -> Result<(), E> {
+        let seen = self.bytes.get().saturating_add(len);
+        self.bytes.set(seen);
+        if seen > self.max_bytes {
+            self.exceeded.set(Some("max_input_bytes"));
+            return Err(E::custom("yaml text budget exceeded"));
+        }
+        Ok(())
+    }
+}
+
+/// Serde seed/visitor that walks one YAML value exactly as a self-describing target would,
+/// following every alias, but only counts what it sees instead of allocating it.
+///
+/// Scalar mapping keys are not charged as nodes, matching [`check_value_bounds`].
+#[derive(Clone, Copy)]
+struct YamlCounter<'a> {
+    budget: &'a YamlBudget,
+    key: bool,
+}
+
+impl<'a> YamlCounter<'a> {
+    fn value(budget: &'a YamlBudget) -> Self {
+        Self { budget, key: false }
+    }
+
+    fn scalar<E: de::Error>(self, text_len: usize) -> Result<(), E> {
+        if !self.key {
+            self.budget.node()?;
+        }
+        self.budget.text(text_len)
+    }
+}
+
+impl<'de> de::DeserializeSeed<'de> for YamlCounter<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for YamlCounter<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        self.scalar(v.len())
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<(), E> {
+        self.scalar(v.len())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        self.scalar(0)
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_newtype_struct<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.budget.node()?;
+        while seq.next_element_seed(Self::value(self.budget))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.budget.node()?;
+        let key = Self {
+            budget: self.budget,
+            key: true,
+        };
+        while map.next_key_seed(key)?.is_some() {
+            map.next_value_seed(Self::value(self.budget))?;
+        }
+        Ok(())
+    }
+
+    /// Tagged values (`!tag value`): charge the tag itself, then count the tagged content.
+    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        use de::VariantAccess as _;
+        self.budget.node()?;
+        let (_, variant) = data.variant::<de::IgnoredAny>()?;
+        variant.newtype_variant_seed(Self::value(self.budget))
+    }
+}
+
+/// Refuse YAML whose value, once every alias is expanded, holds more than `max_nodes` nodes or
+/// more than `max_bytes` bytes of scalar text.
+///
+/// A YAML alias costs a few input bytes but deserialises into a full copy of its anchor, so input
+/// length does not bound the size of the resulting value. This walks every document the way a
+/// self-describing target would and counts instead of allocating, so callers can run it before
+/// handing the same text to a real deserializer.
+///
+/// Text this walk cannot get through is a [`DataError::Parse`]. A caller whose deserializer
+/// skips parts of the input (unknown struct fields, say) must treat that as a refusal too:
+/// nothing after the failure was counted.
+pub fn check_yaml_expansion(
+    input: &str,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> Result<(), DataError> {
+    use de::DeserializeSeed as _;
+    let budget = YamlBudget {
+        nodes: Cell::new(0),
+        bytes: Cell::new(0),
+        max_nodes,
+        max_bytes,
+        exceeded: Cell::new(None),
+    };
+    for doc in serde_yaml_ng::Deserializer::from_str(input) {
+        let Err(err) = YamlCounter::value(&budget).deserialize(doc) else {
+            continue;
+        };
+        return Err(match budget.exceeded.get() {
+            Some("max_nodes") => DataError::LimitExceeded {
+                limit: "max_nodes",
+                detail: format!("yaml expands to more than {max_nodes} nodes"),
+            },
+            Some(limit) => DataError::LimitExceeded {
+                limit,
+                detail: format!("yaml expands to more than {max_bytes} bytes of text"),
+            },
+            None => DataError::Parse {
+                format: "yaml",
+                detail: err.to_string(),
+            },
+        });
+    }
+    Ok(())
+}
+
 fn lift_yaml(input: &str, limits: &DataLimits) -> Result<Value, DataError> {
     use serde::Deserialize as _;
+    // Only a blown budget stops here. Anything else the walk trips over is left for the
+    // deserialisation below to report as it always has: it reads the same events in the same
+    // order, so everything ahead of its first error was counted and fits.
+    if let Err(err @ DataError::LimitExceeded { .. }) =
+        check_yaml_expansion(input, limits.max_nodes, limits.max_input_bytes)
+    {
+        return Err(err);
+    }
     let mut docs = Vec::new();
     for doc in serde_yaml_ng::Deserializer::from_str(input) {
         if docs.len() >= limits.max_rows {
@@ -486,6 +688,9 @@ fn lift_table(input: &str, options: &LiftOptions, limits: &DataLimits) -> Result
         } else {
             0
         };
+        // Splitting reserves room for every header column in every row.
+        let rows = lines.len().saturating_sub(1);
+        check_table_cells(rows, col_count.saturating_mul(rows), limits)?;
         lines
             .iter()
             .map(|line| split_whitespace_capped(line, col_count))
@@ -602,6 +807,23 @@ fn split_whitespace_capped(line: &str, max_cols: usize) -> Vec<String> {
     out
 }
 
+/// Refuse a table that would hold more than `max_nodes` cells.
+///
+/// Every row is padded out to the header width, so the cell count is rows x columns rather than
+/// anything proportional to the input. Callers check before allocating per-row storage.
+fn check_table_cells(rows: usize, cells: usize, limits: &DataLimits) -> Result<(), DataError> {
+    if cells > limits.max_nodes {
+        return Err(DataError::LimitExceeded {
+            limit: "max_nodes",
+            detail: format!(
+                "table of {rows} rows needs {cells} cells, limit is {} nodes",
+                limits.max_nodes
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn build_table_objects(
     raw_rows: &[Vec<String>],
     options: &LiftOptions,
@@ -637,6 +859,11 @@ fn build_table_objects(
             detail: format!("table exceeds {} rows", limits.max_rows),
         });
     }
+
+    let cells = data_slice.iter().fold(0usize, |total, row| {
+        total.saturating_add(headers.len().max(row.len()))
+    });
+    check_table_cells(data_slice.len(), cells, limits)?;
 
     let mut out = Vec::with_capacity(data_slice.len());
     for row in data_slice {

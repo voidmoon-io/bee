@@ -932,10 +932,13 @@ pub fn resolve_from_layers(
     // Attenuate: a requested policy is a *request*, bounded by the ceiling. Trusted origins
     // (`Origin::User`, `Origin::Explicit`) may supply a policy without a ceiling; project
     // policies without a trusted ceiling were already refused above (f016).
+    //
+    // Path rules are compared as the paths they resolve to at the process working directory. The
+    // session checks the result against the ceiling again, at the root it compiles with.
     let policy = match (ceiling.clone(), requested) {
         (Some(ceiling), Some(requested)) => Some(
             ceiling
-                .derive(requested)
+                .derive(&bee_userspace::SystemResolver::current(), requested)
                 .map_err(|e| ResolveError::Attenuation(e.to_string()))?,
         ),
         (None, Some(requested)) => Some(requested),

@@ -46,34 +46,6 @@ fn catalog(registry: &ToolRegistry) -> Vec<ToolSchema> {
     registry.codemode_catalog()
 }
 
-#[cfg(test)]
-mod catalog_tests {
-    use super::*;
-
-    #[test]
-    fn exposes_only_registered_supported_tools() {
-        let registry = crate::tools::registry_for(
-            &[
-                "bash".into(),
-                "read_file".into(),
-                "edit_file".into(),
-                "finish".into(),
-                "give_up".into(),
-            ],
-            None,
-        );
-        let mut names: Vec<_> = catalog(&registry).into_iter().map(|s| s.name).collect();
-        names.sort();
-        assert!(names.contains(&"bash".to_string()));
-        assert!(names.contains(&"edit_file".to_string()));
-        assert!(names.contains(&"read_file".to_string()));
-        assert!(!names.contains(&"finish".to_string()));
-        assert!(!names.contains(&"give_up".to_string()));
-        assert!(registry.contains("finish"));
-        assert!(registry.contains("give_up"));
-    }
-}
-
 pub(super) fn schemas(registry: &ToolRegistry) -> Vec<ToolSchema> {
     let mut schemas = registry.schemas();
     schemas.retain(|s| s.name != "codemode");
@@ -1282,5 +1254,33 @@ pub(super) fn recorded(
         call,
         result,
         audit,
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn exposes_only_registered_supported_tools() {
+        let registry = crate::tools::registry_for(
+            &[
+                "bash".into(),
+                "read_file".into(),
+                "edit_file".into(),
+                "finish".into(),
+                "give_up".into(),
+            ],
+            None,
+        );
+        let mut names: Vec<_> = catalog(&registry).into_iter().map(|s| s.name).collect();
+        names.sort();
+        assert!(names.contains(&"bash".to_string()));
+        assert!(names.contains(&"edit_file".to_string()));
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(!names.contains(&"finish".to_string()));
+        assert!(!names.contains(&"give_up".to_string()));
+        assert!(registry.contains("finish"));
+        assert!(registry.contains("give_up"));
     }
 }

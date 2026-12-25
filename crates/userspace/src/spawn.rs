@@ -103,13 +103,12 @@ where
     // Strip LD_* (and DYLD_* on macOS) in the PARENT (fork-safe): remove them from the child's
     // environment before exec. Doing this in pre_exec would deadlock — env access takes locks and
     // allocates, which is unsafe after fork() in a multithreaded process.
-    for key in crate::hardening::ld_env_keys(std::env::vars().map(|(k, _)| k)) {
-        cmd.env_remove(key);
-    }
-    #[cfg(target_os = "macos")]
-    for (key, _) in std::env::vars() {
-        if key.starts_with("DYLD_") {
-            cmd.env_remove(key);
+    // `vars_os`, not `vars`: `std::env::vars()` panics on any variable that is not valid UTF-8, and
+    // the launcher's environment is not ours to vouch for.
+    for (key, _) in std::env::vars_os() {
+        let name = key.as_encoded_bytes();
+        if name.starts_with(b"LD_") || (cfg!(target_os = "macos") && name.starts_with(b"DYLD_")) {
+            cmd.env_remove(&key);
         }
     }
     // SAFETY: the pre_exec closure runs in the forked child before exec and issues only

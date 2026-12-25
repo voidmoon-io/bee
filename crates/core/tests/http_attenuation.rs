@@ -9,6 +9,10 @@ use bee_core::policy::{HostPattern, HostPort, HttpLimits, HttpMethod, HttpPolicy
 use bee_core::Policy;
 use proptest::prelude::*;
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn hp(host: &str, port: u16) -> HostPort {
     HostPort {
         host: host.into(),
@@ -51,7 +55,9 @@ fn parent_http() -> HttpPolicy {
 #[test]
 fn an_absent_child_section_inherits_the_parents() {
     let parent = policy(Some(parent_http()));
-    let derived = parent.derive(policy(None)).expect("silence is a subset");
+    let derived = parent
+        .derive(&R, policy(None))
+        .expect("silence is a subset");
     assert_eq!(derived.http, Some(parent_http()));
 }
 
@@ -62,7 +68,7 @@ fn a_child_section_without_targets_cannot_drop_interception() {
     let parent = policy(Some(parent_http()));
     let mut h = parent_http();
     h.targets.clear();
-    assert!(parent.derive(policy(Some(h))).is_err());
+    assert!(parent.derive(&R, policy(Some(h))).is_err());
     let limits_only = HttpPolicy {
         limits: HttpLimits {
             rps: 1,
@@ -70,7 +76,7 @@ fn a_child_section_without_targets_cannot_drop_interception() {
         },
         ..HttpPolicy::default()
     };
-    assert!(parent.derive(policy(Some(limits_only))).is_err());
+    assert!(parent.derive(&R, policy(Some(limits_only))).is_err());
 }
 
 #[test]
@@ -80,7 +86,7 @@ fn a_child_cannot_add_http_under_a_parent_without_it() {
         targets: vec![hp("a.test", 443)],
         ..HttpPolicy::default()
     }));
-    assert!(parent.derive(child).is_err());
+    assert!(parent.derive(&R, child).is_err());
 }
 
 #[test]
@@ -88,7 +94,7 @@ fn a_wildcard_child_under_an_exact_parent_is_rejected() {
     let parent = policy(Some(parent_http()));
     let mut h = parent_http();
     h.inspect = vec![pat("*.a.test")];
-    assert!(parent.derive(policy(Some(h))).is_err());
+    assert!(parent.derive(&R, policy(Some(h))).is_err());
 }
 
 #[test]
@@ -97,7 +103,7 @@ fn a_narrower_wildcard_is_covered() {
     let mut h = parent_http();
     h.inspect = vec![pat("*.x.app.test"), pat("x.app.test")];
     h.insecure_upstream = vec![pat("*.x.app.test")];
-    assert!(parent.derive(policy(Some(h))).is_ok());
+    assert!(parent.derive(&R, policy(Some(h))).is_ok());
 }
 
 #[test]
@@ -106,18 +112,87 @@ fn a_target_may_not_be_downgraded_from_egress_into_target() {
     let parent = policy(Some(parent_http()));
     let mut h = parent_http();
     h.targets.push(hp("crates.io", 443));
-    assert!(parent.derive(policy(Some(h))).is_err());
+    assert!(parent.derive(&R, policy(Some(h))).is_err());
 }
 
 #[test]
-fn a_child_may_move_a_target_into_egress() {
-    // Reaching without testing is strictly less than testing.
+fn a_child_may_move_an_uninspected_target_into_egress() {
+    // Reaching without testing is less than testing — for a target the parent's proxy cannot read
+    // either: nothing was checked on the way to it that an egress tunnel would skip.
+    let parent = policy(Some(parent_http()));
+    let mut h = parent_http();
+    h.targets.retain(|t| t.host != "10.0.0.5");
+    h.egress.push(hp("10.0.0.5", 8080));
+    assert!(parent.derive(&R, policy(Some(h))).is_ok());
+}
+
+#[test]
+fn a_child_may_not_move_an_inspected_target_into_egress() {
+    // The parent decrypts `a.test`, so its methods, limits and record apply to every request. An
+    // egress tunnel to the same host is opaque: the demotion would shed all three.
     let parent = policy(Some(parent_http()));
     let mut h = parent_http();
     h.targets.retain(|t| t.host != "a.test");
     h.inspect.retain(|p| p.to_string() != "a.test");
     h.egress.push(hp("a.test", 443));
-    assert!(parent.derive(policy(Some(h))).is_ok());
+    let e = parent
+        .derive(&R, policy(Some(h)))
+        .expect_err("an inspected target cannot become an opaque tunnel");
+    assert!(e.to_string().contains("http.egress:a.test:443"), "{e}");
+
+    // The same under a wildcard the parent inspects with.
+    let mut h = parent_http();
+    h.targets.retain(|t| t.host != "b.app.test");
+    h.inspect.retain(|p| p.to_string() != "*.app.test");
+    h.insecure_upstream.clear();
+    h.egress.push(hp("b.app.test", 443));
+    assert!(parent.derive(&R, policy(Some(h))).is_err());
+}
+
+#[test]
+fn a_child_that_keeps_an_inspected_target_keeps_the_inspection() {
+    // Naming the target and leaving `inspect` out is not a way past the method list: the parent's
+    // pattern comes back, so the child's proxy still reads what the parent's would.
+    let parent = policy(Some(parent_http()));
+    let child = HttpPolicy {
+        targets: vec![hp("a.test", 443), hp("10.0.0.5", 8080)],
+        limits: parent_http().limits,
+        ..HttpPolicy::default()
+    };
+    let derived = parent
+        .derive(&R, policy(Some(child)))
+        .expect("a subset of the targets");
+    let http = derived.http.expect("kept");
+    // Only what a kept target needs: `*.app.test` would match none of them, and the compiler
+    // refuses an inspect pattern outside the targets.
+    assert_eq!(http.inspect, vec![pat("a.test")]);
+
+    // A wildcard the parent inspects with is re-added once, for every target it covers.
+    let child = HttpPolicy {
+        targets: vec![hp("b.app.test", 443)],
+        limits: parent_http().limits,
+        ..HttpPolicy::default()
+    };
+    let http = parent
+        .derive(&R, policy(Some(child)))
+        .expect("a subset of the targets")
+        .http
+        .expect("kept");
+    assert_eq!(http.inspect, vec![pat("*.app.test")]);
+
+    // A child that already inspects the target, by a narrower pattern, is left as written.
+    let child = HttpPolicy {
+        targets: vec![hp("b.app.test", 443)],
+        inspect: vec![pat("b.app.test")],
+        limits: parent_http().limits,
+        ..HttpPolicy::default()
+    };
+    let http = parent
+        .derive(&R, policy(Some(child)))
+        .expect("covered by the parent's wildcard")
+        .http
+        .expect("kept");
+    assert_eq!(http.inspect, vec![pat("b.app.test")]);
 }
 
 #[test]
@@ -134,7 +209,7 @@ fn higher_limits_are_rejected() {
             5 => h.limits.connect_timeout_s += 1,
             _ => h.limits.response_timeout_s += 1,
         }
-        assert!(parent.derive(policy(Some(h))).is_err(), "bump {bump}");
+        assert!(parent.derive(&R, policy(Some(h))).is_err(), "bump {bump}");
     }
 }
 
@@ -149,7 +224,9 @@ fn the_upstream_timeouts_attenuate_downward() {
     let parent = policy(Some(tight.clone()));
 
     // Silence about the whole section inherits the parent's timeouts.
-    let derived = parent.derive(policy(None)).expect("silence is a subset");
+    let derived = parent
+        .derive(&R, policy(None))
+        .expect("silence is a subset");
     let limits = derived.http.expect("inherited").limits;
     assert_eq!(
         (limits.connect_timeout_s, limits.response_timeout_s),
@@ -166,14 +243,14 @@ fn the_upstream_timeouts_attenuate_downward() {
         ..tight.clone()
     };
     let e = parent
-        .derive(policy(Some(silent_limits)))
+        .derive(&R, policy(Some(silent_limits)))
         .expect_err("the defaults exceed the parent's timeouts");
     assert!(e.to_string().contains("connect_timeout_s"), "{e}");
 
     let mut longer_wait = tight.clone();
     longer_wait.limits.response_timeout_s = 21;
     let e = parent
-        .derive(policy(Some(longer_wait)))
+        .derive(&R, policy(Some(longer_wait)))
         .expect_err("a child cannot wait longer than its parent");
     assert!(e.to_string().contains("response_timeout_s"), "{e}");
 
@@ -181,7 +258,9 @@ fn the_upstream_timeouts_attenuate_downward() {
     let mut shorter = tight.clone();
     shorter.limits.connect_timeout_s = 2;
     shorter.limits.response_timeout_s = 10;
-    let derived = parent.derive(policy(Some(shorter))).expect("≤ the parent");
+    let derived = parent
+        .derive(&R, policy(Some(shorter)))
+        .expect("≤ the parent");
     let limits = derived.http.expect("kept").limits;
     assert_eq!(
         (limits.connect_timeout_s, limits.response_timeout_s),
@@ -196,7 +275,7 @@ fn undecidable_containment_is_rejected() {
     let parent = policy(Some(parent_http()));
     let mut h = parent_http();
     h.inspect = vec![pat("*.test")];
-    assert!(parent.derive(policy(Some(h))).is_err());
+    assert!(parent.derive(&R, policy(Some(h))).is_err());
 }
 
 // ── properties ──────────────────────────────────────────────────────────────────────────────────
@@ -276,7 +355,7 @@ proptest! {
         prop_assume!(parent_t.is_empty() || !child_t.is_empty());
         let parent = policy(Some(parent_of(parent_t, vec![])));
         let child = policy(Some(HttpPolicy { targets: child_t, limits, ..HttpPolicy::default() }));
-        prop_assert!(parent.derive(child).is_ok());
+        prop_assert!(parent.derive(&R, child).is_ok());
     }
 
     #[test]
@@ -291,7 +370,7 @@ proptest! {
         let mut child_t = parent_t;
         child_t.push(outside);
         let child = policy(Some(HttpPolicy { targets: child_t, ..HttpPolicy::default() }));
-        prop_assert!(parent.derive(child).is_err());
+        prop_assert!(parent.derive(&R, child).is_err());
     }
 
     /// Whatever a child asks for, the effective policy `derive` hands back is inside the parent on
@@ -313,7 +392,7 @@ proptest! {
         } else {
             policy(Some(HttpPolicy { targets: child_t, egress: child_e, limits: child_limits, ..HttpPolicy::default() }))
         };
-        if let Ok(d) = parent.derive(child) {
+        if let Ok(d) = parent.derive(&R, child) {
             let h = d.http.expect("a derived child under an http parent always has http");
             // Interception, once on, stays on: an inactive child compiles with open egress.
             prop_assert!(!parent_h.is_active() || h.is_active());
@@ -327,6 +406,47 @@ proptest! {
             prop_assert!(c.rps <= p.rps && c.concurrency <= p.concurrency);
             prop_assert!(c.max_requests_per_run <= p.max_requests_per_run);
             prop_assert!(c.max_body_bytes <= p.max_body_bytes && c.store_cap_bytes <= p.store_cap_bytes);
+        }
+    }
+
+    /// What the parent's proxy reads, the child's reads too: whatever a child says about `inspect`
+    /// and `egress`, every target it ends up with that the parent decrypts is decrypted, and no
+    /// host the parent decrypts is reachable as an opaque tunnel.
+    #[test]
+    fn no_derived_policy_sheds_the_parents_inspection(
+        parent_t in subset_of(&pool()),
+        inspected in prop::collection::vec(any::<bool>(), HOSTS.len()),
+        wildcard in any::<bool>(),
+        child_t in subset_of(&pool()),
+        child_e in subset_of(&pool()),
+        child_inspects in any::<bool>(),
+    ) {
+        let mut parent_h = parent_of(parent_t, vec![]);
+        for (host, on) in HOSTS.iter().zip(inspected) {
+            if on && parent_h.targets.iter().any(|t| t.host == *host) {
+                parent_h.inspect.push(pat(host));
+            }
+        }
+        if wildcard && parent_h.targets.iter().any(|t| t.host.ends_with(".app.test")) {
+            parent_h.inspect.push(pat("*.app.test"));
+        }
+        let parent = policy(Some(parent_h.clone()));
+        let inspect = if child_inspects { parent_h.inspect.clone() } else { vec![] };
+        let child = policy(Some(HttpPolicy { targets: child_t, egress: child_e, inspect, ..HttpPolicy::default() }));
+        if let Ok(d) = parent.derive(&R, child) {
+            let h = d.http.expect("a derived child under an http parent always has http");
+            for t in &h.targets {
+                if parent_h.inspect.iter().any(|p| p.matches(&t.host)) {
+                    prop_assert!(h.inspect.iter().any(|p| p.matches(&t.host)), "{t} lost its inspection");
+                }
+            }
+            for e in &h.egress {
+                prop_assert!(!parent_h.inspect.iter().any(|p| p.matches(&e.host)), "{e} is inspected by the parent");
+            }
+            // Re-added patterns are the parent's own, so the child is still inside it.
+            for p in &h.inspect {
+                prop_assert!(parent_h.inspect.contains(p));
+            }
         }
     }
 }
@@ -376,20 +496,20 @@ fn a_child_cannot_list_a_method_its_parent_does_not_allow() {
     // The parent lists none, so it allows the default: POST is a widening.
     let parent = policy(Some(parent_http()));
     let err = parent
-        .derive(policy(Some(with_methods(methods(&["GET", "POST"])))))
+        .derive(&R, policy(Some(with_methods(methods(&["GET", "POST"])))))
         .unwrap_err();
     assert!(err.to_string().contains("http.methods:POST"), "{err}");
 
     // A narrower list is a subset.
     let child = parent
-        .derive(policy(Some(with_methods(methods(&["GET"])))))
+        .derive(&R, policy(Some(with_methods(methods(&["GET"])))))
         .unwrap();
     assert_eq!(child.http.unwrap().methods, methods(&["GET"]));
 
     // Under a parent that allows POST, a child may ask for it.
     let parent = policy(Some(with_methods(methods(&["GET", "HEAD", "POST"]))));
     let child = parent
-        .derive(policy(Some(with_methods(methods(&["POST"])))))
+        .derive(&R, policy(Some(with_methods(methods(&["POST"])))))
         .unwrap();
     assert_eq!(child.http.unwrap().methods, methods(&["POST"]));
 }
@@ -401,20 +521,20 @@ fn a_child_section_without_methods_gets_the_default_never_the_parents_wider_list
     let parent = policy(Some(with_methods(methods(&[
         "GET", "HEAD", "OPTIONS", "DELETE",
     ]))));
-    let child = parent.derive(policy(Some(parent_http()))).unwrap();
+    let child = parent.derive(&R, policy(Some(parent_http()))).unwrap();
     let h = child.http.unwrap();
     assert_eq!(h.methods, None);
     assert!(!h.methods().iter().any(|m| m.as_str() == "DELETE"));
 
     // A parent narrower than the default narrows the child's default too.
     let parent = policy(Some(with_methods(methods(&["GET"]))));
-    let child = parent.derive(policy(Some(parent_http()))).unwrap();
+    let child = parent.derive(&R, policy(Some(parent_http()))).unwrap();
     assert_eq!(child.http.unwrap().methods, methods(&["GET"]));
 }
 
 #[test]
 fn an_absent_child_section_inherits_the_parents_methods() {
     let parent = policy(Some(with_methods(methods(&["GET", "POST"]))));
-    let child = parent.derive(policy(None)).unwrap();
+    let child = parent.derive(&R, policy(None)).unwrap();
     assert_eq!(child.http.unwrap().methods, methods(&["GET", "POST"]));
 }

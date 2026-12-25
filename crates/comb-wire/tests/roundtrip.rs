@@ -5,7 +5,7 @@
 use comb_wire::{
     Anomaly, ChecksumAlgo, DescError, Dispatch, DispatchEntry, DissectOptions, FieldDesc,
     FieldKind, FieldState, LayerDesc, LenSpec, Packet, Partial, Registry, Relation, Scope, SliceBy,
-    Value,
+    Value, MAX_TREE_LAYERS,
 };
 use proptest::prelude::*;
 
@@ -314,6 +314,29 @@ fn depth_limit_keeps_the_rest_as_raw() {
     assert!(matches!(
         pkt.layers[3].anomalies[..],
         [Anomaly::DepthLimit { max: 4 }]
+    ));
+    assert_eq!(r.build(&pkt).unwrap(), bytes);
+}
+
+#[test]
+fn depth_limit_never_exceeds_the_tree_limit() {
+    let r = registry();
+    let mut bytes = frame(6, b"end");
+    for _ in 0..MAX_TREE_LAYERS + 40 {
+        bytes = frame(17, &bytes);
+    }
+    // Asking for more than a packet may hold is the same as asking for all it may hold.
+    let opts = DissectOptions {
+        slice_by: SliceBy::Captured,
+        max_layers: usize::MAX,
+    };
+    let pkt = r.dissect("toy", &bytes, &opts);
+    assert_eq!(pkt.layers.len(), MAX_TREE_LAYERS);
+    assert!(matches!(
+        pkt.layers[MAX_TREE_LAYERS - 1].anomalies[..],
+        [Anomaly::DepthLimit {
+            max: MAX_TREE_LAYERS
+        }]
     ));
     assert_eq!(r.build(&pkt).unwrap(), bytes);
 }

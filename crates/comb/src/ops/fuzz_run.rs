@@ -14,6 +14,9 @@ use crate::control::RawTarget;
 use crate::fuzz::{self, Mode, Observed, Template};
 use crate::sidecar::Interceptor;
 
+/// How much of each response body clustering looks at, decoded.
+const CLUSTER_BODY_CAP: usize = 1024 * 1024;
+
 /// A fuzz exchange as read back: id, status, response blob, total ms, tags, outcome.
 type FuzzRow = (
     String,
@@ -118,6 +121,8 @@ pub async fn fuzz(
                 t.iter()
                     .find_map(|x| x.strip_prefix('v').and_then(|n| n.parse::<usize>().ok()))
             });
+        // One body at a time, measured and dropped: a run is thousands of responses whose size
+        // and encoding the target chooses, so nothing of a body outlives this iteration.
         let body = match &sha {
             Some(sha) => {
                 let raw = icpt
@@ -125,27 +130,41 @@ pub async fn fuzz(
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                // This exchange's own encoding: the blob is shared by every exchange with the
+                // same bytes, whatever each one's head called them.
                 let enc = icpt
-                    .with_store(|s| s.blob_meta(sha))
+                    .with_store(|s| {
+                        s.conn().query_row(
+                            "SELECT resp_head FROM exchanges WHERE id = ?1",
+                            [&id],
+                            |r| r.get::<_, Option<Vec<u8>>>(0),
+                        )
+                    })
                     .ok()
                     .flatten()
-                    .map(|m| m.encoding)
+                    .map(|head| crate::store::content_encoding(&head))
                     .unwrap_or_else(|| "identity".into());
-                crate::slice::decode(&raw, &enc, 1024 * 1024)
-                    .map(|d| d.bytes)
-                    .unwrap_or(raw)
+                match crate::slice::decode(&raw, &enc, CLUSTER_BODY_CAP) {
+                    Ok(d) => d.bytes,
+                    // Undecodable (an encoding the target made up): cluster on the bytes as they
+                    // came, within the same cap.
+                    Err(_) => {
+                        let mut raw = raw;
+                        raw.truncate(CLUSTER_BODY_CAP);
+                        raw
+                    }
+                }
             }
             None => Vec::new(),
         };
-        obs.push(Observed {
-            exchange_id: id,
+        obs.push(Observed::of(
+            id,
             status,
-            body,
-            elapsed_ms: ms.unwrap_or(0) as u64,
-            payloads: idx
-                .and_then(|i| payloads.get(i).cloned())
+            &body,
+            ms.unwrap_or(0) as u64,
+            idx.and_then(|i| payloads.get(i).cloned())
                 .unwrap_or_default(),
-        });
+        ));
     }
     let mut summary = fuzz::cluster(&run_id, &obs);
     summary["counts"] = json!({

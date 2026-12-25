@@ -333,10 +333,54 @@ pub struct App {
     pub ui_prefs_dirty: bool,
 }
 
+/// How long a consent question must sit on screen, with no stray key pressed, before `y` grants.
+///
+/// The modal takes the keyboard the moment it appears, so without this a `y` already on its way to
+/// the input box — or to an answer the operator was typing — would grant a request they never read.
+/// Refusing is always immediate: a mistaken refusal costs a retry, a mistaken grant a capability.
+pub const CONSENT_ARMING: Duration = Duration::from_millis(500);
+
 /// A consent question: the request as the operator reads it, every capability on its own line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentModal {
     pub lines: Vec<String>,
+    /// When the modal appeared, or the last key that was neither an answer nor a scroll was
+    /// swallowed — whichever is later. `y` grants only [`CONSENT_ARMING`] after this.
+    pub quiet_since: Instant,
+    /// First wrapped row shown when the request is taller than the screen (the view clamps it).
+    pub scroll: u16,
+    /// Rows one page moves by — what the last frame had room for. Written by the view.
+    pub page: u16,
+    /// True once a frame has drawn the request through to its last row. Written by the view, and
+    /// never by anything else: a request the operator was not shown in full cannot be granted.
+    pub shown_in_full: bool,
+}
+
+impl ConsentModal {
+    /// Whether `y` at `now` grants: the whole request has been on screen, and the keyboard has
+    /// been quiet for [`CONSENT_ARMING`].
+    pub fn grantable(&self, now: Instant) -> bool {
+        self.shown_in_full && now.saturating_duration_since(self.quiet_since) >= CONSENT_ARMING
+    }
+
+    /// Test seam: as if [`CONSENT_ARMING`] had passed with no key pressed.
+    #[cfg(test)]
+    pub(crate) fn let_arming_pass(&mut self) {
+        self.quiet_since = Instant::now()
+            .checked_sub(CONSENT_ARMING)
+            .expect("the clock is past the arming interval");
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Test seam: the consent question as it stands once the operator has had it in front of them
+    /// — drawn in full, and [`CONSENT_ARMING`] gone by. What a frame and a pause do in a session.
+    pub(crate) fn consent_read(&mut self) {
+        let modal = self.consent.as_mut().expect("a consent question");
+        modal.shown_in_full = true;
+        modal.let_arming_pass();
+    }
 }
 
 impl App {
@@ -918,7 +962,13 @@ impl App {
 
     /// Put a consent question on screen.
     pub fn ask_consent(&mut self, lines: Vec<String>) {
-        self.consent = Some(ConsentModal { lines });
+        self.consent = Some(ConsentModal {
+            lines,
+            quiet_since: Instant::now(),
+            scroll: 0,
+            page: 1,
+            shown_in_full: false,
+        });
         self.consent_answer = None;
         self.ui_cues.push(UiCue::ModalOpen);
     }
@@ -1567,14 +1617,42 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // A consent question outranks everything: `y` grants, `n`, Esc or Ctrl-C refuses, and every
     // other key is swallowed, so the input buffer is left as it was. Ctrl-C answers the question
     // and nothing more: quitting takes a press of its own.
-    if app.consent.is_some() {
+    //
+    // `y` grants only a request the operator can have read: drawn through to its last row, in a
+    // layout that draws modals at all, and not within `CONSENT_ARMING` of the modal appearing or
+    // of a stray key — the tail of whatever they were typing when it took the keyboard.
+    let can_draw_modal = app.layout_mode != LayoutMode::TooSmall;
+    if let Some(modal) = app.consent.as_mut() {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let now = Instant::now();
         let answer = match key.code {
             KeyCode::Char('c') if ctrl => Some(crate::operator::Decision::Denied),
-            KeyCode::Char('y' | 'Y') if !ctrl => Some(crate::operator::Decision::Granted),
+            KeyCode::Char('y' | 'Y') if !ctrl => (can_draw_modal && modal.grantable(now))
+                .then_some(crate::operator::Decision::Granted),
             KeyCode::Char('n' | 'N') if !ctrl => Some(crate::operator::Decision::Denied),
             KeyCode::Esc => Some(crate::operator::Decision::Denied),
-            _ => None,
+            KeyCode::Down => {
+                modal.scroll = modal.scroll.saturating_add(1);
+                None
+            }
+            KeyCode::Up => {
+                modal.scroll = modal.scroll.saturating_sub(1);
+                None
+            }
+            KeyCode::PageDown => {
+                modal.scroll = modal.scroll.saturating_add(modal.page.max(1));
+                None
+            }
+            KeyCode::PageUp => {
+                modal.scroll = modal.scroll.saturating_sub(modal.page.max(1));
+                None
+            }
+            // A modifier on its own is how Shift-`Y` starts, not something being typed.
+            KeyCode::Modifier(_) => None,
+            _ => {
+                modal.quiet_since = now;
+                None
+            }
         };
         if let Some(a) = answer {
             app.consent = None;
@@ -2359,16 +2437,24 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
                 );
             }
         }
-        SessionEvent::RenderWidget { spec, effect } => {
+        // A spec's strings are as untrusted as the text above. The render tool sanitizes what it
+        // validates; doing it again where a spec enters the front-end covers every other source
+        // (a replayed transcript), and is a no-op on text that is already clean.
+        SessionEvent::RenderWidget { mut spec, effect } => {
+            crate::render_api::sanitize_spec(&mut spec);
             app.chat.push(ChatMessage::widget_with_effect(spec, effect));
             app.autoscroll();
         }
         // A full-screen takeover (009 US3). It reached here only because the visual gate admitted
         // it — below `visual_level = takeover` this event is never emitted at all.
-        SessionEvent::Overlay { spec, ttl_ms } => app.show_overlay(spec, ttl_ms, Instant::now()),
+        SessionEvent::Overlay { mut spec, ttl_ms } => {
+            crate::render_api::sanitize_spec(&mut spec);
+            app.show_overlay(spec, ttl_ms, Instant::now())
+        }
         // A targeted render: upsert into the panel column, never the chat flow (FR-008/009). Same id
         // replaces in place; the chat still shows the tool-result summary line separately.
-        SessionEvent::PanelUpdate { id, spec } => {
+        SessionEvent::PanelUpdate { id, mut spec } => {
+            crate::render_api::sanitize_spec(&mut spec);
             let was_present = app.panels.get(&id).is_some();
             app.panels.upsert(id, spec);
             // A brand-new panel becomes the active tab so the model's first render is visible.
@@ -2378,7 +2464,8 @@ fn handle_session(app: &mut App, ev: SessionEvent) {
             }
         }
         // A lifecycle effect: create/replace (with an optional TTL), remove one, or clear them all.
-        SessionEvent::PanelOp(op) => {
+        SessionEvent::PanelOp(mut op) => {
+            crate::render_api::sanitize_panel_op(&mut op);
             let new_panel = match &op {
                 crate::render_spec::PanelOp::Upsert { id, .. } => {
                     Some((id.clone(), app.panels.get(id).is_some()))
@@ -2992,10 +3079,74 @@ mod tests {
     fn y_grants_and_closes_the_question() {
         let mut a = app();
         a.ask_consent(vec!["'w' requests extra capabilities:".into()]);
+        a.consent_read();
         update(&mut a, Message::char('y'));
         assert!(a.consent.is_none());
         assert_eq!(a.take_consent_answer(), Some(Decision::Granted));
         assert_eq!(a.take_consent_answer(), None, "an answer is taken once");
+    }
+
+    /// The modal takes the keyboard the moment it appears, so a `y` that was on its way somewhere
+    /// else — the tail of a line being typed — must not grant.
+    #[test]
+    fn y_does_not_grant_until_the_question_has_been_up_for_the_arming_interval() {
+        let mut a = app();
+        a.ask_consent(vec!["x".into()]);
+        a.consent.as_mut().unwrap().shown_in_full = true;
+        update(&mut a, Message::char('y'));
+        assert!(a.consent.is_some(), "still asking");
+        assert_eq!(a.take_consent_answer(), None);
+
+        a.consent.as_mut().unwrap().let_arming_pass();
+        update(&mut a, Message::char('y'));
+        assert_eq!(a.take_consent_answer(), Some(Decision::Granted));
+    }
+
+    #[test]
+    fn a_stray_key_restarts_the_arming_interval_but_a_scroll_key_does_not() {
+        let mut a = app();
+        a.ask_consent(vec!["x".into()]);
+        a.consent_read();
+        // "say yes", typed into what was the input box a moment ago.
+        for c in ['s', 'a', 'y', ' ', 'y', 'e', 's'] {
+            update(&mut a, Message::char(c));
+        }
+        assert!(
+            a.consent.is_some(),
+            "typing through the modal grants nothing"
+        );
+        assert_eq!(a.take_consent_answer(), None);
+
+        a.consent.as_mut().unwrap().let_arming_pass();
+        update(&mut a, Message::key(KeyCode::PageDown));
+        update(&mut a, Message::char('y'));
+        assert_eq!(a.take_consent_answer(), Some(Decision::Granted));
+    }
+
+    #[test]
+    fn y_does_not_grant_a_question_that_was_never_drawn_in_full() {
+        let mut a = app();
+        a.ask_consent(vec!["x".into()]);
+        a.consent.as_mut().unwrap().let_arming_pass();
+        update(&mut a, Message::char('y'));
+        assert!(a.consent.is_some(), "still asking");
+        assert_eq!(a.take_consent_answer(), None);
+    }
+
+    /// Below the minimum size no modal is drawn at all, so nothing can be granted there — but the
+    /// operator can still refuse what they cannot see.
+    #[test]
+    fn y_does_not_grant_while_the_terminal_is_too_small_to_draw_the_question() {
+        let mut a = app();
+        a.ask_consent(vec!["x".into()]);
+        a.consent_read();
+        update(&mut a, Message::Resize(30, 8));
+        assert_eq!(a.layout_mode, LayoutMode::TooSmall);
+        update(&mut a, Message::char('y'));
+        assert!(a.consent.is_some(), "still asking");
+        assert_eq!(a.take_consent_answer(), None);
+        update(&mut a, Message::char('n'));
+        assert_eq!(a.take_consent_answer(), Some(Decision::Denied));
     }
 
     #[test]

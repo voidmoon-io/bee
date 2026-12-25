@@ -11,6 +11,10 @@ use bee_core::policy::{
 use bee_core::siem::{CouldNotRunKind, QueryWindow, TelemetryError, TypedQuery};
 use bee_core::{CompileError, CompiledNet, ExecIdentity, Policy, Resolver};
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 struct StubResolver;
 
 impl Resolver for StubResolver {
@@ -307,7 +311,7 @@ scan_bytes = "128MiB"
 "#,
     ))
     .unwrap();
-    let derived = parent.derive(valid_child).expect("subset accepted");
+    let derived = parent.derive(&R, valid_child).expect("subset accepted");
     let derived_siem = derived.siem.expect("siem preserved");
     assert_eq!(derived_siem.backends, vec!["loki-lab"]);
     assert_eq!(derived_siem.sources, vec!["tetragon.process"]);
@@ -320,7 +324,9 @@ scan_bytes = "128MiB"
         "backends = [\"loki-lab\"]\nsources = [\"tetragon.process\"]",
     ))
     .unwrap();
-    let derived = parent.derive(caps_omitted).expect("inherits parent caps");
+    let derived = parent
+        .derive(&R, caps_omitted)
+        .expect("inherits parent caps");
     let ds = derived.siem.unwrap();
     assert_eq!(ds.max_window, Some(2 * 3600));
     assert_eq!(ds.max_rows, Some(200));
@@ -328,7 +334,9 @@ scan_bytes = "128MiB"
 
     // Omitting [policy.siem] entirely narrows to no telemetry access.
     let no_siem_child = Policy::from_toml("[policy]\nname = \"no-siem\"\n").unwrap();
-    let derived = parent.derive(no_siem_child).expect("narrowing to none ok");
+    let derived = parent
+        .derive(&R, no_siem_child)
+        .expect("narrowing to none ok");
     assert!(derived.siem.is_none());
 
     // Parent without [policy.siem] rejects any child asking for it.
@@ -337,7 +345,7 @@ scan_bytes = "128MiB"
         "backends = [\"loki-lab\"]\nsources = [\"tetragon.process\"]",
     ))
     .unwrap();
-    let err = parent_none.derive(child_asks).unwrap_err();
+    let err = parent_none.derive(&R, child_asks).unwrap_err();
     assert_eq!(err.capability, "siem");
 
     // Backend outside parent rejected.
@@ -346,7 +354,7 @@ scan_bytes = "128MiB"
     ))
     .unwrap();
     assert_eq!(
-        parent.derive(bad_backend).unwrap_err().capability,
+        parent.derive(&R, bad_backend).unwrap_err().capability,
         "siem.backends:unknown"
     );
 
@@ -356,7 +364,7 @@ scan_bytes = "128MiB"
     ))
     .unwrap();
     assert_eq!(
-        parent.derive(bad_source).unwrap_err().capability,
+        parent.derive(&R, bad_source).unwrap_err().capability,
         "siem.sources:k8s.audit"
     );
 
@@ -366,7 +374,7 @@ scan_bytes = "128MiB"
     ))
     .unwrap();
     assert_eq!(
-        parent.derive(bad_window).unwrap_err().capability,
+        parent.derive(&R, bad_window).unwrap_err().capability,
         "siem.max_window"
     );
 
@@ -376,7 +384,7 @@ scan_bytes = "128MiB"
     ))
     .unwrap();
     assert_eq!(
-        parent.derive(bad_rows).unwrap_err().capability,
+        parent.derive(&R, bad_rows).unwrap_err().capability,
         "siem.max_rows"
     );
 
@@ -386,7 +394,7 @@ scan_bytes = "128MiB"
     ))
     .unwrap();
     assert_eq!(
-        parent.derive(bad_scan).unwrap_err().capability,
+        parent.derive(&R, bad_scan).unwrap_err().capability,
         "siem.scan_bytes"
     );
 }

@@ -90,10 +90,15 @@ fn code(
     frame.render_widget(Line::styled(gutter, role_style(role)), area);
     if area.width > width {
         let content = Rect::new(area.x + width, area.y, area.width - width, 1);
-        frame.render_widget(
-            Paragraph::new(code_line(line, path)).scroll((0, scroll)),
-            content,
-        );
+        let text = code_line(line, path);
+        let clipped = text.width() > usize::from(scroll) + usize::from(content.width);
+        frame.render_widget(Paragraph::new(text).scroll((0, scroll)), content);
+        if clipped {
+            // The line runs on past the right edge. Say so: an edit under review must not be able
+            // to hide what it adds behind a run of spaces.
+            let edge = Rect::new(content.right() - 1, content.y, 1, 1);
+            frame.render_widget(Span::styled("»", role_style_bold(Role::Accent)), edge);
+        }
     }
 }
 

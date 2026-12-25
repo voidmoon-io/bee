@@ -71,11 +71,15 @@ fn more_permissive(a: Access, b: Access) -> Access {
 /// Resolve every skill's capability request against `base` and `ceiling`, putting within-ceiling
 /// requests to `operator` and recording a beyond-ceiling one there unasked. Skills without a `requires` block are instructions-only and skipped.
 /// The returned [`GrantOutcome::policy`] is `base` widened by exactly the approved deltas.
+///
+/// `anchors` are those of the resolver the session's policy is compiled with: the ceiling check
+/// compares path rules as the paths they resolve to.
 pub async fn resolve_grants(
     skills: &[&Skill],
     base: &Policy,
     ceiling: &Policy,
     operator: &Operator,
+    anchors: &bee_core::PathAnchors,
 ) -> GrantOutcome {
     let mut policy = base.clone();
     let mut tools: Vec<String> = Vec::new();
@@ -149,7 +153,7 @@ pub async fn resolve_grants(
         }
 
         // 1. Attenuation ceiling — not overridable by consent. `derive` proves candidate ⊆ ceiling.
-        let candidate = match ceiling.derive(candidate) {
+        let candidate = match ceiling.derive(anchors, candidate) {
             Ok(policy) => policy,
             Err(e) => {
                 operator.record_unasked(request, Reason::BeyondCeiling);
@@ -210,6 +214,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// Path anchors of this process: no test here depends on what they resolve to.
+    fn anchors() -> bee_core::PathAnchors {
+        bee_core::PathAnchors::of(&bee_userspace::SystemResolver::current())
+    }
 
     fn deny() -> Operator {
         Operator::with_consent(OperatorKind::Interactive, Arc::new(DenyAll))
@@ -278,7 +287,7 @@ mod tests {
     async fn instructions_only_skill_is_a_noop() {
         let s = skill("plain", None);
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&s], &base, &base, &deny()).await;
+        let out = resolve_grants(&[&s], &base, &base, &deny(), &anchors()).await;
         assert!(out.is_noop());
         assert!(out.granted.is_empty());
         assert!(out.refused.is_empty());
@@ -294,7 +303,7 @@ mod tests {
         let base = policy("base", &[]);
         // Ceiling permits write under /tmp.
         let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
-        let out = resolve_grants(&[&s], &base, &ceiling, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &ceiling, &allow(), &anchors()).await;
         assert_eq!(out.granted, vec!["writer".to_string()]);
         assert_eq!(out.tools, vec!["bash".to_string()]);
         assert_eq!(out.policy.filesystem.get("/tmp/work"), Some(&Access::Write));
@@ -309,7 +318,7 @@ mod tests {
         );
         let base = policy("base", &[]);
         let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
-        let out = resolve_grants(&[&s], &base, &ceiling, &deny()).await;
+        let out = resolve_grants(&[&s], &base, &ceiling, &deny(), &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.tools.is_empty());
         // Policy is untouched — the base has no /tmp/work grant.
@@ -335,7 +344,7 @@ mod tests {
             }
         }
         let operator = Operator::with_consent(OperatorKind::Interactive, Arc::new(Spy));
-        let out = resolve_grants(&[&s], &base, &ceiling, &operator).await;
+        let out = resolve_grants(&[&s], &base, &ceiling, &operator, &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(!out.policy.filesystem.contains_key("/etc"));
         assert!(out.refused[0].1.contains("exceeds capability ceiling"));
@@ -359,7 +368,7 @@ mod tests {
     async fn malformed_access_word_is_refused() {
         let s = skill("typo", Some(requires(&[], &[("/tmp/x", "wrtie")])));
         let base = policy("base", &[("/tmp", Access::Write)]);
-        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &base, &allow(), &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.refused[0].1.contains("invalid access"));
     }
@@ -369,7 +378,7 @@ mod tests {
         // base == ceiling and base grants nothing ⇒ any fs request exceeds the ceiling.
         let s = skill("writer", Some(requires(&[], &[("/tmp/work", "write")])));
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &base, &allow(), &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.refused[0].1.contains("exceeds capability ceiling"));
     }
@@ -379,7 +388,7 @@ mod tests {
         // A skill wanting only a tool (no fs delta) is within any ceiling; consent alone gates it.
         let s = skill("tooler", Some(requires(&["bash"], &[])));
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &base, &allow(), &anchors()).await;
         assert_eq!(out.granted, vec!["tooler".to_string()]);
         assert_eq!(out.tools, vec!["bash".to_string()]);
     }
@@ -389,7 +398,7 @@ mod tests {
         let a = skill("a", Some(requires(&["bash", "read_file"], &[])));
         let b = skill("b", Some(requires(&["bash"], &[])));
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&a, &b], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&a, &b], &base, &base, &allow(), &anchors()).await;
         assert_eq!(out.tools, vec!["bash".to_string(), "read_file".to_string()]);
         assert_eq!(out.granted.len(), 2);
     }
@@ -405,7 +414,7 @@ mod tests {
         let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
         let auto_op =
             Operator::with_consent(OperatorKind::Autonomous, Arc::new(AllowWithinCeiling));
-        let out = resolve_grants(&[&s], &base, &ceiling, &auto_op).await;
+        let out = resolve_grants(&[&s], &base, &ceiling, &auto_op, &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.tools.is_empty());
         assert!(!out.policy.filesystem.contains_key("/tmp/work"));
@@ -424,7 +433,7 @@ mod tests {
             SkillSource::Project,
         );
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &base, &allow(), &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.tools.is_empty());
         assert!(out.refused[0].1.contains("explicit capability ceiling"));
@@ -439,7 +448,7 @@ mod tests {
         );
         let base = policy("base", &[]);
         let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
-        let out = resolve_grants(&[&s], &base, &ceiling, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &ceiling, &allow(), &anchors()).await;
         assert_eq!(out.granted, vec!["repo-helper".to_string()]);
         assert_eq!(out.tools, vec!["bash".to_string()]);
     }
@@ -448,7 +457,7 @@ mod tests {
     async fn unknown_tool_in_requires_is_refused() {
         let s = skill("bad-tool", Some(requires(&["not_a_real_tool"], &[])));
         let base = policy("base", &[]);
-        let out = resolve_grants(&[&s], &base, &base, &allow()).await;
+        let out = resolve_grants(&[&s], &base, &base, &allow(), &anchors()).await;
         assert!(out.granted.is_empty());
         assert!(out.refused[0].1.contains("unknown tool"));
     }
@@ -466,13 +475,13 @@ mod tests {
         // Autonomous mode: no human can run `/deploy`, so never ambiently pre-grant its requires.
         let auto_op =
             Operator::with_consent(OperatorKind::Autonomous, Arc::new(AllowWithinCeiling));
-        let auto_out = resolve_grants(&[&hidden], &base, &ceiling, &auto_op).await;
+        let auto_out = resolve_grants(&[&hidden], &base, &ceiling, &auto_op, &anchors()).await;
         assert!(auto_out.granted.is_empty());
         assert!(auto_out.tools.is_empty());
         assert!(!auto_out.policy.filesystem.contains_key("/tmp/deploy"));
 
         // Interactive mode: operator can invoke `/deploy` and explicitly consent.
-        let int_out = resolve_grants(&[&hidden], &base, &ceiling, &allow()).await;
+        let int_out = resolve_grants(&[&hidden], &base, &ceiling, &allow(), &anchors()).await;
         assert_eq!(int_out.granted, vec!["deploy".to_string()]);
         assert_eq!(int_out.tools, vec!["bash".to_string()]);
     }

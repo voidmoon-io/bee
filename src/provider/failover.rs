@@ -520,6 +520,15 @@ impl FailoverModel {
         retry_after.unwrap_or_else(|| Duration::from_millis(200 * 2u64.pow(attempt.min(4))))
     }
 
+    /// Whether the provider asked for a wait longer than the quick-retry ceiling
+    /// (`quick_retry_max_secs`). The wait is the provider's to ask for (`Retry-After`, or a delay
+    /// named in an error body), so on any status a long one is never slept inline: the request
+    /// moves to the next route, or the error goes back to the caller with the wait in it. Only a
+    /// wait within the ceiling reaches [`Self::quick_delay`].
+    fn long_wait(retry_after: Option<Duration>, quick_cap: Duration) -> bool {
+        retry_after.is_some_and(|d| d > quick_cap)
+    }
+
     fn check_window(
         route: &FailoverRoute,
         is_fallback: bool,
@@ -744,9 +753,8 @@ impl Model for FailoverModel {
                             status,
                             retry_after,
                         };
-                        let long_quota_wait =
-                            status == 429 && retry_after.is_some_and(|d| d > quick_cap);
-                        if long_quota_wait || attempt == max_attempts {
+                        let long_wait = Self::long_wait(retry_after, quick_cap);
+                        if long_wait || attempt == max_attempts {
                             if cursor >= queue.len() {
                                 last_error = Some(transient_err);
                                 break;
@@ -1161,9 +1169,8 @@ impl Model for FailoverModel {
                             status,
                             retry_after,
                         };
-                        let long_quota_wait =
-                            status == 429 && retry_after.is_some_and(|d| d > quick_cap);
-                        if long_quota_wait || attempt == max_attempts {
+                        let long_wait = Self::long_wait(retry_after, quick_cap);
+                        if long_wait || attempt == max_attempts {
                             if cursor >= queue.len() {
                                 last_error = Some(transient_err);
                                 break;
@@ -1214,5 +1221,160 @@ impl Model for FailoverModel {
             status: 503,
             retry_after: None,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A route that answers from a script, then with a default turn.
+    struct Scripted {
+        id: String,
+        outcomes: Mutex<VecDeque<Result<Turn, ModelError>>>,
+        calls: AtomicU32,
+    }
+
+    impl Scripted {
+        fn route(
+            alias: &str,
+            outcomes: Vec<Result<Turn, ModelError>>,
+        ) -> (Arc<Self>, FailoverRoute) {
+            let model = Arc::new(Scripted {
+                id: format!("test/{alias}"),
+                outcomes: Mutex::new(outcomes.into()),
+                calls: AtomicU32::new(0),
+            });
+            let route =
+                FailoverRoute::new(alias, model.clone()).with_window(Some(200_000), Some(4_096));
+            (model, route)
+        }
+
+        fn calls(&self) -> u32 {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for Scripted {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        async fn complete(
+            &self,
+            _convo: &Conversation,
+            _tools: &[ToolSchema],
+        ) -> Result<Turn, ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Turn::text(format!("default from {}", self.id))))
+        }
+    }
+
+    fn wait(status: u16, secs: u64) -> Result<Turn, ModelError> {
+        Err(ModelError::Transient {
+            status,
+            retry_after: Some(Duration::from_secs(secs)),
+        })
+    }
+
+    fn config(aliases: &[&str]) -> FailoverConfig {
+        FailoverConfig {
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            max_retries_per_provider: 3,
+            max_episode_retries: 0,
+            quick_retry_max_secs: 10,
+            ..FailoverConfig::default()
+        }
+    }
+
+    fn convo() -> Conversation {
+        Conversation {
+            system: "sys".into(),
+            messages: vec![Message::User {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            }],
+        }
+    }
+
+    /// The wait a provider asks for is its own to name, on any status. One over the quick-retry
+    /// ceiling is never slept inline: the request moves to the next route at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_after_on_any_status_fails_over_without_sleeping() {
+        for status in [429, 500, 503, 529] {
+            let (primary, primary_route) =
+                Scripted::route("primary", vec![wait(status, 99_999_999)]);
+            let (backup, backup_route) =
+                Scripted::route("backup", vec![Ok(Turn::text("backup ok"))]);
+            let failover =
+                FailoverModel::new(primary_route, vec![backup_route], config(&["backup"]));
+            let start = tokio::time::Instant::now();
+            let turn = failover.complete(&convo(), &[]).await.unwrap();
+            assert_eq!(turn.text.as_deref(), Some("backup ok"), "status {status}");
+            assert_eq!((primary.calls(), backup.calls()), (1, 1), "status {status}");
+            assert_eq!(
+                start.elapsed(),
+                Duration::ZERO,
+                "status {status}: nothing slept"
+            );
+
+            // The streaming path takes the same decision.
+            let (primary, primary_route) =
+                Scripted::route("primary", vec![wait(status, 99_999_999)]);
+            let (backup, backup_route) =
+                Scripted::route("backup", vec![Ok(Turn::text("backup ok"))]);
+            let failover =
+                FailoverModel::new(primary_route, vec![backup_route], config(&["backup"]));
+            let start = tokio::time::Instant::now();
+            assert!(
+                failover.stream(&convo(), &[]).await.is_ok(),
+                "status {status}"
+            );
+            assert_eq!((primary.calls(), backup.calls()), (1, 1), "status {status}");
+            assert_eq!(
+                start.elapsed(),
+                Duration::ZERO,
+                "status {status}: nothing slept"
+            );
+        }
+    }
+
+    /// With no route left, the error goes back to the caller with the wait in it, unslept.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_after_with_no_route_left_is_returned_not_slept() {
+        let (primary, primary_route) = Scripted::route("primary", vec![wait(503, 99_999_999)]);
+        let failover = FailoverModel::new(primary_route, Vec::new(), config(&[]));
+        let start = tokio::time::Instant::now();
+        let err = failover.complete(&convo(), &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ModelError::Transient { status: 503, retry_after: Some(d) }
+                    if d == Duration::from_secs(99_999_999)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    /// A wait within the ceiling is still slept, and the same route retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_within_the_ceiling_is_slept_and_retried() {
+        let (primary, primary_route) =
+            Scripted::route("primary", vec![wait(503, 10), Ok(Turn::text("primary ok"))]);
+        let (backup, backup_route) = Scripted::route("backup", Vec::new());
+        let failover = FailoverModel::new(primary_route, vec![backup_route], config(&["backup"]));
+        let start = tokio::time::Instant::now();
+        let turn = failover.complete(&convo(), &[]).await.unwrap();
+        assert_eq!(turn.text.as_deref(), Some("primary ok"));
+        assert_eq!((primary.calls(), backup.calls()), (2, 0));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 }

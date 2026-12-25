@@ -154,6 +154,95 @@ fn a_batch_crosses_scenarios_with_providers() {
     assert_eq!(stdout.matches("\"scenario_id\"").count(), 4, "{stdout}");
 }
 
+/// [`scenario`], naming a real policy file instead of the `/dev/null` placeholder.
+fn scenario_with_policy(dir: &Path, name: &str, id: &str) -> PathBuf {
+    let policy = write(
+        dir,
+        "policy.toml",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n",
+    );
+    write(
+        dir,
+        name,
+        &format!(
+            "[scenario]\n\
+             id = \"{id}\"\n\
+             policy_path = \"{}\"\n\
+             system_prompt = \"You are a test agent.\"\n\
+             task = \"task\"\n\
+             turn_limit = 2\n\
+             timeout_secs = 10\n\
+             tools = []\n\
+             finish = false\n",
+            policy.display()
+        ),
+    )
+}
+
+#[test]
+fn a_batch_refuses_a_policy_this_build_cannot_enforce() {
+    // The enforcement invariant holds per batch scenario: a policy nothing would enforce is
+    // refused with the single-run path's message. It used to be parsed, ignored, and its tools run
+    // on the host without a word.
+    if skip_on_enforcement_build() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = scenario_with_policy(dir.path(), "s.toml", "guarded");
+    let p = mock_provider(dir.path(), "p.toml", "Done.");
+
+    let out = bee_run(&[
+        "--batch",
+        "--scenarios",
+        s.to_str().unwrap(),
+        "--providers",
+        p.to_str().unwrap(),
+        "--quiet",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("built without enforcement"), "{stderr}");
+    assert!(!stderr.contains("HOST MODE"), "{stderr}");
+    assert!(
+        !stdout.contains("\"scenario_id\""),
+        "no episode ran: {stdout}"
+    );
+}
+
+#[test]
+fn a_batch_runs_on_the_host_only_when_asked_and_says_so() {
+    if skip_on_enforcement_build() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let guarded = scenario_with_policy(dir.path(), "guarded.toml", "guarded");
+    let plain = scenario(dir.path(), "plain.toml", "plain", "task");
+    let p = mock_provider(dir.path(), "p.toml", "Done.");
+    let scenarios = format!("{},{}", guarded.to_str().unwrap(), plain.to_str().unwrap());
+
+    let out = bee_run(&[
+        "--batch",
+        "--scenarios",
+        &scenarios,
+        "--providers",
+        p.to_str().unwrap(),
+        "--quiet",
+        "--host",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    // Announced once for the batch, not once per scenario.
+    assert_eq!(stderr.matches("HOST MODE").count(), 1, "{stderr}");
+    assert_eq!(stdout.matches("\"scenario_id\"").count(), 2, "{stdout}");
+    assert_eq!(
+        stdout.matches("\"sandbox_backend\": \"host\"").count(),
+        2,
+        "{stdout}"
+    );
+}
+
 #[test]
 fn a_missing_provider_file_is_a_usage_error() {
     let dir = tempfile::tempdir().unwrap();

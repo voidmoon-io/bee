@@ -63,6 +63,12 @@ const MAX_SLICE_BYTES: usize = 32 * 1024;
 const DEFAULT_AWAIT_TIMEOUT_SECS: u64 = 60;
 const MAX_AWAIT_TIMEOUT_SECS: u64 = 300;
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// Slack added to a tool call's own deadline on top of the time its backend request or its wait
+/// may take, for the work around it (receipt load, persisting the observation).
+const CALL_TIMEOUT_SLACK: Duration = Duration::from_secs(10);
+/// Shortest model-supplied `target_id` accepted as a join key. A shorter value (`a`, `:`, `root`)
+/// is too likely to equal an unrelated field value to say anything about the action.
+const MIN_TARGET_ID_CHARS: usize = 8;
 
 /// Construct one SIEM tool by name around the session's [`SiemRuntime`] and [`EvidenceStore`].
 pub(crate) fn tool(
@@ -141,6 +147,19 @@ fn select_backend<'a>(
         .into_tool_result(|_| String::new())
     })?;
     Ok((name, backend))
+}
+
+/// The per-call deadline for a tool that makes one backend request: long enough for the backend
+/// adapter's own request timeout to fire first and be reported as a could-not-run, instead of the
+/// session's ordinary deadline dropping the call while the request is still in flight.
+fn backend_call_timeout(runtime: &Option<SiemRuntime>, base: Duration) -> Duration {
+    let backend = runtime
+        .as_ref()
+        .map_or(Duration::ZERO, SiemRuntime::backend_timeout);
+    if backend.is_zero() {
+        return base;
+    }
+    base.max(backend.saturating_add(CALL_TIMEOUT_SLACK))
 }
 
 fn map_could_not_run(source: &str, reason: CouldNotRunKind) -> ToolResult {
@@ -355,6 +374,10 @@ impl Tool for SiemQuery {
         "siem_query"
     }
 
+    fn call_timeout(&self, _arguments: &serde_json::Value, base: Duration) -> Duration {
+        backend_call_timeout(&self.runtime, base)
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
@@ -410,7 +433,7 @@ impl Tool for SiemQuery {
                     },
                     "target_id": {
                         "type": "string",
-                        "description": "Optional target/workload identifier (e.g. Kubernetes Job/Pod name) for target-identity correlation."
+                        "description": "Optional target/workload identifier (e.g. Kubernetes Job/Pod name) for target-identity correlation. At least 8 characters, and it must equal a parsed field value of a returned row exactly; a substring or a mention in the raw line does not join."
                     },
                     "engagement_id": {
                         "type": "string",
@@ -446,6 +469,20 @@ impl Tool for SiemQuery {
             Ok(b) => b,
             Err(r) => return r,
         };
+        // `target_id` is the model's own claim about what the action ran as, and a match on it is
+        // reported as a strong join, so it must be specific enough to mean something.
+        if let Some(tid) = args.target_id.as_deref().map(str::trim) {
+            if !tid.is_empty() && tid.chars().count() < MIN_TARGET_ID_CHARS {
+                return ToolResult::invalid_args(
+                    self.name(),
+                    format!(
+                        "`target_id` must be at least {MIN_TARGET_ID_CHARS} characters: the full \
+                         workload identifier (e.g. the Job or Pod name) exactly as a telemetry \
+                         field reports it"
+                    ),
+                );
+            }
+        }
 
         // Load referenced action receipt (if supplied) and enforce ingestion latency window.
         let mut action_ctx: Option<ActionContext> = None;
@@ -969,6 +1006,17 @@ impl Tool for SiemAwait {
         "siem_await"
     }
 
+    /// The wait it was asked for, plus slack, so the session's ordinary per-call limit (often 30s)
+    /// cannot cut short a wait the schema allows up to `MAX_AWAIT_TIMEOUT_SECS`.
+    fn call_timeout(&self, arguments: &serde_json::Value, base: Duration) -> Duration {
+        let wait = arguments
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_AWAIT_TIMEOUT_SECS)
+            .clamp(1, MAX_AWAIT_TIMEOUT_SECS);
+        base.max(Duration::from_secs(wait).saturating_add(CALL_TIMEOUT_SLACK))
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
@@ -1431,9 +1479,18 @@ impl Tool for SiemRuleTest {
             "verdict": report.verdict.as_str(),
             "report": report,
         });
+        // `group_by` keys are built from row field values, which whoever can write a log line
+        // controls: like the rows themselves they travel inside the untrusted-data envelope.
+        let provenance = if report.positive_group_counts.is_empty() {
+            Provenance::Harness
+        } else {
+            Provenance::Remote {
+                source: format!("siem:{}", report.positive_observation_id),
+            }
+        };
         ToolResult::ok(serde_json::to_string_pretty(&payload).expect("json"))
             .with_data(payload)
-            .with_provenance(Provenance::Harness)
+            .with_provenance(provenance)
     }
 }
 
@@ -1914,6 +1971,7 @@ impl Tool for SiemList {
             .clamp(1, MAX_LIST_LIMIT);
         let session_filter = (!args.all_sessions).then(|| rt.session_id());
 
+        let mut row_derived = false;
         let mut payload = serde_json::Map::new();
         payload.insert("outcome".into(), json!("completed"));
         payload.insert("kind".into(), json!(kind));
@@ -1963,6 +2021,10 @@ impl Tool for SiemList {
                 .await
             {
                 Ok(tests) => {
+                    // Stored `group_by` keys carry row field values (see `siem_rule_test`).
+                    row_derived |= tests
+                        .iter()
+                        .any(|t| !t.report.positive_group_counts.is_empty());
                     payload.insert("rule_tests".into(), json!(tests));
                 }
                 Err(e) => {
@@ -1988,9 +2050,16 @@ impl Tool for SiemList {
         }
 
         let data = serde_json::Value::Object(payload);
+        let provenance = if row_derived {
+            Provenance::Remote {
+                source: "siem:rule_tests".into(),
+            }
+        } else {
+            Provenance::Harness
+        };
         ToolResult::ok(serde_json::to_string_pretty(&data).expect("json"))
             .with_data(data)
-            .with_provenance(Provenance::Harness)
+            .with_provenance(provenance)
     }
 }
 
@@ -2293,6 +2362,10 @@ impl Tool for SiemAlerts {
 
     fn name(&self) -> &'static str {
         "siem_alerts"
+    }
+
+    fn call_timeout(&self, _arguments: &serde_json::Value, base: Duration) -> Duration {
+        backend_call_timeout(&self.runtime, base)
     }
 
     fn schema(&self) -> ToolSchema {

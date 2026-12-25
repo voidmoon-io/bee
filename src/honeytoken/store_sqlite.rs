@@ -1,9 +1,11 @@
 //! Durable SQLite implementation of [`HoneytokenStore`].
 //!
 //! Stores honeytoken metadata and forensic trip events in `<dir>/honeytokens.sqlite` with WAL
-//! journaling, bounded busy timeouts, and idempotent schema initialization.
+//! journaling, bounded busy timeouts, and idempotent schema initialization. The database holds
+//! live canary tokens, so its directory is created `0700` and its files `0600`.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -67,6 +69,24 @@ CREATE TABLE IF NOT EXISTS honeytoken_trips (
 CREATE INDEX IF NOT EXISTS idx_honeytoken_trips_token ON honeytoken_trips(honeytoken_id, detected_at DESC);
 "#;
 
+/// Restrict `path` to its owner (`0600`), creating it first when `create` is set. A missing file
+/// with `create` unset, and a symlink, are left alone: a symlinked database is opened by SQLite as
+/// before, and its target's mode is not this store's to change.
+fn ensure_private_file(path: &Path, create: bool) -> std::io::Result<()> {
+    let opened = std::fs::OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    match opened {
+        Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(()),
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// SQLite-backed [`HoneytokenStore`].
 #[derive(Clone)]
 pub struct SqliteHoneytokenStore {
@@ -78,13 +98,27 @@ impl SqliteHoneytokenStore {
     /// Open or create `<dir>/honeytokens.sqlite`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
-        std::fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "failed to create honeytoken store dir {}: {e}",
-                dir.display()
-            )
-        })?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| {
+                format!(
+                    "failed to create honeytoken store dir {}: {e}",
+                    dir.display()
+                )
+            })?;
         let db_path = dir.join("honeytokens.sqlite");
+        // Created here rather than by SQLite, so the database never exists with the umask's
+        // permissions. SQLite gives its WAL and SHM files the database's mode.
+        ensure_private_file(&db_path, true)
+            .map_err(|e| format!("failed to create {}: {e}", db_path.display()))?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.clone().into_os_string();
+            sidecar.push(suffix);
+            // Left behind by a store opened before this restriction; best effort.
+            let _ = ensure_private_file(Path::new(&sidecar), false);
+        }
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("failed to open {}: {e}", db_path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))
@@ -441,5 +475,60 @@ impl HoneytokenStore for SqliteHoneytokenStore {
             Ok(out)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The store holds live canary tokens: nobody but its owner may read it.
+    #[test]
+    fn store_directory_and_database_are_created_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".bee/honeytokens");
+        let store = SqliteHoneytokenStore::open(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(tmp.path().join(".bee").as_path()), 0o700);
+        assert_eq!(mode(store.db_path()), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = store.db_path().to_path_buf().into_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar), 0o600, "{}", sidecar.display());
+            }
+        }
+    }
+
+    /// A database an earlier bee created with the umask's permissions is narrowed on open.
+    #[test]
+    fn an_existing_world_readable_database_is_narrowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = {
+            let store = SqliteHoneytokenStore::open(tmp.path()).unwrap();
+            store.db_path().to_path_buf()
+        };
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = SqliteHoneytokenStore::open(tmp.path()).unwrap();
+        assert_eq!(mode(store.db_path()), 0o600);
+    }
+
+    /// A symlinked database keeps working, and its target's mode is left alone.
+    #[test]
+    fn a_symlinked_database_is_opened_without_changing_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.sqlite");
+        std::fs::write(&elsewhere, b"").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir = tmp.path().join("store");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("honeytokens.sqlite")).unwrap();
+        SqliteHoneytokenStore::open(&dir).unwrap();
+        assert_eq!(mode(&elsewhere), 0o644);
     }
 }

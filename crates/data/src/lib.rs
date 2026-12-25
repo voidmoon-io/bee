@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use extract::{extract, validate_extract_pattern, ExtractMode, ExtractOptions, FieldType};
-pub use lift::{lift, LiftFormat, LiftOptions, SUPPORTED_LIFT_FORMATS};
+pub use lift::{check_yaml_expansion, lift, LiftFormat, LiftOptions, SUPPORTED_LIFT_FORMATS};
 pub use limits::{check_value_bounds, infer_scalar, DataError, DataLimits};
 pub use project::{query, query_all, validate_query};
 pub use render::{describe_shape, render, RenderFormat, SUPPORTED_RENDER_FORMATS};

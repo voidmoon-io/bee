@@ -10,6 +10,10 @@ use bee_core::policy::{Access, ExecPolicy, ExfilPolicy, Mode, NetPolicy};
 use bee_core::Policy;
 use proptest::prelude::*;
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn mk(mode: Mode, fs: BTreeMap<String, Access>, exec: Vec<String>, net: Vec<String>) -> Policy {
     Policy {
         name: "p".into(),
@@ -50,7 +54,7 @@ proptest! {
         }
         let parent = mk(Mode::Enforce, parent_fs, vec!["cargo".into(), "rustc".into()], vec!["crates.io:443".into()]);
         let child = mk(Mode::Enforce, child_fs, vec!["cargo".into()], vec![]);
-        prop_assert!(parent.derive(child).is_ok(), "constructed subset must be accepted");
+        prop_assert!(parent.derive(&R, child).is_ok(), "constructed subset must be accepted");
     }
 
     #[test]
@@ -64,7 +68,7 @@ proptest! {
         child_fs.insert(format!("/outside/x{outside}"), Access::Write);
         let parent = mk(Mode::Enforce, parent_fs, vec![], vec![]);
         let child = mk(Mode::Enforce, child_fs, vec![], vec![]);
-        prop_assert!(parent.derive(child).is_err(), "a grant outside every parent region must be rejected");
+        prop_assert!(parent.derive(&R, child).is_err(), "a grant outside every parent region must be rejected");
     }
 
     #[test]
@@ -76,7 +80,7 @@ proptest! {
         let parent = mk(Mode::Enforce, parent_fs.clone(), vec!["cargo".into()], vec![]);
         // "curl" is never in the parent's allowlist.
         let child = mk(Mode::Enforce, parent_fs, vec!["cargo".into(), "curl".into()], vec![]);
-        prop_assert!(parent.derive(child).is_err());
+        prop_assert!(parent.derive(&R, child).is_err());
     }
 }
 
@@ -123,7 +127,7 @@ proptest! {
                 vec![format!("!{}", scanner_path(*id))],
                 vec![],
             );
-            match active.clone().derive(step) {
+            match active.clone().derive(&R, step) {
                 Ok(next) => active = next,
                 // A refusal is a correct outcome; what must never happen is acceptance of something
                 // outside the ceiling, which the assertion below checks for whatever survived.
@@ -153,7 +157,7 @@ proptest! {
         let child = mk(Mode::Enforce, BTreeMap::new(), child_allow, vec![]);
 
         prop_assert!(
-            ceiling.derive(child).is_err(),
+            ceiling.derive(&R, child).is_err(),
             "an ungranted scanner must be refused even alongside granted ones"
         );
     }
@@ -173,7 +177,7 @@ proptest! {
         let unpinned: Vec<String> = ids.iter().map(|id| scanner_path(*id)).collect();
         let child = mk(Mode::Enforce, BTreeMap::new(), unpinned, vec![]);
 
-        let derived = ceiling.derive(child).expect("naming the same binaries is a subset");
+        let derived = ceiling.derive(&R, child).expect("naming the same binaries is a subset");
         for entry in &derived.exec.allow {
             prop_assert!(
                 entry.starts_with('!'),

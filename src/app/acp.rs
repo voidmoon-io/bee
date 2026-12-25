@@ -288,10 +288,15 @@ impl SessionFactory for Factory {
             bee::wakeup::install(&mut built.registry, w, &cfg.tools);
             notices.extend(w.attach(&req.id));
         }
+        // Ceiling checks resolve path rules at the root the sandbox compiles its policy with: the
+        // session's own directory, not this process's.
         let escalation = built
             .escalation
             .take()
-            .map(bee::repl::ReplEscalation::new)
+            .map(|e| {
+                bee::grants::scope_resolver(&built.sandbox)
+                    .and_then(|r| bee::repl::ReplEscalation::rooted(e, &r))
+            })
             .transpose()
             .map_err(|e| format!("invalid escalation configuration: {e}"))?;
         let config = ReplConfig {

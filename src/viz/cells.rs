@@ -724,6 +724,34 @@ pub fn evaluate_canvas(
     frame
 }
 
+/// The char a raw cell write may carry in place of `ch`.
+///
+/// `Cell::set_symbol` / `Cell::set_char` do not filter, and the backend prints a cell's symbol as
+/// is, so a control char written there is a control char sent to the terminal: a run of adjacent
+/// cells spells out an escape sequence. Controls (C0, DEL, C1), bidi and zero-width formatting,
+/// line/paragraph separators and tag characters become U+FFFD; everything else is unchanged.
+/// Validation already escapes these in a script's strings (`render_api`); this is the last line.
+pub(crate) fn cell_char(ch: char) -> char {
+    let interpreted = ch.is_control()
+        || matches!(
+            ch,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        );
+    if interpreted {
+        '\u{fffd}'
+    } else {
+        ch
+    }
+}
+
 /// Presenter: blit a [`CellFrame`] into a Ratatui [`Buffer`] region using semantic palette slots.
 pub fn present_frame_into(frame: &CellFrame, area: Rect, buf: &mut Buffer) {
     let color_on = palette::is_color_enabled();
@@ -744,7 +772,7 @@ pub fn present_frame_into(frame: &CellFrame, area: Rect, buf: &mut Buffer) {
                 style = style.add_modifier(Modifier::BOLD);
             }
             let mut s = [0u8; 4];
-            let sym = ch.encode_utf8(&mut s);
+            let sym = cell_char(ch).encode_utf8(&mut s);
             let cell = &mut buf[(area.x + x as u16, area.y + y as u16)];
             cell.set_symbol(sym);
             cell.set_style(style);
@@ -759,7 +787,7 @@ pub fn frame_to_text(frame: &CellFrame) -> String {
         let start = y * frame.cols;
         let row: String = frame.glyph[start..start + frame.cols]
             .iter()
-            .map(|&c| if c == '\0' { ' ' } else { c })
+            .map(|&c| if c == '\0' { ' ' } else { cell_char(c) })
             .collect();
         out.push_str(row.trim_end());
         out.push('\n');
@@ -857,5 +885,75 @@ mod tests {
         assert!(txt.contains("ebpf"), "{txt}");
         assert!(txt.contains("/etc/shadow"), "{txt}");
         assert!(txt.contains('─') || txt.contains('│'), "edges:\n{txt}");
+    }
+
+    /// A node label, an edge label and a custom ramp are script-controlled, and every glyph is
+    /// written with `Cell::set_symbol`, which filters nothing: adjacent cells would spell out the
+    /// escape sequence on the wire. No interpreted char may reach a cell.
+    #[test]
+    fn an_escape_sequence_in_a_graph_never_reaches_a_cell() {
+        let osc52 = "\u{1b}]52;c;ZWNobyBwd25lZA==\u{7}";
+        let noise = CanvasLayer {
+            source: CanvasSource::Noise {
+                scale: 0.18,
+                octaves: 3,
+                ink: None,
+            },
+            alpha: 1.0,
+        };
+        let graph = CanvasLayer {
+            source: CanvasSource::Graph {
+                nodes: vec![
+                    GraphNode {
+                        id: "a".into(),
+                        label: osc52.into(),
+                        x: 0.2,
+                        y: 0.5,
+                        status: None,
+                    },
+                    GraphNode {
+                        id: "b".into(),
+                        label: "\u{9b}2J\u{202e}b\u{200b}".into(),
+                        x: 0.8,
+                        y: 0.5,
+                        status: None,
+                    },
+                ],
+                edges: vec![GraphEdge {
+                    from: "a".into(),
+                    to: "b".into(),
+                    label: Some("\u{1b}[2J".into()),
+                    color: None,
+                }],
+            },
+            alpha: 1.0,
+        };
+        let layers = vec![noise, graph];
+        let passes = vec![CanvasPass::Style {
+            mode: "ramp".into(),
+            ramp: Some("\u{1b}\u{7}\u{2066}".into()),
+        }];
+        let frame = evaluate_canvas(60, 8, 1, 0.0, &layers, &passes);
+        let area = Rect::new(0, 0, 60, 8);
+        let mut buf = Buffer::empty(area);
+        present_frame_into(&frame, area, &mut buf);
+        let mut drawn = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                drawn.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(
+            drawn.contains("52;c;ZWNobyBwd25lZA=="),
+            "label kept:\n{drawn}"
+        );
+        assert!(
+            frame.glyph.iter().any(|c| c.is_control()),
+            "the test must put a raw control char in the frame for the sink to stop"
+        );
+        for text in [drawn, frame_to_text(&frame).replace('\n', "")] {
+            let bad: Vec<char> = text.chars().filter(|c| cell_char(*c) != *c).collect();
+            assert!(bad.is_empty(), "interpreted chars reached a cell: {bad:?}");
+        }
     }
 }

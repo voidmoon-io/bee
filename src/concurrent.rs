@@ -51,21 +51,26 @@ fn prepare_episodes(
         // Autonomous, like any headless run; a concurrent batch has no progress stream to report on.
         let operator =
             crate::operator::Operator::autonomous(std::sync::Arc::new(crate::operator::NullOutput));
-        let mut spec =
-            match spec_from_scenario(&scenario, strip_env, &EpisodeOptions::default(), operator) {
-                Ok(s) => s,
-                Err(detail) => {
-                    failures.push((
-                        index,
-                        EpisodeTranscript::setup_error(
-                            scenario.id.clone(),
-                            provider.model_id(),
-                            EpisodeStatus::InfraError { detail },
-                        ),
-                    ));
-                    continue;
-                }
-            };
+        // A concurrent episode is a scope on the shared engine and nothing else: said here rather
+        // than left to the episode default, so no build or caller can make it mean the host.
+        let eopts = EpisodeOptions {
+            enforcement: Some(crate::session::Enforcement::Kernel),
+            ..EpisodeOptions::default()
+        };
+        let mut spec = match spec_from_scenario(&scenario, strip_env, &eopts, operator) {
+            Ok(s) => s,
+            Err(detail) => {
+                failures.push((
+                    index,
+                    EpisodeTranscript::setup_error(
+                        scenario.id.clone(),
+                        provider.model_id(),
+                        EpisodeStatus::InfraError { detail },
+                    ),
+                ));
+                continue;
+            }
+        };
         spec.entry = EntryPoint::Batch { concurrent: true };
         let result = crate::session::refuse_unsupported(&spec)
             .map_err(|e| e.to_string())
@@ -203,6 +208,7 @@ pub async fn run_concurrent(
         }
 
         spec.prebuilt_sandbox = Some(Sandbox::enforced(scope, spec.strip_env.clone()));
+        let planned = spec.policy.clone();
         // The rest of the session — tool surface, escalation, system prompt — is built the way every
         // entry point builds it (024 FR-006), around the scope created on the shared engine.
         let mut session = match crate::session::build(spec, &|_| {}).await {
@@ -211,6 +217,22 @@ pub async fn run_concurrent(
                 detail: e.to_string()
             }),
         };
+        // The scope was planned from the scenario's policy as written, before the builder ran. The
+        // builder's floor is that policy with what every session adds to it — the deny over a
+        // configured findings directory, a granted scanner's report directory — and it is what the
+        // loop takes the scope to be enforcing. Where the two differ, install the floor before any
+        // tool runs, as every other entry point compiles its scope from it.
+        let floor = session.escalation.as_ref().map(|e| e.base.clone());
+        if let Some(floor) = floor.filter(|f| planned.as_ref() != Some(f)) {
+            if let Err(detail) = session.sandbox.reload(&floor) {
+                if let Err(e) = session.shutdown().await {
+                    eprintln!("bee: scope cleanup failed: {e}");
+                }
+                fail!(EpisodeStatus::InfraError {
+                    detail: format!("session policy: {detail}")
+                });
+            }
+        }
 
         tasks.spawn(async move {
             let opts = LoopOptions {

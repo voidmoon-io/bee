@@ -10,7 +10,8 @@ use std::process::ExitCode;
 
 use clap::Args;
 
-use bee::{run_batch, run_episode_with, BatchConfig, EpisodeOptions, EpisodeTranscript, Scenario};
+use bee::batch::run_batch_under;
+use bee::{run_episode_with, BatchConfig, EpisodeOptions, EpisodeTranscript, Scenario};
 
 use crate::app::config::{self, EffectiveConfig, Flags};
 use crate::app::session::{self, EX_DATAERR, EX_IOERR, EX_SOFTWARE, EX_USAGE};
@@ -306,15 +307,19 @@ async fn run(args: RunArgs) -> ExitCode {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    if let Err(e) = session::merge_sandbox_flag(args.sandbox, args.host) {
-        eprintln!("{CMD}: {}", e.detail);
-        return ExitCode::from(e.code);
-    }
+    let sandbox = match session::merge_sandbox_flag(args.sandbox, args.host) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{CMD}: {}", e.detail);
+            return ExitCode::from(e.code);
+        }
+    };
 
     // Batch mode carries its own providers, so it resolves configuration only for presentation.
-    // Everything else needs a complete configuration before anything is contacted.
+    // Everything else needs a complete configuration before anything is contacted. What it runs
+    // under is still the operator's to say: `--sandbox` / `--host`, as merged above.
     if args.batch {
-        return run_batch_mode(&args, &cwd).await;
+        return run_batch_mode(&args, &cwd, sandbox).await;
     }
 
     let cfg = match config::resolve(&cwd, &args.flags()) {
@@ -431,13 +436,14 @@ async fn run(args: RunArgs) -> ExitCode {
                         return ExitCode::from(EX_USAGE);
                     }
                 };
-                let effective = match ceiling.derive(base) {
-                    Ok(p) => p,
-                    Err(error) => {
-                        eprintln!("{CMD}: policy exceeds capability ceiling: {error}");
-                        return ExitCode::from(EX_USAGE);
-                    }
-                };
+                let effective =
+                    match ceiling.derive(&bee_userspace::SystemResolver::current(), base) {
+                        Ok(p) => p,
+                        Err(error) => {
+                            eprintln!("{CMD}: policy exceeds capability ceiling: {error}");
+                            return ExitCode::from(EX_USAGE);
+                        }
+                    };
                 vec![effective, ceiling]
             }
             None => vec![base],
@@ -564,7 +570,7 @@ fn check_http_scope(
             let ceiling = bee_core::Policy::from_path(cp)
                 .map_err(|e| format!("ceiling policy {}: {e}", cp.display()))?;
             ceiling
-                .derive(requested)
+                .derive(&bee_userspace::SystemResolver::current(), requested)
                 .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?
         }
         None => requested,
@@ -583,7 +589,11 @@ fn progress_sink(quiet: bool) -> Option<bee::ProgressSink> {
     if quiet {
         None
     } else {
-        Some(Box::new(|line: &str| eprintln!("{CMD}: {line}")))
+        // The line is model text, tool output or an audit target: escaped, so it cannot drive the
+        // operator's terminal or start a line of its own (`safe_text`).
+        Some(Box::new(|line: &str| {
+            eprintln!("{CMD}: {}", bee::safe_text::safe_line(line))
+        }))
     }
 }
 
@@ -652,7 +662,11 @@ fn transcript_filename(scenario_id: &str, model_id: &str) -> Result<String, Stri
 
 /// Batch: cross `--scenarios` with `--providers`, one transcript per pair. Exits nonzero iff a
 /// setup error stopped a pair from running at all (a TOML that could not be loaded).
-async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
+async fn run_batch_mode(
+    args: &RunArgs,
+    cwd: &Path,
+    sandbox: Option<bee_userspace::SandboxBackend>,
+) -> ExitCode {
     let (Some(scn_arg), Some(prov_arg)) = (&args.scenarios, &args.providers) else {
         eprintln!("{CMD}: --batch requires --scenarios and --providers");
         return ExitCode::from(EX_USAGE);
@@ -675,6 +689,7 @@ async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
             scenarios,
             providers,
             args.workdir_root.clone(),
+            sandbox,
             &args.out,
             args.redact_transcript,
             progress_sink(args.quiet),
@@ -687,7 +702,19 @@ async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
         providers,
         workdir_root: args.workdir_root.clone(),
     };
-    let result = run_batch(&config, progress_sink(args.quiet)).await;
+    // The enforcement invariant, per scenario, before any of its episodes starts. A scenario that
+    // is refused becomes a setup error for each of its pairs; it is never run some weaker way.
+    let host_announced = std::sync::atomic::AtomicBool::new(false);
+    let decide = |scenario: &Scenario| -> Result<bee::session::Enforcement, String> {
+        let enforcement = batch_enforcement(scenario, sandbox).map_err(|e| e.detail)?;
+        if enforcement == bee::session::Enforcement::Host
+            && !host_announced.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            session::announce_host_mode(CMD);
+        }
+        Ok(enforcement)
+    };
+    let result = run_batch_under(&config, progress_sink(args.quiet), Some(&decide)).await;
 
     for e in &result.errors {
         eprintln!(
@@ -712,6 +739,24 @@ async fn run_batch_mode(args: &RunArgs, cwd: &Path) -> ExitCode {
     } else {
         ExitCode::from(EX_DATAERR)
     }
+}
+
+/// What one scenario of a batch runs under: the invariant every other entry point applies
+/// ([`session::resolve_enforcement`], then the chosen backend's own support check), asked per
+/// scenario. Batch has no `--policy` of its own, so a scenario's `policy_path` is the only policy
+/// there is: it counts as configured, and — a scenario being a portable artifact — does not
+/// contradict `--host`.
+fn batch_enforcement(
+    scenario: &Scenario,
+    sandbox: Option<bee_userspace::SandboxBackend>,
+) -> Result<bee::session::Enforcement, session::EnforcementError> {
+    let has_policy = !scenario.policy_path.as_os_str().is_empty()
+        && scenario.policy_path != Path::new("/dev/null");
+    let enforcement = session::resolve_enforcement(has_policy, false, sandbox)?;
+    if enforcement != bee::session::Enforcement::Host {
+        session::require_backend_support(enforcement)?;
+    }
+    Ok(enforcement)
 }
 
 fn expand_list(arg: &str, flag: &str) -> Result<Vec<PathBuf>, ExitCode> {
@@ -807,6 +852,7 @@ async fn run_concurrent_mode(
     scenario_paths: Vec<PathBuf>,
     provider_paths: Vec<PathBuf>,
     workdir_root: Option<PathBuf>,
+    sandbox: Option<bee_userspace::SandboxBackend>,
     out: &Option<PathBuf>,
     redact: bool,
     progress: Option<bee::ProgressSink>,
@@ -821,6 +867,24 @@ async fn run_concurrent_mode(
             Ok(mut s) => {
                 // Operator-declared, never scenario-declared (see `WorkdirSetup::root`).
                 s.workdir.root = workdir_root.clone();
+                // The enforcement invariant, per scenario. Every episode of a concurrent batch is
+                // a scope on one shared eBPF supervisor, so the kernel is the only answer it can
+                // act on: any other is refused here rather than quietly replaced by it.
+                match batch_enforcement(&s, sandbox) {
+                    Ok(bee::session::Enforcement::Kernel) => {}
+                    Ok(other) => {
+                        eprintln!(
+                            "{CMD}: --concurrent runs every episode in a kernel scope on one \
+                             shared supervisor and cannot run under --sandbox {}; drop one.",
+                            other.backend()
+                        );
+                        return ExitCode::from(EX_USAGE);
+                    }
+                    Err(e) => {
+                        eprintln!("{CMD}: scenario {}: {}", p.display(), e.detail);
+                        return ExitCode::from(e.code);
+                    }
+                }
                 scenarios.push(s)
             }
             Err(e) => {
@@ -859,6 +923,7 @@ async fn run_concurrent_mode(
     _scenario_paths: Vec<PathBuf>,
     _provider_paths: Vec<PathBuf>,
     _workdir_root: Option<PathBuf>,
+    _sandbox: Option<bee_userspace::SandboxBackend>,
     _out: &Option<PathBuf>,
     _redact: bool,
     _progress: Option<bee::ProgressSink>,
@@ -1043,5 +1108,70 @@ mod tests {
         assert!(raw.contains(secret));
         assert!(!red.contains(secret), "{red}");
         assert!(red.contains(rig_core::redact::REDACTED), "{red}");
+    }
+
+    /// A batch scenario as `--scenarios` loads it, naming `policy_path`.
+    fn batch_scenario(dir: &Path, name: &str, policy_path: &str) -> Scenario {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "[scenario]\nid = \"s\"\npolicy_path = \"{policy_path}\"\n\
+                 system_prompt = \"x\"\ntask = \"t\"\nturn_limit = 1\ntimeout_secs = 5\n\
+                 tools = []\n"
+            ),
+        )
+        .unwrap();
+        Scenario::from_path(&path).unwrap()
+    }
+
+    // The invariant the single-run path applies holds for every scenario of a batch: what nobody
+    // asked for is never the host, and a policy nothing would enforce is refused, not ignored.
+    #[test]
+    fn a_batch_scenario_is_never_run_on_the_host_unasked() {
+        use bee::session::Enforcement;
+        use bee_userspace::SandboxBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("p.toml");
+        std::fs::write(&policy, "[policy]\nname = \"p\"\nmode = \"enforce\"\n").unwrap();
+        let with_policy = batch_scenario(dir.path(), "with.toml", policy.to_str().unwrap());
+        let without = batch_scenario(dir.path(), "without.toml", "/dev/null");
+
+        // No `--sandbox`, no `--host`.
+        match batch_enforcement(&with_policy, None) {
+            Ok(e) => {
+                let enforcing_build = cfg!(feature = "enforce");
+                assert!(enforcing_build, "a host build answered {e:?}");
+                assert_eq!(e, Enforcement::Kernel);
+            }
+            Err(e) => {
+                if !cfg!(feature = "enforce") {
+                    assert_eq!(e.code, EX_USAGE);
+                    assert!(
+                        e.detail.contains("built without enforcement"),
+                        "{}",
+                        e.detail
+                    );
+                }
+            }
+        }
+        assert!(batch_enforcement(&without, None).is_err());
+
+        // `--host` is the operator asking. A scenario is a portable artifact, so its own
+        // `policy_path` does not contradict the flag the way `--policy` would.
+        for scenario in [&with_policy, &without] {
+            assert_eq!(
+                batch_enforcement(scenario, Some(SandboxBackend::Host)).ok(),
+                Some(Enforcement::Host)
+            );
+        }
+
+        // `--sandbox landlock` is honoured or refused, never replaced by the host.
+        assert_ne!(
+            batch_enforcement(&with_policy, Some(SandboxBackend::Landlock)).ok(),
+            Some(Enforcement::Host)
+        );
+        assert!(batch_enforcement(&without, Some(SandboxBackend::Landlock)).is_err());
     }
 }

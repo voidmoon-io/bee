@@ -158,17 +158,13 @@ fn headers_of(head: &[u8]) -> (String, Vec<Header>) {
     (first, headers)
 }
 
-fn body(store: &Store, sha: Option<&String>) -> (Vec<u8>, String) {
+/// The body stored as `sha`, decoded as `head` — the head it travelled under — says it is encoded.
+fn body(store: &Store, sha: Option<&String>, head: &[u8]) -> (Vec<u8>, String) {
     let Some(sha) = sha else {
         return (Vec::new(), "identity".into());
     };
     let raw = store.read_blob(sha).ok().flatten().unwrap_or_default();
-    let enc = store
-        .blob_meta(sha)
-        .ok()
-        .flatten()
-        .map(|m| m.encoding)
-        .unwrap_or_else(|| "identity".into());
+    let enc = crate::store::content_encoding(head);
     let decoded = crate::slice::decode(&raw, &enc, crate::slice::DECODE_CAP)
         .map(|d| d.bytes)
         .unwrap_or(raw);
@@ -222,8 +218,8 @@ fn entry(store: &Store, e: &StoredExchange) -> Entry {
             .unwrap_or(&"HTTP/1.1")
             .to_string()
     };
-    let (req_body, _) = body(store, e.req_body.as_ref());
-    let (resp_body, _) = body(store, e.resp_body.as_ref());
+    let (req_body, _) = body(store, e.req_body.as_ref(), &e.req_head);
+    let (resp_body, _) = body(store, e.resp_body.as_ref(), &e.resp_head);
     let mime = |hs: &[Header]| {
         hs.iter()
             .find(|h| h.name.eq_ignore_ascii_case("content-type"))

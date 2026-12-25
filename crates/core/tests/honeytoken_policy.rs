@@ -3,6 +3,10 @@
 use bee_core::honeytoken::HoneytokenKind;
 use bee_core::Policy;
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn parent_policy() -> Policy {
     Policy::from_toml(
         r#"
@@ -106,7 +110,7 @@ canary_domain = "sub.canary.example.test"
 "#,
     )
     .expect("valid child");
-    let effective = parent.derive(child).expect("valid attenuation");
+    let effective = parent.derive(&R, child).expect("valid attenuation");
     let ht = effective.honeytoken.expect("effective honeytoken");
     // Omitted max_active and allowed_kinds inherit parent's restrictions.
     assert_eq!(ht.max_active, Some(10));
@@ -125,7 +129,7 @@ mode = "enforce"
 "#,
     )
     .expect("valid child");
-    let effective = parent.derive(child).expect("valid attenuation");
+    let effective = parent.derive(&R, child).expect("valid attenuation");
     assert!(effective.honeytoken.is_none());
 }
 
@@ -142,7 +146,7 @@ mode = "enforce"
 "#,
     )
     .unwrap();
-    assert!(bare_parent.derive(parent.clone()).is_err());
+    assert!(bare_parent.derive(&R, parent.clone()).is_err());
 
     // Widening allowed_paths.
     let wide_path = Policy::from_toml(
@@ -155,7 +159,7 @@ allowed_paths = ["/etc"]
 "#,
     )
     .unwrap();
-    assert!(parent.derive(wide_path).is_err());
+    assert!(parent.derive(&R, wide_path).is_err());
 
     // Widening allowed_kinds.
     let wide_kind = Policy::from_toml(
@@ -169,7 +173,7 @@ allowed_kinds = ["ssh_key"]
 "#,
     )
     .unwrap();
-    assert!(parent.derive(wide_kind).is_err());
+    assert!(parent.derive(&R, wide_kind).is_err());
 
     // Widening callback_base_url.
     let wide_url = Policy::from_toml(
@@ -182,7 +186,7 @@ callback_base_url = "https://evil.example.test"
 "#,
     )
     .unwrap();
-    assert!(parent.derive(wide_url).is_err());
+    assert!(parent.derive(&R, wide_url).is_err());
 
     // Widening canary_domain.
     let wide_domain = Policy::from_toml(
@@ -195,7 +199,7 @@ canary_domain = "evil-canary.example.test"
 "#,
     )
     .unwrap();
-    assert!(parent.derive(wide_domain).is_err());
+    assert!(parent.derive(&R, wide_domain).is_err());
 
     // Widening max_active.
     let wide_max = Policy::from_toml(
@@ -209,7 +213,7 @@ max_active = 11
 "#,
     )
     .unwrap();
-    assert!(parent.derive(wide_max).is_err());
+    assert!(parent.derive(&R, wide_max).is_err());
 
     // Widening allow_http_listener.
     let mut no_listener = parent.clone();
@@ -225,5 +229,5 @@ allow_http_listener = true
 "#,
     )
     .unwrap();
-    assert!(no_listener.derive(wants_listener).is_err());
+    assert!(no_listener.derive(&R, wants_listener).is_err());
 }

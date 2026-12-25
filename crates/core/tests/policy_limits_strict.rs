@@ -5,6 +5,10 @@
 use bee_core::{CpuMax, HostPort, Policy, PolicyError, ResourceLimits};
 use proptest::prelude::*;
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn p(toml: &str) -> Policy {
     Policy::from_toml(toml).expect("valid policy")
 }
@@ -158,7 +162,7 @@ memory_max = "1GiB"
 cpu_max = "100%"
 "#);
     let child = p("[policy]\nname = \"c\"\n");
-    let derived = parent.derive(child).unwrap();
+    let derived = parent.derive(&R, child).unwrap();
     assert_eq!(derived.limits, parent.limits);
 }
 
@@ -173,7 +177,7 @@ pids_max = 16
 memory_max = "256M"
 cpu_max = "50%"
 "#);
-    let derived = parent.derive(child.clone()).unwrap();
+    let derived = parent.derive(&R, child.clone()).unwrap();
     assert_eq!(derived.limits, child.limits);
 }
 
@@ -189,21 +193,21 @@ cpu_max = "50%"
 "#);
 
     let bad_pids = p("[policy]\nname = \"c\"\n[policy.limits]\npids_max = 33\n");
-    let err = parent.derive(bad_pids).unwrap_err();
+    let err = parent.derive(&R, bad_pids).unwrap_err();
     assert_eq!(err.capability, "limits.pids_max");
 
     let bad_mem = p("[policy]\nname = \"c\"\n[policy.limits]\nmemory_max = \"513M\"\n");
-    let err = parent.derive(bad_mem).unwrap_err();
+    let err = parent.derive(&R, bad_mem).unwrap_err();
     assert_eq!(err.capability, "limits.memory_max");
 
     // 51000 / 100000 > 50000 / 100000
     let bad_cpu = p("[policy]\nname = \"c\"\n[policy.limits]\ncpu_max = \"51000 100000\"\n");
-    let err = parent.derive(bad_cpu).unwrap_err();
+    let err = parent.derive(&R, bad_cpu).unwrap_err();
     assert_eq!(err.capability, "limits.cpu_max");
 
     // Different period, higher ratio: 30000 / 50000 (60%) > 50000 / 100000 (50%)
     let bad_cpu_ratio = p("[policy]\nname = \"c\"\n[policy.limits]\ncpu_max = \"30000 50000\"\n");
-    let err = parent.derive(bad_cpu_ratio).unwrap_err();
+    let err = parent.derive(&R, bad_cpu_ratio).unwrap_err();
     assert_eq!(err.capability, "limits.cpu_max");
 }
 
@@ -213,11 +217,11 @@ fn cpu_max_exact_ratio_cross_multiplication_accepts_equal_or_lower_and_handles_l
 
     // Equivalent ratio: 25000 / 50000 == 50%
     let eq_ratio = p("[policy]\nname = \"c\"\n[policy.limits]\ncpu_max = \"25000 50000\"\n");
-    assert!(parent.derive(eq_ratio).is_ok());
+    assert!(parent.derive(&R, eq_ratio).is_ok());
 
     // Stricter ratio: 24999 / 50000 < 50%
     let lower_ratio = p("[policy]\nname = \"c\"\n[policy.limits]\ncpu_max = \"24999 50000\"\n");
-    assert!(parent.derive(lower_ratio).is_ok());
+    assert!(parent.derive(&R, lower_ratio).is_ok());
 
     // Values that would overflow u64 multiplication must not panic or miscompare (uses u128).
     let mut huge_parent = p("[policy]\nname = \"p\"\n");
@@ -230,14 +234,14 @@ fn cpu_max_exact_ratio_cross_multiplication_accepts_equal_or_lower_and_handles_l
         quota_us: u64::MAX / 4,
         period_us: u64::MAX,
     });
-    assert!(huge_parent.derive(huge_child_ok).is_ok());
+    assert!(huge_parent.derive(&R, huge_child_ok).is_ok());
 
     let mut huge_child_bad = p("[policy]\nname = \"c\"\n");
     huge_child_bad.limits.cpu_max = Some(CpuMax {
         quota_us: u64::MAX,
         period_us: u64::MAX,
     });
-    assert!(huge_parent.derive(huge_child_bad).is_err());
+    assert!(huge_parent.derive(&R, huge_child_bad).is_err());
 }
 
 fn arb_cpu() -> impl Strategy<Value = Option<CpuMax>> {
@@ -290,7 +294,7 @@ proptest! {
         };
         let expected_ok = pids_ok && mem_ok && cpu_ok;
 
-        match parent.derive(child) {
+        match parent.derive(&R, child) {
             Ok(derived) => {
                 prop_assert!(expected_ok, "accepted wider limits: parent={parent_limits:?}, child={child_limits:?}");
                 // Effective limits must always preserve parent caps and stay <= parent.
@@ -336,14 +340,14 @@ fn cpu_max_floor_is_1000_microseconds_each_in_parse_validate_and_derive() {
     for (q, per) in [(999, 100_000), (100_000, 999)] {
         assert!(CpuMax::try_from(format!("{q} {per}")).is_err(), "{q} {per}");
         assert!(with_cpu(q, per).validate().is_err(), "{q} {per}");
-        let err = parent.derive(with_cpu(q, per)).unwrap_err();
+        let err = parent.derive(&R, with_cpu(q, per)).unwrap_err();
         assert_eq!(err.capability, "limits.cpu_max");
     }
     // Exactly the floor is allowed everywhere.
     assert!(CpuMax::try_from("1000 1000".to_string()).is_ok());
     assert!(CpuMax::try_from("1%".to_string()).is_ok());
     assert!(with_cpu(1000, 1000).validate().is_ok());
-    assert!(parent.derive(with_cpu(1000, 1000)).is_ok());
+    assert!(parent.derive(&R, with_cpu(1000, 1000)).is_ok());
 }
 
 #[test]
@@ -369,7 +373,7 @@ name = "c"
 pids_max = 32
 memory_max = "512M"
 "#);
-    assert!(parent.derive(child).is_ok());
+    assert!(parent.derive(&R, child).is_ok());
 }
 
 #[test]
@@ -432,11 +436,17 @@ fn denies_unmatched_writes_follows_write_rules_and_the_inherited_default() {
     assert!(inherited.denies_unmatched_writes());
     // A read-only child of a writing parent keeps the parent's write allowlisting.
     let child = p("[policy]\nname = \"c\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
-    assert!(writes.derive(child).unwrap().defaults.deny_unmatched_writes);
+    assert!(
+        writes
+            .derive(&R, child)
+            .unwrap()
+            .defaults
+            .deny_unmatched_writes
+    );
     let child = p("[policy]\nname = \"c\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
     assert!(
         !read_only
-            .derive(child)
+            .derive(&R, child)
             .unwrap()
             .defaults
             .deny_unmatched_writes

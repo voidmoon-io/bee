@@ -72,7 +72,9 @@ pub(crate) async fn run_deterministic_stage_with_hooks(
 ) -> Result<DeterministicStageResult, DeterministicError> {
     let started = Instant::now();
     let stage_timeout = stage.timeout_secs.unwrap_or(DEFAULT_STAGE_TIMEOUT_SECS);
-    let stage_deadline = deadline.min(started + Duration::from_secs(stage_timeout));
+    let stage_deadline = started
+        .checked_add(Duration::from_secs(stage_timeout))
+        .map_or(deadline, |d| deadline.min(d));
 
     let (status, output, tool_calls) = if let Some(tool_name) = &stage.tool {
         run_direct_tool(

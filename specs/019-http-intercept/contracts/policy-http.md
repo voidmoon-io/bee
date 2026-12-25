@@ -86,7 +86,9 @@ are not parsed (the same limit as the `Host` check).
 Attenuation: a child's `methods` ⊆ the parent's (the parent's default when it lists none). A child
 section without `methods` gets the default, narrowed to what the parent allows; a child with no
 `[policy.http]` inherits the parent's section whole, `methods` included. So a project policy cannot
-widen the list past the operator's ceiling.
+widen the list past the operator's ceiling. Nor can it step around the list: a target the parent
+inspects stays inspected in the child (the parent's `inspect` pattern is re-added when the child
+leaves it out, and to a target granted at run time), and cannot be moved to `egress`.
 
 Widening at run time: a `refused_method` refusal proposes exactly that method (`GrantDelta
 .http_methods`) through the same escalate cycle as a target — ceiling check first (the ceiling must

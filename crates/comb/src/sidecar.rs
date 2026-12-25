@@ -33,8 +33,8 @@ use tokio::sync::oneshot;
 use bee_core::compiler::HttpScope;
 
 use crate::control::{
-    ExchangeRecord, FrameReader, FrameWriter, FromWorker, OriginKind, ProxyEvent, RawTarget,
-    ToWorker, WireCtx, PROTOCOL_VERSION,
+    CodecError, ExchangeRecord, FrameReader, FrameWriter, FromWorker, OriginKind, ProxyEvent,
+    RawTarget, ToWorker, WireCtx, PROTOCOL_VERSION,
 };
 use crate::store::{ExchangeBytes, Store};
 
@@ -53,6 +53,14 @@ const RESTART_DEADLINE: Duration = Duration::from_secs(20);
 /// carrying no call id). Older unattributed events are evicted once full so repeated bad-auth
 /// traffic cannot grow `events[""]` without bound.
 const MAX_UNATTRIBUTED_EVENTS: usize = 256;
+/// Segments in the largest frame a worker sends: an exchange's request head and body, its response
+/// head and body, and the original head and body of a request a rule rewrote.
+const MAX_WORKER_SEGMENTS: usize = 6;
+/// Name lookups run for the worker at once, and how many more may wait their turn. Each one holds
+/// a blocking thread, and the worker is not trusted to ask at a sane rate; past the second number
+/// a lookup is refused instead of queued.
+const MAX_CONCURRENT_LOOKUPS: usize = 16;
+const MAX_QUEUED_LOOKUPS: usize = 256;
 
 /// Test hook: called with the name of each restart-replay step as it is reached, and awaited
 /// before the replay goes on. `launched`: the new worker is up and nothing is restored; `rules`:
@@ -214,6 +222,13 @@ struct Inner {
     /// The scope the worker currently enforces: the configured one, replaced on each acknowledged
     /// `scope.update` (US3). A restarted worker is initialised with this, not the original.
     scope: Mutex<HttpScope>,
+    /// A scope sent to the worker in a `scope.update` that is not recorded in `scope` yet. The
+    /// worker may ask for one of its names between applying it and its ack being recorded here.
+    scope_pending: Mutex<Option<HttpScope>>,
+    /// Bounds the name lookups run for the worker ([`MAX_CONCURRENT_LOOKUPS`]).
+    lookups: Arc<tokio::sync::Semaphore>,
+    /// Lookups running or waiting to ([`MAX_QUEUED_LOOKUPS`]).
+    lookups_waiting: AtomicUsize,
     /// Fuzz runs awaiting their `fuzz.done` (US6).
     fuzz_waiters: Mutex<HashMap<String, oneshot::Sender<FuzzCounts>>>,
     /// Intercept rules installed this session, with hit counts from `rule_fired` events (US7).
@@ -292,6 +307,19 @@ impl Interceptor {
                 .insert_attribution(a)
                 .map_err(|e| format!("exchange store attribution: {e}"))?;
         }
+        let me = Self::assemble(cfg, port, listener, spawn, store);
+        me.launch(false).await?;
+        Ok(me)
+    }
+
+    /// The handle with no worker behind it yet: what [`Interceptor::start`] launches one for.
+    fn assemble(
+        cfg: InterceptorConfig,
+        port: u16,
+        listener: std::net::TcpListener,
+        spawn: SpawnFn,
+        store: Store,
+    ) -> Interceptor {
         let cfg_scope = cfg.http_scope.clone();
         let inner = Arc::new(Inner {
             cfg,
@@ -315,6 +343,9 @@ impl Interceptor {
             ca_cert_pem: Mutex::new(None),
             on_event: Mutex::new(None),
             scope: Mutex::new(cfg_scope),
+            scope_pending: Mutex::new(None),
+            lookups: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+            lookups_waiting: AtomicUsize::new(0),
             fuzz_waiters: Mutex::new(HashMap::new()),
             rules: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
@@ -324,9 +355,7 @@ impl Interceptor {
             gate_waiters: AtomicUsize::new(0),
             replay_hook: Mutex::new(None),
         });
-        let me = Interceptor { inner };
-        me.launch(false).await?;
-        Ok(me)
+        Interceptor { inner }
     }
 
     /// The loopback port tool children are pointed at.
@@ -769,6 +798,18 @@ impl Interceptor {
         // recorded before a restart can read it.
         let _gate = self.gate().await;
         let scope_for_msg = scope.clone();
+        // From the moment the worker may hold the new scope until it is recorded here (or the
+        // update is abandoned), a name only the new scope declares is one the worker may resolve.
+        struct Pending<'a>(&'a Mutex<Option<HttpScope>>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut p) = self.0.lock() {
+                    *p = None;
+                }
+            }
+        }
+        *self.inner.scope_pending.lock().expect("scope lock") = Some(scope.clone());
+        let _pending = Pending(&self.inner.scope_pending);
         self.request(
             |req_id| ToWorker::ScopeUpdate {
                 req_id,
@@ -980,12 +1021,26 @@ impl Interceptor {
                 "the proxy worker is not running".into(),
             ));
         };
-        if let Err(e) = w.write(msg, segs).await {
-            live.alive = false;
-            live.recovering = false;
-            return Err(InterceptError::Unavailable(format!("control channel: {e}")));
+        match w.write(msg, segs).await {
+            Ok(()) => Ok(()),
+            // Nothing was written: the frame was refused before its first byte, so the channel is
+            // intact and the worker is as it was. The fault is this one call's.
+            Err(e) if !frame_error_ends_channel(&e) => Err(InterceptError::Worker {
+                code: "invalid".into(),
+                message: format!("the request does not fit one control frame: {e}"),
+            }),
+            // A frame may be half-written, and the stream cannot be resynchronised. Stop the
+            // worker rather than leave it serving on credentials that can no longer be revoked;
+            // its reader sees the channel end and restarts it (or gives up), as for any death.
+            Err(e) => {
+                live.alive = false;
+                live.recovering = false;
+                if let Some(child) = live.child.as_mut() {
+                    let _ = child.start_kill();
+                }
+                Err(InterceptError::Unavailable(format!("control channel: {e}")))
+            }
         }
-        Ok(())
     }
 
     /// Spawn the worker, hand it fd 3, send `init`, await `hello`, and start the reader. Boxed with
@@ -1062,10 +1117,7 @@ impl Interceptor {
             )
             .await
             .map_err(|e| format!("init: {e}"))?;
-        let mut reader = FrameReader::new(
-            stdout,
-            self.inner.cfg.http_scope.limits.max_body_bytes + (1 << 20),
-        );
+        let mut reader = worker_reader(stdout, self.inner.cfg.http_scope.limits.max_body_bytes);
         let hello = tokio::time::timeout(HELLO_TIMEOUT, reader.read::<FromWorker>()).await;
         match hello {
             // Another build's worker: the binary at the worker's path is not the one this harness
@@ -1195,7 +1247,11 @@ impl Interceptor {
             FromWorker::Tunnel(t) => {
                 let _ = self.with_store(|s| s.insert_tunnel(&t));
             }
-            FromWorker::ProxyEvent(ev) => {
+            FromWorker::ProxyEvent(mut ev) => {
+                // Which session an event belongs to is this side's knowledge, not the worker's
+                // word: it goes on to the audit sink and the store under the id of the session
+                // whose worker this is.
+                ev.session_id.clone_from(&self.inner.cfg.session_id);
                 if ev.kind.is_refusal() {
                     let evicting = self.with_store(|s| {
                         let _ = s.insert_refusal(&ev);
@@ -1230,12 +1286,39 @@ impl Interceptor {
                 bucket.push(ev);
             }
             FromWorker::Resolve { req_id, host } => {
+                // The worker is not trusted: it gets no lookup for a name its scope does not
+                // declare (this process is outside every scope, and a lookup is a message to
+                // whoever serves the name), and no more than a bounded number at a time.
+                let refused = if !self.declares(&host) {
+                    Some(format!(
+                        "{host} is not one of this proxy scope's targets or egress hosts"
+                    ))
+                } else if self.inner.lookups_waiting.fetch_add(1, Ordering::SeqCst)
+                    >= MAX_QUEUED_LOOKUPS
+                {
+                    self.inner.lookups_waiting.fetch_sub(1, Ordering::SeqCst);
+                    Some("too many name lookups are waiting".to_string())
+                } else {
+                    None
+                };
+                if let Some(error) = refused {
+                    let reply = ToWorker::Resolved {
+                        req_id,
+                        addrs: Vec::new(),
+                        error: Some(error),
+                        admitted: false,
+                    };
+                    let _ = self.write_as(&reply, &[], true).await;
+                    return;
+                }
                 let resolver = self.inner.cfg.resolver.clone();
                 let admit = self.inner.cfg.admit.clone();
                 let me = self.clone();
                 tokio::spawn(async move {
                     let lookup = host.clone();
+                    let turn = me.inner.lookups.clone().acquire_owned().await;
                     let r = tokio::task::spawn_blocking(move || {
+                        let _turn = turn;
                         let addrs = resolver(&lookup)?;
                         match admit {
                             // The reload happens here, before the answer: the worker connects
@@ -1247,6 +1330,7 @@ impl Interceptor {
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
+                    me.inner.lookups_waiting.fetch_sub(1, Ordering::SeqCst);
                     let reply = match r {
                         Ok((addrs, None)) => ToWorker::Resolved {
                             req_id,
@@ -1535,6 +1619,51 @@ impl Interceptor {
     fn notice(&self, msg: String) {
         self.inner.notices.lock().expect("notices lock").push(msg);
     }
+
+    /// Whether `host` is a name the worker has reason to resolve: one its scope declares, or one
+    /// declared by a scope it has just been sent.
+    fn declares(&self, host: &str) -> bool {
+        scope_declares(&self.inner.scope.lock().expect("scope lock"), host)
+            || self
+                .inner
+                .scope_pending
+                .lock()
+                .expect("scope lock")
+                .as_ref()
+                .is_some_and(|s| scope_declares(s, host))
+    }
+}
+
+/// Whether `host` is one of `scope`'s targets or egress hosts, compared as the worker compares
+/// them. The worker only ever asks for the name of an entry it matched.
+fn scope_declares(scope: &HttpScope, host: &str) -> bool {
+    use bee_core::pattern::normalize_host;
+    let host = normalize_host(host);
+    scope
+        .targets
+        .iter()
+        .chain(&scope.egress)
+        .any(|e| normalize_host(&e.host) == host)
+}
+
+/// Whether a failed write leaves the control channel unusable. A frame refused for what it is —
+/// too large, not serialisable — fails before any byte of it is written
+/// ([`FrameWriter::write`]), so the stream is still in step; an I/O error can come mid-frame.
+fn frame_error_ends_channel(e: &CodecError) -> bool {
+    matches!(e, CodecError::Io(_))
+}
+
+/// The reader for a worker's frames. The worker is not trusted, so every size it declares is
+/// bounded before anything is allocated: one segment by the largest body the policy stores (and a
+/// head beside it), a frame by the six segments an exchange can have and by four such segments in
+/// total — an exchange carries at most three bodies.
+fn worker_reader<R: tokio::io::AsyncRead + Unpin>(
+    stdout: R,
+    max_body_bytes: u64,
+) -> FrameReader<R> {
+    let max_segment = max_body_bytes.saturating_add(1 << 20);
+    FrameReader::new(stdout, max_segment)
+        .with_frame_limits(MAX_WORKER_SEGMENTS, max_segment.saturating_mul(4))
 }
 
 struct PendingGuard {
@@ -1619,5 +1748,324 @@ fn record_leads(store: &mut Store, rec: &ExchangeRecord, bytes: &ExchangeBytes, 
     for lead in crate::passive::check(rec, bytes, &decoded) {
         let key = format!("{}|{}:{}|{}", lead.kind, rec.host, rec.port, path);
         let _ = store.record_lead(lead.kind, lead.summary, &key, id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{now_rfc3339, Origin, Outcome, SendPath, Timing, TlsInfo, MAX_JSON};
+    use bee_core::compiler::{EnforcedBy, Role, ScopeEntry};
+    use bee_core::policy::HttpLimits;
+
+    fn entry(host: &str, port: u16, role: Role) -> ScopeEntry {
+        ScopeEntry {
+            host: host.into(),
+            port,
+            resolved: vec!["127.0.0.2".parse().unwrap()],
+            role,
+            enforced_by: vec![EnforcedBy::Proxy { host: host.into() }],
+        }
+    }
+
+    fn scope() -> HttpScope {
+        HttpScope {
+            targets: vec![entry("app.test", 443, Role::Target)],
+            egress: vec![entry("prov.test", 8443, Role::Egress)],
+            inspect: vec![],
+            insecure_upstream: vec![],
+            methods: bee_core::policy::default_http_methods(),
+            limits: HttpLimits::default(),
+        }
+    }
+
+    /// An interceptor with no worker behind it: the store, the scope, and `resolver`.
+    fn offline(root: &std::path::Path, resolver: HarnessResolver) -> Interceptor {
+        let cfg = InterceptorConfig {
+            session_id: "sess".into(),
+            project_root: root.to_path_buf(),
+            http_scope: scope(),
+            enforcement: Enforcement::Advisory {
+                reason: "test".into(),
+            },
+            resolver,
+            admit: None,
+            attribution: None,
+            ca_bundle: None,
+        };
+        let store = Store::open(root, "sess", &cfg.http_scope.limits).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let spawn: SpawnFn = Box::new(|| Err(std::io::Error::other("no worker in this test")));
+        Interceptor::assemble(cfg, 0, listener, spawn, store)
+    }
+
+    fn no_resolver() -> HarnessResolver {
+        Arc::new(|host: &str| Err(format!("{host} must not be looked up")))
+    }
+
+    /// Stand `cat` in for the worker: it takes every frame written to it and hands it back, so a
+    /// test can read what the worker was sent.
+    async fn attach_echo(icpt: &Interceptor) -> FrameReader<tokio::process::ChildStdout> {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn cat");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut live = icpt.inner.live.lock().await;
+        live.writer = Some(FrameWriter::new(stdin));
+        live.child = Some(child);
+        live.alive = true;
+        FrameReader::new(stdout, 1 << 20)
+    }
+
+    #[tokio::test]
+    async fn a_worker_frame_is_bounded_in_segment_count_and_total() {
+        use tokio::io::AsyncWriteExt;
+        let seg: &[u8] = b"x";
+
+        // What an exchange can carry is accepted.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        FrameWriter::new(a)
+            .write(&FromWorker::Ack { req_id: 1 }, &[seg; MAX_WORKER_SEGMENTS])
+            .await
+            .unwrap();
+        let (_, segs) = worker_reader(b, 8)
+            .read::<FromWorker>()
+            .await
+            .unwrap()
+            .expect("one frame");
+        assert_eq!(segs.len(), MAX_WORKER_SEGMENTS);
+
+        // One segment more is not.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        FrameWriter::new(a)
+            .write(
+                &FromWorker::Ack { req_id: 1 },
+                &[seg; MAX_WORKER_SEGMENTS + 1],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            worker_reader(b, 8).read::<FromWorker>().await,
+            Err(CodecError::TooManySegments { got: 7, max: 6 })
+        ));
+
+        // Nor are segments that each fit but together exceed the frame's total — refused on the
+        // declaration alone, before a byte of them arrives (none is ever sent here).
+        let each = 8 + (1u64 << 20);
+        let json = serde_json::to_vec(&serde_json::json!({
+            "msg": { "type": "ack", "req_id": 1 },
+            "segments": [each, each, each, each, each],
+        }))
+        .unwrap();
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        a.write_all(&(json.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        a.write_all(&json).await.unwrap();
+        assert!(matches!(
+            worker_reader(b, 8).read::<FromWorker>().await,
+            Err(CodecError::SegmentsTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_frame_too_large_to_send_fails_the_call_and_not_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let icpt = offline(dir.path(), no_resolver());
+        let mut echoed = attach_echo(&icpt).await;
+
+        let big = ToWorker::CredsRevoke {
+            req_id: 1,
+            token: "x".repeat(MAX_JSON + 1),
+        };
+        let err = icpt.write(&big, &[]).await.unwrap_err();
+        assert!(
+            matches!(&err, InterceptError::Worker { code, .. } if code == "invalid"),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                crate::ops::OpError::from(err),
+                crate::ops::OpError::Invalid(_)
+            ),
+            "the caller's to fix, not a failure of the proxy"
+        );
+        // The worker is untouched and the channel still in step: the next frame arrives whole.
+        assert!(icpt.available().await);
+        let small = ToWorker::CredsRevoke {
+            req_id: 2,
+            token: "t".into(),
+        };
+        icpt.write(&small, &[]).await.unwrap();
+        let (got, _) = echoed.read::<ToWorker>().await.unwrap().expect("one frame");
+        assert_eq!(got, small);
+
+        // An I/O error is different: the channel is gone, and the worker is stopped with it.
+        {
+            let mut live = icpt.inner.live.lock().await;
+            live.child.as_mut().unwrap().kill().await.unwrap();
+        }
+        let err = icpt.write(&small, &[]).await.unwrap_err();
+        assert!(matches!(err, InterceptError::Unavailable(_)), "{err}");
+        assert!(!icpt.available().await);
+    }
+
+    #[tokio::test]
+    async fn a_name_the_scope_does_not_declare_is_refused_before_any_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let resolver: HarnessResolver = {
+            let asked = asked.clone();
+            Arc::new(move |host: &str| {
+                asked.lock().unwrap().push(host.to_string());
+                Ok(vec!["127.0.0.2".parse().unwrap()])
+            })
+        };
+        let icpt = offline(dir.path(), resolver);
+        let mut echoed = attach_echo(&icpt).await;
+
+        let resolve = |req_id, host: &str| FromWorker::Resolve {
+            req_id,
+            host: host.into(),
+        };
+        icpt.on_frame(resolve(1, "exfil.attacker.example"), Vec::new())
+            .await;
+        match echoed.read::<ToWorker>().await.unwrap().expect("an answer") {
+            (
+                ToWorker::Resolved {
+                    req_id: 1,
+                    addrs,
+                    error: Some(e),
+                    admitted: false,
+                },
+                _,
+            ) => {
+                assert!(addrs.is_empty());
+                assert!(e.contains("exfil.attacker.example"), "{e}");
+            }
+            (other, _) => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(asked.lock().unwrap().is_empty(), "nothing was looked up");
+
+        // A declared name — target or egress, compared as the worker compares them — is.
+        icpt.on_frame(resolve(2, "PROV.test."), Vec::new()).await;
+        match echoed.read::<ToWorker>().await.unwrap().expect("an answer") {
+            (
+                ToWorker::Resolved {
+                    req_id: 2,
+                    addrs,
+                    error: None,
+                    ..
+                },
+                _,
+            ) => assert_eq!(addrs, vec!["127.0.0.2".parse::<IpAddr>().unwrap()]),
+            (other, _) => panic!("expected an answer, got {other:?}"),
+        }
+        assert_eq!(*asked.lock().unwrap(), vec!["PROV.test.".to_string()]);
+        assert_eq!(icpt.inner.lookups_waiting.load(Ordering::SeqCst), 0);
+
+        // A name only a scope update in flight declares may be asked for: the worker applies the
+        // update before this side records its ack.
+        assert!(!icpt.declares("new.test"));
+        let mut wider = scope();
+        wider.targets.push(entry("new.test", 443, Role::Target));
+        *icpt.inner.scope_pending.lock().unwrap() = Some(wider);
+        assert!(icpt.declares("new.test"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_recorded_under_this_session_whatever_the_worker_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let icpt = offline(dir.path(), no_resolver());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let seen = seen.clone();
+            *icpt.inner.on_event.lock().unwrap() = Some(Box::new(move |ev: &ProxyEvent| {
+                seen.lock().unwrap().push(ev.session_id.clone());
+            }));
+        }
+        icpt.on_frame(
+            FromWorker::ProxyEvent(ProxyEvent {
+                ts: now_rfc3339(),
+                session_id: "someone-else".into(),
+                call_id: None,
+                layer: "proxy".into(),
+                kind: crate::control::ProxyEventKind::RefusedBadCredential,
+                host: "app.test".into(),
+                port: 443,
+                detail: serde_json::Value::Null,
+            }),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(*seen.lock().unwrap(), vec!["sess".to_string()]);
+        let sessions: Vec<String> = icpt.with_store(|s| {
+            let mut stmt = s.conn().prepare("SELECT session_id FROM refusals").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        });
+        assert_eq!(sessions, vec!["sess".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_shared_body_is_decoded_as_each_exchange_encoded_it() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let icpt = offline(dir.path(), no_resolver());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"hello from the target").unwrap();
+        let gz = gz.finish().unwrap();
+
+        let rec = ExchangeRecord {
+            req_id: None,
+            call_id: None,
+            turn: None,
+            origin: Origin {
+                kind: OriginKind::Tool,
+                path: SendPath::Raw,
+                parent: None,
+                fuzz_run: None,
+                rule_ids: vec![],
+            },
+            scheme: "http".into(),
+            host: "app.test".into(),
+            port: 443,
+            method: Some("GET".into()),
+            target: Some("/".into()),
+            status: Some(200),
+            tls: TlsInfo::None,
+            timing: Timing {
+                started: now_rfc3339(),
+                ..Default::default()
+            },
+            req_bytes: 0,
+            resp_bytes: gz.len() as u64,
+            req_truncated: false,
+            resp_truncated: false,
+            has_original: false,
+            outcome: Outcome::Completed,
+            tags: vec![],
+        };
+        let store = |head: &[u8]| {
+            let bytes = ExchangeBytes {
+                req_head: b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n".to_vec(),
+                resp_head: head.to_vec(),
+                resp_body: gz.clone(),
+                ..Default::default()
+            };
+            icpt.with_store(|s| s.insert_exchange(&rec, &bytes))
+                .unwrap()
+        };
+        // The same bytes twice: first served as they are (a download), then as an encoding.
+        let plain = store(b"HTTP/1.1 200 OK\r\n\r\n");
+        let encoded = store(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n");
+
+        let body = |id: &str| crate::ops::response_text(&icpt, id).unwrap().body;
+        assert_eq!(body(&plain), gz, "no encoding named: the bytes as stored");
+        assert_eq!(body(&encoded), b"hello from the target");
     }
 }

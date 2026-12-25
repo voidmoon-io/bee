@@ -153,7 +153,7 @@ pub fn view(app: &mut App, frame: &mut Frame<'_>) {
             modal_rect = Some(r);
         }
     }
-    if let Some(modal) = &app.consent {
+    if let Some(modal) = &mut app.consent {
         modal_rect = Some(render_consent(frame, area, modal));
     }
     if let Some(popup) = modal_rect {
@@ -2168,7 +2168,8 @@ fn render_panels(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         dock_area.height.max(MIN_PANEL_ROWS)
     } else {
         let desired = crate::viz::buffer_render::spec_height(spec, inner_w).saturating_add(1);
-        desired.clamp(MIN_PANEL_ROWS, dock_area.height)
+        // The sheet can hand this fewer than `MIN_PANEL_ROWS` rows; `clamp` panics on min > max.
+        desired.clamp(MIN_PANEL_ROWS.min(dock_area.height), dock_area.height)
     };
     let rect = Rect::new(dock_area.x, dock_area.y, dock_area.width, h);
     app.dock_hits.push(super::app::DockHit {
@@ -2435,7 +2436,8 @@ fn render_hybrid_dock(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         let h = if app.dock_zoom {
             content.height
         } else {
-            heights[active].clamp(MIN_PANEL_ROWS, content.height)
+            // A short sheet leaves fewer than `MIN_PANEL_ROWS` rows; `clamp` panics on min > max.
+            heights[active].clamp(MIN_PANEL_ROWS.min(content.height), content.height)
         };
         let inner = Rect::new(content.x.saturating_add(1), content.y, inner_w, h);
         let outer = Rect::new(content.x, content.y, content.width, h);
@@ -2555,27 +2557,124 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) -> Rect {
     popup
 }
 
+/// What marks a wrapped row as the continuation of the one above it.
+const CONSENT_CONTINUATION: &str = "    ↳ ";
+
+/// Break one consent line into rows of at most `width` columns.
+///
+/// Broken at the column, not at a word: a path or a hostname has no spaces, and the part that
+/// matters — the access mode after a path, the registrable domain of a host — is at its end. Every
+/// continuation row carries [`CONSENT_CONTINUATION`], so a long value cannot wrap into something
+/// that reads as a capability row of its own.
+fn wrap_consent_line(line: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let (mut used, mut budget) = (0usize, width.max(1));
+    for ch in line.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used > 0 && used + w > budget {
+            rows.push(std::mem::replace(
+                &mut row,
+                CONSENT_CONTINUATION.to_string(),
+            ));
+            used = 0;
+            budget = width.saturating_sub(cols(CONSENT_CONTINUATION)).max(1);
+        }
+        row.push(ch);
+        used += w;
+    }
+    rows.push(row);
+    rows
+}
+
 /// A consent question (024 T059): the request, one capability per line, and the two answers. Drawn
 /// last so nothing covers it; the lines were made safe by `ConsentRequest::render_lines`.
+///
+/// Nothing the operator is asked to grant may be off screen without saying so: long lines wrap, and
+/// a request taller than the screen is paged, with a row that counts what is still below. The
+/// answers always have the last row to themselves, and `y` is offered — and accepted, see
+/// [`crate::tui::app::ConsentModal::grantable`] — only once the last row of the request has been
+/// drawn.
 fn render_consent(
     frame: &mut Frame<'_>,
     area: Rect,
-    modal: &crate::tui::app::ConsentModal,
+    modal: &mut crate::tui::app::ConsentModal,
 ) -> Rect {
-    let mut lines: Vec<Line<'_>> = modal
+    const GRANT: &str = " grant (within the ceiling)   ";
+    let longest = modal
         .lines
         .iter()
+        .map(|l| cols(l) + 1)
+        .max()
+        .unwrap_or(0)
+        .max(2 + GRANT.len() + "n Esc refuse".len());
+    let w = u16::try_from(longest + 3)
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    // Two border columns and the one-column left margin.
+    let text_w = usize::from(w).saturating_sub(3).max(1);
+    let rows: Vec<String> = modal
+        .lines
+        .iter()
+        .flat_map(|l| wrap_consent_line(l, text_w))
+        .collect();
+
+    // Inside the border: the request, then the answers on a row of their own. A request that
+    // does not fit gives up one more row to the marker that says how much is out of view.
+    let inner_h = usize::from(area.height.saturating_sub(2));
+    let paged = rows.len() + 1 > inner_h;
+    let room = if paged {
+        inner_h.saturating_sub(2)
+    } else {
+        rows.len()
+    };
+    let first = usize::from(modal.scroll).min(rows.len().saturating_sub(room));
+    let below = rows.len().saturating_sub(first + room);
+    modal.scroll = u16::try_from(first).unwrap_or(u16::MAX);
+    modal.page = u16::try_from(room).unwrap_or(u16::MAX).max(1);
+    // Only a frame with room for the answers row and at least one row of the request counts.
+    if below == 0 && (room > 0 || rows.is_empty()) && inner_h > room {
+        modal.shown_in_full = true;
+    }
+
+    let mut lines: Vec<Line<'_>> = rows
+        .iter()
+        .skip(first)
+        .take(room)
         .map(|l| Line::from(Span::styled(format!(" {l}"), Style::default())))
         .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(" y", role_style_bold(ThemeRole::Accent)),
-        Span::styled(" grant (within the ceiling)   ", Style::default()),
+    if paged {
+        let marker = if below > 0 {
+            format!(" ↓ {below} more · ↓ PgDn")
+        } else {
+            format!(" ↑ {first} above · ↑ PgUp")
+        };
+        lines.push(Line::from(Span::styled(marker, dim_style())));
+    } else if rows.len() + 2 <= inner_h {
+        lines.push(Line::from(""));
+    }
+    let refuse = [
         Span::styled("n Esc", role_style_bold(ThemeRole::Accent)),
         Span::styled(" refuse", Style::default()),
-    ]));
-    let w = lines.iter().map(|l| l.width()).max().unwrap_or(40) as u16 + 3;
-    let popup = center(area, w.max(44), (lines.len() as u16) + 2);
+    ];
+    let mut answers = if !modal.shown_in_full {
+        vec![Span::styled(" read it all to grant   ", dim_style())]
+    } else if text_w + 1 >= 2 + GRANT.len() + "n Esc refuse".len() {
+        vec![
+            Span::styled(" y", role_style_bold(ThemeRole::Accent)),
+            Span::styled(GRANT, Style::default()),
+        ]
+    } else {
+        vec![
+            Span::styled(" y", role_style_bold(ThemeRole::Accent)),
+            Span::styled(" grant   ", Style::default()),
+        ]
+    };
+    answers.extend(refuse);
+    lines.push(Line::from(answers));
+
+    let popup = center(area, w, u16::try_from(lines.len() + 2).unwrap_or(u16::MAX));
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -2765,6 +2864,111 @@ mod tests {
             "n Esc refuse",
         ] {
             assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
+        }
+    }
+
+    /// A long path must not push its access mode off the right edge, and a long host must not
+    /// lose the domain it ends in: what is granted is what is on screen.
+    #[test]
+    fn a_long_consent_line_wraps_instead_of_being_cut_off() {
+        let mut app = App::new(80, 24);
+        let path = format!("/home/op/{}", "deep/".repeat(40));
+        let host = format!("api.github.com.{}attacker.example:443", "a.".repeat(60));
+        app.ask_consent(vec![
+            "'writer' requests extra capabilities:".into(),
+            format!("  filesystem: {path} = write"),
+            format!("  network: connect {host}"),
+        ]);
+        let screen = render_settled(&mut app, 80, 24);
+        let flat: String = screen
+            .chars()
+            .filter(|c| !c.is_whitespace() && !"│↳".contains(*c))
+            .collect();
+        for needle in ["=write", "attacker.example:443", "ygrant", "nEscrefuse"] {
+            assert!(flat.contains(needle), "{needle:?} missing:\n{screen}");
+        }
+        assert!(
+            screen.contains('↳'),
+            "continuation rows are marked:\n{screen}"
+        );
+        assert!(app.consent.as_ref().unwrap().shown_in_full);
+    }
+
+    /// A request taller than the screen is paged: the rows out of view are counted on screen, the
+    /// answers keep their row, and `y` is neither offered nor accepted until the last row was drawn.
+    #[test]
+    fn a_consent_request_taller_than_the_screen_cannot_be_granted_unread() {
+        use crate::operator::Decision;
+        use crate::tui::message::Message;
+        use crossterm::event::KeyCode;
+        let mut app = App::new(80, 24);
+        let mut lines = vec!["'writer' requests extra capabilities:".to_string()];
+        lines.extend((0..40).map(|i| format!("  exec: /usr/bin/tool-{i}")));
+        app.ask_consent(lines);
+
+        let top = render_settled(&mut app, 80, 24);
+        assert!(top.contains("tool-0") && !top.contains("tool-39"), "{top}");
+        assert!(top.contains("more"), "the hidden rows are counted:\n{top}");
+        assert!(top.contains("n Esc refuse"), "the answers stay on:\n{top}");
+        assert!(!top.contains("y grant"), "y is not offered yet:\n{top}");
+
+        app.consent.as_mut().unwrap().let_arming_pass();
+        update(&mut app, Message::char('y'));
+        assert!(app.consent.is_some(), "an unread request is not granted");
+        assert_eq!(app.take_consent_answer(), None);
+
+        for _ in 0..10 {
+            update(&mut app, Message::key(KeyCode::PageDown));
+            render_settled(&mut app, 80, 24);
+        }
+        let end = render_settled(&mut app, 80, 24);
+        assert!(end.contains("tool-39"), "{end}");
+        assert!(end.contains("y grant"), "y is offered at the end:\n{end}");
+        update(&mut app, Message::char('y'));
+        assert_eq!(app.take_consent_answer(), Some(Decision::Granted));
+    }
+
+    // Finding: `clamp(MIN_PANEL_ROWS, h)` panicked whenever the dock sheet left fewer than
+    // `MIN_PANEL_ROWS` rows — two short panels on an 80×24 terminal were enough.
+    #[test]
+    fn the_dock_sheet_draws_two_short_panels_on_a_standard_terminal() {
+        let text = |s: &str| RenderSpec::Text {
+            content: s.into(),
+            style: None,
+            bold: false,
+            dim: false,
+        };
+        let mut app = App::new(80, 24);
+        app.panels.upsert("a", text("one"));
+        app.panels.upsert("b", text("two"));
+        app.panel_sel = 1;
+        app.panels_visible = true;
+        assert_eq!(app.layout_mode, LayoutMode::SinglePane);
+        let open = render(&mut app, 80, 24);
+        assert!(open.contains("two"), "the active panel is drawn:\n{open}");
+    }
+
+    #[test]
+    fn the_dock_sheet_survives_the_shortest_terminal_that_still_has_a_layout() {
+        let text = |s: &str| RenderSpec::Text {
+            content: s.into(),
+            style: None,
+            bold: false,
+            dim: false,
+        };
+        for rows in 10..=14 {
+            // One panel, then two: the single-panel path and the tabbed dock clamp separately.
+            let mut app = App::new(80, rows);
+            assert_eq!(app.layout_mode, LayoutMode::SinglePane);
+            app.panels_visible = true;
+            app.panels
+                .upsert("a", text("one\ntwo\nthree\nfour\nfive\nsix"));
+            render(&mut app, 80, rows);
+            app.panels
+                .upsert("b", text("one\ntwo\nthree\nfour\nfive\nsix"));
+            render(&mut app, 80, rows);
+            app.dock_zoom = true;
+            render(&mut app, 80, rows);
         }
     }
 

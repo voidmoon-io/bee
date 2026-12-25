@@ -47,6 +47,11 @@ impl From<InterceptError> for OpError {
     fn from(e: InterceptError) -> OpError {
         match e {
             InterceptError::Unavailable(d) => OpError::Unavailable(d),
+            // The request itself was refused — by the worker's validation, or because it does
+            // not fit a control frame — and nothing is wrong with the proxy: the caller's to fix.
+            InterceptError::Worker { code, message } if code == "invalid" => {
+                OpError::Invalid(message)
+            }
             other => OpError::Failed(other.to_string()),
         }
     }

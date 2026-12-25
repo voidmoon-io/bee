@@ -711,6 +711,18 @@ fn bounded_line(event: &LedgerEvent) -> Result<String, LedgerError> {
 
 // ── Validation (FR-021) ──────────────────────────────────────────────────────────────────────────
 
+/// Whether `path` opens with a URI scheme (RFC 3986 §3.1: a letter, then letters, digits, `+`,
+/// `-` or `.`, then `:`), such as `file:` or `https:`. A report emitter that writes the path as a
+/// location must never be handed one that names somewhere else entirely.
+fn has_uri_scheme(path: &str) -> bool {
+    let Some((scheme, _)) = path.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Check a finding carries the evidence that makes it reviewable. A record failing this is refused
 /// with the field named, and **nothing is written** — a partially-written finding is worse than none.
 pub fn validate(finding: &Finding) -> Result<(), LedgerError> {
@@ -730,6 +742,14 @@ pub fn validate(finding: &Finding) -> Result<(), LedgerError> {
         return Err(LedgerError::Invalid {
             field: "path",
             detail: "escapes the scope with `..`".to_string(),
+        });
+    }
+    if has_uri_scheme(&finding.path) {
+        return Err(LedgerError::Invalid {
+            field: "path",
+            detail: "starts with a URI scheme (`name:`); findings are recorded as scope-relative \
+                     file paths, with any line number in `line`"
+                .to_string(),
         });
     }
     if finding.class.trim().is_empty() {
@@ -1075,6 +1095,31 @@ mod tests {
             bounded_line(&event),
             Err(LedgerError::TooLarge { .. })
         ));
+    }
+
+    /// F7: a path is a scope-relative file, never a URI that points somewhere else.
+    #[test]
+    fn a_path_with_a_uri_scheme_is_refused() {
+        for path in [
+            "file:///etc/passwd",
+            "https://evil.example/x",
+            "javascript:alert(1)",
+            "C:/Windows/win.ini",
+        ] {
+            let err = validate(&f(path, "class", "title"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("path") && err.contains("URI scheme"), "{err}");
+        }
+        // A colon after the first `/` is part of a file name, not a scheme.
+        for path in [
+            "src/a:b.rs",
+            "docs/10:30 notes.md",
+            "(whole program)",
+            "1:1.txt",
+        ] {
+            validate(&f(path, "class", "title")).unwrap();
+        }
     }
 
     #[test]

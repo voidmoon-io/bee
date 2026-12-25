@@ -659,10 +659,14 @@ async fn repl(args: ReplArgs) -> ExitCode {
                 .with_accounts(cfg.accounts.clone())
         }),
         visual: cfg.visual,
+        // Ceiling checks resolve path rules at the root the sandbox compiles its policy with.
         escalation: match built
             .escalation
             .take()
-            .map(bee::repl::ReplEscalation::new)
+            .map(|e| {
+                bee::grants::scope_resolver(&built.sandbox)
+                    .and_then(|r| bee::repl::ReplEscalation::rooted(e, &r))
+            })
             .transpose()
         {
             Ok(escalation) => escalation,

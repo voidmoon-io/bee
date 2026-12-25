@@ -537,8 +537,10 @@ fn jaq_blocks_string_multiply_concat_fromjson_dag_and_output_amplification() {
             "unexpected error for `{expr}`: {err:?}"
         );
     }
+    // Eleven doublings is the deepest DAG `max_depth: 12` lets a filter build; expanded it is
+    // still twice `max_nodes`.
     let err_fmt = query(
-        "reduce range(24) as $_ ([\"x\"]; [., .]) | error",
+        "reduce range(11) as $_ ([\"x\"]; [., .]) | error",
         &json!(null),
         &limits,
     )
@@ -750,4 +752,379 @@ fn extract_fixes_col_prefix_named_groups_and_skip_prefix_template_fields() {
     )
     .expect("template with __skip_ field");
     assert_eq!(tpl_rows, json!([{ "__skip_id": "42", "label": "ok" }]));
+}
+
+fn assert_limit(result: Result<Value, DataError>, expected: &str, what: &str) {
+    match result {
+        Err(DataError::LimitExceeded { limit, .. }) if limit == expected => {}
+        other => panic!("{what}: expected {expected} limit error, got {other:?}"),
+    }
+}
+
+#[test]
+fn yaml_alias_fan_out_is_refused_before_it_is_expanded() {
+    let limits = DataLimits::default();
+    let opts = LiftOptions::default();
+    let list = |item: &str, n: usize| vec![item; n].join(", ");
+
+    // One level: a 20,000-element anchor referenced 6,000 times is 120 million nodes.
+    let single = format!(
+        "a: &a [{}]\nb: [{}]\n",
+        list("0", 20_000),
+        list("*a", 6_000)
+    );
+    // Three levels: 1,000 x 1,000 x 1,000 scalars from under 12 KiB of input.
+    let triple = format!(
+        "a: &a [{}]\nb: &b [{}]\nc: [{}]\n",
+        list("0", 1_000),
+        list("*a", 1_000),
+        list("*b", 1_000)
+    );
+    for (name, doc) in [("single-level", &single), ("three-level", &triple)] {
+        let started = std::time::Instant::now();
+        assert_limit(
+            lift(LiftFormat::Yaml, doc, &opts, &limits),
+            "max_nodes",
+            name,
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{name} alias fan-out took {:?} to refuse",
+            started.elapsed()
+        );
+    }
+
+    // Few nodes but a large scalar: 1,000 copies of a 64 KiB string is 64 MiB of text.
+    let wide = format!(
+        "a: &a \"{}\"\nb: [{}]\n",
+        "x".repeat(64 * 1024),
+        list("*a", 1_000)
+    );
+    assert_limit(
+        lift(LiftFormat::Yaml, &wide, &opts, &limits),
+        "max_input_bytes",
+        "aliased scalar",
+    );
+
+    // The same bound holds in every document of a stream.
+    let stream = format!("--- 1\n--- 2\n---\n{triple}");
+    assert_limit(
+        lift(LiftFormat::Yaml, &stream, &opts, &limits),
+        "max_nodes",
+        "later document",
+    );
+
+    // Ordinary aliases still expand, and malformed input is still a parse error.
+    let shared = "base: &base {x: 1, y: [1, 2]}\ncopy: *base\nlist: [*base, *base]\n";
+    let base = json!({ "x": 1, "y": [1, 2] });
+    assert_eq!(
+        lift(LiftFormat::Yaml, shared, &opts, &limits).expect("aliases expand"),
+        json!({ "base": base, "copy": base, "list": [base, base] })
+    );
+    assert!(matches!(
+        lift(LiftFormat::Yaml, "a: [1, 2\nb: *missing\n", &opts, &limits),
+        Err(DataError::Parse { format: "yaml", .. })
+    ));
+}
+
+#[test]
+fn table_lift_refuses_rows_times_columns_before_building_cells() {
+    let limits = DataLimits::default();
+    let opts = LiftOptions::default();
+
+    // 1,000 header columns over 1,000 one-cell rows pad out to a million cells from 4 KiB.
+    let spaced = format!("{}\n{}", "a ".repeat(1_000), "x\n".repeat(1_000));
+    let piped = format!("|{}\n{}", "a|".repeat(1_000), "|x|\n".repeat(1_000));
+    let aligned = format!("{}\n{}", "a  ".repeat(1_000), "x\n".repeat(1_000));
+    for (name, table) in [
+        ("whitespace", &spaced),
+        ("pipe", &piped),
+        ("aligned", &aligned),
+    ] {
+        assert_limit(
+            lift(LiftFormat::Table, table, &opts, &limits),
+            "max_nodes",
+            name,
+        );
+    }
+
+    // A ragged table inside the budget still pads short rows.
+    let rows = lift(LiftFormat::Table, "a b c\n1\n2 3\n", &opts, &limits).expect("small table");
+    assert_eq!(
+        rows,
+        json!([{ "a": 1, "b": "", "c": "" }, { "a": 2, "b": 3, "c": "" }])
+    );
+}
+
+#[test]
+fn jaq_slice_update_on_invalid_utf8_text_does_not_panic() {
+    let limits = DataLimits::default();
+    let input = json!(null);
+
+    // `@base64d` and `tostring` both yield text that is not valid UTF-8; character offsets must
+    // be taken on those bytes, not on a lossily re-encoded copy that is longer.
+    for expr in [
+        r#""/w==" | @base64d | .[0:1] |= "a""#,
+        r#"[255] | tobytes | tostring | .[0:1] |= "a""#,
+    ] {
+        assert_eq!(query(expr, &input, &limits).expect(expr), json!("a"));
+    }
+    // "é", a space, then one invalid byte: three characters over four bytes.
+    assert_eq!(
+        query(r#""w6kg/w==" | @base64d | .[1:3] |= "X""#, &input, &limits).expect("mixed"),
+        json!("éX")
+    );
+    assert_eq!(
+        query(r#""w6kg/w==" | @base64d | .[-1:] |= "X""#, &input, &limits).expect("tail"),
+        json!("é X")
+    );
+    // Valid text keeps slicing by character.
+    assert_eq!(
+        query(r#""héllo" | .[1:3] |= "X""#, &input, &limits).expect("valid"),
+        json!("hXlo")
+    );
+    assert_eq!(
+        query(r#""héllo" | .[9:] |= "X""#, &input, &limits).expect("past end"),
+        json!("hélloX")
+    );
+
+    // A panic inside the evaluator must come back as an error, never unwind out of `query`.
+    // `jaq-std` multiplies this timestamp without an overflow check, which panics in builds
+    // with overflow checks enabled and wraps otherwise.
+    let overflow = query(r#"99999999999999999 | strftime("%Y")"#, &input, &limits);
+    assert!(
+        matches!(overflow, Ok(_) | Err(DataError::Eval { .. })),
+        "unexpected result: {overflow:?}"
+    );
+}
+
+#[test]
+fn jaq_integer_arithmetic_is_capped_in_width() {
+    let limits = DataLimits::default();
+    let input = json!(null);
+
+    // Squaring doubles the width each step: 2^(2^40) would need 128 GiB.
+    assert_limit(
+        query("reduce range(40) as $i (2; . * .)", &input, &limits),
+        "max_output_bytes",
+        "repeated squaring",
+    );
+    assert_limit(
+        query(
+            "reduce range(5000) as $i (9223372036854775807; . + .)",
+            &input,
+            &limits,
+        ),
+        "max_output_bytes",
+        "repeated doubling",
+    );
+
+    // Integers past 64 bits still work below the cap.
+    assert_eq!(
+        query("9223372036854775807 + 1", &input, &limits).expect("promote"),
+        json!(9_223_372_036_854_775_808_u64)
+    );
+    assert_eq!(
+        query(
+            "(9223372036854775808 * 9223372036854775808) % 7",
+            &input,
+            &limits
+        )
+        .expect("wide product"),
+        json!(1)
+    );
+}
+
+#[test]
+fn jaq_filter_nesting_is_bounded_before_parsing() {
+    let limits = DataLimits::default();
+    let wrap =
+        |open: &str, n: usize, close: &str| format!("{}1{}", open.repeat(n), close.repeat(n));
+    let chain = |op: &str, n: usize| format!("1{}", op.repeat(n));
+
+    // Each of these is within `max_query_bytes` yet thousands of syntax-tree levels deep.
+    let too_deep = [
+        ("parens", wrap("(", 8_000, ")")),
+        ("unclosed parens", "(".repeat(16_000)),
+        ("arrays", wrap("[", 8_000, "]")),
+        ("objects", wrap("{a:", 3_000, "}")),
+        ("negation", wrap("-", 16_000, "")),
+        ("try", wrap("try ", 4_000, "")),
+        ("conditionals", wrap("if 1 then 1 else ", 700, " end")),
+        ("definitions", wrap("def f: ", 1_600, "; 1")),
+        ("labels", wrap("label $x|", 1_800, "")),
+        ("bindings", wrap("1 as $x|", 2_000, "")),
+        ("interpolation", wrap("\"\\(", 3_000, ")\"")),
+        ("calls", wrap("first(", 2_300, ")")),
+        ("indexing", wrap(".[", 5_000, "]")),
+        ("pipes", chain("|1", 8_000)),
+        ("sums", chain("+1", 8_000)),
+        ("commas", chain(",1", 8_000)),
+        ("alternatives", chain("//1", 5_000)),
+        ("disjunctions", chain(" or 1", 3_000)),
+        ("updates", format!(".{}", "|=.".repeat(5_000))),
+        ("definition after pipe", wrap("1|def f: 1; ", 1_200, "")),
+        (
+            "commas inside an object value",
+            format!("{{a: if 1 then 1{} else 1 end}}", ",1".repeat(5_000)),
+        ),
+    ];
+    for (name, filter) in &too_deep {
+        assert!(filter.len() <= limits.max_query_bytes, "{name} too long");
+        assert_limit(
+            validate_query(filter, &limits).map(|()| Value::Null),
+            "max_depth",
+            name,
+        );
+        assert_limit(query(filter, &json!(null), &limits), "max_depth", name);
+    }
+
+    // Realistic shapes stay well inside the bound: moderate nesting, long literal lists, wide
+    // objects, several definitions, and brackets that are only text.
+    let fields: Vec<String> = (0..300).map(|i| format!("f{i}: (.f{i} // {i})")).collect();
+    let accepted = [
+        ("nested parens", wrap("(", 40, ")")),
+        ("literal list", format!("[{}]", vec!["1"; 90].join(","))),
+        ("negative list", format!("[{}]", vec!["-1"; 45].join(","))),
+        ("pipeline", chain(" | . + 1", 45)),
+        ("wide object", format!("{{{}}}", fields.join(", "))),
+        (
+            "definitions",
+            (0..40)
+                .map(|i| format!("def f{i}: . + {i} | . * 2 | tostring; "))
+                .chain(["f0 | f1".to_string()])
+                .collect::<String>(),
+        ),
+        (
+            "call arguments",
+            "reduce range(10) as $i (0; . + $i + 1 + 2 + 3) | limit(3; ., ., .)".to_string(),
+        ),
+        (
+            "brackets in a string",
+            format!("\"{}\"", "([{".repeat(4_000)),
+        ),
+        (
+            "brackets in a comment",
+            format!(". # {}\n| 1", "([{".repeat(4_000)),
+        ),
+        (
+            "escaped quotes",
+            format!("\"{}\" | 1", "\\\"(".repeat(4_000)),
+        ),
+    ];
+    for (name, filter) in &accepted {
+        if let Err(err) = validate_query(filter, &limits) {
+            panic!("{name} must compile, got {err:?}");
+        }
+    }
+    assert_eq!(
+        query(&wrap("[", 40, "]"), &json!(null), &limits)
+            .expect("nested arrays")
+            .to_string(),
+        wrap("[", 40, "]")
+    );
+
+    // The deepest filters the bound lets through compile on this thread's stack, and evaluating
+    // them ends in a value or at the live-context limit, never in a stack overflow.
+    for filter in [
+        wrap("-", 100, ""),
+        wrap("(", 50, ")"),
+        wrap("{a:", 50, "}"),
+        wrap(".[", 50, "]"),
+        wrap("try ", 50, ""),
+        chain("|1", 100),
+        chain("+1", 100),
+        chain(",1", 100),
+    ] {
+        if let Err(err) = validate_query(&filter, &limits) {
+            panic!("`{filter}` must compile, got {err:?}");
+        }
+        let ran = query(&filter, &json!(null), &limits);
+        assert!(
+            matches!(
+                ran,
+                Ok(_)
+                    | Err(DataError::Eval { .. })
+                    | Err(DataError::LimitExceeded {
+                        limit: "max_jq_live_contexts",
+                        ..
+                    })
+            ),
+            "`{filter}`: {ran:?}"
+        );
+    }
+}
+
+#[test]
+fn jaq_values_cannot_be_nested_past_max_depth() {
+    let limits = DataLimits::default();
+    let input = json!(null);
+
+    // Each step adds one level; without a bound on construction the value reaches a depth that
+    // overflows the native stack when it is dropped.
+    for expr in [
+        "reduce range(100000) as $i (null; [.])",
+        "reduce range(100000) as $i (null; {a: .})",
+        "reduce range(100000) as $i ([0]; .[0] = .)",
+        "reduce range(100000) as $i ({}; .a = .)",
+        "reduce range(100000) as $i ([0]; .[] |= [.])",
+        "reduce range(100000) as $i ([0]; map([.]))",
+        "reduce range(100000) as $i ({a: 0}; map_values({a: .}))",
+        "[range(100)] | reduce .[] as $i (null; [., $i])",
+    ] {
+        assert_limit(query(expr, &input, &limits), "max_depth", expr);
+    }
+
+    // Nesting inside the limit is unaffected, including updates that rebuild their container.
+    let nested = query("reduce range(30) as $i (0; [.])", &input, &limits).expect("30 levels");
+    assert_eq!(
+        nested.to_string(),
+        format!("{}0{}", "[".repeat(30), "]".repeat(30))
+    );
+    assert_eq!(
+        query(
+            ".a.b.c |= [., {d: .}] | .a.b.e = .a",
+            &json!({ "a": { "b": { "c": 1 } } }),
+            &limits
+        )
+        .expect("nested update"),
+        json!({ "a": { "b": { "c": [1, { "d": 1 }], "e": { "b": { "c": [1, { "d": 1 }] } } } } })
+    );
+}
+
+#[test]
+fn yaml_expansion_check_reports_what_it_cannot_walk() {
+    // A caller whose own parse skips parts of the input relies on this being an error: nothing
+    // after the point where the walk stopped was counted.
+    let too_deep = format!("skipped: {}{}\n", "[".repeat(200), "]".repeat(200));
+    assert!(matches!(
+        bee_data::check_yaml_expansion(&too_deep, 1_000, 1_000),
+        Err(DataError::Parse { format: "yaml", .. })
+    ));
+    assert!(matches!(
+        bee_data::check_yaml_expansion("a: [1, 2\n", 1_000, 1_000),
+        Err(DataError::Parse { format: "yaml", .. })
+    ));
+
+    // A tag and what it tags each count as a node; scalar keys cost text but no nodes.
+    assert_eq!(
+        bee_data::check_yaml_expansion("a: !tag [1, 2]\nb: !other x\n", 7, 16),
+        Ok(())
+    );
+    assert!(matches!(
+        bee_data::check_yaml_expansion("a: !tag [1, 2]\nb: !other x\n", 6, 16),
+        Err(DataError::LimitExceeded {
+            limit: "max_nodes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        bee_data::check_yaml_expansion("key: value\n", 10, 7),
+        Err(DataError::LimitExceeded {
+            limit: "max_input_bytes",
+            ..
+        })
+    ));
+    // An empty stream is one null document.
+    assert_eq!(bee_data::check_yaml_expansion("", 1, 0), Ok(()));
 }

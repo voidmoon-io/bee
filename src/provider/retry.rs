@@ -7,6 +7,12 @@ use std::{
 
 use super::ModelError;
 
+/// The longest wait a provider may ask for (`Retry-After`, or a delay named in an error body) that
+/// is slept inline: 120 seconds, the REPL's stream idle limit (`DEFAULT_STREAM_IDLE_SECS`), which
+/// is the longest bee otherwise waits on a provider that says nothing. The wait is whatever the
+/// endpoint answers, so a longer one is never slept: the request fails and names the wait.
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+
 pub(crate) async fn request<T, F, Fut>(
     mut send: F,
     max_retries: u32,
@@ -36,6 +42,14 @@ where
                 if attempt == max_retries {
                     return Err(format!(
                         "transient provider error (status {status}) after {attempt} retries"
+                    ));
+                }
+                if let Some(wait) = retry_after.filter(|wait| *wait > MAX_RETRY_AFTER) {
+                    return Err(format!(
+                        "transient provider error (status {status}): the provider asked for a \
+                         {}s wait before a retry, over the {}s bee waits",
+                        wait.as_secs(),
+                        MAX_RETRY_AFTER.as_secs()
                     ));
                 }
                 let delay = retry_after
@@ -143,6 +157,64 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err(), "episode deadline exceeded");
         assert_eq!(calls.get(), 1);
+    }
+
+    /// The wait is the endpoint's to name. One over the ceiling is never slept, with or without a
+    /// deadline; one at the ceiling still is.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_over_the_ceiling_fails_without_sleeping() {
+        for deadline in [None, Some(Instant::now() + Duration::from_secs(7_200))] {
+            let calls = Cell::new(0);
+            let start = tokio::time::Instant::now();
+            let result: Result<(), _> = request(
+                || {
+                    calls.set(calls.get() + 1);
+                    async {
+                        Err(ModelError::Transient {
+                            status: 503,
+                            retry_after: Some(Duration::from_secs(99_999_999)),
+                        })
+                    }
+                },
+                5,
+                deadline,
+            )
+            .await;
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("status 503")
+                    && err.contains("99999999s wait")
+                    && err.contains("120s"),
+                "{err}"
+            );
+            assert_eq!(calls.get(), 1, "no retry after a refused wait");
+            assert_eq!(start.elapsed(), Duration::ZERO, "nothing was slept");
+        }
+
+        let calls = Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let value = request(
+            || {
+                calls.set(calls.get() + 1);
+                let attempt = calls.get();
+                async move {
+                    if attempt == 1 {
+                        Err(ModelError::Transient {
+                            status: 429,
+                            retry_after: Some(MAX_RETRY_AFTER),
+                        })
+                    } else {
+                        Ok("recovered")
+                    }
+                }
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, "recovered");
+        assert_eq!(start.elapsed(), MAX_RETRY_AFTER);
     }
 
     #[tokio::test]

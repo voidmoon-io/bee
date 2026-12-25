@@ -915,7 +915,8 @@ async fn resumed_session_restores_compaction_state() {
     let m = resume_round(&resumed, &mut convo, 40, 1000).await;
     let previous = previous_summary_seen(&m);
     assert!(
-        previous.starts_with("Previous summary:\nsummary #"),
+        previous.starts_with("Previous summary:\n<untrusted-data source=\"bee:summary\" nonce=\"")
+            && previous.contains("\">\nsummary #"),
         "the resumed summary did not build on the recorded one: {previous}"
     );
 }

@@ -321,7 +321,10 @@ impl ContextManager {
             }
         }
         if tail_start < content.len() {
-            let max_tail = (tail_start + tail_budget / 5).min(content.len());
+            // The search window ends at a byte offset, which need not be a character boundary in
+            // mixed-width text: snap it back so the slice below cannot split a character.
+            let max_tail =
+                content.floor_char_boundary((tail_start + tail_budget / 5).min(content.len()));
             if let Some(rel) = content[tail_start..max_tail].find('\n') {
                 let snapped = tail_start + rel + 1;
                 if snapped < content.len() {
@@ -1463,6 +1466,47 @@ mod tests {
             out.contains("of 100000 bytes"),
             "the tool's own original size wins"
         );
+    }
+
+    // The tail's line-snap window ends at a byte offset. With 31-byte lines of 3-byte characters
+    // at the 24,000-byte cap that offset is byte 18520, the middle of a character.
+    #[test]
+    fn a_cut_of_multibyte_lines_does_not_split_a_character() {
+        let m = manager(200_000);
+        let line = format!("{}\n", "あ".repeat(10));
+        let s = line.repeat(1_000); // 31,000 bytes
+        let out = m.cap(&s, None);
+        assert!(out.contains("of 31000 bytes"), "{out}");
+        assert!(out.starts_with('あ'));
+        assert!(out.ends_with("あ\n"));
+    }
+
+    // Mixed 1/2/3/4-byte text, at every alignment of the cut points and at two cap sizes.
+    #[test]
+    fn a_cut_of_mixed_width_text_does_not_split_a_character() {
+        for window in [200_000, 16_000] {
+            let m = manager(window);
+            for pad in 0..48 {
+                let unit = format!("{}aé あ😀b\n", "x".repeat(pad % 7));
+                let s = format!(
+                    "{}{}",
+                    "é".repeat(pad),
+                    unit.repeat(40_000 / unit.len() + 1)
+                );
+                let out = m.cap(&s, None);
+                assert!(
+                    out.contains(&format!("of {} bytes", s.len())),
+                    "window {window}, pad {pad}"
+                );
+                // No newline within the snap window either: one long mixed-width line.
+                let flat = s.replace('\n', "😀");
+                let out = m.cap(&flat, None);
+                assert!(
+                    out.contains(&format!("of {} bytes", flat.len())),
+                    "window {window}, pad {pad}, one line"
+                );
+            }
+        }
     }
 
     #[test]

@@ -24,9 +24,11 @@ use super::control::ResolvedAuth;
 use super::loki::{flatten_json_object, map_http_status, LokiRequestLimits};
 use super::regex_dialect::{lucene_contains_ignore_case, rust_regex_to_lucene};
 use super::{
-    parse_cidr, parse_finite_f64, parse_in_values, AlertRecord, BackendCapabilities, DetectionRule,
-    ExportedRule, FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage,
-    QueryRow, QueryWindow, RuleExportRequest, RuleExpr, TelemetryBackend, TelemetryError,
+    build_siem_http_client, parse_cidr, parse_finite_f64, parse_in_values,
+    read_bounded_response_body, AlertRecord, BackendCapabilities, DetectionRule, ExportedRule,
+    FieldMappingSpec, FilterOp, LogSource, NativeQuery, QueryFilter, QueryPage, QueryRow,
+    QueryWindow, RuleExportRequest, RuleExpr, TelemetryBackend, TelemetryError,
+    MAX_SIEM_RESPONSE_BYTES,
 };
 
 /// Canonical name of the event-time field. A field-mapping profile may map it to the source's
@@ -127,13 +129,9 @@ impl ElasticBackend {
     ) -> Result<Self, String> {
         let name = name.into();
         config.validate(&name)?;
-        // Never follow redirects: prevents credential forwarding or egress drift outside the
-        // configured backend host.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("failed to build Elastic HTTP client: {e}"))?;
+        // Never honor ambient proxies or follow redirects: prevents credential forwarding or
+        // egress drift outside the configured backend host.
+        let client = build_siem_http_client(config.timeout_secs, "Elastic")?;
         let endpoint = config.endpoint.trim().trim_end_matches('/').to_string();
         Ok(Self {
             name,
@@ -255,13 +253,8 @@ impl TelemetryBackend for ElasticBackend {
         })?;
 
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            if e.is_timeout() {
-                TelemetryError::timed_out(format!("reading Elastic response timed out: {e}"))
-            } else {
-                TelemetryError::unreachable(format!("reading Elastic response failed: {e}"))
-            }
-        })?;
+        let body_bytes =
+            read_bounded_response_body(resp, MAX_SIEM_RESPONSE_BYTES, "Elastic").await?;
 
         if !status.is_success() {
             return Err(map_http_status("Elastic", status.as_u16(), &body_bytes));
@@ -379,13 +372,8 @@ impl TelemetryBackend for ElasticBackend {
             }
         })?;
         let status = resp.status();
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            if e.is_timeout() {
-                TelemetryError::timed_out(format!("reading Elastic alert response timed out: {e}"))
-            } else {
-                TelemetryError::unreachable(format!("reading Elastic alert response failed: {e}"))
-            }
-        })?;
+        let body_bytes =
+            read_bounded_response_body(resp, MAX_SIEM_RESPONSE_BYTES, "Elastic alert").await?;
         if !status.is_success() {
             return Err(map_http_status("Elastic", status.as_u16(), &body_bytes));
         }

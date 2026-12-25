@@ -8,15 +8,17 @@
 //! [`ObservationStore`] trait so future server-side KV or graph adapters drop in without changing
 //! any caller.
 
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
+
+use crate::dirfd;
 
 use super::store::ObservationStore;
 use super::{
@@ -27,6 +29,9 @@ use super::{
 
 /// Schema version written by this build (v2 adds `rule_tests` and `coverage_records`).
 pub const SCHEMA_VERSION: u32 = 2;
+
+/// Hard upper bound on a single content-addressed observation row blob (16 MiB).
+pub const MAX_OBSERVATION_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -111,15 +116,38 @@ pub struct SqliteObservationStore {
 
 struct SqliteInner {
     root: PathBuf,
+    blobs_dir: File,
     conn: Mutex<Connection>,
 }
 
 impl SqliteObservationStore {
     /// Open or initialize the SQLite observation store at `root` (e.g. `<workdir>/.bee/siem`).
+    ///
+    /// Every directory component along `root`, the `blobs/` subtree, and the SQLite database
+    /// files (`index.sqlite`, `-wal`, `-shm`) are verified against symlink/non-regular/hardlink
+    /// escapes via descriptor-anchored `O_NOFOLLOW` operations before touching SQLite.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        ensure_private_dir(&root)?;
-        ensure_private_dir(&root.join("blobs"))?;
+        let root_dir = dirfd::ensure_dir_path(&root, 0o700).map_err(|e| {
+            StoreError::Io(format!("open observation store {}: {e}", root.display()))
+        })?;
+        let blobs_dir = dirfd::ensure_dir(&root_dir, c"blobs", 0o700).map_err(|e| {
+            if dirfd::is_symlink_open_err(&root_dir, c"blobs", &e) {
+                StoreError::Io(format!(
+                    "refusing symlink blobs directory under {}",
+                    root.display()
+                ))
+            } else {
+                StoreError::Io(format!(
+                    "open blobs directory under {}: {e}",
+                    root.display()
+                ))
+            }
+        })?;
+
+        for db_entry in [c"index.sqlite", c"index.sqlite-wal", c"index.sqlite-shm"] {
+            verify_db_entry(&root_dir, db_entry)?;
+        }
 
         let db_path = root.join("index.sqlite");
         let conn = Connection::open_with_flags(
@@ -189,6 +217,7 @@ impl SqliteObservationStore {
         Ok(Self {
             inner: Arc::new(SqliteInner {
                 root,
+                blobs_dir,
                 conn: Mutex::new(conn),
             }),
         })
@@ -208,7 +237,7 @@ impl SqliteObservationStore {
     fn put_sync(&self, obs: Observation) -> Result<ObservationId, StoreError> {
         let rows_bytes = serde_json::to_vec(&obs.rows)
             .map_err(|e| StoreError::Corrupt(format!("serialize observation rows: {e}")))?;
-        let blob_sha = publish_blob(&self.inner.root, &rows_bytes)?;
+        let blob_sha = publish_blob(&self.inner.blobs_dir, &rows_bytes)?;
 
         let query_json = serde_json::to_string(&obs.query)
             .map_err(|e| StoreError::Corrupt(format!("serialize query: {e}")))?;
@@ -325,7 +354,7 @@ impl SqliteObservationStore {
         let Some(m) = row_meta else {
             return Ok(None);
         };
-        let rows = read_blob_rows(&self.inner.root, &m.rows_blob_sha256)?;
+        let rows = read_blob_rows(&self.inner.blobs_dir, &m.rows_blob_sha256)?;
         let query: TypedQuery = serde_json::from_str(&m.query_json)
             .map_err(|e| StoreError::Corrupt(format!("corrupt query_json: {e}")))?;
         let links: Vec<EntityLink> = serde_json::from_str(&m.links_json)
@@ -827,57 +856,99 @@ impl ObservationStore for SqliteObservationStore {
     }
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| StoreError::Io(format!("mkdir {}: {e}", path.display())))
+fn verify_db_entry(root_dir: &File, name: &CStr) -> Result<(), StoreError> {
+    match dirfd::fstatat_nofollow(root_dir, name) {
+        Ok(st) => {
+            if dirfd::is_symlink_stat(&st) {
+                return Err(StoreError::Io(format!(
+                    "refusing symlink database entry '{}'",
+                    name.to_string_lossy()
+                )));
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(StoreError::Io(format!(
+                    "refusing non-regular database entry '{}'",
+                    name.to_string_lossy()
+                )));
+            }
+            if st.st_nlink != 1 {
+                return Err(StoreError::Io(format!(
+                    "refusing hardlinked database entry '{}'",
+                    name.to_string_lossy()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Io(format!(
+            "stat database entry '{}': {e}",
+            name.to_string_lossy()
+        ))),
+    }
 }
 
-fn blob_path(root: &Path, sha: &str) -> Result<PathBuf, StoreError> {
-    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn validate_blob_sha(sha: &str) -> Result<(CString, CString), StoreError> {
+    if sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(StoreError::Corrupt(format!("invalid blob sha256 '{sha}'")));
     }
-    Ok(root.join("blobs").join(&sha[..2]).join(sha))
+    let bucket = CString::new(&sha[..2])
+        .map_err(|e| StoreError::Corrupt(format!("invalid blob bucket: {e}")))?;
+    let name =
+        CString::new(sha).map_err(|e| StoreError::Corrupt(format!("invalid blob sha256: {e}")))?;
+    Ok((bucket, name))
 }
 
-fn publish_blob(root: &Path, bytes: &[u8]) -> Result<String, StoreError> {
+fn publish_blob(blobs_dir: &File, bytes: &[u8]) -> Result<String, StoreError> {
+    if bytes.len() as u64 > MAX_OBSERVATION_BLOB_BYTES {
+        return Err(StoreError::Io(format!(
+            "observation blob ({} bytes) exceeds {MAX_OBSERVATION_BLOB_BYTES}-byte limit",
+            bytes.len()
+        )));
+    }
     let sha = format!("{:x}", Sha256::digest(bytes));
-    let target = blob_path(root, &sha)?;
-    if target.exists() {
-        return Ok(sha);
-    }
-    if let Some(parent) = target.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let tmp = target.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
-    ));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| StoreError::Io(format!("create blob tmp {}: {e}", tmp.display())))?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(StoreError::Io(format!("write blob: {e}")));
-    }
-    drop(f);
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        StoreError::Io(format!("rename blob: {e}"))
+    let (bucket_cstr, sha_cstr) = validate_blob_sha(&sha)?;
+    let bucket_dir = dirfd::ensure_dir(blobs_dir, &bucket_cstr, 0o700).map_err(|e| {
+        if dirfd::is_symlink_open_err(blobs_dir, &bucket_cstr, &e) {
+            StoreError::Io(format!("refusing symlink blob bucket '{}'", &sha[..2]))
+        } else {
+            StoreError::Io(format!("open blob bucket '{}': {e}", &sha[..2]))
+        }
     })?;
+    match dirfd::fstatat_nofollow(&bucket_dir, &sha_cstr) {
+        Ok(st) => {
+            if dirfd::is_symlink_stat(&st)
+                || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_nlink != 1
+            {
+                return Err(StoreError::Io(format!(
+                    "refusing unsafe existing blob entry '{sha}'"
+                )));
+            }
+            return Ok(sha);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StoreError::Io(format!("stat blob '{sha}': {e}"))),
+    }
+    dirfd::write_file_atomic(&bucket_dir, &sha_cstr, bytes, 0o600)
+        .map_err(|e| StoreError::Io(format!("write blob '{sha}': {e}")))?;
     Ok(sha)
 }
 
-fn read_blob_rows(root: &Path, sha: &str) -> Result<Vec<QueryRow>, StoreError> {
-    let path = blob_path(root, sha)?;
-    let bytes = fs::read(&path)
-        .map_err(|e| StoreError::Corrupt(format!("read blob {}: {e}", path.display())))?;
+fn read_blob_rows(blobs_dir: &File, sha: &str) -> Result<Vec<QueryRow>, StoreError> {
+    let (bucket_cstr, sha_cstr) = validate_blob_sha(sha)?;
+    let bucket_dir = dirfd::open_dir(blobs_dir, &bucket_cstr).map_err(|e| {
+        if dirfd::is_symlink_open_err(blobs_dir, &bucket_cstr, &e) {
+            StoreError::Corrupt(format!("refusing symlink blob bucket '{}'", &sha[..2]))
+        } else {
+            StoreError::Corrupt(format!("open blob bucket '{}': {e}", &sha[..2]))
+        }
+    })?;
+    let bytes = dirfd::read_regular_bounded(&bucket_dir, &sha_cstr, MAX_OBSERVATION_BLOB_BYTES)
+        .map_err(|e| StoreError::Corrupt(format!("read blob {sha}: {e}")))?;
     let actual = format!("{:x}", Sha256::digest(&bytes));
     if actual != sha {
         return Err(StoreError::Corrupt(format!(

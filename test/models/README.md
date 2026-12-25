@@ -16,7 +16,9 @@ workspace — zero Rust crates or shipping binaries depend on Blood.
 
 ## Running
 
-Requires the Blood toolchain (`blood 0.0.19+`, e.g. `~/.blood/bin/blood`) plus either Clang 16+ or
+The lockfile pins `pkg/verify` to Blood 0.0.19. The runner prefers
+`~/.blood/toolchains/v0.0.19/blood` unless you set `BLOOD`. Newer compilers may reject
+the locked dependency. You also need Clang 16+ or
 `zig` (which `run.sh` adapts via `BLOOD_CC` when Clang is absent):
 
 ```sh

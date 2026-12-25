@@ -4,9 +4,13 @@
 set -eu
 
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-blood_bin=${BLOOD:-$(command -v blood 2>/dev/null || printf '%s' "$HOME/.blood/bin/blood")}
+# The .Blood verify dependency in package.lock is tied to the compiler tag.
+blood_bin=${BLOOD:-"$HOME/.blood/toolchains/v0.0.19/blood"}
+if [ -z "${BLOOD:-}" ] && [ ! -x "$blood_bin" ]; then
+    blood_bin=$(command -v blood 2>/dev/null || printf '%s' "$HOME/.blood/bin/blood")
+fi
 if [ ! -x "$blood_bin" ]; then
-    echo "blood compiler not found (set BLOOD or install into \$HOME/.blood/bin/blood)" >&2
+    echo "blood 0.0.19 compiler not found (set BLOOD or install into \$HOME/.blood/bin/blood)" >&2
     exit 1
 fi
 

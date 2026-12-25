@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::evidence::EvidenceStore;
-use crate::provider::ToolSchema;
+use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::source::{Request, SourcePin};
 use crate::tools::exec::run_child_timed;
@@ -140,14 +140,18 @@ impl Tool for SourceTool {
         {
             Ok(run) if run.code == Some(0) => {
                 match serde_json::from_str::<serde_json::Value>(&run.stdout) {
-                    Ok(value) => ToolResult::ok(value.to_string()),
+                    // The worker's answer is repository content read by a scoped child (019 P1).
+                    Ok(value) => {
+                        ToolResult::ok(value.to_string()).with_provenance(Provenance::Child)
+                    }
                     Err(e) => failed(format!("invalid source worker response: {e}")),
                 }
             }
             Ok(run) => failed(format!(
                 "source worker could not complete: {}",
                 run.stderr.trim()
-            )),
+            ))
+            .with_provenance(Provenance::Child),
             Err(e) => failed(format!("source worker failed: {e}")),
         }
     }

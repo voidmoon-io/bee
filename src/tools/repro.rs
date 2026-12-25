@@ -1,4 +1,4 @@
-use crate::provider::ToolSchema;
+use crate::provider::{Provenance, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::security::ReproductionProfile;
 use crate::tools::{Tool, ToolResult};
@@ -50,8 +50,11 @@ impl Tool for ReproRun {
         )
         .await
         {
+            // The report quotes each probe's stdout and stderr: child bytes, framed as untrusted
+            // data (019 P1).
             Ok(report) => {
                 ToolResult::ok(serde_json::to_string(&report).expect("report serializes"))
+                    .with_provenance(Provenance::Child)
             }
             Err(error) => ToolResult::error(error),
         }
@@ -82,7 +85,7 @@ impl Tool for ReproRun {
             p.plan, p.profile, sandbox, p.pins, p.worker, journal,
         )
         .await?;
-        Ok(ToolResult::ok(serde_json::to_string(&report)?))
+        Ok(ToolResult::ok(serde_json::to_string(&report)?).with_provenance(Provenance::Child))
     }
 }
 struct Prepared {

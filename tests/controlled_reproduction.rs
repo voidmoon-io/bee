@@ -191,10 +191,14 @@ async fn native_tool_persists_the_plan_and_report_and_accepts_evidence_citations
         )
         .await;
     assert!(!result.is_error, "{}", result.content);
+    // The report quotes the probes' output, so it reaches the model framed as untrusted (019 P1),
+    // and its receipt keeps that mark for `receipt_get`.
+    assert_eq!(result.provenance, bee::provider::Provenance::Child);
     let id = result.receipt_id.unwrap();
     let store =
         bee::evidence::EvidenceStore::new(root.path().join("findings/evidence"), "reviewer");
     let receipt = store.get(&id).unwrap();
+    assert_eq!(receipt.result.provenance, bee::provider::Provenance::Child);
     let report: Report = serde_json::from_str(&receipt.result.content).unwrap();
     assert!(report.behavior_reproduced);
     assert_eq!(receipt.arguments["control_input"], "control\n");
@@ -208,12 +212,12 @@ async fn native_tool_persists_the_plan_and_report_and_accepts_evidence_citations
         json!({"profile":"unknown","input":"positive","control_input":"negative","stdout_contains":"SIGNAL","repetitions":3}),
         json!({"profile":"fixture","input":"positive CANARY","control_input":"negative","stdout_contains":"SIGNAL","repetitions":3,"impact":{"stdout_contains":"CANARY"}}),
     ] {
-        assert!(
-            registry
-                .execute(&call("repro_run", args), &Sandbox::host(vec![]))
-                .await
-                .is_error
-        );
+        let refused = registry
+            .execute(&call("repro_run", args), &Sandbox::host(vec![]))
+            .await;
+        assert!(refused.is_error);
+        // Refused before any probe ran: bee's own words, no child bytes.
+        assert_eq!(refused.provenance, bee::provider::Provenance::Harness);
     }
 }
 

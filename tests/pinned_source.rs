@@ -190,6 +190,8 @@ async fn scoped_worker_pin_to_read_to_finding_is_native_and_receipted() {
         )
         .await;
     assert!(!read.is_error, "{}", read.content);
+    // Repository text read by the scoped worker reaches the model framed as untrusted (019 P1).
+    assert_eq!(read.provenance, bee::provider::Provenance::Child);
     let id = read.receipt_id.unwrap();
     let range: SourceRange = serde_json::from_str(&store.get(&id).unwrap().result.content).unwrap();
     assert_eq!(range.content, "second λ\nlast");
@@ -237,6 +239,8 @@ async fn scoped_worker_pin_to_read_to_finding_is_native_and_receipted() {
         )
         .await;
     assert!(unavailable.is_error);
+    // The diagnostic quotes the worker's stderr: child bytes.
+    assert_eq!(unavailable.provenance, bee::provider::Provenance::Child);
     let forged = registry
         .execute(
             &call(
@@ -248,6 +252,8 @@ async fn scoped_worker_pin_to_read_to_finding_is_native_and_receipted() {
         .await;
     assert!(forged.is_error);
     assert!(forged.content.contains("source_pin receipt"));
+    // Refused before any worker ran: bee's own words.
+    assert_eq!(forged.provenance, bee::provider::Provenance::Harness);
 }
 
 #[test]

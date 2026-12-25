@@ -20,6 +20,9 @@
 //! - **Bounded storage**: honors `.gitignore` (via `ignore::WalkBuilder`) and caps individual
 //!   captured blobs at [`DEFAULT_MAX_FILE_BYTES`] (2 MiB). Skipped large files are recorded so
 //!   restore never deletes or corrupts them.
+//! - **Restore deletes only what a turn created**: every capture also records the entries that
+//!   existed but were not captured (ignored, unreadable). Restore never deletes a path at or below
+//!   one of them, so a file that merely became visible (a turn edited `.gitignore`) survives `/undo`.
 //!
 //! ## 3-phase revert protocol
 //! 1. **Stage (`/undo [turn]`)**: snapshot current workspace as `original`, restore touched files
@@ -29,13 +32,12 @@
 //! 3. **Commit (next user prompt)**: finalize the rewind, dropping undone turns from the snapshot
 //!    log and returning the conversation truncation point for the REPL to apply.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,10 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum size of a serialized `trees/<id>.json` snapshot (16 MiB).
 const MAX_TREE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum [`TreeSnapshot::not_captured`] entries per tree. Past it entries collapse to their
+/// parent directory, which only makes restore more conservative.
+const MAX_NOT_CAPTURED_ENTRIES: usize = 16_384;
 
 /// Maximum number of lines per file for full LCS diff; larger files fall back to a summary hunk.
 const MAX_DIFF_LINES: usize = 2_000;
@@ -108,6 +114,28 @@ pub struct TreeSnapshot {
     pub files: BTreeMap<String, TreeEntry>,
     #[serde(default)]
     pub skipped_large: BTreeSet<String>,
+    /// Entries that existed at capture time but were not captured: ignored files, ignored
+    /// directories (recorded once, never descended into), and unreadable paths. A path absent from
+    /// `files` proves nothing about whether it existed if it is at or below one of these, so
+    /// restore never deletes it.
+    #[serde(default)]
+    pub not_captured: BTreeSet<String>,
+}
+
+impl TreeSnapshot {
+    /// Whether `rel`, or a directory above it, existed at capture time without being captured.
+    fn left_uncaptured(&self, rel: &str) -> bool {
+        let mut prefix = rel;
+        loop {
+            if self.not_captured.contains(prefix) {
+                return true;
+            }
+            match prefix.rsplit_once('/') {
+                Some((parent, _)) => prefix = parent,
+                None => return false,
+            }
+        }
+    }
 }
 
 /// Classification of a file change between `pre_tree` and `post_tree`.
@@ -461,7 +489,7 @@ impl SnapshotStore {
         let touched_vec: Vec<String> = touched.into_iter().collect();
         self.restore_files(&pre_tree, &current_tree, &touched_vec)?;
 
-        let changes = diff_trees(&current_tree, &pre_tree);
+        let changes = restore_changes(&current_tree, &pre_tree);
         let diff_text = self.render_tree_diff(&current_tree, &pre_tree, &changes)?;
 
         let staged = StagedUndo {
@@ -494,7 +522,7 @@ impl SnapshotStore {
         let touched_vec: Vec<String> = touched.into_iter().collect();
         self.restore_files(&original_tree, &current_tree, &touched_vec)?;
 
-        let changes = diff_trees(&current_tree, &original_tree);
+        let changes = restore_changes(&current_tree, &original_tree);
         let diff_text = self.render_tree_diff(&current_tree, &original_tree, &changes)?;
         self.staged_undo = None;
         self.save_manifest()?;
@@ -779,6 +807,11 @@ impl SnapshotStore {
                     }
                 }
                 None => {
+                    // Absent from the target tree only because that capture never looked at it
+                    // (ignored or unreadable then): the undone turns did not create it, leave it.
+                    if target.left_uncaptured(rel) {
+                        continue;
+                    }
                     // File did not exist in target tree: remove it if present as a regular file.
                     #[cfg(unix)]
                     {
@@ -846,6 +879,9 @@ impl CaptureHandle {
     pub fn capture_tree(&self) -> Result<TreeSnapshot, SnapshotError> {
         let mut files = BTreeMap::new();
         let mut skipped_large = BTreeSet::new();
+        let mut not_captured = BTreeSet::new();
+        // Every path the ignore-honouring walk yielded, so `record_unseen` can tell what it hid.
+        let mut visible: HashSet<PathBuf> = HashSet::new();
 
         let bee_dir = self.canonical_root.join(".bee");
         let mut builder = WalkBuilder::new(&self.canonical_root);
@@ -871,10 +907,15 @@ impl CaptureHandle {
             });
 
         for result in builder.build() {
-            let Ok(entry) = result else {
-                continue;
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.record_walk_error(&err, &mut not_captured)?;
+                    continue;
+                }
             };
             let path = entry.path();
+            visible.insert(path.to_path_buf());
             if path == self.canonical_root {
                 continue;
             }
@@ -896,17 +937,24 @@ impl CaptureHandle {
             let read =
                 match unix_fs::read_workspace_file_at(&self.root_dir, &rel, self.max_file_bytes) {
                     Ok(read) => read,
-                    Err(_) => continue,
+                    Err(_) => {
+                        not_captured.insert(rel);
+                        continue;
+                    }
                 };
 
             #[cfg(not(unix))]
             let read = {
                 if verify_no_symlink_escape(&self.canonical_root, &rel).is_err() {
+                    not_captured.insert(rel);
                     continue;
                 }
                 match read_regular_path(path, self.max_file_bytes, &rel) {
                     Ok(read) => read,
-                    Err(_) => continue,
+                    Err(_) => {
+                        not_captured.insert(rel);
+                        continue;
+                    }
                 }
             };
 
@@ -932,16 +980,92 @@ impl CaptureHandle {
             }
         }
 
-        let tree_payload = serde_json::to_vec(&(&files, &skipped_large))?;
-        let id = sha256_hex(&tree_payload);
+        self.record_unseen(visible, &mut not_captured)?;
+        let not_captured = coarsen_not_captured(not_captured);
+
+        let id = tree_digest(&files, &skipped_large, &not_captured)?;
         let snapshot = TreeSnapshot {
             id: id.clone(),
             files,
             skipped_large,
+            not_captured,
         };
         let serialized = serde_json::to_vec(&snapshot)?;
         self.write_tree(&id, &serialized)?;
         Ok(snapshot)
+    }
+
+    /// Record every entry the ignore-honouring walk did not yield: a second walk with the ignore
+    /// rules off that descends only into directories the first walk saw, so an ignored directory
+    /// costs one entry and is never listed.
+    fn record_unseen(
+        &self,
+        visible: HashSet<PathBuf>,
+        not_captured: &mut BTreeSet<String>,
+    ) -> Result<(), SnapshotError> {
+        let unseen: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let sink = Arc::clone(&unseen);
+        let mut builder = WalkBuilder::new(&self.canonical_root);
+        builder
+            .follow_links(false)
+            .standard_filters(false)
+            .filter_entry(move |entry| {
+                if visible.contains(entry.path()) {
+                    return true;
+                }
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(entry.path().to_path_buf());
+                false
+            });
+        for result in builder.build() {
+            if let Err(err) = result {
+                self.record_walk_error(&err, not_captured)?;
+            }
+        }
+        let unseen = std::mem::take(&mut *unseen.lock().unwrap_or_else(PoisonError::into_inner));
+        for path in unseen {
+            self.record_not_captured(&path, not_captured);
+        }
+        Ok(())
+    }
+
+    /// A traversal error means the walk could not see what is at or below its path. Record that
+    /// path; when it is the workspace root (or unknown) nothing about the capture can be trusted.
+    fn record_walk_error(
+        &self,
+        err: &ignore::Error,
+        not_captured: &mut BTreeSet<String>,
+    ) -> Result<(), SnapshotError> {
+        // Only traversal errors carry a depth. The rest report a malformed or unreadable ignore
+        // file, which hides nothing from the walk.
+        if err.depth().is_none() {
+            return Ok(());
+        }
+        if let ignore::Error::WithPath { path, .. } = err {
+            if self.record_not_captured(path, not_captured) {
+                return Ok(());
+            }
+        }
+        Err(SnapshotError::Io(io::Error::other(format!(
+            "workspace walk failed: {err}"
+        ))))
+    }
+
+    /// Insert `path` as a workspace-relative entry. False when it is not a path below the root.
+    /// Paths restore refuses anyway (`.git`, protected `.bee/` stores) need no record.
+    fn record_not_captured(&self, path: &Path, not_captured: &mut BTreeSet<String>) -> bool {
+        let Ok(rel_path) = path.strip_prefix(&self.canonical_root) else {
+            return false;
+        };
+        let rel = normalize_rel_path(rel_path);
+        if rel.is_empty() {
+            return false;
+        }
+        if validate_safe_rel_path(&rel).is_ok() {
+            not_captured.insert(rel);
+        }
+        true
     }
 
     fn write_tree(&self, id: &str, serialized: &[u8]) -> Result<(), SnapshotError> {
@@ -1054,6 +1178,48 @@ impl CaptureHandle {
             }
         }
     }
+}
+
+/// Digest that names a tree. Trees written before `not_captured` existed hash only the first two
+/// fields, so an empty set keeps that form and those trees still verify.
+fn tree_digest(
+    files: &BTreeMap<String, TreeEntry>,
+    skipped_large: &BTreeSet<String>,
+    not_captured: &BTreeSet<String>,
+) -> Result<String, SnapshotError> {
+    let payload = if not_captured.is_empty() {
+        serde_json::to_vec(&(files, skipped_large))?
+    } else {
+        serde_json::to_vec(&(files, skipped_large, not_captured))?
+    };
+    Ok(sha256_hex(&payload))
+}
+
+/// Keep `not_captured` bounded: while it is over the cap, replace each entry by its parent
+/// directory. A coarser entry covers more paths, so restore only becomes more conservative.
+fn coarsen_not_captured(mut entries: BTreeSet<String>) -> BTreeSet<String> {
+    while entries.len() > MAX_NOT_CAPTURED_ENTRIES {
+        let coarser: BTreeSet<String> = entries
+            .iter()
+            .map(|rel| match rel.rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => rel.clone(),
+            })
+            .collect();
+        if coarser.len() == entries.len() {
+            break;
+        }
+        entries = coarser;
+    }
+    entries
+}
+
+/// Changes a restore of `current` to `target` applies: [`diff_trees`] minus the deletions restore
+/// skips because `target` never captured the path.
+fn restore_changes(current: &TreeSnapshot, target: &TreeSnapshot) -> Vec<FileChange> {
+    let mut changes = diff_trees(current, target);
+    changes.retain(|c| !(matches!(c.kind, ChangeKind::Deleted) && target.left_uncaptured(&c.path)));
+    changes
 }
 
 /// Compute sorted list of changed paths between two [`TreeSnapshot`]s.
@@ -1199,8 +1365,7 @@ fn validate_tree_snapshot(tree: &TreeSnapshot, expected_id: &str) -> Result<(), 
             "tree id mismatch".to_string(),
         ));
     }
-    let payload = serde_json::to_vec(&(&tree.files, &tree.skipped_large))?;
-    let actual_id = sha256_hex(&payload);
+    let actual_id = tree_digest(&tree.files, &tree.skipped_large, &tree.not_captured)?;
     if actual_id != expected_id {
         return Err(SnapshotError::CorruptObject(
             expected_id.to_string(),
@@ -1216,7 +1381,7 @@ fn validate_tree_snapshot(tree: &TreeSnapshot, expected_id: &str) -> Result<(), 
             ));
         }
     }
-    for rel in &tree.skipped_large {
+    for rel in tree.skipped_large.iter().chain(&tree.not_captured) {
         validate_safe_rel_path(rel)?;
     }
     Ok(())

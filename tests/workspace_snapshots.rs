@@ -376,6 +376,99 @@ fn large_files_above_cap_are_skipped_and_never_deleted_on_undo() {
     assert_eq!(fs::read(ws.join("big.bin")).unwrap(), big_payload);
 }
 
+#[test]
+fn undo_keeps_preexisting_files_that_a_turn_unignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(ws.join(".gitignore"), "local.env\ncache/\n").unwrap();
+    fs::write(ws.join("local.env"), "SECRET=1\n").unwrap();
+    fs::create_dir_all(ws.join("cache/deep")).unwrap();
+    fs::write(ws.join("cache/deep/state.db"), "db\n").unwrap();
+    fs::write(ws.join("app.txt"), "v1\n").unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-unignore".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    assert!(!pre.files.contains_key("local.env"));
+    assert!(pre.not_captured.contains("local.env"), "{pre:?}");
+    // An ignored directory is one entry; the capture never lists what is inside it.
+    assert!(pre.not_captured.contains("cache"), "{pre:?}");
+    assert!(!pre.not_captured.iter().any(|p| p.starts_with("cache/")));
+
+    // The turn un-ignores both, edits a captured file, and creates a file of its own.
+    fs::write(ws.join(".gitignore"), "").unwrap();
+    fs::write(ws.join("app.txt"), "v2\n").unwrap();
+    fs::write(ws.join("created.txt"), "new\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    assert!(post.files.contains_key("local.env"));
+    assert!(post.files.contains_key("cache/deep/state.db"));
+    store.record_turn(0, &pre, &post).unwrap();
+
+    let (_staged, diff) = store.stage_undo(Some(1)).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join(".gitignore")).unwrap(),
+        "local.env\ncache/\n"
+    );
+    assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "v1\n");
+    assert!(
+        !ws.join("created.txt").exists(),
+        "a file the turn created is still removed"
+    );
+    // Present before the turn but invisible to its pre-capture: undo must not delete them.
+    assert_eq!(
+        fs::read_to_string(ws.join("local.env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("cache/deep/state.db")).unwrap(),
+        "db\n"
+    );
+    // The diff reports what undo did: it removed created.txt and left the two survivors alone.
+    assert!(diff.contains("--- a/created.txt"), "{diff}");
+    assert!(!diff.contains("a/local.env"), "{diff}");
+    assert!(!diff.contains("state.db"), "{diff}");
+
+    store.redo().unwrap();
+    assert_eq!(fs::read_to_string(ws.join(".gitignore")).unwrap(), "");
+    assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "v2\n");
+    assert_eq!(fs::read_to_string(ws.join("created.txt")).unwrap(), "new\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("local.env")).unwrap(),
+        "SECRET=1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_keeps_file_that_was_unreadable_at_pre_capture() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    fs::write(ws.join("app.txt"), "v1\n").unwrap();
+    fs::write(ws.join("locked.txt"), "keep me\n").unwrap();
+    fs::set_permissions(ws.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut store = SnapshotStore::open(ws.clone(), "snap-unreadable".into()).unwrap();
+    let pre = store.capture_tree().unwrap();
+    // Root reads through the mode bits and captures the file; either way undo must keep it.
+    assert!(
+        pre.files.contains_key("locked.txt") || pre.not_captured.contains("locked.txt"),
+        "{pre:?}"
+    );
+
+    fs::set_permissions(ws.join("locked.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(ws.join("app.txt"), "v2\n").unwrap();
+    let post = store.capture_tree().unwrap();
+    assert!(post.files.contains_key("locked.txt"));
+    store.record_turn(0, &pre, &post).unwrap();
+
+    store.stage_undo(Some(1)).unwrap();
+    assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "v1\n");
+    assert!(ws.join("locked.txt").exists(), "undo deleted locked.txt");
+}
+
 #[cfg(unix)]
 #[test]
 fn predictable_temp_file_symlink_cannot_overwrite_or_chmod_external_file() {

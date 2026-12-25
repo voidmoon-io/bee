@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::provider::{ToolCall, ToolSchema};
+use crate::provider::{Provenance, ToolCall, ToolSchema};
 use crate::sandbox::Sandbox;
 use crate::tools::exec::{self, GroupKiller};
 use crate::tools::{Tool, ToolResult, ToolStream};
@@ -538,7 +538,8 @@ impl JobTable {
         if let Some(line) = receipt {
             text.push_str(&line);
         }
-        Ok(ToolResult::ok(text))
+        // The page is the job's own stdout and stderr: untrusted child bytes (019 P1).
+        Ok(ToolResult::ok(text).with_provenance(Provenance::Child))
     }
 }
 
@@ -571,7 +572,9 @@ fn receipt(job: &Job, evidence: &Evidence) -> Option<String> {
             Some(Ok(status)) => (status.code(), !status.success()),
             _ => (None, true),
         };
-        let result = crate::transcript::tool_result_from_output(text, code, failed, usize::MAX);
+        // Recorded as child output, so `receipt_get` frames it as untrusted too.
+        let result = crate::transcript::tool_result_from_output(text, code, failed, usize::MAX)
+            .with_provenance(Provenance::Child);
         state.receipt = Some(store.record(&job.call, &result).map_err(|e| e.to_string()));
     }
     Some(match state.receipt.as_ref()? {

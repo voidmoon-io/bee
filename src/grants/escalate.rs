@@ -130,7 +130,13 @@ pub async fn escalate(
     }
 
     // 1. Attenuation ceiling — unpromptable. A beyond-ceiling request never reaches consent, but the
-    //    refusal is recorded like any other decision.
+    //    refusal is recorded like any other decision. The ceiling is checked against the paths the
+    //    reload below compiles — the sandbox's own root — so `~/.ssh` and the absolute path a
+    //    kernel denial names are one region here exactly as they are in the kernel's rules.
+    match super::scope_resolver(sandbox) {
+        Ok(resolver) => active.anchor_to(&resolver),
+        Err(e) => return EscalateOutcome::Refused(e),
+    }
     let request = ConsentRequest::from_delta(origin.clone(), &delta, turn);
     if let Err(e) = active.check_widen(&delta) {
         operator.record_unasked(request, Reason::BeyondCeiling);
@@ -617,6 +623,72 @@ mod tests {
             (log[0].decision, log[0].reason),
             (Verdict::Refused, Reason::BeyondCeiling)
         );
+    }
+
+    // A kernel denial names an absolute path, and the ceiling is written with tokens. The check is
+    // made against the scope's own root, so the absolute spelling of a region the ceiling denies —
+    // or that FR-008 protects — is beyond the ceiling: an operator who grants everything within it
+    // is never asked.
+    #[tokio::test]
+    async fn an_absolute_spelling_of_a_denied_region_is_beyond_the_ceiling() {
+        use bee_core::Resolver as _;
+        let root = tempfile::tempdir().unwrap();
+        let mut sb = host();
+        sb.set_policy_root(Some(root.path().to_path_buf()));
+        let resolver = crate::grants::scope_resolver(&sb).unwrap();
+        let (project, home) = (resolver.project_root(), resolver.home());
+        let ceiling = policy(
+            "ceil",
+            &[
+                ("/", Access::Read),
+                (":project_root", Access::Write),
+                ("~/.ssh", Access::Deny),
+            ],
+        );
+        // Built without the sandbox, as a caller that forgot `rooted` would: `escalate` anchors it.
+        let base = policy("base", &[(":project_root/src", Access::Write)]);
+        let mut ap = ActivePolicy::new(base, ceiling).unwrap();
+        let mut reg = ToolRegistry::new();
+        let allow = operator(AllowWithinCeiling);
+        for (path, access) in [
+            (format!("{home}/.ssh/id_rsa"), Access::Read),
+            (format!("{project}/.git/hooks/pre-commit"), Access::Write),
+            (format!("{project}/.bee/config.toml"), Access::Read),
+        ] {
+            let out = escalate(
+                &mut ap,
+                GrantOrigin::Explicit,
+                fs_delta(&path, access),
+                Ttl::Forever,
+                0,
+                &allow,
+                &mut sb,
+                &mut reg,
+            )
+            .await;
+            assert!(
+                matches!(out, EscalateOutcome::Refused(ref r) if r.contains("exceeds capability ceiling")),
+                "{path}: {out:?}"
+            );
+        }
+        assert!(ap.leases().is_empty());
+        let log = allow.take_log();
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().all(|r| r.reason == Reason::BeyondCeiling));
+
+        // The same ceiling does cover an absolute path inside the project.
+        let out = escalate(
+            &mut ap,
+            GrantOrigin::Explicit,
+            fs_delta(&format!("{project}/build/out.o"), Access::Write),
+            Ttl::Forever,
+            0,
+            &allow,
+            &mut sb,
+            &mut reg,
+        )
+        .await;
+        assert!(out.is_granted(), "{out:?}");
     }
 
     // Consent denial (or timeout) refuses and changes nothing.

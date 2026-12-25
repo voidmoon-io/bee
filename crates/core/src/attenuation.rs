@@ -2,9 +2,13 @@
 //!
 //! The validator is **sound and conservative** (constitution Principle II): when subset containment
 //! cannot be proven it rejects (fail-closed), even at the cost of rejecting some children that would
-//! in fact be safe. Reasoning is at the authoring level over raw pattern strings — parent and child
-//! share the same token vocabulary (`:project_root`, `~`), so string-level subtree reasoning is
-//! valid without resolving to the host environment.
+//! in fact be safe. Filesystem regions are compared as **resolved** paths: every rule — the
+//! parent's, the child's and the FR-008 protected defaults — has its `:project_root` / `~` token
+//! replaced by the caller's [`Resolver`] first, the one the result will be compiled with. Comparing
+//! the authored strings instead would treat `~/.ssh` and `/home/u/.ssh/id_rsa` as unrelated, and a
+//! child could then name a denied region by its absolute spelling: the compiler resolves both to
+//! the same tree, where the longer rule wins. Resolution is lexical (no symlink is followed), which
+//! is exactly what the compiler does with the same rule.
 //!
 //! # Silence inherits, it does not reset
 //!
@@ -37,7 +41,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::compiler::{lower_pattern, normalize_prefix_pattern, FsPrimitive, PROTECTED_DEFAULTS};
+use crate::compiler::{
+    lower_pattern, normalize_prefix_pattern, resolve_tokens, FsPrimitive, Resolver,
+    PROTECTED_DEFAULTS,
+};
 use crate::error::AttenuationError;
 use crate::policy::{Access, Policy};
 use bee_common::AccessMode;
@@ -45,15 +52,18 @@ use bee_common::AccessMode;
 /// A pattern's region for containment reasoning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Region {
-    /// A concrete path (exact/subtree).
+    /// A concrete path (exact/subtree): absolute, with its token resolved.
     Prefix(Vec<u8>),
     /// A glob, identified by a canonical (kind, bytes) key. Two globs are "the same region" iff equal.
     Glob(u8, Vec<u8>),
 }
 
-fn region_of(raw: &str) -> Option<Region> {
-    match lower_pattern(raw, AccessMode::READ).ok()? {
-        FsPrimitive::Prefix { path, .. } => Some(Region::Prefix(path)),
+/// The region `raw` names once `r` has resolved its token. `None` for a pattern that is not a valid
+/// rule, or one that does not resolve to an absolute path (a relative project root or home) — which
+/// the compiler refuses too.
+fn region_of(raw: &str, r: &dyn Resolver) -> Option<Region> {
+    match lower_pattern(&resolve_tokens(raw, r), AccessMode::READ).ok()? {
+        FsPrimitive::Prefix { path, .. } => path.starts_with(b"/").then_some(Region::Prefix(path)),
         FsPrimitive::Postfix { suffix, .. } => Some(Region::Glob(0, suffix)),
         FsPrimitive::Segment { name, .. } => Some(Region::Glob(1, name)),
         FsPrimitive::BoundedStar { pattern, .. } => Some(Region::Glob(2, pattern)),
@@ -70,7 +80,9 @@ fn strictest_access(a: Access, b: Access) -> Access {
 }
 
 /// Canonical filesystem map key: normalizes non-glob prefixes so equivalent spellings
-/// (`:project_root/.bee`, `:project_root/./.bee`, `:project_root//.bee/`) share one key.
+/// (`:project_root/.bee`, `:project_root/./.bee`, `:project_root//.bee/`) share one key. The token is
+/// kept: the effective policy stays in authoring form. Spellings that differ in their *anchor*
+/// (`~/.ssh`, `/home/u/.ssh`) are folded by region instead, in [`insert_strictest`].
 fn canonical_fs_key(raw: &str) -> String {
     if raw.contains('*') {
         return raw.to_string();
@@ -78,12 +90,43 @@ fn canonical_fs_key(raw: &str) -> String {
     normalize_prefix_pattern(raw).unwrap_or_else(|_| raw.to_string())
 }
 
-/// True iff `fs` explicitly names the canonical prefix `target` and its effective access (folding
+/// Add `raw` to `map`, folding it into an entry that names the same resolved region — whatever its
+/// spelling — with the strictest access winning, so two spellings of one path can never coexist
+/// and shadow each other. `seen` is the regions already in `map`, each with its key.
+fn insert_strictest(
+    map: &mut BTreeMap<String, Access>,
+    seen: &mut Vec<(Region, String)>,
+    r: &dyn Resolver,
+    raw: &str,
+    access: Access,
+) {
+    let region = region_of(raw, r);
+    let known = region
+        .as_ref()
+        .and_then(|g| seen.iter().find(|(s, _)| s == g))
+        .map(|(_, key)| key.clone());
+    let key = known.unwrap_or_else(|| {
+        let key = canonical_fs_key(raw);
+        if let Some(g) = region {
+            seen.push((g, key.clone()));
+        }
+        key
+    });
+    map.entry(key)
+        .and_modify(|existing| *existing = strictest_access(*existing, access))
+        .or_insert(access);
+}
+
+/// True iff `fs` explicitly names the resolved prefix `target` and its effective access (folding
 /// any duplicate aliases conservatively) is not `Deny`.
-fn fs_explicitly_grants_prefix(fs: &BTreeMap<String, Access>, target: &[u8]) -> bool {
+fn fs_explicitly_grants_prefix(
+    fs: &BTreeMap<String, Access>,
+    target: &[u8],
+    r: &dyn Resolver,
+) -> bool {
     let mut eff: Option<Access> = None;
     for (raw, &access) in fs {
-        if matches!(region_of(raw), Some(Region::Prefix(p)) if p.as_slice() == target) {
+        if matches!(region_of(raw, r), Some(Region::Prefix(p)) if p.as_slice() == target) {
             eff = Some(match eff {
                 Some(prev) => strictest_access(prev, access),
                 None => access,
@@ -93,7 +136,7 @@ fn fs_explicitly_grants_prefix(fs: &BTreeMap<String, Access>, target: &[u8]) -> 
     eff.is_some_and(|a| a != Access::Deny)
 }
 
-/// True if canonical prefix `outer` contains `inner` (inner == outer, or inner lies beneath outer).
+/// True if resolved prefix `outer` contains `inner` (inner == outer, or inner lies beneath outer).
 fn prefix_contains(outer: &[u8], inner: &[u8]) -> bool {
     if inner == outer {
         return true;
@@ -108,7 +151,11 @@ impl Policy {
     /// Derive a validated child policy that is provably ⊆ `self`. Returns the **effective** child —
     /// the request plus every parent restriction it left out (see the module docs) — or the first
     /// [`AttenuationError`] found.
-    pub fn derive(&self, request: Policy) -> Result<Policy, AttenuationError> {
+    ///
+    /// `r` must be the resolver the result will be compiled with: path rules are compared as the
+    /// paths it resolves them to. There is no resolver-free form — a check that cannot tell `~/.ssh`
+    /// from its absolute spelling proves nothing about what the kernel will be told.
+    pub fn derive(&self, r: &dyn Resolver, request: Policy) -> Result<Policy, AttenuationError> {
         // Mode may only stay the same or become stricter (parent Enforce ⇒ child Enforce).
         if request.mode.strictness() < self.mode.strictness() {
             return Err(AttenuationError::new(
@@ -117,7 +164,8 @@ impl Policy {
             ));
         }
 
-        self.check_filesystem(&request.filesystem)?;
+        Self::check_anchors(r)?;
+        self.check_filesystem(r, &request.filesystem)?;
         self.check_exec(&request)?;
         self.check_network(&request)?;
         self.check_http(&request)?;
@@ -127,7 +175,22 @@ impl Policy {
         // Exfiltration: monotonic via `inherit_restrictions` (a child inherits the parent's
         // enabled flag and every sensitive path; it may only add paths or enable detection).
 
-        Ok(self.inherit_restrictions(request))
+        Ok(self.inherit_restrictions(r, request))
+    }
+
+    /// Both anchors must resolve to absolute paths, or every token rule — the parent's denies and
+    /// the FR-008 protected defaults among them — would silently drop out of the comparison
+    /// (fail-closed). The protected defaults use both tokens, so they are the probe.
+    fn check_anchors(r: &dyn Resolver) -> Result<(), AttenuationError> {
+        for (raw, _) in PROTECTED_DEFAULTS {
+            if region_of(raw, r).is_none() {
+                return Err(AttenuationError::new(
+                    format!("filesystem:{raw}"),
+                    "the project root or home directory does not resolve to an absolute path",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Derive a **harness** subagent's policy (026 research R8, R10): `request` is the agent's
@@ -148,6 +211,7 @@ impl Policy {
     /// Everything else is [`derive`](Self::derive): the result is ⊆ `self`.
     pub fn derive_harness(
         &self,
+        r: &dyn Resolver,
         mut request: Policy,
         stores: &[&str],
     ) -> Result<Policy, AttenuationError> {
@@ -176,7 +240,7 @@ impl Policy {
             }
         }
         let requested_fs = request.filesystem.clone();
-        let mut child = self.derive(request)?;
+        let mut child = self.derive(r, request)?;
 
         // Its kernel network is the proxy port alone; every name it reaches is in its proxy's scope.
         child.network.allow.clear();
@@ -193,18 +257,24 @@ impl Policy {
         child.http = Some(http);
 
         for store in stores {
-            let store_key = canonical_fs_key(store);
-            let store_bytes = store_key.as_bytes();
-            let jointly_named = fs_explicitly_grants_prefix(&requested_fs, store_bytes)
-                && fs_explicitly_grants_prefix(&self.filesystem, store_bytes);
+            let Some(Region::Prefix(store_path)) = region_of(store, r) else {
+                return Err(AttenuationError::new(
+                    format!("filesystem:{store}"),
+                    "harness credential store does not resolve to an absolute path",
+                ));
+            };
+            let jointly_named = fs_explicitly_grants_prefix(&requested_fs, &store_path, r)
+                && fs_explicitly_grants_prefix(&self.filesystem, &store_path, r);
             if !jointly_named {
-                // Remove any child rule targeting the store or a subpath beneath it (e.g.
-                // `~/.codex/auth.json` or `~//.codex`) so a more-specific entry can never
-                // override the store-level denial downstream.
+                // Remove any child rule targeting the store or a subpath beneath it, however it
+                // is spelled (`~/.codex/auth.json`, `~//.codex`, `/home/u/.codex/auth.json`), so a
+                // more-specific entry can never override the store-level denial downstream.
                 child.filesystem.retain(|raw, _| {
-                    !matches!(region_of(raw), Some(Region::Prefix(kp)) if prefix_contains(store_bytes, &kp))
+                    !matches!(region_of(raw, r), Some(Region::Prefix(kp)) if prefix_contains(&store_path, &kp))
                 });
-                child.filesystem.insert(store_key, Access::Deny);
+                child
+                    .filesystem
+                    .insert(canonical_fs_key(store), Access::Deny);
             }
         }
         Ok(child)
@@ -212,7 +282,7 @@ impl Policy {
 
     /// Close what the request left unsaid. Every rule added here is a parent rule, so the result is
     /// still ⊆ `self`; what changes is that the child can no longer *widen by omission*.
-    fn inherit_restrictions(&self, mut child: Policy) -> Policy {
+    fn inherit_restrictions(&self, r: &dyn Resolver, mut child: Policy) -> Policy {
         child.defaults.deny_unmatched_writes |= self.denies_unmatched_writes();
 
         // Filesystem. A child that states no path rules inherits the parent's map wholesale: the
@@ -222,25 +292,21 @@ impl Policy {
         // went near could become writable through the root's unmatched-path behavior.
         //
         // Prefix keys are canonicalized and duplicate aliases folded conservatively (strictest
-        // access wins) so two spellings of the same path can never coexist and shadow each other.
+        // access wins) so two spellings of the same path — including a token spelling and an
+        // absolute one — can never coexist and shadow each other.
         let mut effective_fs: BTreeMap<String, Access> = BTreeMap::new();
-        let insert_strictest = |map: &mut BTreeMap<String, Access>, raw: &str, access: Access| {
-            let key = canonical_fs_key(raw);
-            map.entry(key)
-                .and_modify(|existing| *existing = strictest_access(*existing, access))
-                .or_insert(access);
-        };
+        let mut seen: Vec<(Region, String)> = Vec::new();
         if child.filesystem.is_empty() {
             for (raw, &access) in &self.filesystem {
-                insert_strictest(&mut effective_fs, raw, access);
+                insert_strictest(&mut effective_fs, &mut seen, r, raw, access);
             }
         } else {
             for (raw, &access) in &child.filesystem {
-                insert_strictest(&mut effective_fs, raw, access);
+                insert_strictest(&mut effective_fs, &mut seen, r, raw, access);
             }
             for (raw, &access) in &self.filesystem {
                 if access != Access::Write {
-                    insert_strictest(&mut effective_fs, raw, access);
+                    insert_strictest(&mut effective_fs, &mut seen, r, raw, access);
                 }
             }
         }
@@ -275,6 +341,20 @@ impl Policy {
         // rule and reach whatever its own network list says — or, empty, everything.
         if child.http.is_none() {
             child.http = self.http.clone();
+        }
+        // `inspect` is a capability of the proxy and a restriction on the child: only a decrypted
+        // request has a method to refuse, a body to cap and a record to keep. A child that keeps a
+        // target the parent inspects but leaves the pattern out would talk to it through an opaque
+        // tunnel, so every parent pattern that such a target needs is re-added.
+        if let (Some(parent), Some(http)) = (&self.http, child.http.as_mut()) {
+            for p in &parent.inspect {
+                let dropped = http.targets.iter().any(|t| {
+                    p.matches(&t.host) && !http.inspect.iter().any(|c| c.matches(&t.host))
+                });
+                if dropped {
+                    http.inspect.push(p.clone());
+                }
+            }
         }
         // A child section that lists no methods means the default — but only as far as the parent
         // allows: a parent narrower than the default narrows the child too. Left absent when the
@@ -443,6 +523,16 @@ impl Policy {
                 return Err(AttenuationError::new(
                     format!("http.egress:{e}"),
                     "egress host not in parent's [policy.http] targets or egress",
+                ));
+            }
+            // Reaching without testing is less than testing only while nothing is checked on the
+            // way: a target the parent decrypts is held to its methods, limits and record, and an
+            // egress tunnel to the same host is held to none of them.
+            if !parent.egress.contains(e) && parent.inspect.iter().any(|p| p.matches(&e.host)) {
+                return Err(AttenuationError::new(
+                    format!("http.egress:{e}"),
+                    "the parent inspects this target; it cannot be demoted to an uninspected \
+                     egress tunnel",
                 ));
             }
         }
@@ -680,24 +770,28 @@ impl Policy {
         Ok(())
     }
 
-    fn check_filesystem(&self, child: &BTreeMap<String, Access>) -> Result<(), AttenuationError> {
+    fn check_filesystem(
+        &self,
+        r: &dyn Resolver,
+        child: &BTreeMap<String, Access>,
+    ) -> Result<(), AttenuationError> {
         for (raw, &access) in child {
             if access == Access::Deny {
                 continue; // adding a denial always narrows.
             }
             let cap = format!("filesystem:{raw}");
-            let region = region_of(raw)
+            let region = region_of(raw, r)
                 .ok_or_else(|| AttenuationError::new(&cap, "child pattern is not a valid rule"))?;
 
             match region {
-                Region::Prefix(pc) => self.check_prefix_grant(&cap, &pc, access, child)?,
+                Region::Prefix(pc) => self.check_prefix_grant(r, &cap, &pc, access, child)?,
                 Region::Glob(kind, bytes) => {
                     // Conservative: a glob grant is permitted only if the parent has an identical
                     // glob rule granting at least this access.
                     let ok = self.filesystem.iter().any(|(pr, &pa)| {
                         pa != Access::Deny
                             && access.is_subset_of(pa)
-                            && region_of(pr) == Some(Region::Glob(kind, bytes.clone()))
+                            && region_of(pr, r) == Some(Region::Glob(kind, bytes.clone()))
                     });
                     if !ok {
                         return Err(AttenuationError::new(
@@ -714,6 +808,7 @@ impl Policy {
     /// Sound check for a concrete-path child grant.
     fn check_prefix_grant(
         &self,
+        r: &dyn Resolver,
         cap: &str,
         pc: &[u8],
         access: Access,
@@ -724,7 +819,7 @@ impl Policy {
         // access wins so conflicting aliases fail closed.
         let mut eff: Option<(Access, usize)> = None;
         for (pr, &pa) in &self.filesystem {
-            if let Some(Region::Prefix(pp)) = region_of(pr) {
+            if let Some(Region::Prefix(pp)) = region_of(pr, r) {
                 if prefix_contains(&pp, pc) {
                     match eff {
                         Some((prev_a, prev_len)) if pp.len() == prev_len => {
@@ -758,7 +853,7 @@ impl Policy {
         // 1b. FR-008 protected regions are injected at compile time, *after* this check, and a
         // more-specific rule out-ranks them at load. A broad parent grant must therefore not let a
         // child reach into `~/.ssh` (or write `.git`) by naming it precisely.
-        self.check_protected(cap, pc, access)?;
+        self.check_protected(r, cap, pc, access)?;
 
         // 2. Any parent rule that REDUCES access *inside* pc must be replicated by the child.
         for (pr, &pa) in &self.filesystem {
@@ -766,9 +861,9 @@ impl Policy {
             if !reduces {
                 continue;
             }
-            match region_of(pr) {
+            match region_of(pr, r) {
                 Some(Region::Prefix(pd)) if prefix_contains(pc, &pd) && pd.as_slice() != pc => {
-                    if !child_replicates_prefix(child, &pd, pa) {
+                    if !child_replicates_prefix(r, child, &pd, pa) {
                         return Err(AttenuationError::new(
                             cap,
                             "parent restricts a path inside this grant; child must replicate that restriction",
@@ -777,7 +872,7 @@ impl Policy {
                 }
                 // A parent glob restriction could intersect pc; require the child replicates it.
                 Some(Region::Glob(kind, bytes))
-                    if !child_replicates_glob(child, kind, &bytes, pa) =>
+                    if !child_replicates_glob(r, child, kind, &bytes, pa) =>
                 {
                     return Err(AttenuationError::new(
                         cap,
@@ -796,13 +891,14 @@ impl Policy {
     /// child is merely inheriting rather than inventing.
     fn check_protected(
         &self,
+        r: &dyn Resolver,
         cap: &str,
         pc: &[u8],
         access: Access,
     ) -> Result<(), AttenuationError> {
         for (raw, protected) in PROTECTED_DEFAULTS {
-            let Some(Region::Prefix(pp)) = region_of(raw) else {
-                continue; // the table holds concrete paths; a glob there would be a bug.
+            let Some(Region::Prefix(pp)) = region_of(raw, r) else {
+                continue; // the table holds concrete paths, and `check_anchors` saw each resolve.
             };
             if !prefix_contains(&pp, pc) {
                 continue;
@@ -813,7 +909,7 @@ impl Policy {
             let overridden = self.filesystem.iter().any(|(pr, &pa)| {
                 pa != Access::Deny
                     && access.is_subset_of(pa)
-                    && matches!(region_of(pr), Some(Region::Prefix(pe))
+                    && matches!(region_of(pr, r), Some(Region::Prefix(pe))
                         if prefix_contains(&pp, &pe) && prefix_contains(&pe, pc))
             });
             if !overridden {
@@ -867,23 +963,26 @@ impl Policy {
 }
 
 fn child_replicates_prefix(
+    r: &dyn Resolver,
     child: &BTreeMap<String, Access>,
     pd: &[u8],
     parent_access: Access,
 ) -> bool {
     child.iter().any(|(cr, &ca)| {
         ca.is_subset_of(parent_access)
-            && matches!(region_of(cr), Some(Region::Prefix(cp)) if prefix_contains(&cp, pd))
+            && matches!(region_of(cr, r), Some(Region::Prefix(cp)) if prefix_contains(&cp, pd))
     })
 }
 
 fn child_replicates_glob(
+    r: &dyn Resolver,
     child: &BTreeMap<String, Access>,
     kind: u8,
     bytes: &[u8],
     parent_access: Access,
 ) -> bool {
     child.iter().any(|(cr, &ca)| {
-        ca.is_subset_of(parent_access) && region_of(cr) == Some(Region::Glob(kind, bytes.to_vec()))
+        ca.is_subset_of(parent_access)
+            && region_of(cr, r) == Some(Region::Glob(kind, bytes.to_vec()))
     })
 }

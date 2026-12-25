@@ -221,8 +221,12 @@ pub async fn run_workflow_cmd(args: WorkflowRunArgs) -> ExitCode {
         },
         None => None,
     };
+    // Both are the operator's own: compared at the operator's root (`--workdir`, else the
+    // process working directory). Each stage's policy is then compared at that stage's root.
     let parent_policy = match (bounds.ceiling, explicit_policy) {
-        (Some(ceiling), Some(explicit)) => match ceiling.derive(explicit) {
+        (Some(ceiling), Some(explicit)) => match bee::grants::resolver_at(args.workdir.as_deref())
+            .and_then(|r| ceiling.derive(&r, explicit).map_err(|e| e.to_string()))
+        {
             Ok(derived) => Some(derived),
             Err(e) => {
                 eprintln!("{CMD}: --policy exceeds operator ceiling: {e}");

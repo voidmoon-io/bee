@@ -237,8 +237,12 @@ async fn run_audit(args: AuditRunArgs) -> ExitCode {
         },
         None => None,
     };
+    // Both are the operator's own: compared at the operator's root (`--workdir`, else the
+    // process working directory). Each stage's policy is then compared at that stage's root.
     let parent_policy = match (bounds.ceiling, explicit_policy) {
-        (Some(ceiling), Some(explicit)) => match ceiling.derive(explicit) {
+        (Some(ceiling), Some(explicit)) => match bee::grants::resolver_at(args.workdir.as_deref())
+            .and_then(|r| ceiling.derive(&r, explicit).map_err(|e| e.to_string()))
+        {
             Ok(derived) => Some(derived),
             Err(e) => {
                 eprintln!("{CMD}: --policy exceeds operator ceiling: {e}");
@@ -516,7 +520,10 @@ async fn run_audit(args: AuditRunArgs) -> ExitCode {
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let ledger = Ledger::at(workdir.join(".bee/findings"));
+    // The canonical project root the stages record under (`stage_security`); it also keeps a
+    // `--workdir` holding `..` or a symlink readable by the ledger's no-follow path walk.
+    let ledger_root = workdir.canonicalize().unwrap_or_else(|_| workdir.clone());
+    let ledger = Ledger::at(ledger_root.join(".bee/findings"));
     let audit_report = match fold_ledger_report(
         &ledger,
         &decision,

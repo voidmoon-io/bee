@@ -354,7 +354,11 @@ pub async fn run_loop(
         .escalation
         .as_ref()
         .map(|e| {
-            let active = crate::grants::ActivePolicy::new(e.base.clone(), e.ceiling.clone())?;
+            let active = crate::grants::ActivePolicy::rooted(
+                e.base.clone(),
+                e.ceiling.clone(),
+                &crate::grants::scope_resolver(sandbox)?,
+            )?;
             e.initialize(&active, sandbox)?;
             Ok::<_, String>(active)
         })
@@ -1480,8 +1484,10 @@ fn workdir_root(w: &WorkdirSetup) -> std::io::Result<std::path::PathBuf> {
 /// CTF scenario would score against a file the agent was never able to find.
 ///
 /// Containment is checked against the canonicalized deepest *existing* ancestor, so a symlink
-/// planted anywhere along the path cannot be used to step outside the root. Components below that
-/// ancestor do not exist yet, so they only need to be free of `..`.
+/// planted anywhere along the path cannot be used to step outside the root. "Existing" means the
+/// directory entry is there, whatever it points at: a dangling symlink has no target to
+/// canonicalize, but a write through it would create that target, so it is refused. Components
+/// below that ancestor do not exist yet, so they only need to be free of `..`.
 fn contain(root: &std::path::Path, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     use std::path::Component;
 
@@ -1506,7 +1512,9 @@ fn contain(root: &std::path::Path, path: &std::path::Path) -> std::io::Result<st
     // to be created by us, so it cannot be a pre-planted symlink.
     let mut existing = joined.as_path();
     loop {
-        if existing.exists() {
+        // `symlink_metadata`, not `exists`: `exists` follows links, so it reports a dangling symlink
+        // as absent and would leave it in the tail for the write below to follow.
+        if existing.symlink_metadata().is_ok() {
             break;
         }
         match existing.parent() {
@@ -1514,7 +1522,9 @@ fn contain(root: &std::path::Path, path: &std::path::Path) -> std::io::Result<st
             None => return Err(refuse("no existing ancestor")),
         }
     }
-    let anchor = existing.canonicalize()?;
+    let anchor = existing
+        .canonicalize()
+        .map_err(|e| refuse(&format!("{} does not resolve: {e}", existing.display())))?;
     if !anchor.starts_with(root) {
         return Err(refuse("resolves outside the root"));
     }
@@ -1526,17 +1536,38 @@ fn contain(root: &std::path::Path, path: &std::path::Path) -> std::io::Result<st
         return Err(refuse("contains a `..` component"));
     }
 
+    // The whole path already exists: joining an empty tail would append a separator, and a file
+    // named with one cannot be opened.
+    if tail.as_os_str().is_empty() {
+        return Ok(anchor);
+    }
     Ok(anchor.join(tail))
 }
 
 /// Write `bytes` to `path`, creating any missing parent directories first.
+///
+/// The leaf is replaced, never written through: whatever entry is at `path` is unlinked and the
+/// file is created with `create_new` (`O_CREAT | O_EXCL`), which does not follow a symlink and
+/// never opens an inode that is already there. A link left at the leaf — by a tool child of an
+/// earlier episode sharing the root — therefore cannot redirect this write out of the root.
 fn write_with_parents(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, bytes)
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// Operator choices for one episode that the scenario file does not carry: command-line flags, and
@@ -1558,8 +1589,9 @@ pub struct EpisodeOptions {
     pub context: crate::context::ContextInputs,
     /// User and project `[stuck]` (025 US2). The scenario's own `[stuck]` is merged over it.
     pub stuck: crate::stuck::StuckConfig,
-    /// What the episode runs under. `None`: the kernel whenever the build can enforce, else the host.
-    /// `bee run --host` asks for `Host` on any build.
+    /// What the episode runs under. `None`: the kernel whenever the build can enforce; on a build
+    /// that cannot, the host when the scenario has no policy, and a refusal when it has one — a
+    /// policy is never left unenforced unasked. `bee run --host` asks for `Host` on any build.
     pub enforcement: Option<crate::session::Enforcement>,
     /// User and project `[delegation]` (018 US4): how deep and how wide the session may delegate.
     pub delegation: crate::delegate::DelegationLimits,
@@ -1906,11 +1938,30 @@ pub(crate) fn spec_from_scenario(
         None => None,
     };
     let policy = match (policy, &ceiling) {
+        // Checked against the process working directory, the root this spec is built with below;
+        // the session checks again against the root it compiles with.
         (Some(requested), Some(ceil)) => Some(
-            ceil.derive(requested)
+            ceil.derive(&crate::grants::resolver_at(None)?, requested)
                 .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?,
         ),
         (p, _) => p,
+    };
+    // What the episode runs under. A caller that does not say gets the kernel where this build can
+    // enforce, and the host only when there is no policy for anything to enforce. A policy that
+    // nothing would enforce is refused, never parsed and then ignored (Constitution I): running it
+    // on the host is something the caller asks for with `Some(Enforcement::Host)`.
+    let enforcement = match eopts.enforcement {
+        Some(e) => e,
+        None if cfg!(feature = "enforce") => crate::session::Enforcement::Kernel,
+        None if policy.is_some() => {
+            return Err(format!(
+                "policy {}: this `bee` was built without enforcement and nothing chose what the \
+                 episode runs under, so nothing would enforce the policy; refusing to run it on \
+                 the host unasked",
+                scenario.policy_path.display()
+            ));
+        }
+        None => crate::session::Enforcement::Host,
     };
     Ok(crate::session::SessionSpec {
         entry: if eopts.batch {
@@ -1921,11 +1972,7 @@ pub(crate) fn spec_from_scenario(
         label: scenario.id.clone(),
         policy,
         ceiling,
-        enforcement: eopts.enforcement.unwrap_or(if cfg!(feature = "enforce") {
-            crate::session::Enforcement::Kernel
-        } else {
-            crate::session::Enforcement::Host
-        }),
+        enforcement,
         tools: {
             let mut tools = scenario.tools.clone();
             if offers_finish(scenario) && !tools.iter().any(|t| t == "finish") {
@@ -2193,6 +2240,77 @@ mod workdir_containment_tests {
         );
     }
 
+    /// A dangling symlink at the leaf has no target to canonicalize, so it used to pass as "not
+    /// there yet" — and the write then followed it and created the target outside the root.
+    #[test]
+    #[cfg(unix)]
+    fn dangling_symlink_at_the_leaf_is_refused() {
+        let (root, outside) = roots("dangling-leaf");
+        let target = outside.join("planted");
+        std::os::unix::fs::symlink(&target, root.join("flag.txt")).unwrap();
+        let mut w = setup(&root);
+        w.flag = Some(FlagSpec {
+            path: "flag.txt".into(),
+            value: "FLAG{x}".into(),
+        });
+        materialize_workdir(&w).expect_err("a dangling leaf symlink must be refused");
+        assert!(
+            target.symlink_metadata().is_err(),
+            "the flag was written through the link"
+        );
+
+        w.flag = None;
+        w.create_dirs = vec!["flag.txt".into()];
+        materialize_workdir(&w).expect_err("a directory is not created through one either");
+        assert!(target.symlink_metadata().is_err());
+    }
+
+    /// The same link one level up: nothing below it exists, so nothing below it may be created.
+    #[test]
+    #[cfg(unix)]
+    fn dangling_symlink_at_an_intermediate_component_is_refused() {
+        let (root, outside) = roots("dangling-mid");
+        let target = outside.join("planted-dir");
+        std::os::unix::fs::symlink(&target, root.join("secret")).unwrap();
+        let mut w = setup(&root);
+        w.create_files = vec![FileSpec {
+            path: "secret/nested/flag.txt".into(),
+            content: "x".into(),
+        }];
+        materialize_workdir(&w).expect_err("a dangling intermediate symlink must be refused");
+        assert!(
+            target.symlink_metadata().is_err(),
+            "a directory was created through the link"
+        );
+    }
+
+    /// Episodes of one batch share a root, so a later one materializes over what an earlier one
+    /// left. The leaf is replaced rather than written through: a hard link an earlier tool child
+    /// made to a file outside the root keeps that file untouched.
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_leaf_is_replaced_not_written_through() {
+        let (root, outside) = roots("replace");
+        let mut w = setup(&root);
+        w.create_files = vec![FileSpec {
+            path: "notes.txt".into(),
+            content: "fixture\n".into(),
+        }];
+        materialize_workdir(&w).expect("first materialization");
+
+        let host_file = outside.join("host");
+        std::fs::write(&host_file, "host\n").unwrap();
+        std::fs::remove_file(root.join("notes.txt")).unwrap();
+        std::fs::hard_link(&host_file, root.join("notes.txt")).unwrap();
+
+        materialize_workdir(&w).expect("a second episode materializes over the first");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "fixture\n"
+        );
+        assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "host\n");
+    }
+
     /// Without an operator-declared root the default is a temp directory — never the CWD, and never
     /// wherever the scenario happened to point.
     #[test]
@@ -2322,12 +2440,55 @@ mod workdir_containment_tests {
         assert!(err.contains("ceiling policy"), "{err}");
 
         // 2. Valid base + ceiling returns an already-attenuated policy inheriting ceiling limits.
-        let good = mk_scenario(base_path, Some(ceil_path));
-        let spec =
-            super::spec_from_scenario(&good, Vec::new(), &super::EpisodeOptions::default(), op)
-                .unwrap_or_else(|e| panic!("valid base + ceiling should succeed: {e}"));
+        let good = mk_scenario(base_path.clone(), Some(ceil_path));
+        // Said out loud: on a build without enforcement a policy is refused unless the caller
+        // chose the host.
+        let on_host = super::EpisodeOptions {
+            enforcement: Some(crate::session::Enforcement::Host),
+            ..Default::default()
+        };
+        let spec = super::spec_from_scenario(&good, Vec::new(), &on_host, op.clone())
+            .unwrap_or_else(|e| panic!("valid base + ceiling should succeed: {e}"));
+        assert_eq!(spec.enforcement, crate::session::Enforcement::Host);
         let eff = spec.policy.expect("attenuated policy present");
         assert_eq!(eff.network.allow, vec!["api.example.com:443".to_string()]);
         assert_eq!(eff.filesystem.get("/secret"), Some(&bee_core::Access::Deny));
+
+        // 3. Nobody chose what a scenario with a policy runs under. A build that enforces runs it
+        //    under the kernel; one that cannot refuses rather than run it on the host unasked.
+        let unsaid = super::spec_from_scenario(
+            &mk_scenario(base_path, None),
+            Vec::new(),
+            &super::EpisodeOptions::default(),
+            op.clone(),
+        );
+        if cfg!(feature = "enforce") {
+            let spec = unsaid.unwrap_or_else(|e| panic!("an enforcing build runs it: {e}"));
+            assert_eq!(spec.enforcement, crate::session::Enforcement::Kernel);
+        } else {
+            let err = match unsaid {
+                Err(e) => e,
+                Ok(_) => panic!("a policy nothing would enforce must be refused"),
+            };
+            assert!(err.contains("built without enforcement"), "{err}");
+        }
+
+        // 4. Without a policy there is nothing to leave unenforced: the default still builds.
+        let spec = super::spec_from_scenario(
+            &mk_scenario("/dev/null".into(), None),
+            Vec::new(),
+            &super::EpisodeOptions::default(),
+            op,
+        )
+        .unwrap_or_else(|e| panic!("no policy, nothing chosen: {e}"));
+        assert!(spec.policy.is_none());
+        assert_eq!(
+            spec.enforcement,
+            if cfg!(feature = "enforce") {
+                crate::session::Enforcement::Kernel
+            } else {
+                crate::session::Enforcement::Host
+            }
+        );
     }
 }

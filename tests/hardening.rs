@@ -527,7 +527,9 @@ mod kernel {
         request
             .filesystem
             .insert(allowed.to_str().unwrap().into(), Access::Read);
-        let child = parent.derive(request).unwrap();
+        let child = parent
+            .derive(&bee_userspace::SystemResolver::current(), request)
+            .unwrap();
         let sandbox = sandbox(&child);
         let outside = dir.path().join("outside");
         let result = bee::tools::exec::run_child(

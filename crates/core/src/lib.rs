@@ -31,7 +31,7 @@ pub mod workflow;
 pub use audit::AuditEvent;
 pub use compiler::{
     CompiledExec, CompiledNet, CompiledPolicy, CompiledSiem, ExecIdentity, FsPrimitive,
-    MulticallInfo, Resolver,
+    MulticallInfo, PathAnchors, Resolver,
 };
 pub use error::{AttenuationError, CompileError, PolicyError};
 pub use pattern::HostPattern;

@@ -666,8 +666,10 @@ async fn run_cli_trigger_tick(
         let effective = if let Some(ceiling_path) = &cfg.ceiling_policy {
             let ceiling = bee_core::Policy::from_path(ceiling_path)
                 .map_err(|e| format!("ceiling policy error: {e}"))?;
+            // At the root the probe session compiles its policy with (`workdir` below).
+            let resolver = bee::grants::resolver_at(Some(&probe_dirs.policy_root))?;
             ceiling
-                .derive(p)
+                .derive(&resolver, p)
                 .map_err(|e| format!("probe policy exceeds ceiling: {e}"))?
         } else {
             p
@@ -954,12 +956,16 @@ async fn run_cli_trigger_tick(
                             )
                         })?;
                     ceiling
-                        .derive(wake_pol)
+                        .derive(&bee::grants::resolver_at(None)?, wake_pol)
                         .map_err(|e| format!("wake policy exceeds ceiling: {e}"))?;
                 }
             }
-            let progress = (!quiet)
-                .then(|| Box::new(|line: &str| eprintln!("[wake] {line}")) as bee::ProgressSink);
+            // The line is model text, tool output or an audit target: escaped, so it cannot drive
+            // the operator's terminal or start a line of its own (`safe_text`).
+            let progress = (!quiet).then(|| {
+                Box::new(|line: &str| eprintln!("[wake] {}", bee::safe_text::safe_line(line)))
+                    as bee::ProgressSink
+            });
             let mut wake_strip_env = built.extra_key_envs;
             wake_strip_env.extend(extra_strip_env);
             let eopts = EpisodeOptions {

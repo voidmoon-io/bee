@@ -252,9 +252,24 @@ pub struct ReplEscalation {
 }
 
 impl ReplEscalation {
-    /// Build session state from an escalation config, starting the active policy at its `base`.
+    /// Build session state from an escalation config, starting the active policy at its `base`,
+    /// for a session whose policy is compiled against the process working directory. One rooted
+    /// anywhere else — an ACP session's own directory — uses [`ReplEscalation::rooted`].
     pub fn new(config: crate::grants::escalate::LoopEscalation) -> Result<Self, String> {
-        let active = crate::grants::ActivePolicy::new(config.base.clone(), config.ceiling.clone())?;
+        Self::rooted(config, &bee_userspace::SystemResolver::current())
+    }
+
+    /// [`ReplEscalation::new`] for a session whose policy is compiled with `resolver`:
+    /// [`crate::grants::scope_resolver`] of its sandbox.
+    pub fn rooted(
+        config: crate::grants::escalate::LoopEscalation,
+        resolver: &dyn bee_core::Resolver,
+    ) -> Result<Self, String> {
+        let active = crate::grants::ActivePolicy::rooted(
+            config.base.clone(),
+            config.ceiling.clone(),
+            resolver,
+        )?;
         Ok(ReplEscalation {
             config,
             active: tokio::sync::Mutex::new(active),

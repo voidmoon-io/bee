@@ -48,6 +48,63 @@ pub trait Resolver {
     fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, CompileError>;
 }
 
+/// The two path anchors of a [`Resolver`], and nothing else: what [`crate::attenuation`] reads of
+/// one. An owned snapshot, so a caller can keep the anchors a policy was checked against (and check
+/// against the same ones later) without holding the resolver they came from.
+///
+/// It resolves no executable and no host — both are refusals — so compiling a policy with it fails
+/// closed on the first `exec` or `network` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAnchors {
+    project_root: std::borrow::Cow<'static, str>,
+    home: std::borrow::Cow<'static, str>,
+}
+
+impl PathAnchors {
+    /// Anchors known at compile time.
+    pub const fn fixed(project_root: &'static str, home: &'static str) -> Self {
+        Self {
+            project_root: std::borrow::Cow::Borrowed(project_root),
+            home: std::borrow::Cow::Borrowed(home),
+        }
+    }
+
+    /// The anchors `r` resolves `:project_root` and `~` to.
+    pub fn of(r: &dyn Resolver) -> Self {
+        Self {
+            project_root: std::borrow::Cow::Owned(r.project_root().to_string()),
+            home: std::borrow::Cow::Owned(r.home().to_string()),
+        }
+    }
+}
+
+impl Resolver for PathAnchors {
+    fn project_root(&self) -> &str {
+        &self.project_root
+    }
+    fn home(&self) -> &str {
+        &self.home
+    }
+    fn resolve_exec(&self, name: &str) -> Result<PathBuf, CompileError> {
+        Err(CompileError::UnresolvableExec(
+            name.into(),
+            "path anchors resolve no executables".into(),
+        ))
+    }
+    fn resolve_exec_identity(&self, path: &std::path::Path) -> Result<ExecIdentity, CompileError> {
+        Err(CompileError::UnresolvableExec(
+            path.display().to_string(),
+            "path anchors resolve no executables".into(),
+        ))
+    }
+    fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, CompileError> {
+        Err(CompileError::UnresolvableHost(
+            host.into(),
+            "path anchors resolve no hosts".into(),
+        ))
+    }
+}
+
 /// A lowered filesystem rule region + access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsPrimitive {
@@ -715,9 +772,9 @@ pub enum EnforcedBy {
 
 /// FR-008: within any writable root, protect VCS/config/credential dirs unless explicitly overridden.
 ///
-/// Held in **authoring tokens**, not resolved paths, because two callers need it at two different
-/// stages: [`Policy::compile`] resolves and injects it, while [`crate::attenuation`] reasons over it
-/// at the authoring level (where it, too, compares raw patterns). One table, one truth.
+/// Held in **authoring tokens**, not resolved paths, because two callers need it: [`Policy::compile`]
+/// resolves and injects it, and [`crate::attenuation`] resolves it with the same [`Resolver`] before
+/// comparing it with a child's rules. One table, one truth.
 /// The known harness credential stores (026 research R10): one harness must not read another's
 /// sign-in. Denied to a harness subagent unless both its agent and its parent name the store
 /// ([`Policy::derive_harness`]). Not part of [`PROTECTED_DEFAULTS`]: bee's own sessions — and its

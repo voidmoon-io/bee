@@ -47,9 +47,13 @@ shape as `network.allow` (`crates/core/src/compiler.rs:253`). `HostPattern` = ex
 
 Added to `crates/core/src/attenuation.rs`, property-tested (Constitution II):
 - `child.targets ⊆ parent.targets` (exact `HostPort` equality, as for `network.allow`).
-- `child.egress ⊆ parent.egress ∪ parent.targets`.
+- `child.egress ⊆ parent.egress ∪ parent.targets`, except that a target the parent **inspects**
+  may not become egress: an egress tunnel is opaque, so the demotion would shed the parent's
+  methods, limits and record.
 - `child.inspect`: every child pattern must be covered by a parent pattern; `*.a.b` covers `x.a.b`
   and `*.x.a.b`; an exact name never covers a wildcard. Undecidable → reject.
+- A child target the parent inspects stays inspected: when no child pattern matches it, the
+  parent's pattern is re-added to the effective child (and so to a target granted at run time).
 - `child.insecure_upstream` likewise ⊆ parent.
 - Every `child.limits.*` ≤ parent's.
 - An **absent** child `[policy.http]` inherits the parent's (consistent with the f012 fix for

@@ -552,7 +552,8 @@ fn an_agent_inherits_what_its_parent_denies() {
     let a = reg.agent("narrow").unwrap();
     // The agent says nothing about /srv/secret; the parent denies it.
     let parent = policy(&[("/work", Access::Write), ("/srv/secret", Access::Deny)]);
-    let derived = parent.derive(a.requested_policy()).unwrap();
+    let here = bee_userspace::SystemResolver::current();
+    let derived = parent.derive(&here, a.requested_policy()).unwrap();
     assert_eq!(derived.filesystem.get("/work"), Some(&Access::Read));
     assert_eq!(
         derived.filesystem.get("/srv/secret"),
@@ -561,7 +562,7 @@ fn an_agent_inherits_what_its_parent_denies() {
     );
     // And an agent reaching *over* a parent deny is refused outright, not narrowed (FR-013).
     let over = policy(&[("/work", Access::Write), ("/work/secret", Access::Deny)]);
-    assert!(over.derive(a.requested_policy()).is_err());
+    assert!(over.derive(&here, a.requested_policy()).is_err());
 }
 
 // US4 / SC-005: a subagent draws from the session's turns; delegating cannot buy more. The parent

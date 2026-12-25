@@ -339,8 +339,20 @@ pub fn validate_workflow_rooted(
             };
             match Policy::from_path(&policy_path) {
                 Ok(stage_pol) => {
+                    // Compared as the paths the stage's session compiles: rooted at its policy root.
+                    let unrooted;
+                    let attenuation: &SystemResolver = match (&resolver, &dirs) {
+                        (Some(r), _) => r,
+                        (None, dirs) => {
+                            unrooted = dirs
+                                .as_ref()
+                                .and_then(|d| SystemResolver::with_root(&d.policy_root).ok())
+                                .unwrap_or_else(SystemResolver::current);
+                            &unrooted
+                        }
+                    };
                     let effective = match parent {
-                        Some(ceiling) => match ceiling.derive(stage_pol) {
+                        Some(ceiling) => match ceiling.derive(attenuation, stage_pol) {
                             Ok(derived) => derived,
                             Err(e) => {
                                 errors.push(format!(

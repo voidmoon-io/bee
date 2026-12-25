@@ -500,7 +500,7 @@ fn cmd_validate(policy: &Path, parent: Option<&Path>) -> ExitCode {
     let (effective, attenuation) = match parent {
         None => (child, false),
         Some(parent_path) => match Policy::from_path(parent_path) {
-            Ok(parent) => match parent.derive(child) {
+            Ok(parent) => match parent.derive(&SystemResolver::current(), child) {
                 Ok(derived) => (derived, true),
                 Err(e) => {
                     eprintln!("attenuation violation: {e}");
@@ -659,7 +659,7 @@ fn cmd_exec(
                     return ExitCode::from(EX_POLICY);
                 }
             };
-            match parent.derive(child) {
+            match parent.derive(&SystemResolver::current(), child) {
                 Ok(derived) => derived,
                 Err(e) => {
                     eprintln!("refusing to run: attenuation violation: {e}");

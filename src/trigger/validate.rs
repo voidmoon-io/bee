@@ -690,7 +690,7 @@ fn load_and_check_policy(
         Vec::new()
     };
     let effective = match ceiling {
-        Some(parent) => match parent.derive(policy) {
+        Some(parent) => match parent.derive(resolver, policy) {
             Ok(eff) => Some(eff),
             Err(e) => {
                 errs.push(format!(

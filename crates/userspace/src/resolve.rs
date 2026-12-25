@@ -394,7 +394,7 @@ allow_multicall = true
         assert!(compiled.exec[0].pin_inode);
 
         // Attenuation: a child cannot enable allow_multicall if its parent did not grant it.
-        assert!(policy.derive(opted_in.clone()).is_err());
+        assert!(policy.derive(&resolver, opted_in.clone()).is_err());
 
         // 2. Hardlink-based multicall layout: cat, echo, rm share one inode.
         let hard_cat = hard_dir.join("cat");

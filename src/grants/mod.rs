@@ -6,12 +6,17 @@
 //! accepted — beyond-ceiling grants are refused (the unpromptable bound, Constitution II). Narrowing
 //! ([`ActivePolicy::expire`] / [`ActivePolicy::release`]) drops leases and recomputes.
 //!
-//! This module is pure (`bee_core::Policy` only, no async, no kernel) and fully host-testable. The
-//! escalation cycle that consumes it — consent, `Sandbox::reload`, retry — lives in [`escalate`].
+//! Attenuation compares path rules as the paths they resolve to, so an [`ActivePolicy`] carries the
+//! [`PathAnchors`] its policies are compiled against — [`resolver_at`] the scope's policy root — and
+//! checks every widening against those.
+//!
+//! Apart from reading those anchors once, this module is pure (`bee_core::Policy` only, no async, no
+//! kernel) and fully host-testable. The escalation cycle that consumes it — consent,
+//! `Sandbox::reload`, retry — lives in [`escalate`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bee_core::{Access, Policy};
+use bee_core::{Access, PathAnchors, Policy, Resolver};
 
 pub mod escalate;
 
@@ -196,6 +201,27 @@ fn fold_delta(policy: &mut Policy, delta: &GrantDelta) {
     }
 }
 
+/// The resolver a policy rooted at `root` is compiled with — the process working directory when
+/// `None` — and so the one its attenuation has to use: a ceiling check made against one root and a
+/// compile against another would disagree about what `:project_root` names.
+pub fn resolver_at(
+    root: Option<&std::path::Path>,
+) -> Result<bee_userspace::SystemResolver, String> {
+    match root.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => bee_userspace::SystemResolver::with_root(dir)
+            .map_err(|e| format!("policy root {}: {e}", dir.display())),
+        None => Ok(bee_userspace::SystemResolver::current()),
+    }
+}
+
+/// [`resolver_at`] the root `sandbox` recompiles its policy against (its policy root, else the
+/// process working directory).
+pub fn scope_resolver(
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<bee_userspace::SystemResolver, String> {
+    resolver_at(sandbox.policy_root())
+}
+
 /// The more-permissive of two access levels (Write > Read > Deny).
 fn more_permissive(a: Access, b: Access) -> Access {
     fn rank(x: Access) -> u8 {
@@ -221,14 +247,25 @@ pub struct ActivePolicy {
     active: Policy,
     leases: Vec<GrantLease>,
     next_id: u64,
+    /// What `:project_root` and `~` resolve to in every ceiling check.
+    anchors: PathAnchors,
 }
 
 impl ActivePolicy {
-    /// Start at `base`, bounded by `ceiling`. Pass `base.clone()` as the ceiling for
-    /// instructions-only (nothing can widen).
+    /// Start at `base`, bounded by `ceiling`, for a policy compiled against the process working
+    /// directory and `$HOME`. Pass `base.clone()` as the ceiling for instructions-only (nothing can
+    /// widen). A session rooted anywhere else uses [`ActivePolicy::rooted`]; [`escalate::escalate`]
+    /// re-anchors to its sandbox before every check either way.
     pub fn new(base: Policy, ceiling: Policy) -> Result<Self, String> {
+        Self::rooted(base, ceiling, &bee_userspace::SystemResolver::current())
+    }
+
+    /// [`ActivePolicy::new`] for policies compiled with `resolver` — [`scope_resolver`] of the
+    /// session's sandbox.
+    pub fn rooted(base: Policy, ceiling: Policy, resolver: &dyn Resolver) -> Result<Self, String> {
+        let anchors = PathAnchors::of(resolver);
         let base = ceiling
-            .derive(base)
+            .derive(&anchors, base)
             .map_err(|e| format!("invalid base policy: {e}"))?;
         let active = base.clone();
         Ok(ActivePolicy {
@@ -237,7 +274,14 @@ impl ActivePolicy {
             active,
             leases: Vec::new(),
             next_id: 0,
+            anchors,
         })
+    }
+
+    /// Check every later widening against the paths `resolver` resolves to: the one the scope is
+    /// about to be recompiled with. Policies already held are not re-derived.
+    pub fn anchor_to(&mut self, resolver: &dyn Resolver) {
+        self.anchors = PathAnchors::of(resolver);
     }
 
     /// The currently enforced policy (source of the next reload's plan).
@@ -271,7 +315,7 @@ impl ActivePolicy {
         }
         self.active = self
             .ceiling
-            .derive(p)
+            .derive(&self.anchors, p)
             .map_err(|e| format!("invalid lease policy: {e}"))?;
         Ok(())
     }
@@ -283,7 +327,7 @@ impl ActivePolicy {
         let mut candidate = self.active.clone();
         fold_delta(&mut candidate, delta);
         self.ceiling
-            .derive(candidate)
+            .derive(&self.anchors, candidate)
             .map(|_| ())
             .map_err(|e| format!("exceeds capability ceiling: {e}"))
     }
@@ -410,7 +454,7 @@ impl ActivePolicy {
         fold_delta(&mut candidate, &delta);
         let candidate = self
             .ceiling
-            .derive(candidate)
+            .derive(&self.anchors, candidate)
             .map_err(|e| format!("exceeds capability ceiling: {e}"))?;
         let id = self.mint_id();
         self.leases.push(GrantLease {
@@ -457,6 +501,11 @@ impl ActivePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The resolver [`ActivePolicy::new`] anchors to.
+    fn here() -> bee_userspace::SystemResolver {
+        bee_userspace::SystemResolver::current()
+    }
 
     fn policy(name: &str, fs: &[(&str, Access)]) -> Policy {
         let mut p = Policy {
@@ -817,6 +866,88 @@ mod tests {
     }
 
     #[test]
+    fn a_granted_target_the_ceiling_inspects_is_inspected() {
+        // A floor cannot list `inspect` for a host that is not yet one of its targets (the compiler
+        // refuses a pattern outside the targets), so the pattern has to arrive with the grant:
+        // otherwise the granted target is an opaque tunnel, past the method list and the record.
+        let pat = |s: &str| bee_core::HostPattern::try_from(s.to_string()).unwrap();
+        let mut base = policy("base", &[]);
+        base.http = Some(http(&["a.test:443"]));
+        let mut ceiling = policy("ceiling", &[]);
+        ceiling.http = Some(bee_core::HttpPolicy {
+            inspect: vec![pat("b.test")],
+            ..http(&["a.test:443", "b.test:443"])
+        });
+        let mut ap = ActivePolicy::new(base, ceiling).unwrap();
+        let inspected = |ap: &ActivePolicy| ap.active().http.as_ref().unwrap().inspect.clone();
+        assert!(inspected(&ap).is_empty(), "nothing to inspect yet");
+
+        let delta = GrantDelta {
+            http_targets: vec!["b.test:443".into()],
+            ..Default::default()
+        };
+        let id = ap
+            .try_apply(GrantOrigin::Explicit, delta, Ttl::Forever, 0)
+            .unwrap();
+        assert_eq!(inspected(&ap), vec![pat("b.test")]);
+
+        // And it leaves with the lease: a pattern with no target would not compile.
+        assert!(ap.release(&id).unwrap());
+        assert!(inspected(&ap).is_empty());
+    }
+
+    #[test]
+    fn a_grant_is_checked_as_the_path_it_resolves_to() {
+        // A kernel denial names an absolute path; the ceiling is written with tokens. They are one
+        // region when the token resolves there, in both directions.
+        let anchors = PathAnchors::fixed("/work/project", "/home/agent");
+        let ceiling = policy(
+            "ceiling",
+            &[
+                ("/", Access::Read),
+                (":project_root", Access::Write),
+                ("~/.ssh", Access::Deny),
+            ],
+        );
+        let base = policy("base", &[(":project_root/src", Access::Write)]);
+        let mut ap = ActivePolicy::rooted(base, ceiling, &anchors).unwrap();
+
+        // Inside what `:project_root = write` grants.
+        assert!(ap
+            .check_widen(&fs_delta("/work/project/build/out.o", Access::Write))
+            .is_ok());
+        // Under the ceiling's `~/.ssh = deny`, and inside the protected `.git`: beyond the ceiling,
+        // so never put to an operator — an autonomous one would have said yes.
+        let err = ap
+            .check_widen(&fs_delta("/home/agent/.ssh/id_rsa", Access::Read))
+            .unwrap_err();
+        assert!(err.contains("parent denies"), "{err}");
+        let err = ap
+            .check_widen(&fs_delta(
+                "/work/project/.git/hooks/pre-commit",
+                Access::Write,
+            ))
+            .unwrap_err();
+        assert!(err.contains("protected region"), "{err}");
+        let before = ap.active().clone();
+        assert!(ap
+            .try_apply(
+                GrantOrigin::Explicit,
+                fs_delta("/home/agent/.ssh/id_rsa", Access::Read),
+                Ttl::Forever,
+                0,
+            )
+            .is_err());
+        assert_eq!(ap.active(), &before);
+
+        // Re-anchored to a scope rooted elsewhere, the same absolute path is no longer the project.
+        ap.anchor_to(&PathAnchors::fixed("/elsewhere", "/home/agent"));
+        assert!(ap
+            .check_widen(&fs_delta("/work/project/build/out.o", Access::Write))
+            .is_err());
+    }
+
+    #[test]
     fn every_lease_gets_its_own_id() {
         let ceiling = policy("ceiling", &[("/tmp", Access::Write)]);
         let mut ap = ActivePolicy::new(policy("base", &[]), ceiling).unwrap();
@@ -906,7 +1037,7 @@ mod tests {
                     ("/a", Access::Write), ("/b", Access::Write), ("/c", Access::Write),
                 ]);
                 let paths = ["/a/x", "/b/x", "/c/x"];
-                let base = ceiling.derive(base).unwrap();
+                let base = ceiling.derive(&here(), base).unwrap();
                 let mut ap = ActivePolicy::new(base.clone(), ceiling.clone()).unwrap();
                 let mut turn = 0u32;
 
@@ -931,9 +1062,9 @@ mod tests {
                     }
 
                     // Invariant 1: active ⊆ ceiling (attenuation holds after every step).
-                    prop_assert!(ceiling.derive(ap.active().clone()).is_ok());
+                    prop_assert!(ceiling.derive(&here(), ap.active().clone()).is_ok());
                     // Invariant 2: active ⊇ base (never drops below the floor).
-                    prop_assert!(ap.active().derive(base.clone()).is_ok());
+                    prop_assert!(ap.active().derive(&here(), base.clone()).is_ok());
                     // Invariant 3: active == base ∪ live-lease deltas (no orphaned rules).
                     let mut rebuilt = base.clone();
                     for lease in ap.leases() { fold_delta(&mut rebuilt, &lease.delta); }
@@ -983,7 +1114,7 @@ mod tests {
                 let session_ceiling = policy("ceiling", &[
                     ("/a", Access::Write), ("/b", Access::Write), ("/c", Access::Write),
                 ]);
-                let base = session_ceiling.derive(policy("base", &[])).unwrap();
+                let base = session_ceiling.derive(&here(), policy("base", &[])).unwrap();
                 let mut nodes = vec![Node {
                     active: ActivePolicy::new(base, session_ceiling.clone()).unwrap(),
                     spawned_under: None,
@@ -1001,7 +1132,7 @@ mod tests {
                                 })
                                 .collect();
                             // An over-broad request is refused before anything exists (FR-010).
-                            if let Ok(derived) = parent.derive(policy("child", &fs)) {
+                            if let Ok(derived) = parent.derive(&here(), policy("child", &fs)) {
                                 let active = ActivePolicy::new(derived, parent.clone());
                                 prop_assert!(active.is_ok(), "a derived child fits under its parent");
                                 nodes.push(Node {
@@ -1037,14 +1168,14 @@ mod tests {
                     for node in &nodes {
                         let active = node.active.active().clone();
                         // Every node stays within its own ceiling…
-                        prop_assert!(node.active.ceiling().derive(active.clone()).is_ok());
+                        prop_assert!(node.active.ceiling().derive(&here(), active.clone()).is_ok());
                         // …which for a subagent is exactly its parent's authority at spawn (FR-015)…
                         if let Some(under) = &node.spawned_under {
                             prop_assert_eq!(node.active.ceiling(), under);
-                            prop_assert!(under.derive(active.clone()).is_ok());
+                            prop_assert!(under.derive(&here(), active.clone()).is_ok());
                         }
                         // …and the session's ceiling bounds the whole tree.
-                        prop_assert!(session_ceiling.derive(active).is_ok());
+                        prop_assert!(session_ceiling.derive(&here(), active).is_ok());
                     }
                 }
             }

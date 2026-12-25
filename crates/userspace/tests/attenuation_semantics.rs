@@ -93,11 +93,14 @@ fn narrowing_write_to_read_preserves_unmatched_write_denial() {
     request
         .filesystem
         .insert("/project-audit".into(), Access::Read);
-    let child = parent.derive(request).unwrap();
+    let child = parent.derive(&SystemResolver::current(), request).unwrap();
     assert!(!allows_write(&parent, b"/outside-audit/file"));
     assert!(!allows_write(&child, b"/outside-audit/file"));
     let grandchild = child
-        .derive(Policy::from_toml("[policy]\nname='grandchild'\n").unwrap())
+        .derive(
+            &SystemResolver::current(),
+            Policy::from_toml("[policy]\nname='grandchild'\n").unwrap(),
+        )
         .unwrap();
     assert!(!allows_write(&grandchild, b"/outside-audit/file"));
 }
@@ -112,7 +115,7 @@ fn accepted_children_never_gain_sampled_write_authority() {
                     "[policy]\nname='child'\n[policy.filesystem]\n'{root}'='{child_access}'\n"
                 ))
                 .unwrap();
-                let Ok(child) = parent.derive(request) else {
+                let Ok(child) = parent.derive(&SystemResolver::current(), request) else {
                     continue;
                 };
                 for path in [

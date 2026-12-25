@@ -531,6 +531,15 @@ async fn run_inner(
                 ),
             });
         }
+        if agent.isolation == AgentIsolation::Worktree {
+            return refuse(RefusalReason::Unavailable {
+                detail: format!(
+                    "project-local agent '{}' cannot request isolation: worktree (host-side git \
+                     worktree setup is operator-only)",
+                    agent.name
+                ),
+            });
+        }
     }
     // 026: an external harness is a different child — not a loop of bee's.
     if let crate::skills::AgentRuntime::Acp { .. } = &agent.runtime {
@@ -576,7 +585,13 @@ async fn run_inner(
         (req_policy.clone(), req_policy)
     } else {
         let parent_policy = parent_policy_opt.expect("checked above");
-        let derived = match parent_policy.derive(agent.requested_policy()) {
+        // Compared as the paths the child's scope compiles (`child_sandbox`), so an agent that
+        // spells a path the parent denies in full is refused like one that uses the token.
+        let resolver = match child_resolver(child_policy_root(parent.sandbox, None).as_deref()) {
+            Ok(r) => r,
+            Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+        };
+        let derived = match parent_policy.derive(&resolver, agent.requested_policy()) {
             Ok(p) => p,
             Err(e) => {
                 return refuse(RefusalReason::OverGrant {
@@ -635,7 +650,10 @@ async fn run_inner(
         },
     };
     let child_policy = match &worktree {
-        Some(wt) => worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path),
+        Some(wt) => match worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path) {
+            Ok(p) => p,
+            Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+        },
         None => derived.clone(),
     };
 
@@ -1023,6 +1041,17 @@ fn create_private_worktree_parent() -> Result<PathBuf, String> {
     Err("could not allocate a unique temporary directory for worktree isolation".into())
 }
 
+/// `-c` overrides for every host-side worktree `git`. It runs outside any scope, on a repository
+/// whose `.git` may be hostile and (at teardown) in a worktree the child could write, so nothing
+/// the repository configures may start a program: no hooks, no fsmonitor, no pager, no submodule
+/// recursion. Mirrors `SAFE_LOCAL_GIT_CONFIG` in `forge::push`.
+const WORKTREE_GIT_CONFIG: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "submodule.recurse=false",
+];
+
 fn clean_git_command(strip_env: &[String]) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     let inherited: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
@@ -1040,6 +1069,11 @@ fn clean_git_command(strip_env: &[String]) -> std::process::Command {
         cmd.env(k, v);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    for kv in WORKTREE_GIT_CONFIG {
+        cmd.args(["-c", kv]);
+    }
     cmd.stdin(std::process::Stdio::null());
     cmd
 }
@@ -1127,17 +1161,53 @@ impl PreparedWorktree {
         self.wt_path.display().to_string()
     }
 
+    /// Whether any gitlink (submodule) path in the worktree holds something. A fresh worktree
+    /// leaves them empty and the teardown status no longer looks inside, so content there is the
+    /// child's work: the worktree is kept, not removed as clean. Unreadable counts as populated.
+    fn gitlink_dirs_populated(&self, wt_str: &str) -> bool {
+        let listed = clean_git_command(&self.strip_env)
+            .args(["-C", wt_str, "ls-files", "--stage", "-z"])
+            .output();
+        let Ok(out) = listed else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .any(|entry| {
+                let path = entry
+                    .iter()
+                    .position(|b| *b == b'\t')
+                    .and_then(|tab| std::str::from_utf8(&entry[tab + 1..]).ok());
+                match path.map(|p| std::fs::read_dir(self.wt_path.join(p))) {
+                    Some(Ok(mut entries)) => entries.next().is_some(),
+                    _ => true,
+                }
+            })
+    }
+
     fn finish_after_teardown(self) -> Option<String> {
         let Some(wt_str) = self.wt_path.to_str() else {
             return Some(self.keep());
         };
+        // `--ignore-submodules=all`: the child could write the worktree, so a nested repository
+        // it left under a gitlink is never entered (its own config would run as the operator).
         let status = clean_git_command(&self.strip_env)
-            .args(["-C", wt_str, "status", "--porcelain"])
+            .args([
+                "-C",
+                wt_str,
+                "status",
+                "--porcelain",
+                "--ignore-submodules=all",
+            ])
             .output();
         let is_clean = matches!(
             &status,
             Ok(out) if out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace)
-        );
+        ) && !self.gitlink_dirs_populated(wt_str);
         if is_clean {
             self.remove();
             None
@@ -1226,11 +1296,14 @@ fn effective_fs_access(
     best_access
 }
 
+/// The child's policy for an isolated worktree. `Err` when the worktree's git metadata lives in
+/// a directory `derived` does not already let the child read: granting it here would hand the
+/// child more than its parent holds.
 fn worktree_policy(
     derived: &bee_core::Policy,
     parent_workdir: &Path,
     wt_path: &Path,
-) -> bee_core::Policy {
+) -> Result<bee_core::Policy, String> {
     let mut policy = derived.clone();
     if let Some(root) = parent_workdir.to_str() {
         let root = normalize_policy_prefix(root);
@@ -1247,13 +1320,21 @@ fn worktree_policy(
             if let Some(common) = common_git_dir_from_worktree(wt_path) {
                 if let Some(common_str) = common.to_str() {
                     let common_key = normalize_policy_prefix(common_str);
-                    if effective_fs_access(&policy.filesystem, common_key, root)
-                        != Some(bee_core::Access::Deny)
-                    {
-                        policy
-                            .filesystem
-                            .insert(common_key.to_string(), bee_core::Access::Read);
+                    // Outside `{root}/.git` only when the parent is itself a linked worktree,
+                    // a submodule, or a subdirectory of its repository. An unmatched (default
+                    // deny) or denied common dir is never opened to the child.
+                    if !matches!(
+                        effective_fs_access(&policy.filesystem, common_key, root),
+                        Some(bee_core::Access::Read | bee_core::Access::Write)
+                    ) {
+                        return Err(format!(
+                            "worktree isolation needs read access to the repository's git \
+                             directory '{common_key}', which this session's policy does not grant"
+                        ));
                     }
+                    policy
+                        .filesystem
+                        .insert(common_key.to_string(), bee_core::Access::Read);
                 }
             }
         }
@@ -1261,7 +1342,7 @@ fn worktree_policy(
             .filesystem
             .insert(format!("{root}/.bee"), bee_core::Access::Deny);
     }
-    policy
+    Ok(policy)
 }
 
 /// The child's task, told the pivot-test cap it runs under (hf-12), so a refusal is no surprise.
@@ -1392,9 +1473,10 @@ fn derive_harness_policy(
     agent: &crate::skills::Agent,
     accounts: &Accounts,
     stores: &[&str],
+    resolver: &dyn bee_core::Resolver,
 ) -> Result<(bee_core::Policy, Option<PathBuf>), RefusalReason> {
     let mut derived = parent_policy
-        .derive_harness(agent.requested_policy(), stores)
+        .derive_harness(resolver, agent.requested_policy(), stores)
         .map_err(|e| RefusalReason::OverGrant {
             detail: e.to_string(),
         })?;
@@ -1440,11 +1522,20 @@ async fn harness(
                 ),
             });
         }
-        let (derived, _account_path) =
-            match derive_harness_policy(parent_policy, agent, &cfg.accounts, &present_stores()) {
-                Ok(v) => v,
-                Err(reason) => return refuse(reason),
-            };
+        let resolver = match child_resolver(child_policy_root(parent.sandbox, None).as_deref()) {
+            Ok(r) => r,
+            Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+        };
+        let (derived, _account_path) = match derive_harness_policy(
+            parent_policy,
+            agent,
+            &cfg.accounts,
+            &present_stores(),
+            &resolver,
+        ) {
+            Ok(v) => v,
+            Err(reason) => return refuse(reason),
+        };
         let deadline = match &cfg.budget {
             Some(b) => parent.deadline.min(b.deadline),
             None => parent.deadline,
@@ -1474,7 +1565,10 @@ async fn harness(
             },
         };
         let child_policy = match &worktree {
-            Some(wt) => worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path),
+            Some(wt) => match worktree_policy(&derived, &wt.parent_workdir, &wt.wt_path) {
+                Ok(p) => p,
+                Err(detail) => return refuse(RefusalReason::Unavailable { detail }),
+            },
             None => derived,
         };
         let deps = parent.registry.deps();
@@ -2197,6 +2291,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicBool;
 
+    /// The resolver a child's scope is compiled with when its parent has no policy root.
+    fn here() -> bee_userspace::SystemResolver {
+        bee_userspace::SystemResolver::current()
+    }
+
     fn policy(fs: &[(&str, Access)]) -> Policy {
         Policy {
             defaults: Default::default(),
@@ -2247,7 +2346,7 @@ mod tests {
     /// The parent holds `/data` = write; the agent asks only to read `/data/in`.
     fn spawn(parent: &LoopEscalation, parent_policy: &Policy) -> (LoopEscalation, ActivePolicy) {
         let derived = parent_policy
-            .derive(policy(&[("/data/in", Access::Read)]))
+            .derive(&here(), policy(&[("/data/in", Access::Read)]))
             .expect("the agent asks for less than the parent holds");
         let child = child_escalation(parent, "scout", parent_policy, &derived);
         let active = ActivePolicy::new(child.base.clone(), child.ceiling.clone()).unwrap();
@@ -2585,12 +2684,12 @@ mod tests {
         // No `.git` file here, so no common git dir is added.
         let no_wt = Path::new("/nonexistent/bee-wt");
         let base = policy(&[(":project_root", Access::Write)]);
-        let p = worktree_policy(&base, Path::new("/repo/"), no_wt);
+        let p = worktree_policy(&base, Path::new("/repo/"), no_wt).unwrap();
         assert_eq!(p.filesystem.get("/repo/.git"), Some(&Access::Read));
         assert_eq!(p.filesystem.get("/repo/.bee"), Some(&Access::Deny));
         // A policy that denies the whole parent root is not handed its `.git` back.
         let denied = policy(&[(":project_root", Access::Write), ("/repo", Access::Deny)]);
-        let p = worktree_policy(&denied, Path::new("/repo"), no_wt);
+        let p = worktree_policy(&denied, Path::new("/repo"), no_wt).unwrap();
         assert!(
             !p.filesystem.contains_key("/repo/.git"),
             "{:?}",
@@ -2610,7 +2709,7 @@ mod tests {
 
         let wt = PreparedWorktree::create(&sb).expect("creates git worktree");
         let base = policy(&[(":project_root", Access::Write)]);
-        let derived = worktree_policy(&base, &wt.parent_workdir, &wt.wt_path);
+        let derived = worktree_policy(&base, &wt.parent_workdir, &wt.wt_path).unwrap();
 
         let resolver = bee_userspace::SystemResolver::with_root(&wt.wt_path).unwrap();
         let compiled = derived.compile(&resolver).expect("compiles");
@@ -2653,7 +2752,7 @@ mod tests {
             (":project_root", Access::Write),
             (":project_root/.git", Access::Deny),
         ]);
-        let preserved = worktree_policy(&denied_git, &wt.parent_workdir, &wt.wt_path);
+        let preserved = worktree_policy(&denied_git, &wt.parent_workdir, &wt.wt_path).unwrap();
         assert!(!preserved
             .filesystem
             .contains_key(&format!("{}/.git", wt.parent_workdir.display())));
@@ -3133,17 +3232,17 @@ mod tests {
             (":project_root", Access::Write),
         ]);
 
-        let mut child = parent.derive(replayer.requested_policy()).unwrap();
+        let mut child = parent.derive(&here(), replayer.requested_policy()).unwrap();
         let own = apply_account(&accounts, replayer, &mut child).unwrap();
         assert_eq!(own, Some(PathBuf::from("/accounts/second")));
         assert_eq!(child.filesystem.get("/accounts/first"), Some(&Access::Deny));
         assert_eq!(child.filesystem.get("/accounts/second"), None);
         // Its own account is still readable: asking for it derives; asking for the first does not.
         assert!(child
-            .derive(policy(&[("/accounts/second", Access::Read)]))
+            .derive(&here(), policy(&[("/accounts/second", Access::Read)]))
             .is_ok());
         let err = child
-            .derive(policy(&[("/accounts/first", Access::Read)]))
+            .derive(&here(), policy(&[("/accounts/first", Access::Read)]))
             .unwrap_err();
         assert!(err.to_string().contains("denies"), "{err}");
 
@@ -3151,7 +3250,7 @@ mod tests {
         let mut ceiling = parent.clone();
         apply_account(&accounts, replayer, &mut ceiling).unwrap();
         assert!(ceiling
-            .derive(policy(&[("/accounts/first", Access::Read)]))
+            .derive(&here(), policy(&[("/accounts/first", Access::Read)]))
             .is_err());
 
         // An agent that declares no account is left as it was.
@@ -3364,7 +3463,7 @@ mod tests {
 
         // Case 1: Default-deny policy that only grants `:project_root/src` must NOT widen `.git`.
         let scoped_src = policy(&[(":project_root/src", Access::Write)]);
-        let derived_src = worktree_policy(&scoped_src, &wt.parent_workdir, &wt.wt_path);
+        let derived_src = worktree_policy(&scoped_src, &wt.parent_workdir, &wt.wt_path).unwrap();
         assert!(
             !derived_src.filesystem.contains_key(&git_key),
             "default-deny policy must not gain .git read access: {:?}",
@@ -3381,7 +3480,8 @@ mod tests {
             .unwrap()
             .to_string();
         let ancestor_denied = policy(&[(&parent_dir, Access::Deny)]);
-        let derived_anc = worktree_policy(&ancestor_denied, &wt.parent_workdir, &wt.wt_path);
+        let derived_anc =
+            worktree_policy(&ancestor_denied, &wt.parent_workdir, &wt.wt_path).unwrap();
         assert!(
             !derived_anc.filesystem.contains_key(&git_key),
             "ancestor-denied policy must not gain .git read access: {:?}",
@@ -3390,8 +3490,140 @@ mod tests {
 
         // Case 3: Policy granting `:project_root = Read` still carries `.git = Read`.
         let readable_root = policy(&[(":project_root", Access::Read)]);
-        let derived_ok = worktree_policy(&readable_root, &wt.parent_workdir, &wt.wt_path);
+        let derived_ok = worktree_policy(&readable_root, &wt.parent_workdir, &wt.wt_path).unwrap();
         assert_eq!(derived_ok.filesystem.get(&git_key), Some(&Access::Read));
+        drop(wt);
+
+        // Case 4: the parent is itself a linked worktree, so the git common dir is the main
+        // repository's `.git`, outside the project root. A policy with no rule for it must not
+        // gain one: isolation is refused. Only an explicit grant is carried over, as read.
+        let linked = root.path().join("linked");
+        let added = clean_git_command(&[])
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&linked)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{added:?}");
+        let mut linked_sb = Sandbox::host(Vec::new());
+        linked_sb.set_cwd(Some(linked));
+        let nested = PreparedWorktree::create(&linked_sb).expect("creates nested worktree");
+        let common = repo.canonicalize().unwrap().join(".git");
+        let common_key = common.to_str().unwrap();
+        let project_only = policy(&[(":project_root", Access::Write)]);
+        let err = worktree_policy(&project_only, &nested.parent_workdir, &nested.wt_path)
+            .expect_err("an ungranted common git dir must refuse worktree isolation");
+        assert!(err.contains(common_key), "{err}");
+        let common_denied = policy(&[(":project_root", Access::Write), (common_key, Access::Deny)]);
+        worktree_policy(&common_denied, &nested.parent_workdir, &nested.wt_path)
+            .expect_err("a denied common git dir must refuse worktree isolation");
+        let common_granted = policy(&[
+            (":project_root", Access::Write),
+            (common_key, Access::Write),
+        ]);
+        let derived_common =
+            worktree_policy(&common_granted, &nested.parent_workdir, &nested.wt_path).unwrap();
+        assert_eq!(
+            derived_common.filesystem.get(common_key),
+            Some(&Access::Read)
+        );
+    }
+
+    /// F1: the harness runs `git` on the host for worktree isolation, so nothing the repository
+    /// (a hook in its `.git`) or the confined child (a nested repository under a gitlink, with
+    /// `core.fsmonitor`) configured may run there.
+    #[test]
+    fn host_side_worktree_git_runs_no_repository_hook_or_nested_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let script = |path: &Path, marker: &Path| {
+            std::fs::write(path, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // HEAD carries a gitlink, so an unhardened `git status` would enter `sub/`.
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
+        git(&repo, &["commit", "-m", "gitlink"]);
+        let hook_marker = root.path().join("hook-ran");
+        script(&repo.join(".git/hooks/post-checkout"), &hook_marker);
+
+        let mut sb = Sandbox::host(Vec::new());
+        sb.set_cwd(Some(repo.clone()));
+        let wt = PreparedWorktree::create(&sb).expect("creates git worktree");
+        assert!(
+            !hook_marker.exists(),
+            "the repository's post-checkout hook ran on the host"
+        );
+
+        // What a confined child with write access to its worktree can leave behind.
+        let sub = wt.wt_path.join("sub");
+        assert!(
+            sub.is_dir(),
+            "the gitlink path is checked out as a directory"
+        );
+        git(&sub, &["init"]);
+        std::fs::write(sub.join("f"), "x\n").unwrap();
+        git(&sub, &["add", "f"]);
+        git(&sub, &["commit", "-m", "nested"]);
+        let fsmonitor_marker = root.path().join("fsmonitor-ran");
+        let fsmonitor = root.path().join("fsmonitor.sh");
+        script(&fsmonitor, &fsmonitor_marker);
+        git(
+            &sub,
+            &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+        );
+        assert!(!fsmonitor_marker.exists(), "setup must not trip the marker");
+
+        let staging_parent = wt.staging_parent.clone();
+        let kept = wt.finish_after_teardown();
+        assert!(
+            !fsmonitor_marker.exists(),
+            "the nested repository's fsmonitor ran on the host"
+        );
+        assert!(!hook_marker.exists());
+        // The populated gitlink directory is the child's work: preserved, not removed as clean.
+        let kept = PathBuf::from(kept.expect("a worktree with a populated gitlink dir is kept"));
+        assert!(kept.join("sub/f").exists());
+        let _ = clean_git_command(&[])
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", "--force"])
+            .arg(&kept)
+            .output();
+        let _ = std::fs::remove_dir_all(&staging_parent);
     }
 
     #[test]
@@ -3762,7 +3994,7 @@ mod tests {
         };
         let parent_policy = policy(&[("/data", Access::Write)]);
         let derived = parent_policy
-            .derive(policy(&[("/data/in", Access::Read)]))
+            .derive(&here(), policy(&[("/data/in", Access::Read)]))
             .unwrap();
 
         let mut parent_hooks: Vec<Box<dyn LoopHook>> =
@@ -3840,7 +4072,7 @@ mod tests {
         accounts.insert("acct_a".into(), PathBuf::from("/creds/acct-a"));
         accounts.insert("acct_b".into(), PathBuf::from("/creds/acct-b"));
 
-        let (derived, own) = derive_harness_policy(&parent_policy, &agent, &accounts, &[])
+        let (derived, own) = derive_harness_policy(&parent_policy, &agent, &accounts, &[], &here())
             .expect("account isolated");
         assert_eq!(own, Some(PathBuf::from("/creds/acct-b")));
         assert_eq!(
@@ -3856,7 +4088,8 @@ mod tests {
         // Missing account must be refused fail-closed before any scope exists.
         let mut missing = Accounts::new();
         missing.insert("acct_a".into(), PathBuf::from("/creds/acct-a"));
-        let err = derive_harness_policy(&parent_policy, &agent, &missing, &[]).unwrap_err();
+        let err =
+            derive_harness_policy(&parent_policy, &agent, &missing, &[], &here()).unwrap_err();
         assert!(
             matches!(&err, RefusalReason::Unavailable { detail } if detail.contains("acct_b")),
             "expected Unavailable refusal for missing account, got {err:?}"

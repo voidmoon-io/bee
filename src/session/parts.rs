@@ -55,18 +55,27 @@ pub(super) async fn resolve_grants(
             refused: Vec::new(),
         });
     };
+    // The root `build_sandbox` compiles the policy against: the ceiling is checked against the same
+    // paths the kernel is given.
+    let resolver = crate::grants::resolver_at(Some(&spec.workdir))?;
     let (effective_base, ceiling) = match &spec.ceiling {
         Some(c) => {
             let derived = c
-                .derive(base.clone())
+                .derive(&resolver, base.clone())
                 .map_err(|e| format!("policy exceeds capability ceiling: {e}"))?;
             (derived, c.clone())
         }
         None => (base.clone(), base.clone()),
     };
     let skill_refs: Vec<&Skill> = skills.iter().collect();
-    let mut outcome =
-        crate::skills::resolve_grants(&skill_refs, &effective_base, &ceiling, &spec.operator).await;
+    let mut outcome = crate::skills::resolve_grants(
+        &skill_refs,
+        &effective_base,
+        &ceiling,
+        &spec.operator,
+        &bee_core::PathAnchors::of(&resolver),
+    )
+    .await;
     // Declaring a skills root authorizes reading it: read, never write — a skill's files are inputs.
     // Never carve out a project skill directory over an explicit `Access::Deny` in either the
     // effective policy or the ceiling.

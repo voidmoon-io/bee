@@ -2,6 +2,10 @@
 
 use bee_core::{Access, Policy};
 
+/// Path anchors for attenuation: no test path lies under either, so a token rule and an absolute
+/// rule in these tests never name the same region by accident.
+const R: bee_core::PathAnchors = bee_core::PathAnchors::fixed("/work/project", "/home/agent");
+
 fn p(toml: &str) -> Policy {
     Policy::from_toml(toml).expect("valid policy")
 }
@@ -26,7 +30,7 @@ name = "child"
 [policy.exec]
 allow = ["cargo"]
 "#);
-    assert!(parent.derive(child).is_ok());
+    assert!(parent.derive(&R, child).is_ok());
 }
 
 #[test]
@@ -34,7 +38,7 @@ fn over_grant_filesystem_rejected() {
     // AS-1: child adds write to a path the parent cannot write.
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/etc/passwd\" = \"write\"\n");
-    let err = parent.derive(child).unwrap_err();
+    let err = parent.derive(&R, child).unwrap_err();
     assert!(err.capability.contains("/etc/passwd"));
 }
 
@@ -42,14 +46,14 @@ fn over_grant_filesystem_rejected() {
 fn read_only_child_cannot_upgrade_to_write() {
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/proj\" = \"read\"\n");
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj/src\" = \"write\"\n");
-    assert!(parent.derive(child).is_err());
+    assert!(parent.derive(&R, child).is_err());
 }
 
 #[test]
 fn child_may_narrow_access() {
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj/src\" = \"read\"\n");
-    assert!(parent.derive(child).is_ok());
+    assert!(parent.derive(&R, child).is_ok());
 }
 
 #[test]
@@ -64,7 +68,7 @@ name = "p"
 "/proj/.git" = "deny"
 "#);
     let child_bad = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
-    assert!(parent.derive(child_bad).is_err());
+    assert!(parent.derive(&R, child_bad).is_err());
 
     let child_ok = p(r#"
 [policy]
@@ -73,14 +77,14 @@ name = "c"
 "/proj" = "write"
 "/proj/.git" = "deny"
 "#);
-    assert!(parent.derive(child_ok).is_ok());
+    assert!(parent.derive(&R, child_ok).is_ok());
 }
 
 #[test]
 fn exec_not_in_parent_rejected() {
     let parent = p("[policy]\nname=\"p\"\n[policy.exec]\nallow=[\"cargo\"]\n");
     let child = p("[policy]\nname=\"c\"\n[policy.exec]\nallow=[\"curl\"]\n");
-    let err = parent.derive(child).unwrap_err();
+    let err = parent.derive(&R, child).unwrap_err();
     assert!(err.capability.contains("curl"));
 }
 
@@ -88,7 +92,7 @@ fn exec_not_in_parent_rejected() {
 fn network_not_in_parent_rejected() {
     let parent = p("[policy]\nname=\"p\"\n[policy.network]\nallow=[\"crates.io:443\"]\n");
     let child = p("[policy]\nname=\"c\"\n[policy.network]\nallow=[\"evil.com:443\"]\n");
-    assert!(parent.derive(child).is_err());
+    assert!(parent.derive(&R, child).is_err());
 }
 
 #[test]
@@ -96,7 +100,7 @@ fn no_network_child_is_subset() {
     // AS-3: a child with no network is trivially within a parent that has network.
     let parent = p("[policy]\nname=\"p\"\n[policy.network]\nallow=[\"crates.io:443\"]\n");
     let child = p("[policy]\nname=\"c\"\n");
-    assert!(parent.derive(child).is_ok());
+    assert!(parent.derive(&R, child).is_ok());
 }
 
 #[test]
@@ -104,14 +108,14 @@ fn child_may_not_be_looser_mode() {
     let parent = p("[policy]\nname=\"p\"\nmode=\"enforce\"\n");
     let child = p("[policy]\nname=\"c\"\nmode=\"observe\"\n");
     assert!(
-        parent.derive(child).is_err(),
+        parent.derive(&R, child).is_err(),
         "observe child under enforce parent is looser"
     );
 
     let parent2 = p("[policy]\nname=\"p\"\nmode=\"observe\"\n");
     let child2 = p("[policy]\nname=\"c\"\nmode=\"enforce\"\n");
     assert!(
-        parent2.derive(child2).is_ok(),
+        parent2.derive(&R, child2).is_ok(),
         "enforce child under observe parent is stricter"
     );
 }
@@ -120,7 +124,7 @@ fn child_may_not_be_looser_mode() {
 fn identical_glob_grant_is_allowed() {
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"*.log\" = \"write\"\n");
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"*.log\" = \"read\"\n");
-    assert!(parent.derive(child).is_ok());
+    assert!(parent.derive(&R, child).is_ok());
 }
 
 #[test]
@@ -128,7 +132,7 @@ fn novel_glob_grant_rejected() {
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"*.log\" = \"write\"\n");
     assert!(
-        parent.derive(child).is_err(),
+        parent.derive(&R, child).is_err(),
         "glob not provably contained in a prefix grant"
     );
 }
@@ -151,7 +155,7 @@ name = "p"
 "#);
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj/src\" = \"read\"\n");
     let derived = parent
-        .derive(child)
+        .derive(&R, child)
         .expect("narrowing child is within the parent");
     assert_eq!(
         derived.filesystem.get("/secrets"),
@@ -172,7 +176,7 @@ name = "p"
 "/secrets" = "deny"
 "#);
     let derived = parent
-        .derive(p("[policy]\nname=\"c\"\n"))
+        .derive(&R, p("[policy]\nname=\"c\"\n"))
         .expect("a child that asks for nothing is trivially a subset");
     assert_eq!(derived.filesystem, parent.filesystem);
 }
@@ -181,7 +185,7 @@ name = "p"
 fn empty_child_network_inherits_rather_than_disabling_egress() {
     // f012: an empty list clears FLAG_NET_ENFORCED, which permits *every* destination.
     let parent = p("[policy]\nname=\"p\"\n[policy.network]\nallow=[\"crates.io:443\"]\n");
-    let derived = parent.derive(p("[policy]\nname=\"c\"\n")).unwrap();
+    let derived = parent.derive(&R, p("[policy]\nname=\"c\"\n")).unwrap();
     assert_eq!(derived.network.allow, vec!["crates.io:443".to_string()]);
 }
 
@@ -189,7 +193,7 @@ fn empty_child_network_inherits_rather_than_disabling_egress() {
 fn empty_child_exec_inherits_rather_than_unrestricting() {
     // f014: no EXEC_ALLOW entry is read by the kernel as unrestricted execution.
     let parent = p("[policy]\nname=\"p\"\n[policy.exec]\nallow=[\"cargo\",\"rustc\"]\n");
-    let derived = parent.derive(p("[policy]\nname=\"c\"\n")).unwrap();
+    let derived = parent.derive(&R, p("[policy]\nname=\"c\"\n")).unwrap();
     assert_eq!(
         derived.exec.allow,
         vec!["cargo".to_string(), "rustc".to_string()]
@@ -197,9 +201,10 @@ fn empty_child_exec_inherits_rather_than_unrestricting() {
 
     // A child that *does* name executables still narrows to its own selection.
     let narrowed = parent
-        .derive(p(
-            "[policy]\nname=\"c\"\n[policy.exec]\nallow=[\"cargo\"]\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.exec]\nallow=[\"cargo\"]\n"),
+        )
         .unwrap();
     assert_eq!(narrowed.exec.allow, vec!["cargo".to_string()]);
 }
@@ -209,9 +214,10 @@ fn child_inherits_the_parent_inode_pin() {
     // f025: dropping the `!` widens — an unpinned rule matches whatever now sits at that path.
     let parent = p("[policy]\nname=\"p\"\n[policy.exec]\nallow=[\"!cargo\"]\n");
     let derived = parent
-        .derive(p(
-            "[policy]\nname=\"c\"\n[policy.exec]\nallow=[\"cargo\"]\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.exec]\nallow=[\"cargo\"]\n"),
+        )
         .unwrap();
     assert_eq!(derived.exec.allow, vec!["!cargo".to_string()]);
 }
@@ -222,9 +228,10 @@ fn child_cannot_reach_into_a_protected_region_under_a_broad_grant() {
     // specific rule out-ranks them at load — so the refusal has to happen here.
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"~\" = \"write\"\n");
     let err = parent
-        .derive(p(
-            "[policy]\nname=\"c\"\n[policy.filesystem]\n\"~/.ssh/id_rsa\" = \"read\"\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"~/.ssh/id_rsa\" = \"read\"\n"),
+        )
         .unwrap_err();
     assert!(err.reason.contains("protected region"), "{}", err.reason);
 
@@ -237,9 +244,10 @@ name = "p"
 "~/.ssh" = "read"
 "#);
     assert!(permissive
-        .derive(p(
-            "[policy]\nname=\"c\"\n[policy.filesystem]\n\"~/.ssh/id_rsa\" = \"read\"\n"
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"~/.ssh/id_rsa\" = \"read\"\n")
+        )
         .is_ok());
 }
 
@@ -248,14 +256,14 @@ fn protected_git_is_readable_but_not_writable_by_a_child() {
     let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\":project_root\" = \"write\"\n");
     assert!(
         parent
-            .derive(p(
+            .derive(&R, p(
                 "[policy]\nname=\"c\"\n[policy.filesystem]\n\":project_root/.git\" = \"read\"\n"
             ))
             .is_ok(),
         "the protected default for .git is read-only, not deny"
     );
     assert!(parent
-        .derive(p(
+        .derive(&R, p(
             "[policy]\nname=\"c\"\n[policy.filesystem]\n\":project_root/.git/hooks\" = \"write\"\n"
         ))
         .is_err());
@@ -265,9 +273,10 @@ fn protected_git_is_readable_but_not_writable_by_a_child() {
 fn effective_defaults_survive_serialization() {
     let parent = p("[policy]\nname='parent'\n[policy.filesystem]\n'/project'='write'\n");
     let child = parent
-        .derive(p(
-            "[policy]\nname='child'\n[policy.filesystem]\n'/project'='read'\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname='child'\n[policy.filesystem]\n'/project'='read'\n"),
+        )
         .unwrap();
     let restored: Policy = toml::from_str(&toml::to_string(&child).unwrap()).unwrap();
     assert!(restored.denies_unmatched_writes());
@@ -281,9 +290,10 @@ fn effective_defaults_survive_serialization() {
 fn inherited_read_only_region_stays_readable() {
     let parent = p("[policy]\nname='parent'\n[policy.filesystem]\n'/project'='read'\n");
     let child = parent
-        .derive(p(
-            "[policy]\nname='child'\n[policy.filesystem]\n'/project/sub'='read'\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname='child'\n[policy.filesystem]\n'/project/sub'='read'\n"),
+        )
         .unwrap();
     assert_eq!(
         child.filesystem.get("/project"),
@@ -302,7 +312,9 @@ name = "parent"
 enabled = true
 sensitive_paths = ["/secrets/api.key", "*.pem"]
 "#);
-    let derived = parent.derive(p("[policy]\nname = \"child\"\n")).unwrap();
+    let derived = parent
+        .derive(&R, p("[policy]\nname = \"child\"\n"))
+        .unwrap();
     assert!(derived.exfiltration.enabled);
     assert_eq!(
         derived.exfiltration.sensitive_paths,
@@ -311,9 +323,10 @@ sensitive_paths = ["/secrets/api.key", "*.pem"]
 
     // Even explicitly setting enabled = false in the child cannot disable the parent's detection.
     let explicit_false = parent
-        .derive(p(
-            "[policy]\nname = \"child-off\"\n[policy.exfiltration]\nenabled = false\n",
-        ))
+        .derive(
+            &R,
+            p("[policy]\nname = \"child-off\"\n[policy.exfiltration]\nenabled = false\n"),
+        )
         .unwrap();
     assert!(explicit_false.exfiltration.enabled);
     assert_eq!(
@@ -338,7 +351,7 @@ name = "child"
 enabled = true
 sensitive_paths = ["/secrets/b", "/secrets/c"]
 "#);
-    let derived = parent.derive(child).unwrap();
+    let derived = parent.derive(&R, child).unwrap();
     assert!(derived.exfiltration.enabled);
     assert_eq!(
         derived.exfiltration.sensitive_paths,
@@ -360,7 +373,7 @@ name = "child"
 enabled = true
 sensitive_paths = ["/secrets/token"]
 "#);
-    let derived = parent.derive(child).unwrap();
+    let derived = parent.derive(&R, child).unwrap();
     assert!(derived.exfiltration.enabled);
     assert_eq!(
         derived.exfiltration.sensitive_paths,
@@ -383,7 +396,7 @@ name = "p"
 fn parent_glob_deny_inside_grant_must_be_replicated() {
     let parent = p(GLOB_PARENT);
     let child = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
-    let err = parent.derive(child).unwrap_err();
+    let err = parent.derive(&R, child).unwrap_err();
     assert_eq!(err.capability, "filesystem:/proj");
 }
 
@@ -397,7 +410,7 @@ name = "c"
 "/proj" = "write"
 "*.log" = "deny"
 "#);
-    let derived = parent.derive(child).expect("replicated glob deny");
+    let derived = parent.derive(&R, child).expect("replicated glob deny");
     assert_eq!(derived.filesystem.get("*.log"), Some(&Access::Deny));
 }
 
@@ -411,7 +424,7 @@ name = "c"
 "/proj" = "write"
 "*.txt" = "deny"
 "#);
-    let err = parent.derive(child).unwrap_err();
+    let err = parent.derive(&R, child).unwrap_err();
     assert_eq!(err.capability, "filesystem:/proj");
 }
 
@@ -431,9 +444,9 @@ name = "c"
 "/proj" = "write"
 "*.log" = "read"
 "#);
-    assert!(parent.derive(read).is_ok());
+    assert!(parent.derive(&R, read).is_ok());
     let silent = p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/proj\" = \"write\"\n");
-    assert!(parent.derive(silent).is_err());
+    assert!(parent.derive(&R, silent).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +480,7 @@ name = "p"
             "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{path}\" = \"{access}\"\n"
         ));
         let err = parent
-            .derive(child)
+            .derive(&R, child)
             .expect_err(&format!("must reject protected bypass '{path}' = {access}"));
         assert!(
             err.reason.contains("protected region"),
@@ -502,7 +515,7 @@ name = "p"
             "[policy]\nname = \"c\"\n[policy.filesystem]\n\"{bad}\" = \"write\"\n"
         ));
         assert!(
-            parent.derive(child).is_err(),
+            parent.derive(&R, child).is_err(),
             "must reject write grant '{bad}' violating parent restriction"
         );
     }
@@ -526,7 +539,7 @@ name = "c"
 ":project_root/sub" = "write"
 "#);
     assert!(
-        parent.derive(child_write).is_err(),
+        parent.derive(&R, child_write).is_err(),
         "conflicting parent aliases must fail closed to Deny"
     );
 
@@ -545,7 +558,9 @@ name = "c"
 [policy.filesystem]
 ":project_root/./readonly" = "deny"
 "#);
-    let derived = ro_parent.derive(stricter_child).expect("narrowing to deny");
+    let derived = ro_parent
+        .derive(&R, stricter_child)
+        .expect("narrowing to deny");
     assert_eq!(
         derived.filesystem.get(":project_root/readonly"),
         Some(&Access::Deny),
@@ -574,7 +589,7 @@ name = "c"
 [policy.filesystem]
 "/tmp" = "read"
 "#);
-    let derived = parent.derive(sub).expect("/tmp is covered by /");
+    let derived = parent.derive(&R, sub).expect("/tmp is covered by /");
     assert_eq!(derived.filesystem.get("/tmp"), Some(&Access::Read));
     assert_eq!(derived.filesystem.get("/etc/shadow"), Some(&Access::Deny));
 
@@ -586,7 +601,7 @@ name = "c"
 "/" = "read"
 "#);
     assert!(
-        parent.derive(missing_deny).is_err(),
+        parent.derive(&R, missing_deny).is_err(),
         "child requesting / must replicate parent's /etc/shadow deny"
     );
 
@@ -598,5 +613,223 @@ name = "c"
 "/" = "read"
 "/etc/shadow" = "deny"
 "#);
-    assert!(parent.derive(with_deny).is_ok());
+    assert!(parent.derive(&R, with_deny).is_ok());
+}
+
+// ── token and absolute spellings name the same region ───────────────────────────────────────────
+//
+// `R` resolves `:project_root` to `/work/project` and `~` to `/home/agent`. The compiler resolves
+// both spellings to one tree, where the longer rule wins — so attenuation has to see them as one
+// region too, or a child reaches a denied path by writing it out in full.
+
+#[test]
+fn an_absolute_spelling_cannot_reach_under_a_home_deny() {
+    // The shape of the shipped `dev-open` policy: everything readable, the key directory denied.
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/" = "read"
+":project_root" = "write"
+"~/.ssh" = "deny"
+"#);
+    let err = parent
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/home/agent/.ssh/id_rsa\" = \"read\"\n"),
+        )
+        .expect_err("the parent denies ~/.ssh, however the child spells it");
+    assert!(err.capability.contains("/home/agent/.ssh/id_rsa"), "{err}");
+    assert!(err.reason.contains("parent denies"), "{}", err.reason);
+
+    // With no explicit deny the FR-008 default still stands: `/` read is not an override of it.
+    let broad = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/\" = \"read\"\n");
+    for inside in ["/home/agent/.ssh/id_rsa", "/home/agent/.aws/credentials"] {
+        let err = broad
+            .derive(
+                &R,
+                p(&format!(
+                    "[policy]\nname=\"c\"\n[policy.filesystem]\n\"{inside}\" = \"read\"\n"
+                )),
+            )
+            .expect_err("a protected region is not reachable by its absolute spelling");
+        assert!(err.reason.contains("protected region"), "{}", err.reason);
+    }
+}
+
+#[test]
+fn an_absolute_spelling_cannot_write_into_the_projects_git_dir() {
+    // A parent that grants the project by its absolute path, as a reactive grant does.
+    for parent_rule in ["/work/project", "/work", "/"] {
+        let parent = p(&format!(
+            "[policy]\nname=\"p\"\n[policy.filesystem]\n\"{parent_rule}\" = \"write\"\n"
+        ));
+        let err = parent
+            .derive(
+                &R,
+                p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/work/project/.git/hooks/pre-commit\" = \"write\"\n"),
+            )
+            .expect_err(".git is read-only to a child, however it is spelled");
+        assert!(
+            err.reason.contains("protected region"),
+            "{parent_rule}: {}",
+            err.reason
+        );
+        // Reading it is what the default allows.
+        assert!(parent
+            .derive(
+                &R,
+                p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/work/project/.git/HEAD\" = \"read\"\n"),
+            )
+            .is_ok());
+    }
+}
+
+#[test]
+fn an_absolute_spelling_cannot_reach_into_the_projects_bee_dir() {
+    let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/\" = \"read\"\n");
+    let err = parent
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/work/project/.bee/config.toml\" = \"read\"\n"),
+        )
+        .expect_err(".bee is denied to a child, however it is spelled");
+    assert!(err.reason.contains("protected region"), "{}", err.reason);
+
+    // An operator override written with the token is one for the absolute spelling as well.
+    let overriding = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"/" = "read"
+":project_root/.bee" = "read"
+"#);
+    assert!(overriding
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/work/project/.bee/config.toml\" = \"read\"\n"),
+        )
+        .is_ok());
+}
+
+#[test]
+fn a_token_grant_covers_its_absolute_spelling() {
+    // Completeness, the other way round: a kernel denial names an absolute path, and a ceiling
+    // written with the token has to cover it.
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+"~/notes" = "read"
+"#);
+    let derived = parent
+        .derive(
+            &R,
+            p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/work/project/src/main.rs" = "write"
+"/home/agent/notes/todo.md" = "read"
+"#),
+        )
+        .expect("both paths lie inside what the parent grants");
+    assert_eq!(
+        derived.filesystem.get("/work/project/src/main.rs"),
+        Some(&Access::Write)
+    );
+    // And no further: read is all the parent holds under `~/notes`.
+    assert!(parent
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/home/agent/notes/todo.md\" = \"write\"\n"),
+        )
+        .is_err());
+}
+
+#[test]
+fn two_spellings_of_one_path_fold_to_the_strictest() {
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+":project_root" = "write"
+"~/secrets" = "deny"
+"#);
+    // The child names one path twice, once with the token and once in full, with different
+    // access: one entry survives, at the stricter of the two.
+    let derived = parent
+        .derive(
+            &R,
+            p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+":project_root/out" = "read"
+"/work/project/out" = "write"
+"/home/agent/secrets" = "deny"
+"#),
+        )
+        .expect("inside the parent");
+    let out: Vec<_> = derived
+        .filesystem
+        .iter()
+        .filter(|(k, _)| k.ends_with("/out"))
+        .collect();
+    assert_eq!(out.len(), 1, "{:?}", derived.filesystem);
+    assert_eq!(*out[0].1, Access::Read);
+    // The parent's deny and the child's absolute copy of it are one rule, not two.
+    let secrets: Vec<_> = derived
+        .filesystem
+        .iter()
+        .filter(|(k, _)| k.ends_with("/secrets"))
+        .collect();
+    assert_eq!(secrets.len(), 1, "{:?}", derived.filesystem);
+    assert_eq!(*secrets[0].1, Access::Deny);
+}
+
+#[test]
+fn a_parent_restriction_inside_an_absolute_grant_is_seen() {
+    // `/home/agent` contains `~/vault`: re-granting it without the deny is refused, and with the
+    // deny — in either spelling — accepted.
+    let parent = p(r#"
+[policy]
+name = "p"
+[policy.filesystem]
+"~" = "read"
+"~/vault" = "deny"
+"#);
+    assert!(parent
+        .derive(
+            &R,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/home/agent\" = \"read\"\n"),
+        )
+        .is_err());
+    assert!(parent
+        .derive(
+            &R,
+            p(r#"
+[policy]
+name = "c"
+[policy.filesystem]
+"/home/agent" = "read"
+"/home/agent/vault" = "deny"
+"#),
+        )
+        .is_ok());
+}
+
+#[test]
+fn anchors_that_do_not_resolve_to_absolute_paths_refuse_every_derivation() {
+    // A restriction that cannot be placed cannot be compared, and is not skipped.
+    let relative = bee_core::PathAnchors::fixed(".", "/home/agent");
+    let parent = p("[policy]\nname=\"p\"\n[policy.filesystem]\n\"/data\" = \"write\"\n");
+    let err = parent
+        .derive(
+            &relative,
+            p("[policy]\nname=\"c\"\n[policy.filesystem]\n\"/data/x\" = \"read\"\n"),
+        )
+        .expect_err("`:project_root/.git` has no place under a relative root");
+    assert!(err.capability.contains(":project_root"), "{err}");
 }

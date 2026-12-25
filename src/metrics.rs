@@ -108,7 +108,7 @@ impl CallRecord {
             None => latency_ms,
         };
         let throughput_tok_s = (gen_ms > 0 && usage.output_tokens > 0)
-            .then(|| usage.output_tokens as f64 / (gen_ms as f64 / 1000.0));
+            .then_some(usage.output_tokens as f64 / (gen_ms as f64 / 1000.0));
         CallRecord {
             ts: rfc3339(OffsetDateTime::now_utc()),
             session_id: session_id.to_string(),

@@ -379,6 +379,83 @@ fn check_val_tree_bounds(val: &Val, budget: EvalBudget) {
     }
 }
 
+/// Abort unless `item` can become a member of a new array or object without the result nesting
+/// deeper than `budget.max_depth`.
+///
+/// Called wherever a value is placed inside a container, so no value deeper than the limit ever
+/// exists during evaluation: `jaq_json::Val` is cloned, compared, hashed, merged, and dropped by
+/// native recursion, and nesting bounded only by the step budget would overflow the stack.
+fn check_member_depth(item: &Val, budget: EvalBudget) {
+    if !matches!(item, Val::Arr(_) | Val::Obj(_)) {
+        return;
+    }
+    let mut stack: Vec<(&Val, usize)> = vec![(item, 1)];
+    while let Some((cur, depth)) = stack.pop() {
+        let mut members = 0usize;
+        let mut visit = |child: &'_ Val| {
+            members += 1;
+            matches!(child, Val::Arr(_) | Val::Obj(_))
+        };
+        match cur {
+            Val::Arr(items) => {
+                for child in items.iter() {
+                    if visit(child) {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            Val::Obj(entries) => {
+                for (k, v) in entries.iter() {
+                    if visit(k) {
+                        stack.push((k, depth + 1));
+                    }
+                    if visit(v) {
+                        stack.push((v, depth + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if depth > budget.max_depth || (members > 0 && depth >= budget.max_depth) {
+            budget_abort(
+                "max_depth",
+                format!("jq value nesting depth exceeds {}", budget.max_depth),
+            );
+        }
+    }
+}
+
+/// Widest integer, in bits, that jq arithmetic may produce. `jaq` promotes an overflowing integer
+/// to arbitrary precision, so repeated squaring would otherwise double its size on every step.
+const MAX_INT_BITS: u64 = 4096;
+
+fn int_bits(val: &Val) -> Option<u64> {
+    match val {
+        Val::Num(Num::Int(i)) => Some(u64::from(usize::BITS - i.unsigned_abs().leading_zeros())),
+        Val::Num(Num::BigInt(big)) => Some(big.bits()),
+        _ => None,
+    }
+}
+
+/// Abort when integer `lhs op rhs` could be wider than [`MAX_INT_BITS`]: operand widths add under
+/// multiplication (`product`), and grow by at most one carry bit under addition or subtraction.
+fn check_int_width(lhs: &Val, rhs: &Val, product: bool) {
+    let (Some(l), Some(r)) = (int_bits(lhs), int_bits(rhs)) else {
+        return;
+    };
+    let bits = if product {
+        l.saturating_add(r)
+    } else {
+        l.max(r).saturating_add(1)
+    };
+    if bits > MAX_INT_BITS {
+        budget_abort(
+            "max_output_bytes",
+            format!("jq integer arithmetic exceeds {MAX_INT_BITS} bits"),
+        );
+    }
+}
+
 impl From<bool> for BoundedVal {
     fn from(v: bool) -> Self {
         Self(Val::from(v))
@@ -437,6 +514,7 @@ impl FromIterator<Self> for BoundedVal {
                     format!("jq array construction exceeds {} items", budget.max_nodes),
                 );
             }
+            check_member_depth(&item.0, budget);
             items.push(item.0);
         }
         Self(Val::Arr(Rc::new(items)))
@@ -472,7 +550,7 @@ impl Add for BoundedVal {
                     format!("jq object merge exceeds {} entries", budget.max_nodes),
                 );
             }
-            _ => {}
+            _ => check_int_width(&self.0, &rhs.0, false),
         }
         (self.0 + rhs.0).map(Self).map_err(map_jaq_err)
     }
@@ -482,6 +560,7 @@ impl Sub for BoundedVal {
     type Output = ValR<Self>;
 
     fn sub(self, rhs: Self) -> Self::Output {
+        check_int_width(&self.0, &rhs.0, false);
         (self.0 - rhs.0).map(Self).map_err(map_jaq_err)
     }
 }
@@ -568,7 +647,7 @@ impl Mul for BoundedVal {
                 check_val_tree_bounds(&self.0, budget);
                 check_val_tree_bounds(&rhs.0, budget);
             }
-            _ => {}
+            _ => check_int_width(&self.0, &rhs.0, true),
         }
         let out = (self.0 * rhs.0).map(Self).map_err(map_jaq_err)?;
         if matches!(out.0, Val::Obj(_)) {
@@ -662,19 +741,29 @@ fn resolve_slice_bounds(
     Ok((start, end.saturating_sub(start)))
 }
 
+/// Byte offset at which each character of `s` starts, where a maximal run of invalid UTF-8
+/// counts as one character (the way `from_utf8_lossy` renders it). Offsets index `s` itself.
+fn char_starts(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut base = 0usize;
+    s.utf8_chunks().flat_map(move |chunk| {
+        let valid_at = base;
+        let invalid_at = valid_at + chunk.valid().len();
+        base = invalid_at + chunk.invalid().len();
+        let valid = chunk
+            .valid()
+            .char_indices()
+            .map(move |(idx, _)| valid_at + idx);
+        valid.chain((!chunk.invalid().is_empty()).then_some(invalid_at))
+    })
+}
+
 fn char_slice_byte_bounds(s: &[u8], skip_chars: usize, take_chars: usize) -> (usize, usize) {
-    let text = String::from_utf8_lossy(s);
-    let total_chars = text.chars().count();
-    let start_c = skip_chars.min(total_chars);
-    let end_c = start_c.saturating_add(take_chars).min(total_chars);
-    let start_b = text
-        .char_indices()
-        .nth(start_c)
-        .map_or(text.len(), |(idx, _)| idx);
-    let end_b = text
-        .char_indices()
-        .nth(end_c)
-        .map_or(text.len(), |(idx, _)| idx);
+    let mut starts = char_starts(s);
+    let start_b = starts.by_ref().nth(skip_chars).unwrap_or(s.len());
+    let end_b = match take_chars.checked_sub(1) {
+        None => start_b,
+        Some(more) => starts.nth(more).unwrap_or(s.len()),
+    };
     (start_b, end_b)
 }
 
@@ -696,6 +785,8 @@ impl CoreValT for BoundedVal {
                     ),
                 );
             }
+            check_member_depth(&k.0, budget);
+            check_member_depth(&v.0, budget);
             pairs.push((k.0, v.0));
         }
         Val::from_map(pairs).map(Self).map_err(map_jaq_err)
@@ -742,7 +833,9 @@ impl CoreValT for BoundedVal {
                                 format!("jq array update exceeds {} items", budget.max_nodes),
                             );
                         }
-                        out.push(res?.0);
+                        let member = res?.0;
+                        check_member_depth(&member, budget);
+                        out.push(member);
                     }
                 }
                 Ok(Self(Val::Arr(Rc::new(out))))
@@ -757,7 +850,9 @@ impl CoreValT for BoundedVal {
                                 format!("jq object update exceeds {} entries", budget.max_nodes),
                             );
                         }
-                        pairs.push((k.clone(), res?.0));
+                        let member = res?.0;
+                        check_member_depth(&member, budget);
+                        pairs.push((k.clone(), member));
                     }
                 }
                 Val::from_map(pairs)
@@ -789,6 +884,7 @@ impl CoreValT for BoundedVal {
                     let prev = std::mem::take(existing);
                     match f(Self(prev)).next().transpose()? {
                         Some(y) => {
+                            check_member_depth(&y.0, budget);
                             map.insert(index.0.clone(), y.0);
                         }
                         None => {
@@ -802,6 +898,7 @@ impl CoreValT for BoundedVal {
                             format!("jq object update exceeds {} entries", budget.max_nodes),
                         );
                     }
+                    check_member_depth(&y.0, budget);
                     map.insert(index.0.clone(), y.0);
                 }
                 Ok(self)
@@ -819,6 +916,7 @@ impl CoreValT for BoundedVal {
                 let arr = Rc::make_mut(a);
                 let prev = std::mem::take(&mut arr[idx]);
                 if let Some(y) = f(Self(prev)).next().transpose()? {
+                    check_member_depth(&y.0, budget);
                     arr[idx] = y.0;
                 } else {
                     arr.remove(idx);
@@ -861,7 +959,7 @@ impl CoreValT for BoundedVal {
                 Ok(self)
             }
             Val::TStr(ref b) => {
-                let char_len = String::from_utf8_lossy(b).chars().count();
+                let char_len = char_starts(b).count();
                 let (skip, take) = match resolve_slice_bounds(range, char_len) {
                     Ok(bounds) => bounds,
                     Err(e) => return opt.fail(self, |_| Exn::from(e)),
@@ -1434,6 +1532,271 @@ impl DataT for MeteredData {
     type Data<'a> = MeteredCtx<'a>;
 }
 
+/// Largest [`filter_nesting`] cost accepted by [`compile_filter`].
+///
+/// `jaq` lexes, parses, compiles, and evaluates a filter by native recursion, one or more frames
+/// per syntax-tree level, so a filter well inside `max_query_bytes` can exhaust the stack: a few
+/// hundred levels are enough on a 2 MiB thread in an unoptimised build. This cap keeps the
+/// worst case measured there to about half the stack (under a tenth in a release build).
+const MAX_FILTER_NESTING: usize = 100;
+
+/// Cost of a bracket pair, or of a keyword that opens a nested term.
+const NESTING_SCOPE_COST: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Root,
+    Paren,
+    Bracket,
+    Brace,
+    /// Body of a `def`, from the keyword to its terminating `;`.
+    Def,
+}
+
+impl ScopeKind {
+    fn open(c: char) -> Option<Self> {
+        match c {
+            '(' => Some(Self::Paren),
+            '[' => Some(Self::Bracket),
+            '{' => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    fn closer(self) -> Option<char> {
+        match self {
+            Self::Paren => Some(')'),
+            Self::Bracket => Some(']'),
+            Self::Brace => Some('}'),
+            Self::Root | Self::Def => None,
+        }
+    }
+}
+
+/// Running nesting cost of one open scope in [`filter_nesting`].
+struct ScopeCost {
+    kind: ScopeKind,
+    /// Opened by `\(` inside a string literal, which resumes when the scope closes.
+    interpolated: bool,
+    /// Operators and keywords seen directly in this scope since the last sibling separator. Any
+    /// of them may be an ancestor of any other, so they add up.
+    own: usize,
+    /// Costliest scope nested in this one since the last sibling separator.
+    inner: usize,
+    /// Costliest earlier sibling.
+    peak: usize,
+    /// A keyword appeared directly in this scope, so a later `,` may be an operator.
+    keyword: bool,
+}
+
+impl ScopeCost {
+    fn new(kind: ScopeKind, interpolated: bool) -> Self {
+        Self {
+            kind,
+            interpolated,
+            own: 0,
+            inner: 0,
+            peak: 0,
+            keyword: false,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.peak.max(self.own.saturating_add(self.inner))
+    }
+
+    /// A separator between sibling terms: nothing before it is an ancestor of what follows.
+    fn next_sibling(&mut self) {
+        self.peak = self.total();
+        self.own = 0;
+        self.inner = 0;
+    }
+}
+
+/// Close the innermost scope, charging its cost to the scope around it.
+fn close_scope(scopes: &mut Vec<ScopeCost>) -> Option<ScopeCost> {
+    if scopes.len() < 2 {
+        return None;
+    }
+    let done = scopes.pop()?;
+    let cost = match done.kind {
+        ScopeKind::Def => done.total(),
+        _ => done.total().saturating_add(NESTING_SCOPE_COST),
+    };
+    if let Some(parent) = scopes.last_mut() {
+        parent.inner = parent.inner.max(cost);
+    }
+    Some(done)
+}
+
+/// Length of the leading `[a-zA-Z0-9_]*` run of `s`.
+fn ident_len(s: &str) -> usize {
+    s.bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count()
+}
+
+/// Skip a `[a-zA-Z_][a-zA-Z0-9_]*` identifier at the start of `s`, if there is one.
+fn skip_ident(s: &str) -> &str {
+    if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        &s[ident_len(s)..]
+    } else {
+        s
+    }
+}
+
+fn skip_digits(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_ascii_digit())
+}
+
+/// Skip the rest of a `#` comment: to the end of the line, or further while a line ends in an odd
+/// number of backslashes.
+fn skip_comment(mut s: &str) -> &str {
+    loop {
+        let (line, after) = s.split_once('\n').unwrap_or((s, ""));
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        s = after;
+        let continued = line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+        if !continued || s.is_empty() {
+            return s;
+        }
+    }
+}
+
+/// Skip the rest of a string literal, opening a scope if it reaches an interpolation `\(`.
+fn skip_string<'a>(s: &'a str, scopes: &mut Vec<ScopeCost>) -> &'a str {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => {
+                // An escape consumes the next character, whatever it is.
+                let escaped = chars.next();
+                if escaped == Some('(') {
+                    scopes.push(ScopeCost::new(ScopeKind::Paren, true));
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.as_str()
+}
+
+/// Upper bound, up to a small constant factor, on how deeply `code` makes `jaq` recurse.
+///
+/// Tracks the lexer's own notion of strings, comments, and bracket scopes, so the estimate cannot
+/// be thrown off by brackets inside a string or by malformed input: the lexer recurses on every
+/// opening bracket before it reports any error. Within a scope every operator and nesting keyword
+/// may wrap every other, so their costs add; separate scopes, `def` bodies, call arguments, and
+/// plain object entries are siblings, so only the costliest counts.
+fn filter_nesting(code: &str) -> usize {
+    let mut scopes = vec![ScopeCost::new(ScopeKind::Root, false)];
+    let mut rest = code;
+    loop {
+        rest = rest.trim_start();
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        let after = &rest[c.len_utf8()..];
+        let Some(top) = scopes.last_mut() else {
+            break;
+        };
+        match c {
+            '#' => rest = skip_comment(after),
+            '"' => rest = skip_string(after, &mut scopes),
+            '(' | '[' | '{' => {
+                if let Some(kind) = ScopeKind::open(c) {
+                    scopes.push(ScopeCost::new(kind, false));
+                }
+                rest = after;
+            }
+            'a'..='z' | 'A'..='Z' | '_' => {
+                let (word, tail) = rest.split_at(ident_len(rest));
+                rest = tail;
+                if let Some(qualified) = tail.strip_prefix("::") {
+                    // `module::name` is one token and never a keyword.
+                    rest = skip_ident(qualified.strip_prefix(['@', '$']).unwrap_or(qualified));
+                    continue;
+                }
+                match word {
+                    "and" | "or" | "as" => top.own = top.own.saturating_add(1),
+                    "def" | "if" | "try" | "reduce" | "foreach" | "label" => {
+                        top.own = top.own.saturating_add(NESTING_SCOPE_COST);
+                        top.keyword = true;
+                        if word == "def" {
+                            scopes.push(ScopeCost::new(ScopeKind::Def, false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            '$' | '@' => rest = skip_ident(after),
+            '0'..='9' => {
+                rest = skip_digits(rest);
+                if let Some(fraction) = rest.strip_prefix('.') {
+                    rest = skip_digits(fraction);
+                }
+                if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+                    rest = skip_digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent));
+                }
+            }
+            '|' | '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' => {
+                top.own = top.own.saturating_add(1);
+                rest = after.trim_start_matches(['|', '=', '!', '<', '>', '+', '*', '/', '%']);
+            }
+            '.' => {
+                rest = match after.chars().next() {
+                    Some('.') => &after[1..],
+                    _ => skip_ident(after),
+                };
+            }
+            ',' => {
+                if top.kind == ScopeKind::Brace && !top.keyword {
+                    top.next_sibling();
+                } else {
+                    top.own = top.own.saturating_add(1);
+                }
+                rest = after;
+            }
+            ';' => {
+                match top.kind {
+                    ScopeKind::Def => {
+                        close_scope(&mut scopes);
+                    }
+                    ScopeKind::Paren => top.next_sibling(),
+                    _ => {}
+                }
+                rest = after;
+            }
+            ':' | '?' => rest = after,
+            // A closing bracket, or a character that starts no token: either way the lexer leaves
+            // the innermost scope, and keeps leaving scopes until one accepts the character.
+            _ => loop {
+                let Some(done) = close_scope(&mut scopes) else {
+                    // Nothing left to close: the lexer stops here.
+                    return scopes.first().map_or(0, ScopeCost::total);
+                };
+                if done.kind == ScopeKind::Def {
+                    continue;
+                }
+                let matched = done.kind.closer() == Some(c);
+                if matched {
+                    rest = after;
+                }
+                if done.interpolated {
+                    rest = skip_string(rest, &mut scopes);
+                }
+                if matched || done.interpolated {
+                    break;
+                }
+            },
+        }
+    }
+    while close_scope(&mut scopes).is_some() {}
+    scopes.first().map_or(0, ScopeCost::total)
+}
+
 fn compile_filter(
     filter_expr: &str,
     limits: &DataLimits,
@@ -1451,6 +1814,15 @@ fn compile_filter(
                 "jq filter is {} bytes, limit is {} bytes",
                 expr.len(),
                 limits.max_query_bytes
+            ),
+        });
+    }
+    let nesting = filter_nesting(expr);
+    if nesting > MAX_FILTER_NESTING {
+        return Err(DataError::LimitExceeded {
+            limit: "max_depth",
+            detail: format!(
+                "jq filter nests or chains too deeply (cost {nesting}, limit {MAX_FILTER_NESTING})"
             ),
         });
     }
@@ -1603,7 +1975,16 @@ pub fn query_all(
                     detail: abort.detail.clone(),
                 })
             } else {
-                resume_unwind(payload)
+                // Any other panic is a defect in the evaluator reached through an untrusted
+                // filter or value; report it as a failed query rather than unwinding the caller.
+                let reason = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(DataError::Eval {
+                    detail: format!("jq evaluation aborted on an internal error: {reason}"),
+                })
             }
         }
     }

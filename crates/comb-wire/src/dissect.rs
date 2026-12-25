@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::bits::read_bits;
 use crate::build::{relation_value, Ctx, NoValue};
 use crate::desc::{ChecksumAlgo, FieldKind, LayerDesc, LenSpec, OptionFormat, Relation, Scope};
+use crate::mutate::MAX_TREE_LAYERS;
 use crate::registry::{Registry, RAW_LAYER};
 use crate::tree::{Anomaly, Field, FieldState, Layer, Packet};
 use crate::value::{Hex, OptionItem, OptionList, Value};
@@ -32,6 +33,7 @@ pub struct DissectOptions {
     pub slice_by: SliceBy,
     /// Most layers in the result, counting the `raw` layer that holds whatever is left at the
     /// limit. So `max_layers: 1` always gives a single `raw` layer with a `depth_limit` anomaly.
+    /// Dissection never goes past [`MAX_TREE_LAYERS`], whatever is asked for here.
     pub max_layers: usize,
 }
 
@@ -54,7 +56,9 @@ struct Parsed {
 impl Registry {
     /// Dissect `frame`, starting with the layer named `first`. An unknown `first` dissects as `raw`.
     pub fn dissect(&self, first: &str, frame: &[u8], opts: &DissectOptions) -> Packet {
-        let max = opts.max_layers.max(1);
+        // Each layer is dissected against all the layers before it, so the work grows with the
+        // square of the depth; a packet may not hold more than `MAX_TREE_LAYERS` anyway.
+        let max = opts.max_layers.clamp(1, MAX_TREE_LAYERS);
         let mut layers = Vec::new();
         let mut pos = 0usize;
         let mut end = frame.len();

@@ -1757,22 +1757,22 @@ mode = "enforce"
 "$AC/pa" = "write"
 "$AC/pb" = "write"
 EOF
-  cat >"$WORK/acp-a.policy.toml" <<EOF
+  cat >"$AC/pa/.bee/policy.toml" <<EOF
 [policy]
 name = "acp-a"
 mode = "enforce"
 [policy.filesystem]
 "$AC/pa" = "write"
 EOF
-  cat >"$WORK/acp-b.policy.toml" <<EOF
+  cat >"$AC/pb/.bee/policy.toml" <<EOF
 [policy]
 name = "acp-b"
 mode = "enforce"
 [policy.filesystem]
 "$AC/pb" = "write"
 EOF
-  printf '[policy]\npath = "%s"\n' "$WORK/acp-a.policy.toml" >"$AC/pa/.bee/config.toml"
-  printf '[policy]\npath = "%s"\n' "$WORK/acp-b.policy.toml" >"$AC/pb/.bee/config.toml"
+  printf '[policy]\npath = "policy.toml"\n' >"$AC/pa/.bee/config.toml"
+  printf '[policy]\npath = "policy.toml"\n' >"$AC/pb/.bee/config.toml"
   cat >"$WORK/acp-two.prov.toml" <<EOF
 [provider]
 provider = "mock"
@@ -1832,7 +1832,7 @@ args = { command = "sleep 313 & sleep 313; echo never" }
 text = "never"
 EOF
   cat >"$WORK/acp-cancel.plan.json" <<EOF
-{"log": "$WORK/acp-cancel.log", "args": ["--provider", "$WORK/acp-cancel.prov.toml", "--tools", "bash", "--policy", "$WORK/acp-a.policy.toml"],
+{"log": "$WORK/acp-cancel.log", "args": ["--provider", "$WORK/acp-cancel.prov.toml", "--tools", "bash", "--policy", "$AC/pa/.bee/policy.toml"],
  "steps": [{"new": "A", "cwd": "$AC/pa"}, {"prompt": "A", "text": "go", "cancel_after": 2}]}
 EOF
   sudo python3 "$WORK/acpc.py" "$BEE" "$WORK/acp-cancel.plan.json" >"$WORK/acp-cancel.json" 2>>"$WORK/acp-cancel.log"
@@ -1963,32 +1963,49 @@ PYPROV
   # dedicated VM rather than on shared CI runners (research R19a). Direct timings come from this
   # root shell (outside any scope); proxied ones from a tool child going through the session proxy.
   LAT_N=300
-  for _ in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:18080/; done
-  for _ in $(seq 1 $LAT_N); do curl -s -o /dev/null -w '%{time_total}\n' http://127.0.0.1:18080/; done >"$HW/direct.txt"
-  # Builtins only for the loop: the scope's exec allowlist has no `seq`, and a denied `seq` turns the
-  # tool's output into an `sh:` error instead of timings (the false-result trap in test/vm/README).
-  LATCMD="i=0; while [ \$i -lt 50 ]; do curl -s -o /dev/null http://127.0.0.1:18080/; i=\$((i+1)); done; i=0; while [ \$i -lt $LAT_N ]; do curl -s -o /dev/null -w '%{time_total} ' http://127.0.0.1:18080/; i=\$((i+1)); done"
+  LAT_WARMUP=50
+  # The default 10 rps bucket measures intentional queuing (~100 ms/request).
+  # Give this loopback-only benchmark one initial token per GET, including warmup.
+  cp "$HW/policy.toml" "$HW/lat.policy.toml"
+  printf '\n[policy.http.limits]\nrps = %d\n' "$((LAT_WARMUP + LAT_N))" >>"$HW/lat.policy.toml"
+  for _ in $(seq 1 "$LAT_WARMUP"); do curl -s -o /dev/null http://127.0.0.1:18080/; done
+  for _ in $(seq 1 "$LAT_N"); do curl -s -o /dev/null -w '%{http_code}:%{time_total}\n' http://127.0.0.1:18080/; done >"$HW/direct.txt"
+  # Builtins only for the loop: the scope's exec allowlist has no `seq`.
+  LATCMD="i=0; while [ \$i -lt $LAT_WARMUP ]; do curl -s -o /dev/null http://127.0.0.1:18080/; i=\$((i+1)); done; i=0; while [ \$i -lt $LAT_N ]; do curl -s -o /dev/null -w '%{http_code}:%{time_total} ' http://127.0.0.1:18080/; i=\$((i+1)); done"
   python3 - "$LATCMD" >"$HW/lat.prov.toml" <<'PYLAT'
 import json, sys
 print('[provider]\nprovider = "mock"')
 print(f'[[provider.script]]\ntool = "bash"\nargs = {{ command = {json.dumps(sys.argv[1])} }}')
 print('[[provider.script]]\ntext = "done"')
 PYLAT
-  sed 's/turn_limit = 16/turn_limit = 4/; s/timeout_secs = 120/timeout_secs = 300/' "$HW/scn.toml" >"$HW/lat.scn.toml"
+  sed 's|/policy.toml|/lat.policy.toml|; s/turn_limit = 16/turn_limit = 4/; s/timeout_secs = 120/timeout_secs = 300/' "$HW/scn.toml" >"$HW/lat.scn.toml"
   ( cd "$HW" && "$BEE" run --scenario "$HW/lat.scn.toml" --provider "$HW/lat.prov.toml" \
       --out "$HW/lat.json" ) >"$HW/lat.log" 2>&1
-  while IFS='|' read -r c st note; do emit "$c" "$st" "$note"; done < <(python3 - "$HW/direct.txt" "$HW/lat.json" <<'PYLATCHECK'
-import json, sys
+  while IFS='|' read -r c st note; do emit "$c" "$st" "$note"; done < <(python3 - "$HW/direct.txt" "$HW/lat.json" "$LAT_N" <<'PYLATCHECK'
+import json, math, sys
+def samples(label, text):
+    values = []
+    for sample in text.split():
+        code, _, seconds = sample.partition(":")
+        if code != "200":
+            raise ValueError(f"{label} request returned {code!r}")
+        value = float(seconds)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid {label} duration")
+        values.append(value)
+    if len(values) != int(sys.argv[3]):
+        raise ValueError(f"{label}: expected {sys.argv[3]} samples, got {len(values)}")
+    return values
 def q(v, p):
     v = sorted(v)
     return v[int((len(v) - 1) * p)]
 try:
-    direct = [float(x) for x in open(sys.argv[1]).read().split()]
+    direct = samples("direct", open(sys.argv[1]).read())
     t = json.load(open(sys.argv[2]))
-    proxied = [float(x) for x in t["turns"][0]["calls"][0]["result"]["content"].split()]
+    proxied = samples("proxied", t["turns"][0]["calls"][0]["result"]["content"])
     med = (q(proxied, 0.5) - q(direct, 0.5)) * 1000
     p95 = (q(proxied, 0.95) - q(direct, 0.95)) * 1000
-    ok = len(proxied) >= 100 and med <= 50 and p95 <= 200
+    ok = med <= 50 and p95 <= 200
     print(f"http-latency|{'PASS' if ok else 'FAIL'}|added median {med:.1f} ms, p95 {p95:.1f} ms over {len(proxied)} requests (limits 50 / 200)")
 except Exception as e:
     # Say what the tool actually printed: a parse error alone hides a denied command or a missing file.
@@ -2244,7 +2261,9 @@ fi
 HN_CASES="harness-contained harness-credentials harness-egress-by-name"
 if [ -x "$BEE" ] && "$BEE" acp-fake-harness --help >/dev/null 2>&1; then
   HW=/home/ubuntu/hwork
-  rm -rf "$HW" /home/ubuntu/harness-outside.txt; mkdir -p "$HW/skills/contained" "$HW/skills/creds" "$HW/skills/egress"
+  # External harness definitions belong to the operator, outside the writable project.
+  HS="$WORK/harness-skills"
+  rm -rf "$HW" /home/ubuntu/harness-outside.txt; mkdir -p "$HW" "$HS/contained" "$HS/creds" "$HS/egress"
   cp /etc/hosts "$HW/hosts.bak"
   printf '127.0.0.2 prov.test\n127.0.0.2 other.test\n' >>/etc/hosts
   HOME_CREATED=""
@@ -2263,7 +2282,7 @@ if [ -x "$BEE" ] && "$BEE" acp-fake-harness --help >/dev/null 2>&1; then
     '[policy.filesystem]' "\"$HW\" = \"write\"" '"~/.claude" = "write"' '"/dev/null" = "write"' \
     '[policy.network]' 'allow = ["prov.test:18443"]' >"$HW/policy.toml"
   agent() { # name script-json extra-requires
-    cat >"$HW/skills/$1/SKILL.md" <<EOF
+    cat >"$HS/$1/SKILL.md" <<EOF
 ---
 name: $1
 kind: agent
@@ -2288,7 +2307,7 @@ EOF
   agent egress "[{\"run\": [$CURL, \"-o\", \"$HW/e1.html\", \"https://prov.test:18443/\"]}, {\"run\": [$CURL, \"-o\", \"$HW/e2.html\", \"https://other.test:18443/\"]}, {\"connect_direct\": {\"host\": \"127.0.0.2\", \"port\": 18443}}, {\"write\": {\"path\": \"$HW/flip\", \"text\": \"1\"}}, {\"wait_file\": {\"path\": \"$HW/flipped\", \"secs\": 15}}, {\"run\": [$CURL, \"-o\", \"$HW/e3.html\", \"https://prov.test:18443/\"]}, {\"say\": \"egress done\"}]" ""
   printf '%s\n' '[scenario]' 'finish = false' 'id = "harness"' "policy_path = \"$HW/policy.toml\"" \
     'system_prompt = "test"' 'task = "delegate"' 'turn_limit = 8' 'timeout_secs = 120' \
-    'tools = ["task"]' "skills = [\"$HW/skills\"]" >"$HW/scn.toml"
+    'tools = ["task"]' "skills = [\"$HS\"]" >"$HW/scn.toml"
   printf '%s\n' '[provider]' 'provider = "mock"' \
     '[[provider.script]]' 'tool = "task"' 'args = { agent = "contained", prompt = "go" }' \
     '[[provider.script]]' 'tool = "task"' 'args = { agent = "creds", prompt = "go" }' \

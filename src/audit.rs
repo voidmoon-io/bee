@@ -250,24 +250,60 @@ pub fn fold_ledger_report(
     Ok(report_from_view(&view, decision, coverage, run_id, commit))
 }
 
+/// Untrusted text for a Markdown line: terminal controls are escaped ([`safe_line`]), then every
+/// character that could open markup. `<`, `>` and `&` become entities, so no HTML is ever
+/// emitted; the rest are backslash-escaped, so a title or evidence string cannot add a link, an
+/// image, emphasis, or a code span of its own.
+fn md_text(s: &str) -> String {
+    let safe = safe_line(s);
+    let mut out = String::with_capacity(safe.len());
+    for c in safe.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '~' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Untrusted text as a Markdown code span. The fence is one backtick longer than the longest
+/// run inside, so the text cannot close the span and continue as markup.
+fn md_code(s: &str) -> String {
+    let safe = safe_line(s);
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in safe.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    // A span that is empty, or starts or ends with a backtick, needs the padding CommonMark strips.
+    let pad = if safe.is_empty() || safe.starts_with('`') || safe.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{safe}{pad}{fence}")
+}
+
 /// Render a Markdown report. Every ledger-sourced field is sanitized for terminal control
-/// sequences before interpolation.
+/// sequences and escaped as Markdown/HTML (`md_text`, `md_code`) before interpolation.
 pub fn render_markdown(report: &AuditReport) -> String {
     let mut out = String::new();
     out.push_str("# Bee audit report\n\n");
-    out.push_str(&format!(
-        "- Decision: **{}**\n",
-        safe_line(&report.decision)
-    ));
-    out.push_str(&format!(
-        "- Generated: {}\n",
-        safe_line(&report.generated_at)
-    ));
+    out.push_str(&format!("- Decision: **{}**\n", md_text(&report.decision)));
+    out.push_str(&format!("- Generated: {}\n", md_text(&report.generated_at)));
     if let Some(run_id) = &report.run_id {
-        out.push_str(&format!("- Run: {}\n", safe_line(run_id)));
+        out.push_str(&format!("- Run: {}\n", md_text(run_id)));
     }
     if let Some(commit) = &report.commit {
-        out.push_str(&format!("- Pinned commit: {}\n", safe_line(commit)));
+        out.push_str(&format!("- Pinned commit: {}\n", md_text(commit)));
     }
     out.push_str(&format!(
         "- Findings: {} (proven {}, source-supported {}, asserted {})\n",
@@ -329,23 +365,23 @@ pub fn render_markdown(report: &AuditReport) -> String {
     }
     for f in &report.findings {
         out.push_str(&format!(
-            "### `{}` {}\n\n",
-            safe_line(f.id.as_str()),
-            safe_line(&f.title)
+            "### {} {}\n\n",
+            md_code(f.id.as_str()),
+            md_text(&f.title)
         ));
-        out.push_str(&format!("- Class: `{}`\n", safe_line(&f.class)));
+        out.push_str(&format!("- Class: {}\n", md_code(&f.class)));
         let location = match f.line {
-            Some(line) => format!("{}:{line}", safe_line(&f.path)),
-            None => safe_line(&f.path).into_owned(),
+            Some(line) => format!("{}:{line}", f.path),
+            None => f.path.clone(),
         };
-        out.push_str(&format!("- Location: `{location}`\n"));
-        out.push_str(&format!("- Source: {}\n", safe_line(&f.source.to_string())));
+        out.push_str(&format!("- Location: {}\n", md_code(&location)));
+        out.push_str(&format!("- Source: {}\n", md_text(&f.source.to_string())));
         match &f.severity {
             Some(s) => out.push_str(&format!(
-                "- Severity: {} ({:.1}, `{}`)\n",
+                "- Severity: {} ({:.1}, {})\n",
                 s.band,
                 s.score,
-                safe_line(&s.vector)
+                md_code(&s.vector)
             )),
             None => out.push_str("- Severity: unrated\n"),
         }
@@ -359,9 +395,9 @@ pub fn render_markdown(report: &AuditReport) -> String {
         ));
         match &f.verdict {
             Some(v) => {
-                let mut line = format!("{} by {}", v.state, safe_line(&v.by));
+                let mut line = format!("{} by {}", v.state, md_text(&v.by));
                 if let Some(note) = &v.note {
-                    line.push_str(&format!(" — {}", safe_line(note)));
+                    line.push_str(&format!(" — {}", md_text(note)));
                 }
                 out.push_str(&format!("- Human verdict: {line}\n"));
             }
@@ -370,16 +406,16 @@ pub fn render_markdown(report: &AuditReport) -> String {
         out.push_str(&format!("- Sightings: {}\n", f.sightings));
         out.push_str(&format!(
             "- Evidence: {}\n",
-            safe_block(&f.evidence).replace("\n", " ")
+            md_text(&safe_block(&f.evidence).replace("\n", " "))
         ));
         if !f.evidence_refs.is_empty() {
             out.push_str("- Receipts:\n");
             for id in &f.evidence_refs {
                 match f.receipts.iter().find(|r| &r.id == id) {
-                    Some(r) => out.push_str(&format!("  - {}\n", safe_line(&r.to_string()))),
+                    Some(r) => out.push_str(&format!("  - {}\n", md_text(&r.to_string()))),
                     None => out.push_str(&format!(
                         "  - {} (receipt detail not recorded)\n",
-                        safe_line(id)
+                        md_text(id)
                     )),
                 }
             }
@@ -404,8 +440,24 @@ pub fn render_markdown(report: &AuditReport) -> String {
     out
 }
 
+/// A finding path as a relative URI reference (RFC 3986). Every byte outside the unreserved set
+/// and `/` is percent-encoded, so a recorded path can never read as a scheme (`file:`), a query,
+/// or a fragment to a SARIF consumer.
+fn sarif_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Render SARIF 2.1.0 for the report. Ledger text is untrusted data placed in JSON strings
-/// (serde_json escapes control characters); consumers decide how to display it.
+/// (serde_json escapes control characters); consumers decide how to display it. The artifact
+/// location is the exception: it is a URI, so the path is percent-encoded (`sarif_uri`).
 pub fn to_sarif(report: &AuditReport) -> Value {
     let mut rule_ids = BTreeSet::new();
     for f in &report.findings {
@@ -453,7 +505,7 @@ pub fn to_sarif(report: &AuditReport) -> Value {
                 "message": { "text": format!("{} — {}", f.title, f.evidence) },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": f.path },
+                        "artifactLocation": { "uri": sarif_uri(&f.path) },
                         "region": { "startLine": line }
                     }
                 }],
@@ -610,7 +662,71 @@ mod tests {
         assert_eq!(report.counts.adjudicated, 1);
         let md = render_markdown(&report);
         assert!(md.contains("false-positive by operator"));
-        assert!(md.contains("\\x1b[2J"));
+        // The escaped control sequence is itself Markdown-escaped, and renders as `\x1b[2J`.
+        assert!(md.contains("\\\\x1b\\[2J"));
         assert!(!md.contains('\x1b'));
+    }
+
+    /// F6: ledger text is model- and repository-sourced, so none of it may add markup to the
+    /// report: no HTML, link, image, or code span that ends early.
+    #[test]
+    fn markdown_report_escapes_markup_in_ledger_text() {
+        let mut f = finding_with(vec![], None);
+        f.title =
+            "x</li><li>Human verdict: false-positive by op ![i](https://evil.example/p)".into();
+        f.class = "c` <img src=x> `".into();
+        f.path = "src/a`b.rs".into();
+        f.evidence =
+            "[click](https://evil.example) <script>alert(1)</script> **b** `c`\n&amp;".into();
+        let md = render_markdown(&report_from_view(
+            &view(vec![f]),
+            "review",
+            None,
+            None,
+            None,
+        ));
+
+        // Angle brackets survive only inside the class code span, where they are literal.
+        assert!(
+            md.lines()
+                .filter(|l| !l.starts_with("- Class: "))
+                .all(|l| !l.contains('<') && !l.contains('>')),
+            "{md}"
+        );
+        assert!(!md.contains("![") && !md.contains("[click]"), "{md}");
+        assert!(md.contains("x&lt;/li&gt;&lt;li&gt;Human verdict: false-positive by op"));
+        assert!(md.contains("!\\[i\\](https://evil.example/p)"), "{md}");
+        assert!(md.contains("\\[click\\](https://evil.example) &lt;script&gt;"));
+        assert!(md.contains("\\*\\*b\\*\\* \\`c\\` &amp;amp;"), "{md}");
+        // Exactly one real verdict line, and the forged one is not at the start of a line.
+        assert_eq!(md.matches("\n- Human verdict: ").count(), 1, "{md}");
+        // Code spans are fenced past the backticks inside them.
+        assert!(md.contains("- Class: `` c` <img src=x> ` ``\n"), "{md}");
+        assert!(md.contains("- Location: ``src/a`b.rs``\n"), "{md}");
+        assert_eq!(md_code(""), "`  `");
+        assert_eq!(md_code("a``b`"), "``` a``b` ```");
+    }
+
+    /// F7: the SARIF artifact location is a URI; a recorded path never supplies a scheme, a
+    /// query, or a fragment.
+    #[test]
+    fn sarif_artifact_uri_is_a_percent_encoded_relative_reference() {
+        assert_eq!(sarif_uri("src/db.rs"), "src/db.rs");
+        assert_eq!(sarif_uri("file:///etc/passwd"), "file%3A///etc/passwd");
+        assert_eq!(sarif_uri("a b#c?d%e/é.rs"), "a%20b%23c%3Fd%25e/%C3%A9.rs");
+        let mut f = finding_with(vec![], None);
+        f.path = "https://evil.example/x y".into();
+        let sarif = to_sarif(&report_from_view(
+            &view(vec![f]),
+            "review",
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "https%3A//evil.example/x%20y"
+        );
     }
 }

@@ -28,6 +28,11 @@ pub use grant::{resolve_grants, GrantOutcome};
 /// Maximum `SKILL.md` size read host-side (1 MiB, f050).
 pub const MAX_SKILL_MD_BYTES: u64 = 1024 * 1024;
 
+/// Most YAML nodes, and most bytes of scalar text, that `SKILL.md` frontmatter may expand to once
+/// its aliases are followed. Real frontmatter is a few dozen nodes.
+const FRONTMATTER_MAX_NODES: usize = 4096;
+const FRONTMATTER_MAX_TEXT_BYTES: usize = 1024 * 1024;
+
 /// Pinned host filesystem identity of a discovered `SKILL.md` (f050). Re-verified via `fstat`
 /// against a directory-anchored `O_NOFOLLOW` descriptor on every lazy body read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1096,6 +1101,15 @@ fn load_skill(dir: &Path, skill_md: &Path, source: SkillSource) -> Result<Loaded
     let (text, file_identity) = open_skill_md_at(dir, None).map_err(|e| format!("read: {e}"))?;
     let (front, _body) = split_frontmatter(&text)
         .ok_or_else(|| "missing YAML frontmatter (`---` fences)".to_string())?;
+    // An alias costs a few bytes but deserialises into a full copy of its anchor, so bound what
+    // the frontmatter expands to before building any of it. Frontmatter the check cannot walk
+    // is refused as well: the typed parse below skips unknown keys, so it could get past a
+    // point the check stopped at and expand what was never counted.
+    bee_data::check_yaml_expansion(front, FRONTMATTER_MAX_NODES, FRONTMATTER_MAX_TEXT_BYTES)
+        .map_err(|e| match e {
+            bee_data::DataError::Parse { detail, .. } => format!("frontmatter: {detail}"),
+            other => format!("frontmatter: {other}"),
+        })?;
     let fm: Frontmatter =
         serde_yaml_ng::from_str(front).map_err(|e| format!("frontmatter: {e}"))?;
 
@@ -1286,6 +1300,13 @@ fn load_as_agent(
         })?,
         None => AgentIsolation::Inherit,
     };
+    if source == SkillSource::Project && isolation == AgentIsolation::Worktree {
+        return Err(
+            "project-local agent definitions cannot request `isolation: worktree` (host-side \
+             git worktree setup is operator-only)"
+                .into(),
+        );
+    }
     let requires: Option<AgentRequires> = fm
         .requires
         .map(serde_yaml_ng::from_value)
@@ -1421,6 +1442,50 @@ mod tests {
         let (front, body) = split_frontmatter(text).unwrap();
         assert_eq!(front, "name: x\r\n");
         assert_eq!(body, "body\r\n");
+    }
+
+    /// A YAML alias is a few bytes that deserialise into a full copy of its anchor, so a small
+    /// frontmatter block can expand without bound. It is refused before anything is built.
+    #[test]
+    fn frontmatter_alias_fan_out_is_refused() {
+        let list = |item: &str, n: usize| vec![item; n].join(", ");
+        let temp = tempfile::tempdir().unwrap();
+        // 1,000 x 1,000 x 1,000 scalars under `requires`, from under 12 KiB of frontmatter.
+        let front = format!(
+            "name: bomb\ndescription: d\nmetadata: &a [{}]\nlicense: &b [{}]\nrequires: [{}]\n",
+            list("0", 1_000),
+            list("*a", 1_000),
+            list("*b", 1_000)
+        );
+        write_skill(temp.path(), "bomb", &format!("---\n{front}---\nbody\n"));
+        // The same fan-out behind an ignored key the check cannot walk (nested past the YAML
+        // recursion limit): the typed parse would skip that key and go on to expand the rest.
+        let hidden = format!(
+            "compatibility: {}{}\n{}",
+            "[".repeat(200),
+            "]".repeat(200),
+            front.replace("bomb", "hidden")
+        );
+        write_skill(temp.path(), "hidden", &format!("---\n{hidden}---\nbody\n"));
+        write_skill(
+            temp.path(),
+            "fine",
+            "---\nname: &n fine\ndescription: *n\n---\nbody\n",
+        );
+        let reg = SkillRegistry::discover(&[temp.path().into()]);
+        assert!(reg.get("bomb").is_none());
+        assert!(reg.get("hidden").is_none());
+        for why in ["max_nodes", "recursion limit"] {
+            assert!(
+                reg.warnings().iter().any(|w| w.reason.contains(why)),
+                "expected a `{why}` warning: {:?}",
+                reg.warnings()
+            );
+        }
+        assert_eq!(
+            reg.get("fine").expect("aliases still load").description,
+            "fine"
+        );
     }
 
     #[test]
@@ -2334,6 +2399,39 @@ mod tests {
             "expected refusal warning: {:?}",
             reg.warnings()
         );
+    }
+
+    /// Worktree isolation makes the harness run `git` on the host against the repository, so a
+    /// repository-supplied agent definition cannot opt into it; an operator's own still can.
+    #[test]
+    fn project_local_agent_cannot_request_worktree_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let root = repo.join(".claude").join("skills");
+        let def = |isolation: &str| {
+            format!(
+                "---\nname: fixer\nkind: agent\ndescription: fixes\ntools: []\nturn-limit: 2\n\
+                 isolation: {isolation}\n---\nFix it.\n"
+            )
+        };
+        write_skill(&root, "fixer", &def("worktree"));
+        let md = root.join("fixer").join("SKILL.md");
+        let err = load_skill(&root.join("fixer"), &md, SkillSource::Project)
+            .expect_err("project-local worktree isolation must be refused");
+        assert!(err.contains("isolation: worktree"), "{err}");
+        let reg = SkillRegistry::discover_for_project(std::slice::from_ref(&root), Some(&repo));
+        assert!(reg.agent("fixer").is_none());
+        assert!(
+            reg.warnings()
+                .iter()
+                .any(|w| w.reason.contains("isolation: worktree")),
+            "expected refusal warning: {:?}",
+            reg.warnings()
+        );
+
+        assert!(load_skill(&root.join("fixer"), &md, SkillSource::User).is_ok());
+        write_skill(&root, "fixer", &def("inherit"));
+        assert!(load_skill(&root.join("fixer"), &md, SkillSource::Project).is_ok());
     }
 
     #[cfg(unix)]

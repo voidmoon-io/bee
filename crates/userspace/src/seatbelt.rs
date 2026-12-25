@@ -97,7 +97,7 @@ impl SeatbeltPlan {
         // Validate and collect exec rules (refuse inode pins fail-closed).
         let mut exec_paths: Vec<String> = Vec::with_capacity(compiled.exec.len());
         for rule in &compiled.exec {
-            if rule.pin_inode {
+            if rule.is_pinned() {
                 return Err(SeatbeltPlanError::InodePinUnsupported {
                     target: String::from_utf8_lossy(&rule.path).into_owned(),
                 });
@@ -376,16 +376,8 @@ mod tests {
                 prefix(b"/project", AccessMode::READ.union(AccessMode::WRITE)),
             ],
             exec: vec![
-                CompiledExec {
-                    path: b"/usr/bin/git".to_vec(),
-                    pin_inode: false,
-                    identity: None,
-                },
-                CompiledExec {
-                    path: b"/bin/cat".to_vec(),
-                    pin_inode: false,
-                    identity: None,
-                },
+                CompiledExec::by_path(b"/usr/bin/git".to_vec()),
+                CompiledExec::by_path(b"/bin/cat".to_vec()),
             ],
             net: vec![
                 CompiledNet {
@@ -491,11 +483,10 @@ mod tests {
 
         assert!(matches!(
             SeatbeltPlan::prepare(&CompiledPolicy {
-                exec: vec![CompiledExec {
-                    path: b"/bin/cat".to_vec(),
-                    pin_inode: true,
-                    identity: Some(ExecIdentity { ino: 1, dev: 2 }),
-                }],
+                exec: vec![CompiledExec::pinned(
+                    b"/bin/cat".to_vec(),
+                    ExecIdentity { ino: 1, dev: 2 },
+                )],
                 ..CompiledPolicy::default()
             }),
             Err(SeatbeltPlanError::InodePinUnsupported { .. })

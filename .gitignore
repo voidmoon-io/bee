@@ -44,3 +44,6 @@ __pycache__/
 # Local ML training virtualenv & scrubbed local corpora / embedding caches
 ml/refusal-classifier/.venv/
 ml/refusal-classifier/data/
+
+# Offline Blood verification store caches (test/models/)
+.blood/

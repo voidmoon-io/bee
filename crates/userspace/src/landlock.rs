@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use bee_common::AccessMode;
-use bee_core::{CompiledPolicy, ExecIdentity, FsPrimitive, Mode};
+use bee_core::{CompiledPolicy, ExecMatch, FsPrimitive, Mode};
 use thiserror::Error;
 
 use crate::seccomp::SeccompFilter;
@@ -211,8 +211,7 @@ pub struct LandlockFsGrant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandlockExecRule {
     pub path: PathBuf,
-    pub pin_inode: bool,
-    pub identity: Option<ExecIdentity>,
+    pub match_by: ExecMatch,
 }
 
 /// Why a [`CompiledPolicy`] cannot be faithfully enforced by Landlock + seccomp.
@@ -243,8 +242,6 @@ pub enum LandlockPlanError {
     UnsupportedRule { kind: &'static str, target: String },
     #[error("Landlock backend requires ABI v4+ for network egress rules (kernel has ABI {abi})")]
     NetworkRequiresAbiV4 { abi: u32 },
-    #[error("inode-pinned executable '{target}' has no resolved identity")]
-    UnidentifiedPin { target: String },
     #[error(
         "Landlock backend cannot enforce nested carve-out '{carved_out}' under '{parent}': \
          unprivileged mount namespaces are restricted on this host \
@@ -311,18 +308,11 @@ impl LandlockPlan {
             return Err(LandlockPlanError::NetworkRequiresAbiV4 { abi });
         }
 
-        // Validate executable pins up front (fail closed if a pin lacks an identity).
         let mut exec_allow = Vec::with_capacity(compiled.exec.len());
         for rule in &compiled.exec {
-            if rule.pin_inode && rule.identity.is_none() {
-                return Err(LandlockPlanError::UnidentifiedPin {
-                    target: display_bytes(&rule.path),
-                });
-            }
             exec_allow.push(LandlockExecRule {
                 path: PathBuf::from(OsStr::from_bytes(&rule.path)),
-                pin_inode: rule.pin_inode,
-                identity: rule.identity,
+                match_by: rule.match_by,
             });
         }
 
@@ -1218,16 +1208,7 @@ fn add_exec_rule_verified(
     // SAFETY: open returned an owned fd.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     let st = fstat_fd(fd.as_raw_fd())?;
-    if rule.pin_inode {
-        let expected = rule.identity.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "missing inode identity for pinned exec '{}'",
-                    rule.path.display()
-                ),
-            )
-        })?;
+    if let ExecMatch::Pinned(expected) = rule.match_by {
         let actual_ino = st.st_ino;
         let actual_dev = crate::resolve::kernel_dev(st.st_dev);
         if actual_ino != expected.ino || actual_dev != expected.dev {
@@ -1533,23 +1514,6 @@ mod tests {
     }
 
     #[test]
-    fn unidentified_exec_pin_fails_closed() {
-        let compiled = CompiledPolicy {
-            fs: vec![prefix(b"/tmp/work", AccessMode::READ)],
-            exec: vec![CompiledExec {
-                path: b"/bin/cat".to_vec(),
-                pin_inode: true,
-                identity: None,
-            }],
-            ..CompiledPolicy::default()
-        };
-        assert!(matches!(
-            LandlockPlan::prepare(&compiled, 4, false),
-            Err(LandlockPlanError::UnidentifiedPin { .. })
-        ));
-    }
-
-    #[test]
     fn live_landlock_enforces_fs_and_exec_allowlist_unprivileged() {
         let Some(abi) = probe_abi() else {
             eprintln!("Landlock unavailable on this kernel; skipping live test");
@@ -1617,14 +1581,13 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let exec_compiled = CompiledPolicy {
             fs: vec![prefix(ro.as_os_str().as_bytes(), AccessMode::READ)],
-            exec: vec![CompiledExec {
-                path: cat_path.as_os_str().as_bytes().to_vec(),
-                pin_inode: true,
-                identity: Some(ExecIdentity {
+            exec: vec![CompiledExec::pinned(
+                cat_path.as_os_str().as_bytes().to_vec(),
+                ExecIdentity {
                     ino: meta.ino(),
                     dev: crate::resolve::kernel_dev(meta.dev()),
-                }),
-            }],
+                },
+            )],
             ..CompiledPolicy::default()
         };
         let exec_plan = LandlockPlan::prepare(&exec_compiled, abi, false).unwrap();
@@ -1666,14 +1629,13 @@ mod tests {
         // 5. Wrong inode pin fails closed at build_ruleset_fd time.
         let bad_pin = CompiledPolicy {
             fs: vec![prefix(ro.as_os_str().as_bytes(), AccessMode::READ)],
-            exec: vec![CompiledExec {
-                path: cat_path.as_os_str().as_bytes().to_vec(),
-                pin_inode: true,
-                identity: Some(ExecIdentity {
+            exec: vec![CompiledExec::pinned(
+                cat_path.as_os_str().as_bytes().to_vec(),
+                ExecIdentity {
                     ino: meta.ino().wrapping_add(1),
                     dev: crate::resolve::kernel_dev(meta.dev()),
-                }),
-            }],
+                },
+            )],
             ..CompiledPolicy::default()
         };
         let bad_plan = LandlockPlan::prepare(&bad_pin, abi, false).unwrap();

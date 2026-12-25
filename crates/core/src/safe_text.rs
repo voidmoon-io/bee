@@ -20,6 +20,7 @@
 //!   newline lets untrusted text start a line of its own and impersonate the harness.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Sanitize multi-line untrusted text: `\n` and `\t` survive, every other control character,
 /// C1 escape, and bidi/invisible formatting character is replaced by its textual escape.
@@ -48,14 +49,19 @@ fn sanitize(s: &str, keep_whitespace: bool) -> Cow<'_, str> {
     if !s.chars().any(|c| is_dangerous(c) && !kept(c)) {
         return Cow::Borrowed(s);
     }
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().saturating_add(16));
     for c in s.chars() {
         match c {
             _ if kept(c) => out.push(c),
             _ if !is_dangerous(c) => out.push(c),
             // ASCII controls and DEL read best as the byte escape an author would type.
-            '\u{0}'..='\u{1f}' | '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
-            _ => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
+            // Write directly into `out` so escaping never allocates a temporary `String` per char.
+            '\u{0}'..='\u{1f}' | '\u{7f}' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            _ => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
         }
     }
     Cow::Owned(out)

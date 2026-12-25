@@ -473,7 +473,7 @@ fn the_compiled_exec_surface_is_bee_plus_the_granted_scanner_and_nothing_else() 
     // And both are pinned: a scanning episode that could run a *substituted* binary at either path
     // would satisfy the count above while failing the property it stands for.
     assert!(
-        compiled.exec.iter().all(|e| e.pin_inode),
+        compiled.exec.iter().all(|e| e.is_pinned()),
         "every entry must carry its inode pin"
     );
 }

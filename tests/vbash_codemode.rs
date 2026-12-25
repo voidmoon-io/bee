@@ -68,7 +68,7 @@ async fn vbash_chains_bee_tools_multiline_heredoc_edits_and_data_renderers() {
 set -e
 # 1. Discover .rs files via `glob`, query `search` for `unsafe`, store in /scratch, and render Markdown
 for path in $(glob --pattern "src/*.rs" | jq -r '.paths[]'); do
-  search --pattern "unsafe" --path "$path" | jq -c '{path: .path, count: .count}'
+  search --pattern "unsafe" --path "$path" | jq -c '{count: .count, path: .path}'
 done | tee /scratch/audit.jsonl | to md
 
 # 2. Apply a multiline edit safely via `--json - <<'EOF'` heredoc (kebab/json flags, zero quoting issues)

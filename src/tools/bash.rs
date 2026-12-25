@@ -277,10 +277,11 @@ impl Tool for Bash {
             Err(e) => return ToolResult::invalid_args("bash", e),
         };
         let (argv, spawn_cwd) = shell_argv_and_cwd(sandbox, args.command, cwd);
+        let shell = sandbox.shell_program();
         if args.background {
             return match self
                 .jobs
-                .start_in_cwd(arguments, sandbox, "sh", &argv, spawn_cwd)
+                .start_in_cwd(arguments, sandbox, shell, &argv, spawn_cwd)
             {
                 Ok(id) => ToolResult::ok(format!(
                     "Started background job {id}. job_wait {{\"id\": \"{id}\", \"timeout_secs\": N}} \
@@ -293,7 +294,7 @@ impl Tool for Bash {
         let timeout = clamped(args.timeout_secs);
         run_shell_streaming_with_pipeline(
             sandbox,
-            "sh",
+            shell,
             &argv,
             DEFAULT_OUTPUT_CAP,
             sink,

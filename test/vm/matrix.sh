@@ -31,7 +31,7 @@ if [ "${BEE_SKIP_BUILD:-0}" != 1 ]; then
   # `not compiled in` — which is a correct answer, and would sail past a case looking for a leak.
   # `vm-test` (implies `intercept`) adds the 019 interception proxy and its test-only debug probes,
   # which the `http-*` cases need; it is never part of a shipping build.
-  ( cd "$REPO" && cargo build --features concurrent,sec,vm-test --release )
+  ( cd "$REPO" && cargo build --features concurrent,sec,vm-test,acp --release )
 fi
 BIN="$REPO/target/release/bee"
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (build first)"; exit 1; }

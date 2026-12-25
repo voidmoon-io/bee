@@ -649,6 +649,19 @@ impl Sandbox {
         }
     }
 
+    /// The Landlock runtime grants system binaries, but a PATH lookup may select
+    /// a shell outside those grants (for example, in a user's Nix profile).
+    /// Keep PATH resolution for policies that explicitly selected executables.
+    pub(crate) fn shell_program(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if let Self::Landlock(l) = self {
+            if l.plan.exec_allow.is_empty() {
+                return "/bin/sh";
+            }
+        }
+        "sh"
+    }
+
     /// Whether a kernel/OS sandbox backend (eBPF, Landlock, or Seatbelt) is actively enforcing.
     pub fn is_enforced(&self) -> bool {
         !matches!(self, Sandbox::Host(_))

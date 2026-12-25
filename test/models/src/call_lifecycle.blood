@@ -1,0 +1,523 @@
+namespace bee_models
+
+/// Planted bug modes for fail-first mutation gates (`verify.breaks`), proving every
+/// protocol invariant in `src/call.rs` (FR-019..FR-025) actually catches regressions.
+@derive(Copy, Eq, Ord, Hash)
+enum Bug {
+    None,
+    AllowDoubleRetry,
+    RetryOnAlreadyHeld,
+    SkipDeniedEvidence,
+    DrainProxyBeforeEscalate,
+    RetryAfterDeadline,
+    MixAbandonedRetryResult,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum Phase {
+    Init,
+    OpenAttempt1,
+    AfterAttempt1,
+    AfterKernelEscalate,
+    OpenKernelRetry,
+    ClosedAfterAttempt1,
+    AfterProxyEscalate,
+    OpenProxyRetry,
+    Draining,
+    Done,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct State {
+    phase: Phase,
+    open_calls: u8,
+    attempts_run: u8,
+    retries_started: u8,
+    retried: bool,
+    timed_out: bool,
+    terminated: bool,
+    budget_left: bool,
+    kernel_denied: bool,
+    proxy_refused: bool,
+    standing_result: u8,
+    standing_audit: u8,
+    denied_evidence_saved: bool,
+    proxy_audit_drained: bool,
+    escalated_with_proxy_audit: bool,
+    retried_without_grant: bool,
+    retried_after_deadline: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum Action {
+    BeginAttempt1,
+    Attempt1OkBudgetLeft,
+    Attempt1OkBudgetExhausted,
+    Attempt1KernelDeniedBudgetLeft,
+    Attempt1KernelDeniedBudgetExhausted,
+    Attempt1TimedOut,
+    KernelEscalateGranted,
+    KernelEscalateAlreadyHeld,
+    KernelEscalateRefused,
+    KernelEscalateTerminated,
+    StartKernelRetry,
+    SkipKernelRetry,
+    KernelRetryOk,
+    KernelRetryTimedOut,
+    EndCallClean,
+    EndCallProxyRefused,
+    ProxyEscalateGranted,
+    ProxyEscalateAlreadyHeld,
+    ProxyEscalateRefused,
+    ProxyEscalateTerminated,
+    StartProxyRetry,
+    SkipProxyRetry,
+    ProxyRetryOk,
+    ProxyRetryTimedOut,
+    DrainAudits,
+    Finished,
+}
+
+@derive(Copy)
+struct CallLifecycle {
+    bug: Bug,
+}
+
+fn initial_state() -> State {
+    State {
+        phase: .Init,
+        open_calls: 0u8,
+        attempts_run: 0u8,
+        retries_started: 0u8,
+        retried: false,
+        timed_out: false,
+        terminated: false,
+        budget_left: true,
+        kernel_denied: false,
+        proxy_refused: false,
+        standing_result: 0u8,
+        standing_audit: 0u8,
+        denied_evidence_saved: false,
+        proxy_audit_drained: false,
+        escalated_with_proxy_audit: false,
+        retried_without_grant: false,
+        retried_after_deadline: false,
+    }
+}
+
+fn step_model(m: CallLifecycle, s: State, a: Action) -> Option<State> {
+    let n = s
+    match (s.phase, a) {
+        (Phase.Init, Action.BeginAttempt1) => {
+            n.phase = .OpenAttempt1
+            n.open_calls = s.open_calls + 1u8
+            .Some(n)
+        }
+        (Phase.OpenAttempt1, Action.Attempt1OkBudgetLeft) => {
+            n.phase = .AfterAttempt1
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 1u8
+            n.standing_audit = 1u8
+            n.budget_left = true
+            n.kernel_denied = false
+            if m.bug == Bug.DrainProxyBeforeEscalate {
+                n.proxy_audit_drained = true
+            }
+            .Some(n)
+        }
+        (Phase.OpenAttempt1, Action.Attempt1OkBudgetExhausted) => {
+            n.phase = .AfterAttempt1
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 1u8
+            n.standing_audit = 1u8
+            n.budget_left = false
+            n.kernel_denied = false
+            .Some(n)
+        }
+        (Phase.OpenAttempt1, Action.Attempt1KernelDeniedBudgetLeft) => {
+            n.phase = .AfterAttempt1
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 1u8
+            n.standing_audit = 1u8
+            n.budget_left = true
+            n.kernel_denied = true
+            if m.bug == Bug.DrainProxyBeforeEscalate {
+                n.proxy_audit_drained = true
+            }
+            .Some(n)
+        }
+        (Phase.OpenAttempt1, Action.Attempt1KernelDeniedBudgetExhausted) => {
+            n.phase = .AfterAttempt1
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 1u8
+            n.standing_audit = 1u8
+            n.budget_left = false
+            n.kernel_denied = true
+            .Some(n)
+        }
+        (Phase.OpenAttempt1, Action.Attempt1TimedOut) => {
+            n.phase = .AfterAttempt1
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 1u8
+            n.standing_audit = 1u8
+            n.timed_out = true
+            n.budget_left = false
+            n.kernel_denied = false
+            .Some(n)
+        }
+
+        // Step 4: reactive kernel-denial escalation inside the same open call.
+        (Phase.AfterAttempt1, Action.KernelEscalateGranted) => {
+            if !s.kernel_denied { return .None }
+            n.phase = .AfterKernelEscalate
+            if s.proxy_audit_drained {
+                n.escalated_with_proxy_audit = true
+            }
+            .Some(n)
+        }
+        (Phase.AfterAttempt1, Action.KernelEscalateAlreadyHeld) => {
+            if !s.kernel_denied { return .None }
+            if s.proxy_audit_drained {
+                n.escalated_with_proxy_audit = true
+            }
+            if m.bug == Bug.RetryOnAlreadyHeld && s.budget_left {
+                n.phase = .OpenKernelRetry
+                n.retries_started = s.retries_started + 1u8
+                n.retried_without_grant = true
+                return .Some(n)
+            }
+            n.phase = .AfterKernelEscalate
+            n.kernel_denied = false
+            .Some(n)
+        }
+        (Phase.AfterAttempt1, Action.KernelEscalateRefused) => {
+            if !s.kernel_denied { return .None }
+            if s.proxy_audit_drained {
+                n.escalated_with_proxy_audit = true
+            }
+            n.phase = .AfterKernelEscalate
+            n.kernel_denied = false
+            .Some(n)
+        }
+        (Phase.AfterAttempt1, Action.KernelEscalateTerminated) => {
+            if !s.kernel_denied { return .None }
+            if s.proxy_audit_drained {
+                n.escalated_with_proxy_audit = true
+            }
+            n.phase = .AfterKernelEscalate
+            n.terminated = true
+            n.kernel_denied = false
+            .Some(n)
+        }
+        (Phase.AfterAttempt1, Action.SkipKernelRetry) => {
+            if s.kernel_denied { return .None }
+            n.phase = .AfterKernelEscalate
+            .Some(n)
+        }
+
+        // Start or skip the in-call kernel retry.
+        (Phase.AfterKernelEscalate, Action.StartKernelRetry) => {
+            if !s.kernel_denied || s.terminated { return .None }
+            if !s.budget_left && m.bug != Bug.RetryAfterDeadline { return .None }
+            if !s.budget_left {
+                n.retried_after_deadline = true
+            }
+            n.phase = .OpenKernelRetry
+            n.retries_started = s.retries_started + 1u8
+            .Some(n)
+        }
+        (Phase.AfterKernelEscalate, Action.SkipKernelRetry) => {
+            if s.kernel_denied && !s.terminated && s.budget_left { return .None }
+            n.phase = .OpenKernelRetry
+            .Some(n)
+        }
+
+        // Complete kernel retry (or close call when no retry was started).
+        (Phase.OpenKernelRetry, Action.KernelRetryOk) => {
+            if s.retries_started == 0u8 { return .None }
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 2u8
+            n.standing_audit = 2u8
+            if m.bug != Bug.SkipDeniedEvidence {
+                n.denied_evidence_saved = true
+            }
+            n.retried = true
+            n.kernel_denied = false
+            n.phase = .ClosedAfterAttempt1
+            n.open_calls = s.open_calls - 1u8
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.OpenKernelRetry, Action.KernelRetryTimedOut) => {
+            if s.retries_started == 0u8 { return .None }
+            // FR-025: abandoned retry does NOT replace attempt 1's standing result/audit.
+            n.attempts_run = s.attempts_run + 1u8
+            n.timed_out = true
+            n.budget_left = false
+            if m.bug == Bug.MixAbandonedRetryResult {
+                n.standing_result = 2u8
+            }
+            n.kernel_denied = false
+            n.phase = .ClosedAfterAttempt1
+            n.open_calls = s.open_calls - 1u8
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.OpenKernelRetry, Action.EndCallClean) => {
+            if s.retries_started > 0u8 && m.bug != Bug.AllowDoubleRetry { return .None }
+            n.phase = .ClosedAfterAttempt1
+            n.open_calls = s.open_calls - 1u8
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.OpenKernelRetry, Action.EndCallProxyRefused) => {
+            if s.retries_started > 0u8 && m.bug != Bug.AllowDoubleRetry { return .None }
+            n.phase = .ClosedAfterAttempt1
+            n.open_calls = s.open_calls - 1u8
+            n.proxy_refused = true
+            .Some(n)
+        }
+
+        // Step 6: proxy-refusal escalation in a fresh call (only if no retry spent, not terminated, not timed out).
+        (Phase.ClosedAfterAttempt1, Action.ProxyEscalateGranted) => {
+            let blocked = (s.retried && m.bug != Bug.AllowDoubleRetry) || s.terminated || s.timed_out || !s.proxy_refused
+            if blocked { return .None }
+            if s.proxy_audit_drained {
+                n.escalated_with_proxy_audit = true
+            }
+            n.phase = .AfterProxyEscalate
+            .Some(n)
+        }
+        (Phase.ClosedAfterAttempt1, Action.ProxyEscalateAlreadyHeld) => {
+            let blocked = (s.retried && m.bug != Bug.AllowDoubleRetry) || s.terminated || s.timed_out || !s.proxy_refused
+            if blocked { return .None }
+            n.phase = .Draining
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.ClosedAfterAttempt1, Action.ProxyEscalateRefused) => {
+            let blocked = (s.retried && m.bug != Bug.AllowDoubleRetry) || s.terminated || s.timed_out || !s.proxy_refused
+            if blocked { return .None }
+            n.phase = .Draining
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.ClosedAfterAttempt1, Action.ProxyEscalateTerminated) => {
+            let blocked = (s.retried && m.bug != Bug.AllowDoubleRetry) || s.terminated || s.timed_out || !s.proxy_refused
+            if blocked { return .None }
+            n.terminated = true
+            n.phase = .Draining
+            n.proxy_refused = false
+            .Some(n)
+        }
+        (Phase.ClosedAfterAttempt1, Action.SkipProxyRetry) => {
+            let can_escalate = (!s.retried || m.bug == Bug.AllowDoubleRetry) && !s.terminated && !s.timed_out && s.proxy_refused
+            if can_escalate { return .None }
+            n.phase = .Draining
+            .Some(n)
+        }
+
+        (Phase.AfterProxyEscalate, Action.StartProxyRetry) => {
+            if !s.budget_left { return .None }
+            n.phase = .OpenProxyRetry
+            n.open_calls = s.open_calls + 1u8
+            n.retries_started = s.retries_started + 1u8
+            .Some(n)
+        }
+        (Phase.AfterProxyEscalate, Action.SkipProxyRetry) => {
+            if s.budget_left { return .None }
+            n.phase = .Draining
+            .Some(n)
+        }
+
+        (Phase.OpenProxyRetry, Action.ProxyRetryOk) => {
+            n.attempts_run = s.attempts_run + 1u8
+            n.standing_result = 2u8
+            n.standing_audit = 2u8
+            if m.bug != Bug.SkipDeniedEvidence {
+                n.denied_evidence_saved = true
+            }
+            n.retried = true
+            n.open_calls = s.open_calls - 1u8
+            n.phase = .Draining
+            .Some(n)
+        }
+        (Phase.OpenProxyRetry, Action.ProxyRetryTimedOut) => {
+            n.attempts_run = s.attempts_run + 1u8
+            n.timed_out = true
+            n.budget_left = false
+            n.open_calls = s.open_calls - 1u8
+            n.phase = .Draining
+            .Some(n)
+        }
+
+        // Step 7: drain proxy-scope audit + late tool audit, then Done.
+        (Phase.Draining, Action.DrainAudits) => {
+            n.proxy_audit_drained = true
+            n.phase = .Done
+            .Some(n)
+        }
+        (Phase.Done, Action.Finished) => .Some(s),
+        _ => .None,
+    }
+}
+
+impl verify.Named<Action> for CallLifecycle {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            Action.BeginAttempt1 => "begin_attempt_1",
+            Action.Attempt1OkBudgetLeft => "attempt1_ok_budget",
+            Action.Attempt1OkBudgetExhausted => "attempt1_ok_exhausted",
+            Action.Attempt1KernelDeniedBudgetLeft => "attempt1_kernel_denied_budget",
+            Action.Attempt1KernelDeniedBudgetExhausted => "attempt1_kernel_denied_exhausted",
+            Action.Attempt1TimedOut => "attempt1_timed_out",
+            Action.KernelEscalateGranted => "kernel_escalate_granted",
+            Action.KernelEscalateAlreadyHeld => "kernel_escalate_already_held",
+            Action.KernelEscalateRefused => "kernel_escalate_refused",
+            Action.KernelEscalateTerminated => "kernel_escalate_terminated",
+            Action.StartKernelRetry => "start_kernel_retry",
+            Action.SkipKernelRetry => "skip_kernel_retry",
+            Action.KernelRetryOk => "kernel_retry_ok",
+            Action.KernelRetryTimedOut => "kernel_retry_timed_out",
+            Action.EndCallClean => "end_call_clean",
+            Action.EndCallProxyRefused => "end_call_proxy_refused",
+            Action.ProxyEscalateGranted => "proxy_escalate_granted",
+            Action.ProxyEscalateAlreadyHeld => "proxy_escalate_already_held",
+            Action.ProxyEscalateRefused => "proxy_escalate_refused",
+            Action.ProxyEscalateTerminated => "proxy_escalate_terminated",
+            Action.StartProxyRetry => "start_proxy_retry",
+            Action.SkipProxyRetry => "skip_proxy_retry",
+            Action.ProxyRetryOk => "proxy_retry_ok",
+            Action.ProxyRetryTimedOut => "proxy_retry_timed_out",
+            Action.DrainAudits => "drain_audits",
+            Action.Finished => "finished",
+        }
+    }
+}
+
+fn push_if_enabled(m: CallLifecycle, s: State, a: Action, mut out: Vec<Action>) {
+    if step_model(m, s, a) is .Some(_) {
+        out.push(a)
+    }
+}
+
+impl verify.Model<State, Action> for CallLifecycle {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Action>) {
+        push_if_enabled(m, s, .BeginAttempt1, mut out)
+        push_if_enabled(m, s, .Attempt1OkBudgetLeft, mut out)
+        push_if_enabled(m, s, .Attempt1OkBudgetExhausted, mut out)
+        push_if_enabled(m, s, .Attempt1KernelDeniedBudgetLeft, mut out)
+        push_if_enabled(m, s, .Attempt1KernelDeniedBudgetExhausted, mut out)
+        push_if_enabled(m, s, .Attempt1TimedOut, mut out)
+        push_if_enabled(m, s, .KernelEscalateGranted, mut out)
+        push_if_enabled(m, s, .KernelEscalateAlreadyHeld, mut out)
+        push_if_enabled(m, s, .KernelEscalateRefused, mut out)
+        push_if_enabled(m, s, .KernelEscalateTerminated, mut out)
+        push_if_enabled(m, s, .StartKernelRetry, mut out)
+        push_if_enabled(m, s, .SkipKernelRetry, mut out)
+        push_if_enabled(m, s, .KernelRetryOk, mut out)
+        push_if_enabled(m, s, .KernelRetryTimedOut, mut out)
+        push_if_enabled(m, s, .EndCallClean, mut out)
+        push_if_enabled(m, s, .EndCallProxyRefused, mut out)
+        push_if_enabled(m, s, .ProxyEscalateGranted, mut out)
+        push_if_enabled(m, s, .ProxyEscalateAlreadyHeld, mut out)
+        push_if_enabled(m, s, .ProxyEscalateRefused, mut out)
+        push_if_enabled(m, s, .ProxyEscalateTerminated, mut out)
+        push_if_enabled(m, s, .StartProxyRetry, mut out)
+        push_if_enabled(m, s, .SkipProxyRetry, mut out)
+        push_if_enabled(m, s, .ProxyRetryOk, mut out)
+        push_if_enabled(m, s, .ProxyRetryTimedOut, mut out)
+        push_if_enabled(m, s, .DrainAudits, mut out)
+        push_if_enabled(m, s, .Finished, mut out)
+    }
+
+    fn step(m: Self, s: State, a: Action) -> Option<State> {
+        step_model(m, s, a)
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.attempts_run > 2u8 || s.retries_started > 1u8 {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-019 at most one retry")))
+        }
+        if s.retried_without_grant {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-020 retry only on widening grant")))
+        }
+        if s.retried && !s.denied_evidence_saved {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-021 denied evidence preserved")))
+        }
+        if s.escalated_with_proxy_audit {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-022 proxy audit never drives escalation")))
+        }
+        if s.retried_after_deadline {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-024 shared deadline respected")))
+        }
+        if s.standing_result != s.standing_audit {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("FR-025 result and audit from one attempt")))
+        }
+        if s.open_calls > 1u8 || (s.phase == Phase.Done && s.open_calls != 0u8) {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("balanced begin_call/end_call")))
+        }
+        if s.phase == Phase.Done && !s.proxy_audit_drained {
+            broken.push(verify.FailureId.invariant("call_lifecycle", .Custom("proxy audit drained before done")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Pred {
+    IsDone,
+}
+
+@derive(Copy, Eq)
+enum NoFairness {
+    Unused,
+}
+
+impl verify.Temporal<State, Action, Pred, NoFairness> for CallLifecycle {
+    fn holds(_m: Self, p: Pred, s: State) -> bool {
+        match p {
+            Pred.IsDone => s.phase == Phase.Done,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut _fair: Vec<verify.Fairness<NoFairness>>) {
+        props.push(verify.Property.Eventually { pred: Pred.IsDone })
+        props.push(verify.Property.EventuallyAlways { pred: Pred.IsDone })
+    }
+}
+
+test "call lifecycle satisfies all safety invariants and terminates cleanly" {
+    let sp = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .None })
+    let space = sp.explore(.{ name: "call_lifecycle", deadlock: true })
+    // Guard against a vacuously empty or collapsed state graph.
+    assert space.states_len() >= 25u64
+    sp.liveness(space, .{ name: "call_lifecycle" })
+}
+
+test "mutation gate catches every planted call-lifecycle protocol violation" {
+    let double_retry = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .AllowDoubleRetry })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+    let already_held = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .RetryOnAlreadyHeld })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+    let missing_evidence = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .SkipDeniedEvidence })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+    let early_proxy_drain = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .DrainProxyBeforeEscalate })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+    let past_deadline = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .RetryAfterDeadline })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+    let mixed_retry = verify.spec<CallLifecycle, State, Action>(CallLifecycle { bug: .MixAbandonedRetryResult })
+        .try_explore(.{ name: "call_lifecycle", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("allow_double_retry", double_retry, .{ kind: .Some(.Custom("FR-019 at most one retry")) }),
+        verify.breaks("retry_on_already_held", already_held, .{ kind: .Some(.Custom("FR-020 retry only on widening grant")) }),
+        verify.breaks("skip_denied_evidence", missing_evidence, .{ kind: .Some(.Custom("FR-021 denied evidence preserved")) }),
+        verify.breaks("drain_proxy_before_escalate", early_proxy_drain, .{ kind: .Some(.Custom("FR-022 proxy audit never drives escalation")) }),
+        verify.breaks("retry_after_deadline", past_deadline, .{ kind: .Some(.Custom("FR-024 shared deadline respected")) }),
+        verify.breaks("mix_abandoned_retry_result", mixed_retry, .{ kind: .Some(.Custom("FR-025 result and audit from one attempt")) }),
+    ])
+}

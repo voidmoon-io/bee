@@ -217,7 +217,7 @@ astgrep-ruby = ["astgrep", "ast-grep-language/tree-sitter-ruby"]
 gitlog = ["dep:gix"]
 # Commit-pinned source tools share the Git engine and durable evidence store.
 source = ["gitlog", "findings"]
-repro = ["source", "dep:tempfile"]
+repro = ["source"]
 # CVSS scoring (US4).
 cvss = ["dep:cvss"]
 # External scanner adapters + the SARIF normaliser. Implies `findings` because normalised scanner
@@ -297,7 +297,7 @@ test-support = []
 [dependencies]
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"] }
 getrandom = { version = "0.3", optional = true }
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 bee-core = { workspace = true }
 bee-data = { workspace = true }
 # Time zones for wakeups; `time` has none. Already in the tree through jaq.
@@ -472,7 +472,6 @@ bee-common = { workspace = true }
 # 019 SC-007: the interception latency bench (benches/intercept_latency.rs).
 criterion = { workspace = true, features = ["async_tokio"] }
 tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3"
 proptest = { workspace = true }
 # Pinned frame snapshots for the TUI (008-grid-tui, research D12).
 insta = "1"

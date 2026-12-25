@@ -1,0 +1,445 @@
+namespace bee_models
+
+/// Planted bugs for fail-first mutation gates (`verify.breaks`) over `bee`'s durable-session
+/// commit gate, activation fencing, receipt publication gate, and recovery policies
+/// (`src/session/durable/mod.rs` and `src/session/durable/types.rs`).
+@derive(Copy, Eq, Ord, Hash)
+enum DurableBug {
+    None,
+    ReleaseBeforeCommit,
+    AllowStaleCommit,
+    ReplayNeverReplay,
+    UnboundedRetrySafe,
+    ReconcileRedispatches,
+    CompleteWithoutReceipt,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum RecoveryPolicy {
+    NeverReplay,
+    RetrySafe,
+    Reconcile,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum OpPhase {
+    Ready,
+    Running,
+    Recovering,
+    Unresolved,
+    Publishing,
+    Completed,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum WriterMode {
+    Inactive,
+    Active,
+    Suspended,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum PendingCommit {
+    None,
+    Dispatch,
+    PublishReceipt,
+    Complete,
+    MarkUnresolved,
+    StartRecovering,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct DurableState {
+    policy: RecoveryPolicy,
+    // Authoritative SQLite disk state.
+    disk_owner: u8,
+    disk_rev: u8,
+    disk_phase: OpPhase,
+    disk_attempts: u8,
+    disk_receipt_published: bool,
+    // Active host writer state.
+    writer_act: u8,
+    writer_mode: WriterMode,
+    pending: PendingCommit,
+    // One earlier stale writer kept around to test activation fencing.
+    stale_act: u8,
+    // Side-effect and violation monitors.
+    dispatches_released: u8,
+    effect_released_uncommitted: bool,
+    stale_commit_succeeded: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum DurableAction {
+    Activate,
+    ProposeDispatch,
+    CommitOk,
+    CommitFail,
+    StaleWriterAttemptCommit,
+    OpFinishedBeginPublish,
+    PublishCommittedComplete,
+    ReconcileProbeSucceeded,
+    ReconcileProbeInconclusive,
+    CrashAndReopen,
+    Settled,
+}
+
+@derive(Copy)
+struct DurableRecovery {
+    policy: RecoveryPolicy,
+    bug: DurableBug,
+}
+
+fn durable_init(policy: RecoveryPolicy) -> DurableState {
+    DurableState {
+        policy,
+        disk_owner: 1u8,
+        disk_rev: 0u8,
+        disk_phase: .Ready,
+        disk_attempts: 0u8,
+        disk_receipt_published: false,
+        writer_act: 1u8,
+        writer_mode: .Inactive,
+        pending: .None,
+        stale_act: 0u8,
+        dispatches_released: 0u8,
+        effect_released_uncommitted: false,
+        stale_commit_succeeded: false,
+    }
+}
+
+fn is_terminal(p: OpPhase) -> bool {
+    p == OpPhase.Completed || p == OpPhase.Unresolved
+}
+
+fn durable_step(m: DurableRecovery, s: DurableState, a: DurableAction) -> Option<DurableState> {
+    let n = s
+    match a {
+        DurableAction.Activate => {
+            if s.writer_mode != WriterMode.Inactive || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase == OpPhase.Running {
+                // Crashed mid-flight: recovery policy decides whether to probe, retry, or halt.
+                match s.policy {
+                    RecoveryPolicy.NeverReplay => {
+                        if m.bug == DurableBug.ReplayNeverReplay {
+                            n.pending = .Dispatch
+                            n.writer_mode = .Active
+                            return .Some(n)
+                        }
+                        n.pending = .MarkUnresolved
+                        n.writer_mode = .Active
+                        .Some(n)
+                    }
+                    RecoveryPolicy.RetrySafe => {
+                        let within_limit = s.disk_attempts < 2u8 || m.bug == DurableBug.UnboundedRetrySafe
+                        if within_limit {
+                            n.pending = .Dispatch
+                        } else {
+                            n.pending = .MarkUnresolved
+                        }
+                        n.writer_mode = .Active
+                        .Some(n)
+                    }
+                    RecoveryPolicy.Reconcile => {
+                        if m.bug == DurableBug.ReconcileRedispatches {
+                            n.pending = .Dispatch
+                        } else {
+                            n.pending = .StartRecovering
+                        }
+                        n.writer_mode = .Active
+                        .Some(n)
+                    }
+                }
+            } else if s.disk_phase == OpPhase.Publishing {
+                // Crashed while publishing a receipt: resume publication idempotently without redispatch.
+                n.pending = .Complete
+                n.writer_mode = .Active
+                .Some(n)
+            } else {
+                n.writer_mode = .Active
+                .Some(n)
+            }
+        }
+
+        DurableAction.ProposeDispatch => {
+            if s.writer_mode != WriterMode.Active || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase != OpPhase.Ready {
+                return .None
+            }
+            n.pending = .Dispatch
+            if m.bug == DurableBug.ReleaseBeforeCommit {
+                // Bug: releasing the external side effect before the Persist commit is acknowledged.
+                n.dispatches_released = s.dispatches_released + 1u8
+                n.effect_released_uncommitted = true
+            }
+            .Some(n)
+        }
+
+        DurableAction.CommitOk => {
+            if s.pending == PendingCommit.None || s.writer_mode == WriterMode.Suspended {
+                return .None
+            }
+            if s.writer_act != s.disk_owner {
+                return .None
+            }
+            n.disk_rev = s.disk_rev + 1u8
+            n.pending = .None
+            match s.pending {
+                PendingCommit.Dispatch => {
+                    n.disk_phase = .Running
+                    n.disk_attempts = s.disk_attempts + 1u8
+                    if m.bug != DurableBug.ReleaseBeforeCommit {
+                        n.dispatches_released = s.dispatches_released + 1u8
+                    }
+                    .Some(n)
+                }
+                PendingCommit.StartRecovering => {
+                    n.disk_phase = .Recovering
+                    .Some(n)
+                }
+                PendingCommit.PublishReceipt => {
+                    n.disk_phase = .Publishing
+                    n.disk_receipt_published = true
+                    .Some(n)
+                }
+                PendingCommit.Complete => {
+                    n.disk_phase = .Completed
+                    if s.disk_phase == OpPhase.Publishing {
+                        n.disk_receipt_published = true
+                    }
+                    .Some(n)
+                }
+                PendingCommit.MarkUnresolved => {
+                    n.disk_phase = .Unresolved
+                    .Some(n)
+                }
+                PendingCommit.None => .None,
+            }
+        }
+
+        DurableAction.CommitFail => {
+            if s.pending == PendingCommit.None || s.writer_mode == WriterMode.Suspended {
+                return .None
+            }
+            // Failed or uncertain storage commit suspends the writer and discards the proposal.
+            n.pending = .None
+            n.writer_mode = .Suspended
+            .Some(n)
+        }
+
+        DurableAction.StaleWriterAttemptCommit => {
+            if s.stale_act == 0u8 || s.stale_act >= s.disk_owner {
+                return .None
+            }
+            if m.bug == DurableBug.AllowStaleCommit {
+                n.disk_rev = s.disk_rev + 1u8
+                n.stale_commit_succeeded = true
+                return .Some(n)
+            }
+            // Fenced: SQLite checks `owner == activation` and returns `StoreError::Stale`.
+            .None
+        }
+
+        DurableAction.OpFinishedBeginPublish => {
+            if s.writer_mode != WriterMode.Active || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase != OpPhase.Running {
+                return .None
+            }
+            if m.bug == DurableBug.CompleteWithoutReceipt {
+                n.pending = .Complete
+            } else {
+                n.pending = .PublishReceipt
+            }
+            .Some(n)
+        }
+
+        DurableAction.PublishCommittedComplete => {
+            if s.writer_mode != WriterMode.Active || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase != OpPhase.Publishing {
+                return .None
+            }
+            n.pending = .Complete
+            .Some(n)
+        }
+
+        DurableAction.ReconcileProbeSucceeded => {
+            if s.writer_mode != WriterMode.Active || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase != OpPhase.Recovering {
+                return .None
+            }
+            n.pending = .PublishReceipt
+            .Some(n)
+        }
+
+        DurableAction.ReconcileProbeInconclusive => {
+            if s.writer_mode != WriterMode.Active || s.pending != PendingCommit.None {
+                return .None
+            }
+            if s.disk_phase != OpPhase.Recovering {
+                return .None
+            }
+            n.pending = .MarkUnresolved
+            .Some(n)
+        }
+
+        DurableAction.CrashAndReopen => {
+            // Bound total activations to keep the model finite while allowing up to 3 reopens.
+            if s.disk_owner >= 4u8 {
+                return .None
+            }
+            // Do not crash-loop endlessly once already cleanly terminal with no pending commit.
+            if is_terminal(s.disk_phase) && s.pending == PendingCommit.None && s.writer_mode != WriterMode.Suspended {
+                return .None
+            }
+            let next_act = s.disk_owner + 1u8
+            n.stale_act = s.writer_act
+            n.disk_owner = next_act
+            n.writer_act = next_act
+            n.writer_mode = .Inactive
+            n.pending = .None
+            .Some(n)
+        }
+
+        DurableAction.Settled => {
+            if is_terminal(s.disk_phase) && s.pending == PendingCommit.None && s.writer_mode == WriterMode.Active {
+                .Some(s)
+            } else if s.disk_owner >= 4u8 && s.writer_mode == WriterMode.Suspended {
+                // Finite crash bound reached while suspended.
+                .Some(s)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+impl verify.Named<DurableAction> for DurableRecovery {
+    fn action_name(_m: Self, a: DurableAction) -> str {
+        match a {
+            DurableAction.Activate => "activate",
+            DurableAction.ProposeDispatch => "propose_dispatch",
+            DurableAction.CommitOk => "commit_ok",
+            DurableAction.CommitFail => "commit_fail",
+            DurableAction.StaleWriterAttemptCommit => "stale_writer_attempt_commit",
+            DurableAction.OpFinishedBeginPublish => "op_finished_begin_publish",
+            DurableAction.PublishCommittedComplete => "publish_committed_complete",
+            DurableAction.ReconcileProbeSucceeded => "reconcile_probe_succeeded",
+            DurableAction.ReconcileProbeInconclusive => "reconcile_probe_inconclusive",
+            DurableAction.CrashAndReopen => "crash_and_reopen",
+            DurableAction.Settled => "settled",
+        }
+    }
+}
+
+fn push_durable_if_enabled(m: DurableRecovery, s: DurableState, a: DurableAction, mut out: Vec<DurableAction>) {
+    if durable_step(m, s, a) is .Some(_) {
+        out.push(a)
+    }
+}
+
+impl verify.Model<DurableState, DurableAction> for DurableRecovery {
+    fn init(m: Self, mut out: Vec<DurableState>) {
+        out.push(durable_init(m.policy))
+    }
+
+    fn actions(m: Self, s: DurableState, mut out: Vec<DurableAction>) {
+        push_durable_if_enabled(m, s, .Activate, mut out)
+        push_durable_if_enabled(m, s, .ProposeDispatch, mut out)
+        push_durable_if_enabled(m, s, .CommitOk, mut out)
+        push_durable_if_enabled(m, s, .CommitFail, mut out)
+        push_durable_if_enabled(m, s, .StaleWriterAttemptCommit, mut out)
+        push_durable_if_enabled(m, s, .OpFinishedBeginPublish, mut out)
+        push_durable_if_enabled(m, s, .PublishCommittedComplete, mut out)
+        push_durable_if_enabled(m, s, .ReconcileProbeSucceeded, mut out)
+        push_durable_if_enabled(m, s, .ReconcileProbeInconclusive, mut out)
+        push_durable_if_enabled(m, s, .CrashAndReopen, mut out)
+        push_durable_if_enabled(m, s, .Settled, mut out)
+    }
+
+    fn step(m: Self, s: DurableState, a: DurableAction) -> Option<DurableState> {
+        durable_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: DurableState, mut broken: Vec<verify.FailureId>) {
+        if s.effect_released_uncommitted {
+            broken.push(verify.FailureId.invariant("durable", .Custom("no effect before commit")))
+        }
+        if s.stale_commit_succeeded {
+            broken.push(verify.FailureId.invariant("durable", .Custom("stale activation fenced")))
+        }
+        if s.policy == RecoveryPolicy.NeverReplay && s.dispatches_released > 1u8 {
+            broken.push(verify.FailureId.invariant("durable", .Custom("never_replay at most once")))
+        }
+        if s.policy == RecoveryPolicy.RetrySafe && s.dispatches_released > 2u8 {
+            broken.push(verify.FailureId.invariant("durable", .Custom("retry_safe bounded attempts")))
+        }
+        if s.policy == RecoveryPolicy.Reconcile && s.dispatches_released > 1u8 {
+            broken.push(verify.FailureId.invariant("durable", .Custom("reconcile never redispatches")))
+        }
+        if s.disk_phase == OpPhase.Completed && !s.disk_receipt_published {
+            broken.push(verify.FailureId.invariant("durable", .Custom("receipt published before complete")))
+        }
+    }
+}
+
+test "durable recovery satisfies all safety invariants across every recovery policy" {
+    for policy in [RecoveryPolicy.NeverReplay, RecoveryPolicy.RetrySafe, RecoveryPolicy.Reconcile] {
+        let sp = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+            policy,
+            bug: .None,
+        })
+        let space = sp.explore(.{ name: "durable", deadlock: true })
+        assert space.states_len() >= 20u64
+    }
+}
+
+test "durable recovery mutation gate catches every planted protocol violation" {
+    let early_effect = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .NeverReplay,
+        bug: .ReleaseBeforeCommit,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    let stale_write = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .NeverReplay,
+        bug: .AllowStaleCommit,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    let bad_replay = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .NeverReplay,
+        bug: .ReplayNeverReplay,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    let unbounded_retry = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .RetrySafe,
+        bug: .UnboundedRetrySafe,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    let reconcile_dup = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .Reconcile,
+        bug: .ReconcileRedispatches,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    let skip_receipt = verify.spec<DurableRecovery, DurableState, DurableAction>(DurableRecovery {
+        policy: .NeverReplay,
+        bug: .CompleteWithoutReceipt,
+    }).try_explore(.{ name: "durable", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("release_before_commit", early_effect, .{ kind: .Some(.Custom("no effect before commit")) }),
+        verify.breaks("allow_stale_commit", stale_write, .{ kind: .Some(.Custom("stale activation fenced")) }),
+        verify.breaks("replay_never_replay", bad_replay, .{ kind: .Some(.Custom("never_replay at most once")) }),
+        verify.breaks("unbounded_retry_safe", unbounded_retry, .{ kind: .Some(.Custom("retry_safe bounded attempts")) }),
+        verify.breaks("reconcile_redispatches", reconcile_dup, .{ kind: .Some(.Custom("reconcile never redispatches")) }),
+        verify.breaks("complete_without_receipt", skip_receipt, .{ kind: .Some(.Custom("receipt published before complete")) }),
+    ])
+}

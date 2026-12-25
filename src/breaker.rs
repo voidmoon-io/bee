@@ -23,13 +23,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::call::CallOutcome;
+use crate::clock::{SharedClock, SystemClock};
 use crate::metrics::Recorder;
 use crate::provider::{Conversation, Message, Model, ToolCall, Usage};
 use crate::spend::SpendCap;
@@ -87,6 +88,34 @@ pub struct BreakerConfig {
     pub max_trips: Option<u32>,
 }
 
+/// Refinement newtype guaranteeing `value >= 2` (for oscillation-cycle counts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MinTwoU32(NonZeroU32);
+
+impl MinTwoU32 {
+    pub fn new(value: u32) -> Option<Self> {
+        (value >= 2).then(|| Self(NonZeroU32::new(value).expect("value >= 2 is non-zero")))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Refinement newtype guaranteeing `value.is_finite() && value > 0.0` (for USD spend limits).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct PositiveFiniteF64(f64);
+
+impl PositiveFiniteF64 {
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && value > 0.0).then_some(Self(value))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
 impl BreakerConfig {
     pub fn merge(self, over: BreakerConfig) -> BreakerConfig {
         BreakerConfig {
@@ -103,58 +132,58 @@ impl BreakerConfig {
     }
 
     pub fn resolve(&self) -> Result<ResolvedBreaker, String> {
-        let r = ResolvedBreaker {
-            enabled: self.enabled.unwrap_or(true),
-            failing_streak: self.failing_streak.unwrap_or(DEFAULT_FAILING_STREAK),
-            denial_streak: self.denial_streak.unwrap_or(DEFAULT_DENIAL_STREAK),
-            oscillation_cycles: self
-                .oscillation_cycles
+        let failing_streak = NonZeroU32::new(self.failing_streak.unwrap_or(DEFAULT_FAILING_STREAK))
+            .ok_or_else(|| "[breaker] failing_streak must be >= 1".to_string())?;
+        let denial_streak = NonZeroU32::new(self.denial_streak.unwrap_or(DEFAULT_DENIAL_STREAK))
+            .ok_or_else(|| "[breaker] denial_streak must be >= 1".to_string())?;
+        let oscillation_cycles = MinTwoU32::new(
+            self.oscillation_cycles
                 .unwrap_or(DEFAULT_OSCILLATION_CYCLES),
-            no_novelty_turns: self.no_novelty_turns.unwrap_or(DEFAULT_NO_NOVELTY_TURNS),
-            max_spend_usd: self.max_spend_usd.unwrap_or(DEFAULT_MAX_SPEND_USD),
-            max_unpriced_tokens: self
-                .max_unpriced_tokens
+        )
+        .ok_or_else(|| "[breaker] oscillation_cycles must be >= 2".to_string())?;
+        let no_novelty_turns =
+            NonZeroU32::new(self.no_novelty_turns.unwrap_or(DEFAULT_NO_NOVELTY_TURNS))
+                .ok_or_else(|| "[breaker] no_novelty_turns must be >= 1".to_string())?;
+        let max_spend_usd =
+            PositiveFiniteF64::new(self.max_spend_usd.unwrap_or(DEFAULT_MAX_SPEND_USD))
+                .ok_or_else(|| "[breaker] max_spend_usd must be finite and > 0".to_string())?;
+        let max_unpriced_tokens = NonZeroU64::new(
+            self.max_unpriced_tokens
                 .unwrap_or(DEFAULT_MAX_UNPRICED_TOKENS),
+        )
+        .ok_or_else(|| "[breaker] max_unpriced_tokens must be >= 1".to_string())?;
+        let max_trips = NonZeroU32::new(self.max_trips.unwrap_or(DEFAULT_MAX_TRIPS))
+            .ok_or_else(|| "[breaker] max_trips must be >= 1".to_string())?;
+
+        Ok(ResolvedBreaker {
+            enabled: self.enabled.unwrap_or(true),
+            failing_streak,
+            denial_streak,
+            oscillation_cycles,
+            no_novelty_turns,
+            max_spend_usd,
+            max_unpriced_tokens,
             judge_provider: self.judge_provider.clone(),
-            max_trips: self.max_trips.unwrap_or(DEFAULT_MAX_TRIPS),
-        };
-        if r.failing_streak == 0 {
-            return Err("[breaker] failing_streak must be >= 1".into());
-        }
-        if r.denial_streak == 0 {
-            return Err("[breaker] denial_streak must be >= 1".into());
-        }
-        if r.oscillation_cycles < 2 {
-            return Err("[breaker] oscillation_cycles must be >= 2".into());
-        }
-        if r.no_novelty_turns == 0 {
-            return Err("[breaker] no_novelty_turns must be >= 1".into());
-        }
-        if !r.max_spend_usd.is_finite() || r.max_spend_usd <= 0.0 {
-            return Err("[breaker] max_spend_usd must be finite and > 0".into());
-        }
-        if r.max_unpriced_tokens == 0 {
-            return Err("[breaker] max_unpriced_tokens must be >= 1".into());
-        }
-        if r.max_trips == 0 {
-            return Err("[breaker] max_trips must be >= 1".into());
-        }
-        Ok(r)
+            max_trips,
+        })
     }
 }
 
 /// Validated `[breaker]` parameters with defaults applied.
+///
+/// Every numeric threshold carries its domain invariant in its type (`NonZeroU32`, `NonZeroU64`,
+/// [`MinTwoU32`], [`PositiveFiniteF64`]) so invalid thresholds cannot exist after resolution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBreaker {
     pub enabled: bool,
-    pub failing_streak: u32,
-    pub denial_streak: u32,
-    pub oscillation_cycles: u32,
-    pub no_novelty_turns: u32,
-    pub max_spend_usd: f64,
-    pub max_unpriced_tokens: u64,
+    pub failing_streak: NonZeroU32,
+    pub denial_streak: NonZeroU32,
+    pub oscillation_cycles: MinTwoU32,
+    pub no_novelty_turns: NonZeroU32,
+    pub max_spend_usd: PositiveFiniteF64,
+    pub max_unpriced_tokens: NonZeroU64,
     pub judge_provider: Option<String>,
-    pub max_trips: u32,
+    pub max_trips: NonZeroU32,
 }
 
 impl Default for ResolvedBreaker {
@@ -390,11 +419,13 @@ pub struct CircuitBreaker {
     spend: SpendCap,
     pending_signal: Option<TroubleSignal>,
     last_failure_cause: Option<String>,
+    clock: SharedClock,
 }
 
 impl CircuitBreaker {
     pub fn new(cfg: ResolvedBreaker, goal: impl Into<String>) -> Self {
-        let spend = SpendCap::with_unpriced_limit(cfg.max_spend_usd, cfg.max_unpriced_tokens);
+        let spend =
+            SpendCap::with_unpriced_limit(cfg.max_spend_usd.get(), cfg.max_unpriced_tokens.get());
         Self {
             cfg,
             state: BreakerState::Running,
@@ -411,7 +442,14 @@ impl CircuitBreaker {
             spend,
             pending_signal: None,
             last_failure_cause: None,
+            clock: SystemClock::shared(),
         }
+    }
+
+    /// Replace the monotonic clock used to time advisory judge calls (for deterministic tests).
+    pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn state(&self) -> &BreakerState {
@@ -446,10 +484,10 @@ impl CircuitBreaker {
             });
         }
         let unpriced = self.spend.unpriced_tokens();
-        if unpriced >= self.cfg.max_unpriced_tokens {
+        if unpriced >= self.cfg.max_unpriced_tokens.get() {
             return Some(TroubleSignal::UnpricedTokenBackstop {
                 tokens: unpriced,
-                limit: self.cfg.max_unpriced_tokens,
+                limit: self.cfg.max_unpriced_tokens.get(),
             });
         }
         None
@@ -519,11 +557,11 @@ impl CircuitBreaker {
         self.recent_sigs.push_back(sig);
 
         // Determine highest-priority trouble signal if any threshold tripped.
-        if self.consecutive_denials >= self.cfg.denial_streak {
+        if self.consecutive_denials >= self.cfg.denial_streak.get() {
             self.pending_signal = Some(TroubleSignal::RepeatedDenials {
                 count: self.consecutive_denials,
             });
-        } else if self.consecutive_failures >= self.cfg.failing_streak {
+        } else if self.consecutive_failures >= self.cfg.failing_streak.get() {
             self.pending_signal = Some(TroubleSignal::FailingStreak {
                 count: self.consecutive_failures,
                 shared_cause: self.last_failure_cause.clone(),
@@ -609,11 +647,11 @@ impl CircuitBreaker {
                 self.consecutive_denials = 0;
             }
 
-            if self.consecutive_denials >= self.cfg.denial_streak {
+            if self.consecutive_denials >= self.cfg.denial_streak.get() {
                 self.pending_signal = Some(TroubleSignal::RepeatedDenials {
                     count: self.consecutive_denials,
                 });
-            } else if self.consecutive_failures >= self.cfg.failing_streak {
+            } else if self.consecutive_failures >= self.cfg.failing_streak.get() {
                 self.pending_signal = Some(TroubleSignal::FailingStreak {
                     count: self.consecutive_failures,
                     shared_cause: self.last_failure_cause.clone(),
@@ -667,7 +705,7 @@ impl CircuitBreaker {
                 self.no_novelty_turns = 0;
             } else {
                 self.no_novelty_turns += 1;
-                if self.no_novelty_turns >= self.cfg.no_novelty_turns
+                if self.no_novelty_turns >= self.cfg.no_novelty_turns.get()
                     && self.pending_signal.is_none()
                 {
                     self.pending_signal = Some(TroubleSignal::ZeroNovelty {
@@ -709,17 +747,21 @@ impl CircuitBreaker {
         }
 
         // Step 3: Trouble continued → Check (optional advisory judge), then Step 4: Paused.
-        if self.trips <= self.cfg.max_trips {
+        if self.trips <= self.cfg.max_trips.get() {
             if let Some(judge) = judge {
                 let req = JudgeRequest {
                     goal: self.goal.clone(),
                     signal: signal.describe(),
                     recent_calls: self.recent_summaries.iter().cloned().collect(),
                 };
-                let started = Instant::now();
+                let started = self.clock.now_instant();
                 match judge.evaluate(&req).await {
                     Ok(resp) => {
-                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let latency_ms = self
+                            .clock
+                            .now_instant()
+                            .saturating_duration_since(started)
+                            .as_millis() as u64;
                         if let Some(u) = &resp.usage {
                             self.record_spend(&resp.model_id, u);
                         }
@@ -809,8 +851,10 @@ impl CircuitBreaker {
     }
 
     fn detect_oscillation(&self) -> Option<(String, String, u32)> {
-        let needed = (self.cfg.oscillation_cycles as usize).saturating_mul(2);
-        if self.recent_sigs.len() < needed || needed < 4 {
+        let cycles = self.cfg.oscillation_cycles.get();
+        // `MinTwoU32` guarantees `cycles >= 2`, so `needed >= 4` by construction.
+        let needed = (cycles as usize).saturating_mul(2);
+        if self.recent_sigs.len() < needed {
             return None;
         }
         let len = self.recent_sigs.len();
@@ -827,7 +871,7 @@ impl CircuitBreaker {
         }
         let tool_a = a.split(':').next().unwrap_or(a).to_string();
         let tool_b = b.split(':').next().unwrap_or(b).to_string();
-        Some((tool_a, tool_b, self.cfg.oscillation_cycles))
+        Some((tool_a, tool_b, cycles))
     }
 
     fn activity_summary(&self) -> String {
@@ -1099,6 +1143,29 @@ mod tests {
         assert!(
             breaker.check_backstop().is_none(),
             "700k unpriced tokens should stay under the 5M exchange default"
+        );
+    }
+
+    #[test]
+    fn refinement_newtypes_reject_out_of_domain_values() {
+        assert_eq!(MinTwoU32::new(0), None);
+        assert_eq!(MinTwoU32::new(1), None);
+        assert_eq!(MinTwoU32::new(2).map(MinTwoU32::get), Some(2));
+        // `Option<MinTwoU32>` inherits NonZeroU32's niche optimization (4 bytes, not 8).
+        assert_eq!(
+            std::mem::size_of::<Option<MinTwoU32>>(),
+            std::mem::size_of::<u32>()
+        );
+
+        assert_eq!(PositiveFiniteF64::new(0.0), None);
+        assert_eq!(PositiveFiniteF64::new(-0.0), None);
+        assert_eq!(PositiveFiniteF64::new(-1.5), None);
+        assert_eq!(PositiveFiniteF64::new(f64::NAN), None);
+        assert_eq!(PositiveFiniteF64::new(f64::INFINITY), None);
+        assert_eq!(PositiveFiniteF64::new(f64::NEG_INFINITY), None);
+        assert_eq!(
+            PositiveFiniteF64::new(25.0).map(PositiveFiniteF64::get),
+            Some(25.0)
         );
     }
 }

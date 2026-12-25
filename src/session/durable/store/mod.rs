@@ -103,6 +103,7 @@ pub struct Store {
     activation: ActivationId,
     suspended: bool,
     staged_checkpoints: std::collections::BTreeSet<String>,
+    clock: crate::clock::SharedClock,
 }
 
 impl Store {
@@ -199,7 +200,14 @@ impl Store {
             activation,
             suspended: false,
             staged_checkpoints: Default::default(),
+            clock: crate::clock::SystemClock::shared(),
         })
+    }
+
+    /// Replace the wall clock used for deadline checks (for deterministic tests).
+    pub fn with_clock(mut self, clock: crate::clock::SharedClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn activation(&self) -> ActivationId {

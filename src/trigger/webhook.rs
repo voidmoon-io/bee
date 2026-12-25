@@ -23,7 +23,8 @@
 //! rejects a repeat with `409`. A message is forgotten again only when it was turned away for a
 //! reason its sender is expected to retry (`429` rate limited, `503` queue full); one that
 //! authenticated but was malformed stays remembered. The memory is bounded and lives in this
-//! process only. Senders that sign a timestamp can be configured with `timestamp_header` +
+//! process only. When full, new deliveries receive 503 until space opens.
+//! Senders that sign a timestamp can be configured with `timestamp_header` +
 //! `signed_payload`, which also rejects captures older than `timestamp_tolerance_secs` across
 //! restarts; the replay memory of such a source always outlasts the period a signed timestamp
 //! stays acceptable.
@@ -39,7 +40,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes};
@@ -85,7 +86,7 @@ pub const DEFAULT_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
 
 /// Longest replay window a source may configure (one day).
 const MAX_REPLAY_WINDOW_SECS: u64 = 86_400;
-/// Most replay keys remembered per source; the oldest are forgotten first.
+/// Maximum live replay keys per source. Never evict unexpired keys.
 const REPLAY_MEMORY_MAX_KEYS: usize = 65_536;
 /// Most peer addresses tracked by the failed-request limiter.
 const FAILED_AUTH_MAX_TRACKED_PEERS: usize = 16_384;
@@ -928,6 +929,12 @@ struct ReplayReservation {
     seqs: Vec<u64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayError {
+    Duplicate,
+    Full,
+}
+
 /// Bounded, time-windowed memory of deliveries seen by one source.
 ///
 /// `seen` and `order` always describe the same set of live keys: every key in `seen` has exactly
@@ -939,8 +946,7 @@ struct ReplayMemory {
     max_keys: usize,
     /// Live key -> sequence number of the reservation that holds it.
     seen: HashMap<ReplayKey, u64>,
-    /// Live reservations in the order they were made, for expiry and for forgetting the oldest
-    /// key when full.
+    /// Live reservations in the order they were made, for expiry.
     order: BTreeMap<u64, (Instant, ReplayKey)>,
     next_seq: u64,
     /// Latest time passed to `reserve`. Times are clamped to it so `order` is chronological even
@@ -966,9 +972,12 @@ impl ReplayMemory {
         }
     }
 
-    /// Record `keys` unless any of them was already seen within the window. Returns `None`
-    /// (recording nothing) for a repeat.
-    fn reserve(&mut self, now: Instant, keys: &[ReplayKey]) -> Option<ReplayReservation> {
+    /// Reserve a delivery atomically. Capacity pressure must never shorten the replay window.
+    fn reserve(
+        &mut self,
+        now: Instant,
+        keys: &[ReplayKey],
+    ) -> Result<ReplayReservation, ReplayError> {
         let now = self.latest.map_or(now, |latest| latest.max(now));
         self.latest = Some(now);
         while let Some((_, (at, _))) = self.order.first_key_value() {
@@ -978,16 +987,22 @@ impl ReplayMemory {
             self.forget_oldest();
         }
         if keys.iter().any(|key| self.seen.contains_key(key)) {
-            return None;
+            return Err(ReplayError::Duplicate);
         }
-        let mut seqs = Vec::with_capacity(keys.len());
+        // A request carries at most a digest and a delivery ID.
+        let needed = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| !keys[..*i].contains(k))
+            .count();
+        if needed > self.max_keys.saturating_sub(self.order.len()) {
+            return Err(ReplayError::Full);
+        }
+        let mut seqs = Vec::with_capacity(needed);
         for key in keys {
             if self.seen.contains_key(key) {
                 // The same key twice in one request: one reservation holds it.
                 continue;
-            }
-            while self.order.len() >= self.max_keys {
-                self.forget_oldest();
             }
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -996,7 +1011,7 @@ impl ReplayMemory {
             seqs.push(seq);
         }
         debug_assert_eq!(self.seen.len(), self.order.len());
-        Some(ReplayReservation { seqs })
+        Ok(ReplayReservation { seqs })
     }
 
     /// Forget what `reservation` recorded: the delivery was turned away for a reason its sender
@@ -1253,31 +1268,12 @@ pub struct WebhookServer {
     state: Arc<WebhookServerState>,
 }
 
-/// One reading of both clocks: the monotonic one that ages the limiters and the replay memory,
-/// and the wall clock that signed timestamps are compared with.
-#[derive(Debug, Clone, Copy)]
-struct Moment {
-    instant: Instant,
-    unix: i64,
-}
-
-type Clock = Arc<dyn Fn() -> Moment + Send + Sync>;
-
-fn system_clock() -> Moment {
-    Moment {
-        instant: Instant::now(),
-        unix: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
-    }
-}
-
 struct WebhookServerState {
     config: ResolvedWebhookConfig,
     event_route_counts: Arc<HashMap<String, usize>>,
     event_tx: mpsc::Sender<IncomingWebhookEvent>,
     /// The system clocks, except in tests.
-    clock: Clock,
+    clock: crate::clock::SharedClock,
 }
 
 impl WebhookServer {
@@ -1303,7 +1299,7 @@ impl WebhookServer {
                 config,
                 event_route_counts,
                 event_tx,
-                clock: Arc::new(system_clock),
+                clock: crate::clock::SystemClock::shared(),
             }),
         })
     }
@@ -1422,7 +1418,7 @@ impl WebhookServer {
                                 // counted; TCP health checks do that.)
                                 let clean = matches!(ended, Ok(Ok(())));
                                 if !clean && !request_seen.load(Ordering::SeqCst) {
-                                    let now = (state.clock)().instant;
+                                    let now = state.clock.now_instant();
                                     state.config.failed_auth.record_failure(peer_key, now);
                                 }
                             });
@@ -1494,7 +1490,7 @@ where
     let failed = |status: StatusCode, error: &str| {
         config
             .failed_auth
-            .record_failure(peer_key, (state.clock)().instant);
+            .record_failure(peer_key, state.clock.now_instant());
         json_response(status, json!({"error": error}))
     };
 
@@ -1502,7 +1498,7 @@ where
     //    from the per-source rate limit, which only authenticated requests are charged to.
     if config
         .failed_auth
-        .is_blocked(peer_key, (state.clock)().instant)
+        .is_blocked(peer_key, state.clock.now_instant())
     {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1545,13 +1541,15 @@ where
     // The time of this request, on both clocks, taken once the body is in: reading it can take
     // up to the body timeout, and everything below (timestamp tolerance, replay memory, rate
     // limit) must be judged at the time it happens.
-    let now = (state.clock)();
+    let now = state.clock.now();
 
     // 5. Constant-time authentication verification (HMAC-SHA256 or Bearer). An unknown source is
     //    answered exactly like a wrong credential, after the same work.
     let source = config.sources.get(source_name);
     let outcome = match source {
-        Some(source) => source.auth.verify(&parts.headers, &body_bytes, now.unix),
+        Some(source) => source
+            .auth
+            .verify(&parts.headers, &body_bytes, now.unix_secs),
         None => {
             decoy_mac(&body_bytes);
             decoy_bearer_digest();
@@ -1599,13 +1597,22 @@ where
             };
             replay_keys.push(ReplayKey::DeliveryId(delivery_id.to_string()));
         }
-        reservation = memory
+        let result = memory
             .lock()
-            .ok()
+            .map_err(|_| ReplayError::Full)
             .and_then(|mut memory| memory.reserve(now.instant, &replay_keys));
-        if reservation.is_none() {
-            return failed(StatusCode::CONFLICT, "duplicate delivery");
-        }
+        reservation = match result {
+            Ok(held) => Some(held),
+            Err(ReplayError::Duplicate) => {
+                return failed(StatusCode::CONFLICT, "duplicate delivery")
+            }
+            Err(ReplayError::Full) => {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "replay memory unavailable; retry later"}),
+                )
+            }
+        };
     }
 
     match admit_authenticated(&state, source, &parts.headers, &body_bytes, now.instant) {
@@ -2006,13 +2013,13 @@ mod tests {
         let key = |n: u8| ReplayKey::Digest([n; 32]);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
 
-        assert!(memory.reserve(t0, &[key(1)]).is_some());
+        assert!(memory.reserve(t0, &[key(1)]).is_ok());
         assert!(memory
             .reserve(t0 + Duration::from_secs(9), &[key(1)])
-            .is_none());
+            .is_err());
         // A repeat of any one key refuses the whole delivery and records nothing.
-        assert!(memory.reserve(t0, &[key(2), key(1)]).is_none());
-        assert!(memory.reserve(t0, &[key(2)]).is_some());
+        assert!(memory.reserve(t0, &[key(2), key(1)]).is_err());
+        assert!(memory.reserve(t0, &[key(2)]).is_ok());
         // Expired after the window.
         let again = memory
             .reserve(t0 + Duration::from_secs(10), &[key(1)])
@@ -2022,20 +2029,28 @@ mod tests {
         memory.release(&again);
         assert!(memory
             .reserve(t0 + Duration::from_secs(11), &[key(1)])
-            .is_some());
+            .is_ok());
 
-        // Bounded: the oldest key is forgotten to make room.
         let t1 = t0 + Duration::from_secs(100);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
-        for n in 1..=3 {
-            assert!(memory.reserve(t1, &[key(n)]).is_some());
-        }
-        assert!(memory.seen.len() <= 2 && memory.order.len() <= 2);
-        assert!(
-            memory.reserve(t1, &[key(1)]).is_some(),
-            "oldest key was forgotten"
+        memory.reserve(t1, &[key(1)]).unwrap();
+        assert_eq!(
+            memory.reserve(t1, &[key(2), key(3)]).unwrap_err(),
+            ReplayError::Full
         );
-        assert!(memory.reserve(t1, &[key(3)]).is_none());
+        assert_eq!(memory.seen.len(), 1);
+        memory.reserve(t1, &[key(2)]).unwrap();
+        assert_eq!(
+            memory.reserve(t1, &[key(3)]).unwrap_err(),
+            ReplayError::Full
+        );
+        assert_eq!(
+            memory.reserve(t1, &[key(1)]).unwrap_err(),
+            ReplayError::Duplicate
+        );
+        memory
+            .reserve(t1 + Duration::from_secs(10), &[key(3)])
+            .unwrap();
     }
 
     #[test]
@@ -2050,7 +2065,7 @@ mod tests {
 
         // One accepted delivery, then far more reserve-and-release rounds than the memory holds
         // (requests that authenticated and were then turned away).
-        assert!(memory.reserve(t0, &[key(0)]).is_some());
+        assert!(memory.reserve(t0, &[key(0)]).is_ok());
         for n in 1..=100 {
             let turned_away = memory.reserve(t0, &[key(n)]).unwrap();
             memory.release(&turned_away);
@@ -2058,7 +2073,7 @@ mod tests {
         }
         assert_eq!(memory.seen.len(), 1);
         assert!(
-            memory.reserve(t0, &[key(0)]).is_none(),
+            memory.reserve(t0, &[key(0)]).is_err(),
             "the accepted delivery must still be remembered"
         );
     }
@@ -2073,22 +2088,22 @@ mod tests {
         // accepted. A late or repeated release for A must not forget B's delivery.
         let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
         memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_some());
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_ok());
         memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_none());
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_err());
 
         // The same after A's reservation expired and the key was reserved afresh.
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
         let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
         let later = t0 + Duration::from_secs(10);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_some());
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_ok());
         memory.release(&a);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_none());
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_err());
 
         // A time earlier than one already seen does not put the order out of sequence.
         assert!(memory
             .reserve(t0, &[ReplayKey::DeliveryId("d-2".into())])
-            .is_some());
+            .is_ok());
         let instants: Vec<Instant> = memory.order.values().map(|(at, _)| *at).collect();
         assert!(instants.windows(2).all(|pair| pair[0] <= pair[1]));
     }
@@ -2235,33 +2250,10 @@ mod tests {
 
     // ---- handle_request with an injected clock ------------------------------------------
 
-    /// A clock the test moves by hand.
-    #[derive(Clone)]
-    struct TestClock(Arc<Mutex<Moment>>);
-
-    impl TestClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(Moment {
-                instant: Instant::now(),
-                unix: 1_700_000_000,
-            })))
-        }
-
-        fn now(&self) -> Moment {
-            *self.0.lock().unwrap()
-        }
-
-        fn advance(&self, secs: u64) {
-            let mut moment = self.0.lock().unwrap();
-            moment.instant += Duration::from_secs(secs);
-            moment.unix += secs as i64;
-        }
-    }
-
-    /// A request body that takes `read_secs` of the test clock's time to arrive.
+    /// A request body that takes `read_secs` of the manual clock's time to arrive.
     struct SlowBody {
         data: Option<Bytes>,
-        clock: TestClock,
+        clock: crate::clock::ManualClock,
         read_secs: u64,
     }
 
@@ -2275,7 +2267,7 @@ mod tests {
         ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
             let this = self.get_mut();
             std::task::Poll::Ready(this.data.take().map(|data| {
-                this.clock.advance(this.read_secs);
+                this.clock.advance_secs(this.read_secs);
                 Ok(hyper::body::Frame::data(data))
             }))
         }
@@ -2283,20 +2275,19 @@ mod tests {
 
     struct Harness {
         state: Arc<WebhookServerState>,
-        clock: TestClock,
+        clock: crate::clock::ManualClock,
         events: mpsc::Receiver<IncomingWebhookEvent>,
     }
 
     fn harness(toml_text: &str, queue: usize) -> Harness {
-        let clock = TestClock::new();
+        let clock = crate::clock::ManualClock::at_unix_secs(1_700_000_000);
         let (event_tx, events) = mpsc::channel(queue);
-        let reader = clock.clone();
         Harness {
             state: Arc::new(WebhookServerState {
                 config: resolve(toml_text).unwrap(),
                 event_route_counts: Arc::new(HashMap::new()),
                 event_tx,
-                clock: Arc::new(move || reader.now()),
+                clock: clock.shared(),
             }),
             clock,
             events,
@@ -2337,6 +2328,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_capacity_returns_retryable_error_without_forgetting_deliveries() {
+        let h = harness(
+            r#"
+            [[sources]]
+            name = "s"
+            event = "s.event"
+            replay_window_secs = 15
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            "#,
+            8,
+        );
+        h.state.config.sources["s"]
+            .replay
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .max_keys = 1;
+        let first = r#"{"n":1}"#;
+        let next = r#"{"n":2}"#;
+        let headers = [("x-sig", sign(first))];
+        let other = [("x-sig", sign(next))];
+        assert_eq!(h.post("s", &headers, first, 0).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            h.post("s", &other, next, 0).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(h.post("s", &headers, first, 0).await, StatusCode::CONFLICT);
+        h.clock.advance_secs(15);
+        assert_eq!(h.post("s", &other, next, 0).await, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
     async fn replay_memory_ages_from_the_end_of_the_body_read() {
         let h = harness(
             r#"
@@ -2357,10 +2384,10 @@ mod tests {
         // The body takes 10 s to arrive; the delivery is accepted when it has.
         assert_eq!(h.post("s", &headers, body, 10).await, StatusCode::ACCEPTED);
         // 6 s after it was accepted (16 s after its headers arrived) it is still remembered.
-        h.clock.advance(6);
+        h.clock.advance_secs(6);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
         // And forgotten once the window has passed since it was accepted.
-        h.clock.advance(9);
+        h.clock.advance_secs(9);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
     }
 
@@ -2383,7 +2410,7 @@ mod tests {
         );
         let body = r#"{"n":1}"#;
         // Inside the tolerance when the headers arrive, outside it when the body has.
-        let stamp = h.clock.now().unix - 55;
+        let stamp = crate::clock::Clock::now_unix_secs(&h.clock) - 55;
         let headers = [
             ("x-ts", stamp.to_string()),
             ("x-sig", sign(&format!("{stamp}.{body}"))),
@@ -2413,7 +2440,7 @@ mod tests {
         );
         let body = r#"{"n":1}"#;
         // Stamped at the far edge of the tolerance: acceptable from now for 2 * 900 seconds.
-        let stamp = h.clock.now().unix + 900;
+        let stamp = crate::clock::Clock::now_unix_secs(&h.clock) + 900;
         let headers = [
             ("x-ts", stamp.to_string()),
             ("x-sig", sign(&format!("{stamp}.{body}"))),
@@ -2421,10 +2448,10 @@ mod tests {
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::ACCEPTED);
 
         // At the last second its timestamp is acceptable it must still be a known replay.
-        h.clock.advance(1800);
+        h.clock.advance_secs(1800);
         assert_eq!(h.post("s", &headers, body, 0).await, StatusCode::CONFLICT);
         // One second later the timestamp itself refuses it.
-        h.clock.advance(1);
+        h.clock.advance_secs(1);
         assert_eq!(
             h.post("s", &headers, body, 0).await,
             StatusCode::UNAUTHORIZED
@@ -2512,7 +2539,7 @@ mod tests {
                 StatusCode::TOO_MANY_REQUESTS
             );
         }
-        h.clock.advance(60);
+        h.clock.advance_secs(60);
         assert_eq!(
             h.post("s", &headers_3, &body_3, 0).await,
             StatusCode::ACCEPTED,

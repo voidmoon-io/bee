@@ -1,11 +1,36 @@
-# bee live enforcement harness (KubeVirt VM)
+# bee live enforcement harness (local KVM or KubeVirt)
 
 eBPF LSM hooks only enforce on a **real kernel** with `bpf` in the active LSM list — a privileged
 container shares the node kernel and the hooks self-skip, turning deny-cases into false greens. So
 enforcement is validated against a KubeVirt VM (Ubuntu 24.04, kernel 6.8, `lsm=…,bpf`), mirroring the
 pattern in `agentcontainers/test/vm/`.
 
-## Layout
+## Local KVM
+
+Run `./test/vm/local.sh` from the checkout on an x86-64 Linux host with read/write
+access to `/dev/kvm`. Run it as your ordinary user. The guest needs four vCPUs,
+4 GiB RAM and outbound Internet access for the network cases. QEMU uses user-mode
+networking and forwards SSH only on a temporary loopback port. No host directories
+are mounted. The script runs the same guest runner, manifest and result validator
+as KubeVirt. It never runs the guest script directly on the host.
+
+Install QEMU (`qemu-system-x86_64` and `qemu-img`), `genisoimage`, SSH, curl,
+Python 3, dpkg, a native build toolchain and Rust via rustup. For the eBPF build,
+install `rust-src` for nightly and a `bpf-linker` matching nightly's LLVM.
+The runner also searches `$XDG_CACHE_HOME/bee/kvm/bin` and
+`$XDG_CACHE_HOME/bee/kvm/tools/usr/bin` (default cache root `~/.cache`).
+Set `BEE_BIN` to an absolute path to reuse a compatible release binary built with
+`concurrent,sec,vm-test,acp`. Keep this test-only build out of distribution.
+
+The first run downloads a checksum-pinned Ubuntu 24.04 cloud image and the Noble
+math library for linking on newer hosts. It caches both and the Cargo build.
+Cloud-init enables BPF LSM in the guest and reboots it once. Each run creates
+a fresh disk overlay and SSH key, then removes them on exit. The printed log
+directory retains the serial console, transport diagnostics and raw matrix results.
+Use `tail -f <log-directory>/results.log` during the run. A missing, skipped or
+failed case, a transport error or a guest timeout fails the run.
+
+## KubeVirt layout
 
 | File | Role |
 |------|------|
@@ -127,10 +152,15 @@ See [verification details](../../specs/023-codemode/enforcement-verification.md)
 | `http-sni-mismatch` | a CONNECT tunnel whose ClientHello names a different host is closed with `refused_sni_mismatch` |
 | `http-store-protected` | a tool child can neither read nor write `.bee/http/` (FR-014) |
 | `http-proxy-fs-deny` | the proxy worker cannot open a file under the project root (research R2) |
+| `http-latency` | Compares 300 successful direct GETs with 300 successful proxied GETs after 50 warmups per path. Added median must be at most 50 ms and added p95 at most 200 ms. |
+
+The latency case uses its own loopback policy with 350 initial request tokens.
+This measures forwarding overhead without the intentional wait for the default
+10 requests per second. The other cases retain their original policies.
 
 ### The `vm-test` feature
 
-`matrix.sh` builds with `--features concurrent,sec,vm-test`. `vm-test` implies `intercept` and adds
+`matrix.sh` builds with `--features concurrent,sec,vm-test,acp`. `vm-test` implies `intercept` and adds
 two control frames the `http-proxy-scope` and `http-proxy-fs-deny` cases need — `debug.connect
 {addr}` (a raw `connect(2)` from inside the proxy scope) and `debug.read {path}` (a raw `open(2)`),
 each answering with the errno — plus the `http_debug` tool that sends them. They exist in **no

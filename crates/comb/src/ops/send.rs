@@ -366,15 +366,14 @@ fn body_preview(icpt: &Interceptor, e: &crate::store::StoredExchange) -> String 
     let Some(sha) = &e.resp_body else {
         return String::new();
     };
-    let (Some(raw), Some(meta)) = icpt.with_store(|s| {
-        (
-            s.read_blob(sha).ok().flatten(),
-            s.blob_meta(sha).ok().flatten(),
-        )
-    }) else {
+    let Some(raw) = icpt.with_store(|s| s.read_blob(sha).ok().flatten()) else {
         return "(body evicted)".into();
     };
-    match crate::slice::decode(&raw, &meta.encoding, 64 * 1024) {
+    match crate::slice::decode(
+        &raw,
+        &crate::store::content_encoding(&e.resp_head),
+        64 * 1024,
+    ) {
         Ok(d) => clip(
             &text_or_binary(&d.bytes[..d.bytes.len().min(PREVIEW)]),
             PREVIEW,

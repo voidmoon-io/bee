@@ -51,6 +51,27 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Head room above `max_body_bytes` for a control segment: a request head travels beside its body.
 const SEGMENT_HEADROOM: u64 = 1 << 20;
 
+/// Longest string a record carries to the harness in a frame's JSON part: a request-target, a host,
+/// a failure reason. The bytes themselves travel whole in the segments; this only keeps one long
+/// request line from pushing the JSON past [`crate::control::MAX_JSON`], which would stop the
+/// worker (it exits rather than serve traffic it cannot report).
+const MAX_RECORD_STR: usize = 8 * 1024;
+/// Longest method a record carries.
+const MAX_RECORD_METHOD: usize = 64;
+/// Most tags a record carries, and the longest of them.
+const MAX_RECORD_TAGS: usize = 64;
+const MAX_RECORD_TAG: usize = 256;
+
+/// Client connections served at once. Each can hold an upstream socket as well, so this keeps the
+/// worker's descriptors under the usual limit of 1024 instead of letting `accept` run into it.
+const MAX_CONNECTIONS: usize = 256;
+/// The wait after a failed `accept`, doubling up to the maximum while it keeps failing.
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+/// How long `accept` may fail without one success before the worker exits, for the harness to
+/// restart it or give up on it: a proxy that accepts nothing must not look alive.
+const ACCEPT_GIVE_UP: Duration = Duration::from_secs(30);
+
 type Outgoing = (FromWorker, Vec<Vec<u8>>);
 /// A name lookup waiting for the harness's answer.
 type ResolveWaiter = oneshot::Sender<Result<scope::Resolution, String>>;
@@ -162,8 +183,10 @@ impl Worker {
         Duration::from_secs(u64::from(self.limits.response_timeout_s.max(1)))
     }
 
-    pub fn emit(&self, frame: FromWorker, segments: Vec<Vec<u8>>) {
-        // A closed channel means the harness is gone; the worker is about to exit anyway.
+    pub fn emit(&self, mut frame: FromWorker, segments: Vec<Vec<u8>>) {
+        clip_frame(&mut frame);
+        // A closed channel means the control writer has stopped — the harness is gone, or a frame
+        // could not be written — and `serve` is exiting the worker on it.
         let _ = self.out.send((frame, segments));
     }
 
@@ -246,8 +269,86 @@ impl HostResolver for Worker {
     }
 }
 
+/// Cut `s` to at most `max` bytes, on a character boundary.
+fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+/// [`clip`] every string inside `v`.
+fn clip_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => clip(s, MAX_RECORD_STR),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(clip_value),
+        serde_json::Value::Object(o) => o.values_mut().for_each(clip_value),
+        _ => {}
+    }
+}
+
+/// Bound the strings of a frame that a client, the model or a target chose — a request line, a
+/// `Host` value, tags — so that its JSON part always fits the control channel. Ids the harness
+/// matches on are left alone.
+fn clip_frame(frame: &mut FromWorker) {
+    match frame {
+        FromWorker::Exchange(rec) => {
+            clip(&mut rec.host, MAX_RECORD_STR);
+            if let Some(m) = &mut rec.method {
+                clip(m, MAX_RECORD_METHOD);
+            }
+            if let Some(t) = &mut rec.target {
+                clip(t, MAX_RECORD_STR);
+            }
+            if let TlsInfo::Inspected { sni, .. } = &mut rec.tls {
+                clip(sni, MAX_RECORD_STR);
+            }
+            if let Outcome::Failed { reason } = &mut rec.outcome {
+                clip(reason, MAX_RECORD_STR);
+            }
+            rec.tags.truncate(MAX_RECORD_TAGS);
+            for t in &mut rec.tags {
+                clip(t, MAX_RECORD_TAG);
+            }
+        }
+        FromWorker::Tunnel(t) => {
+            clip(&mut t.host, MAX_RECORD_STR);
+            if let Some(sni) = &mut t.sni {
+                clip(sni, MAX_RECORD_STR);
+            }
+            clip(&mut t.outcome, MAX_RECORD_STR);
+        }
+        FromWorker::ProxyEvent(ev) => {
+            clip(&mut ev.host, MAX_RECORD_STR);
+            clip_value(&mut ev.detail);
+        }
+        FromWorker::Held { summary, .. } => clip(summary, MAX_RECORD_STR),
+        FromWorker::Error { message, .. } => clip(message, MAX_RECORD_STR),
+        FromWorker::Hello { .. }
+        | FromWorker::Resolve { .. }
+        | FromWorker::FuzzDone { .. }
+        | FromWorker::Ack { .. } => {}
+    }
+}
+
+/// `prctl(PR_SET_DUMPABLE, 0)`: no core dump of, and no same-uid `ptrace` or `/proc/<pid>/mem`
+/// read into, the process that holds the session CA key. Whatever the spawner set before `exec`
+/// does not count: `execve` resets the flag, so the worker sets it itself, first thing.
+#[cfg(target_os = "linux")]
+fn set_non_dumpable() {
+    // SAFETY: PR_SET_DUMPABLE takes a single integer argument; remaining args are ignored.
+    let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_non_dumpable() {}
+
 /// `bee proxy-worker --session <id>`.
 pub fn run(session: &str) -> ExitCode {
+    set_non_dumpable();
     let listener = match take_fd3() {
         Ok(l) => l,
         Err(e) => {
@@ -268,11 +369,16 @@ pub fn run(session: &str) -> ExitCode {
         }
     };
     let session = session.to_string();
-    match rt.block_on(async move {
+    let result = rt.block_on(async move {
         let listener =
             tokio::net::TcpListener::from_std(listener).map_err(|e| format!("listener: {e}"))?;
         serve(listener, tokio::io::stdin(), tokio::io::stdout(), &session).await
-    }) {
+    });
+    // Not a plain drop: that waits for the thread blocked reading stdin, which returns only when
+    // the harness writes or closes it. A worker that stops because it can no longer report must
+    // exit now, so that the harness sees the channel end.
+    rt.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("proxy worker: {e}");
@@ -316,13 +422,15 @@ where
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
     let mut writer = FrameWriter::new(ctl_out);
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some((frame, segs)) = rx.recv().await {
             let refs: Vec<&[u8]> = segs.iter().map(Vec::as_slice).collect();
-            if writer.write(&frame, &refs).await.is_err() {
-                break;
-            }
+            writer
+                .write(&frame, &refs)
+                .await
+                .map_err(|e| e.to_string())?;
         }
+        Ok::<(), String>(())
     });
 
     // The CA exists only when something is to be inspected; `hello` carries its certificate and
@@ -342,24 +450,76 @@ where
         Vec::new(),
     );
 
-    let acceptor = {
-        let w = worker.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let _ = sock.set_nodelay(true);
-                tokio::spawn(listen::serve_conn(w.clone(), sock));
-            }
-        })
-    };
+    let mut acceptor = tokio::spawn(accept_loop(worker.clone(), listener));
 
-    let result = control_loop(&worker, &mut reader).await;
+    // The control loop ends the worker in the ordinary way. The other two end it because it can no
+    // longer do its job, and it must not go on half-working: a worker whose frames no longer reach
+    // the harness would forward traffic that is never recorded, and one that accepts nothing
+    // would still look available. Exiting lets the harness see the channel close and restart it.
+    let mut writer_stopped = false;
+    let result = tokio::select! {
+        r = control_loop(&worker, &mut reader) => r,
+        w = &mut writer_task => {
+            writer_stopped = true;
+            Err(match w {
+                Ok(Err(e)) => format!("could not report to the harness ({e}); exiting"),
+                Ok(Ok(())) => "the control writer stopped; exiting".into(),
+                Err(e) => format!("the control writer failed ({e}); exiting"),
+            })
+        }
+        a = &mut acceptor => Err(match a {
+            Ok(why) => format!("{why}; exiting"),
+            Err(e) => format!("the proxy listener failed ({e}); exiting"),
+        }),
+    };
     acceptor.abort();
     drop(worker);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    if !writer_stopped {
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    }
     result
+}
+
+/// Accept client connections, at most [`MAX_CONNECTIONS`] at a time, until `accept` has failed for
+/// [`ACCEPT_GIVE_UP`] without a success; returns why. One failed `accept` — the process out of
+/// descriptors for a moment, a connection reset while it queued — is retried after a short wait.
+async fn accept_loop(worker: Arc<Worker>, listener: tokio::net::TcpListener) -> String {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mut failing_since: Option<tokio::time::Instant> = None;
+    let mut wait = ACCEPT_RETRY_MIN;
+    loop {
+        // Taken before the accept: at the limit, further clients wait in the listen backlog.
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return "the proxy's connection limiter closed".into();
+        };
+        match listener.accept().await {
+            Ok((sock, _)) => {
+                failing_since = None;
+                wait = ACCEPT_RETRY_MIN;
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(listen::serve_conn(worker.clone(), sock, slot));
+            }
+            Err(e) => {
+                drop(slot);
+                let since = match failing_since {
+                    Some(t) => t,
+                    None => {
+                        // Once per run of failures; the harness shows the worker's stderr.
+                        eprintln!("proxy worker: accept failed ({e}); retrying");
+                        *failing_since.insert(tokio::time::Instant::now())
+                    }
+                };
+                if since.elapsed() >= ACCEPT_GIVE_UP {
+                    return format!(
+                        "the proxy listener has accepted nothing for {}s ({e})",
+                        ACCEPT_GIVE_UP.as_secs()
+                    );
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(ACCEPT_RETRY_MAX);
+            }
+        }
+    }
 }
 
 async fn control_loop<R: AsyncRead + Unpin>(
@@ -857,5 +1017,112 @@ fn ack_or_error(req_id: u64, r: Result<(), String>) -> FromWorker {
             code: "invalid".into(),
             message,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::MAX_JSON;
+
+    fn scope() -> bee_core::compiler::HttpScope {
+        bee_core::compiler::HttpScope {
+            targets: vec![],
+            egress: vec![],
+            inspect: vec![],
+            insecure_upstream: vec![],
+            methods: bee_core::policy::default_http_methods(),
+            limits: HttpLimits::default(),
+        }
+    }
+
+    /// A request line, a `Host` value or tags of any length must not make a record too large for
+    /// the control channel: the worker stops when it cannot report.
+    #[tokio::test]
+    async fn a_record_is_clipped_to_fit_a_control_frame() {
+        let long = "é\"\\".repeat(MAX_JSON / 2);
+        let mut frame = FromWorker::Exchange(ExchangeRecord {
+            req_id: Some(1),
+            call_id: Some("c".into()),
+            turn: Some(1),
+            origin: Origin {
+                kind: OriginKind::Tool,
+                path: SendPath::Raw,
+                parent: None,
+                fuzz_run: None,
+                rule_ids: vec![],
+            },
+            scheme: "http".into(),
+            host: long.clone(),
+            port: 80,
+            method: Some(long.clone()),
+            target: Some(long.clone()),
+            status: None,
+            tls: TlsInfo::None,
+            timing: Timing::default(),
+            req_bytes: 0,
+            resp_bytes: 0,
+            req_truncated: false,
+            resp_truncated: false,
+            has_original: false,
+            outcome: Outcome::Failed {
+                reason: long.clone(),
+            },
+            tags: vec!["t".repeat(4096); 1000],
+        });
+        let (a, _b) = tokio::io::duplex(4 * MAX_JSON);
+        let mut w = FrameWriter::new(a);
+        assert!(w.write(&frame, &[]).await.is_err(), "too large as it is");
+        clip_frame(&mut frame);
+        w.write(&frame, &[]).await.expect("fits once clipped");
+        let FromWorker::Exchange(rec) = &frame else {
+            unreachable!()
+        };
+        assert!(rec.target.as_deref().is_some_and(|t| long.starts_with(t)));
+        assert_eq!(rec.tags.len(), MAX_RECORD_TAGS);
+
+        let mut refusal = FromWorker::ProxyEvent(ProxyEvent {
+            ts: now_rfc3339(),
+            session_id: "s".into(),
+            call_id: None,
+            layer: "proxy".into(),
+            kind: crate::control::ProxyEventKind::RefusedOutOfScope,
+            host: long.clone(),
+            port: 80,
+            detail: serde_json::json!({ "method": long, "named": [long] }),
+        });
+        clip_frame(&mut refusal);
+        w.write(&refusal, &[]).await.expect("fits once clipped");
+    }
+
+    /// A worker whose frames no longer reach the harness must stop, not go on forwarding traffic
+    /// nobody records: `serve` returns, and `run` exits the process on that.
+    #[tokio::test]
+    async fn the_worker_stops_when_it_can_no_longer_report() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut to_worker, ctl_in) = tokio::io::duplex(1 << 16);
+        let (ctl_out, from_worker) = tokio::io::duplex(1 << 16);
+        FrameWriter::new(&mut to_worker)
+            .write(
+                &ToWorker::Init {
+                    session_id: "s".into(),
+                    http_scope: scope(),
+                    hold_seq: 0,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        // The reading end of the worker's channel is gone, so its `hello` cannot be written. The
+        // harness's own end stays open: nothing but the failed write ends the worker.
+        drop(from_worker);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve(listener, ctl_in, ctl_out, "s"),
+        )
+        .await
+        .expect("the worker stops");
+        assert!(ended.is_err(), "{ended:?}");
+        drop(to_worker);
     }
 }

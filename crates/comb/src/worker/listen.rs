@@ -9,12 +9,17 @@
 //! `CONNECT` → [`super::connect`]; absolute-form → [`super::forward`]; a WebSocket upgrade → `501`
 //! (HTTP/1.1 only, research R18); anything else → `400`.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::scope::Refusal;
 use super::{Revoked, Worker};
@@ -22,15 +27,75 @@ use crate::control::{ProxyEventKind, WireCtx};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
-/// Serve one client connection until it closes.
-pub async fn serve_conn(worker: Arc<Worker>, sock: tokio::net::TcpStream) {
+/// How long a client may take to send a request head, counted from when the proxy starts waiting
+/// for one — so it also closes a connection that sits idle, before its first request or between
+/// two. Without it a client that connects and sends nothing holds its connection slot for good.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A client connection together with its slot among the worker's connections. The slot is given
+/// back when the socket is dropped: for a `CONNECT`, when the tunnel hyper upgraded it into ends,
+/// not when the request that opened it was answered.
+struct Slotted {
+    sock: tokio::net::TcpStream,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for Slotted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Slotted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.sock).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.sock).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.sock.is_write_vectored()
+    }
+}
+
+/// Serve one client connection until it closes. `slot` is its place among the worker's
+/// connections, held for as long as the socket is open.
+pub async fn serve_conn(
+    worker: Arc<Worker>,
+    sock: tokio::net::TcpStream,
+    slot: OwnedSemaphorePermit,
+) {
     let svc = hyper::service::service_fn(move |req| {
         let w = worker.clone();
         async move { Ok::<_, std::convert::Infallible>(handle(w, req).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .preserve_header_case(true)
-        .serve_connection(TokioIo::new(sock), svc)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .serve_connection(TokioIo::new(Slotted { sock, _slot: slot }), svc)
         .with_upgrades()
         .await;
 }

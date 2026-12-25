@@ -628,14 +628,16 @@ impl Store {
         Ok(format!("{prefix}{}", self.fuzz_seq))
     }
 
-    /// Record a proxy-layer refusal (research R14).
+    /// Record a proxy-layer refusal (research R14), under this store's session: the event's own
+    /// `session_id` is the worker's word, and a worker must not be able to write into — or evict
+    /// from — another session's records in the project's shared store.
     pub fn insert_refusal(&mut self, ev: &ProxyEvent) -> Result<(), StoreError> {
         self.writable()?;
         self.conn.execute(
             "INSERT INTO refusals (session_id, ts, call_id, kind, host, port, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                ev.session_id,
+                self.session_id,
                 ev.ts,
                 ev.call_id,
                 ev.kind.as_str(),
@@ -655,7 +657,7 @@ impl Store {
                     AND id <= (SELECT id FROM refusals
                                 WHERE session_id = ?1 AND call_id IS NULL
                                 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-                params![ev.session_id, MAX_UNATTRIBUTED_REFUSALS],
+                params![self.session_id, MAX_UNATTRIBUTED_REFUSALS],
             )?;
             self.refusals_evicted += gone as u64;
         }
@@ -899,7 +901,12 @@ impl Store {
         if !path.exists() {
             let shard = path.parent().expect("blob path has a shard");
             create_dir(shard, true)?;
-            let tmp = shard.join(format!(".{sha}.{}.tmp", std::process::id()));
+            // Unique to this write, not just to this process: a session and its subagents each
+            // hold a `Store` on this directory, and two of them storing the same body at once
+            // must not share a temporary file. Each renames its own over the same name.
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = shard.join(format!(".{sha}.{}.{n}.tmp", std::process::id()));
             std::fs::write(&tmp, stored)?;
             std::fs::rename(&tmp, &path)?;
         }
@@ -1014,7 +1021,9 @@ pub struct BlobMeta {
     /// Wire length before any truncation.
     pub len: u64,
     pub stored_len: u64,
-    /// `Content-Encoding` the body was stored with (still encoded).
+    /// `Content-Encoding` of the first exchange that stored these bytes. A blob is shared by
+    /// every exchange with the same bytes, so this is not the encoding of any other of them: to
+    /// decode an exchange's body, read its own head ([`content_encoding`]).
     pub encoding: String,
     pub truncated: bool,
     pub evicted: bool,

@@ -266,13 +266,48 @@ pub fn fix_length(raw: &str) -> Vec<u8> {
 
 // ── clustering ───────────────────────────────────────────────────────────────────────────────────
 
-/// One variant's response, as clustering sees it.
+/// One variant's response, as clustering sees it: what [`Observed::of`] measured of the body, and
+/// not the body. A run is up to `max_requests_per_run` responses whose size the target chooses, so
+/// their bodies are never held together — each is read, measured and dropped.
 pub struct Observed {
     pub exchange_id: String,
     pub status: Option<u16>,
-    pub body: Vec<u8>,
+    /// Bytes of the (decoded) body.
+    pub len: u64,
+    /// Whitespace-separated words in it.
+    pub words: u64,
+    /// One of the variant's payloads occurs in it: as sent, percent-decoded, or HTML-escaped.
+    pub reflected: bool,
     pub elapsed_ms: u64,
     pub payloads: Vec<String>,
+}
+
+impl Observed {
+    /// Measure `body`, the response to the variant that carried `payloads`.
+    pub fn of(
+        exchange_id: String,
+        status: Option<u16>,
+        body: &[u8],
+        elapsed_ms: u64,
+        payloads: Vec<String>,
+    ) -> Observed {
+        let text = String::from_utf8_lossy(body);
+        let reflected = payloads.iter().any(|p| {
+            !p.is_empty()
+                && (text.contains(p.as_str())
+                    || text.contains(&crate::bound::percent_decode_str(p, true))
+                    || text.contains(&html_escape(p)))
+        });
+        Observed {
+            exchange_id,
+            status,
+            len: body.len() as u64,
+            words: text.split_whitespace().count() as u64,
+            reflected,
+            elapsed_ms,
+            payloads,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -293,11 +328,8 @@ pub fn cluster(run_id: &str, obs: &[Observed]) -> Value {
         v.sort_unstable();
         v[v.len() / 2]
     };
-    let lens: Vec<u64> = obs.iter().map(|o| o.body.len() as u64).collect();
-    let words: Vec<u64> = obs
-        .iter()
-        .map(|o| String::from_utf8_lossy(&o.body).split_whitespace().count() as u64)
-        .collect();
+    let lens: Vec<u64> = obs.iter().map(|o| o.len).collect();
+    let words: Vec<u64> = obs.iter().map(|o| o.words).collect();
     let times: Vec<u64> = obs.iter().map(|o| o.elapsed_ms).collect();
     let med_len = median(lens.clone());
     let med_words = median(words.clone());
@@ -309,18 +341,11 @@ pub fn cluster(run_id: &str, obs: &[Observed]) -> Value {
 
     let mut groups: BTreeMap<GroupKey, Vec<&Observed>> = BTreeMap::new();
     for (i, o) in obs.iter().enumerate() {
-        let text = String::from_utf8_lossy(&o.body);
-        let reflected = o.payloads.iter().any(|p| {
-            !p.is_empty()
-                && (text.contains(p.as_str())
-                    || text.contains(&crate::bound::percent_decode_str(p, true))
-                    || text.contains(&html_escape(p)))
-        });
         let key = GroupKey {
             status: o.status,
             length_bucket: lens[i] / len_w,
             word_bucket: words[i] / word_w,
-            reflected,
+            reflected: o.reflected,
             slow: times[i] > slow_at,
         };
         groups.entry(key).or_default().push(o);
@@ -423,21 +448,23 @@ mod tests {
     #[test]
     fn the_odd_one_out_is_an_outlier() {
         let mut obs: Vec<Observed> = (0..400)
-            .map(|i| Observed {
-                exchange_id: format!("E{i}"),
-                status: Some(200),
-                body: format!("item {i}").into_bytes(),
-                elapsed_ms: 5,
-                payloads: vec![i.to_string()],
+            .map(|i| {
+                Observed::of(
+                    format!("E{i}"),
+                    Some(200),
+                    format!("item {i}").as_bytes(),
+                    5,
+                    vec![i.to_string()],
+                )
             })
             .collect();
-        obs.push(Observed {
-            exchange_id: "Ebad".into(),
-            status: Some(500),
-            body: b"SQL syntax error".to_vec(),
-            elapsed_ms: 5,
-            payloads: vec!["'".into()],
-        });
+        obs.push(Observed::of(
+            "Ebad".into(),
+            Some(500),
+            b"SQL syntax error",
+            5,
+            vec!["'".into()],
+        ));
         let v = cluster("r", &obs);
         let outliers = v["outliers"].as_array().unwrap();
         assert_eq!(outliers.len(), 1, "{v}");
@@ -446,13 +473,13 @@ mod tests {
 
     #[test]
     fn cluster_handles_multibyte_utf8_after_percent_in_payloads() {
-        let obs = vec![Observed {
-            exchange_id: "E1".into(),
-            status: Some(200),
-            body: b"echo a b<c".to_vec(),
-            elapsed_ms: 5,
-            payloads: vec!["%aé".into(), "%€".into(), "a+b%3Cc".into()],
-        }];
+        let obs = vec![Observed::of(
+            "E1".into(),
+            Some(200),
+            b"echo a b<c",
+            5,
+            vec!["%aé".into(), "%€".into(), "a+b%3Cc".into()],
+        )];
         let v = cluster("r", &obs);
         let outliers = v["outliers"].as_array().unwrap();
         assert_eq!(outliers.len(), 1, "{v}");

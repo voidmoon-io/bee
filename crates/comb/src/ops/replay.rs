@@ -175,12 +175,7 @@ pub fn side_of(icpt: &Interceptor, id: &str) -> Result<Side, OpError> {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let enc = icpt
-                .with_store(|s| s.blob_meta(sha))
-                .ok()
-                .flatten()
-                .map(|m| m.encoding)
-                .unwrap_or_else(|| "identity".into());
+            let enc = crate::store::content_encoding(&e.resp_head);
             crate::slice::decode(&raw, &enc, 4 * 1024 * 1024)
                 .map(|d| d.bytes)
                 .unwrap_or(raw)

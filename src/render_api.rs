@@ -382,16 +382,391 @@ fn validate_spec(spec: &RenderSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// Escape `s` in place when it holds anything a terminal would interpret (`safe_text`).
+fn clean_line(s: &mut String) {
+    let clean = match crate::safe_text::safe_line(s) {
+        std::borrow::Cow::Borrowed(_) => return,
+        std::borrow::Cow::Owned(clean) => clean,
+    };
+    *s = clean;
+}
+
+/// As [`clean_line`], for the multi-line fields: `\n` and `\t` survive.
+fn clean_block(s: &mut String) {
+    let clean = match crate::safe_text::safe_block(s) {
+        std::borrow::Cow::Borrowed(_) => return,
+        std::borrow::Cow::Owned(clean) => clean,
+    };
+    *s = clean;
+}
+
+fn clean_opt(s: &mut Option<String>) {
+    if let Some(s) = s {
+        clean_line(s);
+    }
+}
+
+fn clean_series(series: &mut [crate::render_spec::Series]) {
+    for crate::render_spec::Series { label, points: _ } in series {
+        clean_line(label);
+    }
+}
+
+fn clean_log_lines(lines: &mut [crate::render_spec::LogLine]) {
+    for crate::render_spec::LogLine { text, level } in lines {
+        clean_line(text);
+        clean_opt(level);
+    }
+}
+
+fn clean_rows(rows: &mut [crate::render_spec::Row]) {
+    for crate::render_spec::Row { cells, color } in rows {
+        cells.iter_mut().for_each(clean_line);
+        clean_opt(color);
+    }
+}
+
+fn clean_span(span: &mut crate::render_spec::TraceSpan) {
+    let crate::render_spec::TraceSpan {
+        label,
+        start_ms: _,
+        duration_ms: _,
+        status,
+        detail,
+    } = span;
+    clean_line(label);
+    clean_opt(status);
+    clean_opt(detail);
+}
+
+fn clean_stat(stat: &mut crate::render_spec::StatItem) {
+    let crate::render_spec::StatItem {
+        label,
+        value,
+        delta,
+        color,
+        spark: _,
+    } = stat;
+    clean_line(label);
+    clean_line(value);
+    clean_opt(delta);
+    clean_opt(color);
+}
+
+fn clean_tree(nodes: &mut [crate::render_spec::TreeNode]) {
+    for crate::render_spec::TreeNode {
+        label,
+        status,
+        detail,
+        children,
+    } in nodes
+    {
+        clean_line(label);
+        clean_opt(status);
+        clean_opt(detail);
+        clean_tree(children);
+    }
+}
+
+fn clean_effect(effect: &mut Option<EffectSpec>) {
+    if let Some(EffectSpec::Pulse { color, .. }) = effect {
+        clean_line(color);
+    }
+}
+
+/// Escape every string a visual script put in `spec`, in place (`safe_text`).
+///
+/// A spec's strings are model-written and are drawn in the operator's terminal: some through
+/// widgets that keep bidi and zero-width characters, some through raw cell writes that keep
+/// everything, and headless as plain text. Sanitizing here, once, where a spec enters, means no
+/// renderer has to remember to. Single-line fields are escaped with `safe_line`; the multi-line
+/// ones (`Text`/`Markdown` content) keep their newlines. Every variant and field is named, so a
+/// new string field cannot be added without deciding how it is escaped.
+pub fn sanitize_spec(spec: &mut RenderSpec) {
+    use crate::render_spec::{
+        Bar, CanvasLayer, CanvasPass, CanvasSource, DiffLine, Dot, GraphEdge, GraphNode, GridCell,
+        HeatRow, PipelineStage,
+    };
+    use RenderSpec::*;
+    match spec {
+        BarChart {
+            title,
+            bars,
+            x_label,
+            y_label,
+            color,
+        } => {
+            clean_line(title);
+            for Bar { label, value: _ } in bars {
+                clean_line(label);
+            }
+            clean_opt(x_label);
+            clean_opt(y_label);
+            clean_opt(color);
+        }
+        LineChart { title, series } | ScatterPlot { title, series } => {
+            clean_line(title);
+            clean_series(series);
+        }
+        AreaChart {
+            title,
+            series,
+            color,
+        } => {
+            clean_line(title);
+            clean_series(series);
+            clean_opt(color);
+        }
+        Heatmap { title, rows, color } => {
+            clean_line(title);
+            for HeatRow { label, values: _ } in rows {
+                clean_line(label);
+            }
+            clean_opt(color);
+        }
+        Sparkline { title, data: _ } => clean_line(title),
+        LogTail {
+            title,
+            lines,
+            max_rows: _,
+        } => {
+            clean_line(title);
+            clean_log_lines(lines);
+        }
+        Table {
+            title,
+            headers,
+            rows,
+        } => {
+            clean_line(title);
+            headers.iter_mut().for_each(clean_line);
+            clean_rows(rows);
+        }
+        Gauge {
+            title,
+            value: _,
+            label,
+            color,
+        } => {
+            clean_line(title);
+            clean_opt(label);
+            clean_opt(color);
+        }
+        DotGrid { title, dots } => {
+            clean_line(title);
+            for Dot { label, state: _ } in dots {
+                clean_line(label);
+            }
+        }
+        Text {
+            content,
+            style,
+            bold: _,
+            dim: _,
+        } => {
+            clean_block(content);
+            clean_opt(style);
+        }
+        AsciiArt { lines } => lines.iter_mut().for_each(clean_line),
+        Markdown { content } => clean_block(content),
+        Separator | Sprite { spec: _ } | Animation { spec: _ } => {}
+        Layout {
+            direction: _,
+            children,
+        } => children.iter_mut().for_each(sanitize_spec),
+        Grid {
+            rows: _,
+            cols: _,
+            col_weights: _,
+            row_weights: _,
+            gap: _,
+            cells,
+        } => {
+            for GridCell {
+                row: _,
+                col: _,
+                row_span: _,
+                col_span: _,
+                title,
+                content,
+            } in cells
+            {
+                clean_opt(title);
+                sanitize_spec(content);
+            }
+        }
+        Telemetry { title, metrics } => {
+            clean_line(title);
+            metrics.iter_mut().for_each(clean_line);
+        }
+        Waterfall { title, spans } => {
+            clean_line(title);
+            spans.iter_mut().for_each(clean_span);
+        }
+        StatBoard { title, stats } => {
+            clean_line(title);
+            stats.iter_mut().for_each(clean_stat);
+        }
+        Diff { title, lines } => {
+            clean_line(title);
+            for DiffLine { kind, text } in lines {
+                clean_line(kind);
+                clean_line(text);
+            }
+        }
+        Tree { title, nodes } => {
+            clean_line(title);
+            clean_tree(nodes);
+        }
+        Pipeline { title, stages } => {
+            clean_line(title);
+            for PipelineStage {
+                label,
+                status,
+                detail,
+            } in stages
+            {
+                clean_line(label);
+                clean_line(status);
+                clean_opt(detail);
+            }
+        }
+        Canvas {
+            title,
+            cols: _,
+            rows: _,
+            seed: _,
+            time: _,
+            layers,
+            passes,
+        } => {
+            clean_line(title);
+            for CanvasLayer { source, alpha: _ } in layers {
+                match source {
+                    CanvasSource::Noise {
+                        scale: _,
+                        octaves: _,
+                        ink,
+                    }
+                    | CanvasSource::Plasma {
+                        freq_x: _,
+                        freq_y: _,
+                        ink,
+                    }
+                    | CanvasSource::Radial {
+                        cx: _,
+                        cy: _,
+                        radius: _,
+                        ring: _,
+                        eclipse: _,
+                        ink,
+                    }
+                    | CanvasSource::ScalarGrid { values: _, ink } => clean_opt(ink),
+                    CanvasSource::Graph { nodes, edges } => {
+                        for GraphNode {
+                            id,
+                            label,
+                            x: _,
+                            y: _,
+                            status,
+                        } in nodes
+                        {
+                            clean_line(id);
+                            clean_line(label);
+                            clean_opt(status);
+                        }
+                        for GraphEdge {
+                            from,
+                            to,
+                            label,
+                            color,
+                        } in edges
+                        {
+                            clean_line(from);
+                            clean_line(to);
+                            clean_opt(label);
+                            clean_opt(color);
+                        }
+                    }
+                }
+            }
+            for pass in passes {
+                match pass {
+                    CanvasPass::Levels {
+                        contrast: _,
+                        gamma: _,
+                        cutoff: _,
+                    }
+                    | CanvasPass::Dither { strength: _ } => {}
+                    CanvasPass::Style { mode, ramp } => {
+                        clean_line(mode);
+                        clean_opt(ramp);
+                    }
+                    CanvasPass::Contour { threshold: _, ink }
+                    | CanvasPass::Edge { threshold: _, ink } => clean_opt(ink),
+                }
+            }
+        }
+    }
+}
+
+/// [`sanitize_spec`] for an incremental panel update: the same strings, arriving piecemeal.
+pub fn sanitize_patch(patch: &mut crate::render_spec::PanelPatch) {
+    use crate::render_spec::PanelPatch::*;
+    match patch {
+        Replace { spec } => sanitize_spec(spec),
+        AppendLog { lines, max_rows: _ } => clean_log_lines(lines),
+        SetGauge { value: _, label } => clean_opt(label),
+        AppendPoints { series, points: _ } => clean_line(series),
+        SetTableRows { rows, append: _ } => clean_rows(rows),
+        AppendSpan { span } => clean_span(span),
+        SetStat { stat } => clean_stat(stat),
+        SetText { content } => clean_block(content),
+        SetTitle { title } => clean_line(title),
+        SetCanvasTime { time: _ } => {}
+    }
+}
+
+/// [`sanitize_spec`] / [`sanitize_patch`] for whichever of the two a panel op carries.
+pub fn sanitize_panel_op(op: &mut PanelOp) {
+    match op {
+        PanelOp::Upsert {
+            id: _,
+            spec,
+            ttl_ms: _,
+            effect,
+        } => {
+            sanitize_spec(spec);
+            clean_effect(effect);
+        }
+        PanelOp::Patch {
+            id: _,
+            patch,
+            effect,
+        } => {
+            sanitize_patch(patch);
+            clean_effect(effect);
+        }
+        PanelOp::Remove { id: _ } | PanelOp::Clear => {}
+    }
+}
+
 pub fn validate_outcome(outcome: &mut RenderOutcome) -> Result<(), String> {
     if outcome.panel_ops.len() > 64 || outcome.render_calls > 1000 {
         return Err("render output exceeds limits".into());
     }
-    if let Some(spec) = &outcome.inline {
+    // Each spec is sanitized as soon as its structure is known to be bounded, and before anything
+    // else reads it: from here on no string in the outcome can carry a terminal control sequence.
+    if let Some(spec) = &mut outcome.inline {
         validate_spec(spec)?;
+        sanitize_spec(spec);
         check_fits(spec, None)?;
     }
+    clean_effect(&mut outcome.inline_effect);
     if let Some((spec, ttl, effect)) = &mut outcome.overlay {
         validate_spec(spec)?;
+        sanitize_spec(spec);
+        clean_effect(effect);
         if ttl == &Some(0) {
             return Err("TTL must be positive".into());
         }
@@ -413,6 +788,8 @@ pub fn validate_outcome(outcome: &mut RenderOutcome) -> Result<(), String> {
             } => {
                 validate_panel_id(id)?;
                 validate_spec(spec)?;
+                sanitize_spec(spec);
+                clean_effect(effect);
                 check_fits(spec, Some(id))?;
                 if *ttl_ms == Some(0) {
                     return Err("TTL must be positive".into());
@@ -427,6 +804,10 @@ pub fn validate_outcome(outcome: &mut RenderOutcome) -> Result<(), String> {
                 validate_panel_id(id)?;
                 if let crate::render_spec::PanelPatch::Replace { spec } = patch {
                     validate_spec(spec)?;
+                }
+                sanitize_patch(patch);
+                clean_effect(effect);
+                if let crate::render_spec::PanelPatch::Replace { spec } = patch {
                     check_fits(spec, Some(id))?;
                 }
                 if let crate::render_spec::PanelPatch::SetGauge { value, .. } = patch {
@@ -442,4 +823,115 @@ pub fn validate_outcome(outcome: &mut RenderOutcome) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+    use crate::safe_text::safe_block;
+
+    /// Every string anywhere in `value` is free of characters a terminal would interpret.
+    fn assert_clean(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => assert!(
+                matches!(safe_block(s), std::borrow::Cow::Borrowed(_)),
+                "a string kept an interpreted char: {s:?}"
+            ),
+            serde_json::Value::Array(items) => items.iter().for_each(assert_clean),
+            serde_json::Value::Object(map) => map.values().for_each(assert_clean),
+            _ => {}
+        }
+    }
+
+    const OSC52: &str = "\u{1b}]52;c;ZWNobyBwd25lZA==\u{7}";
+
+    fn outcome(value: serde_json::Value) -> RenderOutcome {
+        let mut outcome: RenderOutcome = serde_json::from_value(value).expect("a render outcome");
+        validate_outcome(&mut outcome).expect("valid");
+        outcome
+    }
+
+    #[test]
+    fn a_validated_outcome_carries_no_terminal_control_sequence() {
+        let evil = format!("{OSC52}\u{202e}\u{9b}2J\u{200b}\r");
+        let spec = serde_json::json!({
+            "kind": "layout", "direction": "vertical", "children": [
+                {"kind": "bar_chart", "title": evil, "bars": [{"label": evil, "value": 1}],
+                 "x_label": evil, "y_label": evil, "color": evil},
+                {"kind": "line_chart", "title": evil,
+                 "series": [{"label": evil, "points": [{"x": 0.0, "y": 1.0}]}]},
+                {"kind": "heatmap", "title": evil, "rows": [{"label": evil, "values": [1.0]}]},
+                {"kind": "log_tail", "title": evil, "lines": [{"text": evil, "level": evil}]},
+                {"kind": "table", "title": evil, "headers": [evil],
+                 "rows": [{"cells": [evil], "color": evil}]},
+                {"kind": "gauge", "title": evil, "value": 0.5, "label": evil},
+                {"kind": "dot_grid", "title": evil, "dots": [{"label": evil, "state": "pass"}]},
+                {"kind": "text", "content": evil, "style": evil},
+                {"kind": "ascii_art", "lines": [evil]},
+                {"kind": "markdown", "content": evil},
+                {"kind": "grid", "rows": 1, "cols": 1, "cells": [
+                    {"row": 0, "col": 0, "title": evil,
+                     "content": {"kind": "text", "content": evil}}]},
+                {"kind": "waterfall", "title": evil, "spans": [
+                    {"label": evil, "start_ms": 0.0, "duration_ms": 1.0, "status": evil,
+                     "detail": evil}]},
+                {"kind": "stat_board", "title": evil, "stats": [
+                    {"label": evil, "value": evil, "delta": evil, "color": evil}]},
+                {"kind": "diff", "title": evil, "lines": [{"kind": evil, "text": evil}]},
+                {"kind": "tree", "title": evil, "nodes": [
+                    {"label": evil, "status": evil, "detail": evil,
+                     "children": [{"label": evil}]}]},
+                {"kind": "pipeline", "title": evil,
+                 "stages": [{"label": evil, "status": evil, "detail": evil}]},
+                {"kind": "canvas", "title": evil, "cols": 40, "rows": 8, "layers": [
+                    {"source": "noise", "ink": evil},
+                    {"source": "graph",
+                     "nodes": [{"id": evil, "label": evil, "x": 0.5, "y": 0.5, "status": evil}],
+                     "edges": [{"from": evil, "to": evil, "label": evil, "color": evil}]}],
+                 "passes": [{"pass": "style", "mode": evil, "ramp": evil},
+                            {"pass": "edge", "ink": evil}]},
+            ]
+        });
+        let patches = [
+            serde_json::json!({"patch": "replace", "spec": {"kind": "text", "content": evil}}),
+            serde_json::json!({"patch": "append_log", "lines": [{"text": evil, "level": evil}]}),
+            serde_json::json!({"patch": "set_gauge", "value": 0.5, "label": evil}),
+            serde_json::json!({"patch": "append_points", "series": evil, "points": []}),
+            serde_json::json!({"patch": "set_table_rows", "rows": [{"cells": [evil]}]}),
+            serde_json::json!({"patch": "append_span", "span":
+                {"label": evil, "start_ms": 0.0, "duration_ms": 1.0, "detail": evil}}),
+            serde_json::json!({"patch": "set_stat", "stat": {"label": evil, "value": evil}}),
+            serde_json::json!({"patch": "set_text", "content": evil}),
+            serde_json::json!({"patch": "set_title", "title": evil}),
+        ];
+        let mut panel_ops = vec![serde_json::json!({
+            "op": "upsert", "id": "p", "spec": spec,
+            "effect": {"kind": "pulse", "color": evil, "ms": 200}
+        })];
+        panel_ops.extend(
+            patches
+                .iter()
+                .map(|patch| serde_json::json!({"op": "patch", "id": "p", "patch": patch})),
+        );
+        let outcome = outcome(serde_json::json!({
+            "inline": spec,
+            "inline_effect": {"kind": "pulse", "color": evil, "ms": 200},
+            "overlay": [spec, null, {"kind": "pulse", "color": evil, "ms": 200}],
+            "panel_ops": panel_ops,
+            "render_calls": 3,
+        }));
+        assert_clean(&serde_json::to_value(&outcome).expect("serializes"));
+    }
+
+    #[test]
+    fn sanitizing_keeps_the_text_and_the_newlines_of_a_block() {
+        let outcome = outcome(serde_json::json!({
+            "inline": {"kind": "text", "content": format!("one\n{OSC52}two")},
+            "inline_effect": null, "overlay": null, "panel_ops": [], "render_calls": 1,
+        }));
+        let Some(RenderSpec::Text { content, .. }) = outcome.inline else {
+            panic!("a text widget");
+        };
+        assert_eq!(content, "one\n\\x1b]52;c;ZWNobyBwd25lZA==\\x07two");
+    }
 }

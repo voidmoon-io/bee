@@ -618,7 +618,9 @@ pub fn render_into(spec: &RenderSpec, area: Rect, buf: &mut Buffer) {
                 let label: String = row.label.chars().take(label_w as usize).collect();
                 for (ci, ch) in label.chars().enumerate() {
                     if inner.x + ci as u16 <= inner.right() && y < inner.bottom() {
-                        buf[(inner.x + ci as u16, y)].set_char(ch).set_fg(dim_fg);
+                        buf[(inner.x + ci as u16, y)]
+                            .set_char(crate::viz::cells::cell_char(ch))
+                            .set_fg(dim_fg);
                     }
                 }
                 for (ci, &val) in row.values.iter().enumerate() {
@@ -1365,6 +1367,33 @@ mod log_tail_tests {
         let out = symbols(&tail(2, None), 40, 4);
         assert!(out.contains("E line-0"), "error marked with E:\n{out}");
         assert!(out.contains("  line-1"), "unleveled lines unmarked:\n{out}");
+    }
+
+    /// The heatmap writes its row labels with `Cell::set_char`, which filters nothing: a label is
+    /// script-controlled, so an escape sequence in one must not reach a cell.
+    #[test]
+    fn an_escape_sequence_in_a_heatmap_row_label_never_reaches_a_cell() {
+        let spec = RenderSpec::Heatmap {
+            title: "load".into(),
+            rows: vec![
+                crate::render_spec::HeatRow {
+                    label: "\u{1b}]52;c;QQ==\u{7}".into(),
+                    values: vec![0.1, 0.9],
+                },
+                crate::render_spec::HeatRow {
+                    label: "\u{9b}2J\u{202e}x\u{200b}".into(),
+                    values: vec![0.5, 0.2],
+                },
+            ],
+            color: None,
+        };
+        let out = symbols(&spec, 40, 6);
+        assert!(out.contains("]52;c;QQ=="), "label kept:\n{out}");
+        let bad: Vec<char> = out
+            .chars()
+            .filter(|c| *c != '\n' && crate::viz::cells::cell_char(*c) != *c)
+            .collect();
+        assert!(bad.is_empty(), "interpreted chars reached a cell: {bad:?}");
     }
 
     #[test]

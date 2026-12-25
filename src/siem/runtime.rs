@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bee_core::CompiledSiem;
 use sha2::{Digest, Sha256};
@@ -32,6 +33,7 @@ struct RuntimeInner {
     policy: CompiledSiem,
     enforcement_layer: String,
     backends: BTreeMap<String, Arc<dyn TelemetryBackend>>,
+    backend_timeout: Duration,
     field_mappings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     store: Arc<dyn ObservationStore>,
     scanned_bytes: AtomicU64,
@@ -62,6 +64,7 @@ impl SiemRuntime {
             store,
         )
         .with_field_mappings(worker.field_mappings().clone())
+        .with_backend_timeout(worker.request_timeout())
     }
 
     /// Construct a runtime from arbitrary [`TelemetryBackend`] and [`ObservationStore`] adapters
@@ -85,6 +88,7 @@ impl SiemRuntime {
                 policy,
                 enforcement_layer: enforcement_layer.into(),
                 backends,
+                backend_timeout: Duration::ZERO,
                 field_mappings: BTreeMap::new(),
                 store,
                 scanned_bytes: AtomicU64::new(0),
@@ -109,6 +113,7 @@ impl SiemRuntime {
                 policy: inner.policy.clone(),
                 enforcement_layer: inner.enforcement_layer.clone(),
                 backends: inner.backends.clone(),
+                backend_timeout: inner.backend_timeout,
                 field_mappings,
                 store: inner.store.clone(),
                 scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
@@ -131,11 +136,35 @@ impl SiemRuntime {
                 policy: inner.policy.clone(),
                 enforcement_layer: inner.enforcement_layer.clone(),
                 backends: inner.backends.clone(),
+                backend_timeout: inner.backend_timeout,
                 field_mappings: inner.field_mappings.clone(),
                 store: inner.store.clone(),
                 scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
                 next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
                 clock,
+            }),
+        }
+    }
+
+    /// Record how long one backend request can take before the backend adapter gives up, so the
+    /// `siem_*` tools can ask for a call deadline that outlasts it.
+    pub fn with_backend_timeout(self, backend_timeout: Duration) -> Self {
+        let inner = &self.inner;
+        Self {
+            inner: Arc::new(RuntimeInner {
+                session_id: inner.session_id.clone(),
+                session_tag: inner.session_tag.clone(),
+                session_salt: inner.session_salt,
+                engagement_id: inner.engagement_id.clone(),
+                policy: inner.policy.clone(),
+                enforcement_layer: inner.enforcement_layer.clone(),
+                backends: inner.backends.clone(),
+                backend_timeout,
+                field_mappings: inner.field_mappings.clone(),
+                store: inner.store.clone(),
+                scanned_bytes: AtomicU64::new(inner.scanned_bytes.load(Ordering::Relaxed)),
+                next_obs_seq: AtomicU64::new(inner.next_obs_seq.load(Ordering::Relaxed)),
+                clock: inner.clock.clone(),
             }),
         }
     }
@@ -166,6 +195,11 @@ impl SiemRuntime {
 
     pub fn field_mappings(&self) -> &BTreeMap<String, BTreeMap<String, Vec<String>>> {
         &self.inner.field_mappings
+    }
+
+    /// The longest a single backend request can take, or zero when unknown (in-process backends).
+    pub fn backend_timeout(&self) -> Duration {
+        self.inner.backend_timeout
     }
 
     pub fn scanned_bytes(&self) -> u64 {

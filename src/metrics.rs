@@ -172,8 +172,27 @@ pub fn metrics_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
     let dir = base.join("bee").join("metrics");
-    let _ = std::fs::create_dir_all(&dir);
+    create_private_dir(&dir);
     Some(dir.join("events.jsonl"))
+}
+
+/// Create the metrics directory for its owner only (`0700`): the log names every project path and
+/// session the operator ran. Best-effort, like the rest of metrics recording.
+fn create_private_dir(dir: &Path) {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let _ = builder.create(dir);
+    #[cfg(unix)]
+    {
+        // A directory an earlier bee created with the umask's permissions.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
 }
 
 /// The current working directory as a string, for per-project attribution. `"?"` if unavailable.
@@ -295,7 +314,14 @@ fn append_json<T: Serialize>(path: &Path, rec: &T) {
         return;
     };
     line.push('\n');
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -336,6 +362,35 @@ mod tests {
             cache_write_tokens: 200,
             reasoning_tokens: 100,
             cache_write_1h_tokens: 0,
+        }
+    }
+
+    /// The log names every project path and session the operator ran: nobody else may read it.
+    #[cfg(unix)]
+    #[test]
+    fn metrics_directory_and_log_are_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+
+        // A directory an earlier bee left world-readable is narrowed, and a new one starts narrow.
+        let loose = tmp.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for dir in [loose, tmp.path().join("state/bee/metrics")] {
+            create_private_dir(&dir);
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+            let log = dir.join("events.jsonl");
+            Recorder::to_path(&log, "repl", "s1").record(
+                "mock/scripted",
+                sample_usage(),
+                10,
+                None,
+                "end_turn",
+                "ok",
+            );
+            assert_eq!(mode(&log), 0o600, "{}", log.display());
+            assert_eq!(read_log(&log).len(), 1);
         }
     }
 

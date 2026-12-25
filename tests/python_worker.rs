@@ -215,7 +215,7 @@ a, b = await asyncio.gather(
     tools.read_file({'path': 'second.log'}),
 )
 rows = data.extract('{host} {code:int}', a['text'] + '\\n' + b['text'])
-bad = data.query('map(select(.code >= 500))', rows)
+bad = data.query('map(select(.code >= 500) | {code, host})', rows)
 nums = [int(m) for m in re.findall(r'\\d+', data.to('md', bad))]
 {'bad_count': len(bad), 'nums': nums}
 ";

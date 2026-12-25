@@ -146,6 +146,10 @@ jobs:
             -E 'test(trigger_workflows::) | test(declarative_workflows::)'
           mbx nextest run --features legacy-python,durable-sessions --locked --test durable \
             -E 'test(durable_codemode::)'
+      - name: test (virtual shell, SIEM and Python with full features)
+        # Feature unification changes JSON map ordering. Exercise the rendered tables
+        # and the HTTP history snapshot with interception and Python enabled together.
+        run: mbx nextest run --features full --locked --test vbash --test purple --test legacy_python
       - name: test (ACP agent)
         # 026: `bee acp` against a scripted ACP client; the consent cases use the scripted-audit
         # host sandbox (`test-support`).

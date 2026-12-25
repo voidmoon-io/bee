@@ -48,7 +48,7 @@ echo "---"
 
 # 2. `extract` log template -> `jq` filter -> `to csv`
 extract '{ip} - {user} [{ts}] "{method} {path} HTTP/{_}" {status:int}' access.log \
-  | jq 'map(select(.status >= 400) | {ip, user, path, status})' \
+  | jq 'map(select(.status >= 400) | {ip, path, status, user})' \
   | to csv
 "#;
 

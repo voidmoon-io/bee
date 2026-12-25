@@ -76,7 +76,13 @@ impl Clock for SystemClock {
 /// clock observed by every component holding a clone or [`SharedClock`] view of it.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
-    state: Arc<Mutex<Moment>>,
+    state: Arc<Mutex<ManualTime>>,
+}
+
+#[derive(Debug)]
+struct ManualTime {
+    instant: Instant,
+    wall: Duration,
 }
 
 impl ManualClock {
@@ -85,23 +91,15 @@ impl ManualClock {
         let unix_ms = u64::try_from(unix_secs.max(0))
             .unwrap_or(0)
             .saturating_mul(1_000);
-        Self {
-            state: Arc::new(Mutex::new(Moment {
-                instant: Instant::now(),
-                unix_secs,
-                unix_ms,
-            })),
-        }
+        Self::at_unix_ms(unix_ms)
     }
 
     /// Construct a manual clock starting at `unix_ms` milliseconds past the Unix epoch.
     pub fn at_unix_ms(unix_ms: u64) -> Self {
-        let unix_secs = i64::try_from(unix_ms / 1_000).unwrap_or(i64::MAX);
         Self {
-            state: Arc::new(Mutex::new(Moment {
+            state: Arc::new(Mutex::new(ManualTime {
                 instant: Instant::now(),
-                unix_secs,
-                unix_ms,
+                wall: Duration::from_millis(unix_ms),
             })),
         }
     }
@@ -115,9 +113,7 @@ impl ManualClock {
     pub fn advance(&self, delta: Duration) {
         let mut guard = self.state.lock().expect("manual clock lock poisoned");
         guard.instant += delta;
-        let delta_ms = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
-        guard.unix_ms = guard.unix_ms.saturating_add(delta_ms);
-        guard.unix_secs = i64::try_from(guard.unix_ms / 1_000).unwrap_or(i64::MAX);
+        guard.wall = guard.wall.saturating_add(delta);
     }
 
     /// Advance both monotonic and wall time by `secs` whole seconds.
@@ -133,14 +129,18 @@ impl ManualClock {
     /// Jump the wall clock to `unix_ms` without moving the monotonic clock backwards.
     pub fn set_unix_ms(&self, unix_ms: u64) {
         let mut guard = self.state.lock().expect("manual clock lock poisoned");
-        guard.unix_ms = unix_ms;
-        guard.unix_secs = i64::try_from(unix_ms / 1_000).unwrap_or(i64::MAX);
+        guard.wall = Duration::from_millis(unix_ms);
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Moment {
-        *self.state.lock().expect("manual clock lock poisoned")
+        let guard = self.state.lock().expect("manual clock lock poisoned");
+        Moment {
+            instant: guard.instant,
+            unix_secs: i64::try_from(guard.wall.as_secs()).unwrap_or(i64::MAX),
+            unix_ms: u64::try_from(guard.wall.as_millis()).unwrap_or(u64::MAX),
+        }
     }
 }
 
@@ -162,7 +162,19 @@ mod tests {
         let t1 = shared.now();
         assert_eq!(t1.unix_secs, 1_700_000_001);
         assert_eq!(t1.unix_ms, 1_700_000_001_050);
-        assert_eq!(t1.instant.duration_since(t0.instant), Duration::from_millis(1_050));
+        assert_eq!(
+            t1.instant.duration_since(t0.instant),
+            Duration::from_millis(1_050)
+        );
+    }
+
+    #[test]
+    fn manual_clock_clamps_before_epoch_and_retains_fractional_milliseconds() {
+        let clock = ManualClock::at_unix_secs(-1);
+        assert_eq!(clock.now_unix_secs(), 0);
+        clock.advance(Duration::from_micros(500));
+        clock.advance(Duration::from_micros(500));
+        assert_eq!(clock.now_unix_ms(), 1);
     }
 
     #[test]

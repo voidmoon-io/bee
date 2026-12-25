@@ -232,7 +232,8 @@ fn closure_follows_feature_edges() {
     assert!(closure(&features, "default").contains("test-support"));
     let full = closure(&features, "full");
     assert!(
-        full.iter().any(|e| enabled_test_only_feature(e) == Some("vm-test")),
+        full.iter()
+            .any(|e| enabled_test_only_feature(e) == Some("vm-test")),
         "cross-crate `comb/vm-test` edge must be detected: {full:?}"
     );
 }

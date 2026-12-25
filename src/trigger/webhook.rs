@@ -23,7 +23,8 @@
 //! rejects a repeat with `409`. A message is forgotten again only when it was turned away for a
 //! reason its sender is expected to retry (`429` rate limited, `503` queue full); one that
 //! authenticated but was malformed stays remembered. The memory is bounded and lives in this
-//! process only. Senders that sign a timestamp can be configured with `timestamp_header` +
+//! process only. When full, new deliveries receive 503 until space opens.
+//! Senders that sign a timestamp can be configured with `timestamp_header` +
 //! `signed_payload`, which also rejects captures older than `timestamp_tolerance_secs` across
 //! restarts; the replay memory of such a source always outlasts the period a signed timestamp
 //! stays acceptable.
@@ -85,7 +86,7 @@ pub const DEFAULT_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
 
 /// Longest replay window a source may configure (one day).
 const MAX_REPLAY_WINDOW_SECS: u64 = 86_400;
-/// Most replay keys remembered per source; the oldest are forgotten first.
+/// Maximum live replay keys per source. Never evict unexpired keys.
 const REPLAY_MEMORY_MAX_KEYS: usize = 65_536;
 /// Most peer addresses tracked by the failed-request limiter.
 const FAILED_AUTH_MAX_TRACKED_PEERS: usize = 16_384;
@@ -928,6 +929,12 @@ struct ReplayReservation {
     seqs: Vec<u64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayError {
+    Duplicate,
+    Full,
+}
+
 /// Bounded, time-windowed memory of deliveries seen by one source.
 ///
 /// `seen` and `order` always describe the same set of live keys: every key in `seen` has exactly
@@ -939,8 +946,7 @@ struct ReplayMemory {
     max_keys: usize,
     /// Live key -> sequence number of the reservation that holds it.
     seen: HashMap<ReplayKey, u64>,
-    /// Live reservations in the order they were made, for expiry and for forgetting the oldest
-    /// key when full.
+    /// Live reservations in the order they were made, for expiry.
     order: BTreeMap<u64, (Instant, ReplayKey)>,
     next_seq: u64,
     /// Latest time passed to `reserve`. Times are clamped to it so `order` is chronological even
@@ -966,9 +972,12 @@ impl ReplayMemory {
         }
     }
 
-    /// Record `keys` unless any of them was already seen within the window. Returns `None`
-    /// (recording nothing) for a repeat.
-    fn reserve(&mut self, now: Instant, keys: &[ReplayKey]) -> Option<ReplayReservation> {
+    /// Reserve a delivery atomically. Capacity pressure must never shorten the replay window.
+    fn reserve(
+        &mut self,
+        now: Instant,
+        keys: &[ReplayKey],
+    ) -> Result<ReplayReservation, ReplayError> {
         let now = self.latest.map_or(now, |latest| latest.max(now));
         self.latest = Some(now);
         while let Some((_, (at, _))) = self.order.first_key_value() {
@@ -978,16 +987,22 @@ impl ReplayMemory {
             self.forget_oldest();
         }
         if keys.iter().any(|key| self.seen.contains_key(key)) {
-            return None;
+            return Err(ReplayError::Duplicate);
         }
-        let mut seqs = Vec::with_capacity(keys.len());
+        // A request carries at most a digest and a delivery ID.
+        let needed = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| !keys[..*i].contains(k))
+            .count();
+        if needed > self.max_keys.saturating_sub(self.order.len()) {
+            return Err(ReplayError::Full);
+        }
+        let mut seqs = Vec::with_capacity(needed);
         for key in keys {
             if self.seen.contains_key(key) {
                 // The same key twice in one request: one reservation holds it.
                 continue;
-            }
-            while self.order.len() >= self.max_keys {
-                self.forget_oldest();
             }
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -996,7 +1011,7 @@ impl ReplayMemory {
             seqs.push(seq);
         }
         debug_assert_eq!(self.seen.len(), self.order.len());
-        Some(ReplayReservation { seqs })
+        Ok(ReplayReservation { seqs })
     }
 
     /// Forget what `reservation` recorded: the delivery was turned away for a reason its sender
@@ -1532,7 +1547,9 @@ where
     //    answered exactly like a wrong credential, after the same work.
     let source = config.sources.get(source_name);
     let outcome = match source {
-        Some(source) => source.auth.verify(&parts.headers, &body_bytes, now.unix_secs),
+        Some(source) => source
+            .auth
+            .verify(&parts.headers, &body_bytes, now.unix_secs),
         None => {
             decoy_mac(&body_bytes);
             decoy_bearer_digest();
@@ -1580,13 +1597,22 @@ where
             };
             replay_keys.push(ReplayKey::DeliveryId(delivery_id.to_string()));
         }
-        reservation = memory
+        let result = memory
             .lock()
-            .ok()
+            .map_err(|_| ReplayError::Full)
             .and_then(|mut memory| memory.reserve(now.instant, &replay_keys));
-        if reservation.is_none() {
-            return failed(StatusCode::CONFLICT, "duplicate delivery");
-        }
+        reservation = match result {
+            Ok(held) => Some(held),
+            Err(ReplayError::Duplicate) => {
+                return failed(StatusCode::CONFLICT, "duplicate delivery")
+            }
+            Err(ReplayError::Full) => {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "replay memory unavailable; retry later"}),
+                )
+            }
+        };
     }
 
     match admit_authenticated(&state, source, &parts.headers, &body_bytes, now.instant) {
@@ -1987,13 +2013,13 @@ mod tests {
         let key = |n: u8| ReplayKey::Digest([n; 32]);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
 
-        assert!(memory.reserve(t0, &[key(1)]).is_some());
+        assert!(memory.reserve(t0, &[key(1)]).is_ok());
         assert!(memory
             .reserve(t0 + Duration::from_secs(9), &[key(1)])
-            .is_none());
+            .is_err());
         // A repeat of any one key refuses the whole delivery and records nothing.
-        assert!(memory.reserve(t0, &[key(2), key(1)]).is_none());
-        assert!(memory.reserve(t0, &[key(2)]).is_some());
+        assert!(memory.reserve(t0, &[key(2), key(1)]).is_err());
+        assert!(memory.reserve(t0, &[key(2)]).is_ok());
         // Expired after the window.
         let again = memory
             .reserve(t0 + Duration::from_secs(10), &[key(1)])
@@ -2003,20 +2029,28 @@ mod tests {
         memory.release(&again);
         assert!(memory
             .reserve(t0 + Duration::from_secs(11), &[key(1)])
-            .is_some());
+            .is_ok());
 
-        // Bounded: the oldest key is forgotten to make room.
         let t1 = t0 + Duration::from_secs(100);
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 2);
-        for n in 1..=3 {
-            assert!(memory.reserve(t1, &[key(n)]).is_some());
-        }
-        assert!(memory.seen.len() <= 2 && memory.order.len() <= 2);
-        assert!(
-            memory.reserve(t1, &[key(1)]).is_some(),
-            "oldest key was forgotten"
+        memory.reserve(t1, &[key(1)]).unwrap();
+        assert_eq!(
+            memory.reserve(t1, &[key(2), key(3)]).unwrap_err(),
+            ReplayError::Full
         );
-        assert!(memory.reserve(t1, &[key(3)]).is_none());
+        assert_eq!(memory.seen.len(), 1);
+        memory.reserve(t1, &[key(2)]).unwrap();
+        assert_eq!(
+            memory.reserve(t1, &[key(3)]).unwrap_err(),
+            ReplayError::Full
+        );
+        assert_eq!(
+            memory.reserve(t1, &[key(1)]).unwrap_err(),
+            ReplayError::Duplicate
+        );
+        memory
+            .reserve(t1 + Duration::from_secs(10), &[key(3)])
+            .unwrap();
     }
 
     #[test]
@@ -2031,7 +2065,7 @@ mod tests {
 
         // One accepted delivery, then far more reserve-and-release rounds than the memory holds
         // (requests that authenticated and were then turned away).
-        assert!(memory.reserve(t0, &[key(0)]).is_some());
+        assert!(memory.reserve(t0, &[key(0)]).is_ok());
         for n in 1..=100 {
             let turned_away = memory.reserve(t0, &[key(n)]).unwrap();
             memory.release(&turned_away);
@@ -2039,7 +2073,7 @@ mod tests {
         }
         assert_eq!(memory.seen.len(), 1);
         assert!(
-            memory.reserve(t0, &[key(0)]).is_none(),
+            memory.reserve(t0, &[key(0)]).is_err(),
             "the accepted delivery must still be remembered"
         );
     }
@@ -2054,22 +2088,22 @@ mod tests {
         // accepted. A late or repeated release for A must not forget B's delivery.
         let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
         memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_some());
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_ok());
         memory.release(&a);
-        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_none());
+        assert!(memory.reserve(t0, std::slice::from_ref(&key)).is_err());
 
         // The same after A's reservation expired and the key was reserved afresh.
         let mut memory = ReplayMemory::new(Duration::from_secs(10), 8);
         let a = memory.reserve(t0, std::slice::from_ref(&key)).unwrap();
         let later = t0 + Duration::from_secs(10);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_some());
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_ok());
         memory.release(&a);
-        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_none());
+        assert!(memory.reserve(later, std::slice::from_ref(&key)).is_err());
 
         // A time earlier than one already seen does not put the order out of sequence.
         assert!(memory
             .reserve(t0, &[ReplayKey::DeliveryId("d-2".into())])
-            .is_some());
+            .is_ok());
         let instants: Vec<Instant> = memory.order.values().map(|(at, _)| *at).collect();
         assert!(instants.windows(2).all(|pair| pair[0] <= pair[1]));
     }
@@ -2291,6 +2325,42 @@ mod tests {
 
     fn sign(message: &str) -> String {
         encode_hex_32(&hmac_sha256(b"secret", message.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn replay_capacity_returns_retryable_error_without_forgetting_deliveries() {
+        let h = harness(
+            r#"
+            [[sources]]
+            name = "s"
+            event = "s.event"
+            replay_window_secs = 15
+            [sources.auth]
+            kind = "hmac_sha256"
+            secret_env = "S"
+            header = "X-Sig"
+            "#,
+            8,
+        );
+        h.state.config.sources["s"]
+            .replay
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .max_keys = 1;
+        let first = r#"{"n":1}"#;
+        let next = r#"{"n":2}"#;
+        let headers = [("x-sig", sign(first))];
+        let other = [("x-sig", sign(next))];
+        assert_eq!(h.post("s", &headers, first, 0).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            h.post("s", &other, next, 0).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(h.post("s", &headers, first, 0).await, StatusCode::CONFLICT);
+        h.clock.advance_secs(15);
+        assert_eq!(h.post("s", &other, next, 0).await, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]

@@ -136,9 +136,11 @@ impl BreakerConfig {
             .ok_or_else(|| "[breaker] failing_streak must be >= 1".to_string())?;
         let denial_streak = NonZeroU32::new(self.denial_streak.unwrap_or(DEFAULT_DENIAL_STREAK))
             .ok_or_else(|| "[breaker] denial_streak must be >= 1".to_string())?;
-        let oscillation_cycles =
-            MinTwoU32::new(self.oscillation_cycles.unwrap_or(DEFAULT_OSCILLATION_CYCLES))
-                .ok_or_else(|| "[breaker] oscillation_cycles must be >= 2".to_string())?;
+        let oscillation_cycles = MinTwoU32::new(
+            self.oscillation_cycles
+                .unwrap_or(DEFAULT_OSCILLATION_CYCLES),
+        )
+        .ok_or_else(|| "[breaker] oscillation_cycles must be >= 2".to_string())?;
         let no_novelty_turns =
             NonZeroU32::new(self.no_novelty_turns.unwrap_or(DEFAULT_NO_NOVELTY_TURNS))
                 .ok_or_else(|| "[breaker] no_novelty_turns must be >= 1".to_string())?;
@@ -422,10 +424,8 @@ pub struct CircuitBreaker {
 
 impl CircuitBreaker {
     pub fn new(cfg: ResolvedBreaker, goal: impl Into<String>) -> Self {
-        let spend = SpendCap::with_unpriced_limit(
-            cfg.max_spend_usd.get(),
-            cfg.max_unpriced_tokens.get(),
-        );
+        let spend =
+            SpendCap::with_unpriced_limit(cfg.max_spend_usd.get(), cfg.max_unpriced_tokens.get());
         Self {
             cfg,
             state: BreakerState::Running,
@@ -1152,7 +1152,10 @@ mod tests {
         assert_eq!(MinTwoU32::new(1), None);
         assert_eq!(MinTwoU32::new(2).map(MinTwoU32::get), Some(2));
         // `Option<MinTwoU32>` inherits NonZeroU32's niche optimization (4 bytes, not 8).
-        assert_eq!(std::mem::size_of::<Option<MinTwoU32>>(), std::mem::size_of::<u32>());
+        assert_eq!(
+            std::mem::size_of::<Option<MinTwoU32>>(),
+            std::mem::size_of::<u32>()
+        );
 
         assert_eq!(PositiveFiniteF64::new(0.0), None);
         assert_eq!(PositiveFiniteF64::new(-0.0), None);
@@ -1160,6 +1163,9 @@ mod tests {
         assert_eq!(PositiveFiniteF64::new(f64::NAN), None);
         assert_eq!(PositiveFiniteF64::new(f64::INFINITY), None);
         assert_eq!(PositiveFiniteF64::new(f64::NEG_INFINITY), None);
-        assert_eq!(PositiveFiniteF64::new(25.0).map(PositiveFiniteF64::get), Some(25.0));
+        assert_eq!(
+            PositiveFiniteF64::new(25.0).map(PositiveFiniteF64::get),
+            Some(25.0)
+        );
     }
 }

@@ -131,6 +131,8 @@ impl EnforcementPlan {
 /// A backend capability or structural limit prevents a compiled Policy from being installed.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
+    #[error("inode-pinned executable '{target}' has reserved inode zero")]
+    ZeroInode { target: String },
     #[error("eBPF backend cannot enforce filesystem {kind} rule '{target}'")]
     UnsupportedFilesystem { kind: &'static str, target: String },
     #[error("exfiltration detection is enabled but no sensitive_paths are configured")]
@@ -335,6 +337,12 @@ fn plan_exec(rules: &[bee_core::CompiledExec]) -> Result<DenyList, PlanError> {
         // A pinned rule is decided in the kernel by identity, so `ExecMatch::Pinned` always
         // carries one by construction; the path rides along for the audit line only (017 FR-004).
         if let bee_core::ExecMatch::Pinned(id) = rule.match_by {
+            // The kernel wire format reserves zero for path matching.
+            if id.ino == 0 {
+                return Err(PlanError::ZeroInode {
+                    target: display_bytes(&rule.path),
+                });
+            }
             list.rules[i].ino = id.ino;
             list.rules[i].dev = id.dev;
         }
@@ -670,6 +678,21 @@ mod tests {
         assert_eq!(plan.exec_rules.rules[0].ino, 4242);
         assert_eq!(plan.exec_rules.rules[0].dev, 66_306);
         assert!(plan.exec_rules.rules[0].is_pinned());
+    }
+
+    #[test]
+    fn a_zero_inode_cannot_turn_a_pin_into_a_path_rule() {
+        let policy = CompiledPolicy {
+            exec: vec![CompiledExec::pinned(
+                b"/bin/tool".to_vec(),
+                bee_core::ExecIdentity { ino: 0, dev: 1 },
+            )],
+            ..CompiledPolicy::default()
+        };
+        assert!(matches!(
+            EnforcementPlan::prepare(&policy, ScopeMode::Enforce),
+            Err(PlanError::ZeroInode { .. })
+        ));
     }
 
     #[test]

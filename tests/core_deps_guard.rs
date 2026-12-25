@@ -281,9 +281,7 @@ fn strip_non_code_and_cfg_test(src: &str) -> Vec<(usize, String)> {
             continue;
         }
         // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
-        let raw_prefix_len = if bytes[i] == b'r'
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-        {
+        let raw_prefix_len = if bytes[i] == b'r' && (i == 0 || !is_ident_char(bytes[i - 1])) {
             Some(1)
         } else if i + 1 < n
             && (bytes[i] == b'b' || bytes[i] == b'c')
@@ -387,7 +385,13 @@ fn strip_non_code_and_cfg_test(src: &str) -> Vec<(usize, String)> {
                     pending_cfg_test = true;
                 }
                 for &b in &sb[idx..attr_end] {
-                    out.push(if b == b'\n' { b'\n' } else if pending_cfg_test { b' ' } else { b });
+                    out.push(if b == b'\n' {
+                        b'\n'
+                    } else if pending_cfg_test {
+                        b' '
+                    } else {
+                        b
+                    });
                 }
                 idx = attr_end;
                 continue;
@@ -479,10 +483,7 @@ fn parse_attr(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
             if depth == 0 {
                 let inner = std::str::from_utf8(&bytes[start + 2..j]).ok()?;
                 let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
-                let is_cfg_test = compact == "cfg(test)"
-                    || compact.starts_with("cfg(all(test,")
-                    || compact.contains(",test)")
-                    || compact.contains(",test,");
+                let is_cfg_test = compact == "cfg(test)" || compact.starts_with("cfg(all(test,");
                 return Some((j + 1, is_cfg_test));
             }
         }
@@ -500,7 +501,31 @@ fn scan_source_ambient_authority(
     let mut violations = Vec::new();
     let mut used_grants = BTreeSet::new();
 
-    for (line_no, line) in strip_non_code_and_cfg_test(src) {
+    let lines = strip_non_code_and_cfg_test(src);
+    // A grouped import has no literal std::fs or std::env substring. Scan the
+    // complete declaration so line breaks and aliases don't hide those modules.
+    static GROUP: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\bstd\s*::\s*\{([^;]*)\}\s*;").unwrap());
+    static MODULE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|,)\s*(?:r#)?(env|fs|process)\b").unwrap()
+    });
+    let code = lines
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for group in GROUP.captures_iter(&code) {
+        let body = group.get(1).unwrap();
+        for item in MODULE.captures_iter(body.as_str()) {
+            let module = item.get(1).unwrap();
+            let line = code[..body.start() + module.start()].lines().count().max(1);
+            violations.push(format!(
+                "{rel_path}:{line}: forbidden grouped import std::{}",
+                module.as_str()
+            ));
+        }
+    }
+    for (line_no, line) in lines {
         let lb = line.as_bytes();
         for &token in AMBIENT_AUTHORITY_TOKENS {
             let mut search_from = 0;
@@ -647,10 +672,11 @@ fn bee_common_has_no_terminal_or_runtime_dependency() {
     assert_pure_crate_contract(spec_for("crates/common"));
 
     // `aya` is allowed in `bee-common` ONLY as an optional dependency behind the `aya` feature.
-    let manifest: toml::Table = std::fs::read_to_string(workspace_root().join("crates/common/Cargo.toml"))
-        .expect("read crates/common/Cargo.toml")
-        .parse()
-        .expect("parse crates/common/Cargo.toml");
+    let manifest: toml::Table =
+        std::fs::read_to_string(workspace_root().join("crates/common/Cargo.toml"))
+            .expect("read crates/common/Cargo.toml")
+            .parse()
+            .expect("parse crates/common/Cargo.toml");
     let aya_optional = manifest
         .get("dependencies")
         .and_then(|d| d.get("aya"))
@@ -799,7 +825,10 @@ mod tests {
         violations.is_empty(),
         "clean file with grant + comments + #[cfg(test)] should pass: {violations:?}"
     );
-    assert!(used.contains(&("policy.rs".to_string(), "std::fs::read_to_string".to_string())));
+    assert!(used.contains(&(
+        "policy.rs".to_string(),
+        "std::fs::read_to_string".to_string()
+    )));
 
     // Same file attempting an UNGRANTED `std::fs::write`, `std::env::var`, or `Instant::now` in
     // production code must fail closed.
@@ -825,4 +854,21 @@ pub fn oops(p: &std::path::Path) {
         1,
         "ungranted file must not inherit policy.rs's grant: {other_violations:?}"
     );
+}
+
+#[test]
+fn grouped_imports_and_nonexclusive_test_cfg_are_checked() {
+    let src = r#"
+        use std::{
+            env as environment,
+            fs::{read, write},
+            process,
+        };
+        #[cfg(any(unix, test))]
+        fn enabled_in_production() { std::env::vars(); }
+        #[cfg(test)]
+        mod tests { use std::{fs, process}; }
+    "#;
+    let (violations, _) = scan_source_ambient_authority("example.rs", src, &[]);
+    assert_eq!(violations.len(), 4, "{violations:?}");
 }

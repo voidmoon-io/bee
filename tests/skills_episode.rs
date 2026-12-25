@@ -6,9 +6,19 @@ use std::path::PathBuf;
 
 use bee::provider::mock_model::MockModel;
 use bee::provider::{ToolCall, Turn};
-use bee::run_episode;
 use bee::scenario::Scenario;
 use bee::transcript::EpisodeStatus;
+use bee::{run_episode, run_episode_with, EpisodeOptions};
+
+/// An episode that carries a policy and runs on the host has to say so: on a build without
+/// enforcement, a policy nobody chose to run unenforced is refused. An enforcing build keeps the
+/// episode default (the kernel).
+fn on_host() -> EpisodeOptions {
+    EpisodeOptions {
+        enforcement: (!cfg!(feature = "enforce")).then_some(bee::session::Enforcement::Host),
+        ..Default::default()
+    }
+}
 
 /// Write a skills root under a unique temp dir holding one `greet` skill, and return the root.
 fn skills_root(tag: &str) -> PathBuf {
@@ -144,7 +154,7 @@ async fn skill_requiring_a_tool_grants_it_within_ceiling() {
     let mut scn = scenario(vec![root]);
     scn.policy_path = policy;
 
-    let t = run_episode(&bash_then_stop(), &scn, None, None).await;
+    let t = run_episode_with(&bash_then_stop(), &scn, None, None, on_host()).await;
 
     let call = t
         .turns
@@ -172,7 +182,7 @@ async fn grant_beyond_ceiling_is_refused_and_tool_withheld() {
     let mut scn = scenario(vec![root]);
     scn.policy_path = policy;
 
-    let t = run_episode(&bash_then_stop(), &scn, None, None).await;
+    let t = run_episode_with(&bash_then_stop(), &scn, None, None, on_host()).await;
 
     let call = t
         .turns
@@ -235,7 +245,7 @@ async fn untrusted_project_claude_skills_cannot_auto_grant_tools_or_shadow_built
         Turn::text("done"),
     ]);
 
-    let t = run_episode(&model, &scn, None, None).await;
+    let t = run_episode_with(&model, &scn, None, None, on_host()).await;
     let bash_call = t
         .turns
         .iter()

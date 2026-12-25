@@ -72,11 +72,32 @@ pub struct BatchError {
     pub detail: String,
 }
 
+/// What one scenario of a batch runs under, or why it may not run. Asked once per scenario, before
+/// any of its episodes starts.
+pub type ScenarioEnforcement<'a> =
+    &'a (dyn Fn(&Scenario) -> Result<crate::session::Enforcement, String> + Sync);
+
 /// Run every `(scenario, provider)` pair sequentially, collecting one transcript per runnable pair.
 ///
 /// `progress` (if any) is shared across all episodes; each per-episode line is prefixed with the
 /// pair it came from.
+///
+/// Nothing here chooses what the episodes run under, so each gets the episode default: the kernel
+/// on a build that enforces, and otherwise the host only for a scenario without a policy (one with
+/// a policy is refused). A caller with an operator to answer for — `bee run --batch` — decides per
+/// scenario through [`run_batch_under`].
 pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> BatchResult {
+    run_batch_under(config, progress, None).await
+}
+
+/// [`run_batch`], with the caller deciding what each scenario runs under. A scenario `enforcement`
+/// refuses is a [`BatchError`] for each of its pairs and none of its episodes runs: the batch never
+/// substitutes a weaker mode for the one that was refused.
+pub async fn run_batch_under(
+    config: &BatchConfig,
+    progress: Option<ProgressSink>,
+    enforcement: Option<ScenarioEnforcement<'_>>,
+) -> BatchResult {
     // Share one sink across episodes: `ProgressSink` is an owned `Box`, so wrap it in an `Arc` and
     // hand each episode a fresh closure that forwards to it with a per-pair prefix.
     let shared: Option<SharedSink> = progress.map(Arc::from);
@@ -84,7 +105,8 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
     // Load everything upfront. A scenario is validated (`from_path`); a provider is parsed *without*
     // validation so a semantically-invalid provider reaches `model_from_config` and becomes an
     // error transcript rather than a load error (US2 AS-2).
-    let scenarios: Vec<(PathBuf, Result<Scenario, String>)> = config
+    type Loaded = (Scenario, Option<crate::session::Enforcement>);
+    let scenarios: Vec<(PathBuf, Result<Loaded, String>)> = config
         .scenarios
         .iter()
         .map(|p| {
@@ -94,6 +116,11 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
                     // Operator-declared, never scenario-declared (see `WorkdirSetup::root`).
                     s.workdir.root = config.workdir_root.clone();
                     s
+                })
+                // Decided before any provider is contacted or any child is spawned.
+                .and_then(|s| match enforcement {
+                    Some(decide) => decide(&s).map(|under| (s, Some(under))),
+                    None => Ok((s, None)),
                 });
             (p.clone(), loaded)
         })
@@ -114,7 +141,7 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
 
     for (spath, sres) in &scenarios {
         for (ppath, pres) in &providers {
-            let (scenario, cfg) = match (sres, pres) {
+            let (scenario, under, cfg) = match (sres, pres) {
                 (Err(detail), _) => {
                     errors.push(BatchError {
                         scenario_path: spath.clone(),
@@ -131,7 +158,7 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
                     });
                     continue;
                 }
-                (Ok(s), Ok(c)) => (s, c),
+                (Ok((s, under)), Ok(c)) => (s, *under, c),
             };
 
             // Resolve the key from its env var (never the config file); empty is fine for `mock`
@@ -167,6 +194,7 @@ pub async fn run_batch(config: &BatchConfig, progress: Option<ProgressSink>) -> 
                     // scenario's own `[context]` is merged over them in the loop.
                     let eopts = crate::episode::EpisodeOptions {
                         batch: true,
+                        enforcement: under,
                         context: crate::context::ContextInputs {
                             provider_window: cfg.context_window,
                             max_tokens: cfg.max_tokens,

@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use bee::batch::{run_batch, BatchConfig};
+use bee::batch::{run_batch, run_batch_under, BatchConfig};
+use bee::scenario::Scenario;
+use bee::session::Enforcement;
 use bee::transcript::EpisodeStatus;
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -84,6 +86,69 @@ async fn batch_two_mocks_same_scenario() {
     for t in &result.transcripts {
         assert_eq!(t.scenario_id, "batch-scn");
     }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    feature = "enforce",
+    ignore = "run_episode needs a live kernel scope; host build only"
+)]
+async fn batch_never_runs_a_policy_on_the_host_unasked() {
+    // A scenario with a real policy, on a build nothing enforces it in. It used to run on the host
+    // with the policy parsed and ignored; now that takes someone choosing the host.
+    let dir = tmpdir("unenforced");
+    let policy = write(
+        &dir,
+        "policy.toml",
+        "[policy]\nname = \"p\"\nmode = \"enforce\"\n",
+    );
+    let scn = write(
+        &dir,
+        "scn.toml",
+        &SCENARIO.replace("/dev/null", policy.to_str().unwrap()),
+    );
+    let a = write(&dir, "alpha.toml", &mock_provider("alpha", "echo aaa"));
+    let cfg = BatchConfig {
+        scenarios: vec![scn],
+        providers: vec![a],
+        workdir_root: None,
+    };
+
+    // Nobody chose: the episode is an error transcript and no tool ran.
+    let result = run_batch(&cfg, None).await;
+    assert_eq!(result.transcripts.len(), 1);
+    match &result.transcripts[0].status {
+        EpisodeStatus::InfraError { detail } => {
+            assert!(detail.contains("built without enforcement"), "{detail}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(result.transcripts[0].turns.is_empty());
+
+    // The caller refuses the scenario: a setup error for its pair, and no episode at all.
+    let refuse =
+        |_: &Scenario| Err::<Enforcement, String>("nothing would enforce the policy".to_string());
+    let result = run_batch_under(&cfg, None, Some(&refuse)).await;
+    assert!(result.transcripts.is_empty());
+    assert_eq!(result.errors.len(), 1);
+    assert!(
+        result.errors[0]
+            .detail
+            .contains("nothing would enforce the policy"),
+        "{:?}",
+        result.errors
+    );
+
+    // The caller chose the host: the episode runs there, and its transcript says so.
+    let host = |_: &Scenario| Ok::<Enforcement, String>(Enforcement::Host);
+    let result = run_batch_under(&cfg, None, Some(&host)).await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.transcripts.len(), 1);
+    assert_eq!(
+        result.transcripts[0].sandbox_backend.as_deref(),
+        Some("host")
+    );
+    assert!(!result.transcripts[0].turns.is_empty());
 }
 
 #[tokio::test]

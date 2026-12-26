@@ -670,6 +670,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         let p = McpPolicy {
             enabled: true,

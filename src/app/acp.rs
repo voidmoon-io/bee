@@ -447,6 +447,7 @@ fn add_client_mcp(
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         if let Err(e) = server.validate() {
             notices.push(format!("MCP server '{}' not started: {e}", s.name));

@@ -87,6 +87,7 @@ mod visual_typescript_api;
 mod wakeups;
 mod webhook_ingress;
 mod workspace_snapshots;
+mod zword;
 
 /// Guard against orphan integration test files when `autotests = false` is set in `Cargo.toml`.
 ///

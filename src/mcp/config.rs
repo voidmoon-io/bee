@@ -93,6 +93,11 @@ pub struct McpServerConfig {
     /// avoiding prompt token bloat for large MCP servers (MOON-345).
     #[serde(default)]
     pub codemode: bool,
+    /// Optional per-server tool-call timeout override (seconds). Falls back to
+    /// `[mcp] tool_timeout_secs` when omitted. Useful for slower analysis servers such as
+    /// `zword-mcp` without loosening the global timeout for other servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_secs: Option<u64>,
 }
 
 impl McpServerConfig {
@@ -115,6 +120,14 @@ impl McpServerConfig {
     /// Whether this server signs in with OAuth (`auth = "oauth"`).
     pub fn uses_oauth(&self) -> bool {
         self.auth == Some(McpAuth::Oauth)
+    }
+
+    /// Effective per-tool-call timeout for this server: its own `tool_timeout_secs` if configured,
+    /// otherwise the policy-wide `tool_timeout_secs`.
+    pub fn effective_tool_timeout(&self, policy: &super::policy::McpPolicy) -> std::time::Duration {
+        self.tool_timeout_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or_else(|| policy.tool_timeout())
     }
 
     /// Semantic validation for one server entry. Returns a human-readable error string on failure
@@ -156,6 +169,14 @@ impl McpServerConfig {
                         self.name
                     ));
                 }
+            }
+        }
+        if let Some(secs) = self.tool_timeout_secs {
+            if secs < 1 {
+                return Err(format!(
+                    "mcp server '{}': `tool_timeout_secs` must be >= 1",
+                    self.name
+                ));
             }
         }
         self.validate_auth()
@@ -226,6 +247,7 @@ mod tests {
             allowed_tools: Some(vec!["read".into(), "write".into()]),
             denied_tools: Some(vec!["write".into()]),
             codemode: false,
+            tool_timeout_secs: None,
         };
         assert!(c.tool_allowed("read"));
         assert!(!c.tool_allowed("write")); // denied wins
@@ -250,6 +272,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         assert!(stdio_bad.validate().is_err());
 
@@ -276,6 +299,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         assert!(c.validate().is_err());
     }
@@ -421,5 +445,49 @@ mod tests {
         );
         assert!(cm_srv.codemode);
         cm_srv.validate().unwrap();
+    }
+
+    #[test]
+    fn per_server_tool_timeout_parses_validates_and_falls_back() {
+        let policy = super::super::policy::McpPolicy::default();
+        let default_srv = parse_server(
+            r#"
+            name = "zword"
+            transport = "stdio"
+            command = "/usr/local/bin/zword-mcp"
+            "#,
+        );
+        assert_eq!(default_srv.tool_timeout_secs, None);
+        assert_eq!(
+            default_srv.effective_tool_timeout(&policy),
+            std::time::Duration::from_secs(30)
+        );
+        default_srv.validate().unwrap();
+
+        let slow_srv = parse_server(
+            r#"
+            name = "zword"
+            transport = "stdio"
+            command = "/usr/local/bin/zword-mcp"
+            tool_timeout_secs = 120
+            "#,
+        );
+        assert_eq!(slow_srv.tool_timeout_secs, Some(120));
+        assert_eq!(
+            slow_srv.effective_tool_timeout(&policy),
+            std::time::Duration::from_secs(120)
+        );
+        slow_srv.validate().unwrap();
+
+        let zero_srv = parse_server(
+            r#"
+            name = "zword"
+            transport = "stdio"
+            command = "/usr/local/bin/zword-mcp"
+            tool_timeout_secs = 0
+            "#,
+        );
+        let err = zero_srv.validate().unwrap_err();
+        assert!(err.contains("tool_timeout_secs"), "{err}");
     }
 }

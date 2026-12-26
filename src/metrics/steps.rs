@@ -154,8 +154,12 @@ pub const PROVISIONAL_TABLE: &[(&str, StepClass)] = &[
     ("give_up", StepClass::Paperwork),
 ];
 
-/// The class of a call to tool `name`. A name in neither table is [`StepClass::Other`].
+/// The class of a call to tool `name`. A name in neither table is [`StepClass::Other`], except
+/// Zword reverse-engineering MCP calls (`mcp__zword__*`), which are static binary analysis.
 pub fn classify(name: &str) -> StepClass {
+    if name.starts_with("mcp__zword__") {
+        return StepClass::Analysis;
+    }
     CLASS_TABLE
         .iter()
         .chain(PROVISIONAL_TABLE)
@@ -809,5 +813,13 @@ mod tests {
         let text = render(&r);
         assert!(text.contains("total (2 episodes)"), "{text}");
         assert!(text.contains("other tools: frob×1"), "{text}");
+    }
+
+    #[test]
+    fn zword_mcp_tools_classify_as_analysis() {
+        assert_eq!(classify("mcp__zword__decompile"), StepClass::Analysis);
+        assert_eq!(classify("mcp__zword__find_string"), StepClass::Analysis);
+        assert_eq!(classify("mcp__zword__callers"), StepClass::Analysis);
+        assert_eq!(classify("mcp__other__foo"), StepClass::Other);
     }
 }

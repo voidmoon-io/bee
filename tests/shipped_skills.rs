@@ -17,6 +17,7 @@ fn shipped_skills_load_cleanly_and_name_known_tools() {
             .collect::<Vec<_>>()
     );
     assert!(registry.iter().any(|s| s.name == "impact-pivot"));
+    assert!(registry.iter().any(|s| s.name == "zword"));
     let agents: Vec<_> = registry.agents().collect();
     let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
     for expected in [

@@ -26,6 +26,7 @@ async fn mcp_summary_reports_servers_and_domain_policy() {
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     };
     let policy = McpPolicy {
         enabled: true,

@@ -40,3 +40,4 @@ pub mod tools;
 pub mod trigger;
 pub mod viz;
 pub mod workflow;
+pub mod zword;

@@ -335,12 +335,12 @@ impl McpBridge {
     /// (FR-036/FR-039), plus `mcp__{server}__list_resources` and `mcp__{server}__read_resource`
     /// when the server advertises the `resources` capability.
     pub fn register_into(&self, registry: &mut ToolRegistry) {
-        let timeout = self.policy.tool_timeout();
         for (name, srv) in &self.servers {
             if !matches!(srv.status, ServerStatus::Connected) {
                 continue;
             }
             let Some(handle) = &srv.handle else { continue };
+            let timeout = srv.config.effective_tool_timeout(&self.policy);
             let tools = srv.tools.lock().expect("mcp tools lock").clone();
             let (list_ok, read_ok) = resource_tools_enabled(&srv.config, srv.has_resources, &tools);
             let codemode = srv.config.codemode;
@@ -848,6 +848,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         let (handler, shared) = handler_for(&cfg, Arc::new(AtomicBool::new(false)));
         let running = handler.serve(client).await.unwrap();
@@ -1016,6 +1017,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         let dirty = Arc::new(AtomicBool::new(false));
         let (handler, shared) = handler_for(&cfg, dirty.clone());
@@ -1073,6 +1075,7 @@ mod tests {
                 allowed_tools: None,
                 denied_tools: None,
                 codemode: false,
+                tool_timeout_secs: None,
             }],
             ..Default::default()
         };
@@ -1105,6 +1108,7 @@ mod tests {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
         let t1 = RmcpTool::new("dup", "first", serde_json::Map::new());
         let t2 = RmcpTool::new("dup", "second", serde_json::Map::new());

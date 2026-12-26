@@ -662,9 +662,10 @@ pub async fn run_loop(
                 tool_calls: Vec::new(),
                 reasoning: turn.reasoning,
             });
-            // A truly empty turn (no text and no tool calls, e.g. a reasoning-only stop) gets
-            // bounded recovery nudges without consuming the prose-turn `finish` reminder.
-            if empty_response && empty_turn_retries < MAX_EMPTY_TURN_RETRIES {
+            // While `finish` is offered, a truly empty turn (no text and no tool calls, e.g. a
+            // reasoning-only stop) gets bounded recovery nudges without consuming the prose-turn
+            // `finish` reminder. Scenarios without `finish` keep their existing immediate stop.
+            if finish_offered && empty_response && empty_turn_retries < MAX_EMPTY_TURN_RETRIES {
                 empty_turn_retries += 1;
                 pending.push(HarnessNote::new(NoteKind::EmptyTurn, EMPTY_TURN_REMINDER));
                 continue;

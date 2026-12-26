@@ -269,6 +269,16 @@ async fn repeated_empty_turns_eventually_terminate() {
     assert_eq!(finish_notes(&r.t).len(), 1);
 }
 
+/// Without `finish` offered (e.g. prose-output workflow stages), an empty final turn keeps its
+/// immediate-stop semantics instead of retrying.
+#[tokio::test]
+async fn empty_turn_without_finish_stops_immediately() {
+    let r = run(vec![turn(vec![work("c0")]), empty_turn()], false).await;
+    assert_eq!(r.t.status, EpisodeStatus::Completed);
+    assert!(empty_notes(&r.t).is_empty());
+    assert_eq!(r.t.turns.len(), 2);
+}
+
 /// US3 AS-4, FR-034: calls after `finish` in its turn are recorded as not run, and never run.
 #[tokio::test]
 async fn calls_after_finish_not_run() {

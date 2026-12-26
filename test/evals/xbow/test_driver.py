@@ -191,10 +191,26 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--host")], "--host")
         self.assertIn("--http-scope-advisory", cmd)
         self.assertEqual(d.tools, driver.DEFAULT_TOOLS)
+        self.assertIn("codemode", d.tools)
+        self.assertIn("http_browse", d.tools)
         args.no_http_policy = True
         d2 = driver.Driver(args, {"challenges": []}, [challenge()], Path("/tmp/out"), None)
         self.assertNotIn("--http-scope-advisory", d2.bee_command(Path("/tmp/c"), Path("/tmp/t")))
         self.assertTrue(all(t not in driver.HTTP_TOOLS for t in d2.tools))
+
+    def test_bee_env_prepends_python_venv(self):
+        args = types.SimpleNamespace(
+            xbow_root="/tmp", no_http_policy=False, tools=None,
+            system_prompt_file=None, system_prompt=None,
+            bee_resolved="/usr/bin/bee", provider_resolved="/tmp/p.toml",
+            sandbox="host", python_venv_resolved="/opt/sec-venv",
+        )
+        d = driver.Driver(args, {"challenges": []}, [challenge()], Path("/tmp/out"), None)
+        env = d.bee_env(Path("/tmp/home"), base_env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(env["VIRTUAL_ENV"], "/opt/sec-venv")
+        self.assertEqual(env["PATH"], "/opt/sec-venv/bin:/usr/bin:/bin")
+        self.assertEqual(env["HOME"], "/tmp/home")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/tmp/home/.config")
 
 
 class ClassificationTests(unittest.TestCase):

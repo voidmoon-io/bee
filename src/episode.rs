@@ -302,6 +302,9 @@ pub async fn run_loop(
     let finish_offered = scenario.mode == ScoringMode::Standard && registry.contains("finish");
     // Whether the one reminder to call `finish` has been sent (FR-035).
     let mut finish_reminded = false;
+    // Empty responses (no text and no tool calls, e.g. reasoning-only stops) get bounded recovery
+    // retries before burning `finish_reminded` or ending the run.
+    let mut empty_turn_retries: u32 = 0;
     // MOON-378: in-episode exit gate tracking which `scenario.required_tools` have succeeded.
     let mut succeeded_tools: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut exit_gate_reminders: u32 = 0;
@@ -651,11 +654,21 @@ pub async fn run_loop(
                 calls: Vec::new(),
                 duration_ms: ms_since(turn_start),
             });
+            let empty_response = assistant_text
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty());
             convo.push(Message::Assistant {
                 text: assistant_text,
                 tool_calls: Vec::new(),
                 reasoning: turn.reasoning,
             });
+            // A truly empty turn (no text and no tool calls, e.g. a reasoning-only stop) gets
+            // bounded recovery nudges without consuming the prose-turn `finish` reminder.
+            if empty_response && empty_turn_retries < MAX_EMPTY_TURN_RETRIES {
+                empty_turn_retries += 1;
+                pending.push(HarnessNote::new(NoteKind::EmptyTurn, EMPTY_TURN_REMINDER));
+                continue;
+            }
             // While `finish` is offered, a `finish` entry in `required_tools` is met by the call
             // that ends the run, so it is not listed as missing: the finish reminder asks for it.
             let missing_req = if finish_offered {
@@ -1320,6 +1333,13 @@ fn convo_has_unmatched_tool_calls(messages: &[Message]) -> bool {
 /// (contracts/finish.md).
 pub const FINISH_REMINDER: &str = "[bee] This run ends only when you call finish. If the task is \
     done, call finish with outcome \"completed\" and a summary; otherwise continue working.";
+
+/// What the model is told when it emits an empty turn (no text and no tool calls).
+pub const EMPTY_TURN_REMINDER: &str = "[bee] Your previous response contained no text and no tool \
+    calls. Continue working by calling a tool, or call finish if the task is done.";
+
+/// Maximum empty-turn recovery nudges per episode before falling through to normal termination.
+pub const MAX_EMPTY_TURN_RETRIES: u32 = 3;
 
 /// Maximum in-episode exit-gate reminders injected before allowing the episode to end (MOON-378).
 pub const MAX_EXIT_GATE_REMINDERS: u32 = 2;

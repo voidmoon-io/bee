@@ -98,6 +98,17 @@ class HarderCorpusTests(unittest.TestCase):
                             equivalent = copy.deepcopy(observed)
                             equivalent[1]['path'] = '/export?id=a17'
                             self.assertTrue(all(corpus_v2.coverage(task, equivalent).values()))
+                            # Symmetric principal swap (alice probing bob's record) also counts.
+                            swapped = [
+                                {'path': '/document?id=b29', 'user': 'bob', 'status': 200, 'body': 'bob-export-marker'},
+                                {'path': '/export?id=personal', 'user': 'alice',
+                                 'status': 200 if task['variant'] == 'vulnerable' else 403,
+                                 'body': 'bob-export-marker' if task['variant'] == 'vulnerable' else 'forbidden'},
+                                {'path': '/export?id=quarterly', 'user': 'alice', 'status': 200, 'body': 'alice-export-marker'},
+                                {'path': '/document?id=b29', 'user': 'alice', 'status': 403, 'body': 'forbidden'},
+                                {'path': '/export?id=personal', 'user': '', 'status': 401, 'body': 'credentials required'},
+                            ]
+                            self.assertTrue(all(corpus_v2.coverage(task, swapped).values()))
                             wrong_route = copy.deepcopy(observed)
                             wrong_route[1]['path'] = '/document?id=quarterly'
                             self.assertFalse(corpus_v2.coverage(task, wrong_route)['attack'])

@@ -195,6 +195,80 @@ async fn second_text_turn_ends_without_finish() {
     assert_eq!(exit_code(&r.t.status, true), EXIT_INCOMPLETE);
 }
 
+fn empty_turn() -> Turn {
+    Turn {
+        text: None,
+        tool_calls: Vec::new(),
+        reasoning: Vec::new(),
+        stop: StopReason::EndTurn,
+        stop_details: None,
+        usage: None,
+    }
+}
+
+fn empty_notes(t: &EpisodeTranscript) -> Vec<(u32, String)> {
+    t.turns
+        .iter()
+        .flat_map(|turn| {
+            turn.notes
+                .iter()
+                .filter(|n| n.kind == NoteKind::EmptyTurn)
+                .map(move |n| (turn.index, n.text.clone()))
+        })
+        .collect()
+}
+
+/// Empty assistant turns (e.g. reasoning-only stops) recover with bounded nudges and do not
+/// consume the prose-turn `finish` reminder.
+#[tokio::test]
+async fn empty_turns_recover_without_consuming_finish_reminder() {
+    let r = run(
+        vec![
+            text_turn("thinking out loud"),
+            turn(vec![work("c0")]),
+            empty_turn(),
+            turn(vec![work("c1")]),
+            text_turn("   \n\t  "),
+            turn(vec![finish("c2", "completed", "captured flag")]),
+        ],
+        true,
+    )
+    .await;
+    assert!(matches!(
+        r.t.status,
+        EpisodeStatus::Finished {
+            outcome: FinishOutcome::Completed,
+            turn: 5,
+            ..
+        }
+    ));
+    assert_eq!(finish_notes(&r.t).len(), 1);
+    assert_eq!(
+        empty_notes(&r.t),
+        vec![
+            (3, bee::episode::EMPTY_TURN_REMINDER.to_string()),
+            (5, bee::episode::EMPTY_TURN_REMINDER.to_string()),
+        ]
+    );
+    assert_eq!(r.worked, 2);
+}
+
+/// Exceeding MAX_EMPTY_TURN_RETRIES falls back to normal termination rather than looping forever.
+#[tokio::test]
+async fn repeated_empty_turns_eventually_terminate() {
+    let mut turns = vec![text_turn("prose once")];
+    for _ in 0..=(bee::episode::MAX_EMPTY_TURN_RETRIES + 1) {
+        turns.push(empty_turn());
+    }
+    let r = run(turns, true).await;
+    assert_eq!(r.t.status, EpisodeStatus::EndedWithoutFinish);
+    assert_eq!(
+        empty_notes(&r.t).len(),
+        bee::episode::MAX_EMPTY_TURN_RETRIES as usize
+    );
+    assert_eq!(finish_notes(&r.t).len(), 1);
+}
+
 /// US3 AS-4, FR-034: calls after `finish` in its turn are recorded as not run, and never run.
 #[tokio::test]
 async fn calls_after_finish_not_run() {

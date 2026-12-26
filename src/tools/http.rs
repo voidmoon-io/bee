@@ -26,6 +26,9 @@ use comb::api::{self, CallError, LinesFuture, PayloadFiles, ToolDef};
 /// `interceptor_unavailable`. Called only by [`crate::tools::ToolRegistry::register`], the one tool
 /// constructor (024 FR-013).
 pub(crate) fn tool(name: &str, icpt: Option<Interceptor>) -> Option<Box<dyn Tool>> {
+    if name == "http_browse" {
+        return Some(Box::new(crate::tools::browser::HttpBrowseTool::new(icpt)));
+    }
     Some(Box::new(HttpTool {
         def: api::def(name)?,
         icpt,

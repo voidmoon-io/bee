@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from replay import replay
-from run import diagnose, score
+from run import bee_env, diagnose, score
 
 
 def transcript(text, status='completed'):
@@ -104,6 +104,15 @@ class DiagnosticTests(unittest.TestCase):
                 replay(source, output)
             with self.assertRaises(ValueError):
                 replay(source, source / 'derived')
+
+    def test_bee_env_isolates_xdg_config_home(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = bee_env(root, {'XDG_CONFIG_HOME': '/home/op/.config', 'OPENROUTER_API_KEY': 'k'})
+            self.assertEqual(env['XDG_CONFIG_HOME'], str(root / 'xdg-config'))
+            self.assertTrue((root / 'xdg-config').is_dir())
+            self.assertEqual(env['OPENROUTER_API_KEY'], 'k')
+            self.assertEqual(env['BEE_NO_ANIMATION'], '1')
 
 
 if __name__ == '__main__':

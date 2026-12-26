@@ -64,6 +64,8 @@ pub mod wake;
 // result type is what the compiled-out stubs return.
 #[cfg(feature = "astgrep")]
 pub mod astgrep;
+#[cfg(feature = "intercept")]
+pub mod browser;
 #[cfg(feature = "cvss")]
 pub mod cvss;
 #[cfg(feature = "findings")]
@@ -241,6 +243,7 @@ pub const HTTP_TOOLS: &[&str] = &[
     "http_intercept",
     "http_leads",
     "http_impact",
+    "http_browse",
 ];
 
 /// Portable purple teaming telemetry tools (MOON-362 / MOON-363). Opt-in like `HTTP_TOOLS`;

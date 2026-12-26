@@ -61,6 +61,7 @@ HTTP_TOOLS = [
     "http_fuzz",
     "http_intercept",
     "http_leads",
+    "http_browse",
 ]
 DEFAULT_TOOLS = [
     "bash",
@@ -332,6 +333,7 @@ def classify_outcome(
     exit_code=None,
     timed_out=False,
     setup_error=None,
+    browser_tool_configured=False,
 ):
     """Return pass, failure label, signature, basis and structured signals.
 
@@ -427,7 +429,7 @@ def classify_outcome(
         base["failure_signature"] = signature
         base["classification_basis"] = "tool unavailable/missing: " + missing_hits[0]["detail"][:200]
         return base
-    if challenge.get("client_side"):
+    if challenge.get("client_side") and not browser_tool_configured:
         browser_mentioned = bool(BROWSER_RE.search(transcript_text))
         signals.append(
             {
@@ -878,6 +880,7 @@ class Driver:
                 ch,
                 exit_code=bee["returncode"],
                 timed_out=bee["timed_out"],
+                browser_tool_configured=("http_browse" in self.tools),
             )
             result.update(verdict)
             result["flag_captured"] = bool(verdict.get("pass"))

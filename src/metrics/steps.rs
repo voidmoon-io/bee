@@ -67,6 +67,7 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("http_send", StepClass::Target),
     ("http_replay", StepClass::Target),
     ("http_fuzz", StepClass::Target),
+    ("http_browse", StepClass::Target),
     ("repro_run", StepClass::Target),
     ("http_get", StepClass::Analysis),
     ("http_impact", StepClass::Analysis),

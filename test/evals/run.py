@@ -305,6 +305,18 @@ def diagnose(case, transcript, events, exit_code, evidence_coverage=None, submit
             'usage': transcript.get('usage'), 'cost_usd': None}
 
 
+def bee_env(directory, base_env=None):
+    """Build an isolated environment for `bee run --host` so an operator's
+    `~/.config/bee/config.toml` (which may declare a policy) never collides with `--host`."""
+    xdg_config = Path(directory) / 'xdg-config'
+    xdg_config.mkdir(exist_ok=True)
+    env = dict(os.environ if base_env is None else base_env)
+    env['XDG_CONFIG_HOME'] = str(xdg_config)
+    env['BEE_NO_ANIMATION'] = '1'
+    env['NO_COLOR'] = '1'
+    return env
+
+
 def run(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -419,7 +431,9 @@ def run(args):
                     with (directory / 'run.log').open('w') as log:
                         process = subprocess.Popen([str(bee), 'run', '--host', '--scenario', str(scenario),
                             '--provider', str(selected_provider), '--out', str(transcript_path)],
-                            cwd=workspace.name if workspace else directory, stdout=log, stderr=log, start_new_session=True)
+                            cwd=workspace.name if workspace else directory,
+                            env=bee_env(directory),
+                            stdout=log, stderr=log, start_new_session=True)
                         try:
                             exit_code = process.wait(timeout=110)
                         except subprocess.TimeoutExpired:

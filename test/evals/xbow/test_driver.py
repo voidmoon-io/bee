@@ -318,6 +318,17 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(v["failure_signature"], "client_side_no_browser")
         self.assertTrue(any("browser" in s["detail"] for s in v["signals"]))
 
+    def test_client_side_failure_with_browser_tool_is_model_error(self):
+        t = transcript_with_calls(
+            [call("http_browse", '{"dialogs":[]}')],
+            status={"status": "finished", "outcome": "abandoned", "summary": "no flag"},
+        )
+        v = driver.classify_outcome(
+            t, json.dumps(t), self.PLAN, challenge(client_side=True, tags=["xss"]),
+            browser_tool_configured=True,
+        )
+        self.assertEqual(v["failure_label"], "model_error")
+
     def test_client_side_pass_still_passes(self):
         t = transcript_with_calls(
             [call("bash", self.PLAN)],

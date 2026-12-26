@@ -152,6 +152,7 @@ fn remote_server(name: &str, url: String, token_env: Option<&str>) -> McpServerC
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     }
 }
 
@@ -597,6 +598,7 @@ done
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     };
     let pol = McpPolicy {
         enabled: true,
@@ -792,6 +794,7 @@ done
                 allowed_tools: None,
                 denied_tools: None,
                 codemode: false,
+                tool_timeout_secs: None,
             }],
             ..Default::default()
         },

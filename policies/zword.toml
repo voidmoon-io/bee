@@ -1,0 +1,32 @@
+# Starter Bee sandbox policy for Zword (`zword-mcp`) binary reverse engineering.
+#
+# Run `bee zword policy` to generate a machine-specific version of this policy with your exact
+# canonical binary path (inode-pinned via `!`), private store directory, and sample import root.
+#
+# Zero network egress: Zword performs purely local static analysis and IR emulation.
+
+[policy]
+name = "zword"
+description = "Sandboxed binary reverse engineering with Zword (no network egress)"
+mode = "enforce"
+
+[policy.filesystem]
+# Read-only access to the workspace under investigation.
+":project_root" = "read"
+# Writable content-addressed Zword store (keep separate from sample directories).
+"~/.local/share/bee/zword/store" = "write"
+# Read-only sample import root.
+"~/.local/share/bee/zword/samples" = "read"
+
+[policy.exec]
+# Replace with the inode-pinned (`!`) canonical path from `bee zword policy`, e.g.:
+#   allow = ["!/usr/local/bin/zword-mcp"]
+# `zword-mcp` re-execs itself for analysis worker isolation, which the same pin covers.
+allow = ["zword-mcp"]
+
+[policy.network]
+allow = []
+
+[policy.exfiltration]
+enabled = false
+sensitive_paths = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gcloud"]

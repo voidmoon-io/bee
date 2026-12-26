@@ -2099,6 +2099,7 @@ mod mcp_cgroup_spike {
             allowed_tools: None,
             denied_tools: None,
             codemode: false,
+            tool_timeout_secs: None,
         };
 
         // Control: the raw production spawn primitive (tool_command → tokio) must join the scope.

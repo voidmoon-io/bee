@@ -5,8 +5,17 @@ bee reads skills from `<project>/.claude/skills/` and `~/.claude/skills/`. It re
 skill directories, so install by copying:
 
 ```sh
-cp -r skills/impact-pivot skills/pivot-* skills/reader-* skills/replayer ~/.claude/skills/
+cp -r skills/impact-pivot skills/pivot-* skills/reader-* skills/replayer skills/zword ~/.claude/skills/
 ```
+
+## zword
+
+Guides Bee agents in reverse engineering compiled binaries, firmware, and app packages through
+Zword (`mcp__zword__*` MCP tools). Enforces static-only analysis (never execute samples; use
+`mcp__zword__emulate_function`), untrusted-data discipline, observed-vs-inferred separation, and
+evidence citations (`binary_id`, instruction addresses/bytes, `artifact_id`, and Bee `receipt_id`).
+Run `bee zword setup` to configure `zword-mcp` and `bee zword policy` for a least-privilege sandbox
+policy; see [`docs/zword.md`](../docs/zword.md).
 
 ## impact-pivot
 

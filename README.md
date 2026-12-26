@@ -107,6 +107,7 @@ produce this warning. `bee check` checks kernel support, not policy rules.
 | `bee audit` | Run the built-in source audit workflow (pin → collect → triage → prove → cold review → report) and write `audit-report.md`, `audit-report.json`, and `audit.sarif` (`--features findings`; full workflow needs `--features sec`, HTTP proofs need `intercept`). `bee audit report` renders reports from the ledger only. |
 | `bee http` | Export recorded Interceptor exchanges as HAR 1.2 with credentials stripped (`--features intercept`). |
 | `bee mcp` | Operator-side OAuth 2.1 `login`, `logout`, and `status` for remote MCP servers (`--features mcp`). |
+| `bee zword` | Operator-side `setup`, `status`, and inode-pinned zero-egress sandbox `policy` generator for [Zword](https://github.com/jlgore/zword) binary reverse engineering (`zword-mcp`). |
 | `bee check` / `validate` / `exec` | Diagnostics: verify backend gates, compile/attenuation-check policies/triggers/workflows, or run a single host command in a scope. |
 
 ### The primary journeys
@@ -792,7 +793,13 @@ stored credentials and never open browsers.
 Setting `codemode = true` on a `[[mcp.servers]]` entry keeps large MCP tool catalogs out of the
 top-level LLM prompt while keeping them callable inside Monty `codemode` scripts via
 harness-provenance `mcp_list_tools` and `mcp_describe_tool` discovery helpers, with sequential audit
-attribution and provenance taint propagation onto enclosing results.
+attribution and provenance taint propagation onto enclosing results. Per-server
+`tool_timeout_secs` can also override `[mcp] tool_timeout_secs` for slower analysis servers.
+
+For binary reverse engineering, `bee zword setup`, `bee zword status`, and `bee zword policy`
+configure [Zword](https://github.com/jlgore/zword) (`zword-mcp`) inside Bee's sandbox with zero
+network egress, inode-pinned execution, and a matching `skills/zword` agent skill. See
+[`docs/zword.md`](docs/zword.md).
 
 ## Durable sessions (opt-in)
 

@@ -31,6 +31,7 @@ fn fs_server(root: &str, denied: Option<Vec<String>>) -> McpServerConfig {
         allowed_tools: None,
         denied_tools: denied,
         codemode: false,
+        tool_timeout_secs: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn tools_list_changed_refreshes_registry() {
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     };
     let sandbox = Sandbox::host(vec![]);
     let bridge = McpBridge::connect(policy(cfg), &sandbox).await;
@@ -304,6 +306,7 @@ async fn the_builder_registers_each_servers_process_with_the_sandbox() {
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     };
     let spec = SessionSpec {
         entry: EntryPoint::Headless,
@@ -393,6 +396,7 @@ done
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     };
     let mut sandbox = Sandbox::host(vec![]);
     let bridge = McpBridge::connect(policy(cfg), &sandbox).await;

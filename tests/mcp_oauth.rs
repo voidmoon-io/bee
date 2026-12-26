@@ -433,6 +433,7 @@ fn oauth_server(name: &str, url: &str) -> McpServerConfig {
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     }
 }
 
@@ -467,6 +468,7 @@ done
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     }
 }
 

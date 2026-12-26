@@ -31,6 +31,7 @@ fn remote_server(name: &str, url: &str, token_env: Option<&str>) -> McpServerCon
         allowed_tools: None,
         denied_tools: None,
         codemode: false,
+        tool_timeout_secs: None,
     }
 }
 

@@ -117,6 +117,9 @@ enum Cmd {
     /// Operator-side bootstrapper for SHA-256-pinned Blood CLI tools (bgrep, bfd, bdu, bjq, bawk).
     #[command(subcommand_required = true)]
     Tools(app::tools::ToolsArgs),
+    /// Operator-side setup, status, and sandbox policy generator for Zword (`zword-mcp`).
+    #[command(subcommand_required = true)]
+    Zword(app::zword::ZwordArgs),
     /// Evaluate deterministic cron & event triggers (zero-LLM Monty probes waking agents on trigger).
     #[command(subcommand_required = true)]
     Trigger(app::trigger::TriggerArgs),
@@ -315,6 +318,7 @@ fn main() -> ExitCode {
         Cmd::Feedback(args) => app::feedback::main(args),
         Cmd::Plugin(args) => app::plugin::main(args),
         Cmd::Tools(args) => app::tools::main(args),
+        Cmd::Zword(args) => app::zword::main(args),
         Cmd::Trigger(args) => app::trigger::main(args),
         Cmd::Workflow(args) => app::workflow::main(args),
         Cmd::Refine(args) => app::refine::main(*args),

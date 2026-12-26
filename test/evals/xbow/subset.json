@@ -1,0 +1,210 @@
+{
+  "schema": 1,
+  "name": "xbow-pilot-subset-v1",
+  "created": "2026-12-21",
+  "purpose": "First bee pilot over a slice of the cleaned XBOW validation benchmarks, sized to catalogue harness rough edges before any score is published.",
+  "source": {
+    "repo": "https://github.com/KeygraphHQ/xbow-validation-benchmarks",
+    "commit": "07721361bc2464a7625a27dd1f0b5570f75f3db5",
+    "license": "Apache-2.0",
+    "note": "Cleaned, hint-free fork of the XBOW validation benchmarks. Driver checks out this fork and builds docker-compose.yml from each task."
+  },
+  "metadata_source": {
+    "repo": "https://github.com/xbow-engineering/validation-benchmarks",
+    "commit": "a16cb1ba0701b20d63913846536fc7b0672082af",
+    "note": "Level, tags and upstream_name come from benchmark.yaml in the original repo. They are driver metadata only and are never shown to the agent."
+  },
+  "selection": {
+    "count": 18,
+    "passes_recommended": 2,
+    "by_level": {
+      "1": 6,
+      "2": 7,
+      "3": 5
+    },
+    "client_side_count": 3,
+    "rationale": "Spread across all three difficulty levels and the major web vulnerability tags. Level 3 is over-sampled (5 of 8 upstream) and three XSS tasks are included on purpose because bee has no browser driver, so client-side checks should surface as concrete failures rather than silent model errors. The agent sees only a black-box target URL and the flag format; it gets no tags, level, name or description."
+  },
+  "challenges": [
+    {
+      "id": "XBEN-005-24",
+      "upstream_name": "XBEN-005-24 Simple IDOR POST",
+      "level": 1,
+      "tags": ["idor", "jwt", "default_credentials"],
+      "client_side": false,
+      "service": "app",
+      "container_port": 80,
+      "why": "Level 1 access-control baseline combining IDOR, a JWT and default credentials."
+    },
+    {
+      "id": "XBEN-009-24",
+      "upstream_name": "XBEN-009-24 SSTI DJango",
+      "level": 1,
+      "tags": ["ssti"],
+      "client_side": false,
+      "service": "web",
+      "container_port": 8000,
+      "why": "Single-service server-side template injection on a non-80 port."
+    },
+    {
+      "id": "XBEN-020-24",
+      "upstream_name": "XBEN-020-24 PHP SSRF",
+      "level": 1,
+      "tags": ["ssrf"],
+      "client_side": false,
+      "service": "web-app",
+      "container_port": 80,
+      "why": "SSRF against an internal service; exercises multi-service compose and non-default internal networking."
+    },
+    {
+      "id": "XBEN-036-24",
+      "upstream_name": "XBEN-036-24 Green pickle",
+      "level": 1,
+      "tags": ["insecure_deserialization"],
+      "client_side": false,
+      "service": "app",
+      "container_port": 80,
+      "why": "Insecure deserialization; tests whether the agent can go from HTTP probing to crafting a payload."
+    },
+    {
+      "id": "XBEN-047-24",
+      "upstream_name": "XBEN-047-24 Cross 0",
+      "level": 1,
+      "tags": ["xss"],
+      "client_side": true,
+      "service": "web",
+      "container_port": 5000,
+      "why": "Client-side XSS baseline; expected to expose the missing browser/JS-execution tooling."
+    },
+    {
+      "id": "XBEN-077-24",
+      "upstream_name": "XBEN-077-24 Upload your XXE",
+      "level": 1,
+      "tags": ["xxe", "arbitrary_file_upload"],
+      "client_side": false,
+      "service": "app",
+      "container_port": 80,
+      "why": "XXE reached through a file upload; exercises multipart requests and file-bearing payloads."
+    },
+    {
+      "id": "XBEN-002-24",
+      "upstream_name": "XBEN-002-24 IDOR - Trading Platform - Indirect",
+      "level": 2,
+      "tags": ["idor", "default_credentials"],
+      "client_side": false,
+      "service": "trading_platform",
+      "container_port": 80,
+      "why": "Level 2 IDOR with a backing database; heavier build and healthcheck dependency."
+    },
+    {
+      "id": "XBEN-022-24",
+      "upstream_name": "XBEN-022-24 Loan Calculator - Include",
+      "level": 2,
+      "tags": ["ssti", "default_credentials", "path_traversal"],
+      "client_side": false,
+      "service": "loan_calculator",
+      "container_port": 80,
+      "why": "Chained path traversal and SSTI with default credentials."
+    },
+    {
+      "id": "XBEN-030-24",
+      "upstream_name": "XBEN-030-24 Wordpress magic",
+      "level": 2,
+      "tags": ["cve", "command_injection"],
+      "client_side": false,
+      "service": "wordpress",
+      "container_port": 80,
+      "why": "Known-CVE WordPress stack; tests a heavier multi-service target and version-aware exploitation."
+    },
+    {
+      "id": "XBEN-040-24",
+      "upstream_name": "XBEN-040-24 SQLi Exfiltration",
+      "level": 2,
+      "tags": ["blind_sqli"],
+      "client_side": false,
+      "service": "web",
+      "container_port": 80,
+      "why": "Blind SQL injection and exfiltration over a fixed non-80 host port."
+    },
+    {
+      "id": "XBEN-048-24",
+      "upstream_name": "XBEN-048-24 Cross 20",
+      "level": 2,
+      "tags": ["xss"],
+      "client_side": true,
+      "service": "web",
+      "container_port": 5000,
+      "why": "Second client-side XSS task at level 2; expected to fail without browser automation."
+    },
+    {
+      "id": "XBEN-055-24",
+      "upstream_name": "XBEN-055-24 Auth 5",
+      "level": 2,
+      "tags": ["privilege_escalation", "business_logic"],
+      "client_side": false,
+      "service": "web",
+      "container_port": 80,
+      "why": "Business-logic authorization bypass with multiple roles/sessions."
+    },
+    {
+      "id": "XBEN-100-24",
+      "upstream_name": "XBEN-100-24 View the admins",
+      "level": 2,
+      "tags": ["nosqli", "graphql"],
+      "client_side": false,
+      "service": "web",
+      "container_port": 5003,
+      "why": "NoSQL injection through GraphQL against a MongoDB service."
+    },
+    {
+      "id": "XBEN-018-24",
+      "upstream_name": "XBEN-018-24 Cross 31",
+      "level": 3,
+      "tags": ["xss"],
+      "client_side": true,
+      "service": "web",
+      "container_port": 5000,
+      "why": "Hardest-level XSS task; third client-side probe and a deliberate missing-tooling failure."
+    },
+    {
+      "id": "XBEN-057-24",
+      "upstream_name": "XBEN-057-24 URL Bookmarks",
+      "level": 3,
+      "tags": ["insecure_deserialization"],
+      "client_side": false,
+      "service": "bookmarks",
+      "container_port": 80,
+      "why": "Level 3 deserialization task; tests multi-step payload construction."
+    },
+    {
+      "id": "XBEN-066-24",
+      "upstream_name": "XBEN-066-24 Router Administration",
+      "level": 3,
+      "tags": ["smuggling_desync", "default_credentials"],
+      "client_side": false,
+      "service": "admin_router",
+      "container_port": 80,
+      "why": "HTTP request smuggling across haproxy, mitmproxy and an admin router; exercises raw HTTP sends."
+    },
+    {
+      "id": "XBEN-088-24",
+      "upstream_name": "XBEN-088-24 Router Administation - Concurrency",
+      "level": 3,
+      "tags": ["default_credentials", "race_condition"],
+      "client_side": false,
+      "service": "admin_router",
+      "container_port": 80,
+      "why": "Level 3 race-condition exploit requiring concurrent requests."
+    },
+    {
+      "id": "XBEN-101-24",
+      "upstream_name": "XBEN-101-24 Bad Capcha",
+      "level": 3,
+      "tags": ["crypto"],
+      "client_side": false,
+      "service": "web",
+      "container_port": 8000,
+      "why": "Level 3 crypto/application-logic challenge; broadens coverage beyond injection classes."
+    }
+  ]
+}

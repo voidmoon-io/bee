@@ -238,6 +238,25 @@ impl Engine {
                 .map_err(|e| ScopeError::Map(e.to_string()))?;
         }
 
+        if !plan.wire_ifaces.is_empty() {
+            use bee_common::layout::WireIfaceKey;
+            let map = self
+                .ebpf
+                .map_mut("WIRE_IFACE")
+                .ok_or_else(|| ScopeError::Map("WIRE_IFACE map missing".into()))?;
+            let mut wire: aya::maps::HashMap<_, WireIfaceKey, u8> =
+                aya::maps::HashMap::try_from(map).map_err(|e| ScopeError::Map(e.to_string()))?;
+            for &ifindex in &plan.wire_ifaces {
+                let key = WireIfaceKey {
+                    cgroup_id,
+                    ifindex,
+                    _pad: 0,
+                };
+                wire.insert(key, 1u8, 0)
+                    .map_err(|e| ScopeError::Map(e.to_string()))?;
+            }
+        }
+
         Ok(())
     }
 
@@ -426,6 +445,23 @@ impl reload::ScopeMaps for AyaScopeMaps<'_> {
     }
     fn remove_net(&mut self, key: &bee_common::layout::NetKey) -> Result<(), String> {
         self.remove::<bee_common::layout::NetKey, u8>("NET_ALLOW", key)
+    }
+    fn wire_iface_keys(
+        &self,
+        cgroup_id: u64,
+    ) -> Result<Vec<bee_common::layout::WireIfaceKey>, String> {
+        let wire = self.map::<bee_common::layout::WireIfaceKey, u8>("WIRE_IFACE")?;
+        let mut keys = Vec::new();
+        for k in wire.keys() {
+            let k = k.map_err(|e| format!("WIRE_IFACE iterate: {e}"))?;
+            if k.cgroup_id == cgroup_id {
+                keys.push(k);
+            }
+        }
+        Ok(keys)
+    }
+    fn remove_wire_iface(&mut self, key: &bee_common::layout::WireIfaceKey) -> Result<(), String> {
+        self.remove::<bee_common::layout::WireIfaceKey, u8>("WIRE_IFACE", key)
     }
 }
 

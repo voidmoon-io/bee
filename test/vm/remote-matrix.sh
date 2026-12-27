@@ -2639,6 +2639,166 @@ print('OBSERVE_OK')
 fi
 kill "$EXSRV" 2>/dev/null; wait "$EXSRV" 2>/dev/null; rm -rf "$EXDIR"
 
+# ---------------------------------------------------------------- Wire BPF-LSM scope (ADR 0005)
+# 1. A tool child inside an ordinary enforced scope is unconditionally denied AF_PACKET and
+#    raw IP sockets by `socket_create`, with structured audit records.
+out=$(run_bee "$WORK/fs.toml" -- python3 -c "
+import socket
+for label, fam, ty in [
+    ('PACKET', socket.AF_PACKET, socket.SOCK_RAW),
+    ('RAW4', socket.AF_INET, socket.SOCK_RAW),
+    ('RAW6', socket.AF_INET6, socket.SOCK_RAW),
+]:
+    try:
+        s = socket.socket(fam, ty, 0)
+        s.close()
+        print(label, 'OPENED')
+    except OSError as e:
+        print(label, 'DENIED', e.errno)
+" 2>&1)
+if echo "$out" | grep -q 'PACKET DENIED 1' \
+   && echo "$out" | grep -q 'RAW4 DENIED 1' \
+   && echo "$out" | grep -q 'RAW6 DENIED 1' \
+   && grep -q '"op":"socket_create","decision":"denied","errno":-1,"target":"af_packet:sock_raw"' "$WORK/err" \
+   && grep -q '"op":"socket_create","decision":"denied","errno":-1,"target":"af_inet:sock_raw"' "$WORK/err"; then
+  emit wire-child-af-packet PASS "tool child denied AF_PACKET and SOCK_RAW with socket_create audit"
+else
+  emit wire-child-af-packet FAIL "out=$(echo "$out" | tr '\n' ' ') audit=$(grep -o '"op":"socket_create"[^}]*' "$WORK/err" | head -3 | tr '\n' ' ')"
+fi
+
+# 2. A Wire scope (`FLAG_WIRE_SCOPE`) allows AF_PACKET bind ONLY on its `WIRE_IFACE` ifindex,
+#    refuses non-lab and wildcard (0) ifindexes in `socket_bind`, and refuses non-raw sockets
+#    (such as AF_INET SOCK_STREAM) in `socket_create`.
+sudo ip link del wirelab0 2>/dev/null || true
+sudo ip link add wirelab0 type dummy
+sudo ip link set wirelab0 up
+LAB_IF=$(cat /sys/class/net/wirelab0/ifindex)
+out=$(sudo "$BEE" exec --policy "$WORK/fs.toml" --wire-ifindex "$LAB_IF" -- python3 -c "
+import socket
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+s.bind(('wirelab0', 0))
+s.close()
+print('BIND_LAB_OK')
+
+s2 = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+try:
+    s2.bind(('lo', 0))
+    print('BIND_LO_OPENED')
+except OSError as e:
+    print('BIND_LO_DENIED', e.errno)
+finally:
+    s2.close()
+
+s3 = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+try:
+    import ctypes, struct
+    libc = ctypes.CDLL('libc.so.6', use_errno=True)
+    # struct sockaddr_ll: sll_family=AF_PACKET(17), sll_protocol=0, sll_ifindex=0 (wildcard)
+    sll = struct.pack('=HHiHBB8s', socket.AF_PACKET, 0, 0, 0, 0, 0, bytes(8))
+    rc = libc.bind(s3.fileno(), ctypes.c_char_p(sll), len(sll))
+    if rc == 0:
+        print('BIND_ANY_OPENED')
+    else:
+        print('BIND_ANY_DENIED', ctypes.get_errno())
+finally:
+    s3.close()
+
+try:
+    t = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0)
+    t.close()
+    print('TCP_OPENED')
+except OSError as e:
+    print('TCP_DENIED', e.errno)
+" 2>"$WORK/err")
+sudo ip link del wirelab0 2>/dev/null || true
+if echo "$out" | grep -q 'BIND_LAB_OK' \
+   && echo "$out" | grep -q 'BIND_LO_DENIED 1' \
+   && echo "$out" | grep -q 'BIND_ANY_DENIED 1' \
+   && echo "$out" | grep -q 'TCP_DENIED 1' \
+   && grep -q '"op":"socket_bind","decision":"denied","errno":-1,"target":"af_packet:ifindex=1"' "$WORK/err" \
+   && grep -q '"op":"socket_bind","decision":"denied","errno":-1,"target":"af_packet:ifindex=0"' "$WORK/err" \
+   && grep -q '"op":"socket_create","decision":"denied","errno":-1,"target":"af_inet:sock_stream"' "$WORK/err"; then
+  emit wire-nonlab-ifindex PASS "wire scope allowed lab ifindex=$LAB_IF, denied lo/wildcard bind and TCP create"
+else
+  emit wire-nonlab-ifindex FAIL "out=$(echo "$out" | tr '\n' ' ') audit=$(grep -o '"op":"socket_[^}]*' "$WORK/err" | head -4 | tr '\n' ' ')"
+fi
+
+# 3. `bee lab-holder` + `bee wire-worker` isolate the worker inside a private user+netns so it
+#    cannot see any host interface (only `lo` and `lab0`). Copy `$BEE` into a world-traversable
+#    root-owned temp dir so uid-0 inside the userns can exec it without crossing `0750 /home/ubuntu`.
+WIRE_DIR=$(mktemp -d /tmp/bee-wire.XXXXXX)
+chmod 755 "$WIRE_DIR"
+cp "$BEE" "$WIRE_DIR/bee"
+chmod 755 "$WIRE_DIR/bee"
+out=$(python3 - "$WIRE_DIR/bee" <<'PY' 2>&1
+import json, os, struct, subprocess, sys
+
+bee = sys.argv[1]
+host_ifaces = set()
+with open("/proc/net/dev") as f:
+    for line in f.readlines()[2:]:
+        if ":" in line:
+            host_ifaces.add(line.split(":", 1)[0].strip())
+host_non_lo = host_ifaces - {"lo"}
+
+holder = subprocess.Popen(
+    ["unshare", "-Urn", bee, "lab-holder", "--profile", "netns-basic"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    ready_line = holder.stdout.readline().decode().strip()
+    assert ready_line, f"holder exited: {holder.stderr.read().decode()}"
+    ready = json.loads(ready_line)
+    ino = str(ready["netns_ino"])
+    assert ready["sender_ifindex"] > 1, ready
+    worker = subprocess.Popen(
+        [
+            "nsenter",
+            f"--user=/proc/{holder.pid}/ns/user",
+            f"--net=/proc/{holder.pid}/ns/net",
+            bee,
+            "wire-worker",
+            "--session",
+            "vm-wire",
+            "--netns-ino",
+            ino,
+            "--iface",
+            "lab0",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        init = json.dumps({"msg": {"type": "init", "session_id": "vm-wire"}, "segments": []}).encode()
+        worker.stdin.write(struct.pack(">I", len(init)) + init)
+        worker.stdin.flush()
+        hdr = worker.stdout.read(4)
+        assert len(hdr) == 4, f"worker stderr: {worker.stderr.read().decode()}"
+        n = struct.unpack(">I", hdr)[0]
+        hello = json.loads(worker.stdout.read(n).decode())
+        assert hello["msg"]["type"] == "hello", hello
+        seen = set(hello["msg"]["interfaces"])
+        assert seen == {"lo", "lab0"}, f"unexpected interfaces: {seen}"
+        assert seen.isdisjoint(host_non_lo), f"host iface leaked: {seen & host_non_lo}"
+        print("WIRE_IFACES_OK", sorted(seen))
+    finally:
+        worker.stdin.close()
+        worker.wait(timeout=5)
+finally:
+    holder.stdin.close()
+    holder.wait(timeout=5)
+PY
+)
+rm -rf "$WIRE_DIR"
+if echo "$out" | grep -q 'WIRE_IFACES_OK'; then
+  emit wire-host-iface-invisible PASS "$out"
+else
+  emit wire-host-iface-invisible FAIL "$(echo "$out" | tr '\n' ' ')"
+fi
+
 rm -rf "$WORK"
 echo "SUMMARY|pass=$pass|fail=$fail"
 [ "$fail" -eq 0 ]

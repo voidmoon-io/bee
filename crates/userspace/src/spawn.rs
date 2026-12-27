@@ -80,6 +80,19 @@ where
     hardened_command_with_hooks::<F, fn() -> io::Result<()>>(program, args, cgroup_move, None)
 }
 
+/// Like [`hardened_command`], but retains `CAP_NET_RAW` for a Wire worker scope (`FLAG_WIRE_SCOPE`)
+/// whose raw/packet sockets are constrained by the Wire BPF-LSM hooks (ADR 0005 Decision 3).
+pub fn hardened_wire_command<F>(
+    program: &str,
+    args: &[String],
+    cgroup_move: Option<F>,
+) -> Result<Command, SpawnError>
+where
+    F: Fn() -> io::Result<()> + Send + Sync + 'static,
+{
+    hardened_command_inner::<F, fn() -> io::Result<()>>(program, args, cgroup_move, None, true)
+}
+
 /// Like [`hardened_command`], with both a `pre_harden` hook (runs BEFORE `pre_exec_hardening` and
 /// `drop_privileges`, e.g. cgroup join or userns mount-mask setup) and a `post_harden` hook (runs
 /// AFTER `PR_SET_NO_NEW_PRIVS` and capability drop, e.g. `landlock_restrict_self` + seccomp).
@@ -88,6 +101,20 @@ pub fn hardened_command_with_hooks<F1, F2>(
     args: &[String],
     pre_harden: Option<F1>,
     post_harden: Option<F2>,
+) -> Result<Command, SpawnError>
+where
+    F1: Fn() -> io::Result<()> + Send + Sync + 'static,
+    F2: Fn() -> io::Result<()> + Send + Sync + 'static,
+{
+    hardened_command_inner(program, args, pre_harden, post_harden, false)
+}
+
+fn hardened_command_inner<F1, F2>(
+    program: &str,
+    args: &[String],
+    pre_harden: Option<F1>,
+    post_harden: Option<F2>,
+    keep_net_raw: bool,
 ) -> Result<Command, SpawnError>
 where
     F1: Fn() -> io::Result<()> + Send + Sync + 'static,
@@ -113,7 +140,7 @@ where
     }
     // SAFETY: the pre_exec closure runs in the forked child before exec and issues only
     // async-signal-safe operations: the caller's hooks plus raw setrlimit/prctl syscalls in
-    // `pre_exec_hardening` and `drop_privileges`.
+    // `pre_exec_hardening` and `drop_privileges` / `drop_privileges_wire`.
     unsafe {
         cmd.pre_exec(move || {
             // `pre_harden` runs FIRST: cgroup join needs launcher privileges, and userns uid_map
@@ -126,7 +153,11 @@ where
             // Only now shed privilege, so the child cannot exec its way to a capability the policy
             // never granted or wield CAP_SYS_ADMIN/CAP_BPF to detach bee's own LSM (FR-015). The DAC
             // pair is kept so file access still flows through the LSM hook — see `drop_privileges`.
-            crate::hardening::drop_privileges()?;
+            if keep_net_raw {
+                crate::hardening::drop_privileges_wire()?;
+            } else {
+                crate::hardening::drop_privileges()?;
+            }
             // `post_harden` runs AFTER `PR_SET_NO_NEW_PRIVS` is set (required by Landlock and
             // seccomp filter installation).
             if let Some(post) = &post_harden {

@@ -19,7 +19,7 @@
 //! The logic is written against [`ScopeMaps`] rather than aya so the rollback paths — which need a map
 //! write to fail on demand — are testable on a host with no kernel.
 
-use bee_common::layout::{DenyList, NetKey, ScopeMeta};
+use bee_common::layout::{DenyList, NetKey, ScopeMeta, WireIfaceKey};
 use thiserror::Error;
 
 use crate::EnforcementPlan;
@@ -48,6 +48,10 @@ pub trait ScopeMaps {
     fn net_keys(&self, cgroup_id: u64) -> Result<Vec<NetKey>, String>;
     fn insert_net(&mut self, key: NetKey) -> Result<(), String>;
     fn remove_net(&mut self, key: &NetKey) -> Result<(), String>;
+
+    /// Every `WIRE_IFACE` key currently installed for `cgroup_id`.
+    fn wire_iface_keys(&self, cgroup_id: u64) -> Result<Vec<WireIfaceKey>, String>;
+    fn remove_wire_iface(&mut self, key: &WireIfaceKey) -> Result<(), String>;
 }
 
 /// Why a reload did not take effect.
@@ -216,6 +220,15 @@ pub fn cleanup<M: ScopeMaps>(maps: &mut M, cgroup_id: u64) -> Result<(), String>
         Err(e) => record(Err(e)),
     }
 
+    match maps.wire_iface_keys(cgroup_id) {
+        Ok(keys) => {
+            for key in &keys {
+                record(maps.remove_wire_iface(key));
+            }
+        }
+        Err(e) => record(Err(e)),
+    }
+
     match maps.fs(cgroup_id) {
         Ok(Some(_)) => record(maps.remove_fs(cgroup_id)),
         Ok(None) => {}
@@ -293,6 +306,7 @@ mod tests {
             exfil_rules: DenyList::EMPTY,
             has_exfil_rules: false,
             net_rules: ports.iter().map(|p| net(0, *p)).collect(),
+            wire_ifaces: Vec::new(),
             limits: bee_core::ResourceLimits::default(),
         }
     }
@@ -307,6 +321,7 @@ mod tests {
         exfil: BTreeMap<u64, DenyList>,
         exfil_taint: BTreeSet<u64>,
         net: BTreeSet<(u64, u16)>,
+        wire_ifaces: BTreeSet<(u64, u32)>,
         #[allow(clippy::struct_field_names)]
         writes: usize,
         fail_at: Option<usize>,
@@ -331,6 +346,7 @@ mod tests {
                 exfil: self.exfil.clone(),
                 exfil_taint: self.exfil_taint.clone(),
                 net: self.net.clone(),
+                wire_ifaces: self.wire_ifaces.clone(),
                 ..Fake::default()
             }
         }
@@ -407,6 +423,25 @@ mod tests {
             self.tick()?;
             self.net
                 .remove(&(k.cgroup_id, k.port))
+                .then_some(())
+                .ok_or_else(absent)
+        }
+        fn wire_iface_keys(&self, c: u64) -> Result<Vec<WireIfaceKey>, String> {
+            Ok(self
+                .wire_ifaces
+                .iter()
+                .filter(|(cg, _)| *cg == c)
+                .map(|(cg, ifindex)| WireIfaceKey {
+                    cgroup_id: *cg,
+                    ifindex: *ifindex,
+                    _pad: 0,
+                })
+                .collect())
+        }
+        fn remove_wire_iface(&mut self, k: &WireIfaceKey) -> Result<(), String> {
+            self.tick()?;
+            self.wire_ifaces
+                .remove(&(k.cgroup_id, k.ifindex))
                 .then_some(())
                 .ok_or_else(absent)
         }
@@ -660,5 +695,19 @@ mod tests {
         assert!(!f.exfil_taint.contains(&CG));
         assert_eq!(f.exfil.get(&OTHER), Some(&deny(4)));
         assert!(f.exfil_taint.contains(&OTHER));
+    }
+
+    #[test]
+    fn cleanup_clears_wire_ifaces_without_touching_other_scopes() {
+        let mut f = live();
+        f.wire_ifaces.insert((CG, 2));
+        f.wire_ifaces.insert((CG, 5));
+        f.wire_ifaces.insert((OTHER, 2));
+
+        cleanup(&mut f, CG).unwrap();
+
+        assert!(!f.wire_ifaces.contains(&(CG, 2)));
+        assert!(!f.wire_ifaces.contains(&(CG, 5)));
+        assert!(f.wire_ifaces.contains(&(OTHER, 2)));
     }
 }

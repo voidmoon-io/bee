@@ -156,8 +156,8 @@ fn confine(netns_ino: u64, iface: &str) -> Result<(PacketSocket, Vec<String>), S
             "drop capabilities: {e} (the worker must start as root of the lab's user namespace)"
         )
     })?;
-    let index = sys::if_index(iface).map_err(|e| format!("interface {iface}: {e}"))?;
-    let socket = PacketSocket::open(index).map_err(|e| format!("open a packet socket: {e}"))?;
+    let socket = PacketSocket::open_by_name(iface)
+        .map_err(|e| format!("open a packet socket on {iface}: {e}"))?;
     sys::hide_from_peers().map_err(|e| format!("close off from other processes: {e}"))?;
     let interfaces = sys::interfaces().map_err(|e| format!("list interfaces: {e}"))?;
     Ok((socket, interfaces))

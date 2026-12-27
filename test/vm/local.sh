@@ -37,7 +37,7 @@ if [[ -z $bin ]]; then
     fi
     PATH="$cache/bin:$HOME/.cargo/bin:/usr/bin:/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 \
         cargo rustc --target-dir "$cache/build" --locked --bin bee \
-        --release --features concurrent,sec,vm-test,acp -- -L "native=$cache/lib"
+        --release --features concurrent,sec,vm-test,acp,wire -- -L "native=$cache/lib"
     bin=$cache/build/release/bee
 fi
 [[ -x $bin ]] || { echo "Missing executable $bin" >&2; exit 1; }

@@ -13,6 +13,8 @@ pub static EBPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR")
 /// LSM hooks bee attaches. Every hook must load and attach cleanly; any failure aborts startup
 /// (fail-closed).
 const HOOKS: &[&str] = &[
+    "socket_create",
+    "socket_bind",
     "socket_connect",
     "socket_sendmsg",
     "file_open",

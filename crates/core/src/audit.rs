@@ -48,6 +48,8 @@ fn op_str(op: u8) -> &'static str {
         x if x == Op::PathChown as u8 => "path_chown",
         x if x == Op::PathRename as u8 => "path_rename",
         x if x == Op::PathLink as u8 => "path_link",
+        x if x == Op::SocketCreate as u8 => "socket_create",
+        x if x == Op::SocketBind as u8 => "socket_bind",
         _ => "unknown",
     }
 }
@@ -73,10 +75,42 @@ fn decision_str(d: u8) -> &'static str {
 /// four bytes with the remaining twelve zero, IPv6 in all sixteen.
 pub const CONNECT_TARGET_LEN: usize = 20;
 
+/// Size of the binary payload a `socket_create` record carries: `family: i32 LE`, `type: i32 LE`.
+pub const SOCKET_CREATE_TARGET_LEN: usize = 8;
+
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const AF_PACKET: u16 = 17;
 
-/// Format a connect record's binary destination as `ip:port` (`[v6]:port` for IPv6).
+fn format_socket_create_target(t: &[u8]) -> String {
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.len() != SOCKET_CREATE_TARGET_LEN {
+        return "<malformed>".into();
+    }
+    let family = i32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+    let sock_type = i32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+    let fam_name = match family {
+        1 => "af_unix".to_string(),
+        2 => "af_inet".to_string(),
+        10 => "af_inet6".to_string(),
+        16 => "af_netlink".to_string(),
+        17 => "af_packet".to_string(),
+        n => format!("af_{n}"),
+    };
+    let type_name = match sock_type {
+        1 => "sock_stream".to_string(),
+        2 => "sock_dgram".to_string(),
+        3 => "sock_raw".to_string(),
+        5 => "sock_seqpacket".to_string(),
+        n => format!("type_{n}"),
+    };
+    format!("{fam_name}:{type_name}")
+}
+
+/// Format a connect/bind/sendmsg record's binary destination as `ip:port` (`[v6]:port` for IPv6,
+/// `af_packet:ifindex=<N>` for `AF_PACKET`).
 ///
 /// An empty target — a record from an eBPF object older than P5 — formats as `""`, which
 /// [`crate`] consumers already treat as "destination unknown". Anything else that is not exactly the
@@ -103,6 +137,10 @@ fn format_connect_target(t: &[u8]) -> String {
             a.copy_from_slice(addr);
             format!("[{}]:{port}", std::net::Ipv6Addr::from(a))
         }
+        AF_PACKET if port == 0 && addr[4..].iter().all(|b| *b == 0) => {
+            let ifindex = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
+            format!("af_packet:ifindex={ifindex}")
+        }
         _ => "<malformed>".into(),
     }
 }
@@ -115,8 +153,11 @@ impl AuditEvent {
         let target = if rec.op == Op::Connect as u8
             || rec.op == Op::SendMsg as u8
             || rec.op == Op::Exfil as u8
+            || rec.op == Op::SocketBind as u8
         {
             format_connect_target(&rec.target[..len])
+        } else if rec.op == Op::SocketCreate as u8 {
+            format_socket_create_target(&rec.target[..len])
         } else {
             String::from_utf8_lossy(&rec.target[..len]).into_owned()
         };
@@ -285,6 +326,34 @@ mod tests {
         let ev = AuditEvent::from_record(&r, None, OffsetDateTime::UNIX_EPOCH);
         assert_eq!(ev.op, "sendmsg");
         assert_eq!(ev.target, "8.8.8.8:53");
+    }
+
+    #[test]
+    fn socket_create_and_bind_wire_records_decode_cleanly() {
+        let mut create = rec();
+        create.op = Op::SocketCreate as u8;
+        create.target = [0u8; bee_common::TARGET_MAX];
+        create.target[0..4].copy_from_slice(&17i32.to_le_bytes()); // AF_PACKET
+        create.target[4..8].copy_from_slice(&3i32.to_le_bytes()); // SOCK_RAW
+        create.target_len = SOCKET_CREATE_TARGET_LEN as u16;
+        let ev = AuditEvent::from_record(&create, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev.op, "socket_create");
+        assert_eq!(ev.target, "af_packet:sock_raw");
+
+        let mut addr = [0u8; 16];
+        addr[0..4].copy_from_slice(&7u32.to_le_bytes());
+        let mut bind = connect_rec(AF_PACKET, 0, addr, 20);
+        bind.op = Op::SocketBind as u8;
+        let ev = AuditEvent::from_record(&bind, None, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(ev.op, "socket_bind");
+        assert_eq!(ev.target, "af_packet:ifindex=7");
+
+        // Non-zero trailing bytes on AF_PACKET are rejected as malformed.
+        let mut bad_addr = addr;
+        bad_addr[4] = 1;
+        let mut bad_bind = connect_rec(AF_PACKET, 0, bad_addr, 20);
+        bad_bind.op = Op::SocketBind as u8;
+        assert_eq!(target_of(&bad_bind), "<malformed>");
     }
 
     #[test]

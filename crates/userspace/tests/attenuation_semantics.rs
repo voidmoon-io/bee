@@ -1,5 +1,5 @@
 //! Capture the real encoded reload plan through its public map backend and evaluate its matcher.
-use bee_common::layout::{DenyList, NetKey, ScopeMeta};
+use bee_common::layout::{DenyList, NetKey, ScopeMeta, WireIfaceKey};
 use bee_common::{ScopeMode, FLAG_FS_WRITE_DEFAULT_DENY};
 use bee_core::{Access, Policy};
 use bee_userspace::reload::{self, ScopeMaps};
@@ -59,6 +59,12 @@ impl ScopeMaps for Maps {
         Ok(())
     }
     fn remove_net(&mut self, _: &NetKey) -> Result<(), String> {
+        Ok(())
+    }
+    fn wire_iface_keys(&self, _: u64) -> Result<Vec<WireIfaceKey>, String> {
+        Ok(vec![])
+    }
+    fn remove_wire_iface(&mut self, _: &WireIfaceKey) -> Result<(), String> {
         Ok(())
     }
 }

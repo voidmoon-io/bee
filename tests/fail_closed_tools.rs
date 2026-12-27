@@ -10,7 +10,7 @@
 use bee::tools::outcome::{
     clean_scan, ToolOutcome, UnavailableReason, CLEAN_PREFIX, FAILED_PREFIX, UNAVAILABLE_PREFIX,
 };
-use bee::tools::{is_known_tool, sec_tool_family, HTTP_TOOLS, SCANNER_TOOLS, SEC_TOOLS};
+use bee::tools::{is_known_tool, sec_tool_family, HTTP_TOOLS, NET_TOOLS, SCANNER_TOOLS, SEC_TOOLS};
 
 /// Every `UnavailableReason` variant, so a new one cannot be added without deciding how it renders.
 fn every_reason() -> Vec<UnavailableReason> {
@@ -61,6 +61,13 @@ fn every_reason() -> Vec<UnavailableReason> {
             method: "DELETE".into(),
             host: "app.test".into(),
             port: 443,
+        },
+        UnavailableReason::WireUnavailable {
+            detail: "this session has no active [policy.wire] lab scope".into(),
+        },
+        UnavailableReason::WireOutOfScope {
+            limit: "labs".into(),
+            detail: "lab `qemu-kasan` is not in [policy.wire] labs".into(),
         },
     ]
 }
@@ -212,7 +219,11 @@ fn every_reason_has_a_distinct_audit_slug() {
 fn sec_tool_names_are_known_so_scenarios_do_not_drop_them() {
     // A 016 tool must be *known* even when its feature is compiled out, so a scenario referencing it
     // fails loudly at the call rather than silently at validation.
-    for name in SEC_TOOLS.iter().chain(SCANNER_TOOLS.iter()) {
+    for name in SEC_TOOLS
+        .iter()
+        .chain(SCANNER_TOOLS.iter())
+        .chain(NET_TOOLS.iter())
+    {
         assert!(is_known_tool(name), "{name} is not a known tool name");
         assert!(
             sec_tool_family(name).is_some(),

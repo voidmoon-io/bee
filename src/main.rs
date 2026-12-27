@@ -265,6 +265,26 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// Internal: the process that owns a Wire lab's namespaces (ADR 0005). Spawned by a lab;
+    /// not run by hand.
+    #[cfg(all(feature = "wire", target_os = "linux"))]
+    #[command(hide = true)]
+    LabHolder {
+        #[arg(long)]
+        profile: String,
+    },
+    /// Internal: confined Wire raw-socket worker (ADR 0005). Spawned inside the lab's user and
+    /// network namespaces; not run by hand.
+    #[cfg(all(feature = "wire", target_os = "linux"))]
+    #[command(hide = true)]
+    WireWorker {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        netns_ino: u64,
+        #[arg(long)]
+        iface: String,
+    },
     /// Internal: confined telemetry query worker (MOON-361).
     ///
     /// Spawned once per SIEM-enabled session into its own kernel scope (egress only to configured
@@ -408,6 +428,14 @@ fn main() -> ExitCode {
         Cmd::SarifWorker(args) => cmd_sarif_worker(&args),
         #[cfg(feature = "intercept")]
         Cmd::ProxyWorker { session } => bee::intercept::worker::run(&session),
+        #[cfg(all(feature = "wire", target_os = "linux"))]
+        Cmd::LabHolder { profile } => comb::wire::lab::holder_main(&profile),
+        #[cfg(all(feature = "wire", target_os = "linux"))]
+        Cmd::WireWorker {
+            session,
+            netns_ino,
+            iface,
+        } => comb::wire::worker::run(&session, netns_ino, &iface),
         #[cfg(feature = "purple")]
         Cmd::SiemWorker => bee::siem::worker::run_worker_main(),
         #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]

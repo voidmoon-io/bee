@@ -85,6 +85,7 @@ fn policy_granting(path: &Path) -> bee_core::Policy {
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     }
 }

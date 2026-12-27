@@ -4,6 +4,9 @@
 //! * Always validates `seccomp_data.arch` so compat/x32 syscall tables cannot bypass filtering.
 //! * Always denies `io_uring_setup`, `io_uring_enter`, and `io_uring_register` (`EPERM`) to block
 //!   io_uring-based sandbox bypasses even if a ring descriptor were ever inherited.
+//! * Always denies `socket(AF_PACKET, *, *)` and `socket(AF_INET | AF_INET6, SOCK_RAW, *)`
+//!   (`EPERM`) unconditionally (ADR 0005 Decision 1): tool children never open packet or raw IP
+//!   sockets regardless of policy mode or capability set.
 //! * When network egress is enforced by Landlock ABI v4 (which mediates `AF_INET`/`AF_INET6`
 //!   TCP `connect` only), allowlists `socket` strictly to `(AF_INET | AF_INET6)` with
 //!   `(type & SOCK_TYPE_MASK) == SOCK_STREAM` and `protocol` in `{0, IPPROTO_TCP}`, denying every
@@ -195,28 +198,42 @@ impl SeccompFilter {
     }
 }
 
-/// Base filter: reject wrong arch and `io_uring_{setup,enter,register}` with `EPERM`, allow
-/// everything else.
+/// Base filter: reject wrong arch, `io_uring_{setup,enter,register}`, `socket(AF_PACKET, *)`,
+/// and `socket(AF_INET | AF_INET6, SOCK_RAW, *)` with `EPERM`; allow everything else.
 fn build_base(arch: SeccompArch) -> Vec<SockFilter> {
-    // Terminal return indices: ALLOW = 7, DENY = 8.
+    // Terminal return indices: ALLOW = 14, DENY = 15.
     vec![
         // 0: load seccomp_data.arch
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
-        // 1: if arch == expected -> 3, else -> 2 (DENY)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch, 1, 0),
-        // 2: wrong arch -> EPERM
-        bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
-        // 3: load seccomp_data.nr
+        // 1: if arch == expected -> 2, else -> 15 (DENY; 15 - 2 = 13)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch, 0, 13),
+        // 2: load seccomp_data.nr
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
-        // 4: nr == io_uring_setup -> 8 (DENY; 8 - 5 = 3), else -> 5
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 3, 0),
-        // 5: nr == io_uring_enter -> 8 (DENY; 8 - 6 = 2), else -> 6
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_enter, 2, 0),
-        // 6: nr == io_uring_register -> 8 (DENY; 8 - 7 = 1), else -> 7 (ALLOW)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_register, 1, 0),
-        // 7: allow
+        // 3: nr == io_uring_setup -> 15 (DENY; 15 - 4 = 11), else -> 4
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 11, 0),
+        // 4: nr == io_uring_enter -> 15 (DENY; 15 - 5 = 10), else -> 5
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_enter, 10, 0),
+        // 5: nr == io_uring_register -> 15 (DENY; 15 - 6 = 9), else -> 6
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_register, 9, 0),
+        // 6: nr == socket -> 7, else -> 14 (ALLOW; 14 - 7 = 7)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_socket, 0, 7),
+        // 7: load socket domain (arg0 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO),
+        // 8: domain == AF_PACKET -> 15 (DENY; 15 - 9 = 6), else -> 9
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_PACKET as u32, 6, 0),
+        // 9: domain == AF_INET -> 11 (11 - 10 = 1), else -> 10
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET as u32, 1, 0),
+        // 10: domain == AF_INET6 -> 11, else -> 14 (ALLOW; 14 - 11 = 3)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET6 as u32, 0, 3),
+        // 11: load socket type (arg1 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG1_LO),
+        // 12: mask out SOCK_NONBLOCK / SOCK_CLOEXEC
+        bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK),
+        // 13: type == SOCK_RAW -> 15 (DENY; 15 - 14 = 1), else -> 14 (ALLOW)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_RAW as u32, 1, 0),
+        // 14: allow
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        // 8: deny with EPERM
+        // 15: deny with EPERM
         bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
     ]
 }
@@ -388,13 +405,70 @@ mod tests {
                 assert_eq!(eval(&f, &uring), DENY_EPERM);
             }
 
-            // Regular syscall (e.g. socket AF_UNIX) -> ALLOW when network is not enforced
+            // Regular syscall (e.g. socket AF_UNIX, AF_INET stream/dgram) -> ALLOW when network
+            // is not enforced
             let unix_sock = SeccompData {
                 nr: arch.sys_socket,
                 arch: arch.audit_arch,
                 args: [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
             };
             assert_eq!(eval(&f, &unix_sock), SECCOMP_RET_ALLOW);
+
+            for (domain, ty) in [
+                (libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC),
+                (libc::AF_INET, libc::SOCK_DGRAM),
+                (libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK),
+            ] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [domain as u64, ty as u64, 0, 0, 0, 0],
+                        }
+                    ),
+                    SECCOMP_RET_ALLOW
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_and_packet_sockets_denied_in_both_policy_modes() {
+        for arch in [SeccompArch::X86_64, SeccompArch::AARCH64] {
+            for network_enforced in [false, true] {
+                let f = SeccompFilter::for_arch(arch, network_enforced);
+                for (domain, ty, proto) in [
+                    (libc::AF_PACKET, libc::SOCK_RAW, 0),
+                    (libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0),
+                    (libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP),
+                    (
+                        libc::AF_INET,
+                        libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                        libc::IPPROTO_RAW,
+                    ),
+                    (libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_ICMPV6),
+                    (
+                        libc::AF_INET6,
+                        libc::SOCK_RAW | libc::SOCK_NONBLOCK,
+                        libc::IPPROTO_RAW,
+                    ),
+                ] {
+                    assert_eq!(
+                        eval(
+                            &f,
+                            &SeccompData {
+                                nr: arch.sys_socket,
+                                arch: arch.audit_arch,
+                                args: [domain as u64, ty as u64, proto as u64, 0, 0, 0],
+                            }
+                        ),
+                        DENY_EPERM,
+                        "expected EPERM for domain={domain} ty={ty} network_enforced={network_enforced}"
+                    );
+                }
+            }
         }
     }
 

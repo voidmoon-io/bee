@@ -28,6 +28,7 @@ fn policy_with_fs(fs: &[(&str, Access)]) -> Policy {
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     }
 }

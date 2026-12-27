@@ -82,6 +82,8 @@ pub struct Session {
     pub http: Option<crate::intercept::session::HttpSession>,
     #[cfg(feature = "purple")]
     pub siem: Option<crate::siem::session::SiemSession>,
+    #[cfg(feature = "wire")]
+    pub wire: Option<crate::wire::WireRuntime>,
     #[cfg(feature = "mcp")]
     pub mcp: Option<Arc<crate::mcp::McpBridge>>,
     /// True when the operator explicitly started an unscoped `--host` session with no policy.
@@ -116,6 +118,10 @@ impl Session {
         #[cfg(feature = "purple")]
         if let Some(s) = self.siem.take() {
             s.shutdown().await;
+        }
+        #[cfg(feature = "wire")]
+        if let Some(w) = self.wire.take() {
+            w.shutdown().await;
         }
         self.stage("scopes");
         self.sandbox.teardown()
@@ -199,6 +205,10 @@ impl Drop for Session {
         if let Some(h) = self.http.take() {
             h.remove_ca_bundle();
         }
+        #[cfg(feature = "wire")]
+        if let Some(w) = self.wire.take() {
+            w.drop_labs_sync();
+        }
         self.stage("scopes");
         let _ = self.sandbox.teardown();
     }
@@ -261,7 +271,7 @@ async fn build_from(
     mut spec: SessionSpec,
     report: &(dyn Fn(&str) + Sync),
     #[cfg_attr(
-        not(any(feature = "intercept", feature = "enforce")),
+        not(any(feature = "intercept", feature = "wire", feature = "enforce")),
         allow(unused_variables)
     )]
     system: SystemParts,
@@ -615,6 +625,42 @@ async fn build_from(
         registry.set_deps(Arc::new(deps));
     }
 
+    // 8d. Wire lab runtime, when `[policy.wire]` is active (ADR 0005).
+    #[cfg(feature = "wire")]
+    let wire = if let Some(wire_policy) = grants
+        .policy
+        .wire
+        .as_ref()
+        .filter(|w| w.is_active())
+        .cloned()
+    {
+        let worker_exe = match system.worker_exe.clone() {
+            Some(exe) => exe,
+            None => match crate::tools::exec::bee_executable() {
+                Ok(exe) => exe,
+                Err(detail) => {
+                    #[cfg(feature = "purple")]
+                    if let Some(s) = siem {
+                        s.shutdown().await;
+                    }
+                    #[cfg(feature = "intercept")]
+                    if let Some(h) = http {
+                        h.shutdown().await;
+                    }
+                    let _ = sandbox.teardown();
+                    return Err(BuildError(format!("wire worker executable: {detail}")));
+                }
+            },
+        };
+        let session_id = format!("{label}-{}", std::process::id());
+        let runtime = crate::wire::WireRuntime::new(wire_policy, session_id, worker_exe);
+        let deps = (**registry.deps()).clone().with_wire(runtime.clone());
+        registry.set_deps(Arc::new(deps));
+        Some(runtime)
+    } else {
+        None
+    };
+
     // 9. MCP servers, once the sandbox exists: their stdio children run in its scope.
     #[cfg(feature = "mcp")]
     let mcp = if spec.mcp.enabled {
@@ -662,6 +708,8 @@ async fn build_from(
         http,
         #[cfg(feature = "purple")]
         siem,
+        #[cfg(feature = "wire")]
+        wire,
         #[cfg(feature = "mcp")]
         mcp,
         unscoped_host,

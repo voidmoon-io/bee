@@ -290,6 +290,16 @@ enum Cmd {
         #[arg(long)]
         iface: String,
     },
+    /// Internal: typed, zero-shell Wire lab guest agent (ADR 0005 Decision 6). Runs inside a
+    /// disposable QEMU lab VM listening on a virtio-serial or Unix socket; not run by hand.
+    #[cfg(all(feature = "wire", target_os = "linux"))]
+    #[command(hide = true)]
+    WireGuestAgent {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long, default_value = "eth0")]
+        iface: String,
+    },
     /// Internal: confined telemetry query worker (MOON-361).
     ///
     /// Spawned once per SIEM-enabled session into its own kernel scope (egress only to configured
@@ -463,6 +473,26 @@ fn main() -> ExitCode {
             }
             Ok(())
         }),
+        #[cfg(all(feature = "wire", target_os = "linux"))]
+        Cmd::WireGuestAgent { socket, iface } => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("wire guest agent: runtime: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(comb::wire::guest::run_unix_server(&socket, &iface)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("wire guest agent: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         #[cfg(feature = "purple")]
         Cmd::SiemWorker => bee::siem::worker::run_worker_main(),
         #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]

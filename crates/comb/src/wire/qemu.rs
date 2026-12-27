@@ -9,22 +9,29 @@
 //! 3. Stock QEMU QMP `loadvm` implements [`SnapshotBackend`] today while preserving a clean trait
 //!    seam for future Nyx-style fast snapshots.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use comb_wire::{Case, Registry, Step};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use super::crash::{CrashDetector, CrashOracle, DetectedCrash};
+use super::guest::{GuestClient, GuestError};
 use super::profile::{LabKind, LabProfile};
 
 /// Default timeout for one QMP command round-trip.
 const QMP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum QMP JSON line length accepted from QEMU (256 KiB).
 const MAX_QMP_LINE: usize = 256 * 1024;
+/// Bounded ring size for guest serial console output (256 KiB).
+pub const MAX_SERIAL_RING: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QemuError {
@@ -42,6 +49,12 @@ pub enum QemuError {
     Qmp(String),
     #[error("QMP timed out waiting for `{0}`")]
     Timeout(&'static str),
+    #[error("case contains typed guest actions, but no guest agent is connected to this QEMU lab")]
+    GuestAgentRequired,
+    #[error("guest agent error: {0}")]
+    Guest(#[from] GuestError),
+    #[error("case render error: {0}")]
+    Case(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -318,6 +331,249 @@ impl SnapshotBackend for QmpClient {
     }
 }
 
+// ── Serial console collector, QEMU session runner, and CrashOracle ─────────────────────────────
+
+struct SerialRing {
+    total_bytes: u64,
+    buf: VecDeque<u8>,
+}
+
+/// Continuously drains a QEMU guest serial console stream into a bounded ring buffer so every
+/// Case can slice the exact console output emitted during its execution.
+pub struct SerialCollector {
+    ring: Arc<Mutex<SerialRing>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SerialCollector {
+    /// Start draining `reader` in the background until EOF or drop.
+    pub fn spawn<R>(mut reader: R) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let ring = Arc::new(Mutex::new(SerialRing {
+            total_bytes: 0,
+            buf: VecDeque::with_capacity(8192),
+        }));
+        let shared = ring.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        for &b in &chunk[..n] {
+                            if guard.buf.len() >= MAX_SERIAL_RING {
+                                guard.buf.pop_front();
+                            }
+                            guard.buf.push_back(b);
+                        }
+                        guard.total_bytes = guard.total_bytes.saturating_add(n as u64);
+                    }
+                }
+            }
+        });
+        Self { ring, task }
+    }
+
+    /// Current monotonic byte offset in the serial stream.
+    pub fn mark(&self) -> u64 {
+        self.ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
+    }
+
+    /// Return all bytes received since `mark` (clamped to [`MAX_SERIAL_RING`]).
+    pub fn read_since(&self, mark: u64) -> String {
+        let guard = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let delta = guard.total_bytes.saturating_sub(mark) as usize;
+        let take = delta.min(guard.buf.len());
+        let skip = guard.buf.len().saturating_sub(take);
+        let bytes: Vec<u8> = guard.buf.iter().skip(skip).copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Wait up to `max_wait` for serial bytes past `mark` to arrive and settle for `quiet`, then
+    /// return everything collected since `mark`.
+    pub async fn wait_for_settle(&self, mark: u64, quiet: Duration, max_wait: Duration) -> String {
+        let deadline = Instant::now() + max_wait;
+        let mut last = self.mark();
+        let mut last_change = Instant::now();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = self.mark();
+            if now != last {
+                last = now;
+                last_change = Instant::now();
+            } else if now > mark && last_change.elapsed() >= quiet {
+                break;
+            }
+        }
+        self.read_since(mark)
+    }
+}
+
+impl Drop for SerialCollector {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Result of executing one [`Case`] inside a disposable QEMU lab session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuCaseOutcome {
+    pub sent_frames: usize,
+    pub guest_steps_run: usize,
+    pub console_log: String,
+    pub detected_crash: Option<DetectedCrash>,
+    pub snapshot_restored: bool,
+}
+
+/// Orchestrates snapshot reset, typed [`Step::Guest`] actions, wire frame batches, and serial
+/// crash detection for a disposable QEMU lab (`ADR 0005 §§5–6`).
+pub struct QemuSession<S: SnapshotBackend> {
+    profile: LabProfile,
+    snapshot: S,
+    serial: SerialCollector,
+    guest: Option<GuestClient>,
+}
+
+impl<S: SnapshotBackend> QemuSession<S> {
+    pub fn new(
+        profile: LabProfile,
+        snapshot: S,
+        serial: SerialCollector,
+        guest: Option<GuestClient>,
+    ) -> Result<Self, QemuError> {
+        if profile.kind != LabKind::Qemu {
+            return Err(QemuError::NotQemuProfile(profile.name));
+        }
+        Ok(Self {
+            profile,
+            snapshot,
+            serial,
+            guest,
+        })
+    }
+
+    pub fn profile(&self) -> &LabProfile {
+        &self.profile
+    }
+
+    pub fn snapshot_backend(&self) -> &S {
+        &self.snapshot
+    }
+
+    /// Reset to the root snapshot, interleave typed `Step::Guest` actions and `Step::Send` frame
+    /// batches in exact Case order, collect guest serial output, and run [`CrashDetector`].
+    pub async fn run_case<F, Fut>(
+        &mut self,
+        reg: &Registry,
+        case: &Case,
+        suppressions: &[&str],
+        serial_wait: Duration,
+        mut send_batch: F,
+    ) -> Result<QemuCaseOutcome, QemuError>
+    where
+        F: FnMut(Vec<comb_wire::Frame>) -> Fut,
+        Fut: Future<Output = Result<(), QemuError>>,
+    {
+        if case.has_guest_actions() && self.guest.is_none() {
+            return Err(QemuError::GuestAgentRequired);
+        }
+        let rendered = case
+            .render(reg)
+            .map_err(|e| QemuError::Case(e.to_string()))?;
+
+        // Always restore the clean root snapshot before executing a Case (synthesis #10).
+        self.snapshot.reset_to_root().await?;
+        let mark = self.serial.mark();
+
+        let mut pending: Vec<comb_wire::Frame> = Vec::new();
+        let mut send_idx = 0usize;
+        let mut sent_frames = 0usize;
+        let mut guest_steps_run = 0usize;
+
+        for step in &case.steps {
+            match step {
+                Step::Guest(action) => {
+                    if !pending.is_empty() {
+                        let batch = std::mem::take(&mut pending);
+                        sent_frames += batch.len();
+                        send_batch(batch).await?;
+                    }
+                    let guest = self.guest.as_mut().ok_or(QemuError::GuestAgentRequired)?;
+                    guest.execute(action.clone()).await?;
+                    guest_steps_run += 1;
+                }
+                Step::Send(_) => {
+                    if let Some(frame) = rendered.get(send_idx).cloned() {
+                        pending.push(frame);
+                    }
+                    send_idx += 1;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            sent_frames += pending.len();
+            send_batch(pending).await?;
+        }
+
+        let console_log = self
+            .serial
+            .wait_for_settle(mark, Duration::from_millis(15), serial_wait)
+            .await;
+        let detected_crash = CrashDetector::parse(&console_log, suppressions);
+
+        Ok(QemuCaseOutcome {
+            sent_frames,
+            guest_steps_run,
+            console_log,
+            detected_crash,
+            snapshot_restored: true,
+        })
+    }
+}
+
+/// Adapts a [`QemuSession`] + frame sender into a [`CrashOracle`] so [`super::crash::minimize_case`]
+/// and [`super::crash::verify_reliability`] drive real QEMU snapshot resets and serial crash
+/// detection directly.
+pub struct QemuCrashOracle<'a, S, F>
+where
+    S: SnapshotBackend + Send,
+{
+    pub session: &'a mut QemuSession<S>,
+    pub registry: &'a Registry,
+    pub suppressions: Vec<String>,
+    pub serial_wait: Duration,
+    pub send_batch: F,
+}
+
+impl<'a, S, F, Fut> CrashOracle for QemuCrashOracle<'a, S, F>
+where
+    S: SnapshotBackend + Send,
+    F: FnMut(Vec<comb_wire::Frame>) -> Fut + Send,
+    Fut: Future<Output = Result<(), QemuError>> + Send,
+{
+    async fn run(&mut self, case: &Case) -> Result<Option<DetectedCrash>, String> {
+        let sups: Vec<&str> = self.suppressions.iter().map(String::as_str).collect();
+        let outcome = self
+            .session
+            .run_case(
+                self.registry,
+                case,
+                &sups,
+                self.serial_wait,
+                &mut self.send_batch,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(outcome.detected_crash)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +692,202 @@ mod tests {
         assert!(matches!(err, QemuError::Qmp(_)), "{err:?}");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qemu_session_and_crash_oracle_minimize_double_sided_case_over_qmp_guest_and_serial() {
+        use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use comb_wire::{GuestAction, GuestProto, GuestSockOpt, Op, OpEntry, Seed, Value};
+
+        use crate::wire::crash::{minimize_case, verify_reliability, CrashRecordKind, CrashReport};
+        use crate::wire::guest::{serve_stream, GuestAgent};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let qmp_sock = tmp.path().join("qmp.sock");
+        let qmp_listener = UnixListener::bind(&qmp_sock).unwrap();
+        let loadvm_count = Arc::new(AtomicUsize::new(0));
+        let loadvm_counter = loadvm_count.clone();
+
+        // 1. Mock QMP server: acknowledges qmp_capabilities and counts every `loadvm root-ready`.
+        let qmp_server = tokio::spawn(async move {
+            let (stream, _) = qmp_listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":9}},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("qmp_capabilities") {
+                    w.write_all(b"{\"return\":{}}\n").await.unwrap();
+                } else if line.contains("loadvm root-ready") {
+                    loadvm_counter.fetch_add(1, Ordering::SeqCst);
+                    w.write_all(b"{\"return\":\"\"}\n").await.unwrap();
+                } else {
+                    w.write_all(b"{\"return\":{}}\n").await.unwrap();
+                }
+            }
+        });
+
+        // 2. Real typed GuestAgent over UnixStream::pair() executing real Listen + SetSockOpt.
+        let (guest_srv, guest_cli) = UnixStream::pair().unwrap();
+        let mut agent =
+            GuestAgent::new("lo").with_bind_addrs(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+        let guest_task = tokio::spawn(async move {
+            let _ = serve_stream(guest_srv, &mut agent).await;
+        });
+        let guest_client = GuestClient::from_stream(guest_cli);
+
+        // 3. Real serial stream pair: emits a KASAN oops when a frame with IPv4 IHL==2 arrives.
+        let (serial_rx, serial_tx) = UnixStream::pair().unwrap();
+        let serial = SerialCollector::spawn(serial_rx);
+        let serial_tx = Arc::new(tokio::sync::Mutex::new(serial_tx));
+
+        let qmp = QmpClient::connect(&qmp_sock, "root-ready").await.unwrap();
+        let mut session =
+            QemuSession::new(LabProfile::qemu_kasan(), qmp, serial, Some(guest_client)).unwrap();
+
+        // Build a double-sided Case: noise Send, Listen+SetSockOpt Guest steps, trigger Send
+        // (with noise TTL op + trigger IHL=2 pin op), trailing noise Send.
+        let free_port = {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let reg = Registry::standard();
+        let mut raw = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+        raw.extend_from_slice(&[
+            0x45, 0, 0, 28, 0, 1, 0, 0, 64, 1, 0, 0, 10, 9, 1, 1, 10, 9, 1, 2, 8, 0, 0, 0, 0, 1, 0,
+            1,
+        ]);
+        let noise_op = OpEntry {
+            op: Op::Set {
+                path: "ipv4.ttl".into(),
+                value: Value::Uint(33),
+            },
+            reason: Some("noise".into()),
+            from: None,
+        };
+        let trigger_op = OpEntry {
+            op: Op::Pin {
+                path: "ipv4.ihl".into(),
+                value: Some(2),
+                delta: None,
+            },
+            reason: Some("short ihl trigger".into()),
+            from: None,
+        };
+        let mut case = Case::new(vec![Seed::new("ethernet", &raw)])
+            .send(0, vec![noise_op.clone()], 0)
+            .guest(GuestAction::Listen {
+                proto: GuestProto::Tcp,
+                port: free_port,
+                ipv6: false,
+            })
+            .guest(GuestAction::SetSockOpt {
+                proto: GuestProto::Tcp,
+                port: free_port,
+                option: GuestSockOpt::TcpNoDelay,
+                value: 1,
+            })
+            .send(0, vec![noise_op.clone(), trigger_op, noise_op.clone()], 0)
+            .send(0, vec![noise_op], 0);
+        case.seal(&reg).unwrap();
+
+        // Reset the mock guest agent between snapshot restores so Listen on `free_port` works
+        // on every replay just as a real VM snapshot restore resets guest kernel sockets.
+        let kasan_oops = b"[   14.221] BUG: KASAN: slab-out-of-bounds in ip_rcv_core+0x1a4/0x410\n\
+[   14.222] Read of size 4 at addr ffff888012345678 by task ksoftirqd/0/14\n\
+[   14.223] Call Trace:\n\
+[   14.224]  dump_stack_lvl+0x48/0x70\n\
+[   14.225]  kasan_report+0xda/0x110\n\
+[   14.226]  ip_rcv_core+0x1a4/0x410\n\
+[   14.227]  ip_rcv+0x52/0x1e0\n\
+[   14.228] ==================================================================\n";
+
+        let tx_clone = serial_tx.clone();
+        let initial = session
+            .run_case(
+                &reg,
+                &case,
+                &[],
+                Duration::from_millis(80),
+                move |batch: Vec<comb_wire::Frame>| {
+                    let tx = tx_clone.clone();
+                    async move {
+                        if batch
+                            .iter()
+                            .any(|f| f.bytes.len() > 14 && (f.bytes[14] & 0x0f) == 2)
+                        {
+                            tx.lock().await.write_all(kasan_oops).await?;
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(initial.snapshot_restored);
+        assert_eq!(initial.guest_steps_run, 2);
+        assert_eq!(initial.sent_frames, 3);
+        let crash = initial.detected_crash.expect("KASAN detected on serial");
+        assert_eq!(crash.guilty_frame.as_deref(), Some("ip_rcv_core"));
+
+        // Clear guest sockets before minimization (simulating snapshot reset on our in-process agent).
+        session.guest.as_mut().unwrap().reset().await.unwrap();
+
+        let tx_min = serial_tx.clone();
+        let mut oracle = QemuCrashOracle {
+            session: &mut session,
+            registry: &reg,
+            suppressions: Vec::new(),
+            serial_wait: Duration::from_millis(50),
+            send_batch: move |batch: Vec<comb_wire::Frame>| {
+                let tx = tx_min.clone();
+                async move {
+                    if batch
+                        .iter()
+                        .any(|f| f.bytes.len() > 14 && (f.bytes[14] & 0x0f) == 2)
+                    {
+                        tx.lock().await.write_all(kasan_oops).await?;
+                    }
+                    Ok(())
+                }
+            },
+        };
+        let minimized = minimize_case(&mut oracle, &reg, &case, &crash)
+            .await
+            .unwrap();
+        assert_eq!(minimized.case.steps.len(), 1);
+        assert!(minimized.steps_removed >= 4);
+        assert!(minimized.ops_removed >= 2);
+
+        let rel = verify_reliability(&mut oracle, &minimized.case, &crash, 3)
+            .await
+            .unwrap();
+        assert_eq!(rel.hits, 3);
+        assert_eq!(rel.trials, 3);
+        assert!(
+            loadvm_count.load(Ordering::SeqCst) >= 5,
+            "every evaluation must restore root-ready snapshot"
+        );
+
+        let report = CrashReport::from_detected(
+            &crash,
+            "qemu-kasan",
+            !LabProfile::qemu_kasan().shares_host_kernel(),
+            Some(case.id.clone()),
+            Some(minimized.case),
+            rel.hits,
+            rel.trials,
+        );
+        assert!(report.kernel_oracle);
+        assert_eq!(report.record_kind, CrashRecordKind::CrashReport);
+        assert_eq!(report.repro_hits, 3);
+        assert_eq!(report.repro_trials, 3);
+
+        drop(session);
+        qmp_server.abort();
+        guest_task.abort();
     }
 }

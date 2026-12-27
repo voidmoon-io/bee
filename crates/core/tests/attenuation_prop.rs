@@ -30,6 +30,7 @@ fn mk(mode: Mode, fs: BTreeMap<String, Access>, exec: Vec<String>, net: Vec<Stri
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     }
 }

@@ -139,7 +139,7 @@ pub struct SessionSpec {
 /// What the builder otherwise takes from the running system. Every entry point uses the defaults;
 /// only a host test replaces them, through `build_with` (`test-support`, 024 T048).
 #[derive(Default)]
-#[cfg_attr(not(feature = "intercept"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "intercept", feature = "wire")), allow(dead_code))]
 pub(crate) struct SystemParts {
     /// The binary run as `bee proxy-worker`. `None`: this process's own — which a test binary is not.
     pub(crate) worker_exe: Option<PathBuf>,
@@ -198,6 +198,17 @@ pub fn refuse_unsupported(spec: &SessionSpec) -> Result<(), BuildError> {
     if spec.mcp.enabled && !cfg!(feature = "mcp") {
         return Err(BuildError(
             "MCP servers are configured, but bee was built without --features mcp".into(),
+        ));
+    }
+    if spec
+        .policy
+        .as_ref()
+        .and_then(|p| p.wire.as_ref())
+        .is_some_and(|w| w.is_active())
+        && !cfg!(feature = "wire")
+    {
+        return Err(BuildError(
+            "[policy.wire] is configured, but bee was built without --features wire".into(),
         ));
     }
     if spec.enforcement == Enforcement::Kernel && !cfg!(feature = "enforce") {

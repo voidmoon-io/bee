@@ -82,6 +82,8 @@ pub mod receipt;
 pub mod scanner;
 #[cfg(feature = "purple")]
 pub mod siem;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 pub use crate::provider::Provenance;
 pub use outcome::{ToolOutcome, UnavailableReason};
@@ -273,6 +275,19 @@ pub const HONEY_TOOLS: &[&str] = &[
     "honey_retire",
 ];
 
+/// Wire raw-packet dissection, mutation, and lab fuzzing tools (ADR 0005, MOON-416/417).
+/// Opt-in like `HTTP_TOOLS`; answer only in a session with active `[policy.wire]`, and refuse
+/// with `wire_unavailable` otherwise. Compiled out (no `wire` feature) they register as
+/// `NotCompiledIn` stubs.
+pub const NET_TOOLS: &[&str] = &[
+    "net_scope",
+    "net_dissect",
+    "net_build",
+    "net_send",
+    "net_fuzz",
+    "net_run_get",
+];
+
 /// Every tool name the harness knows how to build. A scenario may only list names from this set
 /// (scenario validation rejects the rest before a run).
 ///
@@ -304,6 +319,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || SEC_TOOLS.contains(&name)
         || SCANNER_TOOLS.contains(&name)
         || HTTP_TOOLS.contains(&name)
+        || NET_TOOLS.contains(&name)
         || SIEM_TOOLS.contains(&name)
         || HONEY_TOOLS.contains(&name)
         || GITHUB_READ_TOOLS.contains(&name)
@@ -332,6 +348,7 @@ pub fn sec_tool_family(name: &str) -> Option<&'static str> {
         "record_finding" | "list_findings" | "receipt_get" | "ask_model" => Some("findings"),
         "scan" => Some("scanners"),
         n if HTTP_TOOLS.contains(&n) => Some("intercept"),
+        n if NET_TOOLS.contains(&n) => Some("wire"),
         n if SIEM_TOOLS.contains(&n) || HONEY_TOOLS.contains(&n) => Some("purple"),
         "repro_run" | "lesson_propose" | "lesson_recheck" | "lesson_contradict" => Some("repro"),
         "source_pin" | "source_read" | "hunt_checkpoint" | "hunt_resume" => Some("source"),
@@ -758,6 +775,10 @@ pub struct ToolDeps {
     /// `honeytoken_unavailable`.
     #[cfg(feature = "purple")]
     pub honeytoken: Option<crate::honeytoken::HoneytokenRuntime>,
+    /// The session's Wire lab runtime (ADR 0005). `None` means `net_*` tools refuse with
+    /// `wire_unavailable`.
+    #[cfg(feature = "wire")]
+    pub wire: Option<crate::wire::WireRuntime>,
 }
 
 impl ToolDeps {
@@ -865,6 +886,13 @@ impl ToolDeps {
         self.honeytoken = Some(honeytoken);
         self
     }
+
+    /// These dependencies with the session's Wire lab runtime (ADR 0005).
+    #[cfg(feature = "wire")]
+    pub fn with_wire(mut self, wire: crate::wire::WireRuntime) -> ToolDeps {
+        self.wire = Some(wire);
+        self
+    }
 }
 
 /// A name [`ToolRegistry::register`] does not know.
@@ -897,6 +925,8 @@ pub struct DepsSummary {
     pub siem: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub honeytoken: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<bool>,
 }
 
 /// One tool the model can call, as [`ToolRegistry::surface`] reports it.
@@ -1798,6 +1828,11 @@ fn build(name: &str, deps: &ToolDeps) -> Result<Option<Box<dyn Tool>>, UnknownTo
             Some(t) => t,
             None => return Err(UnknownTool(name.to_string())),
         },
+        #[cfg(feature = "wire")]
+        n if NET_TOOLS.contains(&n) => match wire::tool(n, deps.wire.clone()) {
+            Some(t) => t,
+            None => return Err(UnknownTool(name.to_string())),
+        },
 
         other => match sec_tool_family(other) {
             // Known 016 name whose feature is off in this build (the `#[cfg]` arms above did not
@@ -1844,6 +1879,10 @@ fn deps_summary(name: &str, deps: &ToolDeps) -> DepsSummary {
         #[cfg(feature = "purple")]
         n if HONEY_TOOLS.contains(&n) => {
             s.honeytoken = Some(deps.honeytoken.is_some());
+        }
+        #[cfg(feature = "wire")]
+        n if NET_TOOLS.contains(&n) => {
+            s.wire = Some(deps.wire.is_some());
         }
         _ => {}
     }

@@ -123,9 +123,15 @@ pub enum UnavailableReason {
     },
     /// Honeytoken runtime is unavailable (no active `[policy.honeytoken]` in this session).
     HoneytokenUnavailable { detail: String },
-    /// A honeytoken operation exceeded `[policy.honeytoken]` (disallowed kind, path, URL, domain,
+    /// Honeytoken operation exceeded `[policy.honeytoken]` (disallowed kind, path, URL, domain,
     /// or `max_active` cap) and was refused before touching disk or store.
     HoneytokenOutOfScope { limit: String, detail: String },
+    /// Wire lab or worker is unavailable (no active `[policy.wire]`, unsupported host platform/
+    /// userns, or worker error; ADR 0005).
+    WireUnavailable { detail: String },
+    /// A Wire call exceeded `[policy.wire]` (disallowed lab profile, frame cap, PPS ceiling, or
+    /// `host_kernel_strategies = false` on a netns lab; ADR 0005 §4–5).
+    WireOutOfScope { limit: String, detail: String },
 }
 
 impl std::fmt::Display for UnavailableReason {
@@ -231,6 +237,12 @@ impl std::fmt::Display for UnavailableReason {
             UnavailableReason::HoneytokenOutOfScope { limit, detail } => {
                 write!(f, "refused by [policy.honeytoken] ({limit}): {detail}")
             }
+            UnavailableReason::WireUnavailable { detail } => {
+                write!(f, "wire runtime unavailable: {detail}")
+            }
+            UnavailableReason::WireOutOfScope { limit, detail } => {
+                write!(f, "refused by [policy.wire] ({limit}): {detail}")
+            }
             UnavailableReason::LanguageRequiresBuild { lang, supported } => {
                 write!(
                     f,
@@ -271,6 +283,8 @@ impl UnavailableReason {
             UnavailableReason::SiemTooEarly { .. } => "siem_too_early",
             UnavailableReason::HoneytokenUnavailable { .. } => "honeytoken_unavailable",
             UnavailableReason::HoneytokenOutOfScope { .. } => "honeytoken_out_of_scope",
+            UnavailableReason::WireUnavailable { .. } => "wire_unavailable",
+            UnavailableReason::WireOutOfScope { .. } => "wire_out_of_scope",
         }
     }
 

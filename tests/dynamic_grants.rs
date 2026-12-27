@@ -126,6 +126,7 @@ fn policy(name: &str, fs: &[(&str, Access)]) -> Policy {
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     };
     for (path, a) in fs {

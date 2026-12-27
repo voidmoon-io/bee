@@ -1,0 +1,961 @@
+//! Model-facing Wire tools (`net_*`, ADR 0005, MOON-416/417).
+//!
+//! Every tool requires an active `[policy.wire]` runtime; without one each refuses fail-closed
+//! with `wire_unavailable`. Every response carrying target-derived bytes (captured frames, decoded
+//! replies, anomalies from target packets) carries `Provenance::Remote { source: "wire:<lab>" }`
+//! so it reaches the model inside a nonced `<untrusted-data>` envelope (ADR 0005 Decision 7).
+
+use std::time::Duration;
+
+use comb_wire::{Case, DissectOptions, Fixup, Hex, OpEntry, Seed, SliceBy, STRATEGIES};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::provider::ToolSchema;
+use crate::sandbox::Sandbox;
+use crate::tools::runtime::EffectClass;
+use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
+use crate::wire::{StoredRun, WireError, WireRuntime, WIRE_ENFORCEMENT_LABEL};
+
+/// Maximum frames returned inline by `net_send` before pointing the caller at `net_run_get`.
+const INLINE_FRAME_LIMIT: usize = 64;
+/// Default capture window after the last sent frame in milliseconds.
+const DEFAULT_WINDOW_MS: u64 = 200;
+/// Default page size for `net_run_get`.
+const DEFAULT_PAGE_LIMIT: usize = 32;
+/// Maximum page size for `net_run_get`.
+const MAX_PAGE_LIMIT: usize = 128;
+
+/// Construct a `net_*` tool by name around the session's [`WireRuntime`] (or `None`, in which case
+/// every call refuses with `wire_unavailable`).
+pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool>> {
+    match name {
+        "net_scope" => Some(Box::new(NetScope { wire })),
+        "net_dissect" => Some(Box::new(NetDissect { wire })),
+        "net_build" => Some(Box::new(NetBuild { wire })),
+        "net_send" => Some(Box::new(NetSend { wire })),
+        "net_fuzz" => Some(Box::new(NetFuzz { wire })),
+        "net_run_get" => Some(Box::new(NetRunGet { wire })),
+        _ => None,
+    }
+}
+
+#[allow(clippy::result_large_err)] // the refusal is the tool's own result
+fn require_wire(wire: &Option<WireRuntime>) -> Result<&WireRuntime, ToolResult> {
+    wire.as_ref().ok_or_else(|| {
+        ToolOutcome::<()>::unavailable(UnavailableReason::WireUnavailable {
+            detail: "this session has no active [policy.wire] lab scope".into(),
+        })
+        .into_tool_result(|_| String::new())
+    })
+}
+
+fn wire_err(tool: &str, err: WireError) -> ToolResult {
+    match err {
+        WireError::Invalid(d) => ToolResult::invalid_args(tool, d),
+        WireError::OutOfScope { limit, detail } => {
+            ToolOutcome::<()>::unavailable(UnavailableReason::WireOutOfScope { limit, detail })
+                .into_tool_result(|_| String::new())
+        }
+        WireError::Unavailable(detail) => {
+            ToolOutcome::<()>::unavailable(UnavailableReason::WireUnavailable { detail })
+                .into_tool_result(|_| String::new())
+        }
+        WireError::Failed(detail) => {
+            ToolOutcome::<()>::failed(detail).into_tool_result(|_| String::new())
+        }
+    }
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let clean = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+        .unwrap_or(&clean);
+    if !clean.len().is_multiple_of(2) {
+        return Err("hex string must have an even number of digits".into());
+    }
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&clean[i..i + 2], 16)
+                .map_err(|_| format!("invalid hex byte `{}` at offset {i}", &clean[i..i + 2]))
+        })
+        .collect()
+}
+
+fn json_ok(value: Value, provenance: Option<Provenance>) -> ToolResult {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    let mut r = ToolResult::ok(text).with_data(value);
+    if let Some(p) = provenance {
+        r = r.with_provenance(p);
+    }
+    r
+}
+
+// ── net_scope ──────────────────────────────────────────────────────────────────────────────────
+
+struct NetScope {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetScope {
+    fn name(&self) -> &'static str {
+        "net_scope"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_scope".into(),
+            description: "Inspect the active [policy.wire] lab scope, limits, running labs, \
+                          built-in protocol layers, and fuzzing strategies."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {}
+        if let Err(e) = serde_json::from_value::<Args>(arguments) {
+            return ToolResult::invalid_args("net_scope", e);
+        }
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let p = wire.policy();
+        let active_labs = wire.active_labs().await;
+        let layers: Vec<&str> = wire.registry().layers().map(|l| l.name.as_str()).collect();
+        let out = json!({
+            "enforcement": WIRE_ENFORCEMENT_LABEL,
+            "labs": p.labs,
+            "active_labs": active_labs,
+            "pps": p.pps,
+            "max_frames_per_run": p.max_frames_per_run,
+            "dos_probes": p.dos_probes,
+            "host_kernel_strategies": p.host_kernel_strategies,
+            "layers": layers,
+            "strategies": STRATEGIES,
+        });
+        json_ok(out, None)
+    }
+}
+
+// ── net_dissect ────────────────────────────────────────────────────────────────────────────────
+
+struct NetDissect {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetDissect {
+    fn name(&self) -> &'static str {
+        "net_dissect"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_dissect".into(),
+            description: "Dissect a hex-encoded packet or frame into an addressable field tree \
+                          with typed anomalies, layer summaries, and a normalized signature."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["frame_hex"],
+                "properties": {
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "Hex-encoded bytes (whitespace and optional 0x prefix allowed)."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer name (default: 'ethernet'; e.g. 'ipv4', 'ipv6', 'arp', 'tcp', 'udp')."
+                    },
+                    "slice_by": {
+                        "type": "string",
+                        "enum": ["captured", "declared"],
+                        "description": "Whether lying length fields slice by captured bytes (default) or declared length."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            frame_hex: String,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            slice_by: SliceBy,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_dissect", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let bytes = match decode_hex(&args.frame_hex) {
+            Ok(b) => b,
+            Err(e) => return ToolResult::invalid_args("net_dissect", e),
+        };
+        let first = args.first.as_deref().unwrap_or("ethernet");
+        let opts = DissectOptions {
+            slice_by: args.slice_by,
+            ..DissectOptions::default()
+        };
+        let pkt = wire.registry().dissect(first, &bytes, &opts);
+        let out = json!({
+            "first": first,
+            "byte_len": bytes.len(),
+            "signature": comb_wire::signature(&pkt),
+            "summary": pkt.summary(),
+            "anomalies": pkt.anomalies(),
+            "packet": pkt,
+        });
+        json_ok(out, None)
+    }
+}
+
+// ── net_build ──────────────────────────────────────────────────────────────────────────────────
+
+struct NetBuild {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetBuild {
+    fn name(&self) -> &'static str {
+        "net_build"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_build".into(),
+            description: "Build and seal a replayable Wire Case from a seed frame and typed \
+                          field-path mutation operators (set, pin, auto, stale, flip_bits, \
+                          boundary, extend, truncate, repeat, reorder, set_option, drop_layer, \
+                          splice, slice). Stores the Case under a stable `case:…` handle."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["frame_hex"],
+                "properties": {
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "Seed frame bytes in hex."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer of the seed (default: 'ethernet')."
+                    },
+                    "slice_by": {
+                        "type": "string",
+                        "enum": ["captured", "declared"]
+                    },
+                    "ops": {
+                        "type": "array",
+                        "description": "Ordered mutation operator entries applied to the seed (each entry carries an `op` and optional `reason`/`from`).",
+                        "items": { "type": "object" }
+                    },
+                    "delay_us": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Delay in microseconds before sending (default: 0)."
+                    },
+                    "fixup": {
+                        "type": "string",
+                        "enum": ["recompute_unless_pinned", "recompute_all", "none"],
+                        "description": "Computed-field fixup policy (default: recompute_unless_pinned)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional seed label recorded in Case lineage."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            frame_hex: String,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            slice_by: SliceBy,
+            #[serde(default)]
+            ops: Vec<OpEntry>,
+            #[serde(default)]
+            delay_us: u64,
+            #[serde(default)]
+            fixup: Fixup,
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_build", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let bytes = match decode_hex(&args.frame_hex) {
+            Ok(b) => b,
+            Err(e) => return ToolResult::invalid_args("net_build", e),
+        };
+        let first = args.first.as_deref().unwrap_or("ethernet");
+        let mut seed = Seed::new(first, &bytes);
+        seed.slice_by = args.slice_by;
+        seed.name = args.name;
+        let opts = seed.opts();
+        let mut case = Case::new(vec![seed]).send(0, args.ops, args.delay_us);
+        case.fixup = args.fixup;
+        let rendered = match case.seal(wire.registry()) {
+            Ok(f) => f,
+            Err(e) => return wire_err("net_build", e.into()),
+        };
+        let case_id = match wire.store_case(case.clone()) {
+            Ok(id) => id,
+            Err(e) => return wire_err("net_build", e),
+        };
+        let frame_bytes = &rendered[0].bytes;
+        let pkt = wire.registry().dissect(first, frame_bytes, &opts);
+        let out = json!({
+            "case_id": case_id,
+            "byte_len": frame_bytes.len(),
+            "frame_hex": Hex(frame_bytes.clone()),
+            "signature": comb_wire::signature(&pkt),
+            "summary": pkt.summary(),
+            "anomalies": pkt.anomaly_set(),
+        });
+        json_ok(out, None)
+    }
+}
+
+// ── net_send ───────────────────────────────────────────────────────────────────────────────────
+
+struct NetSend {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetSend {
+    fn name(&self) -> &'static str {
+        "net_send"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ExternalEffect
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_send".into(),
+            description: "Send a Wire Case (by stored `case_id`, inline `case` JSON, or one-shot \
+                          `frame_hex` + optional `ops`) to a policy-allowed lab and return \
+                          matched replies, errors, and outcome under an untrusted-data envelope."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["lab"],
+                "properties": {
+                    "lab": {
+                        "type": "string",
+                        "description": "Named lab profile permitted by [policy.wire].labs (e.g. 'netns-basic')."
+                    },
+                    "case_id": {
+                        "type": "string",
+                        "description": "Handle returned by `net_build` or `net_fuzz` (`case:…`)."
+                    },
+                    "case": {
+                        "type": "object",
+                        "description": "Inline `wire.case.v1` JSON object."
+                    },
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "One-shot hex frame to send (alternative to `case_id` / `case`)."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer for `frame_hex` (default: 'ethernet')."
+                    },
+                    "ops": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Optional mutation operators when sending `frame_hex`."
+                    },
+                    "fixup": {
+                        "type": "string",
+                        "enum": ["recompute_unless_pinned", "recompute_all", "none"]
+                    },
+                    "window_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "description": "Capture window in milliseconds after the last sent frame (default: 200)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            lab: String,
+            #[serde(default)]
+            case_id: Option<String>,
+            #[serde(default)]
+            case: Option<Case>,
+            #[serde(default)]
+            frame_hex: Option<String>,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            ops: Vec<OpEntry>,
+            #[serde(default)]
+            fixup: Fixup,
+            #[serde(default)]
+            window_ms: Option<u64>,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_send", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let sources = usize::from(args.case_id.is_some())
+            + usize::from(args.case.is_some())
+            + usize::from(args.frame_hex.is_some());
+        if sources != 1 {
+            return ToolResult::invalid_args(
+                "net_send",
+                "supply exactly one of `case_id`, `case`, or `frame_hex`",
+            );
+        }
+        let mut case = if let Some(id) = args.case_id {
+            match wire.get_case(&id) {
+                Some(c) => c,
+                None => {
+                    return ToolResult::invalid_args(
+                        "net_send",
+                        format!("unknown case handle `{id}`"),
+                    )
+                }
+            }
+        } else if let Some(c) = args.case {
+            c
+        } else {
+            let hex = args.frame_hex.as_deref().unwrap_or("");
+            let bytes = match decode_hex(hex) {
+                Ok(b) => b,
+                Err(e) => return ToolResult::invalid_args("net_send", e),
+            };
+            let first = args.first.as_deref().unwrap_or("ethernet");
+            let mut c = Case::new(vec![Seed::new(first, &bytes)]).send(0, args.ops, 0);
+            c.fixup = args.fixup;
+            c
+        };
+        if case.id.is_empty() {
+            if let Err(e) = case.seal(wire.registry()) {
+                return wire_err("net_send", e.into());
+            }
+        }
+        let _ = wire.store_case(case.clone());
+        let window = Duration::from_millis(args.window_ms.unwrap_or(DEFAULT_WINDOW_MS));
+
+        #[cfg(target_os = "linux")]
+        {
+            match wire.send_case(&args.lab, &case, window).await {
+                Ok((run_id, run)) => {
+                    let total_frames = run.frames.len();
+                    let truncated = total_frames > INLINE_FRAME_LIMIT;
+                    let frames: Vec<_> = run.frames.into_iter().take(INLINE_FRAME_LIMIT).collect();
+                    let out = json!({
+                        "enforcement": WIRE_ENFORCEMENT_LABEL,
+                        "lab": args.lab,
+                        "run_id": run_id,
+                        "case_id": run.outcome.case,
+                        "outcome": run.outcome,
+                        "dropped": run.dropped,
+                        "total_frames": total_frames,
+                        "frames_truncated": truncated,
+                        "frames": frames,
+                    });
+                    json_ok(
+                        out,
+                        Some(Provenance::Remote {
+                            source: format!("wire:{}", args.lab),
+                        }),
+                    )
+                }
+                Err(e) => wire_err("net_send", e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match wire.send_case(&args.lab, &case, window).await {
+                Ok(_) => unreachable!(),
+                Err(e) => wire_err("net_send", e),
+            }
+        }
+    }
+}
+
+// ── net_fuzz ───────────────────────────────────────────────────────────────────────────────────
+
+struct NetFuzz {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetFuzz {
+    fn name(&self) -> &'static str {
+        "net_fuzz"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ExternalEffect
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_fuzz".into(),
+            description: "Plan (`dry_run: true`) or run a named Wire fuzzing strategy over a seed \
+                          frame against a policy-allowed lab, enforcing `[policy.wire]` frame, \
+                          PPS, and host-kernel caps and returning grouped outcomes with outliers."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["lab", "strategy"],
+                "properties": {
+                    "lab": {
+                        "type": "string",
+                        "description": "Named lab profile permitted by [policy.wire].labs."
+                    },
+                    "strategy": {
+                        "type": "string",
+                        "description": "Built-in strategy name (see `net_scope`; e.g. 'length_lies', 'checksum_lies', 'checksum_valid_but_wrong_field', 'option_storm', 'tlv_len_lies', 'chain_depth', 'ext_chain', 'frag_overlap')."
+                    },
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "Seed frame bytes in hex (or supply `case_id` to reuse a stored Case's first seed)."
+                    },
+                    "case_id": {
+                        "type": "string",
+                        "description": "Reuse the first seed of a stored `case:…` handle."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer of `frame_hex` (default: 'ethernet')."
+                    },
+                    "mutation_seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Deterministic PRNG seed for reproducible expansion (default: 1)."
+                    },
+                    "window_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "description": "Per-Case capture window in milliseconds (default: 100)."
+                    },
+                    "max_frames": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional tighter frame cap (must be <= [policy.wire].max_frames_per_run)."
+                    },
+                    "pps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional tighter frames-per-second cap (must be <= [policy.wire].pps)."
+                    },
+                    "group_keep": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Sample Case IDs kept per outcome group (default: 5)."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, only compute and return the expansion plan without sending frames."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            lab: String,
+            strategy: String,
+            #[serde(default)]
+            frame_hex: Option<String>,
+            #[serde(default)]
+            case_id: Option<String>,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default = "default_mutation_seed")]
+            mutation_seed: u64,
+            #[serde(default)]
+            window_ms: Option<u64>,
+            #[serde(default)]
+            max_frames: Option<usize>,
+            #[serde(default)]
+            pps: Option<u32>,
+            #[serde(default = "default_group_keep")]
+            group_keep: usize,
+            #[serde(default)]
+            dry_run: bool,
+        }
+        fn default_mutation_seed() -> u64 {
+            1
+        }
+        fn default_group_keep() -> usize {
+            5
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_fuzz", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let seed = match (&args.frame_hex, &args.case_id) {
+            (Some(hex), None) => {
+                let bytes = match decode_hex(hex) {
+                    Ok(b) => b,
+                    Err(e) => return ToolResult::invalid_args("net_fuzz", e),
+                };
+                Seed::new(args.first.as_deref().unwrap_or("ethernet"), &bytes)
+            }
+            (None, Some(id)) => match wire.get_case(id) {
+                Some(c) => match c.seeds.into_iter().next() {
+                    Some(s) => s,
+                    None => {
+                        return ToolResult::invalid_args(
+                            "net_fuzz",
+                            format!("case `{id}` has no seeds"),
+                        )
+                    }
+                },
+                None => {
+                    return ToolResult::invalid_args("net_fuzz", format!("unknown case `{id}`"))
+                }
+            },
+            _ => {
+                return ToolResult::invalid_args(
+                    "net_fuzz",
+                    "supply exactly one of `frame_hex` or `case_id`",
+                );
+            }
+        };
+
+        if args.dry_run {
+            if let Err(e) = wire.check_lab_allowed(&args.lab) {
+                return wire_err("net_fuzz", e);
+            }
+            let plan = match wire.plan_strategy(&args.strategy, &seed) {
+                Ok(p) => p,
+                Err(e) => return wire_err("net_fuzz", e),
+            };
+            let out = json!({
+                "dry_run": true,
+                "lab": args.lab,
+                "plan": plan,
+                "policy_max_frames_per_run": wire.policy().max_frames_per_run,
+            });
+            return json_ok(out, None);
+        }
+
+        let window = Duration::from_millis(args.window_ms.unwrap_or(100));
+        #[cfg(target_os = "linux")]
+        {
+            match wire
+                .run_strategy(
+                    &args.lab,
+                    &args.strategy,
+                    &seed,
+                    args.mutation_seed,
+                    window,
+                    args.max_frames,
+                    args.pps,
+                    args.group_keep,
+                )
+                .await
+            {
+                Ok((run_id, run)) => {
+                    let out = json!({
+                        "enforcement": WIRE_ENFORCEMENT_LABEL,
+                        "lab": args.lab,
+                        "run_id": run_id,
+                        "plan": run.plan,
+                        "frames_sent": run.batch.frames_sent,
+                        "cases_run": run.batch.runs.len(),
+                        "dropped": run.batch.dropped,
+                        "skipped": run.skipped,
+                        "groups": run.batch.groups,
+                    });
+                    json_ok(
+                        out,
+                        Some(Provenance::Remote {
+                            source: format!("wire:{}", args.lab),
+                        }),
+                    )
+                }
+                Err(e) => wire_err("net_fuzz", e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match wire
+                .run_strategy(
+                    &args.lab,
+                    &args.strategy,
+                    &seed,
+                    args.mutation_seed,
+                    window,
+                    args.max_frames,
+                    args.pps,
+                    args.group_keep,
+                )
+                .await
+            {
+                Ok(_) => unreachable!(),
+                Err(e) => wire_err("net_fuzz", e),
+            }
+        }
+    }
+}
+
+// ── net_run_get ────────────────────────────────────────────────────────────────────────────────
+
+struct NetRunGet {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetRunGet {
+    fn name(&self) -> &'static str {
+        "net_run_get"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_run_get".into(),
+            description: "Inspect a stored Wire `run:…` or `case:…` handle with pagination, or \
+                          drill into a specific `case_id` inside a strategy batch run."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Handle returned by `net_send` or `net_fuzz` (`run:…`)."
+                    },
+                    "case_id": {
+                        "type": "string",
+                        "description": "Inspect a stored `case:…` directly, or filter a `run_id` strategy batch to that Case's full frame log."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Pagination offset (default: 0)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 128,
+                        "description": "Maximum items to return (default: 32, max: 128)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            run_id: Option<String>,
+            #[serde(default)]
+            case_id: Option<String>,
+            #[serde(default)]
+            offset: usize,
+            #[serde(default = "default_limit")]
+            limit: usize,
+        }
+        fn default_limit() -> usize {
+            DEFAULT_PAGE_LIMIT
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_run_get", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let limit = args.limit.clamp(1, MAX_PAGE_LIMIT);
+
+        match (args.run_id, args.case_id) {
+            (None, Some(case_id)) => match wire.get_case(&case_id) {
+                Some(case) => json_ok(json!({ "case": case }), None),
+                None => ToolResult::invalid_args(
+                    "net_run_get",
+                    format!("unknown case handle `{case_id}`"),
+                ),
+            },
+            (Some(run_id), filter_case) => {
+                let Some(stored) = wire.get_run(&run_id) else {
+                    return ToolResult::invalid_args(
+                        "net_run_get",
+                        format!("unknown run handle `{run_id}`"),
+                    );
+                };
+                #[cfg(target_os = "linux")]
+                {
+                    let provenance = Some(Provenance::Remote {
+                        source: format!("wire:{}", stored.lab()),
+                    });
+                    match stored {
+                        StoredRun::Case { lab, case_id, run } => {
+                            let total = run.frames.len();
+                            let page: Vec<_> = run
+                                .frames
+                                .into_iter()
+                                .skip(args.offset)
+                                .take(limit)
+                                .collect();
+                            let out = json!({
+                                "run_id": run_id,
+                                "lab": lab,
+                                "case_id": case_id,
+                                "outcome": run.outcome,
+                                "dropped": run.dropped,
+                                "offset": args.offset,
+                                "total_frames": total,
+                                "frames": page,
+                            });
+                            json_ok(out, provenance)
+                        }
+                        StoredRun::Strategy { lab, strategy, run } => {
+                            if let Some(target_case) = filter_case {
+                                let Some(found) = run
+                                    .batch
+                                    .runs
+                                    .into_iter()
+                                    .find(|r| r.outcome.case == target_case)
+                                else {
+                                    return ToolResult::invalid_args(
+                                        "net_run_get",
+                                        format!("case `{target_case}` not found in `{run_id}`"),
+                                    );
+                                };
+                                let total = found.frames.len();
+                                let page: Vec<_> = found
+                                    .frames
+                                    .into_iter()
+                                    .skip(args.offset)
+                                    .take(limit)
+                                    .collect();
+                                let out = json!({
+                                    "run_id": run_id,
+                                    "lab": lab,
+                                    "strategy": strategy,
+                                    "case_id": found.outcome.case,
+                                    "outcome": found.outcome,
+                                    "dropped": found.dropped,
+                                    "offset": args.offset,
+                                    "total_frames": total,
+                                    "frames": page,
+                                });
+                                return json_ok(out, provenance);
+                            }
+                            let total = run.batch.runs.len();
+                            let outcomes: Vec<_> = run
+                                .batch
+                                .runs
+                                .into_iter()
+                                .skip(args.offset)
+                                .take(limit)
+                                .map(|r| {
+                                    json!({
+                                        "case_id": r.outcome.case,
+                                        "response": r.outcome.response,
+                                        "anomalies": r.outcome.anomalies,
+                                        "frame_count": r.frames.len(),
+                                        "dropped": r.dropped,
+                                    })
+                                })
+                                .collect();
+                            let out = json!({
+                                "run_id": run_id,
+                                "lab": lab,
+                                "strategy": strategy,
+                                "plan": run.plan,
+                                "groups": run.batch.groups,
+                                "offset": args.offset,
+                                "total_cases": total,
+                                "cases": outcomes,
+                            });
+                            json_ok(out, provenance)
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (stored, filter_case, limit);
+                    unreachable!("no runs are stored on non-Linux")
+                }
+            }
+            (None, None) => {
+                ToolResult::invalid_args("net_run_get", "supply `run_id`, `case_id`, or both")
+            }
+        }
+    }
+}

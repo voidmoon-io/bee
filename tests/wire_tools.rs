@@ -75,6 +75,10 @@ async fn net_tools_refuse_fail_closed_without_wire_policy() {
             json!({ "lab": "netns-basic", "strategy": "checksum_lies", "frame_hex": ping4_hex(1) }),
         ),
         ("net_run_get", json!({ "run_id": "run:1" })),
+        (
+            "net_crash_triage",
+            json!({ "lab": "netns-basic", "console_log": "BUG: KASAN: slab-out-of-bounds" }),
+        ),
     ] {
         let res = reg.execute(&call("c1", name, args), &sb).await;
         assert!(res.is_error, "{name} should refuse without [policy.wire]");
@@ -380,6 +384,202 @@ async fn live_net_send_and_net_fuzz_through_bee_worker() {
         Provenance::Remote {
             source: "wire:netns-basic".into()
         }
+    );
+
+    // 5. Export both the single-Case run and multi-Case fuzz batch as annotated PCAPNG.
+    let pcap_single = reg
+        .execute(
+            &call(
+                "s6",
+                "net_run_get",
+                json!({ "run_id": run_id, "format": "pcapng" }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!pcap_single.is_error, "{}", pcap_single.content);
+    assert_eq!(
+        pcap_single.provenance,
+        Provenance::Remote {
+            source: "wire:netns-basic".into()
+        }
+    );
+    let ps = pcap_single.data.as_ref().unwrap();
+    assert_eq!(ps["format"], "pcapng");
+    assert_eq!(ps["sections"], 1);
+    assert!(ps["packets"].as_u64().unwrap() >= 2);
+    let raw_hex = ps["pcapng_hex"].as_str().unwrap();
+    let raw_bytes: Vec<u8> = (0..raw_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw_hex[i..i + 2], 16).unwrap())
+        .collect();
+    let sections = comb::wire::pcapng::parse_pcapng(&raw_bytes).expect("valid pcapng");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].iface_name.as_deref(), Some("lab0"));
+    assert!(sections[0].packets.len() >= 2);
+
+    let pcap_batch = reg
+        .execute(
+            &call(
+                "s7",
+                "net_run_get",
+                json!({ "run_id": fuzz_run_id, "format": "pcapng" }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!pcap_batch.is_error, "{}", pcap_batch.content);
+    let pb = pcap_batch.data.as_ref().unwrap();
+    assert!(pb["sections"].as_u64().unwrap() >= 2);
+    let bhex = pb["pcapng_hex"].as_str().unwrap();
+    let bbytes: Vec<u8> = (0..bhex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&bhex[i..i + 2], 16).unwrap())
+        .collect();
+    let bsections = comb::wire::pcapng::parse_pcapng(&bbytes).expect("valid batch pcapng");
+    assert_eq!(bsections.len() as u64, pb["sections"].as_u64().unwrap());
+
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn net_crash_triage_deduplicates_separates_netns_from_qemu_and_fetches_via_run_get() {
+    let policy = WirePolicy {
+        labs: vec!["netns-basic".into(), "qemu-kasan".into()],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt = wire_runtime(policy);
+    let reg = registry_with(Some(rt.clone()));
+    let sb = Sandbox::host(vec![]);
+
+    let kasan_log = "\
+[   14.221412] BUG: KASAN: slab-out-of-bounds in ip_rcv_core+0x1a4/0x410\n\
+[   14.221801] Read of size 4 at addr ffff888012345678 by task ksoftirqd/0/14\n\
+[   14.222400] Call Trace:\n\
+[   14.222800]  dump_stack_lvl+0x48/0x70\n\
+[   14.223200]  kasan_report+0xda/0x110\n\
+[   14.223400]  ip_rcv_core.constprop.0+0x1a4/0x410\n\
+[   14.223600]  ip_rcv+0x52/0x1e0\n\
+[   14.224500] ==================================================================\n";
+
+    // 1. netns crash -> recorded as `lab_failure`, NEVER a kernel `crash_report` (ADR 0005 §5).
+    let t1 = reg
+        .execute(
+            &call(
+                "ct1",
+                "net_crash_triage",
+                json!({ "lab": "netns-basic", "console_log": kasan_log }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!t1.is_error, "{}", t1.content);
+    assert_eq!(
+        t1.provenance,
+        Provenance::Remote {
+            source: "wire:netns-basic".into()
+        }
+    );
+    let d1 = t1.data.as_ref().unwrap();
+    assert_eq!(d1["detected"], true);
+    assert_eq!(d1["deduplicated"], false);
+    assert_eq!(d1["record_kind"], "lab_failure");
+    assert_eq!(d1["report"]["kernel_oracle"], false);
+    assert_eq!(d1["report"]["guilty_frame"], "ip_rcv_core");
+    let crash_id = d1["crash_id"].as_str().unwrap().to_string();
+    assert!(crash_id.starts_with("crash:"));
+
+    // 2. Duplicate crash with shifted address/offset deduplicates onto the same handle.
+    let kasan_variant = kasan_log
+        .replace("ffff888012345678", "ffff8880deadbeef")
+        .replace("constprop.0+0x1a4/0x410", "isra.0+0x1c0/0x420");
+    let t2 = reg
+        .execute(
+            &call(
+                "ct2",
+                "net_crash_triage",
+                json!({ "lab": "netns-basic", "console_log": kasan_variant }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!t2.is_error, "{}", t2.content);
+    let d2 = t2.data.as_ref().unwrap();
+    assert_eq!(d2["deduplicated"], true);
+    assert_eq!(d2["crash_id"], crash_id);
+    assert_eq!(d2["report"]["occurrences"], 2);
+
+    // 3. Disposable QEMU lab crash -> recorded as a kernel `crash_report` (`kernel_oracle = true`).
+    let ubsan_log = "\
+[   30.100] UBSAN: shift-out-of-bounds in net/ipv4/tcp_input.c:912:5\n\
+[   30.101] Call Trace:\n\
+[   30.102]  tcp_rcv_established+0x84/0x720\n\
+[   30.103]  tcp_v4_do_rcv+0x160/0x290\n\
+[   30.104] ---[ end trace 0000000000000001 ]---\n";
+    let t3 = reg
+        .execute(
+            &call(
+                "ct3",
+                "net_crash_triage",
+                json!({ "lab": "qemu-kasan", "console_log": ubsan_log }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!t3.is_error, "{}", t3.content);
+    assert_eq!(
+        t3.provenance,
+        Provenance::Remote {
+            source: "wire:qemu-kasan".into()
+        }
+    );
+    let d3 = t3.data.as_ref().unwrap();
+    assert_eq!(d3["record_kind"], "crash_report");
+    assert_eq!(d3["report"]["kernel_oracle"], true);
+    let qemu_crash_id = d3["crash_id"].as_str().unwrap().to_string();
+
+    // 4. Inspect stored crash handle via net_run_get (must carry Remote provenance).
+    let fetched = reg
+        .execute(
+            &call("ct4", "net_run_get", json!({ "crash_id": qemu_crash_id })),
+            &sb,
+        )
+        .await;
+    assert!(!fetched.is_error, "{}", fetched.content);
+    assert_eq!(
+        fetched.provenance,
+        Provenance::Remote {
+            source: "wire:qemu-kasan".into()
+        }
+    );
+    assert_eq!(
+        fetched.data.as_ref().unwrap()["report"]["guilty_frame"],
+        "tcp_rcv_established"
+    );
+
+    // 5. net_scope lists stored crash handles, and disallowed labs are refused.
+    let scope = reg.execute(&call("ct5", "net_scope", json!({})), &sb).await;
+    let crashes = scope.data.as_ref().unwrap()["crashes"].as_array().unwrap();
+    assert_eq!(crashes.len(), 2);
+
+    let denied = reg
+        .execute(
+            &call(
+                "ct6",
+                "net_crash_triage",
+                json!({ "lab": "disallowed-lab", "console_log": kasan_log }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(denied.is_error);
+    assert!(
+        denied.content.contains("disallowed-lab"),
+        "{}",
+        denied.content
     );
 
     rt.shutdown().await;

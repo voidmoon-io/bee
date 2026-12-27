@@ -26,6 +26,9 @@ const DEFAULT_PAGE_LIMIT: usize = 32;
 /// Maximum page size for `net_run_get`.
 const MAX_PAGE_LIMIT: usize = 128;
 
+/// Maximum console log size accepted by `net_crash_triage` (256 KiB).
+const MAX_CONSOLE_LOG_BYTES: usize = 256 * 1024;
+
 /// Construct a `net_*` tool by name around the session's [`WireRuntime`] (or `None`, in which case
 /// every call refuses with `wire_unavailable`).
 pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool>> {
@@ -36,6 +39,7 @@ pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool
         "net_send" => Some(Box::new(NetSend { wire })),
         "net_fuzz" => Some(Box::new(NetFuzz { wire })),
         "net_run_get" => Some(Box::new(NetRunGet { wire })),
+        "net_crash_triage" => Some(Box::new(NetCrashTriage { wire })),
         _ => None,
     }
 }
@@ -142,6 +146,7 @@ impl Tool for NetScope {
             "enforcement": wire.enforcement_label(),
             "labs": p.labs,
             "active_labs": active_labs,
+            "crashes": wire.crash_ids(),
             "pps": p.pps,
             "max_frames_per_run": p.max_frames_per_run,
             "dos_probes": p.dos_probes,
@@ -785,8 +790,9 @@ impl Tool for NetRunGet {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "net_run_get".into(),
-            description: "Inspect a stored Wire `run:…` or `case:…` handle with pagination, or \
-                          drill into a specific `case_id` inside a strategy batch run."
+            description: "Inspect a stored Wire `run:…`, `case:…`, or `crash:…` handle with \
+                          pagination, drill into a specific `case_id` inside a strategy batch, \
+                          or export a run as annotated PCAPNG (`format: 'pcapng'`)."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -798,6 +804,15 @@ impl Tool for NetRunGet {
                     "case_id": {
                         "type": "string",
                         "description": "Inspect a stored `case:…` directly, or filter a `run_id` strategy batch to that Case's full frame log."
+                    },
+                    "crash_id": {
+                        "type": "string",
+                        "description": "Inspect a stored `crash:…` report handle returned by `net_crash_triage`."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["json", "pcapng"],
+                        "description": "Output format for `run_id` lookups (default: 'json'; 'pcapng' returns hex-encoded PCAPNG evidence with Case/lineage comments)."
                     },
                     "offset": {
                         "type": "integer",
@@ -825,6 +840,10 @@ impl Tool for NetRunGet {
             #[serde(default)]
             case_id: Option<String>,
             #[serde(default)]
+            crash_id: Option<String>,
+            #[serde(default)]
+            format: Option<String>,
+            #[serde(default)]
             offset: usize,
             #[serde(default = "default_limit")]
             limit: usize,
@@ -840,17 +859,90 @@ impl Tool for NetRunGet {
             Ok(w) => w,
             Err(r) => return r,
         };
+        let format = args.format.as_deref().unwrap_or("json");
+        if !matches!(format, "json" | "pcapng") {
+            return ToolResult::invalid_args("net_run_get", "format must be `json` or `pcapng`");
+        }
+        if let Some(crash_id) = args.crash_id {
+            if args.run_id.is_some() || args.case_id.is_some() {
+                return ToolResult::invalid_args(
+                    "net_run_get",
+                    "cannot combine `crash_id` with `run_id` or `case_id`",
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(report) = wire.get_crash(&crash_id) else {
+                    return ToolResult::invalid_args(
+                        "net_run_get",
+                        format!("unknown crash handle `{crash_id}`"),
+                    );
+                };
+                let prov = Some(Provenance::Remote {
+                    source: format!("wire:{}", report.lab),
+                });
+                return json_ok(json!({ "crash_id": crash_id, "report": report }), prov);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return ToolResult::invalid_args(
+                    "net_run_get",
+                    format!("unknown crash handle `{crash_id}`"),
+                );
+            }
+        }
         let limit = args.limit.clamp(1, MAX_PAGE_LIMIT);
 
         match (args.run_id, args.case_id) {
-            (None, Some(case_id)) => match wire.get_case(&case_id) {
-                Some(case) => json_ok(json!({ "case": case }), None),
-                None => ToolResult::invalid_args(
-                    "net_run_get",
-                    format!("unknown case handle `{case_id}`"),
-                ),
-            },
+            (None, Some(case_id)) => {
+                if format == "pcapng" {
+                    return ToolResult::invalid_args(
+                        "net_run_get",
+                        "`format: 'pcapng'` requires `run_id`",
+                    );
+                }
+                match wire.get_case(&case_id) {
+                    Some(case) => json_ok(json!({ "case": case }), None),
+                    None => ToolResult::invalid_args(
+                        "net_run_get",
+                        format!("unknown case handle `{case_id}`"),
+                    ),
+                }
+            }
             (Some(run_id), filter_case) => {
+                if format == "pcapng" {
+                    #[cfg(target_os = "linux")]
+                    {
+                        match wire.export_run_pcapng(&run_id, filter_case.as_deref()) {
+                            Ok((lab, sections, packets, bytes)) => {
+                                let out = json!({
+                                    "run_id": run_id,
+                                    "lab": lab,
+                                    "format": "pcapng",
+                                    "sections": sections,
+                                    "packets": packets,
+                                    "byte_len": bytes.len(),
+                                    "pcapng_hex": Hex(bytes),
+                                });
+                                return json_ok(
+                                    out,
+                                    Some(Provenance::Remote {
+                                        source: format!("wire:{lab}"),
+                                    }),
+                                );
+                            }
+                            Err(e) => return wire_err("net_run_get", e),
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = (run_id, filter_case);
+                        return ToolResult::invalid_args(
+                            "net_run_get",
+                            "no Wire runs available on non-Linux hosts",
+                        );
+                    }
+                }
                 let Some(stored) = wire.get_run(&run_id) else {
                     return ToolResult::invalid_args(
                         "net_run_get",
@@ -954,8 +1046,138 @@ impl Tool for NetRunGet {
                 }
             }
             (None, None) => {
-                ToolResult::invalid_args("net_run_get", "supply `run_id`, `case_id`, or both")
+                ToolResult::invalid_args("net_run_get", "supply `run_id`, `case_id`, or `crash_id`")
             }
+        }
+    }
+}
+
+// ── net_crash_triage ───────────────────────────────────────────────────────────────────────────
+
+struct NetCrashTriage {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetCrashTriage {
+    fn name(&self) -> &'static str {
+        "net_crash_triage"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_crash_triage".into(),
+            description: "Parse a guest/kernel console log (KASAN, KMSAN, KCSAN, UBSAN, BUG, \
+                          GPF, WARNING, lockup, RCU stall, hung task, panic), extract a \
+                          normalized title and guilty stack frame, deduplicate against stored \
+                          `crash:…` handles, and record a Crash report (QEMU lab) or lab_failure \
+                          (netns lab, ADR 0005 §5)."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["lab", "console_log"],
+                "properties": {
+                    "lab": {
+                        "type": "string",
+                        "description": "Lab profile that produced the console log (must be in [policy.wire].labs)."
+                    },
+                    "console_log": {
+                        "type": "string",
+                        "description": "Raw serial/netconsole/pstore console output (max 256 KiB)."
+                    },
+                    "case_id": {
+                        "type": "string",
+                        "description": "Optional stored `case:…` handle that triggered this log."
+                    },
+                    "suppressions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive title substrings to mark as suppressed."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            lab: String,
+            console_log: String,
+            #[serde(default)]
+            case_id: Option<String>,
+            #[serde(default)]
+            suppressions: Vec<String>,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_crash_triage", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        if args.console_log.len() > MAX_CONSOLE_LOG_BYTES {
+            return ToolResult::invalid_args(
+                "net_crash_triage",
+                format!("console_log exceeds {MAX_CONSOLE_LOG_BYTES} bytes"),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let sup_refs: Vec<&str> = args.suppressions.iter().map(String::as_str).collect();
+            match wire.triage_console_log(
+                &args.lab,
+                &args.console_log,
+                args.case_id.as_deref(),
+                &sup_refs,
+            ) {
+                Ok(Some((report, deduplicated))) => {
+                    let out = json!({
+                        "lab": args.lab,
+                        "detected": true,
+                        "deduplicated": deduplicated,
+                        "crash_id": report.id,
+                        "record_kind": report.record_kind,
+                        "report": report,
+                    });
+                    json_ok(
+                        out,
+                        Some(Provenance::Remote {
+                            source: format!("wire:{}", args.lab),
+                        }),
+                    )
+                }
+                Ok(None) => {
+                    let out = json!({
+                        "lab": args.lab,
+                        "detected": false,
+                    });
+                    json_ok(
+                        out,
+                        Some(Provenance::Remote {
+                            source: format!("wire:{}", args.lab),
+                        }),
+                    )
+                }
+                Err(e) => wire_err("net_crash_triage", e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Err(e) = wire.check_lab_allowed(&args.lab) {
+                return wire_err("net_crash_triage", e);
+            }
+            wire_err(
+                "net_crash_triage",
+                WireError::Unavailable("Wire crash triage requires Linux".into()),
+            )
         }
     }
 }

@@ -35,6 +35,7 @@ bee-common = { path = "crates/common" }
 bee-core = { path = "crates/core" }
 bee-data = { path = "crates/data" }
 comb = { path = "crates/comb" }
+comb-wire = { path = "crates/comb-wire" }
 bee-userspace = { path = "crates/userspace" }
 
 # User-space eBPF stack (stable Rust).
@@ -239,6 +240,13 @@ intercept = [
     # The worker's control channel is its stdio.
     "tokio/io-std",
 ]
+# ── Wire raw-packet codec, lab, and `net_*` tools (ADR 0005) ───────────────────────────────────
+# Default-off so a build without `wire` keeps the exact same dependency graph.
+wire = [
+    "dep:comb",
+    "dep:comb-wire",
+    "tokio/io-std",
+]
 # ── Portable purple teaming (MOON-356) ─────────────────────────────────────────────────────────
 # Telemetry backend adapters, observation store, confined `bee siem-worker`, and `siem_*` tools.
 # Default-off so a build without `purple` keeps the exact same dependency graph as before
@@ -277,6 +285,7 @@ full = [
     "consult",
     "decisions",
     "intercept",
+    "wire",
     "purple",
     "vbash",
     "legacy-python",
@@ -440,6 +449,8 @@ candle-transformers = "0.8"
 # bee-core/bee-common, SC-009; guarded by tests/core_deps_guard.rs). Optional and behind the
 # default-off `intercept` feature; the proxy/TLS/store implementation lives in `comb`.
 comb = { workspace = true, optional = true }
+# Wire I/O-free protocol codec and mutation engine (ADR 0005). Optional and behind `wire`.
+comb-wire = { workspace = true, optional = true }
 # Already in Cargo.lock through rig-core's reqwest stack; declared directly in the application
 # package for the isolated trigger webhook ingress (`src/trigger/webhook.rs`).
 hyper = { version = "1", features = ["http1", "server"] }
@@ -497,6 +508,11 @@ required-features = ["test-support"]
 name = "intercept"
 path = "tests/suite_intercept.rs"
 required-features = ["intercept"]
+
+[[test]]
+name = "wire"
+path = "tests/suite_wire.rs"
+required-features = ["wire"]
 
 [[test]]
 name = "mcp"

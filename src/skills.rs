@@ -356,6 +356,7 @@ impl Agent {
             http: None,
             siem: None,
             honeytoken: None,
+            wire: None,
             limits: Default::default(),
         };
         if let Some(r) = &self.requires {

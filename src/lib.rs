@@ -67,6 +67,9 @@ pub mod hooks;
 pub mod hunt;
 #[cfg(feature = "intercept")]
 pub mod intercept;
+// Wire raw-packet codec, confined netns labs, and `net_*` runtime (ADR 0005).
+#[cfg(feature = "wire")]
+pub mod wire;
 // The lessons ledger (harness-factory 03): admitted and killed by reproduction, never by the model.
 #[cfg(feature = "repro")]
 pub mod lessons;

@@ -578,6 +578,7 @@ async fn policy_scoped_session_still_attenuates_builtin_agents() {
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     };
     ro_policy

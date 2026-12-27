@@ -653,6 +653,57 @@ async fn build_from(
             },
         };
         let session_id = format!("{label}-{}", std::process::id());
+        #[cfg(all(feature = "enforce", target_os = "linux"))]
+        let runtime = if let Some(scope) = sandbox.scope_handle() {
+            let resolver = if spec.workdir.as_os_str().is_empty() {
+                bee_userspace::SystemResolver::current()
+            } else {
+                match bee_userspace::SystemResolver::with_root(&spec.workdir) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        #[cfg(feature = "purple")]
+                        if let Some(s) = siem {
+                            s.shutdown().await;
+                        }
+                        #[cfg(feature = "intercept")]
+                        if let Some(h) = http {
+                            h.shutdown().await;
+                        }
+                        let _ = sandbox.teardown();
+                        return Err(BuildError(format!("wire policy compile: {e}")));
+                    }
+                }
+            };
+            let compiled_worker = match grants
+                .policy
+                .compile_wire_worker_scope(&resolver, &worker_exe)
+            {
+                Ok(Some(c)) => c,
+                Ok(None) => unreachable!("policy.wire is active"),
+                Err(e) => {
+                    #[cfg(feature = "purple")]
+                    if let Some(s) = siem {
+                        s.shutdown().await;
+                    }
+                    #[cfg(feature = "intercept")]
+                    if let Some(h) = http {
+                        h.shutdown().await;
+                    }
+                    let _ = sandbox.teardown();
+                    return Err(BuildError(format!("wire worker scope: {e}")));
+                }
+            };
+            crate::wire::WireRuntime::enforced(
+                wire_policy,
+                session_id,
+                worker_exe,
+                scope,
+                compiled_worker,
+            )
+        } else {
+            crate::wire::WireRuntime::new(wire_policy, session_id, worker_exe)
+        };
+        #[cfg(not(all(feature = "enforce", target_os = "linux")))]
         let runtime = crate::wire::WireRuntime::new(wire_policy, session_id, worker_exe);
         let deps = (**registry.deps()).clone().with_wire(runtime.clone());
         registry.set_deps(Arc::new(deps));

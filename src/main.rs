@@ -447,7 +447,22 @@ fn main() -> ExitCode {
             session,
             netns_ino,
             iface,
-        } => comb::wire::worker::run(&session, netns_ino, &iface),
+        } => comb::wire::worker::run_with_hook(&session, netns_ino, &iface, || {
+            // ADR 0005 Decision 2 #4: seal filesystem access (zero writes, including
+            // `/proc/sys/net` sysctls) after the packet socket is open and before the first
+            // request is read.
+            bee_userspace::landlock::restrict_no_fs()
+                .map_err(|e| format!("install Landlock filesystem restriction: {e}"))?;
+            // ADR 0005 Decision 2 #5: install the Wire seccomp profile last (denies wrong arch,
+            // io_uring_*, and every socket family/type outside AF_PACKET RAW|DGRAM and
+            // AF_INET|AF_INET6 RAW).
+            if bee_userspace::seccomp::probe_seccomp() {
+                bee_userspace::SeccompFilter::for_wire()
+                    .apply()
+                    .map_err(|e| format!("install Wire seccomp filter: {e}"))?;
+            }
+            Ok(())
+        }),
         #[cfg(feature = "purple")]
         Cmd::SiemWorker => bee::siem::worker::run_worker_main(),
         #[cfg(all(feature = "acp", any(feature = "test-support", feature = "vm-test")))]

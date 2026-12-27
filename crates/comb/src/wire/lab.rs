@@ -258,11 +258,25 @@ impl Lab {
         session: &str,
         command: &(dyn Fn(&[&str]) -> io::Result<Command> + Send + Sync),
     ) -> Result<Lab, LabError> {
+        Self::start_with_worker(profile, session, command, &|args, _| command(args)).await
+    }
+
+    /// Like [`Lab::start`], using separate command builders for the lab holder and the wire
+    /// worker. `worker_command` is invoked after the holder reports ready, receiving the lab's
+    /// `sender_ifindex` so a BPF-LSM harness can create the per-lab Wire scope keyed by that
+    /// `ifindex` and attach a cgroup-join `pre_exec` hook before the worker spawns (ADR 0005
+    /// Decision 3).
+    pub async fn start_with_worker(
+        profile: &str,
+        session: &str,
+        holder_command: &(dyn Fn(&[&str]) -> io::Result<Command> + Send + Sync),
+        worker_command: &(dyn Fn(&[&str], u32) -> io::Result<Command> + Send + Sync),
+    ) -> Result<Lab, LabError> {
         let profile =
             LabProfile::named(profile).ok_or_else(|| LabError::UnknownProfile(profile.into()))?;
 
         let mut cmd =
-            command(&["lab-holder", "--profile", &profile.name]).map_err(LabError::Spawn)?;
+            holder_command(&["lab-holder", "--profile", &profile.name]).map_err(LabError::Spawn)?;
         // SAFETY: the hook makes only async-signal-safe system calls and does not allocate.
         unsafe {
             cmd.pre_exec(sys::new_lab_namespaces);
@@ -329,7 +343,7 @@ impl Lab {
             "--iface",
             iface,
         ];
-        let mut cmd = command(&args).map_err(LabError::Spawn)?;
+        let mut cmd = worker_command(&args, ready.sender_ifindex).map_err(LabError::Spawn)?;
         let (user_fd, net_fd) = (user_ns.as_raw_fd(), net_ns.as_raw_fd());
         // SAFETY: the hook makes only async-signal-safe system calls and does not allocate. The
         // two descriptors stay open in the parent until after the spawn returns.

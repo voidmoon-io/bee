@@ -15,7 +15,7 @@ use crate::provider::ToolSchema;
 use crate::sandbox::Sandbox;
 use crate::tools::runtime::EffectClass;
 use crate::tools::{Provenance, Tool, ToolOutcome, ToolResult, UnavailableReason};
-use crate::wire::{StoredRun, WireError, WireRuntime, WIRE_ENFORCEMENT_LABEL};
+use crate::wire::{StoredRun, WireError, WireRuntime};
 
 /// Maximum frames returned inline by `net_send` before pointing the caller at `net_run_get`.
 const INLINE_FRAME_LIMIT: usize = 64;
@@ -139,7 +139,7 @@ impl Tool for NetScope {
         let active_labs = wire.active_labs().await;
         let layers: Vec<&str> = wire.registry().layers().map(|l| l.name.as_str()).collect();
         let out = json!({
-            "enforcement": WIRE_ENFORCEMENT_LABEL,
+            "enforcement": wire.enforcement_label(),
             "labs": p.labs,
             "active_labs": active_labs,
             "pps": p.pps,
@@ -506,7 +506,7 @@ impl Tool for NetSend {
                     let truncated = total_frames > INLINE_FRAME_LIMIT;
                     let frames: Vec<_> = run.frames.into_iter().take(INLINE_FRAME_LIMIT).collect();
                     let out = json!({
-                        "enforcement": WIRE_ENFORCEMENT_LABEL,
+                        "enforcement": wire.enforcement_label(),
                         "lab": args.lab,
                         "run_id": run_id,
                         "case_id": run.outcome.case,
@@ -724,7 +724,7 @@ impl Tool for NetFuzz {
             {
                 Ok((run_id, run)) => {
                     let out = json!({
-                        "enforcement": WIRE_ENFORCEMENT_LABEL,
+                        "enforcement": wire.enforcement_label(),
                         "lab": args.lab,
                         "run_id": run_id,
                         "plan": run.plan,

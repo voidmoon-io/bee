@@ -303,6 +303,13 @@ fn known_return_data_type(name: &str) -> &'static str {
         "siem_coverage_matrix" => "{ outcome: string; format: string; total_records: number; gaps: string[] }",
         "siem_list" => "{ outcome: string; mode: string; backend: string; rule_count?: number; alert_count?: number; observation_id?: string }",
         "siem_alerts" => "{ outcome: string; backend: string; observation_id?: string; alert_count: number; alerts: Record<string, unknown>[] }",
+        // Wire packet/protocol tools (ADR 0005)
+        "net_scope" => "{ enforcement: \"kernel\" | \"namespace\"; labs: string[]; active_labs: string[]; pps: number; max_frames_per_run: number; dos_probes: boolean; host_kernel_strategies: boolean; layers: string[]; strategies: Record<string, unknown>[] }",
+        "net_dissect" => "{ first: string; byte_len: number; signature: string; summary: string; anomalies: Record<string, unknown>[]; packet: Record<string, unknown> }",
+        "net_build" => "{ case_id: string; byte_len: number; frame_hex: string; signature: string; summary: string; anomalies: string[] }",
+        "net_send" => "{ enforcement: \"kernel\" | \"namespace\"; lab: string; run_id: string; case_id: string; outcome: Record<string, unknown>; dropped: number; total_frames: number; frames_truncated: boolean; frames: Record<string, unknown>[] }",
+        "net_fuzz" => "{ dry_run?: boolean; enforcement?: \"kernel\" | \"namespace\"; lab: string; run_id?: string; plan: Record<string, unknown>; policy_max_frames_per_run?: number; frames_sent?: number; cases_run?: number; dropped?: number; skipped?: number; groups?: Record<string, unknown>[] }",
+        "net_run_get" => "{ run_id?: string; case_id?: string; kind?: string; lab?: string; total?: number; offset?: number; limit?: number; items?: Record<string, unknown>[]; outcome?: Record<string, unknown>; frames?: Record<string, unknown>[]; case?: Record<string, unknown> }",
         _ => "unknown",
     }
 }

@@ -687,6 +687,11 @@ async fn run_inner(
     let task = test_cap_note(&req.prompt, deps.test_cap.as_ref());
     #[cfg(not(feature = "source"))]
     let task = req.prompt.clone();
+    // The child never inherits the parent's unattenuated Wire runtime: if its attenuated policy
+    // retains an active `[policy.wire]`, it gets its own `WireRuntime` bound to that policy (and
+    // to its own kernel scope under BPF-LSM) below; otherwise `net_*` tools refuse fail-closed.
+    #[cfg(feature = "wire")]
+    let parent_wire = deps.wire.take();
     #[cfg(feature = "intercept")]
     let (proxies, parent_session) = (
         deps.child_proxies.clone(),
@@ -814,6 +819,108 @@ async fn run_inner(
     #[cfg(not(feature = "intercept"))]
     let _ = prepared;
 
+    // ADR 0005 Decision 4: a subagent whose attenuated policy retains an active `[policy.wire]`
+    // gets its own `WireRuntime` bound to that attenuated policy (and to its own BPF-LSM scope
+    // when enforced), never the parent's.
+    #[cfg(feature = "wire")]
+    let child_wire = if let Some(wire_policy) = child_policy
+        .wire
+        .as_ref()
+        .filter(|w| w.is_active())
+        .cloned()
+    {
+        static NEXT_WIRE: AtomicU64 = AtomicU64::new(0);
+        let worker_exe = match parent_wire
+            .as_ref()
+            .map(|w| w.worker_exe().to_path_buf())
+            .ok_or_else(String::new)
+            .or_else(|_| crate::tools::exec::bee_executable())
+        {
+            Ok(exe) => exe,
+            Err(detail) => {
+                #[cfg(feature = "intercept")]
+                if let Some(h) = child_http {
+                    h.shutdown().await;
+                }
+                let _ = sandbox.teardown();
+                if let Some(wt) = worktree {
+                    wt.remove();
+                }
+                return failed(
+                    &req.agent,
+                    depth,
+                    scope_id,
+                    enforced,
+                    format!("wire worker executable: {detail}"),
+                );
+            }
+        };
+        let wire_session_id = format!(
+            "sub-{}-wire-{}",
+            crate::session::parts::sanitize(&req.agent),
+            NEXT_WIRE.fetch_add(1, Ordering::Relaxed)
+        );
+        #[cfg(all(feature = "enforce", target_os = "linux"))]
+        let rt = if let Some(scope) = sandbox.scope_handle() {
+            let child_root = child_policy_root(
+                parent.sandbox,
+                worktree.as_ref().map(|wt| wt.wt_path.as_path()),
+            );
+            let resolver = match child_resolver(child_root.as_deref()) {
+                Ok(r) => r,
+                Err(detail) => {
+                    #[cfg(feature = "intercept")]
+                    if let Some(h) = child_http {
+                        h.shutdown().await;
+                    }
+                    let _ = sandbox.teardown();
+                    if let Some(wt) = worktree {
+                        wt.remove();
+                    }
+                    return failed(&req.agent, depth, scope_id, enforced, detail);
+                }
+            };
+            let compiled_worker =
+                match child_policy.compile_wire_worker_scope(&resolver, &worker_exe) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => unreachable!("child_policy.wire is active"),
+                    Err(e) => {
+                        #[cfg(feature = "intercept")]
+                        if let Some(h) = child_http {
+                            h.shutdown().await;
+                        }
+                        let _ = sandbox.teardown();
+                        if let Some(wt) = worktree {
+                            wt.remove();
+                        }
+                        return failed(
+                            &req.agent,
+                            depth,
+                            scope_id,
+                            enforced,
+                            format!("wire worker scope: {e}"),
+                        );
+                    }
+                };
+            crate::wire::WireRuntime::enforced(
+                wire_policy,
+                wire_session_id,
+                worker_exe,
+                scope,
+                compiled_worker,
+            )
+        } else {
+            crate::wire::WireRuntime::new(wire_policy, wire_session_id, worker_exe)
+        };
+        #[cfg(not(all(feature = "enforce", target_os = "linux")))]
+        let rt = crate::wire::WireRuntime::new(wire_policy, wire_session_id, worker_exe);
+        let deps = (**registry.deps()).clone().with_wire(rt.clone());
+        registry.set_deps(Arc::new(deps));
+        Some(rt)
+    } else {
+        None
+    };
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     let scenario = Scenario {
         id: format!("subagent-{}", req.agent),
@@ -869,7 +976,11 @@ async fn run_inner(
     let transcript = run_loop(child_model, &scenario, &mut registry, &mut sandbox, &opts).await;
     registry.deps().jobs.shutdown().await;
 
-    // The worker stops before its proxy scope goes, as a session's does.
+    // The worker stops before its proxy / wire scope goes, as a session's does.
+    #[cfg(feature = "wire")]
+    if let Some(w) = child_wire {
+        w.shutdown().await;
+    }
     #[cfg(feature = "intercept")]
     if let Some(h) = child_http {
         h.shutdown().await;

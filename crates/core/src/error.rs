@@ -64,6 +64,8 @@ pub enum CompileError {
     InvalidLimit(String, String),
     #[error("[policy.siem] invalid configuration: {0}")]
     InvalidSiem(String),
+    #[error("[policy.wire] invalid configuration: {0}")]
+    InvalidWire(String),
     #[error(
         "relative or traversal filesystem path '{0}' is not allowed \
          (must be absolute or start with ':project_root' or '~' without '..' components)"

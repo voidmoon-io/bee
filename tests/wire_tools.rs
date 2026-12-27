@@ -74,6 +74,10 @@ async fn net_tools_refuse_fail_closed_without_wire_policy() {
             "net_fuzz",
             json!({ "lab": "netns-basic", "strategy": "checksum_lies", "frame_hex": ping4_hex(1) }),
         ),
+        (
+            "net_diff",
+            json!({ "labs": ["netns-basic", "netns-strict"], "frame_hex": ping4_hex(1) }),
+        ),
         ("net_run_get", json!({ "run_id": "run:1" })),
         (
             "net_crash_triage",
@@ -913,4 +917,136 @@ max_frames_per_run = 500
     );
 
     parent_wire.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_net_diff_detects_real_divergence_and_guest_actions_fail_closed_on_netns() {
+    let policy = WirePolicy {
+        labs: vec![
+            "netns-basic".into(),
+            "netns-strict".into(),
+            "qemu-kasan".into(),
+        ],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt = wire_runtime(policy);
+    let reg = registry_with(Some(rt.clone()));
+    let sb = Sandbox::host(vec![]);
+    let ping = ping4_hex(21);
+
+    // 1. Live differential run: `netns-basic` answers ICMP echo (`icmp:0/0`), while
+    //    `netns-strict` sets `icmp_echo_ignore_all = 1` (`none`) -> real stack divergence!
+    let diff = reg
+        .execute(
+            &call(
+                "d1",
+                "net_diff",
+                json!({
+                    "labs": ["netns-basic", "netns-strict"],
+                    "frame_hex": ping,
+                    "window_ms": 200
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    if diff.is_error
+        && diff.content.contains("user/network namespaces unavailable")
+        && std::env::var_os("WIRE_LAB_REQUIRED").is_none()
+    {
+        eprintln!("skipping live net_diff test: {}", diff.content);
+        rt.shutdown().await;
+        return;
+    }
+    assert!(!diff.is_error, "{}", diff.content);
+    assert_eq!(
+        diff.provenance,
+        Provenance::Remote {
+            source: "wire:diff".into()
+        }
+    );
+    let dd = diff.data.as_ref().unwrap();
+    assert_eq!(dd["classification"], "difference_reproduced");
+    assert_eq!(dd["impact_proven"], false);
+    assert!(dd["divergence_signature"]
+        .as_str()
+        .unwrap()
+        .starts_with("diff:"));
+    let run_id = dd["run_id"].as_str().unwrap().to_string();
+
+    // 2. Export the differential run as a 2-section PCAPNG (one section per lab).
+    let pcap = reg
+        .execute(
+            &call(
+                "d2",
+                "net_run_get",
+                json!({ "run_id": run_id, "format": "pcapng" }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!pcap.is_error, "{}", pcap.content);
+    let pd = pcap.data.as_ref().unwrap();
+    assert_eq!(pd["sections"], 2);
+    let hex = pd["pcapng_hex"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let parsed = comb::wire::pcapng::parse_pcapng(&bytes).expect("valid diff pcapng");
+    assert_eq!(parsed.len(), 2);
+
+    // 3. A Case containing typed `Step::Guest` actions must fail closed on a netns lab (never
+    //    silently dropping guest setup).
+    let ping_bytes: Vec<u8> = (0..ping.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&ping[i..i + 2], 16).unwrap())
+        .collect();
+    let mut guest_case = Case::new(vec![Seed::new("ethernet", &ping_bytes)])
+        .guest(comb_wire::GuestAction::Listen {
+            proto: comb_wire::GuestProto::Tcp,
+            port: 8080,
+            ipv6: false,
+        })
+        .send(0, vec![], 0);
+    guest_case.seal(&Registry::standard()).unwrap();
+    let refused_guest = reg
+        .execute(
+            &call(
+                "d3",
+                "net_send",
+                json!({ "lab": "netns-basic", "case": guest_case }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(refused_guest.is_error);
+    assert!(
+        refused_guest.content.contains("guest actions"),
+        "{}",
+        refused_guest.content
+    );
+
+    // 4. Starting `qemu-kasan` via the netns runner must fail closed (never falling back to netns).
+    let refused_qemu = reg
+        .execute(
+            &call(
+                "d4",
+                "net_send",
+                json!({ "lab": "qemu-kasan", "frame_hex": ping }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(refused_qemu.is_error);
+    assert!(
+        refused_qemu.content.contains("QEMU"),
+        "{}",
+        refused_qemu.content
+    );
+
+    rt.shutdown().await;
 }

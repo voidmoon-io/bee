@@ -285,6 +285,7 @@ pub const NET_TOOLS: &[&str] = &[
     "net_build",
     "net_send",
     "net_fuzz",
+    "net_diff",
     "net_run_get",
     "net_crash_triage",
 ];

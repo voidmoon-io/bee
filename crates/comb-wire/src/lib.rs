@@ -63,7 +63,8 @@ mod value;
 
 pub use build::BuildError;
 pub use case::{
-    Case, CaseError, Fixup, Frame, Lineage, Seed, Send, Step, CASE_SCHEMA, MAX_OPS, MAX_STEPS,
+    Case, CaseError, ConntrackHelperKind, Fixup, Frame, GuestAction, GuestProto, GuestSockOpt,
+    Lineage, OffloadFeature, Seed, Send, Step, CASE_SCHEMA, MAX_OPS, MAX_STEPS,
 };
 pub use desc::{
     ChecksumAlgo, DescError, Dispatch, DispatchEntry, FieldDesc, FieldKind, LayerDesc, LenSpec,

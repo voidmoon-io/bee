@@ -20,11 +20,13 @@
 
 pub mod control;
 pub mod crash;
+pub mod diff;
 pub mod lab;
 mod netlink;
 mod packet;
 pub mod pcapng;
 pub mod profile;
+pub mod qemu;
 pub mod run;
 mod sys;
 pub mod worker;

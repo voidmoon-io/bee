@@ -35,6 +35,8 @@ pub enum RunError {
          set host_kernel_strategies = true to allow it"
     )]
     HostKernelRefused { strategy: String, lab: String },
+    #[error("case contains guest actions, which lab `{lab}` does not support (requires a QEMU lab guest agent)")]
+    GuestActionsUnsupported { lab: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -196,6 +198,11 @@ async fn run_rendered(
     rendered: &RenderedCase,
     window: Duration,
 ) -> Result<CaseRun, RunError> {
+    if case.has_guest_actions() {
+        return Err(RunError::GuestActionsUnsupported {
+            lab: lab.profile().name.clone(),
+        });
+    }
     let frames: Vec<Frame<'_>> = rendered
         .frames
         .iter()
@@ -207,14 +214,17 @@ async fn run_rendered(
     let got = lab.exchange(&frames, window).await?;
 
     // Each sent frame as the target's stack would read it: from its seed's first layer.
-    let mut sent: Vec<(FrameRecord, Packet)> = Vec::with_capacity(rendered.frames.len());
-    for (step, (((f, _), s), Step::Send(send))) in rendered
-        .frames
+    let send_steps: Vec<(usize, &comb_wire::Send)> = case
+        .steps
         .iter()
-        .zip(&got.sent)
-        .zip(&case.steps)
         .enumerate()
-    {
+        .filter_map(|(idx, s)| match s {
+            Step::Send(send) => Some((idx, send)),
+            Step::Guest(_) => None,
+        })
+        .collect();
+    let mut sent: Vec<(FrameRecord, Packet)> = Vec::with_capacity(rendered.frames.len());
+    for (((f, _), s), (step, send)) in rendered.frames.iter().zip(&got.sent).zip(send_steps) {
         let seed = &case.seeds[send.seed];
         let pkt = reg.dissect(&seed.first, &f.bytes, &seed.opts());
         let wire_len = u32::try_from(f.bytes.len()).unwrap_or(u32::MAX);

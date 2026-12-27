@@ -38,6 +38,7 @@ pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool
         "net_build" => Some(Box::new(NetBuild { wire })),
         "net_send" => Some(Box::new(NetSend { wire })),
         "net_fuzz" => Some(Box::new(NetFuzz { wire })),
+        "net_diff" => Some(Box::new(NetDiff { wire })),
         "net_run_get" => Some(Box::new(NetRunGet { wire })),
         "net_crash_triage" => Some(Box::new(NetCrashTriage { wire })),
         _ => None,
@@ -142,9 +143,14 @@ impl Tool for NetScope {
         let p = wire.policy();
         let active_labs = wire.active_labs().await;
         let layers: Vec<&str> = wire.registry().layers().map(|l| l.name.as_str()).collect();
+        #[cfg(target_os = "linux")]
+        let builtin_profiles = comb::wire::profile::LabProfile::builtin_names();
+        #[cfg(not(target_os = "linux"))]
+        let builtin_profiles: &[&str] = &["netns-basic", "netns-strict", "qemu-kasan"];
         let out = json!({
             "enforcement": wire.enforcement_label(),
             "labs": p.labs,
+            "builtin_profiles": builtin_profiles,
             "active_labs": active_labs,
             "crashes": wire.crash_ids(),
             "pps": p.pps,
@@ -1037,6 +1043,32 @@ impl Tool for NetRunGet {
                             });
                             json_ok(out, provenance)
                         }
+                        StoredRun::Diff {
+                            labs,
+                            case_id,
+                            diff,
+                            runs,
+                        } => {
+                            let lab_runs: Vec<_> = runs
+                                .into_iter()
+                                .map(|(lab_name, r)| {
+                                    json!({
+                                        "lab": lab_name,
+                                        "outcome": r.outcome,
+                                        "dropped": r.dropped,
+                                        "frame_count": r.frames.len(),
+                                    })
+                                })
+                                .collect();
+                            let out = json!({
+                                "run_id": run_id,
+                                "labs": labs,
+                                "case_id": case_id,
+                                "diff": diff,
+                                "runs": lab_runs,
+                            });
+                            json_ok(out, provenance)
+                        }
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1177,6 +1209,187 @@ impl Tool for NetCrashTriage {
             wire_err(
                 "net_crash_triage",
                 WireError::Unavailable("Wire crash triage requires Linux".into()),
+            )
+        }
+    }
+}
+
+// ── net_diff ───────────────────────────────────────────────────────────────────────────────────
+
+struct NetDiff {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetDiff {
+    fn name(&self) -> &'static str {
+        "net_diff"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ExternalEffect
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_diff".into(),
+            description: "Send one Wire Case (by `case_id`, inline `case`, or one-shot \
+                          `frame_hex` + optional `ops`) to 2–8 policy-allowed labs and return a \
+                          normalized divergence signature keeping `difference_reproduced` \
+                          distinct from `impact_proven`."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["labs"],
+                "properties": {
+                    "labs": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 8,
+                        "items": { "type": "string" },
+                        "description": "Two or more distinct lab profiles permitted by [policy.wire].labs (e.g. ['netns-basic', 'netns-strict'])."
+                    },
+                    "case_id": {
+                        "type": "string",
+                        "description": "Stored `case:…` handle returned by `net_build` or `net_fuzz`."
+                    },
+                    "case": {
+                        "type": "object",
+                        "description": "Inline `wire.case.v1` JSON object."
+                    },
+                    "frame_hex": {
+                        "type": "string",
+                        "description": "One-shot hex frame to send."
+                    },
+                    "first": {
+                        "type": "string",
+                        "description": "Outermost layer for `frame_hex` (default: 'ethernet')."
+                    },
+                    "ops": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Optional mutation operators when sending `frame_hex`."
+                    },
+                    "fixup": {
+                        "type": "string",
+                        "enum": ["recompute_unless_pinned", "recompute_all", "none"]
+                    },
+                    "window_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "description": "Capture window per lab in milliseconds (default: 200)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            labs: Vec<String>,
+            #[serde(default)]
+            case_id: Option<String>,
+            #[serde(default)]
+            case: Option<Case>,
+            #[serde(default)]
+            frame_hex: Option<String>,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default)]
+            ops: Vec<OpEntry>,
+            #[serde(default)]
+            fixup: Fixup,
+            #[serde(default)]
+            window_ms: Option<u64>,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_diff", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let sources = usize::from(args.case_id.is_some())
+            + usize::from(args.case.is_some())
+            + usize::from(args.frame_hex.is_some());
+        if sources != 1 {
+            return ToolResult::invalid_args(
+                "net_diff",
+                "supply exactly one of `case_id`, `case`, or `frame_hex`",
+            );
+        }
+        let mut case = if let Some(id) = args.case_id {
+            match wire.get_case(&id) {
+                Some(c) => c,
+                None => {
+                    return ToolResult::invalid_args(
+                        "net_diff",
+                        format!("unknown case handle `{id}`"),
+                    )
+                }
+            }
+        } else if let Some(c) = args.case {
+            c
+        } else {
+            let hex = args.frame_hex.as_deref().unwrap_or("");
+            let bytes = match decode_hex(hex) {
+                Ok(b) => b,
+                Err(e) => return ToolResult::invalid_args("net_diff", e),
+            };
+            let first = args.first.as_deref().unwrap_or("ethernet");
+            let mut c = Case::new(vec![Seed::new(first, &bytes)]).send(0, args.ops, 0);
+            c.fixup = args.fixup;
+            c
+        };
+        if case.id.is_empty() {
+            if let Err(e) = case.seal(wire.registry()) {
+                return wire_err("net_diff", e.into());
+            }
+        }
+        let _ = wire.store_case(case.clone());
+        let window = Duration::from_millis(args.window_ms.unwrap_or(DEFAULT_WINDOW_MS));
+
+        #[cfg(target_os = "linux")]
+        {
+            match wire.diff_case(&args.labs, &case, window).await {
+                Ok((run_id, diff)) => {
+                    let out = json!({
+                        "enforcement": wire.enforcement_label(),
+                        "run_id": run_id,
+                        "case_id": diff.case_id,
+                        "classification": diff.classification,
+                        "impact_proven": diff.impact_proven,
+                        "divergence_signature": diff.divergence_signature,
+                        "labs": diff.labs,
+                        "entries": diff.entries,
+                        "differences": diff.differences,
+                    });
+                    json_ok(
+                        out,
+                        Some(Provenance::Remote {
+                            source: "wire:diff".into(),
+                        }),
+                    )
+                }
+                Err(e) => wire_err("net_diff", e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for lab in &args.labs {
+                if let Err(e) = wire.check_lab_allowed(lab) {
+                    return wire_err("net_diff", e);
+                }
+            }
+            let _ = window;
+            wire_err(
+                "net_diff",
+                WireError::Unavailable("Wire differential labs require Linux".into()),
             )
         }
     }

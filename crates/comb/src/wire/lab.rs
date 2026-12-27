@@ -133,6 +133,9 @@ fn build(p: &LabProfile) -> Result<(Ready, std::fs::File), String> {
     // Every ICMP error is an observation, so none is held back by the rate limiter.
     sysctl("/proc/sys/net/ipv4/icmp_ratelimit", "0")?;
     sysctl("/proc/sys/net/ipv6/icmp/ratelimit", "0")?;
+    for (path, value) in &p.target_sysctls {
+        sysctl(path, value)?;
+    }
     sys::enter_netns(lab_ns.as_fd()).map_err(step("return to the lab namespace"))?;
     Ok((
         Ready {
@@ -155,6 +158,8 @@ pub enum LabError {
     Unsupported(io::Error),
     #[error("no lab profile named {0}")]
     UnknownProfile(String),
+    #[error("lab profile `{0}` is a QEMU kernel-oracle lab and requires QEMU artifacts (not the netns runner)")]
+    QemuRequiresRunner(String),
     #[error("start the lab: {0}")]
     Spawn(io::Error),
     #[error("lab holder: {0}")]
@@ -274,6 +279,9 @@ impl Lab {
     ) -> Result<Lab, LabError> {
         let profile =
             LabProfile::named(profile).ok_or_else(|| LabError::UnknownProfile(profile.into()))?;
+        if profile.kind != super::profile::LabKind::Netns {
+            return Err(LabError::QemuRequiresRunner(profile.name));
+        }
 
         let mut cmd =
             holder_command(&["lab-holder", "--profile", &profile.name]).map_err(LabError::Spawn)?;

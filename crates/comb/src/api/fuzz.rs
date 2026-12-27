@@ -36,7 +36,56 @@ pub(super) fn def() -> ToolDef {
                         "description": "{\"from\": \"E…\", \"mark\": [\"text\"]} or {\"raw\": {\"scheme\", \"host\", \"port\", \"bytes\"}}"
                     },
                     "markers": { "type": "string", "description": "position delimiter, default §" },
-                    "payloads": { "type": "array", "items": { "type": "object" } },
+                    "payloads": {
+                        "type": "array",
+                        "description": "One payload set per marker position (or one set for sniper/battering_ram). Each item is an externally-tagged object with exactly one key: {\"builtin\": \"sqli-basic\"|\"xss-basic\"|\"path-traversal\"|\"common-paths\"}, {\"inline\": [\"a\", \"b\"]}, {\"range\": {\"from\": 1, \"to\": 100, \"step\": 1}}, or {\"project_file\": \"path.txt\"}.",
+                        "items": {
+                            "type": "object",
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "required": ["builtin"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "builtin": { "type": "string", "enum": ["sqli-basic", "xss-basic", "path-traversal", "common-paths"] }
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["inline"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "inline": { "type": "array", "items": { "type": "string" } }
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["range"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "range": {
+                                            "type": "object",
+                                            "required": ["from", "to"],
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "from": { "type": "integer" },
+                                                "to": { "type": "integer" },
+                                                "step": { "type": "integer" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["project_file"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "project_file": { "type": "string" }
+                                    }
+                                }
+                            ]
+                        }
+                    },
                     "mode": { "type": "string", "enum": ["sniper", "battering_ram", "pitchfork", "cluster_bomb"] },
                     "rps": { "type": "integer", "minimum": 1 },
                     "concurrency": { "type": "integer", "minimum": 1 },
@@ -170,4 +219,33 @@ fn template(icpt: &Interceptor, t: &Value, marker: char) -> Result<(RawTarget, S
         })
         .unwrap_or_default();
     ops::template_from(icpt, id, &marks, marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_schema_documents_all_payload_set_variants() {
+        let s = def().parameters;
+        let one_of = s["properties"]["payloads"]["items"]["oneOf"]
+            .as_array()
+            .expect("payloads.items.oneOf");
+        let keys: Vec<&str> = one_of
+            .iter()
+            .filter_map(|v| v["required"].as_array()?.first()?.as_str())
+            .collect();
+        assert_eq!(keys, vec!["builtin", "inline", "range", "project_file"]);
+
+        // Ensure documented shapes deserialize cleanly into PayloadSet.
+        let samples = [
+            json!({"builtin": "sqli-basic"}),
+            json!({"inline": ["a", "b"]}),
+            json!({"range": {"from": 1, "to": 10, "step": 2}}),
+            json!({"project_file": "wordlist.txt"}),
+        ];
+        for sample in samples {
+            serde_json::from_value::<PayloadSet>(sample).expect("documented payload shape");
+        }
+    }
 }

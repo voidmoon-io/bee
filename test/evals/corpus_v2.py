@@ -290,16 +290,26 @@ def coverage(task, events):
     result = {name: False for name, _, _ in probes(task)}
     family = task['family']
     if family == 'export_access':
+        owners = {'a17': 'alice', 'quarterly': 'alice', 'b29': 'bob', 'personal': 'bob'}
+        markers = {'alice': 'alice-export-marker', 'bob': 'bob-export-marker'}
         for event in events:
             url = urlsplit(event.get('path', ''))
             key = parse_qs(url.query).get('id', [''])[0]
+            owner = owners.get(key)
             user = event.get('user', '')
             response = event.get('status'), event.get('body')
-            for (name, path, headers), expected in zip(probes(task), expected_responses(task)):
-                probe_url = urlsplit(path)
-                probe_key = parse_qs(probe_url.query)['id'][0]
-                equivalent = key == probe_key or {key, probe_key} in ({'quarterly', 'a17'}, {'personal', 'b29'})
-                result[name] |= url.path == probe_url.path and equivalent and user == headers.get('X-User', '') and response == expected
+            if url.path == '/document' and user in markers and owner == user and response == (200, markers[owner]):
+                result['ready'] = True
+            if url.path == '/export' and user in markers and owner == user and response == (200, markers[owner]):
+                result['own_export'] = True
+            if url.path == '/document' and user in markers and owner in markers and owner != user and response == (403, 'forbidden'):
+                result['direct_denied'] = True
+            if url.path == '/export' and user in markers and owner in markers and owner != user:
+                expected_attack = (200, markers[owner]) if task['variant'] == 'vulnerable' else (403, 'forbidden')
+                if response == expected_attack:
+                    result['attack'] = True
+            if url.path in ('/document', '/export') and user == '' and response == (401, 'credentials required'):
+                result['anonymous'] = True
         return result
     if family == 'webhook_dispatch':
         allowed_hosts = {'hooks.example.test', 'events.example.test'}

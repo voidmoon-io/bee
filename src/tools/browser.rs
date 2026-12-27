@@ -204,6 +204,21 @@ impl Tool for HttpBrowseTool {
     }
 
     async fn call(&self, args: Value, sandbox: &Sandbox) -> ToolResult {
+        let icpt = match &self.icpt {
+            None => {
+                return unavailable(
+                    "this session has no [policy.http], so there is no interception proxy",
+                );
+            }
+            Some(i) if !i.available().await => {
+                return unavailable(
+                    "the proxy worker is not running; http_browse stays unavailable rather than \
+                     connecting directly",
+                );
+            }
+            Some(i) => i.clone(),
+        };
+
         let parsed: BrowseArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => return ToolResult::invalid_args("http_browse", e.to_string()),
@@ -221,21 +236,6 @@ impl Tool for HttpBrowseTool {
                 format!("at most {MAX_COOKIES} cookies are allowed"),
             );
         }
-
-        let icpt = match &self.icpt {
-            None => {
-                return unavailable(
-                    "this session has no [policy.http], so there is no interception proxy",
-                );
-            }
-            Some(i) if !i.available().await => {
-                return unavailable(
-                    "the proxy worker is not running; http_browse stays unavailable rather than \
-                     connecting directly",
-                );
-            }
-            Some(i) => i.clone(),
-        };
 
         let target = match validate_target_url(&parsed.url, &icpt.http_scope()) {
             Ok(t) => t,

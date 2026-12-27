@@ -345,6 +345,8 @@ pub enum NoteKind {
     StuckPolicy,
     /// The run ends only through the finish tool (025 FR-035).
     FinishRequired,
+    /// The model returned no text and no tool calls (e.g. reasoning-only stop); nudged to continue.
+    EmptyTurn,
     /// In-episode exit gate: required tools must succeed before stopping cleanly (MOON-378).
     ExitGate,
     /// Lessons about the target from earlier episodes (harness-factory 04).

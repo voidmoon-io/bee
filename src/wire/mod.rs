@@ -1,0 +1,555 @@
+//! Wire session runtime: owns `[policy.wire]`, lazily started confined labs, and bounded
+//! in-session Case/Run handle stores (`case:…`, `run:…`) (ADR 0005).
+//!
+//! Raw-packet I/O never runs in tool children or in the harness process itself — it runs inside
+//! `bee wire-worker` in the lab's unprivileged user and network namespaces (`comb::wire`).
+//! Every live lab result carries `"enforcement": "namespace"` until BPF-LSM `WIRE_IFACE` hooks
+//! back the Wire scope in kernel mode (ADR 0005 §8).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bee_core::WirePolicy;
+use comb_wire::{Case, CaseError, Plan, Registry, Seed, StrategyError};
+use serde::Serialize;
+
+/// Maximum stored Cases retained in one session (FIFO eviction past cap).
+const MAX_STORED_CASES: usize = 512;
+/// Maximum stored Runs retained in one session (FIFO eviction past cap).
+const MAX_STORED_RUNS: usize = 256;
+
+/// How the Wire lab boundary is enforced.
+pub const WIRE_ENFORCEMENT_LABEL: &str = "namespace";
+
+#[derive(Debug, thiserror::Error)]
+pub enum WireError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{detail}")]
+    OutOfScope { limit: String, detail: String },
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<CaseError> for WireError {
+    fn from(e: CaseError) -> Self {
+        WireError::Invalid(e.to_string())
+    }
+}
+
+impl From<StrategyError> for WireError {
+    fn from(e: StrategyError) -> Self {
+        match e {
+            StrategyError::Unknown(s) => WireError::Invalid(format!("unknown strategy `{s}`")),
+            StrategyError::TooMany {
+                strategy,
+                planned,
+                limit,
+            } => WireError::OutOfScope {
+                limit: "max_frames_per_run".into(),
+                detail: format!(
+                    "strategy `{strategy}` would plan {planned} cases; limit is {limit}"
+                ),
+            },
+        }
+    }
+}
+
+/// One stored run result retrievable via `net_run_get`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoredRun {
+    #[cfg(target_os = "linux")]
+    Case {
+        lab: String,
+        case_id: String,
+        run: comb::wire::run::CaseRun,
+    },
+    #[cfg(target_os = "linux")]
+    Strategy {
+        lab: String,
+        strategy: String,
+        run: comb::wire::run::StrategyRun,
+    },
+}
+
+impl StoredRun {
+    #[cfg(target_os = "linux")]
+    pub fn lab(&self) -> &str {
+        match self {
+            StoredRun::Case { lab, .. } | StoredRun::Strategy { lab, .. } => lab,
+        }
+    }
+}
+
+struct BoundedStore<V> {
+    cap: usize,
+    order: VecDeque<String>,
+    items: BTreeMap<String, V>,
+}
+
+impl<V: Clone> BoundedStore<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: String, val: V) {
+        if !self.items.contains_key(&key) {
+            while self.items.len() >= self.cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.items.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.items.insert(key, val);
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        self.items.get(key).cloned()
+    }
+}
+
+struct WireInner {
+    policy: WirePolicy,
+    session_id: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    worker_exe: PathBuf,
+    registry: Registry,
+    cases: Mutex<BoundedStore<Case>>,
+    runs: Mutex<BoundedStore<StoredRun>>,
+    next_run_id: AtomicU64,
+    #[cfg(target_os = "linux")]
+    labs: tokio::sync::Mutex<BTreeMap<String, comb::wire::lab::Lab>>,
+}
+
+/// Thread-safe handle to a session's Wire runtime (policy, labs, and stored Cases/Runs).
+#[derive(Clone)]
+pub struct WireRuntime {
+    inner: Arc<WireInner>,
+}
+
+impl std::fmt::Debug for WireRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireRuntime")
+            .field("session_id", &self.inner.session_id)
+            .field("labs", &self.inner.policy.labs)
+            .finish()
+    }
+}
+
+impl WireRuntime {
+    /// Construct a Wire runtime bound to `policy` and `worker_exe` (`bee` binary).
+    pub fn new(policy: WirePolicy, session_id: String, worker_exe: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(WireInner {
+                policy,
+                session_id,
+                worker_exe,
+                registry: Registry::standard(),
+                cases: Mutex::new(BoundedStore::new(MAX_STORED_CASES)),
+                runs: Mutex::new(BoundedStore::new(MAX_STORED_RUNS)),
+                next_run_id: AtomicU64::new(1),
+                #[cfg(target_os = "linux")]
+                labs: tokio::sync::Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// The active `[policy.wire]`.
+    pub fn policy(&self) -> &WirePolicy {
+        &self.inner.policy
+    }
+
+    /// The standard `comb-wire` protocol registry.
+    pub fn registry(&self) -> &Registry {
+        &self.inner.registry
+    }
+
+    /// Names of labs currently running in this session.
+    pub async fn active_labs(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.labs.lock().await.keys().cloned().collect()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Store a sealed `Case` and return its stable `case:…` handle.
+    pub fn store_case(&self, mut case: Case) -> Result<String, WireError> {
+        if case.id.is_empty() {
+            case.seal(&self.inner.registry)?;
+        }
+        let id = case.id.clone();
+        self.inner
+            .cases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), case);
+        Ok(id)
+    }
+
+    /// Look up a previously stored `Case` by its handle.
+    pub fn get_case(&self, id: &str) -> Option<Case> {
+        self.inner
+            .cases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+    }
+
+    /// Store a run and return its stable `run:<n>` handle.
+    pub fn store_run(&self, run: StoredRun) -> String {
+        let n = self.inner.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("run:{n}");
+        self.inner
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), run);
+        id
+    }
+
+    /// Look up a previously stored run by its handle.
+    pub fn get_run(&self, id: &str) -> Option<StoredRun> {
+        self.inner
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+    }
+
+    /// Plan a strategy expansion against `seed` without sending any frames.
+    pub fn plan_strategy(&self, strategy: &str, seed: &Seed) -> Result<Plan, WireError> {
+        Ok(comb_wire::plan(&self.inner.registry, strategy, seed)?)
+    }
+
+    /// Check that `lab_name` is permitted by `[policy.wire].labs`.
+    pub fn check_lab_allowed(&self, lab_name: &str) -> Result<(), WireError> {
+        if !self.inner.policy.labs.iter().any(|l| l == lab_name) {
+            return Err(WireError::OutOfScope {
+                limit: "labs".into(),
+                detail: format!(
+                    "lab `{lab_name}` is not in [policy.wire] labs (allowed: {:?})",
+                    self.inner.policy.labs
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Shut down every running lab cleanly.
+    pub async fn shutdown(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let labs: Vec<comb::wire::lab::Lab> = {
+                let mut guard = self.inner.labs.lock().await;
+                std::mem::take(&mut *guard).into_values().collect()
+            };
+            for lab in labs {
+                lab.shutdown().await;
+            }
+        }
+    }
+
+    /// Best-effort synchronous teardown on `Drop` (drops every `Lab`, whose `kill_on_drop` reaps
+    /// its holder and worker processes).
+    pub fn drop_labs_sync(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mut guard) = self.inner.labs.try_lock() {
+                guard.clear();
+            }
+        }
+    }
+
+    /// Send one `Case` to an allowed lab and return `(run_id, CaseRun)`.
+    #[cfg(target_os = "linux")]
+    pub async fn send_case(
+        &self,
+        lab_name: &str,
+        case: &Case,
+        window: Duration,
+    ) -> Result<(String, comb::wire::run::CaseRun), WireError> {
+        self.check_lab_allowed(lab_name)?;
+        let max_frames = self.inner.policy.max_frames_per_run as usize;
+        if case.steps.len() > max_frames {
+            return Err(WireError::OutOfScope {
+                limit: "max_frames_per_run".into(),
+                detail: format!(
+                    "case has {} steps; [policy.wire] max_frames_per_run is {max_frames}",
+                    case.steps.len()
+                ),
+            });
+        }
+        let mut guard = self.inner.labs.lock().await;
+        self.ensure_lab(&mut guard, lab_name).await?;
+        let lab = guard
+            .get_mut(lab_name)
+            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?;
+
+        // Host-kernel strategy check for Cases carrying strategy lineage.
+        if lab.profile().shares_host_kernel()
+            && !self.inner.policy.host_kernel_strategies
+            && case
+                .lineage
+                .strategy
+                .as_deref()
+                .and_then(comb_wire::strategy_info)
+                .is_some_and(|s| s.kernel_crash)
+        {
+            let strat = case.lineage.strategy.as_deref().unwrap_or("unknown");
+            return Err(WireError::OutOfScope {
+                limit: "host_kernel_strategies".into(),
+                detail: format!(
+                    "case from kernel-crash strategy `{strat}` refused on netns lab `{lab_name}` \
+                     (host_kernel_strategies = false)"
+                ),
+            });
+        }
+
+        let res = comb::wire::run::run_case(lab, &self.inner.registry, case, window).await;
+        match res {
+            Ok(run) => {
+                let case_id = run.outcome.case.clone();
+                let run_id = self.store_run(StoredRun::Case {
+                    lab: lab_name.into(),
+                    case_id,
+                    run: run.clone(),
+                });
+                Ok((run_id, run))
+            }
+            Err(e) => {
+                if matches!(
+                    e,
+                    comb::wire::run::RunError::Lab(comb::wire::lab::LabError::Worker(_))
+                ) {
+                    guard.remove(lab_name);
+                }
+                Err(map_run_error(e))
+            }
+        }
+    }
+
+    /// Expand and run a named strategy over `seed` on an allowed lab under `[policy.wire]` bounds.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_strategy(
+        &self,
+        lab_name: &str,
+        strategy: &str,
+        seed: &Seed,
+        mutation_seed: u64,
+        window: Duration,
+        requested_max_frames: Option<usize>,
+        requested_pps: Option<u32>,
+        group_keep: usize,
+    ) -> Result<(String, comb::wire::run::StrategyRun), WireError> {
+        self.check_lab_allowed(lab_name)?;
+        let policy_max = self.inner.policy.max_frames_per_run as usize;
+        let max_frames = match requested_max_frames {
+            Some(0) => {
+                return Err(WireError::Invalid(
+                    "max_frames must be greater than zero".into(),
+                ));
+            }
+            Some(n) if n > policy_max => {
+                return Err(WireError::OutOfScope {
+                    limit: "max_frames_per_run".into(),
+                    detail: format!(
+                        "requested max_frames ({n}) exceeds [policy.wire] max_frames_per_run ({policy_max})"
+                    ),
+                });
+            }
+            Some(n) => n,
+            None => policy_max,
+        };
+        let policy_pps = self.inner.policy.pps;
+        let pps = match requested_pps {
+            Some(0) => {
+                return Err(WireError::Invalid("pps must be greater than zero".into()));
+            }
+            Some(p) if p > policy_pps => {
+                return Err(WireError::OutOfScope {
+                    limit: "pps".into(),
+                    detail: format!("requested pps ({p}) exceeds [policy.wire] pps ({policy_pps})"),
+                });
+            }
+            Some(p) => p,
+            None => policy_pps,
+        };
+        let limits = comb::wire::run::BatchLimits {
+            window,
+            max_frames,
+            pps,
+            group_keep: group_keep.clamp(1, 32),
+            host_kernel_strategies: self.inner.policy.host_kernel_strategies,
+        };
+
+        // Pre-check strategy name & host-kernel guard before starting a lab if possible, then
+        // start/reuse the lab and run the strategy.
+        if comb_wire::strategy_info(strategy).is_none() {
+            return Err(WireError::Invalid(format!("unknown strategy `{strategy}`")));
+        }
+        let mut guard = self.inner.labs.lock().await;
+        self.ensure_lab(&mut guard, lab_name).await?;
+        let lab = guard
+            .get_mut(lab_name)
+            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?;
+
+        // Expand once so we can also store each Case handle for follow-up inspection/replay.
+        let run = comb::wire::run::run_strategy(
+            lab,
+            &self.inner.registry,
+            strategy,
+            seed,
+            mutation_seed,
+            limits,
+        )
+        .await;
+        match run {
+            Ok(strategy_run) => {
+                if let Ok(expansion) = comb_wire::expand(
+                    &self.inner.registry,
+                    strategy,
+                    seed,
+                    mutation_seed,
+                    max_frames,
+                ) {
+                    let mut store = self.inner.cases.lock().unwrap_or_else(|e| e.into_inner());
+                    for case in expansion.cases {
+                        if !case.id.is_empty() {
+                            store.insert(case.id.clone(), case);
+                        }
+                    }
+                }
+                let run_id = self.store_run(StoredRun::Strategy {
+                    lab: lab_name.into(),
+                    strategy: strategy.into(),
+                    run: strategy_run.clone(),
+                });
+                Ok((run_id, strategy_run))
+            }
+            Err(e) => {
+                if matches!(
+                    e,
+                    comb::wire::run::RunError::Lab(comb::wire::lab::LabError::Worker(_))
+                ) {
+                    guard.remove(lab_name);
+                }
+                Err(map_run_error(e))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn ensure_lab(
+        &self,
+        labs: &mut BTreeMap<String, comb::wire::lab::Lab>,
+        lab_name: &str,
+    ) -> Result<(), WireError> {
+        if labs.contains_key(lab_name) {
+            return Ok(());
+        }
+        let exe = self.inner.worker_exe.clone();
+        let make_cmd = move |args: &[&str]| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(args);
+            Ok(cmd)
+        };
+        let lab = comb::wire::lab::Lab::start(lab_name, &self.inner.session_id, &make_cmd)
+            .await
+            .map_err(map_lab_error)?;
+        labs.insert(lab_name.to_string(), lab);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn send_case(
+        &self,
+        lab_name: &str,
+        _case: &Case,
+        _window: Duration,
+    ) -> Result<(String, ()), WireError> {
+        self.check_lab_allowed(lab_name)?;
+        Err(WireError::Unavailable(
+            "Wire labs require Linux unprivileged user and network namespaces".into(),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_strategy(
+        &self,
+        lab_name: &str,
+        _strategy: &str,
+        _seed: &Seed,
+        _mutation_seed: u64,
+        _window: Duration,
+        _requested_max_frames: Option<usize>,
+        _requested_pps: Option<u32>,
+        _group_keep: usize,
+    ) -> Result<(String, ()), WireError> {
+        self.check_lab_allowed(lab_name)?;
+        Err(WireError::Unavailable(
+            "Wire labs require Linux unprivileged user and network namespaces".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_lab_error(e: comb::wire::lab::LabError) -> WireError {
+    use comb::wire::lab::LabError;
+    match e {
+        LabError::Unsupported(err) => WireError::Unavailable(format!(
+            "unprivileged user/network namespaces unavailable: {err}"
+        )),
+        LabError::UnknownProfile(name) => {
+            WireError::Invalid(format!("unknown lab profile `{name}`"))
+        }
+        LabError::Limit(msg) => WireError::OutOfScope {
+            limit: "lab".into(),
+            detail: msg,
+        },
+        LabError::Spawn(err) => WireError::Unavailable(format!("failed to start lab: {err}")),
+        LabError::Holder(msg) | LabError::Worker(msg) => WireError::Failed(msg),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_run_error(e: comb::wire::run::RunError) -> WireError {
+    use comb::wire::run::RunError;
+    match e {
+        RunError::Case(ce) => WireError::Invalid(ce.to_string()),
+        RunError::Strategy(se) => WireError::from(se),
+        RunError::Lab(le) => map_lab_error(le),
+        RunError::Delay { step, delay_us } => {
+            WireError::Invalid(format!("step {step} delay {delay_us}us exceeds lab limits"))
+        }
+        RunError::FrameLimit { planned, limit } => WireError::OutOfScope {
+            limit: "max_frames_per_run".into(),
+            detail: format!("planned {planned} frames; limit is {limit}"),
+        },
+        RunError::HostKernelRefused { strategy, lab } => WireError::OutOfScope {
+            limit: "host_kernel_strategies".into(),
+            detail: format!(
+                "strategy `{strategy}` targets kernel crash paths and lab `{lab}` shares the host \
+                 kernel (set host_kernel_strategies = true in [policy.wire] to allow)"
+            ),
+        },
+    }
+}

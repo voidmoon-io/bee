@@ -517,6 +517,7 @@ dependencies = [
  "candle-transformers",
  "clap",
  "comb",
+ "comb-wire",
  "criterion",
  "crossterm",
  "cvss",

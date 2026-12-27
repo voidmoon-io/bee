@@ -38,4 +38,5 @@ pub use pattern::HostPattern;
 pub use policy::{
     Access, CpuMax, EffectiveDefaults, ExecPolicy, ExfilPolicy, HoneytokenPolicy, HostPort,
     HttpLimits, HttpMethod, HttpPolicy, Mode, NetPolicy, Policy, ResourceLimits, SiemPolicy,
+    WirePolicy,
 };

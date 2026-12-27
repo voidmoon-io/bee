@@ -809,6 +809,10 @@ pub struct Policy {
     /// or retire honeytokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honeytoken: Option<HoneytokenPolicy>,
+    /// Wire raw-packet lab scope (ADR 0005). Absent ⇒ the session cannot start labs or send raw
+    /// frames. Distinct from `[policy.network]`, the IP egress allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WirePolicy>,
     /// Cgroup v2 resource limits (`pids.max`, `memory.max`, `cpu.max`).
     #[serde(default)]
     pub limits: ResourceLimits,
@@ -1004,6 +1008,110 @@ impl Default for HttpLimits {
     }
 }
 
+/// Default frames-per-second ceiling for `[policy.wire]` (ADR 0005 §4).
+pub const DEFAULT_WIRE_PPS: u32 = 2_000;
+/// Hard ceiling for `[policy.wire].pps`.
+pub const MAX_WIRE_PPS: u32 = 100_000;
+/// Default per-run frame cap for `[policy.wire]` (ADR 0005 §4).
+pub const DEFAULT_WIRE_MAX_FRAMES_PER_RUN: u32 = 20_000;
+/// Hard ceiling for `[policy.wire].max_frames_per_run`.
+pub const MAX_WIRE_MAX_FRAMES_PER_RUN: u32 = 1_000_000;
+
+fn default_wire_pps() -> u32 {
+    DEFAULT_WIRE_PPS
+}
+
+fn default_wire_max_frames_per_run() -> u32 {
+    DEFAULT_WIRE_MAX_FRAMES_PER_RUN
+}
+
+/// `[policy.wire]` — lab-first raw-packet scope (ADR 0005 §4).
+///
+/// Distinct from `[policy.network]` (the IP egress allowlist). Unknown keys (such as `targets`)
+/// and non-lab target names (IPs, host:port, domains, paths) are refused at parse/validation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WirePolicy {
+    /// Named lab profiles this session may start (e.g. `["netns-basic"]`).
+    #[serde(default)]
+    pub labs: Vec<String>,
+    /// Frames per second across all labs.
+    #[serde(default = "default_wire_pps")]
+    pub pps: u32,
+    /// Maximum planned frames one `net_fuzz` / batch run may submit.
+    #[serde(default = "default_wire_max_frames_per_run")]
+    pub max_frames_per_run: u32,
+    /// Allow flood-class DoS probes (Rapid Reset, CONTINUATION, HPACK bombs).
+    #[serde(default)]
+    pub dos_probes: bool,
+    /// Allow kernel-crash strategies against labs that share the host kernel (ADR 0005 §5).
+    #[serde(default)]
+    pub host_kernel_strategies: bool,
+}
+
+impl Default for WirePolicy {
+    fn default() -> Self {
+        Self {
+            labs: Vec::new(),
+            pps: DEFAULT_WIRE_PPS,
+            max_frames_per_run: DEFAULT_WIRE_MAX_FRAMES_PER_RUN,
+            dos_probes: false,
+            host_kernel_strategies: false,
+        }
+    }
+}
+
+impl WirePolicy {
+    /// Whether Wire is active: at least one lab profile is granted.
+    pub fn is_active(&self) -> bool {
+        !self.labs.is_empty()
+    }
+
+    /// True if `name` is a syntactically valid lab profile identifier (never an IP, `host:port`,
+    /// domain name, URL, or filesystem path).
+    pub fn is_valid_lab_name(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 64
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    /// Structural validation of `[policy.wire]` (ADR 0005 §4).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.pps == 0 {
+            return Err("pps must be greater than zero".into());
+        }
+        if self.pps > MAX_WIRE_PPS {
+            return Err(format!("pps ({}) must be at most {MAX_WIRE_PPS}", self.pps));
+        }
+        if self.max_frames_per_run == 0 {
+            return Err("max_frames_per_run must be greater than zero".into());
+        }
+        if self.max_frames_per_run > MAX_WIRE_MAX_FRAMES_PER_RUN {
+            return Err(format!(
+                "max_frames_per_run ({}) must be at most {MAX_WIRE_MAX_FRAMES_PER_RUN}",
+                self.max_frames_per_run
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for lab in &self.labs {
+            if !Self::is_valid_lab_name(lab) {
+                return Err(format!(
+                    "lab '{lab}' is not a valid lab profile name (expected lowercase ASCII \
+                     identifier like 'netns-basic'; non-lab targets are not permitted)"
+                ));
+            }
+            if !seen.insert(lab.as_str()) {
+                return Err(format!("duplicate lab profile '{lab}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Doc {
@@ -1068,6 +1176,10 @@ impl Policy {
         if let Some(ht) = &self.honeytoken {
             ht.validate()
                 .map_err(|e| PolicyError::Invalid(format!("policy.honeytoken: {e}")))?;
+        }
+        if let Some(wire) = &self.wire {
+            wire.validate()
+                .map_err(|e| PolicyError::Invalid(format!("policy.wire: {e}")))?;
         }
         Ok(())
     }

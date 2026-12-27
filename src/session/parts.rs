@@ -21,6 +21,7 @@ pub(crate) fn empty_policy() -> Policy {
         http: None,
         siem: None,
         honeytoken: None,
+        wire: None,
         limits: Default::default(),
     }
 }

@@ -763,6 +763,7 @@ mod tests {
             http: None,
             siem: None,
             honeytoken: None,
+            wire: None,
             limits: Default::default(),
         };
         p.exec.allow = allow.iter().map(|s| (*s).to_string()).collect();

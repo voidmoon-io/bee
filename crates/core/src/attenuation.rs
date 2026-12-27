@@ -171,6 +171,7 @@ impl Policy {
         self.check_http(&request)?;
         self.check_siem(&request)?;
         self.check_honeytoken(&request)?;
+        self.check_wire(&request)?;
         self.check_limits(&request)?;
         // Exfiltration: monotonic via `inherit_restrictions` (a child inherits the parent's
         // enabled flag and every sensitive path; it may only add paths or enable detection).
@@ -766,6 +767,65 @@ impl Policy {
                     ),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// `[policy.wire]` subset rules (ADR 0005 §4).
+    ///
+    /// Positive capability: omitting `[policy.wire]` in a child narrows to no raw-packet lab
+    /// capability. When a child declares `[policy.wire]`, the parent must also declare it, and the
+    /// child may only drop labs, lower `pps` and `max_frames_per_run`, and turn boolean flags off.
+    fn check_wire(&self, request: &Policy) -> Result<(), AttenuationError> {
+        let Some(child) = &request.wire else {
+            return Ok(());
+        };
+        let Some(parent) = &self.wire else {
+            return Err(AttenuationError::new(
+                "wire",
+                "parent holds no [policy.wire] capability",
+            ));
+        };
+        if let Err(reason) = child.validate() {
+            return Err(AttenuationError::new("wire", reason));
+        }
+        for lab in &child.labs {
+            if !parent.labs.contains(lab) {
+                return Err(AttenuationError::new(
+                    format!("wire.labs:{lab}"),
+                    "lab profile not in parent's [policy.wire] labs",
+                ));
+            }
+        }
+        if child.pps > parent.pps {
+            return Err(AttenuationError::new(
+                "wire.pps",
+                format!(
+                    "child pps ({}) exceeds parent's ({})",
+                    child.pps, parent.pps
+                ),
+            ));
+        }
+        if child.max_frames_per_run > parent.max_frames_per_run {
+            return Err(AttenuationError::new(
+                "wire.max_frames_per_run",
+                format!(
+                    "child max_frames_per_run ({}) exceeds parent's ({})",
+                    child.max_frames_per_run, parent.max_frames_per_run
+                ),
+            ));
+        }
+        if child.dos_probes && !parent.dos_probes {
+            return Err(AttenuationError::new(
+                "wire.dos_probes",
+                "child requests dos_probes = true, which parent does not grant",
+            ));
+        }
+        if child.host_kernel_strategies && !parent.host_kernel_strategies {
+            return Err(AttenuationError::new(
+                "wire.host_kernel_strategies",
+                "child requests host_kernel_strategies = true, which parent does not grant",
+            ));
         }
         Ok(())
     }

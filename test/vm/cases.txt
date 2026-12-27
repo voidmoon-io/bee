@@ -86,3 +86,6 @@ exfil-sensitive-blocks-connect
 exfil-preconnected-sendmsg-blocked
 exfil-normal-traffic-allowed
 exfil-observe-mode
+wire-child-af-packet
+wire-nonlab-ifindex
+wire-host-iface-invisible

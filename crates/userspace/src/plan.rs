@@ -7,14 +7,16 @@
 use bee_common::layout::{DenyList, NetKey, ScopeMeta};
 use bee_common::{
     AccessMode, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX, FLAG_EXFIL_ENFORCED,
-    FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
-    FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+    FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED, FLAG_WIRE_SCOPE, FS_KIND_BOUNDED_STAR,
+    FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,
 };
 use bee_core::{CompiledPolicy, FsPrimitive};
 use thiserror::Error;
 
 /// Maximum entries in the current backend's global network allow map.
 const NET_MAX_ENTRIES: usize = 4096;
+/// Maximum entries in the current backend's global Wire interface allow map.
+const WIRE_IFACE_MAX_ENTRIES: usize = 256;
 
 /// A complete, immutable plan for installing one compiled Policy into the eBPF backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub struct EnforcementPlan {
     pub(crate) has_exfil_rules: bool,
     /// Map-ready templates. Scope installation fills in the runtime cgroup id.
     pub(crate) net_rules: Vec<NetKey>,
+    /// Allowed `AF_PACKET` interface indexes for a Wire scope (`FLAG_WIRE_SCOPE`).
+    pub(crate) wire_ifaces: Vec<u32>,
     /// Cgroup v2 resource limits applied to the scope cgroup.
     pub(crate) limits: bee_core::ResourceLimits,
 }
@@ -84,8 +88,55 @@ impl EnforcementPlan {
             exfil_rules,
             has_exfil_rules,
             net_rules,
+            wire_ifaces: Vec::new(),
             limits: compiled.limits,
         })
+    }
+
+    /// Prepare a Wire worker scope (`FLAG_WIRE_SCOPE`, ADR 0005 Decision 3) granting `AF_PACKET`
+    /// bind/sendmsg strictly on `ifaces` (every entry must be non-zero).
+    pub fn wire_scope(
+        compiled: &CompiledPolicy,
+        effective_mode: ScopeMode,
+        ifaces: &[u32],
+    ) -> Result<Self, PlanError> {
+        if ifaces.is_empty() {
+            return Err(PlanError::InvalidWireIfaces(
+                "wire scope requires at least one lab interface index".into(),
+            ));
+        }
+        let mut deduped = Vec::with_capacity(ifaces.len());
+        for &idx in ifaces {
+            if idx == 0 {
+                return Err(PlanError::InvalidWireIfaces(
+                    "interface index 0 (wildcard) is never permitted in a wire scope".into(),
+                ));
+            }
+            if !deduped.contains(&idx) {
+                deduped.push(idx);
+            }
+        }
+        if deduped.len() > WIRE_IFACE_MAX_ENTRIES {
+            return Err(PlanError::TooManyRules {
+                capability: "wire_iface",
+                actual: deduped.len(),
+                max: WIRE_IFACE_MAX_ENTRIES,
+            });
+        }
+        let mut plan = Self::prepare(compiled, effective_mode)?;
+        plan.meta.flags |= FLAG_WIRE_SCOPE;
+        plan.wire_ifaces = deduped;
+        Ok(plan)
+    }
+
+    /// Allowed `AF_PACKET` interface indexes for a Wire scope (empty for ordinary scopes).
+    pub fn wire_ifaces(&self) -> &[u32] {
+        &self.wire_ifaces
+    }
+
+    /// True if this plan configures a Wire worker scope (`FLAG_WIRE_SCOPE`).
+    pub fn is_wire_scope(&self) -> bool {
+        self.meta.flags & FLAG_WIRE_SCOPE != 0
     }
 
     /// Effective Scope mode encoded by this plan.
@@ -159,6 +210,8 @@ pub enum PlanError {
         actual: usize,
         max: usize,
     },
+    #[error("invalid wire interface list: {0}")]
+    InvalidWireIfaces(String),
 }
 
 fn display_bytes(bytes: &[u8]) -> String {
@@ -908,5 +961,40 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn wire_scope_plan_sets_flag_dedups_and_rejects_empty_or_zero_ifindex() {
+        let compiled = CompiledPolicy::default();
+        assert!(matches!(
+            EnforcementPlan::wire_scope(&compiled, ScopeMode::Enforce, &[]),
+            Err(PlanError::InvalidWireIfaces(_))
+        ));
+        assert!(matches!(
+            EnforcementPlan::wire_scope(&compiled, ScopeMode::Enforce, &[0]),
+            Err(PlanError::InvalidWireIfaces(_))
+        ));
+        assert!(matches!(
+            EnforcementPlan::wire_scope(&compiled, ScopeMode::Enforce, &[2, 0]),
+            Err(PlanError::InvalidWireIfaces(_))
+        ));
+
+        let too_many: Vec<u32> = (1..=(WIRE_IFACE_MAX_ENTRIES as u32 + 1)).collect();
+        assert!(matches!(
+            EnforcementPlan::wire_scope(&compiled, ScopeMode::Enforce, &too_many),
+            Err(PlanError::TooManyRules {
+                capability: "wire_iface",
+                ..
+            })
+        ));
+
+        let plan = EnforcementPlan::wire_scope(&compiled, ScopeMode::Enforce, &[4, 2, 4]).unwrap();
+        assert!(plan.is_wire_scope());
+        assert_eq!(plan.wire_ifaces(), &[4, 2]);
+        assert_ne!(plan.meta.flags & FLAG_WIRE_SCOPE, 0);
+
+        let ordinary = EnforcementPlan::prepare(&compiled, ScopeMode::Enforce).unwrap();
+        assert!(!ordinary.is_wire_scope());
+        assert!(ordinary.wire_ifaces().is_empty());
     }
 }

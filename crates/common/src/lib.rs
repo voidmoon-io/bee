@@ -96,6 +96,9 @@ pub const FLAG_FS_WRITE_DEFAULT_DENY: u8 = 0b0000_0010;
 /// `ScopeMeta.flags` bit: this scope enforces exfiltration correlation (taints the scope when any
 /// process opens a path matching `EXFIL_SENSITIVE` and blocks subsequent network connects/sends).
 pub const FLAG_EXFIL_ENFORCED: u8 = 0b0000_0100;
+/// `ScopeMeta.flags` bit: this scope is a Wire worker scope (ADR 0005 Decision 3), the only scope
+/// allowed raw/packet sockets, mediated by `WIRE_IFACE` on `AF_PACKET` binds/sends.
+pub const FLAG_WIRE_SCOPE: u8 = 0b0000_1000;
 
 /// File access mode bitflags. `DENY` is a hard sentinel that overrides grants at equal specificity.
 #[repr(transparent)]
@@ -156,6 +159,8 @@ pub enum Op {
     PathChown = 13,
     PathRename = 14,
     PathLink = 15,
+    SocketCreate = 16,
+    SocketBind = 17,
 }
 
 /// Outcome recorded in an audit event.

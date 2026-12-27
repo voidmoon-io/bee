@@ -35,6 +35,7 @@ const GRACE: Duration = Duration::from_secs(10);
 #[derive(Serialize, Deserialize)]
 struct Ready {
     netns_ino: u64,
+    sender_ifindex: u32,
 }
 
 /// `comb lab-holder --profile <name>`. Expects to start in a new user and network namespace.
@@ -133,7 +134,13 @@ fn build(p: &LabProfile) -> Result<(Ready, std::fs::File), String> {
     sysctl("/proc/sys/net/ipv4/icmp_ratelimit", "0")?;
     sysctl("/proc/sys/net/ipv6/icmp/ratelimit", "0")?;
     sys::enter_netns(lab_ns.as_fd()).map_err(step("return to the lab namespace"))?;
-    Ok((Ready { netns_ino }, target_ns))
+    Ok((
+        Ready {
+            netns_ino,
+            sender_ifindex: sender,
+        },
+        target_ns,
+    ))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +232,7 @@ fn refused(message: &str) -> LabError {
 /// A running lab and the worker inside it. Dropping it ends both.
 pub struct Lab {
     profile: LabProfile,
+    sender_ifindex: u32,
     holder: Child,
     hold: Option<ChildStdin>,
     worker: Child,
@@ -358,6 +366,7 @@ impl Lab {
             next_req: 1,
             in_step: true,
             profile,
+            sender_ifindex: ready.sender_ifindex,
         };
         let init = ToWire::Init {
             session_id: session.to_string(),
@@ -397,6 +406,11 @@ impl Lab {
     /// The topology this lab was built from.
     pub fn profile(&self) -> &LabProfile {
         &self.profile
+    }
+
+    /// The `ifindex` of the sender interface inside the lab's network namespace.
+    pub fn sender_ifindex(&self) -> u32 {
+        self.sender_ifindex
     }
 
     /// The process ids of the holder and the worker, while they run.

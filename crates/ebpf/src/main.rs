@@ -41,7 +41,7 @@ use aya_ebpf::{
 };
 use bee_common::{
     layout::{
-        DenyList, DenyRule, NetKey, ScopeMeta, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
+        DenyList, DenyRule, NetKey, ScopeMeta, WireIfaceKey, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
         FS_KIND_SEGMENT, FS_KIND_SUBTREE,
     },
     AccessMode, AuditRecord, Decision, Op, OpenAccess, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX,
@@ -64,11 +64,17 @@ use bee_common::offsets::{
 /// `FMODE_WRITE` (UAPI-stable): the open requests write access. Set for `O_WRONLY`/`O_RDWR`.
 const FMODE_WRITE: u32 = 0x2;
 
-use bee_common::{FLAG_EXFIL_ENFORCED, FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED};
+use bee_common::{
+    FLAG_EXFIL_ENFORCED, FLAG_FS_WRITE_DEFAULT_DENY, FLAG_NET_ENFORCED, FLAG_WIRE_SCOPE,
+};
 
-// UAPI address families (stable ABI).
+// UAPI address families & socket types (stable Linux ABI).
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
+const AF_PACKET: u16 = 17;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_RAW: i32 = 3;
+const SOCK_TYPE_MASK: i32 = 0x0f;
 
 /// Max dentry depth walked via `dentry->d_parent`. Exceeding this fails closed.
 const MAX_DENTRY_DEPTH: usize = 48;
@@ -144,6 +150,15 @@ fn scope_enforces_exfil(cgid: u64) -> bool {
     false
 }
 
+/// Is this scope a Wire worker scope (`FLAG_WIRE_SCOPE`, ADR 0005 Decision 3)?
+#[inline(never)]
+fn scope_is_wire(cgid: u64) -> bool {
+    if let Some(meta) = unsafe { SCOPES.get(&cgid) } {
+        return meta.flags & FLAG_WIRE_SCOPE != 0;
+    }
+    false
+}
+
 /// Does `file_open` need to inspect paths for this scope (either FS rules or exfil correlation)?
 #[inline(never)]
 fn scope_needs_file_open(cgid: u64) -> bool {
@@ -163,6 +178,11 @@ static FS_DENY: HashMap<u64, DenyList> = HashMap::with_max_entries(1024, 0);
 /// Allowed network destinations, keyed by `{cgroup_id, family, port, addr}`. Presence ⇒ allowed.
 #[map]
 static NET_ALLOW: HashMap<NetKey, u8> = HashMap::with_max_entries(4096, 0);
+
+/// Allowed `AF_PACKET` interface indexes for Wire scopes (`FLAG_WIRE_SCOPE`), keyed by
+/// `{cgroup_id, ifindex}` (ADR 0005 Decision 3). Presence ⇒ allowed.
+#[map]
+static WIRE_IFACE: HashMap<WireIfaceKey, u8> = HashMap::with_max_entries(256, 0);
 
 /// Per-cgroup executable allowlist (inode pins + path prefixes). Presence ⇒ exec is enforced.
 #[map]
@@ -354,6 +374,122 @@ fn mediate_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
     }
 }
 
+/// Validate an `AF_PACKET` `sockaddr_ll` against `WIRE_IFACE` (ADR 0005 Decision 3).
+/// Rejects `ifindex <= 0` (including `0`, which binds to all interfaces) and any unlisted ifindex.
+#[inline(never)]
+fn mediate_wire_packet_sockaddr(cgid: u64, op: u8, addr: *const u8, addr_len: i32) -> i32 {
+    if addr.is_null() || addr_len < 8 {
+        return deny_unevaluated(cgid, op, -EPERM);
+    }
+    // `struct sockaddr_ll`: sll_family (u16 @ 0), sll_protocol (__be16 @ 2), sll_ifindex (i32 @ 4).
+    let Ok(ifindex) = (unsafe { bpf_probe_read_kernel((addr as usize + 4) as *const i32) }) else {
+        return deny_unevaluated(cgid, op, -EPERM);
+    };
+    if ifindex > 0 {
+        let key = WireIfaceKey {
+            cgroup_id: cgid,
+            ifindex: ifindex as u32,
+            _pad: 0,
+        };
+        if unsafe { WIRE_IFACE.get(&key) }.is_some() {
+            return 0;
+        }
+    }
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    let mut audit_key = NetKey {
+        cgroup_id: cgid,
+        family: AF_PACKET,
+        port: 0,
+        _pad: [0; 4],
+        addr: [0; 16],
+    };
+    let idx_bytes = if ifindex > 0 {
+        (ifindex as u32).to_le_bytes()
+    } else {
+        0u32.to_le_bytes()
+    };
+    audit_key.addr[0] = idx_bytes[0];
+    audit_key.addr[1] = idx_bytes[1];
+    audit_key.addr[2] = idx_bytes[2];
+    audit_key.addr[3] = idx_bytes[3];
+    emit_audit_net(cgid, op, observe, -EPERM, &audit_key);
+    if observe {
+        0
+    } else {
+        -EPERM
+    }
+}
+
+#[lsm(hook = "socket_create")]
+pub fn socket_create(ctx: LsmContext) -> i32 {
+    // Never mediate kernel-internal sockets (`kern != 0`).
+    let kern: i32 = ctx.arg(3);
+    if kern != 0 {
+        return 0;
+    }
+    let cgid = resolve_scope();
+    if cgid == 0 {
+        return 0;
+    }
+    let family: i32 = ctx.arg(0);
+    let raw_type: i32 = ctx.arg(1);
+    let sock_type = raw_type & SOCK_TYPE_MASK;
+    let allowed = if scope_is_wire(cgid) {
+        // ADR 0005 Decisions 1 & 3: a Wire scope may open only packet sockets or raw IP sockets.
+        (family == AF_PACKET as i32 && (sock_type == SOCK_RAW || sock_type == SOCK_DGRAM))
+            || ((family == AF_INET as i32 || family == AF_INET6 as i32) && sock_type == SOCK_RAW)
+    } else {
+        // Ordinary tool/proxy scopes may never open AF_PACKET or raw IP sockets.
+        !(family == AF_PACKET as i32
+            || ((family == AF_INET as i32 || family == AF_INET6 as i32) && sock_type == SOCK_RAW))
+    };
+    if allowed {
+        return 0;
+    }
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    emit_audit_socket_create(cgid, observe, -EPERM, family, sock_type);
+    if observe {
+        0
+    } else {
+        -EPERM
+    }
+}
+
+#[lsm(hook = "socket_bind")]
+pub fn socket_bind(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 {
+        return 0;
+    }
+    let addr: *const u8 = ctx.arg(1);
+    let addr_len: i32 = ctx.arg(2);
+    if scope_is_wire(cgid) {
+        if addr.is_null() || addr_len < 2 {
+            return deny_unevaluated(cgid, Op::SocketBind as u8, -EPERM);
+        }
+        let Ok(family) = (unsafe { bpf_probe_read_kernel(addr as *const u16) }) else {
+            return deny_unevaluated(cgid, Op::SocketBind as u8, -EPERM);
+        };
+        if family == AF_PACKET {
+            return mediate_wire_packet_sockaddr(cgid, Op::SocketBind as u8, addr, addr_len);
+        }
+        return mediate_sockaddr(cgid, Op::SocketBind as u8, addr, addr_len);
+    }
+    // Defense in depth: even an inherited AF_PACKET fd in a non-Wire scope cannot bind.
+    if !addr.is_null() && addr_len >= 2 {
+        if let Ok(AF_PACKET) = unsafe { bpf_probe_read_kernel(addr as *const u16) } {
+            return mediate_wire_packet_sockaddr(cgid, Op::SocketBind as u8, addr, addr_len);
+        }
+    }
+    0
+}
+
 #[lsm(hook = "socket_connect")]
 pub fn socket_connect(ctx: LsmContext) -> i32 {
     let cgid = resolve_scope();
@@ -368,7 +504,7 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
             return rc;
         }
     }
-    if !scope_enforces_net(cgid) {
+    if !scope_enforces_net(cgid) && !scope_is_wire(cgid) {
         return 0;
     }
     mediate_sockaddr(cgid, Op::Connect as u8, addr, addr_len)
@@ -388,7 +524,8 @@ pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
             return rc;
         }
     }
-    if !scope_enforces_net(cgid) {
+    let is_wire = scope_is_wire(cgid);
+    if !scope_enforces_net(cgid) && !is_wire {
         return 0;
     }
     if msg.is_null() {
@@ -406,9 +543,15 @@ pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
         Ok(n) => n,
         Err(_) => return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM),
     };
-    // Already-connected socket: destination was mediated by `socket_connect`.
+    // Already-connected or bound socket: destination/interface was mediated by `socket_connect`
+    // or `socket_bind`.
     if msg_name.is_null() || msg_namelen <= 0 {
         return 0;
+    }
+    if is_wire && msg_namelen >= 2 {
+        if let Ok(AF_PACKET) = unsafe { bpf_probe_read_kernel(msg_name as *const u16) } {
+            return mediate_wire_packet_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen);
+        }
     }
     mediate_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen)
 }
@@ -1520,6 +1663,43 @@ fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, detail: u8) {
 
 /// Emit a network audit record (`Op::Connect` or `Op::SendMsg`) carrying the 20-byte binary
 /// destination encoding (`family: u16 LE`, `port: u16 BE`, `addr: [u8; 16]`).
+#[inline(never)]
+fn emit_audit_socket_create(cgid: u64, observe: bool, errno: i32, family: i32, sock_type: i32) {
+    if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {
+        let pidtgid = bpf_get_current_pid_tgid();
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).ts_ns).write_unaligned(bpf_ktime_get_ns());
+            core::ptr::addr_of_mut!((*ptr).cgroup_id).write_unaligned(cgid);
+            core::ptr::addr_of_mut!((*ptr).executor_cgroup_id)
+                .write_unaligned(executor_cgroup_id(cgid));
+            core::ptr::addr_of_mut!((*ptr).pid).write_unaligned(pidtgid as u32);
+            core::ptr::addr_of_mut!((*ptr).tgid).write_unaligned((pidtgid >> 32) as u32);
+            core::ptr::addr_of_mut!((*ptr).op).write_unaligned(Op::SocketCreate as u8);
+            core::ptr::addr_of_mut!((*ptr).decision).write_unaligned(if observe {
+                Decision::Observed as u8
+            } else {
+                Decision::Denied as u8
+            });
+            core::ptr::addr_of_mut!((*ptr).errno).write_unaligned(if observe { 0 } else { errno });
+            core::ptr::addr_of_mut!((*ptr).target_len).write_unaligned(8u16);
+            let dst = core::ptr::addr_of_mut!((*ptr).target) as *mut u8;
+            let fam = family.to_le_bytes();
+            let ty = sock_type.to_le_bytes();
+            dst.add(0).write(fam[0]);
+            dst.add(1).write(fam[1]);
+            dst.add(2).write(fam[2]);
+            dst.add(3).write(fam[3]);
+            dst.add(4).write(ty[0]);
+            dst.add(5).write(ty[1]);
+            dst.add(6).write(ty[2]);
+            dst.add(7).write(ty[3]);
+        }
+        slot.submit(0);
+    }
+}
+
 #[inline(never)]
 fn emit_audit_net(cgid: u64, op: u8, observe: bool, errno: i32, key: &NetKey) {
     if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {

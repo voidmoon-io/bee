@@ -181,6 +181,11 @@ enum Cmd {
         /// `/sys/fs/cgroup/bee`, or a delegated container/slice subtree).
         #[arg(long)]
         parent_cgroup: Option<String>,
+        /// Test-only (ADR 0005): run inside a Wire BPF-LSM scope (`FLAG_WIRE_SCOPE`) permitting
+        /// `AF_PACKET` bind/sendmsg strictly on these interface indexes. Never in shipping builds.
+        #[cfg(feature = "vm-test")]
+        #[arg(long = "wire-ifindex", hide = true)]
+        wire_ifindex: Vec<u32>,
         /// Command and args after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -373,15 +378,22 @@ fn main() -> ExitCode {
             mode,
             sandbox,
             parent_cgroup,
+            #[cfg(feature = "vm-test")]
+            wire_ifindex,
             command,
-        } => cmd_exec(
-            policy.as_deref(),
-            parent.as_deref(),
-            mode.as_deref(),
-            sandbox,
-            parent_cgroup.as_deref(),
-            &command,
-        ),
+        } => {
+            #[cfg(not(feature = "vm-test"))]
+            let wire_ifindex: Vec<u32> = Vec::new();
+            cmd_exec(
+                policy.as_deref(),
+                parent.as_deref(),
+                mode.as_deref(),
+                sandbox,
+                parent_cgroup.as_deref(),
+                &wire_ifindex,
+                &command,
+            )
+        }
         Cmd::SearchWorker(args) => cmd_search_worker(&args),
         Cmd::FileWorker => ExitCode::from(bee::fileops::run(
             &mut std::io::stdin().lock(),
@@ -625,6 +637,7 @@ fn cmd_exec(
     mode: Option<&str>,
     sandbox: SandboxBackend,
     parent_cgroup: Option<&str>,
+    wire_ifindex: &[u32],
     command: &[String],
 ) -> ExitCode {
     if sandbox == SandboxBackend::Host {
@@ -733,7 +746,12 @@ fn cmd_exec(
             } else {
                 bee_userspace::ScopeMode::Enforce
             };
-            let plan = match EnforcementPlan::prepare(&compiled, scope_mode) {
+            let plan = if wire_ifindex.is_empty() {
+                EnforcementPlan::prepare(&compiled, scope_mode)
+            } else {
+                EnforcementPlan::wire_scope(&compiled, scope_mode, wire_ifindex)
+            };
+            let plan = match plan {
                 Ok(plan) => plan,
                 Err(e) => {
                     eprintln!("enforcement plan error: {e}");
@@ -924,7 +942,12 @@ fn enforce_exec(
     };
 
     let (program, args) = command.split_first().expect("clap requires >=1 arg");
-    let mut cmd = match spawn::hardened_command(program, args, Some(join)) {
+    let cmd_res = if plan.is_wire_scope() {
+        spawn::hardened_wire_command(program, args, Some(join))
+    } else {
+        spawn::hardened_command(program, args, Some(join))
+    };
+    let mut cmd = match cmd_res {
         Ok(c) => c,
         Err(spawn::SpawnError::PrivilegedTarget(t)) => {
             eprintln!("refusing to sandbox privileged target: {t}");

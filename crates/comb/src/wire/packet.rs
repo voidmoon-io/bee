@@ -26,7 +26,11 @@ pub(super) struct PacketSocket {
 
 impl PacketSocket {
     /// A packet socket bound to one interface of the namespace this process is in.
-    pub(super) fn open(ifindex: u32) -> io::Result<Self> {
+    ///
+    /// Resolves `iface` via `SIOCGIFINDEX` on the packet socket itself so the worker never has
+    /// to open an `AF_INET` or `AF_UNIX` `SOCK_DGRAM` helper socket (which a Wire BPF-LSM scope's
+    /// `socket_create` hook denies, ADR 0005 Decision 3).
+    pub(super) fn open_by_name(iface: &str) -> io::Result<Self> {
         // Protocol 0: the socket receives nothing until it is bound, so no frame from another
         // interface is ever queued on it.
         // SAFETY: `socket` takes three integers.
@@ -34,10 +38,34 @@ impl PacketSocket {
         check(fd)?;
         // SAFETY: `fd` was just returned by `socket` and nothing else owns it.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let name = iface.as_bytes();
+        if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid interface name",
+            ));
+        }
+        // SAFETY: `libc::ifreq` is a C POD union where all-zero is a valid initial state.
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, &b) in ifr.ifr_name.iter_mut().zip(name) {
+            *dst = b as libc::c_char;
+        }
+        // SAFETY: `fd` is a live socket descriptor and `ifr` is a valid `libc::ifreq` pointer.
+        check(unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFINDEX, &mut ifr) })?;
+        // SAFETY: `SIOCGIFINDEX` populates the `ifr_ifindex` field of the union on success.
+        let ifindex = unsafe { ifr.ifr_ifru.ifru_ifindex };
+        if ifindex <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("interface {iface} returned non-positive ifindex {ifindex}"),
+            ));
+        }
+
         let addr = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as libc::c_ushort,
             sll_protocol: (libc::ETH_P_ALL as u16).to_be(),
-            sll_ifindex: ifindex as libc::c_int,
+            sll_ifindex: ifindex,
             sll_hatype: 0,
             sll_pkttype: 0,
             sll_halen: 0,

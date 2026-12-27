@@ -66,16 +66,31 @@ pub fn pre_exec_hardening() -> io::Result<()> {
 /// permitted by the kernel, so a failure there is real and fails the spawn closed.
 #[cfg(target_os = "linux")]
 pub fn drop_privileges() -> io::Result<()> {
+    drop_privileges_with_extra(None)
+}
+
+/// Like [`drop_privileges`], but also retains `CAP_NET_RAW` (13) in the bounding set for a Wire
+/// worker scope whose raw-socket surface is constrained by the Wire BPF-LSM hooks and lab netns
+/// (ADR 0005 Decisions 2–3).
+#[cfg(target_os = "linux")]
+pub fn drop_privileges_wire() -> io::Result<()> {
+    const CAP_NET_RAW: i32 = 13;
+    drop_privileges_with_extra(Some(CAP_NET_RAW))
+}
+
+#[cfg(target_os = "linux")]
+fn drop_privileges_with_extra(extra_cap: Option<i32>) -> io::Result<()> {
     // 1. No exec may ever gain privilege from here on. Always permitted; a failure is real.
     // SAFETY: PR_SET_NO_NEW_PRIVS takes one integer argument; the rest are ignored.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    // 2. Empty the bounding set except for the DAC pair. Walk past the kernel's CAP_LAST_CAP and let
-    // the surplus fail with EINVAL rather than read /proc to find the limit (not fork-safe).
+    // 2. Empty the bounding set except for the DAC pair (and `extra_cap` if requested). Walk past
+    // the kernel's CAP_LAST_CAP and let the surplus fail with EINVAL rather than read /proc to
+    // find the limit (not fork-safe).
     for cap in 0..=63 {
-        if KEEP_CAPS.contains(&cap) {
+        if KEEP_CAPS.contains(&cap) || extra_cap == Some(cap) {
             continue;
         }
         // SAFETY: PR_CAPBSET_DROP takes one integer argument; out-of-range values return EINVAL.
@@ -86,6 +101,11 @@ pub fn drop_privileges() -> io::Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn drop_privileges() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drop_privileges_wire() -> io::Result<()> {
     Ok(())
 }
 

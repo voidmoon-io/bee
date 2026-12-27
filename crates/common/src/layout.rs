@@ -108,6 +108,16 @@ pub struct NetKey {
     pub addr: [u8; 16],
 }
 
+/// Key for the Wire allowed interface-index map (`WIRE_IFACE`, ADR 0005 Decision 3).
+/// Presence ⇒ `AF_PACKET` `bind`/`sendmsg` on `ifindex` is allowed for `cgroup_id`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireIfaceKey {
+    pub cgroup_id: u64,
+    pub ifindex: u32,
+    pub _pad: u32,
+}
+
 /// Audit record emitted from an LSM hook to the `AUDIT_RB` ring buffer. Fixed size for the ring.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -140,9 +150,16 @@ pub struct AuditRecord {
 #[cfg(feature = "aya")]
 mod pod {
     use super::*;
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for ScopeMeta {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit fields and no invalid bit patterns.
     unsafe impl aya::Pod for DenyRule {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for DenyList {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for NetKey {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
+    unsafe impl aya::Pod for WireIfaceKey {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for AuditRecord {}
 }

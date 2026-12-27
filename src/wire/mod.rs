@@ -84,6 +84,13 @@ pub enum StoredRun {
         strategy: String,
         run: comb::wire::run::StrategyRun,
     },
+    #[cfg(target_os = "linux")]
+    Diff {
+        labs: Vec<String>,
+        case_id: String,
+        diff: comb::wire::diff::DiffResult,
+        runs: Vec<(String, comb::wire::run::CaseRun)>,
+    },
 }
 
 impl StoredRun {
@@ -91,6 +98,7 @@ impl StoredRun {
     pub fn lab(&self) -> &str {
         match self {
             StoredRun::Case { lab, .. } | StoredRun::Strategy { lab, .. } => lab,
+            StoredRun::Diff { .. } => "diff",
         }
     }
 }
@@ -469,6 +477,32 @@ impl WireRuntime {
                 let bytes = encode_batch_run(&lab, &iface, &|id| self.get_case(id), &run.batch);
                 Ok((lab, sections, packets, bytes))
             }
+            StoredRun::Diff { case_id, runs, .. } => {
+                if let Some(want) = filter_case {
+                    if want != case_id {
+                        return Err(WireError::Invalid(format!(
+                            "case `{want}` not found in `{run_id}`"
+                        )));
+                    }
+                }
+                let case = self.get_case(&case_id);
+                let mut bytes = Vec::new();
+                let mut packets = 0usize;
+                for (lab_name, run) in &runs {
+                    let iface = comb::wire::profile::LabProfile::named(lab_name)
+                        .map(|p| p.sender.iface)
+                        .unwrap_or_else(|| "lab0".into());
+                    packets += run.frames.len();
+                    comb::wire::pcapng::write_case_section(
+                        &mut bytes,
+                        lab_name,
+                        &iface,
+                        case.as_ref(),
+                        run,
+                    );
+                }
+                Ok(("diff".into(), runs.len(), packets, bytes))
+            }
         }
     }
 
@@ -585,6 +619,66 @@ impl WireRuntime {
                 Err(map_run_error(e))
             }
         }
+    }
+
+    /// Send one `Case` to two or more allowed labs and compare their responses (synthesis #15).
+    #[cfg(target_os = "linux")]
+    pub async fn diff_case(
+        &self,
+        lab_names: &[String],
+        case: &Case,
+        window: Duration,
+    ) -> Result<(String, comb::wire::diff::DiffResult), WireError> {
+        if lab_names.len() < 2 || lab_names.len() > 8 {
+            return Err(WireError::Invalid(
+                "net_diff requires between 2 and 8 distinct labs".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for lab in lab_names {
+            if !seen.insert(lab.as_str()) {
+                return Err(WireError::Invalid(format!(
+                    "duplicate lab `{lab}` in net_diff"
+                )));
+            }
+            self.check_lab_allowed(lab)?;
+        }
+        let max_frames = self.inner.policy.max_frames_per_run as usize;
+        let send_count = case
+            .steps
+            .iter()
+            .filter(|s| matches!(s, comb_wire::Step::Send(_)))
+            .count();
+        let total_planned = send_count.saturating_mul(lab_names.len());
+        if total_planned > max_frames {
+            return Err(WireError::OutOfScope {
+                limit: "max_frames_per_run".into(),
+                detail: format!(
+                    "differential run would send {total_planned} frames across {} labs; \
+                     [policy.wire] max_frames_per_run is {max_frames}",
+                    lab_names.len()
+                ),
+            });
+        }
+
+        let mut per_lab: Vec<(String, comb::wire::run::CaseRun)> =
+            Vec::with_capacity(lab_names.len());
+        for lab_name in lab_names {
+            let (_sub_run_id, run) = self.send_case(lab_name, case, window).await?;
+            per_lab.push((lab_name.clone(), run));
+        }
+        let case_id = per_lab
+            .first()
+            .map(|(_, r)| r.outcome.case.clone())
+            .unwrap_or_else(|| case.id.clone());
+        let diff = comb::wire::diff::compare_runs(&case_id, &per_lab);
+        let run_id = self.store_run(StoredRun::Diff {
+            labs: lab_names.to_vec(),
+            case_id,
+            diff: diff.clone(),
+            runs: per_lab,
+        });
+        Ok((run_id, diff))
     }
 
     /// Expand and run a named strategy over `seed` on an allowed lab under `[policy.wire]` bounds.
@@ -848,6 +942,9 @@ fn map_lab_error(e: comb::wire::lab::LabError) -> WireError {
         LabError::UnknownProfile(name) => {
             WireError::Invalid(format!("unknown lab profile `{name}`"))
         }
+        LabError::QemuRequiresRunner(name) => WireError::Unavailable(format!(
+            "lab profile `{name}` is a QEMU kernel-oracle lab and requires configured QEMU kernel/rootfs artifacts"
+        )),
         LabError::Limit(msg) => WireError::OutOfScope {
             limit: "lab".into(),
             detail: msg,
@@ -878,5 +975,9 @@ fn map_run_error(e: comb::wire::run::RunError) -> WireError {
                  kernel (set host_kernel_strategies = true in [policy.wire] to allow)"
             ),
         },
+        RunError::GuestActionsUnsupported { lab } => WireError::Unavailable(format!(
+            "case contains typed guest actions, which lab `{lab}` does not support \
+             (requires a QEMU lab with a guest agent)"
+        )),
     }
 }

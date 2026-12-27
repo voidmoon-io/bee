@@ -758,7 +758,9 @@ fn verify_catches_a_changed_replay() {
 fn the_id_follows_the_content() {
     let a = sample_case().compute_id();
     let mut other = sample_case();
-    let comb_wire::Step::Send(s) = &mut other.steps[0];
+    let comb_wire::Step::Send(s) = &mut other.steps[0] else {
+        panic!("expected send step");
+    };
     s.delay_us = 251;
     assert_ne!(a, other.compute_id());
     assert_eq!(a, sample_case().compute_id());
@@ -1471,7 +1473,9 @@ fn option_storm_fills_the_header() {
     // (MSS, SACK permitted, timestamps, window scale) repeated.
     assert_eq!(exp.cases.len(), 6);
     for case in &exp.cases {
-        let comb_wire::Step::Send(send) = &case.steps[0];
+        let comb_wire::Step::Send(send) = &case.steps[0] else {
+            panic!("expected send step");
+        };
         let path = send.ops[0].op.path().to_string();
         let p = dissect(&case.frames[0].0);
         let opts = p.field(&path).unwrap().value.as_options().unwrap();
@@ -1573,7 +1577,9 @@ fn wrong_field_strategy_keeps_steering_fields() {
         let seed = Seed::new("ethernet", &frame(name));
         let exp = expand(&r, "checksum_valid_but_wrong_field", &seed, 3, usize::MAX).unwrap();
         for case in &exp.cases {
-            let comb_wire::Step::Send(send) = &case.steps[0];
+            let comb_wire::Step::Send(send) = &case.steps[0] else {
+                panic!("expected send step");
+            };
             let path = send.ops[0].op.path();
             let field = path.split_once('.').map_or(path, |(_, f)| f);
             assert!(

@@ -101,6 +101,85 @@ impl Seed {
 pub enum Step {
     /// Build one frame from a seed and send it.
     Send(Send),
+    /// A typed, fixed-vocabulary guest-side setup action executed by a lab guest agent
+    /// (ADR 0005 Decision 6: double-sided fuzzing, never a shell command).
+    Guest(GuestAction),
+}
+
+/// Transport protocol for typed guest socket / conntrack actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestProto {
+    Tcp,
+    Udp,
+}
+
+/// Fixed allowlist of `setsockopt` knobs a guest agent may configure on a lab socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestSockOpt {
+    ReuseAddr,
+    IpTtl,
+    TcpNoDelay,
+    TcpFastOpen,
+    RcvBuf,
+    SndBuf,
+    IpFreebind,
+    Ipv6V6Only,
+}
+
+/// Fixed allowlist of netfilter conntrack helpers a guest agent may bind to a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConntrackHelperKind {
+    Ftp,
+    Tftp,
+    Sip,
+    Pptp,
+    H323,
+    NetbiosNs,
+}
+
+/// Fixed allowlist of NIC offload toggles on the lab target interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffloadFeature {
+    Gro,
+    Gso,
+    Tso,
+    TxChecksum,
+    RxChecksum,
+}
+
+/// Fixed typed vocabulary of guest-side setup actions (ADR 0005 Decision 6). Never a shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuestAction {
+    /// Open and bind/listen on a socket on the target lab interface.
+    Listen {
+        proto: GuestProto,
+        port: u16,
+        #[serde(default)]
+        ipv6: bool,
+    },
+    /// Configure a typed socket option on an open lab socket.
+    SetSockOpt {
+        proto: GuestProto,
+        port: u16,
+        option: GuestSockOpt,
+        value: i32,
+    },
+    /// Attach a named netfilter conntrack helper rule on a fixed port.
+    ConntrackHelper {
+        helper: ConntrackHelperKind,
+        proto: GuestProto,
+        port: u16,
+    },
+    /// Toggle a target interface offload feature (GRO/GSO/TSO/checksums).
+    ToggleOffload {
+        feature: OffloadFeature,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -199,6 +278,8 @@ pub enum CaseError {
     },
     #[error("replay differs from the recorded frames at frame {0}")]
     Mismatch(usize),
+    #[error("step {step}: invalid guest action: {detail}")]
+    GuestAction { step: usize, detail: String },
 }
 
 impl Case {
@@ -225,6 +306,17 @@ impl Case {
         self
     }
 
+    /// Add a typed guest-side setup step (ADR 0005 Decision 6).
+    pub fn guest(mut self, action: GuestAction) -> Self {
+        self.steps.push(Step::Guest(action));
+        self
+    }
+
+    /// True if any step in this Case requires a lab guest agent.
+    pub fn has_guest_actions(&self) -> bool {
+        self.steps.iter().any(|s| matches!(s, Step::Guest(_)))
+    }
+
     fn validate(&self) -> Result<(), CaseError> {
         if self.schema != CASE_SCHEMA {
             return Err(CaseError::Schema(self.schema.clone()));
@@ -235,11 +327,23 @@ impl Case {
                 self.steps.len()
             )));
         }
+        for (si, step) in self.steps.iter().enumerate() {
+            if let Step::Guest(
+                GuestAction::Listen { port: 0, .. }
+                | GuestAction::SetSockOpt { port: 0, .. }
+                | GuestAction::ConntrackHelper { port: 0, .. },
+            ) = step
+            {
+                return Err(CaseError::GuestAction {
+                    step: si,
+                    detail: "port must be greater than zero".into(),
+                });
+            }
+        }
         Ok(())
     }
 
-    fn packet_for(&self, reg: &Registry, si: usize, step: &Step) -> Result<Packet, CaseError> {
-        let Step::Send(send) = step;
+    fn packet_for(&self, reg: &Registry, si: usize, send: &Send) -> Result<Packet, CaseError> {
         let seed = self.seeds.get(send.seed).ok_or(CaseError::NoSeed {
             step: si,
             seed: send.seed,
@@ -277,20 +381,24 @@ impl Case {
     /// The packet each `send` step builds, before fixup.
     pub fn packets(&self, reg: &Registry) -> Result<Vec<Packet>, CaseError> {
         self.validate()?;
-        self.steps
-            .iter()
-            .enumerate()
-            .map(|(si, step)| self.packet_for(reg, si, step))
-            .collect()
+        let mut out = Vec::new();
+        for (si, step) in self.steps.iter().enumerate() {
+            if let Step::Send(send) = step {
+                out.push(self.packet_for(reg, si, send)?);
+            }
+        }
+        Ok(out)
     }
 
-    /// Build every frame the case sends, in order.
+    /// Build every frame the case sends, in order (skipping [`Step::Guest`] setup steps).
     pub fn render(&self, reg: &Registry) -> Result<Vec<Frame>, CaseError> {
         self.validate()?;
         let mut out = Vec::with_capacity(self.steps.len());
         for (si, step) in self.steps.iter().enumerate() {
-            let Step::Send(send) = step;
-            let pkt = self.packet_for(reg, si, step)?;
+            let Step::Send(send) = step else {
+                continue;
+            };
+            let pkt = self.packet_for(reg, si, send)?;
             let bytes =
                 mutate::build(reg, &pkt, self.fixup, "frame").map_err(|error| CaseError::Op {
                     step: si,
@@ -380,4 +488,43 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_guest_steps_seal_verify_and_reject_zero_port() {
+        let reg = Registry::standard();
+        let raw = [0u8; 20];
+        let mut case = Case::new(vec![Seed::new("raw", &raw)])
+            .guest(GuestAction::Listen {
+                proto: GuestProto::Tcp,
+                port: 8080,
+                ipv6: false,
+            })
+            .guest(GuestAction::ToggleOffload {
+                feature: OffloadFeature::Gro,
+                enabled: false,
+            })
+            .send(0, vec![], 0);
+        assert!(case.has_guest_actions());
+        let frames = case.seal(&reg).expect("seal with guest actions");
+        assert_eq!(frames.len(), 1);
+        case.verify(&reg).expect("verify sealed case");
+        let json = serde_json::to_string(&case).unwrap();
+        let parsed: Case = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, case);
+
+        let bad = Case::new(vec![Seed::new("raw", &raw)]).guest(GuestAction::ConntrackHelper {
+            helper: ConntrackHelperKind::Ftp,
+            proto: GuestProto::Tcp,
+            port: 0,
+        });
+        assert!(matches!(
+            bad.render(&reg),
+            Err(CaseError::GuestAction { .. })
+        ));
+    }
 }

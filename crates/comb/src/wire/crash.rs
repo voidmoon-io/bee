@@ -762,14 +762,13 @@ pub async fn minimize_case<O: CrashOracle>(
     for step_idx in 0..best.steps.len() {
         let mut op_idx = match &best.steps[step_idx] {
             Step::Send(s) => s.ops.len(),
+            Step::Guest(_) => 0,
         };
         while op_idx > 0 {
             op_idx -= 1;
             let mut candidate = best.clone();
-            match &mut candidate.steps[step_idx] {
-                Step::Send(s) => {
-                    s.ops.remove(op_idx);
-                }
+            if let Step::Send(s) = &mut candidate.steps[step_idx] {
+                s.ops.remove(op_idx);
             }
             candidate.id.clear();
             if candidate.seal(registry).is_ok() {
@@ -823,6 +822,7 @@ fn count_ops(case: &Case) -> usize {
         .iter()
         .map(|s| match s {
             Step::Send(send) => send.ops.len(),
+            Step::Guest(_) => 0,
         })
         .sum()
 }
@@ -943,6 +943,7 @@ mod tests {
                     .ops
                     .iter()
                     .any(|e| matches!(&e.op, Op::Pin { path, .. } if path == "ipv4.ihl")),
+                Step::Guest(_) => false,
             });
             if !has_trigger {
                 return Ok(None);
@@ -1005,6 +1006,7 @@ mod tests {
                 assert_eq!(s.ops.len(), 1);
                 assert!(matches!(&s.ops[0].op, Op::Pin { path, .. } if path == "ipv4.ihl"));
             }
+            Step::Guest(_) => panic!("expected send step"),
         }
 
         // Reliability: 3/3 on deterministic oracle, 1/3 on flaky (every 3rd) oracle.

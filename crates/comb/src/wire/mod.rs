@@ -19,9 +19,11 @@
 //! callers to refuse kernel-crash strategies on it.
 
 pub mod control;
+pub mod crash;
 pub mod lab;
 mod netlink;
 mod packet;
+pub mod pcapng;
 pub mod profile;
 pub mod run;
 mod sys;

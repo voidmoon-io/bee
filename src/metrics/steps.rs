@@ -81,6 +81,7 @@ pub const CLASS_TABLE: &[(&str, StepClass)] = &[
     ("net_dissect", StepClass::Analysis),
     ("net_build", StepClass::Analysis),
     ("net_run_get", StepClass::Analysis),
+    ("net_crash_triage", StepClass::Analysis),
     ("siem_sources", StepClass::Analysis),
     ("siem_query", StepClass::Analysis),
     ("siem_get", StepClass::Analysis),

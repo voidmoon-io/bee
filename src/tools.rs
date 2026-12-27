@@ -286,6 +286,7 @@ pub const NET_TOOLS: &[&str] = &[
     "net_send",
     "net_fuzz",
     "net_run_get",
+    "net_crash_triage",
 ];
 
 /// Every tool name the harness knows how to build. A scenario may only list names from this set

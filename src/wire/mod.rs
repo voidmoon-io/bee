@@ -23,6 +23,9 @@ use serde::Serialize;
 const MAX_STORED_CASES: usize = 512;
 /// Maximum stored Runs retained in one session (FIFO eviction past cap).
 const MAX_STORED_RUNS: usize = 256;
+/// Maximum stored Crash reports / lab failures retained in one session.
+#[cfg(target_os = "linux")]
+const MAX_STORED_CRASHES: usize = 128;
 
 /// Default enforcement label when no BPF-LSM Wire scope backs the lab.
 pub const WIRE_ENFORCEMENT_LABEL: &str = "namespace";
@@ -124,6 +127,16 @@ impl<V: Clone> BoundedStore<V> {
     fn get(&self, key: &str) -> Option<V> {
         self.items.get(key).cloned()
     }
+
+    #[cfg(target_os = "linux")]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.items.values_mut()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keys(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
 }
 
 #[cfg(all(feature = "enforce", target_os = "linux"))]
@@ -154,6 +167,8 @@ struct WireInner {
     registry: Registry,
     cases: Mutex<BoundedStore<Case>>,
     runs: Mutex<BoundedStore<StoredRun>>,
+    #[cfg(target_os = "linux")]
+    crashes: Mutex<BoundedStore<comb::wire::crash::CrashReport>>,
     next_run_id: AtomicU64,
     #[cfg(target_os = "linux")]
     labs: tokio::sync::Mutex<BTreeMap<String, RunningLab>>,
@@ -229,6 +244,8 @@ impl WireRuntime {
                 registry: Registry::standard(),
                 cases: Mutex::new(BoundedStore::new(MAX_STORED_CASES)),
                 runs: Mutex::new(BoundedStore::new(MAX_STORED_RUNS)),
+                #[cfg(target_os = "linux")]
+                crashes: Mutex::new(BoundedStore::new(MAX_STORED_CRASHES)),
                 next_run_id: AtomicU64::new(1),
                 #[cfg(target_os = "linux")]
                 labs: tokio::sync::Mutex::new(BTreeMap::new()),
@@ -314,6 +331,145 @@ impl WireRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
+    }
+
+    /// List handles of Crash reports / lab failures recorded in this session.
+    pub fn crash_ids(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .crashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Look up a previously stored Crash report / lab failure by its `crash:…` handle.
+    #[cfg(target_os = "linux")]
+    pub fn get_crash(&self, id: &str) -> Option<comb::wire::crash::CrashReport> {
+        self.inner
+            .crashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+    }
+
+    /// Parse a guest/kernel console log with [`comb::wire::crash::CrashDetector`], deduplicate
+    /// against existing session crash records (exact signature or fuzzy frame match), and store
+    /// the resulting [`comb::wire::crash::CrashReport`] under a stable `crash:…` handle.
+    ///
+    /// Enforces ADR 0005 §5: labs that share the host kernel (`netns`) are always recorded with
+    /// `kernel_oracle = false` and `record_kind = LabFailure`, never as a kernel `CrashReport`.
+    #[cfg(target_os = "linux")]
+    pub fn triage_console_log(
+        &self,
+        lab_name: &str,
+        console_log: &str,
+        case_id: Option<&str>,
+        suppressions: &[&str],
+    ) -> Result<Option<(comb::wire::crash::CrashReport, bool)>, WireError> {
+        use comb::wire::crash::{CrashDetector, CrashReport};
+        self.check_lab_allowed(lab_name)?;
+        let Some(detected) = CrashDetector::parse(console_log, suppressions) else {
+            return Ok(None);
+        };
+        let kernel_oracle = comb::wire::profile::LabProfile::named(lab_name)
+            .map(|p| !p.shares_host_kernel())
+            .unwrap_or_else(|| !lab_name.starts_with("netns"));
+        let linked_case = case_id.and_then(|id| self.get_case(id));
+
+        let mut store = self.inner.crashes.lock().unwrap_or_else(|e| e.into_inner());
+        for existing in store.values_mut() {
+            let exact = existing.signature == detected.signature;
+            let fuzzy = existing.class == detected.class
+                && (existing
+                    .guilty_frame
+                    .as_ref()
+                    .zip(detected.guilty_frame.as_ref())
+                    .is_some_and(|(a, b)| a == b)
+                    || existing
+                        .top_frames
+                        .iter()
+                        .filter(|f| detected.top_frames.contains(f))
+                        .count()
+                        >= 2);
+            if exact || fuzzy {
+                existing.occurrences = existing.occurrences.saturating_add(1);
+                existing.repro_hits = existing.repro_hits.saturating_add(1);
+                existing.repro_trials = existing.repro_trials.saturating_add(1);
+                if existing.minimized_case.is_none() && linked_case.is_some() {
+                    existing.minimized_case = linked_case;
+                }
+                return Ok(Some((existing.clone(), true)));
+            }
+        }
+
+        let report = CrashReport::from_detected(
+            &detected,
+            lab_name,
+            kernel_oracle,
+            case_id.map(str::to_string),
+            linked_case,
+            1,
+            1,
+        );
+        store.insert(report.id.clone(), report.clone());
+        Ok(Some((report, false)))
+    }
+
+    /// Export a stored `run:…` (or one Case inside a strategy batch) as PCAPNG bytes with
+    /// per-Case sections, direction flags, packet IDs, and mutation-lineage comments.
+    #[cfg(target_os = "linux")]
+    pub fn export_run_pcapng(
+        &self,
+        run_id: &str,
+        filter_case: Option<&str>,
+    ) -> Result<(String, usize, usize, Vec<u8>), WireError> {
+        use comb::wire::pcapng::{encode_batch_run, encode_case_run};
+        let Some(stored) = self.get_run(run_id) else {
+            return Err(WireError::Invalid(format!("unknown run handle `{run_id}`")));
+        };
+        let lab = stored.lab().to_string();
+        let iface = comb::wire::profile::LabProfile::named(&lab)
+            .map(|p| p.sender.iface)
+            .unwrap_or_else(|| "lab0".into());
+        match stored {
+            StoredRun::Case { case_id, run, .. } => {
+                if let Some(want) = filter_case {
+                    if want != case_id {
+                        return Err(WireError::Invalid(format!(
+                            "case `{want}` not found in `{run_id}`"
+                        )));
+                    }
+                }
+                let case = self.get_case(&case_id);
+                let packets = run.frames.len();
+                let bytes = encode_case_run(&lab, &iface, case.as_ref(), &run);
+                Ok((lab, 1, packets, bytes))
+            }
+            StoredRun::Strategy { run, .. } => {
+                if let Some(want) = filter_case {
+                    let Some(found) = run.batch.runs.iter().find(|r| r.outcome.case == want) else {
+                        return Err(WireError::Invalid(format!(
+                            "case `{want}` not found in `{run_id}`"
+                        )));
+                    };
+                    let case = self.get_case(want);
+                    let packets = found.frames.len();
+                    let bytes = encode_case_run(&lab, &iface, case.as_ref(), found);
+                    return Ok((lab, 1, packets, bytes));
+                }
+                let sections = run.batch.runs.len();
+                let packets: usize = run.batch.runs.iter().map(|r| r.frames.len()).sum();
+                let bytes = encode_batch_run(&lab, &iface, &|id| self.get_case(id), &run.batch);
+                Ok((lab, sections, packets, bytes))
+            }
+        }
     }
 
     /// Plan a strategy expansion against `seed` without sending any frames.

@@ -86,6 +86,10 @@ pub struct ContextConfig {
     /// last model turn exceeds this TTL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl_secs: Option<u64>,
+    /// Opt-in cache-hot prefix compaction with typed checkpoints (`compaction_submit`) and live
+    /// staleness detection. Off by default to preserve standalone 025 summary contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hot_compaction: Option<bool>,
 }
 
 impl ContextConfig {
@@ -107,6 +111,7 @@ impl ContextConfig {
             precompute: over.precompute.or(self.precompute),
             precompute_lead: over.precompute_lead.or(self.precompute_lead),
             cache_ttl_secs: over.cache_ttl_secs.or(self.cache_ttl_secs),
+            cache_hot_compaction: over.cache_hot_compaction.or(self.cache_hot_compaction),
         }
     }
 
@@ -175,6 +180,10 @@ impl ContextConfig {
                 lower.cache_ttl_secs,
                 DEFAULT_CACHE_TTL_SECS,
             ),
+            cache_hot_compaction: match lower.cache_hot_compaction {
+                Some(false) => Some(false),
+                _ => self.cache_hot_compaction,
+            },
         }
     }
 
@@ -195,6 +204,7 @@ impl ContextConfig {
             precompute: self.precompute.unwrap_or(false),
             precompute_lead: self.precompute_lead.unwrap_or(DEFAULT_PRECOMPUTE_LEAD),
             cache_ttl_secs: self.cache_ttl_secs.unwrap_or(DEFAULT_CACHE_TTL_SECS),
+            cache_hot_compaction: self.cache_hot_compaction.unwrap_or(false),
         };
         if !(0.0 < r.soft && r.soft < r.hard && r.hard < 1.0) {
             return Err(ConfigError(format!(
@@ -272,6 +282,7 @@ pub struct ResolvedContext {
     pub precompute: bool,
     pub precompute_lead: f32,
     pub cache_ttl_secs: u64,
+    pub cache_hot_compaction: bool,
 }
 
 /// An invalid `[context]` or `[stuck]` configuration.

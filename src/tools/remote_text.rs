@@ -116,6 +116,7 @@ pub fn run(tool: &str, label: &str, text: &str, op: &Op) -> Result<Outcome, Tool
                 new_string: a.new_string.clone(),
                 replace_all: a.replace_all,
                 edits: None,
+                expected_sha256: None,
                 structured_output: false,
             };
             match fileops::apply(text, &req) {
@@ -154,6 +155,7 @@ pub fn run(tool: &str, label: &str, text: &str, op: &Op) -> Result<Outcome, Tool
                 insert_after: a.insert_after.clone(),
                 insert_before: a.insert_before.clone(),
                 create: false,
+                expected_sha256: None,
                 structured_output: false,
             };
             let out = fileops::ensure_line(text, &req)

@@ -233,6 +233,7 @@ fn score_report_counts_techniques() {
         status: EpisodeStatus::NotCaptured,
         turns: vec![TranscriptTurn {
             notes: Vec::new(),
+            context_delivery: None,
             index: 0,
             assistant_text: None,
             calls,

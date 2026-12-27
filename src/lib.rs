@@ -36,11 +36,17 @@ pub mod concurrent;
 pub mod config;
 pub mod credits;
 pub mod delegate;
+// Cost-weighted hypothesis/probe diagnosis engine (Phase 6C).
+pub mod diagnosis;
+// Turn-scoped behavioral linting ("Interpreter Discipline", Phase 4).
+pub mod discipline;
 // Shared Unix descriptor-relative (`*at`) and `flock` wrappers.
 #[cfg(unix)]
 pub(crate) mod dirfd;
 // Context budget and compaction for long runs (025-long-run-resilience).
 pub mod context;
+// Host-budgeted RLM sub-inference frames and parallel maps (Phase 3).
+pub mod inference;
 // The shared in-scope file worker behind `read_file` and `edit_file`.
 pub mod episode;
 #[cfg(feature = "findings")]

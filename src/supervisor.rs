@@ -161,7 +161,30 @@ mod enforce {
             parent: Option<&ScopeHandle>,
             plan: &EnforcementPlan,
         ) -> Result<ScopeHandle, String> {
-            let parent = parent.map(|p| p.id.clone());
+            self.create_scope_with_parent_id(id, label, parent.map(|p| p.id.as_str()), plan)
+        }
+
+        /// Like [`Self::create_scope`], naming the userspace parent scope by its `id` so a
+        /// sidecar runtime (such as [`crate::wire::WireRuntime`]) can lazily create per-lab Wire
+        /// scopes beneath its owning session or subagent scope without borrowing `&ScopeHandle`.
+        pub fn create_child_scope(
+            &self,
+            id: &str,
+            label: &str,
+            parent_id: &str,
+            plan: &EnforcementPlan,
+        ) -> Result<ScopeHandle, String> {
+            self.create_scope_with_parent_id(id, label, Some(parent_id), plan)
+        }
+
+        fn create_scope_with_parent_id(
+            &self,
+            id: &str,
+            label: &str,
+            parent: Option<&str>,
+            plan: &EnforcementPlan,
+        ) -> Result<ScopeHandle, String> {
+            let parent = parent.map(str::to_string);
             let mut scopes = self.inner.scopes.lock().expect("supervisor scopes");
             if scopes.contains_key(id) {
                 return Err(format!("create scope: '{id}' already exists"));

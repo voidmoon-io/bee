@@ -285,6 +285,10 @@ pub struct AgentRequires {
     /// `host:port` destinations, as in a policy's `network.allow` — a subset of the parent's.
     #[serde(default)]
     pub net: Option<Vec<String>>,
+    /// Attenuated `[policy.wire]` lab scope — a subset of the parent's (ADR 0005 §4). Omitting
+    /// `wire` narrows the subagent to zero raw-packet lab access.
+    #[serde(default)]
+    pub wire: Option<bee_core::WirePolicy>,
 }
 
 /// An operator-authored, delegable agent (018): a `SKILL.md` with `kind: agent`. The model can name
@@ -368,6 +372,7 @@ impl Agent {
             }
             policy.exec.allow = r.exec.clone().unwrap_or_default();
             policy.network.allow = r.net.clone().unwrap_or_default();
+            policy.wire = r.wire.clone();
         }
         policy
     }
@@ -740,6 +745,7 @@ impl SkillRegistry {
                 filesystem: explore_fs,
                 exec: None,
                 net: None,
+                wire: None,
             }),
             dir: PathBuf::new(),
             skill_md: PathBuf::new(),
@@ -788,6 +794,7 @@ impl SkillRegistry {
                 filesystem: general_fs,
                 exec: None,
                 net: None,
+                wire: None,
             }),
             dir: PathBuf::new(),
             skill_md: PathBuf::new(),
@@ -1323,6 +1330,12 @@ fn load_as_agent(
                     "requires.filesystem '{path}' is '{access}' (expected read, write or deny)"
                 ));
             }
+        }
+        if let Some(w) = &r.wire {
+            for lab in &w.labs {
+                reject_controls("requires.wire.labs entry", lab)?;
+            }
+            w.validate().map_err(|e| format!("requires.wire: {e}"))?;
         }
         // An empty list would read as "none", but a child policy that states no rule for a
         // dimension inherits the parent's — and bee cannot yet install "no destinations" or "no

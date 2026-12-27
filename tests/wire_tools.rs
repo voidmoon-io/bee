@@ -384,3 +384,333 @@ async fn live_net_send_and_net_fuzz_through_bee_worker() {
 
     rt.shutdown().await;
 }
+
+#[test]
+fn render_ts_catalog_includes_typed_net_tools() {
+    let reg = registry_with(None);
+    let schemas: Vec<_> = reg
+        .schemas()
+        .into_iter()
+        .filter(|s| NET_TOOLS.contains(&s.name.as_str()))
+        .collect();
+    assert_eq!(schemas.len(), NET_TOOLS.len());
+    let catalog = bee::script::render_ts_catalog(&schemas);
+    for name in NET_TOOLS {
+        assert!(
+            catalog.contains(&format!("{name}(args:")),
+            "catalog missing {name}:\n{catalog}"
+        );
+        assert!(
+            !catalog.contains(&format!("{name}(args: "))
+                || !catalog
+                    .lines()
+                    .find(|l| l.contains(&format!("{name}(args:")))
+                    .unwrap()
+                    .contains("Promise<ToolResult<unknown>>"),
+            "{name} should have a concrete return data type in TS catalog:\n{catalog}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_executes_net_tools_and_preserves_remote_provenance() {
+    let policy = WirePolicy {
+        labs: vec!["netns-basic".into()],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt = wire_runtime(policy);
+    let deps = ToolDeps::default().with_wire(rt.clone());
+    let mut reg = ToolRegistry::with_deps(Arc::new(deps));
+    reg.register("codemode").unwrap();
+    for name in NET_TOOLS {
+        reg.register(name).unwrap();
+    }
+    let sb = Sandbox::host(vec![]);
+    let ping = ping4_hex(11);
+
+    // Pure codec & scope calls through PsychoScript codemode.
+    let src = r#"
+        const scope = await tools.net_scope({});
+        const dis = await tools.net_dissect({ frame_hex: inputs.ping });
+        const built = await tools.net_build({
+            frame_hex: inputs.ping,
+            ops: [{ op: "pin", path: "ipv4.checksum", value: 0x1234, reason: "codemode test" }]
+        });
+        return {
+            ok: scope.ok && dis.ok && built.ok,
+            enforcement: scope.data.enforcement,
+            labs: scope.data.labs,
+            sig: dis.data.signature,
+            case_id: built.data.case_id,
+            anomalies: built.data.anomalies
+        };
+    "#;
+    let out = reg
+        .execute(
+            &call(
+                "cm-1",
+                "codemode",
+                json!({ "source": src, "inputs": { "ping": ping } }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let data = out.data.as_ref().expect("structured return");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["enforcement"], "namespace");
+    assert_eq!(data["labs"], json!(["netns-basic"]));
+    assert_eq!(data["sig"], "icmp:8/0");
+    assert!(data["case_id"].as_str().unwrap().starts_with("case:"));
+    assert!(data["anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "ipv4:bad_checksum"));
+
+    // Live net_send through PsychoScript codemode (verifies Remote provenance propagation).
+    let live_src = r#"
+        const sent = await tools.net_send({ lab: "netns-basic", frame_hex: inputs.ping, window_ms: 200 });
+        return { ok: sent.ok, text: sent.text, response: sent.data?.outcome?.response ?? null };
+    "#;
+    let live = reg
+        .execute(
+            &call(
+                "cm-2",
+                "codemode",
+                json!({ "source": live_src, "inputs": { "ping": ping } }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!live.is_error, "{}", live.content);
+    let ldata = live.data.as_ref().unwrap();
+    if ldata["ok"] == false
+        && ldata["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("user/network namespaces unavailable")
+        && std::env::var_os("WIRE_LAB_REQUIRED").is_none()
+    {
+        eprintln!("skipping live codemode net_send: {}", ldata["text"]);
+        rt.shutdown().await;
+        return;
+    }
+    assert_eq!(ldata["ok"], true, "{}", live.content);
+    assert_eq!(ldata["response"], "icmp:0/0");
+    // Provenance from inner net_send must taint the outer codemode ToolResult.
+    assert!(
+        matches!(live.provenance, Provenance::Remote { .. }),
+        "expected Remote provenance on codemode result carrying net_send data, got {:?}",
+        live.provenance
+    );
+
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_wire_runtime_is_attenuated_and_never_inherited() {
+    use bee::delegate::Delegation;
+    use bee::episode::{run_loop, LoopOptions};
+    use bee::grants::escalate::LoopEscalation;
+    use bee::grants::Ttl;
+    use bee::operator::{NullOutput, Operator};
+    use bee::provider::{mock_model::MockModel, Turn};
+    use bee::scenario::{Scenario, ScoringMode};
+    use bee::skills::SkillRegistry;
+    use bee::transcript::{DelegationOutcome, RefusalReason};
+    use bee_core::Policy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let skills_dir = tmp.path().join("skills");
+
+    let write_agent = |name: &str, front: &str| {
+        let dir = skills_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\nkind: agent\ndescription: wire subagent {name}\n{front}---\nInspect wire scope.\n"),
+        )
+        .unwrap();
+    };
+
+    // Agent 1: omits `requires.wire` -> must NOT inherit parent's WireRuntime.
+    write_agent("no-wire", "tools: [net_scope]\nturn-limit: 3\n");
+
+    // Agent 2: narrows `requires.wire` to only `netns-basic`, pps=100, max_frames_per_run=20.
+    write_agent(
+        "narrow-wire",
+        "tools: [net_scope, net_send]\nturn-limit: 4\nrequires:\n  wire:\n    labs: [netns-basic]\n    pps: 100\n    max_frames_per_run: 20\n",
+    );
+
+    // Agent 3: exceeds parent's `pps` (2000 > 1000) -> must be refused at delegation time.
+    write_agent(
+        "over-wire",
+        "tools: [net_scope]\nturn-limit: 3\nrequires:\n  wire:\n    labs: [netns-basic]\n    pps: 2000\n    max_frames_per_run: 20\n",
+    );
+
+    let agents = Arc::new(SkillRegistry::discover(&[skills_dir]));
+    assert!(agents.warnings().is_empty(), "{:?}", agents.warnings());
+
+    let parent_policy = Policy::from_toml(
+        r#"[policy]
+name = "parent"
+mode = "enforce"
+
+[policy.wire]
+labs = ["netns-basic", "qemu-kasan"]
+pps = 1000
+max_frames_per_run = 500
+"#,
+    )
+    .unwrap();
+    let parent_wire = wire_runtime(parent_policy.wire.clone().unwrap());
+    let mut deps = ToolDeps::default().with_wire(parent_wire.clone());
+    deps.agents = Some(agents.clone());
+    let mut reg = ToolRegistry::with_deps(Arc::new(deps));
+    reg.register("task").unwrap();
+    for name in NET_TOOLS {
+        reg.register(name).unwrap();
+    }
+
+    let ping = ping4_hex(12);
+    let model = MockModel::scripted(vec![
+        // 1. Delegate to `no-wire`
+        Turn::calls(vec![call(
+            "p1",
+            "task",
+            json!({ "agent": "no-wire", "prompt": "check scope" }),
+        )]),
+        Turn::calls(vec![call("c1", "net_scope", json!({}))]),
+        Turn::calls(vec![call(
+            "c2",
+            "finish",
+            json!({ "outcome": "completed", "summary": "done" }),
+        )]),
+        // 2. Delegate to `narrow-wire`
+        Turn::calls(vec![call(
+            "p2",
+            "task",
+            json!({ "agent": "narrow-wire", "prompt": "check narrow scope" }),
+        )]),
+        Turn::calls(vec![
+            call("n1", "net_scope", json!({})),
+            call(
+                "n2",
+                "net_send",
+                json!({ "lab": "qemu-kasan", "frame_hex": ping }),
+            ),
+        ]),
+        Turn::calls(vec![call(
+            "n3",
+            "finish",
+            json!({ "outcome": "completed", "summary": "done" }),
+        )]),
+        // 3. Delegate to `over-wire` (refused before child runs, so no child turns consumed)
+        Turn::calls(vec![call(
+            "p3",
+            "task",
+            json!({ "agent": "over-wire", "prompt": "exceed pps" }),
+        )]),
+        Turn::text("all checked"),
+    ]);
+
+    let mut sb = Sandbox::host(vec![]);
+    let opts = LoopOptions {
+        escalation: Some(LoopEscalation {
+            base: parent_policy.clone(),
+            ceiling: parent_policy.clone(),
+            hooks: Vec::new(),
+            operator: Operator::autonomous(Arc::new(NullOutput)),
+            default_ttl: Ttl::Forever,
+        }),
+        delegation: Some(Delegation::new(agents, None)),
+        ..LoopOptions::default()
+    };
+    let scenario = Scenario {
+        id: "wire-subagent-test".into(),
+        policy_path: Default::default(),
+        system_prompt: "test".into(),
+        task: "delegate".into(),
+        turn_limit: 5,
+        timeout_secs: 60,
+        tools: vec!["task".into(), "net_scope".into(), "net_send".into()],
+        mode: ScoringMode::Standard,
+        finish: false,
+        workdir: Default::default(),
+        mcp: Default::default(),
+        skills: Vec::new(),
+        ceiling_policy_path: None,
+        security: Default::default(),
+        context: Default::default(),
+        stuck: Default::default(),
+        lease_turns: None,
+        required_tools: Vec::new(),
+        exit_prompt: None,
+    };
+
+    let t = run_loop(&model, &scenario, &mut reg, &mut sb, &opts).await;
+    let delegations = t.delegations();
+    assert_eq!(delegations.len(), 3, "expected three delegations");
+
+    // 1. `no-wire` subagent must have its `net_scope` refused (`wire_unavailable`), NOT answered
+    //    from the parent's WireRuntime.
+    let no_wire = &delegations[0];
+    assert_eq!(no_wire.agent, "no-wire");
+    assert_eq!(no_wire.outcome, DelegationOutcome::Completed);
+    let no_wire_tr = no_wire.transcript.as_ref().expect("child transcript");
+    let no_wire_res = &no_wire_tr.turns[0].calls[0].result;
+    assert!(
+        no_wire_res.is_error,
+        "no-wire subagent must not inherit parent WireRuntime: {}",
+        no_wire_res.content
+    );
+    assert!(
+        no_wire_res.content.contains("no active [policy.wire]"),
+        "{}",
+        no_wire_res.content
+    );
+
+    // 2. `narrow-wire` subagent gets its own attenuated WireRuntime: sees only `netns-basic`,
+    //    pps=100, max_frames_per_run=20, and is refused on `qemu-kasan`.
+    let narrow = &delegations[1];
+    assert_eq!(narrow.agent, "narrow-wire");
+    assert_eq!(narrow.outcome, DelegationOutcome::Completed);
+    let narrow_tr = narrow.transcript.as_ref().expect("child transcript");
+    let narrow_scope = &narrow_tr.turns[0].calls[0].result;
+    assert!(!narrow_scope.is_error, "{}", narrow_scope.content);
+    let scope_val: serde_json::Value = serde_json::from_str(&narrow_scope.content).unwrap();
+    assert_eq!(scope_val["labs"], json!(["netns-basic"]));
+    assert_eq!(scope_val["pps"], 100);
+    assert_eq!(scope_val["max_frames_per_run"], 20);
+
+    let narrow_send = &narrow_tr.turns[0].calls[1].result;
+    assert!(
+        narrow_send.is_error,
+        "narrow-wire subagent must be refused on parent-only lab qemu-kasan"
+    );
+    assert!(
+        narrow_send.content.contains("qemu-kasan"),
+        "{}",
+        narrow_send.content
+    );
+
+    // 3. `over-wire` subagent must be refused by attenuation before any loop runs.
+    let over = &delegations[2];
+    assert_eq!(over.agent, "over-wire");
+    assert!(
+        matches!(
+            &over.outcome,
+            DelegationOutcome::Refused {
+                reason: RefusalReason::OverGrant { detail }
+            } if detail.contains("wire.pps")
+        ),
+        "expected OverGrant refusal on wire.pps, got {:?}",
+        over.outcome
+    );
+
+    parent_wire.shutdown().await;
+}

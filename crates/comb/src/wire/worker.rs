@@ -26,6 +26,20 @@ const DRAIN: Duration = Duration::from_millis(50);
 
 /// `comb wire-worker --session <id> --netns-ino <inode> --iface <name>`.
 pub fn run(session: &str, netns_ino: u64, iface: &str) -> ExitCode {
+    run_with_hook(session, netns_ino, iface, || Ok(()))
+}
+
+/// Like [`run`], running `post_confine` right after `confine()` opens the packet socket and drops
+/// capabilities, and strictly before `serve()` reads its first request from the harness.
+///
+/// Used by `bee wire-worker` to install a no-filesystem Landlock ruleset and the Wire seccomp
+/// profile last (ADR 0005 Decision 2 #4–#5).
+pub fn run_with_hook(
+    session: &str,
+    netns_ino: u64,
+    iface: &str,
+    post_confine: impl FnOnce() -> Result<(), String>,
+) -> ExitCode {
     // First, before anything else opens a descriptor of its own.
     if let Err(e) = sys::close_inherited() {
         eprintln!("wire worker: close inherited descriptors: {e}");
@@ -36,7 +50,10 @@ pub fn run(session: &str, netns_ino: u64, iface: &str) -> ExitCode {
     let harness = stdout.as_fd();
     let mut ctl_out = stdout.lock();
     // Confined before a byte from the harness is read.
-    let (socket, interfaces) = match confine(netns_ino, iface) {
+    let (socket, interfaces) = match confine(netns_ino, iface).and_then(|ready| {
+        post_confine()?;
+        Ok(ready)
+    }) {
         Ok(ready) => ready,
         Err(message) => {
             eprintln!("wire worker: {message}");

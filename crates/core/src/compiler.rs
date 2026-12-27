@@ -555,6 +555,37 @@ impl Policy {
             limits: ResourceLimits::default(),
         }))
     }
+
+    /// Compile the confined kernel scope for `bee wire-worker` (ADR 0005 Decision 3): zero
+    /// ordinary IP egress, zero filesystem writes, reduced filesystem reads (same read-deny rules
+    /// as `proxy_scope_fs`), and exec pinned to `worker_exe`. The caller pairs this with
+    /// `EnforcementPlan::wire_scope(..., &[sender_ifindex])` to grant `FLAG_WIRE_SCOPE` and
+    /// populate `WIRE_IFACE`.
+    ///
+    /// Returns `Ok(None)` when `[policy.wire]` is absent or inactive.
+    pub fn compile_wire_worker_scope(
+        &self,
+        r: &dyn Resolver,
+        worker_exe: &std::path::Path,
+    ) -> Result<Option<CompiledPolicy>, CompileError> {
+        let Some(wire) = self.wire.as_ref().filter(|w| w.is_active()) else {
+            return Ok(None);
+        };
+        wire.validate().map_err(CompileError::InvalidWire)?;
+        Ok(Some(CompiledPolicy {
+            mode: self.mode,
+            fs: proxy_scope_fs(r, worker_exe),
+            exec: vec![CompiledExec::by_path(
+                worker_exe.as_os_str().as_encoded_bytes().to_vec(),
+            )],
+            net: Vec::new(),
+            exfiltration_enabled: false,
+            sensitive: Vec::new(),
+            fs_write_default_deny: true,
+            proxy_loopback_required: false,
+            limits: ResourceLimits::default(),
+        }))
+    }
 }
 
 /// The proxy scope's filesystem rules (research R2).
@@ -1196,5 +1227,61 @@ mod harness_exec_tests {
             tool.exec.is_empty(),
             "a rule here would turn exec enforcement on"
         );
+    }
+
+    #[test]
+    fn compile_wire_worker_scope_pins_binary_and_denies_writes_and_ip_egress() {
+        use crate::policy::{Policy, WirePolicy};
+        struct FakeResolver;
+        impl Resolver for FakeResolver {
+            fn project_root(&self) -> &str {
+                "/work/proj"
+            }
+            fn home(&self) -> &str {
+                "/home/alice"
+            }
+            fn resolve_host(&self, _: &str) -> Result<Vec<std::net::IpAddr>, CompileError> {
+                Ok(Vec::new())
+            }
+            fn resolve_exec(&self, name: &str) -> Result<std::path::PathBuf, CompileError> {
+                Ok(std::path::PathBuf::from(name))
+            }
+            fn resolve_exec_identity(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<ExecIdentity, CompileError> {
+                Ok(ExecIdentity { dev: 0, ino: 0 })
+            }
+        }
+        let mut p = Policy::from_toml("[policy]\nname = \"w\"\nmode = \"enforce\"\n").unwrap();
+        let exe = std::path::Path::new("/work/proj/target/release/bee");
+        assert!(p
+            .compile_wire_worker_scope(&FakeResolver, exe)
+            .unwrap()
+            .is_none());
+
+        p.wire = Some(WirePolicy {
+            labs: vec!["netns-basic".into()],
+            pps: 1000,
+            max_frames_per_run: 100,
+            dos_probes: false,
+            host_kernel_strategies: false,
+        });
+        let compiled = p
+            .compile_wire_worker_scope(&FakeResolver, exe)
+            .unwrap()
+            .expect("active [policy.wire] compiles worker scope");
+        assert!(compiled.fs_write_default_deny);
+        assert!(compiled.net.is_empty());
+        assert_eq!(compiled.exec.len(), 1);
+        assert_eq!(compiled.exec[0].path, exe.as_os_str().as_encoded_bytes());
+        assert!(matches!(
+            compiled.fs.first(),
+            Some(FsPrimitive::Prefix {
+                path,
+                subtree: false,
+                mode,
+            }) if path == exe.as_os_str().as_encoded_bytes() && *mode == AccessMode::READ
+        ));
     }
 }

@@ -153,6 +153,21 @@ impl SeccompFilter {
         }
     }
 
+    /// Build the confined `bee wire-worker` filter for the current architecture (ADR 0005
+    /// Decision 1): denies wrong arch and `io_uring_*`, and allowlists `socket()` strictly to
+    /// `AF_PACKET (SOCK_RAW | SOCK_DGRAM)` and `(AF_INET | AF_INET6) SOCK_RAW`.
+    pub fn for_wire() -> Self {
+        Self::for_wire_arch(SeccompArch::current())
+    }
+
+    /// Build the `bee wire-worker` filter for an explicit architecture (pure and unit-testable).
+    pub fn for_wire_arch(arch: SeccompArch) -> Self {
+        Self {
+            instructions: build_wire(arch),
+            network_enforced: true,
+        }
+    }
+
     /// Whether this filter also blocks `AF_UNIX`, UDP `SOCK_DGRAM`, and addressed `sendto`.
     pub fn network_enforced(&self) -> bool {
         self.network_enforced
@@ -290,6 +305,56 @@ fn build_network_enforced(arch: SeccompArch) -> Vec<SockFilter> {
         bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
         // 22: ALLOW
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    ]
+}
+
+/// Wire worker filter (ADR 0005 Decision 1): reject wrong arch and `io_uring_{setup,enter,register}`,
+/// and allowlist `socket()` strictly to `AF_PACKET (SOCK_RAW | SOCK_DGRAM)` and
+/// `(AF_INET | AF_INET6) SOCK_RAW`. Every other socket family or type (`AF_UNIX`, `AF_NETLINK`,
+/// `AF_VSOCK`, TCP/UDP `AF_INET`/`AF_INET6`) returns `EPERM`.
+fn build_wire(arch: SeccompArch) -> Vec<SockFilter> {
+    // Terminal return indices: ALLOW = 18, DENY = 19.
+    vec![
+        // 0: load arch
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
+        // 1: arch == expected -> 2, else -> 19 (DENY; 19 - 2 = 17)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch, 0, 17),
+        // 2: load nr
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
+        // 3: nr == io_uring_setup -> 19 (DENY; 19 - 4 = 15), else -> 4
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_setup, 15, 0),
+        // 4: nr == io_uring_enter -> 19 (DENY; 19 - 5 = 14), else -> 5
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_enter, 14, 0),
+        // 5: nr == io_uring_register -> 19 (DENY; 19 - 6 = 13), else -> 6
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_io_uring_register, 13, 0),
+        // 6: nr == socket -> 7, else -> 18 (ALLOW; 18 - 7 = 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch.sys_socket, 0, 11),
+        // 7: load socket domain (arg0 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO),
+        // 8: domain == AF_PACKET -> 9, else -> 13 (13 - 9 = 4)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_PACKET as u32, 0, 4),
+        // 9: load socket type (arg1 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG1_LO),
+        // 10: mask out SOCK_NONBLOCK / SOCK_CLOEXEC
+        bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK),
+        // 11: type == SOCK_RAW -> 18 (ALLOW; 18 - 12 = 6), else -> 12
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_RAW as u32, 6, 0),
+        // 12: type == SOCK_DGRAM -> 18 (ALLOW; 18 - 13 = 5), else -> 19 (DENY; 19 - 13 = 6)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_DGRAM as u32, 5, 6),
+        // 13: A still holds domain; domain == AF_INET -> 15 (15 - 14 = 1), else -> 14
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET as u32, 1, 0),
+        // 14: domain == AF_INET6 -> 15, else -> 19 (DENY; 19 - 15 = 4)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET6 as u32, 0, 4),
+        // 15: load socket type (arg1 low 32 bits)
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG1_LO),
+        // 16: mask out SOCK_NONBLOCK / SOCK_CLOEXEC
+        bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK),
+        // 17: type == SOCK_RAW -> 18 (ALLOW; 18 - 18 = 0), else -> 19 (DENY; 19 - 18 = 1)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_RAW as u32, 0, 1),
+        // 18: ALLOW
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // 19: DENY with EPERM
+        bpf_stmt(BPF_RET | BPF_K, DENY_EPERM),
     ]
 }
 
@@ -783,6 +848,162 @@ mod tests {
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "seccomp child probe failed with status {status}"
+        );
+    }
+
+    #[test]
+    fn wire_filter_allows_only_packet_and_raw_ip_sockets_on_both_arches() {
+        for arch in [SeccompArch::X86_64, SeccompArch::AARCH64] {
+            let f = SeccompFilter::for_wire_arch(arch);
+
+            // Wrong arch -> EPERM
+            assert_eq!(
+                eval(
+                    &f,
+                    &SeccompData {
+                        nr: 0,
+                        arch: 0x4000_0003,
+                        args: [0; 6],
+                    }
+                ),
+                DENY_EPERM
+            );
+
+            // io_uring_* -> EPERM
+            for nr in [
+                arch.sys_io_uring_setup,
+                arch.sys_io_uring_enter,
+                arch.sys_io_uring_register,
+            ] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr,
+                            arch: arch.audit_arch,
+                            args: [0; 6],
+                        }
+                    ),
+                    DENY_EPERM
+                );
+            }
+
+            // Allowed wire socket shapes
+            for (domain, ty) in [
+                (libc::AF_PACKET, libc::SOCK_RAW),
+                (libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC),
+                (libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK),
+                (libc::AF_INET, libc::SOCK_RAW),
+                (libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC),
+                (libc::AF_INET6, libc::SOCK_RAW | libc::SOCK_NONBLOCK),
+            ] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [domain as u64, ty as u64, 0, 0, 0, 0],
+                        }
+                    ),
+                    SECCOMP_RET_ALLOW,
+                    "expected ALLOW for wire socket domain={domain} ty={ty}"
+                );
+            }
+
+            // Denied non-wire socket shapes
+            for (domain, ty) in [
+                (libc::AF_PACKET, libc::SOCK_STREAM),
+                (libc::AF_INET, libc::SOCK_STREAM),
+                (libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC),
+                (libc::AF_INET6, libc::SOCK_STREAM),
+                (libc::AF_INET6, libc::SOCK_DGRAM),
+                (libc::AF_UNIX, libc::SOCK_STREAM),
+                (libc::AF_UNIX, libc::SOCK_DGRAM),
+                (libc::AF_NETLINK, libc::SOCK_RAW),
+                (libc::AF_VSOCK, libc::SOCK_STREAM),
+            ] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr: arch.sys_socket,
+                            arch: arch.audit_arch,
+                            args: [domain as u64, ty as u64, 0, 0, 0, 0],
+                        }
+                    ),
+                    DENY_EPERM,
+                    "expected DENY for wire socket domain={domain} ty={ty}"
+                );
+            }
+
+            // Non-socket syscalls (read, sendto) -> ALLOW
+            for nr in [0, arch.sys_sendto] {
+                assert_eq!(
+                    eval(
+                        &f,
+                        &SeccompData {
+                            nr,
+                            arch: arch.audit_arch,
+                            args: [3, 0x1000, 16, 0, 0x2000, 16],
+                        }
+                    ),
+                    SECCOMP_RET_ALLOW
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_wire_seccomp_blocks_tcp_unix_netlink_and_io_uring() {
+        assert!(probe_seccomp(), "kernel must support seccomp filter");
+        // SAFETY: test child runs raw syscalls + `_exit` to avoid mutating the test runner.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let ok = (|| -> bool {
+                if crate::hardening::drop_privileges().is_err() {
+                    return false;
+                }
+                if SeccompFilter::for_wire().apply().is_err() {
+                    return false;
+                }
+                // io_uring_setup -> EPERM
+                // SAFETY: invoking `io_uring_setup` expecting `EPERM` before dereference.
+                let rc = unsafe {
+                    libc::syscall(
+                        SeccompArch::current().sys_io_uring_setup as libc::c_long,
+                        1u32,
+                        std::ptr::null_mut::<libc::c_void>(),
+                    )
+                };
+                if rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    return false;
+                }
+                // TCP, UDP, AF_UNIX, AF_NETLINK -> all EPERM from seccomp
+                for (domain, ty) in [
+                    (libc::AF_INET, libc::SOCK_STREAM),
+                    (libc::AF_INET, libc::SOCK_DGRAM),
+                    (libc::AF_UNIX, libc::SOCK_STREAM),
+                    (libc::AF_NETLINK, libc::SOCK_RAW),
+                ] {
+                    // SAFETY: valid socket arguments; expects -1/EPERM from seccomp.
+                    let fd = unsafe { libc::socket(domain, ty, 0) };
+                    if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                        return false;
+                    }
+                }
+                true
+            })();
+            // SAFETY: async-signal-safe termination of forked test child.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is our forked child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "wire seccomp child probe failed with status {status}"
         );
     }
 }

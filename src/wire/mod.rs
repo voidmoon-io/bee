@@ -2,9 +2,12 @@
 //! in-session Case/Run handle stores (`case:…`, `run:…`) (ADR 0005).
 //!
 //! Raw-packet I/O never runs in tool children or in the harness process itself — it runs inside
-//! `bee wire-worker` in the lab's unprivileged user and network namespaces (`comb::wire`).
-//! Every live lab result carries `"enforcement": "namespace"` until BPF-LSM `WIRE_IFACE` hooks
-//! back the Wire scope in kernel mode (ADR 0005 §8).
+//! `bee wire-worker` in the lab's unprivileged user and network namespaces (`comb::wire`),
+//! sealed with Landlock no-FS and the Wire seccomp filter before reading its first request.
+//! When the owning session runs under BPF-LSM enforcement (`--features enforce`), each lab's
+//! `bee wire-worker` additionally joins a per-lab BPF-LSM Wire scope (`FLAG_WIRE_SCOPE` +
+//! `WIRE_IFACE` keyed by `sender_ifindex`) and reports `"enforcement": "kernel"`; otherwise it
+//! reports `"enforcement": "namespace"` (ADR 0005 §8).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -21,8 +24,10 @@ const MAX_STORED_CASES: usize = 512;
 /// Maximum stored Runs retained in one session (FIFO eviction past cap).
 const MAX_STORED_RUNS: usize = 256;
 
-/// How the Wire lab boundary is enforced.
+/// Default enforcement label when no BPF-LSM Wire scope backs the lab.
 pub const WIRE_ENFORCEMENT_LABEL: &str = "namespace";
+/// Enforcement label when a live BPF-LSM Wire scope (`FLAG_WIRE_SCOPE` + `WIRE_IFACE`) backs the lab.
+pub const WIRE_KERNEL_ENFORCEMENT_LABEL: &str = "kernel";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
@@ -121,17 +126,37 @@ impl<V: Clone> BoundedStore<V> {
     }
 }
 
+#[cfg(all(feature = "enforce", target_os = "linux"))]
+struct WireKernelHost {
+    supervisor: crate::supervisor::Supervisor,
+    parent_scope_id: String,
+    compiled_worker: bee_core::CompiledPolicy,
+}
+
+#[cfg(target_os = "linux")]
+struct RunningLab {
+    // Field drop order matters: `lab` drops first (reaping holder + wire-worker via kill_on_drop)
+    // before `_scope` tears down the BPF-LSM Wire scope cgroup and removes `WIRE_IFACE` entries.
+    lab: comb::wire::lab::Lab,
+    #[cfg(feature = "enforce")]
+    _scope: Option<crate::supervisor::ScopeHandle>,
+}
+
 struct WireInner {
     policy: WirePolicy,
     session_id: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     worker_exe: PathBuf,
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    kernel_host: Option<WireKernelHost>,
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    next_scope_seq: AtomicU64,
     registry: Registry,
     cases: Mutex<BoundedStore<Case>>,
     runs: Mutex<BoundedStore<StoredRun>>,
     next_run_id: AtomicU64,
     #[cfg(target_os = "linux")]
-    labs: tokio::sync::Mutex<BTreeMap<String, comb::wire::lab::Lab>>,
+    labs: tokio::sync::Mutex<BTreeMap<String, RunningLab>>,
 }
 
 /// Thread-safe handle to a session's Wire runtime (policy, labs, and stored Cases/Runs).
@@ -150,13 +175,57 @@ impl std::fmt::Debug for WireRuntime {
 }
 
 impl WireRuntime {
-    /// Construct a Wire runtime bound to `policy` and `worker_exe` (`bee` binary).
+    /// Construct a Wire runtime bound to `policy` and `worker_exe` (`bee` binary) under
+    /// namespace + Landlock + seccomp confinement (`"enforcement": "namespace"`).
     pub fn new(policy: WirePolicy, session_id: String, worker_exe: PathBuf) -> Self {
+        Self::build(
+            policy,
+            session_id,
+            worker_exe,
+            #[cfg(all(feature = "enforce", target_os = "linux"))]
+            None,
+        )
+    }
+
+    /// Construct a Wire runtime backed by a live BPF-LSM supervisor (ADR 0005 Decision 3). Every
+    /// lab started by this runtime creates a child BPF-LSM Wire scope (`FLAG_WIRE_SCOPE` +
+    /// `WIRE_IFACE` keyed by `sender_ifindex`) under `tool_scope` and reports
+    /// `"enforcement": "kernel"`.
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    pub fn enforced(
+        policy: WirePolicy,
+        session_id: String,
+        worker_exe: PathBuf,
+        tool_scope: &crate::supervisor::ScopeHandle,
+        compiled_worker: bee_core::CompiledPolicy,
+    ) -> Self {
+        Self::build(
+            policy,
+            session_id,
+            worker_exe,
+            Some(WireKernelHost {
+                supervisor: tool_scope.supervisor().clone(),
+                parent_scope_id: tool_scope.id.clone(),
+                compiled_worker,
+            }),
+        )
+    }
+
+    fn build(
+        policy: WirePolicy,
+        session_id: String,
+        worker_exe: PathBuf,
+        #[cfg(all(feature = "enforce", target_os = "linux"))] kernel_host: Option<WireKernelHost>,
+    ) -> Self {
         Self {
             inner: Arc::new(WireInner {
                 policy,
                 session_id,
                 worker_exe,
+                #[cfg(all(feature = "enforce", target_os = "linux"))]
+                kernel_host,
+                #[cfg(all(feature = "enforce", target_os = "linux"))]
+                next_scope_seq: AtomicU64::new(1),
                 registry: Registry::standard(),
                 cases: Mutex::new(BoundedStore::new(MAX_STORED_CASES)),
                 runs: Mutex::new(BoundedStore::new(MAX_STORED_RUNS)),
@@ -170,6 +239,20 @@ impl WireRuntime {
     /// The active `[policy.wire]`.
     pub fn policy(&self) -> &WirePolicy {
         &self.inner.policy
+    }
+
+    /// The `bee` executable used to spawn `lab-holder` and `wire-worker`.
+    pub fn worker_exe(&self) -> &std::path::Path {
+        &self.inner.worker_exe
+    }
+
+    /// `"kernel"` when backed by a live BPF-LSM Wire scope, or `"namespace"` otherwise (ADR 0005 §8).
+    pub fn enforcement_label(&self) -> &'static str {
+        #[cfg(all(feature = "enforce", target_os = "linux"))]
+        if self.inner.kernel_host.is_some() {
+            return WIRE_KERNEL_ENFORCEMENT_LABEL;
+        }
+        WIRE_ENFORCEMENT_LABEL
     }
 
     /// The standard `comb-wire` protocol registry.
@@ -256,12 +339,14 @@ impl WireRuntime {
     pub async fn shutdown(&self) {
         #[cfg(target_os = "linux")]
         {
-            let labs: Vec<comb::wire::lab::Lab> = {
+            let labs: Vec<RunningLab> = {
                 let mut guard = self.inner.labs.lock().await;
                 std::mem::take(&mut *guard).into_values().collect()
             };
-            for lab in labs {
-                lab.shutdown().await;
+            for running in labs {
+                running.lab.shutdown().await;
+                #[cfg(feature = "enforce")]
+                drop(running._scope);
             }
         }
     }
@@ -298,9 +383,10 @@ impl WireRuntime {
         }
         let mut guard = self.inner.labs.lock().await;
         self.ensure_lab(&mut guard, lab_name).await?;
-        let lab = guard
+        let lab = &mut guard
             .get_mut(lab_name)
-            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?;
+            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?
+            .lab;
 
         // Host-kernel strategy check for Cases carrying strategy lineage.
         if lab.profile().shares_host_kernel()
@@ -407,9 +493,10 @@ impl WireRuntime {
         }
         let mut guard = self.inner.labs.lock().await;
         self.ensure_lab(&mut guard, lab_name).await?;
-        let lab = guard
+        let lab = &mut guard
             .get_mut(lab_name)
-            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?;
+            .ok_or_else(|| WireError::Unavailable(format!("lab `{lab_name}` did not start")))?
+            .lab;
 
         // Expand once so we can also store each Case handle for follow-up inspection/replay.
         let run = comb::wire::run::run_strategy(
@@ -459,22 +546,97 @@ impl WireRuntime {
     #[cfg(target_os = "linux")]
     async fn ensure_lab(
         &self,
-        labs: &mut BTreeMap<String, comb::wire::lab::Lab>,
+        labs: &mut BTreeMap<String, RunningLab>,
         lab_name: &str,
     ) -> Result<(), WireError> {
         if labs.contains_key(lab_name) {
             return Ok(());
         }
-        let exe = self.inner.worker_exe.clone();
-        let make_cmd = move |args: &[&str]| {
-            let mut cmd = std::process::Command::new(&exe);
+        let exe_holder = self.inner.worker_exe.clone();
+        let holder_cmd = move |args: &[&str]| {
+            let mut cmd = std::process::Command::new(&exe_holder);
             cmd.args(args);
+            strip_ld_env(&mut cmd);
             Ok(cmd)
         };
-        let lab = comb::wire::lab::Lab::start(lab_name, &self.inner.session_id, &make_cmd)
-            .await
-            .map_err(map_lab_error)?;
-        labs.insert(lab_name.to_string(), lab);
+
+        #[cfg(feature = "enforce")]
+        let created_scope: Mutex<Option<crate::supervisor::ScopeHandle>> = Mutex::new(None);
+        let exe_worker = self.inner.worker_exe.clone();
+        let worker_cmd =
+            |args: &[&str], sender_ifindex: u32| -> std::io::Result<std::process::Command> {
+                let _ = sender_ifindex;
+                if bee_userspace::spawn::is_privileged_target(&exe_worker)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to launch privileged wire-worker binary: {}",
+                            exe_worker.display()
+                        ),
+                    ));
+                }
+                let mut cmd = std::process::Command::new(&exe_worker);
+                cmd.args(args);
+                strip_ld_env(&mut cmd);
+
+                #[cfg(feature = "enforce")]
+                if let Some(host) = &self.inner.kernel_host {
+                    use std::os::unix::process::CommandExt as _;
+                    let mode = match host.compiled_worker.mode {
+                        bee_core::Mode::Enforce => bee_userspace::ScopeMode::Enforce,
+                        bee_core::Mode::Observe => bee_userspace::ScopeMode::Observe,
+                    };
+                    let plan = bee_userspace::EnforcementPlan::wire_scope(
+                        &host.compiled_worker,
+                        mode,
+                        &[sender_ifindex],
+                    )
+                    .map_err(|e| std::io::Error::other(format!("wire scope plan: {e}")))?;
+                    let seq = self.inner.next_scope_seq.fetch_add(1, Ordering::Relaxed);
+                    let scope_id = format!(
+                        "{}-wire-{}-{seq}",
+                        host.parent_scope_id,
+                        crate::session::parts::sanitize(lab_name)
+                    );
+                    let scope = host
+                        .supervisor
+                        .create_child_scope(
+                            &scope_id,
+                            &format!("wire:{lab_name}"),
+                            &host.parent_scope_id,
+                            &plan,
+                        )
+                        .map_err(std::io::Error::other)?;
+                    let join = scope.join_closure()?;
+                    *created_scope.lock().unwrap_or_else(|e| e.into_inner()) = Some(scope);
+                    // SAFETY: `join` runs between fork and exec (before `Lab::start_with_worker`'s
+                    // `join_lab_namespaces` hook) and performs only raw async-signal-safe syscalls to
+                    // move the child into the Wire scope cgroup.
+                    unsafe {
+                        cmd.pre_exec(move || join());
+                    }
+                }
+                Ok(cmd)
+            };
+
+        let lab = comb::wire::lab::Lab::start_with_worker(
+            lab_name,
+            &self.inner.session_id,
+            &holder_cmd,
+            &worker_cmd,
+        )
+        .await
+        .map_err(map_lab_error)?;
+        labs.insert(
+            lab_name.to_string(),
+            RunningLab {
+                lab,
+                #[cfg(feature = "enforce")]
+                _scope: created_scope
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner()),
+            },
+        );
         Ok(())
     }
 
@@ -508,6 +670,15 @@ impl WireRuntime {
         Err(WireError::Unavailable(
             "Wire labs require Linux unprivileged user and network namespaces".into(),
         ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn strip_ld_env(cmd: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"LD_") {
+            cmd.env_remove(&key);
+        }
     }
 }
 

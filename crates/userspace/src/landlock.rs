@@ -702,6 +702,47 @@ pub fn probe_abi() -> Option<u32> {
     }
 }
 
+/// Restrict the calling thread with an empty Landlock filesystem ruleset that denies ALL
+/// filesystem opens, reads, writes, creates, renames, unlinks, and execs (including
+/// `/proc/sys/net` sysctl writes).
+///
+/// Intended for already-initialized workers (such as `bee wire-worker`) after they have opened
+/// their descriptors and set `PR_SET_NO_NEW_PRIVS`, strictly before accepting the first request
+/// (ADR 0005 Decision 2 #4).
+///
+/// Returns `Ok(true)` if Landlock was applied, `Ok(false)` if the running kernel does not support
+/// Landlock (`probe_abi().is_none()`), and `Err` if Landlock is supported but failed to apply.
+pub fn restrict_no_fs() -> io::Result<bool> {
+    let Some(abi) = probe_abi() else {
+        return Ok(false);
+    };
+    let handled_fs = handled_access_fs(abi);
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: handled_fs,
+        handled_access_net: 0,
+    };
+    // SAFETY: valid pointer + 8-byte `handled_access_fs` size for `landlock_create_ruleset`.
+    let raw_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            std::mem::size_of::<u64>(),
+            0u32,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: syscall returned a newly created owned fd.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+    // SAFETY: `ruleset` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS` is set.
+    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
 /// Probe whether unprivileged `unshare(CLONE_NEWUSER | CLONE_NEWNS)` + `uid_map`/`gid_map` setup
 /// succeeds on this host.
 ///
@@ -1829,5 +1870,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restrict_no_fs_blocks_all_reads_and_writes() {
+        if probe_abi().is_none() {
+            return;
+        }
+        // Fork so we never restrict the test runner process itself.
+        // SAFETY: forked child runs raw syscalls + `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let ok = (|| -> bool {
+                if crate::hardening::drop_privileges().is_err() {
+                    return false;
+                }
+                match restrict_no_fs() {
+                    Ok(true) => {}
+                    _ => return false,
+                }
+                // Opening any file for read or write must fail with EACCES.
+                let r = std::fs::File::open("/etc/passwd");
+                if r.is_ok() || r.unwrap_err().raw_os_error() != Some(libc::EACCES) {
+                    return false;
+                }
+                let w = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open("/tmp/bee-landlock-no-fs-probe");
+                w.is_err() && w.unwrap_err().raw_os_error() == Some(libc::EACCES)
+            })();
+            // SAFETY: async-signal-safe termination of forked test child.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` is our forked child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "restrict_no_fs child probe failed with status {status}"
+        );
     }
 }

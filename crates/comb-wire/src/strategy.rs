@@ -21,6 +21,10 @@ use crate::value::{Hex, OptionItem, OptionList, Value};
 pub struct StrategyInfo {
     pub name: &'static str,
     pub doc: &'static str,
+    /// Whether this strategy targets parser/reassembly/recursion paths that can crash a kernel
+    /// network stack. Refused on labs that share the host kernel unless explicitly enabled
+    /// (ADR 0005 §4–5).
+    pub kernel_crash: bool,
 }
 
 /// Every strategy, by name.
@@ -28,44 +32,57 @@ pub const STRATEGIES: &[StrategyInfo] = &[
     StrategyInfo {
         name: "length_lies",
         doc: "Pin each computed length to 0, one less, one more, its maximum and a random value.",
+        kernel_crash: false,
     },
     StrategyInfo {
         name: "checksum_lies",
         doc: "Pin each checksum to 0, all ones, one more than correct, and byte-swapped.",
+        kernel_crash: false,
     },
     StrategyInfo {
         name: "checksum_valid_but_wrong_field",
         doc: "Set each ordinary field of a checksummed layer to 0, all ones and its top bit, \
               with checksums recomputed, so the frame passes the checksum and carries a wrong \
               value.",
+        kernel_crash: false,
     },
     StrategyInfo {
         name: "option_storm",
         doc: "Fill each options field with padding to its limit, and repeat each option as many \
               times as the header can hold.",
+        kernel_crash: true,
     },
     StrategyInfo {
         name: "tlv_len_lies",
         doc: "Pin each option's length byte to 0, 1, one less, one more and 255.",
+        kernel_crash: true,
     },
     StrategyInfo {
         name: "chain_depth",
         doc: "Nest each self-nesting layer (VLAN tags, IP in IP, IPv6 extension headers) 2, 8, \
               33 and 64 deep.",
+        kernel_crash: true,
     },
     StrategyInfo {
         name: "ext_chain",
         doc: "Insert IPv6 extension headers in orders RFC 8200 forbids or discourages: \
               hop-by-hop not first or twice, hop-by-hop after a fragment header, two routing \
               headers, destination options three times, and the full recommended order.",
+        kernel_crash: true,
     },
     StrategyInfo {
         name: "frag_overlap",
         doc: "Split the first IPv4 and IPv6 datagram into fragments: a tiny first fragment, \
               overlapping fragments with different bytes, last fragment first, a duplicate first \
               fragment, and a fragment that ends past 65,535 bytes.",
+        kernel_crash: true,
     },
 ];
+
+/// Look up metadata for a named strategy.
+pub fn strategy_info(name: &str) -> Option<&'static StrategyInfo> {
+    STRATEGIES.iter().find(|s| s.name == name)
+}
 
 /// The planned expansion of a strategy over one seed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

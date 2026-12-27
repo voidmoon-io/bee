@@ -12,7 +12,8 @@ use std::time::Duration;
 use comb::control::{FrameReader, FrameWriter};
 use comb::wire::control::{FromWire, ToWire};
 use comb::wire::lab::{Exchange, Frame, Lab, LabError};
-use comb_wire::{Case, DissectOptions, Fixup, Registry, Seed};
+use comb::wire::run::{run_case, run_cases, run_strategy, BatchLimits, Direction, RunError};
+use comb_wire::{expand, Answer, Case, DissectOptions, Fixup, Registry, Seed, StrategyError};
 
 const WINDOW: Duration = Duration::from_millis(300);
 
@@ -270,6 +271,238 @@ async fn the_worker_and_the_holder_keep_no_more_than_they_need() {
         &std::path::PathBuf::from(format!("/proc/{holder}/status")),
         "0000000000000000",
     );
+    lab.shutdown().await;
+}
+
+/// A UDP datagram to a port nothing listens on.
+fn udp_to_closed_port() -> Vec<u8> {
+    let mut f = ethernet(TARGET_MAC, 0x0800);
+    f.extend_from_slice(&[0x45, 0, 0, 0, 0, 2, 0, 0, 64, 17, 0, 0]);
+    f.extend_from_slice(&[10, 9, 0, 1, 10, 9, 0, 2]);
+    f.extend_from_slice(&[0x9c, 0x40, 0, 9, 0, 0, 0, 0]);
+    f.extend_from_slice(b"wire lab");
+    fixed(f)
+}
+
+#[tokio::test]
+async fn a_case_runs_and_each_answer_is_matched_to_its_step() {
+    let Some(mut lab) = start().await else { return };
+    let reg = Registry::standard();
+    let seeds = [ping4(7), udp_to_closed_port(), ping6()];
+    let mut case = Case::new(seeds.iter().map(|f| Seed::new("ethernet", f)).collect())
+        .send(0, vec![], 0)
+        .send(1, vec![], 20_000)
+        .send(2, vec![], 0);
+    case.seal(&reg).unwrap();
+    let run = run_case(&mut lab, &reg, &case, WINDOW).await.unwrap();
+
+    // The echo reply, the port unreachable that quotes the datagram, and the IPv6 echo reply.
+    let answer = |step: usize| {
+        let got: Vec<_> = run.answers_to(step).collect();
+        assert_eq!(got.len(), 1, "step {step}: {:#?}", run.frames);
+        (got[0].answer.unwrap(), got[0].signature.clone())
+    };
+    assert_eq!(answer(0), (Answer::Reply, "icmp:0/0".into()));
+    assert_eq!(answer(1), (Answer::Error, "icmp:3/3".into()));
+    assert_eq!(answer(2), (Answer::Reply, "icmpv6:129/0".into()));
+    assert_eq!(run.outcome.case, case.id);
+    assert_eq!(run.outcome.response, "icmp:0/0,icmp:3/3,icmpv6:129/0");
+    assert!(run.outcome.anomalies.is_empty(), "{:?}", run.outcome);
+
+    // The log is complete: every frame sent, byte for byte and in order, and every capture.
+    let sent: Vec<_> = run
+        .frames
+        .iter()
+        .filter(|f| f.direction == Direction::Sent)
+        .collect();
+    assert_eq!(sent.len(), 3);
+    for (i, f) in sent.iter().enumerate() {
+        assert_eq!(f.step, Some(i));
+        assert_eq!(f.bytes.0, seeds[i]);
+        assert_eq!(f.error, None);
+    }
+    assert!(run.frames.windows(2).all(|w| w[0].at_us <= w[1].at_us));
+    assert_eq!(run.dropped, 0);
+    // An answer never comes before the frame it answers.
+    for f in run.frames.iter().filter(|f| f.answer.is_some()) {
+        assert!(f.at_us >= sent[f.step.unwrap()].at_us);
+    }
+    // What the target said unasked is in the log too, matched to nothing.
+    assert!(run
+        .frames
+        .iter()
+        .filter(|f| f.direction == Direction::Received && f.step.is_none())
+        .all(|f| f.answer.is_none()));
+    // The log is JSON a tool can return.
+    let json = serde_json::to_value(&run).unwrap();
+    assert_eq!(json["frames"][0]["direction"], "sent");
+
+    // A ping whose checksum is a lie is dropped by the target: no answer, and the run says what
+    // was wrong with the frame.
+    let mut bad = ping4(8);
+    let last = bad.len() - 1;
+    bad[last] ^= 0xff;
+    let case = Case::new(vec![Seed::new("ethernet", &bad)]).send(0, vec![], 0);
+    let run = run_case(&mut lab, &reg, &case, WINDOW).await.unwrap();
+    assert_eq!(run.frames[0].bytes.0, bad);
+    assert_eq!(run.answers_to(0).count(), 0);
+    assert_eq!(run.outcome.response, "none");
+    assert_eq!(run.outcome.anomalies, ["icmp:bad_checksum"]);
+
+    // A frame refused by the kernel is distinguished from target silence.
+    let oversized = vec![0u8; 4000];
+    let case = Case::new(vec![Seed::new("ethernet", &oversized)]).send(0, vec![], 0);
+    let run = run_case(&mut lab, &reg, &case, WINDOW).await.unwrap();
+    assert!(run.frames[0].error.is_some());
+    assert_eq!(run.outcome.response, "send_error");
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn strategy_and_batch_runs_group_outcomes_and_enforce_guards() {
+    let Some(mut lab) = start().await else { return };
+    let reg = Registry::standard();
+    let seed = Seed::new("ethernet", &ping4(1));
+
+    // Unknown strategies fail before touching the lab.
+    let err = run_strategy(
+        &mut lab,
+        &reg,
+        "does_not_exist",
+        &seed,
+        1,
+        BatchLimits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RunError::Strategy(StrategyError::Unknown(_))),
+        "{err}"
+    );
+
+    // Kernel-crash strategies are refused on netns labs unless host_kernel_strategies is set.
+    let err = run_strategy(
+        &mut lab,
+        &reg,
+        "frag_overlap",
+        &seed,
+        1,
+        BatchLimits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RunError::HostKernelRefused { ref strategy, .. } if strategy == "frag_overlap"),
+        "{err}"
+    );
+
+    // Pre-expanded kernel-crash Cases cannot bypass the guard through run_cases either.
+    let mut big_ping = ethernet(TARGET_MAC, 0x0800);
+    big_ping.extend_from_slice(&[0x45, 0, 0, 0, 0, 1, 0, 0, 64, 1, 0, 0]);
+    big_ping.extend_from_slice(&[10, 9, 0, 1, 10, 9, 0, 2]);
+    big_ping.extend_from_slice(&[8, 0, 0, 0, 0x42, 0x42, 0, 2]);
+    big_ping.extend_from_slice(b"wire lab fragment payload 32byte");
+    let frag_seed = Seed::new("ethernet", &fixed(big_ping));
+    let expanded = expand(&reg, "frag_overlap", &frag_seed, 1, 100).unwrap();
+    assert!(!expanded.cases.is_empty());
+    let err = run_cases(&mut lab, &reg, &expanded.cases, BatchLimits::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RunError::HostKernelRefused { ref strategy, .. } if strategy == "frag_overlap"),
+        "{err}"
+    );
+
+    // Multi-step strategies enforce total frames (not only case count) before sending anything.
+    let multi_frame_cap = BatchLimits {
+        max_frames: expanded.plan.count,
+        host_kernel_strategies: true,
+        ..BatchLimits::default()
+    };
+    let err = run_strategy(
+        &mut lab,
+        &reg,
+        "frag_overlap",
+        &frag_seed,
+        1,
+        multi_frame_cap,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RunError::FrameLimit { planned, limit } if planned > limit),
+        "{err}"
+    );
+
+    // Frame limits are enforced before expansion and before sending anything.
+    let tiny = BatchLimits {
+        max_frames: 2,
+        ..BatchLimits::default()
+    };
+    let err = run_strategy(&mut lab, &reg, "checksum_lies", &seed, 1, tiny)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RunError::FrameLimit { limit: 2, .. }),
+        "{err}"
+    );
+
+    // A non-kernel-crash strategy runs against the real stack and folds its outcomes into groups.
+    let limits = BatchLimits {
+        window: Duration::from_millis(50),
+        max_frames: 64,
+        pps: 0,
+        group_keep: 5,
+        host_kernel_strategies: false,
+    };
+    let run = run_strategy(&mut lab, &reg, "checksum_lies", &seed, 7, limits)
+        .await
+        .unwrap();
+    assert_eq!(run.batch.runs.len(), run.plan.count);
+    assert_eq!(run.batch.frames_sent, run.plan.count);
+    assert!(!run.batch.groups.is_empty());
+    // Every checksum lie on ping4 should be dropped silently by the kernel stack.
+    assert!(
+        run.batch.runs.iter().all(|r| r.outcome.response == "none"),
+        "{:#?}",
+        run.batch.groups
+    );
+    let json = serde_json::to_value(&run).unwrap();
+    assert_eq!(json["plan"]["strategy"], "checksum_lies");
+
+    // Mixed batch: one clean ping + two bad-checksum pings produce two groups, with the valid
+    // reply flagged as an outlier, and PPS pacing holds the batch to its rate.
+    let mut bad1 = ping4(11);
+    *bad1.last_mut().unwrap() ^= 0x0f;
+    let mut bad2 = ping4(12);
+    *bad2.last_mut().unwrap() ^= 0xf0;
+    let cases = [
+        Case::new(vec![Seed::new("ethernet", &ping4(10))]).send(0, vec![], 0),
+        Case::new(vec![Seed::new("ethernet", &bad1)]).send(0, vec![], 0),
+        Case::new(vec![Seed::new("ethernet", &bad2)]).send(0, vec![], 0),
+    ];
+    let paced = BatchLimits {
+        window: Duration::from_millis(20),
+        max_frames: 10,
+        pps: 20, // 50ms per frame -> 3 cases spaced across at least ~100ms
+        group_keep: 5,
+        host_kernel_strategies: false,
+    };
+    let started = std::time::Instant::now();
+    let batch = run_cases(&mut lab, &reg, &cases, paced).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(90),
+        "expected PPS pacing >= 90ms, elapsed {:?}",
+        started.elapsed()
+    );
+    assert_eq!(batch.frames_sent, 3);
+    assert_eq!(batch.groups.len(), 2, "{:#?}", batch.groups);
+    assert_eq!(batch.groups[0].response, "none");
+    assert_eq!(batch.groups[0].count, 2);
+    assert!(!batch.groups[0].outlier);
+    assert_eq!(batch.groups[1].response, "icmp:0/0");
+    assert_eq!(batch.groups[1].count, 1);
+    assert!(batch.groups[1].outlier);
     lab.shutdown().await;
 }
 

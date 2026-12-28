@@ -92,7 +92,7 @@ done
 "$ready" || { echo "Guest not ready; see $run/console.log" >&2; exit 1; }
 guest 'set -e; uname -r; sudo cat /sys/kernel/security/lsm; echo; command -v nc; command -v curl; command -v python3; command -v openssl'
 guest 'cat >bee && chmod 755 bee && ./bee --version' < "$bin"
-tar -C "$here" -cf - cases.txt remote-matrix.sh | guest 'tar xf -'
+tar -C "$here" -cf - cases.txt remote-matrix.sh wire-session.py | guest 'tar xf -'
 status=0
 guest 'sudo timeout 20m bash /home/ubuntu/remote-matrix.sh' >"$run/results.log" 2>"$run/stderr.log" || status=$?
 grep -E '^RESULT\|[^|]+\|(FAIL|SKIP)\||^SUMMARY' "$run/results.log" || true

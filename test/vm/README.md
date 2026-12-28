@@ -30,12 +30,19 @@ directory retains the serial console, transport diagnostics and raw matrix resul
 Use `tail -f <log-directory>/results.log` during the run. A missing, skipped or
 failed case, a transport error or a guest timeout fails the run.
 
+The `wire-session-scope` case needs `bpftool`, `nsenter` and a mounted `/sys/fs/bpf` inside
+the guest. It runs a scripted `bee run` session, checks the worker’s cgroup and lab maps,
+and uses a short-lived process in that cgroup to attempt an out-of-lab bind without sending
+traffic. The VM build logs child-scope audit events at shutdown. The test keeps the maps
+pinned until it verifies that teardown removed the worker’s entries.
+
 ## KubeVirt layout
 
 | File | Role |
 |------|------|
 | `matrix.sh` | **Host-side orchestrator**: builds `bee --features enforce`, ships it + the runner into the VM over the `virtctl` tunnel, runs the matrix as root, and gates on the results. |
 | `remote-matrix.sh` | **VM-side runner**: exercises the enforcement matrix against the real kernel and emits `RESULT\|<case>\|<PASS\|FAIL>\|<note>` lines. Exits non-zero on any failure. |
+| `wire-session.py` | Guest-side checks for the Wire worker’s scope, audit events and teardown. |
 | `codemode.sh` / `remote-codemode.sh` | Build and run the 17 required Python codemode enforcement cases in `codemode-cases.txt`. |
 | `durable.sh` | Builds and runs the durable executor SIGKILL/reopen gate in the real VM. |
 | `cases.txt` | Shared manifest of the required case names, shipped with the runner. |

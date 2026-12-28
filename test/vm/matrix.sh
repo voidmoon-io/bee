@@ -46,6 +46,7 @@ virtctl scp "$STRIPPED" "$TARGET:/home/ubuntu/bee" "${SSHOPTS[@]}" 2>/dev/null
 rm -f "$STRIPPED"
 virtctl scp "$REPO/test/vm/remote-matrix.sh" "$TARGET:/home/ubuntu/remote-matrix.sh" "${SSHOPTS[@]}" 2>/dev/null
 virtctl scp "$REPO/test/vm/cases.txt" "$TARGET:/home/ubuntu/cases.txt" "${SSHOPTS[@]}" 2>/dev/null
+virtctl scp "$REPO/test/vm/wire-session.py" "$TARGET:/home/ubuntu/wire-session.py" "${SSHOPTS[@]}" 2>/dev/null
 guest "chmod +x /home/ubuntu/bee /home/ubuntu/remote-matrix.sh"
 
 echo "== run matrix (guest, as root) =="

@@ -304,7 +304,7 @@ fn known_return_data_type(name: &str) -> &'static str {
         "siem_list" => "{ outcome: string; mode: string; backend: string; rule_count?: number; alert_count?: number; observation_id?: string }",
         "siem_alerts" => "{ outcome: string; backend: string; observation_id?: string; alert_count: number; alerts: Record<string, unknown>[] }",
         // Wire packet/protocol tools (ADR 0005)
-        "net_scope" => "{ enforcement: \"kernel\" | \"namespace\"; labs: string[]; builtin_profiles: string[]; active_labs: string[]; crashes: string[]; pps: number; max_frames_per_run: number; dos_probes: boolean; host_kernel_strategies: boolean; layers: string[]; strategies: Record<string, unknown>[] }",
+        "net_scope" => "{ enforcement: \"kernel\" | \"namespace\"; labs: string[]; builtin_profiles: string[]; active_labs: string[]; crashes: string[]; custom_layers: string[]; pps: number; max_frames_per_run: number; dos_probes: boolean; host_kernel_strategies: boolean; layers: string[]; strategies: Record<string, unknown>[] }",
         "net_dissect" => "{ first: string; byte_len: number; signature: string; summary: string; anomalies: Record<string, unknown>[]; packet: Record<string, unknown> }",
         "net_build" => "{ case_id: string; byte_len: number; frame_hex: string; signature: string; summary: string; anomalies: string[] }",
         "net_send" => "{ enforcement: \"kernel\" | \"namespace\"; lab: string; run_id: string; case_id: string; outcome: Record<string, unknown>; dropped: number; total_frames: number; frames_truncated: boolean; frames: Record<string, unknown>[] }",
@@ -312,6 +312,7 @@ fn known_return_data_type(name: &str) -> &'static str {
         "net_diff" => "{ enforcement: \"kernel\" | \"namespace\"; run_id: string; case_id: string; classification: \"identical\" | \"difference_reproduced\"; impact_proven: boolean; divergence_signature: string; labs: string[]; entries: Record<string, unknown>[]; differences: Record<string, unknown>[] }",
         "net_run_get" => "{ run_id?: string; case_id?: string; crash_id?: string; format?: \"json\" | \"pcapng\"; lab?: string; labs?: string[]; sections?: number; packets?: number; byte_len?: number; pcapng_hex?: string; offset?: number; total_frames?: number; total_cases?: number; outcome?: Record<string, unknown>; frames?: Record<string, unknown>[]; cases?: Record<string, unknown>[]; case?: Record<string, unknown>; report?: Record<string, unknown>; diff?: Record<string, unknown>; runs?: Record<string, unknown>[] }",
         "net_crash_triage" => "{ lab: string; detected: boolean; deduplicated?: boolean; crash_id?: string; record_kind?: \"crash_report\" | \"lab_failure\"; report?: Record<string, unknown> }",
+        "net_layer_load" => "{ accepted: boolean; registered: boolean; dry_run: boolean; layer: string; field_count: number; samples_checked: number; round_trips_passed: number; issues: { check: string; sample?: number; detail: string; hint: string }[]; schema?: Record<string, unknown> | null }",
         _ => "unknown",
     }
 }

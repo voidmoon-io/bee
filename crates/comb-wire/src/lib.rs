@@ -51,12 +51,14 @@ mod build;
 mod case;
 mod desc;
 mod dissect;
+mod dos;
 mod flow;
 mod group;
 pub mod layers;
 mod mutate;
 mod registry;
 mod schema;
+mod state;
 mod strategy;
 mod tree;
 mod validate;
@@ -72,12 +74,22 @@ pub use desc::{
     OptionFormat, Partial, Relation, Scope, MAX_FIELDS_PER_LAYER, MAX_FIXED_LEN, MAX_NAME_LEN,
 };
 pub use dissect::{DissectOptions, SliceBy, DEFAULT_MAX_LAYERS};
+pub use dos::{
+    build_dos_probe_case, conformance_seeds, plan_dos_probe, ConformanceSeed, DosProbeBudget,
+    DosProbeError, DosProbeInfo, DosProbeKind, DosProbePlan, DOS_PROBES, MAX_DOS_PROBE_BYTES,
+    MAX_DOS_PROBE_FRAMES,
+};
 pub use flow::{answers, signature, Answer};
 pub use group::{group_outcomes, Group, Outcome};
 pub use mutate::{
     apply, layer_from_bytes, Edge, Op, OpEntry, OpError, MAX_FRAME_LEN, MAX_REPEAT, MAX_TREE_LAYERS,
 };
 pub use registry::{Registry, RAW_LAYER};
+pub use state::{
+    BindingDir, CryptoProfile, Guard, InferredEvidence, SequenceMutantKind, SequencePlan,
+    StateAction, StateModel, StateModelError, StateRunner, StateSpec, StepVerdict, Transition,
+    VarBinding, BUILTIN_STATE_MODELS, MAX_EVIDENCE, MAX_STATES, MAX_TRANSITIONS, MAX_VARS,
+};
 pub use strategy::{
     expand, plan, strategy_info, Expansion, Plan, StrategyError, StrategyInfo, STRATEGIES,
 };

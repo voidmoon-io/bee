@@ -295,6 +295,8 @@ pub const NET_TOOLS: &[&str] = &[
     "net_run_get",
     "net_crash_triage",
     "net_layer_load",
+    "net_state",
+    "net_dos_probe",
 ];
 
 /// Every tool name the harness knows how to build. A scenario may only list names from this set

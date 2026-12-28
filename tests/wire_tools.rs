@@ -87,6 +87,11 @@ async fn net_tools_refuse_fail_closed_without_wire_policy() {
             "net_layer_load",
             json!({ "toml": "name = 'x'\nfields = []", "corpus": [{ "frame_hex": "00" }] }),
         ),
+        ("net_state", json!({ "action": "inspect" })),
+        (
+            "net_dos_probe",
+            json!({ "lab": "netns-basic", "probe": "rapid_reset", "count": 2, "dry_run": true }),
+        ),
     ] {
         let res = reg.execute(&call("c1", name, args), &sb).await;
         assert!(res.is_error, "{name} should refuse without [policy.wire]");
@@ -1565,4 +1570,228 @@ async fn live_qemu_session_send_and_crash_triage_repro() {
     rt.shutdown().await;
     qmp_server.abort();
     guest_task.abort();
+}
+
+#[tokio::test]
+async fn state_model_and_budgeted_dos_probes_enforce_policy_and_budgets() {
+    let sb = Sandbox::host(vec![]);
+
+    // 1. With dos_probes = false, net_state works while net_dos_probe refuses fail-closed.
+    let disabled_policy = WirePolicy {
+        labs: vec!["netns-basic".into()],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt_no_dos = wire_runtime(disabled_policy);
+    let reg_no_dos = registry_with(Some(rt_no_dos.clone()));
+
+    let refused = reg_no_dos
+        .execute(
+            &call(
+                "d0",
+                "net_dos_probe",
+                json!({
+                    "lab": "netns-basic",
+                    "probe": "rapid_reset",
+                    "count": 2,
+                    "dry_run": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(refused.is_error);
+    assert!(
+        refused.content.contains("dos_probes = false"),
+        "{}",
+        refused.content
+    );
+
+    // 2. net_state inspect (with conformance seeds), plan_mutants, validate, and simulate.
+    let insp = reg_no_dos
+        .execute(
+            &call(
+                "s1",
+                "net_state",
+                json!({
+                    "action": "inspect",
+                    "model_name": "ssh-transport",
+                    "include_seeds": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!insp.is_error, "{}", insp.content);
+    let idata = insp.data.as_ref().unwrap();
+    assert_eq!(idata["model"]["name"], "ssh-transport");
+    assert!(idata["conformance_seeds"].as_array().unwrap().len() >= 6);
+
+    let mutants = reg_no_dos
+        .execute(
+            &call(
+                "s2",
+                "net_state",
+                json!({
+                    "action": "plan_mutants",
+                    "model_name": "tls13-handshake",
+                    "crypto": { "mode": "null" }
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!mutants.is_error, "{}", mutants.content);
+    assert_eq!(mutants.data.as_ref().unwrap()["crypto"], "null");
+    assert!(
+        mutants.data.as_ref().unwrap()["mutant_count"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
+
+    // Build a 20-byte TCP SYN-ACK header (seq=9000) to exercise Extract + InjectSet + divergence evidence.
+    let mut tcp_sa = [0u8; 20];
+    tcp_sa[0..2].copy_from_slice(&80u16.to_be_bytes());
+    tcp_sa[2..4].copy_from_slice(&44444u16.to_be_bytes());
+    tcp_sa[4..8].copy_from_slice(&9000u32.to_be_bytes());
+    tcp_sa[12] = 0x50;
+    tcp_sa[13] = 0x12;
+    let tcp_sa_hex: String = tcp_sa.iter().map(|b| format!("{b:02x}")).collect();
+
+    let sim = reg_no_dos
+        .execute(
+            &call(
+                "s3",
+                "net_state",
+                json!({
+                    "action": "simulate",
+                    "model_name": "tcp-handshake",
+                    "initial_vars": { "client_seq": 100 },
+                    "steps": [
+                        {
+                            "transition": "send_syn",
+                            "observed_response": "tcp:SA",
+                            "frame_hex": tcp_sa_hex,
+                            "first": "tcp"
+                        },
+                        {
+                            "transition": "send_ack"
+                        },
+                        {
+                            "transition": "send_fin",
+                            "observed_response": "tcp:R"
+                        }
+                    ]
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!sim.is_error, "{}", sim.content);
+    let sd = sim.data.as_ref().unwrap();
+    assert_eq!(sd["current_state"], "fin_wait");
+    assert_eq!(sd["vars"]["server_seq"], 9000);
+    assert!(sd["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["diverges_from_model"] == true && e["observed_response"] == "tcp:R"));
+
+    rt_no_dos.shutdown().await;
+
+    // 3. With dos_probes = true, dry_run plans & seals probes and enforces frame/byte/pps budgets.
+    let dos_policy = WirePolicy {
+        labs: vec!["netns-basic".into()],
+        pps: 500,
+        max_frames_per_run: 32,
+        dos_probes: true,
+        host_kernel_strategies: false,
+    };
+    let rt_dos = wire_runtime(dos_policy);
+    let reg_dos = registry_with(Some(rt_dos.clone()));
+
+    let dry = reg_dos
+        .execute(
+            &call(
+                "d1",
+                "net_dos_probe",
+                json!({
+                    "lab": "netns-basic",
+                    "probe": "rapid_reset",
+                    "count": 4,
+                    "max_frames": 10,
+                    "max_bytes": 4096,
+                    "pps": 200,
+                    "dry_run": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!dry.is_error, "{}", dry.content);
+    assert_eq!(dry.data.as_ref().unwrap()["plan"]["planned_frames"], 8);
+    assert!(dry.data.as_ref().unwrap()["case_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("case:"));
+
+    // Budget overflow must fail closed before sending.
+    let over = reg_dos
+        .execute(
+            &call(
+                "d2",
+                "net_dos_probe",
+                json!({
+                    "lab": "netns-basic",
+                    "probe": "continuation_flood",
+                    "count": 20,
+                    "max_frames": 10,
+                    "dry_run": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(over.is_error);
+    assert!(over.content.contains("max_frames=10"), "{}", over.content);
+
+    // Live budgeted syn_option_flood against netns-basic (when userns is available).
+    let live = reg_dos
+        .execute(
+            &call(
+                "d3",
+                "net_dos_probe",
+                json!({
+                    "lab": "netns-basic",
+                    "probe": "syn_option_flood",
+                    "count": 3,
+                    "max_frames": 5,
+                    "pps": 250,
+                    "window_ms": 150
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    if live.is_error {
+        if std::env::var_os("WIRE_LAB_REQUIRED").is_some() {
+            panic!(
+                "WIRE_LAB_REQUIRED set, but live net_dos_probe failed: {}",
+                live.content
+            );
+        }
+    } else {
+        assert_eq!(
+            live.provenance,
+            Provenance::Remote {
+                source: "wire:netns-basic".into()
+            }
+        );
+        assert_eq!(live.data.as_ref().unwrap()["plan"]["planned_frames"], 3);
+    }
+
+    rt_dos.shutdown().await;
 }

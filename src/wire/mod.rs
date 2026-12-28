@@ -880,61 +880,75 @@ impl WireRuntime {
         #[cfg(feature = "enforce")]
         let created_scope: Mutex<Option<crate::supervisor::ScopeHandle>> = Mutex::new(None);
         let exe_worker = self.inner.worker_exe.clone();
-        let worker_cmd =
-            |args: &[&str], sender_ifindex: u32| -> std::io::Result<std::process::Command> {
-                let _ = sender_ifindex;
-                if bee_userspace::spawn::is_privileged_target(&exe_worker)? {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "refusing to launch privileged wire-worker binary: {}",
-                            exe_worker.display()
-                        ),
-                    ));
-                }
-                let mut cmd = std::process::Command::new(&exe_worker);
-                cmd.args(args);
-                strip_ld_env(&mut cmd);
+        let worker_cmd = |args: &[&str],
+                          sender_ifindex: u32|
+         -> std::io::Result<std::process::Command> {
+            let _ = sender_ifindex;
+            if bee_userspace::spawn::is_privileged_target(&exe_worker)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to launch privileged wire-worker binary: {}",
+                        exe_worker.display()
+                    ),
+                ));
+            }
+            let mut cmd = std::process::Command::new(&exe_worker);
+            cmd.args(args);
+            strip_ld_env(&mut cmd);
 
-                #[cfg(feature = "enforce")]
-                if let Some(host) = &self.inner.kernel_host {
-                    use std::os::unix::process::CommandExt as _;
-                    let mode = match host.compiled_worker.mode {
-                        bee_core::Mode::Enforce => bee_userspace::ScopeMode::Enforce,
-                        bee_core::Mode::Observe => bee_userspace::ScopeMode::Observe,
-                    };
-                    let plan = bee_userspace::EnforcementPlan::wire_scope(
-                        &host.compiled_worker,
-                        mode,
-                        &[sender_ifindex],
+            #[cfg(feature = "enforce")]
+            if let Some(host) = &self.inner.kernel_host {
+                use std::os::unix::process::CommandExt as _;
+                let mode = match host.compiled_worker.mode {
+                    bee_core::Mode::Enforce => bee_userspace::ScopeMode::Enforce,
+                    bee_core::Mode::Observe => bee_userspace::ScopeMode::Observe,
+                };
+                let wire_nets = if let Some(profile) =
+                    comb::wire::profile::LabProfile::named(lab_name)
+                {
+                    vec![
+                        bee_userspace::wire_net_rule_v4(profile.target.ipv4, profile.ipv4_prefix)
+                            .map_err(|e| std::io::Error::other(format!("wire v4 CIDR: {e}")))?,
+                        bee_userspace::wire_net_rule_v6(profile.target.ipv6, profile.ipv6_prefix)
+                            .map_err(|e| std::io::Error::other(format!("wire v6 CIDR: {e}")))?,
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let plan = bee_userspace::EnforcementPlan::wire_scope_with_nets(
+                    &host.compiled_worker,
+                    mode,
+                    &[sender_ifindex],
+                    &wire_nets,
+                )
+                .map_err(|e| std::io::Error::other(format!("wire scope plan: {e}")))?;
+                let seq = self.inner.next_scope_seq.fetch_add(1, Ordering::Relaxed);
+                let scope_id = format!(
+                    "{}-wire-{}-{seq}",
+                    host.parent_scope_id,
+                    crate::session::parts::sanitize(lab_name)
+                );
+                let scope = host
+                    .supervisor
+                    .create_child_scope(
+                        &scope_id,
+                        &format!("wire:{lab_name}"),
+                        &host.parent_scope_id,
+                        &plan,
                     )
-                    .map_err(|e| std::io::Error::other(format!("wire scope plan: {e}")))?;
-                    let seq = self.inner.next_scope_seq.fetch_add(1, Ordering::Relaxed);
-                    let scope_id = format!(
-                        "{}-wire-{}-{seq}",
-                        host.parent_scope_id,
-                        crate::session::parts::sanitize(lab_name)
-                    );
-                    let scope = host
-                        .supervisor
-                        .create_child_scope(
-                            &scope_id,
-                            &format!("wire:{lab_name}"),
-                            &host.parent_scope_id,
-                            &plan,
-                        )
-                        .map_err(std::io::Error::other)?;
-                    let join = scope.join_closure()?;
-                    *created_scope.lock().unwrap_or_else(|e| e.into_inner()) = Some(scope);
-                    // SAFETY: `join` runs between fork and exec (before `Lab::start_with_worker`'s
-                    // `join_lab_namespaces` hook) and performs only raw async-signal-safe syscalls to
-                    // move the child into the Wire scope cgroup.
-                    unsafe {
-                        cmd.pre_exec(move || join());
-                    }
+                    .map_err(std::io::Error::other)?;
+                let join = scope.join_closure()?;
+                *created_scope.lock().unwrap_or_else(|e| e.into_inner()) = Some(scope);
+                // SAFETY: `join` runs between fork and exec (before `Lab::start_with_worker`'s
+                // `join_lab_namespaces` hook) and performs only raw async-signal-safe syscalls to
+                // move the child into the Wire scope cgroup.
+                unsafe {
+                    cmd.pre_exec(join);
                 }
-                Ok(cmd)
-            };
+            }
+            Ok(cmd)
+        };
 
         let lab = comb::wire::lab::Lab::start_with_worker(
             lab_name,

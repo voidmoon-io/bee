@@ -41,8 +41,9 @@ use aya_ebpf::{
 };
 use bee_common::{
     layout::{
-        DenyList, DenyRule, NetKey, ScopeMeta, WireIfaceKey, FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX,
-        FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+        DenyList, DenyRule, NetKey, ScopeMeta, WireIfaceKey, WireNetList, WireNetRule,
+        FS_KIND_BOUNDED_STAR, FS_KIND_POSTFIX, FS_KIND_SEGMENT, FS_KIND_SUBTREE,
+        WIRE_NET_MAX_RULES,
     },
     AccessMode, AuditRecord, Decision, Op, OpenAccess, ScopeMode, DENY_MAX_RULES, DENY_PREFIX_MAX,
     PATH_MAX, TARGET_MAX,
@@ -58,7 +59,10 @@ use bee_common::offsets::{
     FILE_F_MODE as FILE_F_MODE_OFF, FILE_F_PATH as FILE_F_PATH_OFF, INODE_I_INO as INODE_I_INO_OFF,
     INODE_I_SB as INODE_I_SB_OFF, MSGHDR_MSG_NAME as MSGHDR_MSG_NAME_OFF,
     MSGHDR_MSG_NAMELEN as MSGHDR_MSG_NAMELEN_OFF, PATH_DENTRY as PATH_DENTRY_OFF,
-    QSTR_NAME as QSTR_NAME_OFF, SUPER_BLOCK_S_DEV as SUPER_BLOCK_S_DEV_OFF,
+    QSTR_NAME as QSTR_NAME_OFF, SOCKET_SK as SOCKET_SK_OFF,
+    SOCK_COMMON_BOUND_DEV_IF as SOCK_COMMON_BOUND_DEV_IF_OFF,
+    SOCK_COMMON_FAMILY as SOCK_COMMON_FAMILY_OFF, SOCK_SK_COMMON as SOCK_SK_COMMON_OFF,
+    SUPER_BLOCK_S_DEV as SUPER_BLOCK_S_DEV_OFF,
 };
 
 /// `FMODE_WRITE` (UAPI-stable): the open requests write access. Set for `O_WRONLY`/`O_RDWR`.
@@ -75,6 +79,9 @@ const AF_PACKET: u16 = 17;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
 const SOCK_TYPE_MASK: i32 = 0x0f;
+const SOL_SOCKET: i32 = 1;
+const SO_BINDTODEVICE: i32 = 25;
+const SO_BINDTOIFINDEX: i32 = 62;
 
 /// Max dentry depth walked via `dentry->d_parent`. Exceeding this fails closed.
 const MAX_DENTRY_DEPTH: usize = 48;
@@ -183,6 +190,11 @@ static NET_ALLOW: HashMap<NetKey, u8> = HashMap::with_max_entries(4096, 0);
 /// `{cgroup_id, ifindex}` (ADR 0005 Decision 3). Presence ⇒ allowed.
 #[map]
 static WIRE_IFACE: HashMap<WireIfaceKey, u8> = HashMap::with_max_entries(256, 0);
+
+/// Allowed lab IPv4/IPv6 CIDR prefixes per Wire scope for raw IP sockets (ADR 0005 Decision 3).
+/// Kept strictly separate from `NET_ALLOW` (session IP egress).
+#[map]
+static WIRE_NET: HashMap<u64, WireNetList> = HashMap::with_max_entries(1024, 0);
 
 /// Per-cgroup executable allowlist (inode pins + path prefixes). Presence ⇒ exec is enforced.
 #[map]
@@ -461,12 +473,199 @@ pub fn socket_create(ctx: LsmContext) -> i32 {
     }
 }
 
+/// Check whether `(family, addr)` matches one CIDR prefix in `WIRE_NET[cgid]`.
+#[inline(never)]
+fn wire_net_matches_rule(rule: &WireNetRule, family: u16, addr: &[u8; 16]) -> bool {
+    if rule.family != family {
+        return false;
+    }
+    let max_bits = if family == AF_INET {
+        32usize
+    } else if family == AF_INET6 {
+        128usize
+    } else {
+        return false;
+    };
+    let plen = rule.prefix_len as usize;
+    if plen == 0 || plen > max_bits {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 16 {
+        let bit_start = i * 8;
+        if bit_start >= plen {
+            break;
+        }
+        let rem = plen - bit_start;
+        let mask: u8 = if rem >= 8 {
+            0xff
+        } else {
+            !(0xffu8.wrapping_shr((rem as u32) & 7))
+        };
+        if (addr[i] & mask) != (rule.addr[i] & mask) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(never)]
+fn wire_net_allows(cgid: u64, family: u16, addr: &[u8; 16]) -> bool {
+    let Some(list) = (unsafe { WIRE_NET.get(&cgid) }) else {
+        return false;
+    };
+    let count = (list.count as usize).min(WIRE_NET_MAX_RULES);
+    let mut i: usize = 0;
+    while i < WIRE_NET_MAX_RULES {
+        if i >= count {
+            break;
+        }
+        if wire_net_matches_rule(&list.rules[i], family, addr) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Read `sock->sk->__sk_common.skc_bound_dev_if` (0 when unbound, <0 on read failure).
+#[inline(never)]
+fn read_sock_bound_dev_if(sock: *const u8) -> i32 {
+    if sock.is_null() {
+        return -1;
+    }
+    let Ok(sk) =
+        (unsafe { bpf_probe_read_kernel((sock as usize + SOCKET_SK_OFF) as *const *const u8) })
+    else {
+        return -1;
+    };
+    if sk.is_null() {
+        return -1;
+    }
+    match unsafe {
+        bpf_probe_read_kernel(
+            (sk as usize + SOCK_SK_COMMON_OFF + SOCK_COMMON_BOUND_DEV_IF_OFF) as *const i32,
+        )
+    } {
+        Ok(idx) => idx,
+        Err(_) => -1,
+    }
+}
+
+/// Read `sock->sk->__sk_common.skc_family` (0 on read failure).
+#[inline(never)]
+fn read_sock_family(sock: *const u8) -> u16 {
+    if sock.is_null() {
+        return 0;
+    }
+    let Ok(sk) =
+        (unsafe { bpf_probe_read_kernel((sock as usize + SOCKET_SK_OFF) as *const *const u8) })
+    else {
+        return 0;
+    };
+    if sk.is_null() {
+        return 0;
+    }
+    match unsafe {
+        bpf_probe_read_kernel(
+            (sk as usize + SOCK_SK_COMMON_OFF + SOCK_COMMON_FAMILY_OFF) as *const u16,
+        )
+    } {
+        Ok(fam) => fam,
+        Err(_) => 0,
+    }
+}
+
+/// True iff `sock` is bound via `SO_BINDTODEVICE`/`SO_BINDTOIFINDEX` to an ifindex in `WIRE_IFACE`.
+#[inline(never)]
+fn wire_sock_bound_if_ok(cgid: u64, sock: *const u8) -> bool {
+    let bound_if = read_sock_bound_dev_if(sock);
+    if bound_if <= 0 {
+        return false;
+    }
+    let key = WireIfaceKey {
+        cgroup_id: cgid,
+        ifindex: bound_if as u32,
+        _pad: 0,
+    };
+    unsafe { WIRE_IFACE.get(&key) }.is_some()
+}
+
+/// Validate a raw `AF_INET`/`AF_INET6` sockaddr in a Wire scope against `WIRE_NET` (not
+/// `NET_ALLOW`) and, for `connect`/`sendmsg`, require `skc_bound_dev_if` ∈ `WIRE_IFACE`
+/// (ADR 0005 Decision 3). Kept to <= 5 args for the BPF subprogram ABI.
+#[inline(never)]
+fn mediate_wire_ip_sockaddr(
+    cgid: u64,
+    op: u8,
+    sock: *const u8,
+    addr: *const u8,
+    addr_len: i32,
+) -> i32 {
+    let mut key = NetKey {
+        cgroup_id: cgid,
+        family: 0,
+        port: 0,
+        _pad: [0; 4],
+        addr: [0; 16],
+    };
+    if !parse_ip_sockaddr(addr, addr_len, &mut key) {
+        return deny_unevaluated(cgid, op, -EPERM);
+    }
+    let require_bound_if = op != Op::SocketBind as u8;
+    let net_ok = wire_net_allows(cgid, key.family, &key.addr);
+    let if_ok = !require_bound_if || wire_sock_bound_if_ok(cgid, sock);
+    if net_ok && if_ok {
+        return 0;
+    }
+    let observe = match unsafe { SCOPES.get(&cgid) } {
+        Some(m) => m.mode == ScopeMode::Observe as u8,
+        None => false,
+    };
+    emit_audit_net(cgid, op, observe, -EPERM, &key);
+    if observe {
+        0
+    } else {
+        -EPERM
+    }
+}
+
+#[lsm(hook = "socket_setsockopt")]
+pub fn socket_setsockopt(ctx: LsmContext) -> i32 {
+    let cgid = resolve_scope();
+    if cgid == 0 {
+        return 0;
+    }
+    let level: i32 = ctx.arg(1);
+    let optname: i32 = ctx.arg(2);
+    if level == SOL_SOCKET && (optname == SO_BINDTODEVICE || optname == SO_BINDTOIFINDEX) {
+        if !scope_is_wire(cgid) && scope_enforces_net(cgid) {
+            let observe = match unsafe { SCOPES.get(&cgid) } {
+                Some(m) => m.mode == ScopeMode::Observe as u8,
+                None => false,
+            };
+            emit_audit_pair(
+                cgid,
+                Op::SocketSetsockopt as u8,
+                observe,
+                -EPERM,
+                level,
+                optname,
+            );
+            return if observe { 0 } else { -EPERM };
+        }
+    }
+    0
+}
+
 #[lsm(hook = "socket_bind")]
 pub fn socket_bind(ctx: LsmContext) -> i32 {
     let cgid = resolve_scope();
     if cgid == 0 {
         return 0;
     }
+    let sock: *const u8 = ctx.arg(0);
     let addr: *const u8 = ctx.arg(1);
     let addr_len: i32 = ctx.arg(2);
     if scope_is_wire(cgid) {
@@ -479,7 +678,7 @@ pub fn socket_bind(ctx: LsmContext) -> i32 {
         if family == AF_PACKET {
             return mediate_wire_packet_sockaddr(cgid, Op::SocketBind as u8, addr, addr_len);
         }
-        return mediate_sockaddr(cgid, Op::SocketBind as u8, addr, addr_len);
+        return mediate_wire_ip_sockaddr(cgid, Op::SocketBind as u8, sock, addr, addr_len);
     }
     // Defense in depth: even an inherited AF_PACKET fd in a non-Wire scope cannot bind.
     if !addr.is_null() && addr_len >= 2 {
@@ -496,6 +695,7 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
     if cgid == 0 {
         return 0;
     }
+    let sock: *const u8 = ctx.arg(0);
     let addr: *const u8 = ctx.arg(1);
     let addr_len: i32 = ctx.arg(2);
     if scope_enforces_exfil(cgid) && is_exfil_tainted(cgid) {
@@ -504,7 +704,10 @@ pub fn socket_connect(ctx: LsmContext) -> i32 {
             return rc;
         }
     }
-    if !scope_enforces_net(cgid) && !scope_is_wire(cgid) {
+    if scope_is_wire(cgid) {
+        return mediate_wire_ip_sockaddr(cgid, Op::Connect as u8, sock, addr, addr_len);
+    }
+    if !scope_enforces_net(cgid) {
         return 0;
     }
     mediate_sockaddr(cgid, Op::Connect as u8, addr, addr_len)
@@ -516,6 +719,7 @@ pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
     if cgid == 0 {
         return 0;
     }
+    let sock: *const u8 = ctx.arg(0);
     // arg1 is `struct msghdr *msg`.
     let msg: *const u8 = ctx.arg(1);
     if scope_enforces_exfil(cgid) && is_exfil_tainted(cgid) {
@@ -543,15 +747,33 @@ pub fn socket_sendmsg(ctx: LsmContext) -> i32 {
         Ok(n) => n,
         Err(_) => return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM),
     };
-    // Already-connected or bound socket: destination/interface was mediated by `socket_connect`
-    // or `socket_bind`.
+    // Already-connected or bound socket (`msg_name == NULL`):
+    // - For ordinary scopes, destination was mediated by `socket_connect`.
+    // - For Wire scopes, `AF_PACKET` was mediated by `socket_bind`; raw `AF_INET`/`AF_INET6`
+    //   must still hold a valid `skc_bound_dev_if` ∈ `WIRE_IFACE`; unknown families fail closed.
     if msg_name.is_null() || msg_namelen <= 0 {
-        return 0;
-    }
-    if is_wire && msg_namelen >= 2 {
-        if let Ok(AF_PACKET) = unsafe { bpf_probe_read_kernel(msg_name as *const u16) } {
-            return mediate_wire_packet_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen);
+        if !is_wire {
+            return 0;
         }
+        let fam = read_sock_family(sock);
+        if fam == AF_PACKET {
+            return 0;
+        }
+        if fam == AF_INET || fam == AF_INET6 {
+            if wire_sock_bound_if_ok(cgid, sock) {
+                return 0;
+            }
+            return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM);
+        }
+        return deny_unevaluated(cgid, Op::SendMsg as u8, -EPERM);
+    }
+    if is_wire {
+        if msg_namelen >= 2 {
+            if let Ok(AF_PACKET) = unsafe { bpf_probe_read_kernel(msg_name as *const u16) } {
+                return mediate_wire_packet_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen);
+            }
+        }
+        return mediate_wire_ip_sockaddr(cgid, Op::SendMsg as u8, sock, msg_name, msg_namelen);
     }
     mediate_sockaddr(cgid, Op::SendMsg as u8, msg_name, msg_namelen)
 }
@@ -1661,10 +1883,9 @@ fn emit_audit(cgid: u64, op: u8, observe: bool, errno: i32, detail: u8) {
     }
 }
 
-/// Emit a network audit record (`Op::Connect` or `Op::SendMsg`) carrying the 20-byte binary
-/// destination encoding (`family: u16 LE`, `port: u16 BE`, `addr: [u8; 16]`).
+/// Emit an 8-byte pair audit record (`Op::SocketCreate` or `Op::SocketSetsockopt`).
 #[inline(never)]
-fn emit_audit_socket_create(cgid: u64, observe: bool, errno: i32, family: i32, sock_type: i32) {
+fn emit_audit_pair(cgid: u64, op: u8, observe: bool, errno: i32, a: i32, b: i32) {
     if let Some(mut slot) = AUDIT_RB.reserve::<AuditRecord>(0) {
         let pidtgid = bpf_get_current_pid_tgid();
         let ptr = slot.as_mut_ptr();
@@ -1676,7 +1897,7 @@ fn emit_audit_socket_create(cgid: u64, observe: bool, errno: i32, family: i32, s
                 .write_unaligned(executor_cgroup_id(cgid));
             core::ptr::addr_of_mut!((*ptr).pid).write_unaligned(pidtgid as u32);
             core::ptr::addr_of_mut!((*ptr).tgid).write_unaligned((pidtgid >> 32) as u32);
-            core::ptr::addr_of_mut!((*ptr).op).write_unaligned(Op::SocketCreate as u8);
+            core::ptr::addr_of_mut!((*ptr).op).write_unaligned(op);
             core::ptr::addr_of_mut!((*ptr).decision).write_unaligned(if observe {
                 Decision::Observed as u8
             } else {
@@ -1685,19 +1906,31 @@ fn emit_audit_socket_create(cgid: u64, observe: bool, errno: i32, family: i32, s
             core::ptr::addr_of_mut!((*ptr).errno).write_unaligned(if observe { 0 } else { errno });
             core::ptr::addr_of_mut!((*ptr).target_len).write_unaligned(8u16);
             let dst = core::ptr::addr_of_mut!((*ptr).target) as *mut u8;
-            let fam = family.to_le_bytes();
-            let ty = sock_type.to_le_bytes();
-            dst.add(0).write(fam[0]);
-            dst.add(1).write(fam[1]);
-            dst.add(2).write(fam[2]);
-            dst.add(3).write(fam[3]);
-            dst.add(4).write(ty[0]);
-            dst.add(5).write(ty[1]);
-            dst.add(6).write(ty[2]);
-            dst.add(7).write(ty[3]);
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            dst.add(0).write(ab[0]);
+            dst.add(1).write(ab[1]);
+            dst.add(2).write(ab[2]);
+            dst.add(3).write(ab[3]);
+            dst.add(4).write(bb[0]);
+            dst.add(5).write(bb[1]);
+            dst.add(6).write(bb[2]);
+            dst.add(7).write(bb[3]);
         }
         slot.submit(0);
     }
+}
+
+#[inline(never)]
+fn emit_audit_socket_create(cgid: u64, observe: bool, errno: i32, family: i32, sock_type: i32) {
+    emit_audit_pair(
+        cgid,
+        Op::SocketCreate as u8,
+        observe,
+        errno,
+        family,
+        sock_type,
+    );
 }
 
 #[inline(never)]

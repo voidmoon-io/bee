@@ -1506,10 +1506,13 @@ impl Sandbox {
     /// call ends — nothing started in it may outlive the call.
     pub(crate) fn is_batch_slot(&self) -> bool {
         #[cfg(feature = "enforce")]
-        if matches!(self, Sandbox::Batch(_)) {
-            return true;
+        {
+            matches!(self, Sandbox::Batch(_))
         }
-        false
+        #[cfg(not(feature = "enforce"))]
+        {
+            false
+        }
     }
 
     /// The kernel scope this sandbox's tool children join, when it has its own (018: a subagent's

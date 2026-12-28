@@ -109,13 +109,58 @@ pub struct NetKey {
 }
 
 /// Key for the Wire allowed interface-index map (`WIRE_IFACE`, ADR 0005 Decision 3).
-/// Presence ⇒ `AF_PACKET` `bind`/`sendmsg` on `ifindex` is allowed for `cgroup_id`.
+/// Presence ⇒ `AF_PACKET` `bind`/`sendmsg` and raw IP `skc_bound_dev_if` on `ifindex` are allowed
+/// for `cgroup_id`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireIfaceKey {
     pub cgroup_id: u64,
     pub ifindex: u32,
     pub _pad: u32,
+}
+
+/// Maximum lab CIDR prefixes allowed per Wire scope in `WIRE_NET`.
+pub const WIRE_NET_MAX_RULES: usize = 8;
+
+/// One CIDR prefix allowed for raw `AF_INET`/`AF_INET6` destinations in a Wire scope (`WIRE_NET`,
+/// ADR 0005 Decision 3). Kept distinct from `NET_ALLOW` (session IP egress).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireNetRule {
+    /// `AF_INET` (2) or `AF_INET6` (10).
+    pub family: u16,
+    /// Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6).
+    pub prefix_len: u8,
+    pub _pad: u8,
+    /// Network address bytes (IPv4 in `[0..4]` with `[4..16]` zero, IPv6 in `[0..16]`), masked to
+    /// `prefix_len` bits by userspace.
+    pub addr: [u8; 16],
+}
+
+impl WireNetRule {
+    pub const EMPTY: Self = Self {
+        family: 0,
+        prefix_len: 0,
+        _pad: 0,
+        addr: [0; 16],
+    };
+}
+
+/// Per-scope lab CIDR allowlist stored in `WIRE_NET` keyed by `cgroup_id`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireNetList {
+    pub count: u32,
+    pub _pad: u32,
+    pub rules: [WireNetRule; WIRE_NET_MAX_RULES],
+}
+
+impl WireNetList {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        _pad: 0,
+        rules: [WireNetRule::EMPTY; WIRE_NET_MAX_RULES],
+    };
 }
 
 /// Audit record emitted from an LSM hook to the `AUDIT_RB` ring buffer. Fixed size for the ring.
@@ -160,6 +205,10 @@ mod pod {
     unsafe impl aya::Pod for NetKey {}
     // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for WireIfaceKey {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
+    unsafe impl aya::Pod for WireNetRule {}
+    // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
+    unsafe impl aya::Pod for WireNetList {}
     // SAFETY: `#[repr(C)]` plain-old-data layout with explicit padding and no invalid bit patterns.
     unsafe impl aya::Pod for AuditRecord {}
 }

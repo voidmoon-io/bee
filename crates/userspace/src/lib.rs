@@ -38,7 +38,10 @@ pub use bee_common::ScopeMode;
 pub use detect::{detect, detect_all, BackendSupport, SandboxBackend, Support};
 #[cfg(target_os = "linux")]
 pub use landlock::{LandlockPlan, LandlockPlanError};
-pub use plan::{filesystem_allows_write, EnforcementPlan, PlanError};
+pub use plan::{
+    filesystem_allows_write, parse_wire_cidr, wire_net_rule_v4, wire_net_rule_v6, EnforcementPlan,
+    PlanError,
+};
 #[cfg(target_os = "linux")]
 pub use reload::ReloadError;
 pub use resolve::SystemResolver;
@@ -257,6 +260,18 @@ impl Engine {
             }
         }
 
+        if plan.wire_nets.count > 0 {
+            let map = self
+                .ebpf
+                .map_mut("WIRE_NET")
+                .ok_or_else(|| ScopeError::Map("WIRE_NET map missing".into()))?;
+            let mut wire_nets: aya::maps::HashMap<_, u64, bee_common::layout::WireNetList> =
+                aya::maps::HashMap::try_from(map).map_err(|e| ScopeError::Map(e.to_string()))?;
+            wire_nets
+                .insert(cgroup_id, plan.wire_nets, 0)
+                .map_err(|e| ScopeError::Map(e.to_string()))?;
+        }
+
         Ok(())
     }
 
@@ -462,6 +477,9 @@ impl reload::ScopeMaps for AyaScopeMaps<'_> {
     }
     fn remove_wire_iface(&mut self, key: &bee_common::layout::WireIfaceKey) -> Result<(), String> {
         self.remove::<bee_common::layout::WireIfaceKey, u8>("WIRE_IFACE", key)
+    }
+    fn remove_wire_net(&mut self, cgroup_id: u64) -> Result<(), String> {
+        self.remove::<u64, bee_common::layout::WireNetList>("WIRE_NET", &cgroup_id)
     }
 }
 

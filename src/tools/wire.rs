@@ -5,9 +5,12 @@
 //! replies, anomalies from target packets) carries `Provenance::Remote { source: "wire:<lab>" }`
 //! so it reaches the model inside a nonced `<untrusted-data>` envelope (ADR 0005 Decision 7).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use comb_wire::{Case, DissectOptions, Fixup, Hex, OpEntry, Seed, SliceBy, STRATEGIES};
+use comb_wire::{
+    Case, DissectOptions, Fixup, Hex, LayerDesc, LayerSample, OpEntry, Seed, SliceBy, STRATEGIES,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -41,6 +44,7 @@ pub(crate) fn tool(name: &str, wire: Option<WireRuntime>) -> Option<Box<dyn Tool
         "net_diff" => Some(Box::new(NetDiff { wire })),
         "net_run_get" => Some(Box::new(NetRunGet { wire })),
         "net_crash_triage" => Some(Box::new(NetCrashTriage { wire })),
+        "net_layer_load" => Some(Box::new(NetLayerLoad { wire })),
         _ => None,
     }
 }
@@ -142,7 +146,9 @@ impl Tool for NetScope {
         };
         let p = wire.policy();
         let active_labs = wire.active_labs().await;
-        let layers: Vec<&str> = wire.registry().layers().map(|l| l.name.as_str()).collect();
+        let reg = wire.registry();
+        let layers: Vec<String> = reg.layers().map(|l| l.name.clone()).collect();
+        drop(reg);
         #[cfg(target_os = "linux")]
         let builtin_profiles = comb::wire::profile::LabProfile::builtin_names();
         #[cfg(not(target_os = "linux"))]
@@ -153,6 +159,7 @@ impl Tool for NetScope {
             "builtin_profiles": builtin_profiles,
             "active_labs": active_labs,
             "crashes": wire.crash_ids(),
+            "custom_layers": wire.custom_layers(),
             "pps": p.pps,
             "max_frames_per_run": p.max_frames_per_run,
             "dos_probes": p.dos_probes,
@@ -236,7 +243,10 @@ impl Tool for NetDissect {
             slice_by: args.slice_by,
             ..DissectOptions::default()
         };
-        let pkt = wire.registry().dissect(first, &bytes, &opts);
+        let pkt = {
+            let reg = wire.registry();
+            reg.dissect(first, &bytes, &opts)
+        };
         let out = json!({
             "first": first,
             "byte_len": bytes.len(),
@@ -351,16 +361,20 @@ impl Tool for NetBuild {
         let opts = seed.opts();
         let mut case = Case::new(vec![seed]).send(0, args.ops, args.delay_us);
         case.fixup = args.fixup;
-        let rendered = match case.seal(wire.registry()) {
-            Ok(f) => f,
-            Err(e) => return wire_err("net_build", e.into()),
+        let (rendered, pkt) = {
+            let reg = wire.registry();
+            let rendered = match case.seal(&reg) {
+                Ok(f) => f,
+                Err(e) => return wire_err("net_build", e.into()),
+            };
+            let pkt = reg.dissect(first, &rendered[0].bytes, &opts);
+            (rendered, pkt)
         };
         let case_id = match wire.store_case(case.clone()) {
             Ok(id) => id,
             Err(e) => return wire_err("net_build", e),
         };
         let frame_bytes = &rendered[0].bytes;
-        let pkt = wire.registry().dissect(first, frame_bytes, &opts);
         let out = json!({
             "case_id": case_id,
             "byte_len": frame_bytes.len(),
@@ -502,7 +516,8 @@ impl Tool for NetSend {
             c
         };
         if case.id.is_empty() {
-            if let Err(e) = case.seal(wire.registry()) {
+            let reg = wire.registry();
+            if let Err(e) = case.seal(&reg) {
                 return wire_err("net_send", e.into());
             }
         }
@@ -1347,7 +1362,8 @@ impl Tool for NetDiff {
             c
         };
         if case.id.is_empty() {
-            if let Err(e) = case.seal(wire.registry()) {
+            let reg = wire.registry();
+            if let Err(e) = case.seal(&reg) {
                 return wire_err("net_diff", e.into());
             }
         }
@@ -1391,6 +1407,163 @@ impl Tool for NetDiff {
                 "net_diff",
                 WireError::Unavailable("Wire differential labs require Linux".into()),
             )
+        }
+    }
+}
+
+// ── net_layer_load ─────────────────────────────────────────────────────────────────────────────
+
+struct NetLayerLoad {
+    wire: Option<WireRuntime>,
+}
+
+#[async_trait::async_trait]
+impl Tool for NetLayerLoad {
+    fn name(&self) -> &'static str {
+        "net_layer_load"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::PureRead
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "net_layer_load".into(),
+            description: "Mechanically validate (static schema, zero-byte cycle check, byte-exact \
+                          corpus round-trip, anomaly & field constraints, Case seal) and register \
+                          a declarative custom protocol layer from TOML or JSON into this \
+                          session's Wire registry."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["corpus"],
+                "properties": {
+                    "toml": {
+                        "type": "string",
+                        "description": "TOML-encoded `LayerDesc` (mutually exclusive with `descriptor`)."
+                    },
+                    "descriptor": {
+                        "type": "object",
+                        "description": "JSON `LayerDesc` object (mutually exclusive with `toml`)."
+                    },
+                    "corpus": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Captured or synthetic sample frames used to mechanically verify the layer before acceptance.",
+                        "items": {
+                            "type": "object",
+                            "required": ["frame_hex"],
+                            "properties": {
+                                "frame_hex": { "type": "string" },
+                                "first": { "type": "string" },
+                                "expect_no_anomalies": { "type": "boolean" },
+                                "expected_fields": {
+                                    "type": "object",
+                                    "additionalProperties": { "type": "integer", "minimum": 0 }
+                                }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, run all mechanical checks without registering the layer."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, _sandbox: &Sandbox) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CorpusItem {
+            frame_hex: String,
+            #[serde(default)]
+            first: Option<String>,
+            #[serde(default = "default_true")]
+            expect_no_anomalies: bool,
+            #[serde(default)]
+            expected_fields: BTreeMap<String, u64>,
+        }
+        fn default_true() -> bool {
+            true
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            toml: Option<String>,
+            #[serde(default)]
+            descriptor: Option<LayerDesc>,
+            corpus: Vec<CorpusItem>,
+            #[serde(default)]
+            dry_run: bool,
+        }
+        let args: Args = match serde_json::from_value(arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::invalid_args("net_layer_load", e),
+        };
+        let wire = match require_wire(&self.wire) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let desc = match (args.toml, args.descriptor) {
+            (Some(src), None) => match toml::from_str::<LayerDesc>(&src) {
+                Ok(d) => d,
+                Err(e) => {
+                    return ToolResult::invalid_args(
+                        "net_layer_load",
+                        format!("invalid TOML LayerDesc: {e}"),
+                    )
+                }
+            },
+            (None, Some(d)) => d,
+            _ => {
+                return ToolResult::invalid_args(
+                    "net_layer_load",
+                    "supply exactly one of `toml` or `descriptor`",
+                );
+            }
+        };
+        let mut samples = Vec::with_capacity(args.corpus.len());
+        for (i, item) in args.corpus.into_iter().enumerate() {
+            let bytes = match decode_hex(&item.frame_hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    return ToolResult::invalid_args(
+                        "net_layer_load",
+                        format!("corpus[{i}].frame_hex: {e}"),
+                    )
+                }
+            };
+            samples.push(LayerSample {
+                bytes,
+                first: item.first,
+                expect_no_anomalies: item.expect_no_anomalies,
+                expected_fields: item.expected_fields,
+            });
+        }
+        match wire.load_custom_layer(desc, &samples, args.dry_run) {
+            Ok((report, schema)) => {
+                let registered = report.accepted && !args.dry_run;
+                let out = json!({
+                    "accepted": report.accepted,
+                    "registered": registered,
+                    "dry_run": args.dry_run,
+                    "layer": report.layer,
+                    "field_count": report.field_count,
+                    "samples_checked": report.samples_checked,
+                    "round_trips_passed": report.round_trips_passed,
+                    "issues": report.issues,
+                    "schema": schema,
+                });
+                json_ok(out, None)
+            }
+            Err(e) => wire_err("net_layer_load", e),
         }
     }
 }

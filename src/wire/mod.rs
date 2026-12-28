@@ -12,11 +12,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use bee_core::WirePolicy;
-use comb_wire::{Case, CaseError, Plan, Registry, Seed, StrategyError};
+use comb_wire::{
+    Case, CaseError, LayerDesc, LayerSample, LayerValidationReport, Plan, Registry, Seed,
+    StrategyError, MAX_CUSTOM_LAYERS,
+};
 use serde::Serialize;
 
 /// Maximum stored Cases retained in one session (FIFO eviction past cap).
@@ -172,7 +175,8 @@ struct WireInner {
     kernel_host: Option<WireKernelHost>,
     #[cfg(all(feature = "enforce", target_os = "linux"))]
     next_scope_seq: AtomicU64,
-    registry: Registry,
+    registry: RwLock<Registry>,
+    custom_layers: Mutex<Vec<String>>,
     cases: Mutex<BoundedStore<Case>>,
     runs: Mutex<BoundedStore<StoredRun>>,
     #[cfg(target_os = "linux")]
@@ -249,7 +253,8 @@ impl WireRuntime {
                 kernel_host,
                 #[cfg(all(feature = "enforce", target_os = "linux"))]
                 next_scope_seq: AtomicU64::new(1),
-                registry: Registry::standard(),
+                registry: RwLock::new(Registry::standard()),
+                custom_layers: Mutex::new(Vec::new()),
                 cases: Mutex::new(BoundedStore::new(MAX_STORED_CASES)),
                 runs: Mutex::new(BoundedStore::new(MAX_STORED_RUNS)),
                 #[cfg(target_os = "linux")]
@@ -280,9 +285,71 @@ impl WireRuntime {
         WIRE_ENFORCEMENT_LABEL
     }
 
-    /// The standard `comb-wire` protocol registry.
-    pub fn registry(&self) -> &Registry {
-        &self.inner.registry
+    /// Read guard over the session's `comb-wire` protocol registry (built-ins + validated custom
+    /// layers).
+    pub fn registry(&self) -> RwLockReadGuard<'_, Registry> {
+        self.inner
+            .registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Names of agent-authored custom layers accepted into this session's registry.
+    pub fn custom_layers(&self) -> Vec<String> {
+        self.inner
+            .custom_layers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Mechanically validate a custom [`LayerDesc`] against `corpus` and, unless `dry_run` is
+    /// true, register it into this session's registry (MOON-419, synthesis #21).
+    pub fn load_custom_layer(
+        &self,
+        desc: LayerDesc,
+        corpus: &[LayerSample],
+        dry_run: bool,
+    ) -> Result<(LayerValidationReport, Option<serde_json::Value>), WireError> {
+        if !dry_run {
+            let count = self
+                .inner
+                .custom_layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if count >= MAX_CUSTOM_LAYERS {
+                return Err(WireError::OutOfScope {
+                    limit: "custom_layers".into(),
+                    detail: format!(
+                        "session already loaded {count} custom layers; maximum is {MAX_CUSTOM_LAYERS}"
+                    ),
+                });
+            }
+        }
+        let schema = desc.json_schema();
+        let report = if dry_run {
+            let reg = self.registry();
+            comb_wire::validate_layer(&reg, &desc, corpus)
+        } else {
+            let mut reg = self
+                .inner
+                .registry
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let name = desc.name.clone();
+            let report = reg.register_validated(desc, corpus);
+            if report.accepted {
+                self.inner
+                    .custom_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(name);
+            }
+            report
+        };
+        let out_schema = report.accepted.then_some(schema);
+        Ok((report, out_schema))
     }
 
     /// Names of labs currently running in this session.
@@ -300,7 +367,8 @@ impl WireRuntime {
     /// Store a sealed `Case` and return its stable `case:…` handle.
     pub fn store_case(&self, mut case: Case) -> Result<String, WireError> {
         if case.id.is_empty() {
-            case.seal(&self.inner.registry)?;
+            let reg = self.registry();
+            case.seal(&reg)?;
         }
         let id = case.id.clone();
         self.inner
@@ -508,7 +576,8 @@ impl WireRuntime {
 
     /// Plan a strategy expansion against `seed` without sending any frames.
     pub fn plan_strategy(&self, strategy: &str, seed: &Seed) -> Result<Plan, WireError> {
-        Ok(comb_wire::plan(&self.inner.registry, strategy, seed)?)
+        let reg = self.registry();
+        Ok(comb_wire::plan(&reg, strategy, seed)?)
     }
 
     /// Check that `lab_name` is permitted by `[policy.wire].labs`.
@@ -598,7 +667,8 @@ impl WireRuntime {
             });
         }
 
-        let res = comb::wire::run::run_case(lab, &self.inner.registry, case, window).await;
+        let reg_snapshot = self.registry().clone();
+        let res = comb::wire::run::run_case(lab, &reg_snapshot, case, window).await;
         match res {
             Ok(run) => {
                 let case_id = run.outcome.case.clone();
@@ -749,9 +819,10 @@ impl WireRuntime {
             .lab;
 
         // Expand once so we can also store each Case handle for follow-up inspection/replay.
+        let reg_snapshot = self.registry().clone();
         let run = comb::wire::run::run_strategy(
             lab,
-            &self.inner.registry,
+            &reg_snapshot,
             strategy,
             seed,
             mutation_seed,
@@ -760,13 +831,9 @@ impl WireRuntime {
         .await;
         match run {
             Ok(strategy_run) => {
-                if let Ok(expansion) = comb_wire::expand(
-                    &self.inner.registry,
-                    strategy,
-                    seed,
-                    mutation_seed,
-                    max_frames,
-                ) {
+                if let Ok(expansion) =
+                    comb_wire::expand(&reg_snapshot, strategy, seed, mutation_seed, max_frames)
+                {
                     let mut store = self.inner.cases.lock().unwrap_or_else(|e| e.into_inner());
                     for case in expansion.cases {
                         if !case.id.is_empty() {

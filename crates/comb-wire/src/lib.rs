@@ -59,6 +59,7 @@ mod registry;
 mod schema;
 mod strategy;
 mod tree;
+mod validate;
 mod value;
 
 pub use build::BuildError;
@@ -81,4 +82,8 @@ pub use strategy::{
     expand, plan, strategy_info, Expansion, Plan, StrategyError, StrategyInfo, STRATEGIES,
 };
 pub use tree::{Anomaly, Field, FieldState, Layer, Packet, PathError};
+pub use validate::{
+    validate_layer, LayerSample, LayerValidationReport, ValidationIssue, MAX_CORPUS_SAMPLES,
+    MAX_CUSTOM_LAYERS,
+};
 pub use value::{Hex, OptionItem, OptionList, Value};

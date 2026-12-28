@@ -83,6 +83,10 @@ async fn net_tools_refuse_fail_closed_without_wire_policy() {
             "net_crash_triage",
             json!({ "lab": "netns-basic", "console_log": "BUG: KASAN: slab-out-of-bounds" }),
         ),
+        (
+            "net_layer_load",
+            json!({ "toml": "name = 'x'\nfields = []", "corpus": [{ "frame_hex": "00" }] }),
+        ),
     ] {
         let res = reg.execute(&call("c1", name, args), &sb).await;
         assert!(res.is_error, "{name} should refuse without [policy.wire]");
@@ -1046,6 +1050,201 @@ async fn live_net_diff_detects_real_divergence_and_guest_actions_fail_closed_on_
         refused_qemu.content.contains("QEMU"),
         "{}",
         refused_qemu.content
+    );
+
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn net_layer_load_validates_toml_rejects_broken_and_enables_dissect_build_and_fuzz() {
+    let policy = WirePolicy {
+        labs: vec!["netns-basic".into()],
+        pps: 500,
+        max_frames_per_run: 50,
+        dos_probes: false,
+        host_kernel_strategies: false,
+    };
+    let rt = wire_runtime(policy);
+    let reg = registry_with(Some(rt.clone()));
+    let sb = Sandbox::host(vec![]);
+
+    let toml_desc = r#"
+name = "myproto"
+doc = "Custom binary protocol: magic (1B), kind (1B), total length (2B)"
+
+[[fields]]
+name = "magic"
+expect = 171
+[fields.kind]
+type = "uint"
+bits = 8
+
+[[fields]]
+name = "kind"
+[fields.kind]
+type = "uint"
+bits = 8
+
+[[fields]]
+name = "len"
+[fields.kind]
+type = "uint"
+bits = 16
+[fields.computed]
+relation = "length"
+scope = "layer_and_payload"
+unit = 1
+bias = 0
+"#;
+    let good_hex = "ab02000850494e47"; // magic=0xab, kind=2, len=8, payload="PING"
+    let bad_len_hex = "ab02006350494e47"; // claims len=99 -> LengthMismatch
+
+    // 1. Broken corpus sample fails mechanical validation without registering the layer.
+    let bad = reg
+        .execute(
+            &call(
+                "l1",
+                "net_layer_load",
+                json!({
+                    "toml": toml_desc,
+                    "corpus": [{ "frame_hex": bad_len_hex }]
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!bad.is_error, "{}", bad.content);
+    let bd = bad.data.as_ref().unwrap();
+    assert_eq!(bd["accepted"], false);
+    assert_eq!(bd["registered"], false);
+    assert!(bd["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["check"] == "unexpected_anomalies"));
+
+    // 2. Dry-run with valid corpus passes mechanical checks without mutating registry.
+    let dry = reg
+        .execute(
+            &call(
+                "l2",
+                "net_layer_load",
+                json!({
+                    "toml": toml_desc,
+                    "dry_run": true,
+                    "corpus": [{
+                        "frame_hex": good_hex,
+                        "expected_fields": { "magic": 171, "kind": 2, "len": 8 }
+                    }]
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!dry.is_error, "{}", dry.content);
+    let dd = dry.data.as_ref().unwrap();
+    assert_eq!(dd["accepted"], true);
+    assert_eq!(dd["registered"], false);
+    assert!(dd["schema"].is_object());
+
+    // 3. Live load registers `myproto` into the session registry.
+    let loaded = reg
+        .execute(
+            &call(
+                "l3",
+                "net_layer_load",
+                json!({
+                    "toml": toml_desc,
+                    "corpus": [{
+                        "frame_hex": good_hex,
+                        "expected_fields": { "magic": 171, "kind": 2, "len": 8 }
+                    }]
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!loaded.is_error, "{}", loaded.content);
+    let ld = loaded.data.as_ref().unwrap();
+    assert_eq!(ld["accepted"], true);
+    assert_eq!(ld["registered"], true);
+    assert_eq!(ld["layer"], "myproto");
+    assert_eq!(ld["round_trips_passed"], 1);
+
+    // 4. `net_scope` shows `myproto`, and `net_dissect`, `net_build`, and `net_fuzz` (dry_run)
+    //    immediately operate on it identically to built-in layers.
+    let scope = reg.execute(&call("l4", "net_scope", json!({})), &sb).await;
+    let sd = scope.data.as_ref().unwrap();
+    assert!(sd["custom_layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "myproto"));
+
+    let dis = reg
+        .execute(
+            &call(
+                "l5",
+                "net_dissect",
+                json!({ "first": "myproto", "frame_hex": good_hex }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!dis.is_error, "{}", dis.content);
+    assert_eq!(
+        dis.data.as_ref().unwrap()["packet"]["layers"][0]["kind"],
+        "myproto"
+    );
+
+    let built = reg
+        .execute(
+            &call(
+                "l6",
+                "net_build",
+                json!({
+                    "first": "myproto",
+                    "frame_hex": good_hex,
+                    "ops": [{
+                        "op": "pin",
+                        "path": "myproto.len",
+                        "value": 99,
+                        "reason": "lie about custom protocol length"
+                    }]
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!built.is_error, "{}", built.content);
+    assert!(built.data.as_ref().unwrap()["anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a.as_str().unwrap().contains("myproto")));
+
+    let plan = reg
+        .execute(
+            &call(
+                "l7",
+                "net_fuzz",
+                json!({
+                    "lab": "netns-basic",
+                    "strategy": "length_lies",
+                    "first": "myproto",
+                    "frame_hex": good_hex,
+                    "dry_run": true
+                }),
+            ),
+            &sb,
+        )
+        .await;
+    assert!(!plan.is_error, "{}", plan.content);
+    assert!(
+        plan.data.as_ref().unwrap()["plan"]["count"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
 
     rt.shutdown().await;
